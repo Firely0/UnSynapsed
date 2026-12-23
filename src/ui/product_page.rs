@@ -570,7 +570,13 @@ fn keycap_line(
         let compact = raw
             .strip_prefix("Dynamic key ")
             .unwrap_or_else(|| short_label(raw));
-        return input_line(ui, compact, 10., width, ink);
+        let legend = input_line(ui, compact, 10., width, ink);
+        // Small thumb switches only have room for an initial on the illustration.
+        return match (raw, legend.elided) {
+            ("Cycle keymap", true) => input_line(ui, "M", 10., width, ink),
+            ("Cycle profile", true) => input_line(ui, "P", 10., width, ink),
+            _ => legend,
+        };
     }
     small
 }
@@ -3605,6 +3611,24 @@ mod tests {
         assert!(page.next_read(target, false, true).is_none());
         assert!(page.next_read(target, true, false).is_none());
     }
+    #[test]
+    fn tiny_thumb_switches_keep_distinct_legends_and_leave_assignment_names_alone() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let _ = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            for (name, initial) in [("Cycle keymap", "M"), ("Cycle profile", "P")] {
+                let tiny = keycap_line(ui, name, 16., Some(name), INK);
+                assert!(!tiny.elided);
+                assert_eq!(tiny.text(), initial);
+                assert_eq!(
+                    keycap_line(ui, name, 32., Some(name), INK).text(),
+                    short_label(name)
+                );
+                assert_eq!(keycap_line(ui, name, 16., None, INK).text(), name);
+            }
+        });
+    }
+
     #[test]
     fn catalog_tabs_and_keycaps_fit_at_the_workspace_width() {
         let ctx = Context::default();
