@@ -4,7 +4,7 @@ use eframe::egui::*;
 mod chart;
 mod fields;
 pub(super) use chart::frequency_chart;
-pub(super) use fields::{amount, check_option, field_switch};
+pub(super) use fields::{amount, check_option, field_switch, wheel_amount};
 
 const WORKSPACE_WIDTH: f32 = 1280.;
 

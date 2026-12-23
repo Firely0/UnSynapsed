@@ -56,6 +56,13 @@ fn source_from(lib: &Library, p: &Product, set: &Profiles) -> Option<Source> {
 
 impl App {
     pub(in crate::ui) fn inactive_catalog_edit(&self, job: &Job) -> bool {
+        match job {
+            Job::Change(change) if change.control.polling_control() => {
+                return self.polling_preview(change.pid);
+            }
+            Job::Polling(rule) | Job::ReviseRate(_, rule) => return self.polling_preview(rule.pid),
+            _ => {}
+        }
         let pid = match job {
             Job::Boss(_) => crate::product::boss::MODEL,
             Job::StoreButton(plan) => plan.target().pid,
@@ -82,7 +89,6 @@ impl App {
             Job::Change(change) => change.pid,
             Job::SystemAudio(r) if r.edit.is_some() => r.pid,
             Job::SampleRate(r, _) if r.edit.is_some() => r.pid,
-            Job::Polling(rule) => rule.pid,
             Job::LightingRule(rule) if rule.target.is_some() => rule.pid,
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => r.pid,
             _ => return false,

@@ -97,93 +97,122 @@ fn cell_width(ui: &Ui, ideal: f32, max: usize) -> f32 {
 impl Editor {
     pub(in crate::ui) fn select(&mut self, ui: &mut Ui, pid: u16, current: &mut u8) {
         self.device(pid);
+        let mut enabled = *current != 7;
+        let last_id = Id::new(("oled-last-enabled", pid));
+        if enabled {
+            ui.data_mut(|d| d.insert_temp(last_id, *current));
+        }
+        if ui.checkbox(&mut enabled, "Home screen enabled").changed() {
+            *current = if enabled {
+                ui.data(|d| d.get_temp::<u8>(last_id))
+                    .filter(|n| *n < 7)
+                    .unwrap_or(3)
+            } else {
+                7
+            };
+        }
         caption(
             ui,
-            "Choose the home screen shown after a period of inactivity.",
+            "Customize the Home screen display that appears after a period of inactivity.",
         );
         let w = cell_width(ui, 161., 4);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8., 9.);
-            for n in [0, 1, 4, 2, 5, 6, 3, 7] {
+            for n in [0, 1, 4, 2, 5, 6, 3] {
                 let kind = artwork(n);
                 let edit = kind.is_some() || matches!(n, 5 | 6);
-                let title = label(pid, n);
                 let selected = *current == n;
-                let stroke = if selected {
-                    GREEN
-                } else if self.editing == Some(n) {
-                    INK
-                } else {
-                    EDGE
-                };
-                let height = (w - 14.) * HEIGHT as f32 / WIDTH as f32;
-                let (rect, _) = ui.allocate_exact_size(vec2(w, height + 68.), Sense::hover());
-
-                ui.painter().rect(
-                    rect,
-                    4,
-                    Color32::BLACK,
-                    Stroke::new(1., stroke),
-                    StrokeKind::Inside,
-                );
-                let art = Rect::from_min_size(rect.min + vec2(7., 32.), vec2(w - 14., height));
+                let height = w * HEIGHT as f32 / WIDTH as f32;
+                let (rect, _) = ui.allocate_exact_size(vec2(w, height + 20.), Sense::hover());
+                let art = Rect::from_min_max(rect.min + vec2(0., 20.), rect.max);
                 preview(ui, pid, art, n, kind);
-                let label_at = rect.center_top() + vec2(0., 16.);
                 ui.painter().text(
-                    label_at,
-                    Align2::CENTER_CENTER,
-                    &title,
-                    FontId::proportional(14.),
+                    rect.min + vec2(0., 8.),
+                    Align2::LEFT_CENTER,
+                    label(pid, n).to_uppercase(),
+                    FontId::proportional(13.),
                     if selected { GREEN } else { INK },
                 );
-                let pick = Rect::from_min_max(rect.min, art.right_bottom() + vec2(7., 0.));
-                let main = ui
-                    .interact(pick, ui.id().with(("home-screen", pid, n)), Sense::click())
-                    .on_hover_text(if edit {
-                        format!("Edit {title}")
-                    } else {
-                        format!("Select {title}")
-                    });
-                let footer = Rect::from_min_max(
-                    pos2(rect.left() + 3., art.bottom() + 1.),
-                    rect.right_bottom() - vec2(3., 3.),
+                ui.painter().rect_stroke(
+                    art,
+                    0,
+                    Stroke::new(
+                        if selected { 2. } else { 1. },
+                        if selected { GREEN } else { EDGE },
+                    ),
+                    StrokeKind::Inside,
                 );
-                let split = if edit {
-                    footer.center().x
-                } else {
-                    footer.left()
-                };
-                let mut show = main.clicked() && !edit;
-                if edit {
-                    let left = Rect::from_min_max(footer.min, pos2(split, footer.bottom()));
-                    if ui.place(left, Button::new("Edit").frame(false)).clicked() || main.clicked()
-                    {
-                        self.editing = Some(n);
-                        self.index = 0;
-                        if let Some(k) = kind {
-                            self.kind = k;
-                        }
-                        self.reset_art();
-                        self.jump = true;
-                    }
+                let focused = ui.memory(|m| {
+                    m.has_focus(ui.id().with(("oled-edit", n)))
+                        || m.has_focus(ui.id().with(("oled-apply", n)))
+                });
+                if ui.rect_contains_pointer(art) || focused {
+                    ui.painter()
+                        .rect_filled(art.shrink(2.), 0, Color32::from_black_alpha(190));
                 }
-                let right = Rect::from_min_max(pos2(split, footer.top()), footer.max);
-                let text = if selected {
-                    "Active"
-                } else if n == 7 {
-                    "Turn off"
+                // Keep independent hit regions; hovering never opens an editor.
+                let center = art.center();
+                let actions = if edit {
+                    vec![(true, center.x - w * 0.25), (false, center.x + w * 0.25)]
                 } else {
-                    "Apply"
+                    vec![(false, center.x)]
                 };
-                show |= ui
-                    .place(
-                        right,
-                        Button::new(RichText::new(text).color(if selected { GREEN } else { INK }))
-                            .frame(false),
-                    )
-                    .clicked();
-                if show {
-                    *current = n;
+                for (is_edit, x) in actions {
+                    let id = ui
+                        .id()
+                        .with((if is_edit { "oled-edit" } else { "oled-apply" }, n));
+                    let hit = Rect::from_center_size(pos2(x, center.y), vec2(64., height.min(46.)));
+                    let r = ui.interact(hit, id, Sense::click());
+                    if ui.rect_contains_pointer(art) || r.hovered() || r.has_focus() || focused {
+                        let color = if r.hovered() || (!is_edit && selected) {
+                            GREEN
+                        } else {
+                            INK
+                        };
+                        let p = pos2(x, center.y - 8.);
+                        if is_edit {
+                            ui.painter().line_segment(
+                                [p + vec2(-6., 6.), p + vec2(6., -6.)],
+                                Stroke::new(4., color),
+                            );
+                        } else {
+                            ui.painter().circle_stroke(p, 9., Stroke::new(1.5, color));
+                            ui.painter().line_segment(
+                                [p + vec2(-4., 0.), p + vec2(-1., 3.)],
+                                Stroke::new(2., color),
+                            );
+                            ui.painter().line_segment(
+                                [p + vec2(-1., 3.), p + vec2(5., -4.)],
+                                Stroke::new(2., color),
+                            );
+                        }
+                        ui.painter().text(
+                            pos2(x, center.y + 13.),
+                            Align2::CENTER_CENTER,
+                            if is_edit {
+                                "EDIT"
+                            } else if selected {
+                                "ACTIVE"
+                            } else {
+                                "APPLY"
+                            },
+                            FontId::proportional(11.),
+                            color,
+                        );
+                    }
+                    if r.clicked() {
+                        if is_edit {
+                            self.editing = Some(n);
+                            self.index = 0;
+                            if let Some(k) = kind {
+                                self.kind = k;
+                            }
+                            self.reset_art();
+                            self.jump = true;
+                        } else {
+                            *current = n;
+                        }
+                    }
                 }
             }
         });

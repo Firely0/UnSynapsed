@@ -215,7 +215,7 @@ impl App {
             return;
         };
         let profile = set.selected.clone();
-        card(ui, |ui| {
+        let content = |ui: &mut Ui| {
             heading(
                 ui,
                 if mouse {
@@ -425,7 +425,12 @@ impl App {
                     }
                 }
             }
-        });
+        };
+        if p.model == 0x02B3 {
+            content(ui);
+        } else {
+            card(ui, content);
+        }
         ui.add_space(12.);
     }
 }

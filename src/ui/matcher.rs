@@ -567,13 +567,13 @@ impl App {
                 idle,
                 Button::new(RichText::new("CALIBRATE").size(12.).color(BLACK))
                     .fill(GREEN)
-                    .min_size(vec2(95., 28.)),
+                    .min_size(vec2(104., 28.)),
             )
             .clicked()
         {
             self.new_match(dest.clone());
         }
-        ui.add_space(15.);
+        ui.add_space(10.);
         ui.label("Match the sensitivity of your mouse to a previously calibrated mouse.");
         let book = self.calibrations();
         let current = book.current(&dest);
@@ -581,8 +581,9 @@ impl App {
         let mut action = None;
         ui.add_enabled_ui(idle && !book.rows.is_empty(), |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
                 let picker = ComboBox::from_id_salt("matcher-list")
-                    .width((ui.available_width() - 50.).clamp(90., 230.))
+                    .width((ui.available_width() - 58.).clamp(90., 244.))
                     .truncate()
                     .selected_text(current.unwrap_or("None"))
                     .show_ui(ui, |ui| {

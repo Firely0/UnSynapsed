@@ -74,7 +74,12 @@ impl Photos {
         Self::png(GUIDES)
     }
     pub fn products() -> Self {
-        Self::png(PRODUCTS)
+        let mut photos = Self::png(PRODUCTS);
+        // Both Mouse Dock generations use the original Mouse Dock Pro artwork.
+        if let Some(&dock) = photos.entries.get(&crate::pairing::DOCK_PRO) {
+            photos.entries.insert(crate::model::DOCK, dock);
+        }
+        photos
     }
     fn png(bytes: &'static [u8]) -> Self {
         Self {

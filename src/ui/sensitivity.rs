@@ -411,13 +411,18 @@ fn rows(
 ) {
     let o = area.min;
     let width = area.width();
+    // Catalog cards have less horizontal space than the dedicated editor.
+    // Align their labels and stage marker to the card inset, reserving the
+    // same independent numeric field and X/Y action space.
+    let compact = width < 540.;
     let multi = stages && p.disabled_stages.is_empty();
     let can_edit = stages && resizable;
     if can_edit {
         if !two_way {
-            label_at(ui, o, 20., 16., "Sensitivity Stages");
+            let inset = if compact { 0. } else { 20. };
+            label_at(ui, o, inset, 16., "Sensitivity Stages");
             let mut next = multi;
-            toggle(ui, o + vec2(140., 7.), "stages", &mut next);
+            toggle(ui, o + vec2(inset + 120., 7.), "stages", &mut next);
             if next != multi {
                 toggle_stages(p);
             }
@@ -458,17 +463,25 @@ fn rows(
         }
     }
 
-    let top = if can_edit { 55. } else { 25. };
+    let top = if can_edit {
+        if compact { 48. } else { 55. }
+    } else {
+        25.
+    };
     let left = if !stages {
         88.
-    } else if width >= 520. {
-        if ruler.grid.is_some() { 132. } else { 153. }
-    } else {
+    } else if compact {
         112.
+    } else if ruler.grid.is_some() {
+        132.
+    } else {
+        153.
     };
     let right = (width - if can_edit { 84. } else { 48. })
         .min(left + if ruler.grid.is_some() { 300. } else { 250. });
-    let x = if ruler.grid.is_some() {
+    let x = if compact {
+        15.
+    } else if ruler.grid.is_some() {
         35.
     } else {
         (left - 99.).max(16.)
@@ -683,9 +696,11 @@ pub(super) fn catalog(
         }
     }
     if show_table {
-        let h = height(&p) - if resizable { 126. } else { 156. };
-        let (area, _) =
-            ui.allocate_exact_size(vec2(ui.available_width().max(330.), h), Sense::hover());
+        let width = ui.available_width().max(330.);
+        let h = height(&p)
+            - if resizable { 126. } else { 156. }
+            - if resizable && width < 540. { 7. } else { 0. };
+        let (area, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
         rows(
             ui,
             area,

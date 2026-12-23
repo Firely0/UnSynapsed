@@ -4489,6 +4489,7 @@ mod tests {
     fn smart_polling_uses_selector_zero_and_yields_to_external_changes() {
         let (p, c) = PRODUCTS
             .values()
+            .filter(|p| p.native_switching())
             .find_map(|p| {
                 p.controls
                     .iter()

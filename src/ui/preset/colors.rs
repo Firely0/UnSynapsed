@@ -108,7 +108,7 @@ mod tests {
         }
     }
     #[test]
-    fn spectrum_hex_only_switches_to_static_on_explicit_commit() {
+    fn explicit_hex_commit_returns_static_color() {
         let ctx = Context::default();
         let mut value = Value::Effect(3, [0; 3]);
         let mut changes = vec![];
@@ -125,7 +125,9 @@ mod tests {
                         ui.memory_mut(|m| m.request_focus(ui.id().with("solid-hex").with("input")));
                     }
                     let old = value;
-                    super::super::zone(ui, 0xa7, 0x10f, &mut value);
+                    if let Some(rgb) = static_color(ui, None) {
+                        value = Value::Effect(1, rgb);
+                    }
                     if crate::ui::hardware::finished_edit(
                         ui,
                         ui.id().with("zone"),

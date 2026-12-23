@@ -67,6 +67,7 @@ pub enum Job {
     ReadTracking,
     Tracking(u16, Tracking, Tracking),
     Polling(Rule),
+    ReviseRate(Status, Rule),
     StopRate(u16, u8),
     Discover,
     Firmware(crate::catalog::firmware::Target),
@@ -364,7 +365,7 @@ impl Job {
             Self::Change(c) => Some(c.pid),
             Self::QuickLighting(p) => Some(p.pid),
             Self::LightingRule(r) => Some(r.pid),
-            Self::Polling(r) => Some(r.pid),
+            Self::Polling(r) | Self::ReviseRate(_, r) => Some(r.pid),
             Self::StopRate(pid, _) => Some(*pid),
             Self::RestoreSettings(r) => Some(r.unit.pid),
             Self::Open(id) => ROUTES.iter().find(|r| r.id == *id).map(|r| r.pid),
@@ -1219,6 +1220,7 @@ struct Session {
     #[cfg(target_os = "linux")]
     raptors: crate::catalog::display::Ports,
     radios: crate::pairing::radio::Routes,
+    shared_dock: bool,
     shows: crate::catalog::oled::Shows,
     emote: crate::catalog::emote::Display,
     freyja: crate::catalog::freyja::Player,
@@ -1364,7 +1366,8 @@ impl Session {
                 &self.radios,
                 &self.arrivals,
                 &radios,
-            )
+            ) || self.shared_dock != shared_dock
+                && (*pid == crate::model::DOCK || radios.get(pid) == Some(&crate::model::DOCK))
         };
         let mut devices = usb.clone();
         devices.extend(radios.keys().copied());
@@ -1405,6 +1408,7 @@ impl Session {
             self.browser = None;
         }
         self.radios.clone_from(&radios);
+        self.shared_dock = shared_dock;
         let mut battery = std::collections::BTreeMap::new();
         for &pid in &devices {
             if let Ok(power) = self.extra.battery(pid, &radios) {
@@ -1605,14 +1609,26 @@ impl Session {
                     self.browser.as_ref().map(crate::wheel::Browser::pid),
                 ));
             }
+            Job::ReviseRate(expected, rule) => {
+                let result = foreground::polling_active()
+                    .context("Full-screen detection unavailable")
+                    .and_then(|(full, _)| self.extra.revise_rate(expected, rule, full));
+                return Ok(self.extra.reply(
+                    rule.pid,
+                    match result {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("Could not update Smart Polling. {e:#}"),
+                    },
+                ));
+            }
             Job::Polling(rule) => {
-                let result = foreground::active()
+                let result = foreground::polling_active()
                     .context("Full-screen detection unavailable")
                     .and_then(|_| self.extra.start(rule));
                 return Ok(self.extra.reply(
                     rule.pid,
                     match result {
-                        Ok(()) => "Smart Polling is active for this profile.".into(),
+                        Ok(()) => String::new(),
                         Err(e) => format!("Could not start Smart Polling. {e:#}"),
                     },
                 ));
@@ -1622,7 +1638,7 @@ impl Session {
                 return Ok(self.extra.reply(
                     pid,
                     match result {
-                        Ok(()) => "Smart Polling stopped.".into(),
+                        Ok(()) => String::new(),
                         Err(e) => format!("Smart Polling stopped. Check the desktop rate. {e:#}"),
                     },
                 ));

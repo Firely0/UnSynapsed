@@ -2,6 +2,22 @@
 //! Window titles and the contents of other applications are never read.
 #[cfg(target_os = "windows")]
 pub fn active() -> Option<(bool, String)> {
+    windows_active(false)
+}
+
+/// Fullscreen detection for polling, without changing other foreground consumers.
+#[cfg(windows)]
+pub fn polling_active() -> Option<(bool, String)> {
+    windows_active(true)
+}
+
+#[cfg(not(windows))]
+pub fn polling_active() -> Option<(bool, String)> {
+    active()
+}
+
+#[cfg(windows)]
+fn windows_active(polling: bool) -> Option<(bool, String)> {
     use windows_sys::Win32::{
         Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::WindowsAndMessaging::*,
     };
@@ -42,10 +58,75 @@ pub fn active() -> Option<(bool, String)> {
             CloseHandle(h);
         }
         let a = m.rcMonitor;
-        let full = r.left <= a.left && r.top <= a.top && r.right >= a.right && r.bottom >= a.bottom;
+        let full = if polling {
+            use windows_sys::Win32::Graphics::Dwm::{
+                DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+            };
+            let style = GetWindowLongW(w, GWL_STYLE) as u32;
+            let framed = style & WS_CAPTION == WS_CAPTION || style & WS_THICKFRAME != 0;
+            let maximized = IsZoomed(w) != 0;
+            let mut visible = RECT::default();
+            let hr = DwmGetWindowAttribute(
+                w,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut visible as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            );
+            // DWM bounds exclude invisible resize borders. If unavailable,
+            // retain the original geometry but still reject framed maximized windows.
+            if hr >= 0 && visible.right > visible.left && visible.bottom > visible.top {
+                r = visible;
+            }
+            polling_fullscreen(
+                [r.left, r.top, r.right, r.bottom],
+                [a.left, a.top, a.right, a.bottom],
+                maximized,
+                framed,
+            )
+        } else {
+            r.left <= a.left && r.top <= a.top && r.right >= a.right && r.bottom >= a.bottom
+        };
         Some((full && !name.eq_ignore_ascii_case("explorer.exe"), name))
     }
 }
+
+#[cfg(any(windows, test))]
+fn polling_fullscreen(window: [i32; 4], monitor: [i32; 4], maximized: bool, framed: bool) -> bool {
+    // A conventional maximized window is not fullscreen, even when the
+    // taskbar is hidden. Borderless maximized games remain eligible.
+    !(maximized && framed)
+        && window[0] <= monitor[0]
+        && window[1] <= monitor[1]
+        && window[2] >= monitor[2]
+        && window[3] >= monitor[3]
+}
+
+#[test]
+fn polling_fullscreen_distinguishes_maximized_and_borderless() {
+    let monitor = [0, 0, 1920, 1080];
+    assert!(!polling_fullscreen(
+        [-8, -8, 1928, 1088],
+        monitor,
+        true,
+        true
+    ));
+    assert!(!polling_fullscreen(monitor, monitor, true, true));
+    assert!(!polling_fullscreen(
+        [0, 0, 1920, 1040],
+        monitor,
+        false,
+        false
+    ));
+    assert!(polling_fullscreen(monitor, monitor, false, false));
+    assert!(polling_fullscreen(monitor, monitor, true, false));
+    assert!(polling_fullscreen(
+        [-1920, 0, 0, 1080],
+        [-1920, 0, 0, 1080],
+        false,
+        false
+    ));
+}
+
 /// Whether the calling thread's desktop currently receives user input.
 #[cfg(windows)]
 pub fn interactive() -> bool {

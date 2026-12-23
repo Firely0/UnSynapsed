@@ -5,7 +5,286 @@ use crate::catalog::{
     strips::{self, FANS, KEY, Port, Wiring},
 };
 
-fn outline(ui: &mut Ui, port: &Port) {
+// A compact, drawn preview (not a hardware image). The strip follows its
+// saved geometry; the fan symbol indicates the number of fans.
+fn layout_preview(ui: &mut Ui, port: &Port) {
+    let (area, _) = ui.allocate_exact_size(vec2(84., 84.), Sense::hover());
+    let painter = ui.painter();
+    let frame = area.shrink(4.);
+    painter.rect_filled(frame, 5., Color32::from_gray(30));
+    painter.rect_stroke(
+        frame,
+        5.,
+        Stroke::new(1., Color32::from_gray(75)),
+        StrokeKind::Inside,
+    );
+    let rainbow = |i: usize, count: usize| {
+        Color32::from(eframe::egui::ecolor::Hsva::new(
+            i as f32 / count.max(1) as f32,
+            0.8,
+            0.95,
+            1.,
+        ))
+    };
+    if port.fan {
+        let center = frame.center();
+        let radius = 26.;
+        painter.circle_filled(center, radius + 3., Color32::from_gray(44));
+        painter.circle_stroke(center, radius + 5., Stroke::new(1., Color32::from_gray(90)));
+        for i in 0..48 {
+            let angle = |j: usize| j as f32 * std::f32::consts::TAU / 48.;
+            let point = |j| center + vec2(angle(j).cos(), angle(j).sin()) * (radius - 5.);
+            painter.line_segment([point(i), point(i + 1)], Stroke::new(5., rainbow(i, 48)));
+        }
+        painter.circle_filled(center, 16., Color32::from_gray(49));
+        for i in 0..5 {
+            let a = i as f32 * std::f32::consts::TAU / 5.;
+            painter.line_segment(
+                [
+                    center + vec2(a.cos(), a.sin()) * 5.,
+                    center + vec2((a + 0.45).cos(), (a + 0.45).sin()) * 14.,
+                ],
+                Stroke::new(4., Color32::from_gray(68)),
+            );
+        }
+        painter.circle_filled(center, 6., Color32::from_gray(24));
+        if port.lengths.len() > 1 {
+            painter.text(
+                frame.right_bottom() - vec2(4., 3.),
+                Align2::RIGHT_BOTTOM,
+                format!("×{}", port.lengths.len()),
+                FontId::proportional(11.),
+                Color32::WHITE,
+            );
+        }
+    } else {
+        let pts = port.points();
+        if pts.is_empty() {
+            return;
+        }
+        let mut bounds = Rect::NOTHING;
+        for &[x, y] in &pts {
+            bounds.extend_with(pos2(x, y));
+        }
+        let scale = (56. / bounds.width().max(1.))
+            .min(56. / bounds.height().max(1.))
+            .min(12.);
+        let points: Vec<_> = pts
+            .iter()
+            .map(|&[x, y]| frame.center() + (pos2(x, y) - bounds.center()) * scale)
+            .collect();
+        for (i, pair) in points.windows(2).enumerate() {
+            painter.line_segment([pair[0], pair[1]], Stroke::new(6., Color32::from_gray(63)));
+            painter.line_segment(
+                [pair[0], pair[1]],
+                Stroke::new(3., rainbow(i, points.len())),
+            );
+        }
+        for (i, &point) in points.iter().enumerate() {
+            painter.circle_filled(point, 1.8, rainbow(i, points.len()));
+        }
+    }
+}
+
+fn rename_icon(ui: &mut Ui) -> Response {
+    let (r, response) = ui.allocate_exact_size(vec2(21., 21.), Sense::click());
+    let color = if response.hovered() {
+        Color32::WHITE
+    } else {
+        GREEN
+    };
+    let c = r.center();
+    let p = ui.painter();
+    p.line_segment(
+        [c + vec2(-5., 5.), c + vec2(4., -4.)],
+        Stroke::new(3., color),
+    );
+    p.line_segment(
+        [c + vec2(3., -5.), c + vec2(5., -3.)],
+        Stroke::new(2., color),
+    );
+    p.line_segment(
+        [c + vec2(-6., 6.), c + vec2(-3., 5.)],
+        Stroke::new(1., color),
+    );
+    response.on_hover_text("Edit port name")
+}
+
+fn divide(port: &mut Port) {
+    let Some(last) = port.lengths.last_mut() else {
+        return;
+    };
+    if *last > 1 {
+        let size = *last / 2;
+        *last -= size;
+        port.lengths.push(size);
+    }
+}
+fn straight(port: &mut Port, n: u8) {
+    port.fan = false;
+    port.lengths = vec![n];
+}
+fn change_kind(entry: &mut Port, fan: bool, n: u8) {
+    if fan != entry.fan {
+        if fan {
+            entry.fan = true;
+            entry.lengths = vec![if FANS.contains(&n) { n } else { 12 }];
+        } else {
+            straight(entry, n);
+        }
+    }
+}
+fn count_field(ui: &mut Ui, fan: bool, value: &mut u8, max: u8) {
+    if fan {
+        ComboBox::from_id_salt("leds")
+            .width(62.)
+            .selected_text(value.to_string())
+            .show_ui(ui, |ui| {
+                for n in FANS {
+                    ui.add_enabled_ui(n <= max, |ui| {
+                        ui.selectable_value(value, n, n.to_string());
+                    });
+                }
+            });
+    } else {
+        ui.add_sized(
+            [70., 24.],
+            DragValue::new(value)
+                .range(1..=max.max(1))
+                .clamp_existing_to_range(false),
+        );
+    }
+}
+fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
+    let mut remove = None;
+    Grid::new("port-layout")
+        .num_columns(3)
+        .spacing(vec2(8., 8.))
+        .show(ui, |ui| {
+            ui.label("Device type");
+            ui.label("No. of LEDs");
+            ui.end_row();
+            let mut fan = entry.fan;
+            ComboBox::from_id_salt("device-type")
+                .width(104.)
+                .selected_text(if fan { "Fan" } else { "LED Strip" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut fan, false, "LED Strip");
+                    ui.selectable_value(&mut fan, true, "Fan");
+                });
+            change_kind(entry, fan, n);
+            let count = entry.lengths.len();
+            let total = entry.count();
+            let max_for = |value: u8| {
+                u32::from(limit)
+                    .saturating_sub(total.saturating_sub(u32::from(value)))
+                    .max(1) as u8
+            };
+            ui.push_id(0, |ui| {
+                let max = max_for(entry.lengths[0]);
+                count_field(ui, fan, &mut entry.lengths[0], max);
+            });
+            if count > 1 && small(ui, "Remove").clicked() {
+                remove = Some(0);
+            }
+            ui.end_row();
+            for i in 1..count {
+                ui.label(format!(
+                    "{} {}",
+                    if fan { "Fan" } else { "LED Strip" },
+                    i + 1
+                ));
+                ui.push_id(i, |ui| {
+                    let max = max_for(entry.lengths[i]);
+                    count_field(ui, fan, &mut entry.lengths[i], max);
+                });
+                if small(ui, "Remove").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(i) = remove {
+        let freed = entry.lengths.remove(i);
+        if !entry.fan {
+            let k = i.saturating_sub(1);
+            entry.lengths[k] = entry.lengths[k].saturating_add(freed).min(limit);
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if entry.fan {
+            let room = u32::from(limit).saturating_sub(entry.count());
+            let size = *entry.lengths.last().unwrap_or(&12);
+            if ui
+                .add_enabled(room >= u32::from(FANS[0]), Button::new("Add fan").small())
+                .clicked()
+            {
+                entry.lengths.push(if room >= u32::from(size) {
+                    size
+                } else {
+                    FANS[0]
+                });
+            }
+        } else if ui
+            .add_enabled(
+                entry.lengths.len() < 4 && entry.lengths.last().is_some_and(|v| *v > 1),
+                Button::new("Add 90° bend").small(),
+            )
+            .clicked()
+        {
+            divide(entry);
+        }
+        if (entry.fan || entry.lengths.len() > 1) && small(ui, "Straight strip").clicked() {
+            let total = entry.count().clamp(1, u32::from(limit)) as u8;
+            straight(entry, total);
+        }
+    });
+}
+fn edit_port(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
+    // The first count belongs to the first fan/strip, like every later row.
+    // The derived total is the only value eligible to stage for hardware.
+    if entry.lengths.is_empty() {
+        straight(entry, n);
+    }
+    if ui.available_width() >= 342. {
+        let fields = ui.available_width() - 94.;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(fields);
+                layout_fields(ui, entry, n, limit);
+            });
+            layout_preview(ui, entry);
+        });
+    } else {
+        layout_fields(ui, entry, n, limit);
+        ui.vertical_centered(|ui| layout_preview(ui, entry));
+    }
+}
+
+fn staged_count(
+    pid: u16,
+    live: strips::Ports,
+    draft: strips::Ports,
+    i: usize,
+    count: u32,
+) -> Option<strips::Ports> {
+    let (_, rows, limit) = strips::spec(pid)?;
+    if i >= usize::from(rows)
+        || live.physical != draft.physical
+        || live.physical[i] == 0
+        || count == 0
+        || count > u32::from(limit)
+        || live.limits(pid).is_err()
+    {
+        return None;
+    }
+    let mut proposed = draft;
+    proposed.configured[i] = count as u8;
+    proposed.limits(pid).ok()?;
+    Some(proposed)
+}
+
+fn outline_legacy(ui: &mut Ui, port: &Port) {
     let pts = port.points();
     if pts.is_empty() {
         return;
@@ -17,7 +296,7 @@ fn outline(ui: &mut Ui, port: &Port) {
     let (r, _) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
-            if b.height() < 0.01 { 42. } else { 118. },
+            if b.height() < 0.01 { 34. } else { 76. },
         ),
         Sense::hover(),
     );
@@ -33,44 +312,38 @@ fn outline(ui: &mut Ui, port: &Port) {
             .circle_filled(c, radius, if i == 0 { Color32::WHITE } else { GREEN });
     }
 }
-fn divide(port: &mut Port) {
-    let Some(last) = port.lengths.last_mut() else {
-        return;
-    };
-    if *last > 1 {
-        let size = *last / 2;
-        *last -= size;
-        port.lengths.push(size);
-    }
-}
-fn straight(port: &mut Port, n: u8) {
-    port.fan = false;
-    port.lengths = vec![n];
-}
-fn edit_port(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
+fn edit_port_legacy(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("Port name");
+        ui.label("Port name:");
         ui.add(
             TextEdit::singleline(&mut entry.name)
                 .char_limit(64)
                 .desired_width(180.),
         );
     });
-    if let Some(i) = option_strip(ui, &["LED Strip", "Fan"], usize::from(entry.fan))
-        && (i == 1) != entry.fan
-    {
-        if i == 1 {
+    let mut fan = entry.fan;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Device type:");
+        ComboBox::from_id_salt("device-type")
+            .selected_text(if fan { "Fan" } else { "LED Strip" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut fan, false, "LED Strip");
+                ui.selectable_value(&mut fan, true, "Fan");
+            });
+    });
+    if fan != entry.fan {
+        if fan {
             entry.fan = true;
-            entry.lengths = vec![if FANS.contains(&n) { n } else { 12 }]
+            entry.lengths = vec![if FANS.contains(&n) { n } else { 12 }];
         } else {
-            straight(entry, n)
+            straight(entry, n);
         }
     }
     if entry.lengths.is_empty() {
         straight(entry, n)
     }
     if entry.validate(limit) {
-        outline(ui, entry);
+        outline_legacy(ui, entry);
     }
     let mut remove = None;
     let fan = entry.fan;
@@ -130,101 +403,295 @@ impl App {
         let Some((_, rows, limit)) = strips::spec(p.pid) else {
             return;
         };
-        let ports = self
+        let pair = self
             .hardware
             .readings
             .iter()
-            .find_map(|(c, r, _)| match (c, r) {
-                (Control::Ports, Ok(Value::Ports(v))) if v.limits(p.pid).is_ok() => Some(*v),
+            .find_map(|(c, r, edit)| match (c, r, edit) {
+                (Control::Ports, Ok(Value::Ports(live)), Some(Value::Ports(draft)))
+                    if self.hardware.selected == Some(p.pid) && live.limits(p.pid).is_ok() =>
+                {
+                    Some((*live, *draft))
+                }
                 _ => None,
             });
-        let selected = self.library.products.get(&p.model).map(|set| &set.selected);
+        let ports = pair.map(|(live, _)| live);
+        let ready = pair.is_some()
+            && self.hardware.connected.contains(&p.pid)
+            && self.pending.is_none()
+            && self.confirmation.is_none()
+            && !self.catalog_preview(p.pid);
+        let selected = self
+            .library
+            .products
+            .get(&p.model)
+            .map(|set| set.selected.clone());
         let id = ui.id().with(("wiring", p.pid, selected));
         let mut layout = match form.get(KEY) {
             Some(Preference::Wiring(v)) if v.validate(p.pid).is_ok() => (**v).clone(),
             _ => Wiring::default(),
         };
         let connected = |i| ports.is_none_or(|v| v.length(i) > 0);
-        let mut i = ui
-            .data(|d| d.get_temp::<usize>(id))
-            .filter(|i| *i < usize::from(rows) && connected(*i))
-            .or_else(|| (0..usize::from(rows)).find(|&i| connected(i)))
-            .unwrap_or(0);
-        ui.horizontal_wrapped(|ui| {
-            for index in 0..usize::from(rows) {
-                let name = &layout.0[index].name;
-                let label = if name.is_empty() {
-                    format!("Port {}", index + 1)
-                } else {
-                    format!("{} · {name}", index + 1)
-                };
-                ui.add_enabled_ui(connected(index), |ui| {
-                    ui.selectable_value(&mut i, index, label)
+        let mut request = None;
+        let mut open_studio = false;
+        let mut render = |app: &mut App, ui: &mut Ui, indices: &[usize]| {
+            for &i in indices {
+                if i >= usize::from(rows) || !connected(i) {
+                    continue;
+                }
+                ui.push_id(("port-card", i), |ui| {
+                    card(ui, |ui| {
+                        let title = format!("PORT {}", i + 1);
+                        let n = ports.map(|v| v.length(i) as u8)
+                            .unwrap_or_else(|| (layout.0[i].count() as u8).max(1));
+                        let draft_id = id.with(i);
+                        ui.push_id((id, i), |ui| {
+                            app.local_gesture(ui, p, form, |ui, form| {
+                                let invalid = ui.data(|d| d.get_temp::<Port>(draft_id));
+                                let had_invalid = invalid.is_some();
+                                let mut change = invalid.unwrap_or_else(|| layout.0[i].clone());
+                                if change.lengths.is_empty() {
+                                    straight(&mut change, n);
+                                }
+                                let was = change.clone();
+                                if rows == 6 {
+                                    let rename_id = ui.id().with("rename-port");
+                                    let mut rename = ui.data(|d| d.get_temp::<bool>(rename_id)).unwrap_or(false);
+                                    ui.horizontal_wrapped(|ui| {
+                                        heading(ui, &title);
+                                        if rename_icon(ui).clicked() {
+                                            rename = !rename;
+                                        }
+                                        if !change.name.is_empty() && !rename {
+                                            caption(ui, &change.name);
+                                        }
+                                    });
+                                    if rename {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(TextEdit::singleline(&mut change.name).char_limit(64).desired_width(160.));
+                                            if small(ui, "Done").clicked() {
+                                                rename = false;
+                                            }
+                                        });
+                                    }
+                                    ui.data_mut(|d| d.insert_temp(rename_id, rename));
+                                    edit_port(ui, &mut change, n, limit);
+                                } else {
+                                    heading(ui, &title);
+                                    edit_port_legacy(ui, &mut change, n, limit);
+                                }
+                                let leds = change.count();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Total LED Count");
+                                    ui.label(RichText::new(leds.to_string()).strong());
+                                });
+                                // Validate a candidate without touching other ports. An invalid
+                                // edit stays visible locally and never contaminates the profile.
+                                let mut candidate = layout.clone();
+                                candidate.0[i] = change.clone();
+                                if let Err(err) = candidate.validate(p.pid) {
+                                    if !change.fan && change.crosses() {
+                                        caption(ui, "Shorten the final section so the strip doesn’t cross itself.");
+                                    } else if leds > u32::from(limit) {
+                                        caption(ui, format!("Choose at most {limit} LEDs for this port."));
+                                    } else {
+                                        caption(ui, err.to_string());
+                                    }
+                                    if small(ui, "Revert layout").clicked() {
+                                        ui.data_mut(|d| d.remove::<Port>(draft_id));
+                                    } else {
+                                        ui.data_mut(|d| d.insert_temp(draft_id, change));
+                                    }
+                                    return;
+                                }
+                                ui.data_mut(|d| d.remove::<Port>(draft_id));
+                                if (change != was || had_invalid) && candidate != layout {
+                                    layout = candidate;
+                                    form.set(KEY.into(), Preference::Wiring(Box::new(layout.clone())));
+                                }
+                                if let Some((live, draft)) = pair {
+                                    let pending = draft.length(i) != live.length(i);
+                                    if pending {
+                                        caption(ui, format!("Controller: {} LEDs · Pending: {}", live.length(i), draft.length(i)));
+                                    } else if leds != u32::from(n) {
+                                        caption(ui, format!("Controller: {n} LEDs"));
+                                    }
+                                    if leds != u32::from(draft.length(i)) {
+                                        let possible = staged_count(p.pid, live, draft, i, leds).is_some();
+                                        if ui.add_enabled(ready && possible, Button::new("Use layout count").small())
+                                            .on_hover_text("Stage the total for review. The controller is unchanged until you confirm.")
+                                            .clicked()
+                                        {
+                                            request = Some((i, leds));
+                                        }
+                                        if ready && !possible {
+                                            caption(ui, "The controller LED limit would be exceeded.");
+                                        }
+                                    }
+                                }
+                                if rows == 6
+                                    && ports.is_some_and(|v| u32::from(v.length(i)) != leds)
+                                    && crate::catalog::scenes::candidate(p.pid)
+                                    && ui.link("Open Studio").clicked()
+                                {
+                                    open_studio = true;
+                                }
+                            });
+                        });
+                    });
                 });
             }
-        });
-        ui.data_mut(|d| d.insert_temp(id, i));
-        if connected(i) {
-            let n = ports
-                .map(|v| v.length(i) as u8)
-                .unwrap_or_else(|| (layout.0[i].count() as u8).max(1));
-            let mut staged = None;
-            ui.push_id((id, i), |ui| {
-                self.local_gesture(ui, p, form, |ui, form| {
-                    let mut change = ui.data(|d| d.get_temp::<Port>(id.with(i))).unwrap_or_else(|| layout.0[i].clone());
-                    if change.lengths.is_empty() {
-                        straight(&mut change, n)
-                    }
-                    let was = change.clone();
-                    edit_port(ui, &mut change, n, limit);
-                    let leds = change.count();
-                    layout.0[i] = change.clone();
-                    if let Err(err) = layout.validate(p.pid) {
-                        if !change.fan && change.crosses() {
-                            caption(ui, "Shorten the final section so the strip doesn’t cross itself.")
-                        } else if leds > u32::from(limit) {
-                            caption(ui, format!("Choose at most {limit} LEDs for this port."))
-                        } else {
-                            caption(ui, err.to_string())
-                        }
-                        ui.data_mut(|d| d.insert_temp(id.with(i), change));
-                        return;
-                    }
-                    ui.data_mut(|d| d.remove::<Port>(id.with(i)));
-                    if change != was {
-                        form.set(KEY.into(), Preference::Wiring(Box::new(layout.clone())));
-                    }
-                    if ports.is_some() && leds != u32::from(n) {
-                        caption(
-                            ui,
-                            format!("Layout uses {leds} LEDs. Studio will use a straight strip until the count matches the {n} on this port."),
-                        );
-                        if small(ui, "Use layout count").clicked() {
-                            staged = Some(leds as u8);
-                        }
-                    } else {
-                        caption(ui, format!("{leds} LEDs · Saved with this profile for Studio. White marks the first LED."));
-                    }
+        };
+        let width = ui.available_width();
+        let content_width = if rows == 6 { width.min(1080.) } else { width };
+        if rows == 6 && content_width >= 870. {
+            let middle = 122.;
+            let w = (content_width - middle - 24.) * 0.5;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                ui.add_space((width - content_width) * 0.5);
+                ui.vertical(|ui| {
+                    ui.set_width(content_width);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.;
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            render(self, ui, &[3, 4, 5]);
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(middle);
+                            let (r, _) = ui.allocate_exact_size(vec2(middle, 202.), Sense::hover());
+                            self.photos.draw(ui, p.model, r.shrink(6.));
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            render(self, ui, &[0, 1, 2]);
+                        });
+                    });
                 });
             });
-            if let Some(leds) = staged
-                && let Some((_, _, Some(Value::Ports(v)))) = self
-                    .hardware
-                    .readings
-                    .iter_mut()
-                    .find(|(c, _, _)| *c == Control::Ports)
-            {
-                v.configured[i] = leds;
-            }
+        } else {
+            render(self, ui, &[0, 1, 2, 3, 4, 5]);
         }
-        ui.separator();
-        ui.label("Controller LED counts");
-        self.product_controls(ui, p.pid, Some(("Customize", "ARGB Port")));
+        // The shared editor initializes its per-profile draft first. Stage
+        // after it has run so a profile refresh cannot swallow the click.
+        if ports.is_some() && !(0..usize::from(rows)).any(connected) {
+            caption(ui, "No connected LED ports detected.");
+        }
+        let pending = pair.is_some_and(|(live, draft)| live != draft);
+        let mut review = |app: &mut App, ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, "Controller LED counts");
+                if crate::catalog::scenes::candidate(p.pid) && command(ui, "Open Studio").clicked()
+                {
+                    open_studio = true;
+                }
+            });
+            if pending || request.is_some() {
+                caption(
+                    ui,
+                    "LED count changes are pending. Select Review LED counts below to confirm.",
+                );
+            }
+            // Keep the editor's widget IDs stable whether it is opened
+            // manually or by a layout-count request. No animated first
+            // frame can skip initialization of the shared edit buffer.
+            let expanded_id = id.with("controller-counts-expanded");
+            let forced = pending || request.is_some();
+            let mut expanded = forced
+                || ui
+                    .data(|d| d.get_temp::<bool>(expanded_id))
+                    .unwrap_or(false);
+            let label = if expanded {
+                "▾ Detected ports and manual LED counts"
+            } else {
+                "▸ Detected ports and manual LED counts"
+            };
+            if ui.selectable_label(expanded, label).clicked() && !forced {
+                expanded = !expanded;
+            }
+            ui.data_mut(|d| d.insert_temp(expanded_id, expanded));
+            if expanded {
+                app.product_controls(ui, p.pid, Some(("Customize", "ARGB Port")));
+            }
+        };
+        if rows == 6 {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                ui.add_space((width - content_width) * 0.5);
+                ui.vertical(|ui| {
+                    ui.set_width(content_width);
+                    card(ui, |ui| review(self, ui));
+                });
+            });
+        } else {
+            if crate::catalog::scenes::candidate(p.pid) && command(ui, "Open Studio").clicked() {
+                open_studio = true;
+            }
+            ui.separator();
+            ui.label("Controller LED counts");
+            self.product_controls(ui, p.pid, Some(("Customize", "ARGB Port")));
+        }
+        if let Some((i, count)) = request
+            && ready
+            && self.pending.is_none()
+            && self.confirmation.is_none()
+            && let Some((_, Ok(Value::Ports(live)), Some(Value::Ports(draft)))) = self
+                .hardware
+                .readings
+                .iter_mut()
+                .find(|(c, _, _)| *c == Control::Ports)
+            && let Some(next) = staged_count(p.pid, *live, *draft, i, count)
+        {
+            *draft = next;
+            ui.ctx().request_repaint();
+        }
+        if open_studio {
+            self.open_studio(crate::studio::Output::Product(p.model));
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staging_changes_only_the_requested_active_port() {
+        let live = strips::Ports {
+            physical: [6, 0, 0, 8, 6, 40],
+            configured: [0; 6],
+        };
+        let mut draft = live;
+        draft.configured[0] = 12;
+        let next = staged_count(strips::USB, live, draft, 3, 12).unwrap();
+        assert_eq!(live.configured, [0; 6]);
+        assert_eq!(next.configured, [12, 0, 0, 12, 0, 0]);
+        assert_eq!(next.physical, live.physical);
+        assert!(staged_count(strips::USB, live, draft, 1, 8).is_none());
+        assert!(staged_count(strips::USB, live, draft, 3, 81).is_none());
+        assert!(staged_count(strips::USB, live, draft, 6, 8).is_none());
+        let saturated = strips::Ports {
+            physical: [40; 6],
+            configured: [0; 6],
+        };
+        assert!(staged_count(strips::USB, saturated, saturated, 0, 41).is_none());
+    }
+
+    #[test]
+    fn changes_to_first_fan_and_strip_are_part_of_layout_total() {
+        let mut port = Port {
+            fan: true,
+            lengths: vec![6, 6],
+            ..Default::default()
+        };
+        port.lengths[0] = 8;
+        assert_eq!(port.count(), 14);
+        assert!(port.validate(80));
+        change_kind(&mut port, false, 14);
+        assert_eq!(port.lengths, [14]);
+        port.lengths[0] = 20;
+        assert_eq!(port.count(), 20);
+    }
+
     #[test]
     fn bends_keep_every_led_in_wire_order() {
         let mut a = Port::default();

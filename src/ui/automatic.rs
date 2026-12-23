@@ -11,6 +11,7 @@ pub(super) mod remember;
 #[derive(Default)]
 pub(super) struct Writes {
     waiting: VecDeque<Pending>,
+    rate_due: Option<std::time::Instant>,
 }
 
 // Named profiles are saved independently of the HID queue. A busy worker,
@@ -506,6 +507,12 @@ impl App {
             before,
             after: after.clone(),
         };
+        if edit.area == Section::Sensor
+            && (edit.before.rates(edit.pid) != edit.after.rates(edit.pid)
+                || edit.before.smart != edit.after.smart)
+        {
+            self.writes.rate_due = Some(std::time::Instant::now() + Duration::from_millis(300));
+        }
         if let Some(name) = self.editing_profile(edit.after.target).map(str::to_owned) {
             self.profile_edits.stage(&edit, &name);
         }
@@ -614,6 +621,14 @@ impl App {
         }
         if !self.ready() || self.confirmation.is_some() || self.desk.message.is_some() {
             return;
+        }
+        if let Some(due) = self.writes.rate_due {
+            let delay = due.saturating_duration_since(std::time::Instant::now());
+            if !delay.is_zero() {
+                ctx.request_repaint_after(delay);
+                return;
+            }
+            self.writes.rate_due = None;
         }
         let Some(item) = self.writes.waiting.pop_front() else {
             return;

@@ -162,7 +162,7 @@ impl App {
             return;
         }
         ui.add_space(8.);
-        card(ui, |ui| {
+        let mut content = |ui: &mut Ui| {
             if let Some(ids) = inputs::volume_wheel(p) {
                 let custom = self.library.products.get(&p.model).is_some_and(|set| {
                     ids.iter()
@@ -230,7 +230,12 @@ impl App {
                 .id_salt(("local-inputs", p.pid, running))
                 .default_open(running);
             panel.show(ui, |ui| self.playback_panel(ui, p));
-        });
+        };
+        if p.model == 0x02B3 {
+            content(ui);
+        } else {
+            card(ui, content);
+        }
     }
 
     fn playback_panel(&mut self, ui: &mut Ui, p: &Product) {

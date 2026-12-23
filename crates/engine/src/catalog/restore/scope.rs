@@ -46,9 +46,9 @@ pub fn audio_setting(c: Control) -> bool {
 }
 
 pub fn supported(pid: u16) -> bool {
-    PRODUCTS
-        .get(&pid)
-        .is_some_and(|p| !p.dedicated() && p.controls.iter().any(|&c| eligible(pid, c)))
+    PRODUCTS.get(&pid).is_some_and(|p| {
+        !p.dedicated() && (p.switching() || p.controls.iter().any(|&c| eligible(pid, c)))
+    })
 }
 
 /// loadProfileDataFromDevice selects the active slot and reads the entire

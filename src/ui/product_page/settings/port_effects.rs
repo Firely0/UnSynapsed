@@ -13,21 +13,65 @@ use crate::{
     ui::preset::Editor,
 };
 
+// Paint the monitor and its sampled area instead of relying on font glyphs.
+fn screen_region_icon(ui: &mut Ui, selected: bool, label: &str, region: [i32; 4]) -> bool {
+    let (bounds, response) = ui.allocate_exact_size(vec2(42., 34.), Sense::click());
+    let response = response.on_hover_text(label);
+    let painter = ui.painter();
+    let fg = if selected {
+        GREEN
+    } else {
+        ui.visuals().text_color()
+    };
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(
+            bounds,
+            3.,
+            if selected {
+                GREEN.gamma_multiply(0.18)
+            } else {
+                Color32::from_gray(55)
+            },
+        );
+        painter.rect_stroke(
+            bounds,
+            3.,
+            Stroke::new(1., if selected { GREEN } else { fg }),
+            StrokeKind::Inside,
+        );
+    }
+    let screen = Rect::from_center_size(bounds.center() - vec2(0., 2.), vec2(30., 20.));
+    painter.rect_stroke(screen, 1., Stroke::new(1., fg), StrokeKind::Inside);
+    let inner = screen.shrink(3.);
+    let point = |i: usize| {
+        inner.left_top() + inner.size() * vec2(region[i] as f32 / 100., region[i + 1] as f32 / 100.)
+    };
+    painter.rect_filled(Rect::from_two_pos(point(0), point(2)), 0., fg);
+    let foot = screen.center_bottom();
+    painter.line_segment([foot, foot + vec2(0., 4.)], Stroke::new(1., fg));
+    painter.line_segment(
+        [foot + vec2(-5., 4.), foot + vec2(5., 4.)],
+        Stroke::new(1., fg),
+    );
+    response.clicked()
+}
+
 fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
     match edit.name() {
         "Tidal" => {
-            edit.color(ui, "Color", [0, 255, 255], fill);
-            edit.color(ui, "Second Color", [0, 0, 255], fill);
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| edit.color(ui, "Color", [0, 255, 255], fill));
+                ui.vertical(|ui| edit.color(ui, "Second Color", [0, 0, 255], fill));
+            });
         }
         "Audio Meter" => {
-            edit.color(ui, "Color", [0, 255, 0], fill);
+            ui.collapsing("Additional effect settings", |ui| {
+                edit.color(ui, "Color", [0, 255, 0], fill)
+            });
             let mut gain = value(edit, "Color boost", 100);
+            ui.label("Color Boost");
             if ui
-                .add(
-                    Slider::new(&mut gain, 1..=200)
-                        .text("Color boost")
-                        .suffix("%"),
-                )
+                .add(DragValue::new(&mut gain).range(1..=200).suffix("%"))
                 .changed()
             {
                 edit.0.insert("Color boost", Preference::Number(gain));
@@ -40,14 +84,16 @@ fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
             });
             let before = rect;
             ui.horizontal_wrapped(|ui| {
-                for (label, r) in [
+                for (label, region) in [
                     ("Full screen", [0, 0, 100, 100]),
                     ("Left half", [0, 0, 50, 100]),
+                    ("Top half", [0, 0, 100, 50]),
                     ("Right half", [50, 0, 100, 100]),
+                    ("Bottom half", [0, 50, 100, 100]),
                     ("Center", [25, 25, 75, 75]),
                 ] {
-                    if ui.selectable_label(rect == r, label).clicked() {
-                        rect = r
+                    if screen_region_icon(ui, rect == region, label, region) {
+                        rect = region;
                     }
                 }
             });
@@ -125,9 +171,11 @@ fn fields(ui: &mut Ui, p: &Product, form: &mut Form, ids: &[(u8, String)]) {
     }
     let old = ed.clone();
     ui.push_id(zone, |ui| {
-        ed.show(ui, presets::quick_field(p.pid), None, false);
+        ed.show_port(ui, presets::quick_field(p.pid));
         let fill = old.name() != ed.name();
-        additional(ui, &mut ed, fill);
+        if presets::quick_field(p.pid).is_some_and(|f| f.options.iter().any(|v| v == ed.name())) {
+            additional(ui, &mut ed, fill);
+        }
     });
     if old != ed {
         for (k, v) in ed.0 {

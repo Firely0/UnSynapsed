@@ -12,6 +12,10 @@ pub(in crate::ui::product_page) enum Guide {
     Chair,
     MultiFunction,
 }
+pub(super) fn has_shortcut_links(p: &Product, section: &str) -> bool {
+    section == "Sound" && !Guide::pages(p.model).is_empty()
+}
+
 impl Guide {
     fn pages(model: u16) -> &'static [Self] {
         use Guide::*;

@@ -242,3 +242,26 @@ fn basic_mode_clamps_visible_dpi_only_on_explicit_entry() {
         assert!(Ruler::from_field(limits, 30000).grid.is_none());
     }
 }
+
+#[test]
+fn compact_catalog_keeps_stage_switch_and_add_controls() {
+    let ctx = Context::default();
+    let mut options = StageOptions::default();
+    let mut edit = Value::Stages {
+        active: 1,
+        count: 1,
+        dpi: [[2600; 2], [0; 2], [0; 2], [0; 2], [0; 2]],
+    };
+    let mut tap = |x, y| {
+        click(&ctx, x, y, |ui| {
+            let mut c = child(ui, rect(Pos2::ZERO, 0., 0., 520., 600.), "compact");
+            catalog(&mut c, 0xa7, 30000, &mut edit, &mut options);
+        });
+        (edit, options.clone())
+    };
+    assert!(matches!(tap(450., 16.).0, Value::Stages { count: 2, .. }));
+    let (value, hidden) = tap(135., 16.);
+    assert!(matches!(value, Value::Stages { count: 1, .. }));
+    assert_eq!(hidden.disabled, [[2600; 2]; 2]);
+    assert!(matches!(tap(135., 16.).0, Value::Stages { count: 2, .. }));
+}

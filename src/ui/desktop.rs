@@ -965,7 +965,8 @@ impl App {
             for pid in self.hardware.connected_models() {
                 if let Some(p) = PRODUCTS.get(&pid).filter(|p| p.switching()) {
                     found = true;
-                    if command(ui, format!("{} · Performance", p.name)).clicked() {
+                    let tab = p.polling_tab().unwrap_or("Performance");
+                    if command(ui, format!("{} · {tab}", p.name)).clicked() {
                         self.open_performance(p);
                     }
                 }
@@ -1001,15 +1002,14 @@ impl App {
                             .desired_width(ui.available_width())
                             .hint_text("game.exe, another.exe"),
                     );
-                    ui.horizontal(|ui| {
-                        ui.label("Polling rate in game");
-                        hz_menu(
-                            ui,
-                            "games",
-                            self.p.edit_rate(self.pid, true),
-                            self.hardware.mouse_rates(self.pid),
-                        );
-                    });
+                    ui.label("Polling rate in game");
+                    let supported = self.hardware.mouse_rates(self.pid);
+                    let selected = self.p.edit_rate(self.pid, true);
+                    if let Some(hz) =
+                        hardware::rate_choices(ui, supported, u16::MAX, Some(*selected))
+                    {
+                        *selected = hz;
+                    }
                 })
             }
             Screen::GamerRoom => self.gamer_room(ui),

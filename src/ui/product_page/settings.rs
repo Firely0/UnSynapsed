@@ -153,6 +153,20 @@ fn edit(
     change
 }
 
+fn switcher_rule(
+    pid: u16,
+    desktop: Option<u16>,
+    fullscreen: Option<u16>,
+    preview: bool,
+) -> Option<crate::catalog::polling::Rule> {
+    let (desktop, fullscreen) = (desktop?, fullscreen?);
+    (!preview && desktop != fullscreen).then_some(crate::catalog::polling::Rule {
+        pid,
+        desktop,
+        fullscreen,
+    })
+}
+
 struct Group {
     name: &'static str,
     hardware: Option<&'static str>,
@@ -428,6 +442,17 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         if c.tab_for(p.pid) != section {
             return;
         }
+        // The device header already shows the live charge. Keep the card
+        // when the header has no reading, including offline previews.
+        if section == "Power"
+            && matches!(c, crate::catalog::Control::Battery(_))
+            && !app.stopped
+            && !crate::catalog::room_lights::supported(p.pid)
+            && p.pid != 0x301
+            && app.hardware.catalog_charge(p.pid).is_some()
+        {
+            return;
+        }
         let group = hardware::control_group(c);
         if !groups.iter().any(|g| g.hardware == Some(group)) {
             groups.push(Group {
@@ -438,7 +463,7 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
             });
         }
     };
-    if app.hardware.readings.is_empty() {
+    if app.hardware.selected != Some(p.pid) || app.hardware.readings.is_empty() {
         for &c in &p.controls {
             include(c);
         }
@@ -531,6 +556,16 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         }
     }
     layout::supplement(p, section, &mut groups);
+    // Reference panels can reintroduce the battery group after the hardware
+    // pass. Suppress only the redundant, read-only battery card.
+    if section == "Power"
+        && !app.stopped
+        && !crate::catalog::room_lights::supported(p.pid)
+        && p.pid != 0x301
+        && app.hardware.catalog_charge(p.pid).is_some()
+    {
+        groups.retain(|g| !g.name.eq_ignore_ascii_case("Battery"));
+    }
     // Keep the device's original panel order as live readings replace
     // the offline controls. Extra controls follow the matching panels.
     let order = panels::for_tab(p.model, section);
@@ -673,90 +708,124 @@ impl App {
         }
     }
     fn catalog_switcher(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
-        use crate::catalog::{Control, Value, polling::Rule};
+        use crate::catalog::Value;
         if !p.switching() {
             return;
         }
-        // A paired mouse can use a different polling protocol than its
-        // bundled receiver. Follow the control bound to the current link.
+        // The shared UI uses the verified connection's exact list. Native
+        // and ordinary polling remain separate engine paths.
         let reading = self
             .hardware
             .readings
             .iter()
-            .find(|(c, _, _)| !c.rates_for(p.pid).is_empty())
-            .filter(|_| self.hardware.selected == Some(p.pid));
-        let Some(&c) = reading
-            .map(|(c, _, _)| c)
-            .or_else(|| p.controls.iter().find(|c| !c.rates_for(p.pid).is_empty()))
-        else {
+            .find(|(c, _, _)| c.polling_control())
+            .filter(|_| self.hardware.selected == Some(p.pid))
+            .map(|(c, value, _)| (*c, value.as_ref().ok().copied()));
+        let Some(c) = reading.map(|(c, _)| c).or_else(|| {
+            p.controls
+                .iter()
+                .copied()
+                .find(|c| c.switchable_polling(p.pid))
+        }) else {
             return;
         };
-        let slot = self.active_catalog_slot(p.pid).unwrap_or(0);
-        let active = self
-            .hardware
-            .polling
-            .get(&p.pid)
-            .and_then(|rows| rows.iter().find(|row| row.slot == slot || row.slot == 0))
-            .copied();
-        if c.profile_polling_slot().is_some() && active.is_none() {
+        let limit = self.hardware.rate_limit(p.pid);
+        let active = self.active_rate(p.pid);
+        let preview = self.polling_preview(p.pid);
+        if !c.switchable_polling(p.pid) && active.is_none() {
             return;
         }
-        let limit = self.hardware.rate_limit(p.pid);
+        if c.rates_for(p.pid).iter().filter(|&&hz| hz <= limit).count() < 2 && active.is_none() {
+            return;
+        }
+        let supported = |hz: u16| hz <= limit && c.rates_for(p.pid).contains(&hz);
         let saved_key = crate::catalog::polling::preference(p.pid);
         let legacy = key("Performance", "Polling Rate", "Full-Screen Polling Rate");
-        let mut rate = match form.get(&saved_key).or_else(|| form.get(&legacy)) {
-            Some(Preference::Number(n)) => u16::try_from(*n)
-                .ok()
-                .filter(|r| *r <= limit && c.rates_for(p.pid).contains(r)),
+        let saved_rate = match form.get(&saved_key).or_else(|| form.get(&legacy)) {
+            Some(Preference::Number(n)) => u16::try_from(*n).ok(),
             _ => None,
         };
+        let rate = saved_rate.filter(|&hz| supported(hz));
         let initial = match reading {
-            Some((_, Ok(Value::Polling(hz)), _))
-                if *hz <= limit && c.rates_for(p.pid).contains(hz) =>
+            Some((_, Some(Value::Polling(hz))))
+                if supported(hz)
+                    && c.switchable_polling(p.pid)
+                    && self.hardware.connected.contains(&p.pid) =>
             {
-                Some(*hz)
+                Some(hz)
             }
             _ => None,
         };
-        ui.add_space(12.);
-        ui.label("SMART POLLING RATE SWITCHER");
-        caption(ui, "Full-screen rate while UnSynapsed is running");
-        if !matches!(c, Control::FastPolling { .. }) {
+        let start_rule = switcher_rule(p.pid, initial, rate, preview);
+        let running = active.is_some() && !preview;
+        let ready = self.pending.is_none()
+            && self.confirmation.is_none()
+            && !self.polling_profile_pending(p.pid);
+        let verified = initial.is_some();
+        let editing = self.rate_queued(p.pid);
+        let shown = active.filter(|_| !preview).map(|s| self.shown_rule(s));
+        ui.add_space(10.);
+        let mut requested = running;
+        ui.add_enabled_ui(
+            ready && !editing && (running || start_rule.is_some()),
+            |ui| {
+                field_switch(ui, &mut requested, "SMART POLLING RATE SWITCHER").on_hover_text(
+                    "Select different desktop and full-screen rates to start or stop switching.",
+                )
+            },
+        );
+        caption(
+            ui,
+            "Use a separate polling rate for full-screen apps while UnSynapsed is running.",
+        );
+        if let Some(hz) = saved_rate.filter(|&hz| !supported(hz)) {
             caption(
                 ui,
-                "Switching writes the device setting. Stop switching before disconnecting to restore the desktop rate.",
+                format!("Saved full-screen rate · {hz} Hz. Unavailable on this connection."),
             );
         }
-        ui.horizontal_wrapped(|ui| {
-            for &hz in c.rates_for(p.pid).iter().filter(|&&hz| hz <= limit) {
-                if hardware::rate_button(ui, hz, rate == Some(hz)) {
-                    rate = Some(hz);
-                    form.set(saved_key.clone(), Preference::Number(i32::from(hz)));
-                    self.save_completed_preferences(p, form, std::slice::from_ref(&saved_key));
-                }
+        let selected = shown.map(|r| r.fullscreen).or(rate);
+        let choice = ui.add_enabled_ui(
+            ready
+                && (preview || !self.hardware.connected.contains(&p.pid) || verified)
+                && (!running || active.is_some_and(|s| s.rate.is_some())),
+            |ui| hardware::rate_choices(ui, c.rates_for(p.pid), limit, selected),
+        );
+        if let Some(hz) = choice.inner {
+            if let (Some(status), Some(rule)) = (active.filter(|_| !preview), shown) {
+                self.queue_active_rate(
+                    c,
+                    status,
+                    crate::catalog::polling::Rule {
+                        fullscreen: hz,
+                        ..rule
+                    },
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(300));
+            } else {
+                // Inactive rules are profile preferences only, never HID writes.
+                form.set(saved_key.clone(), Preference::Number(i32::from(hz)));
+                self.save_completed_preferences(p, form, std::slice::from_ref(&saved_key));
             }
-        });
-        if let Some(status) = active {
+        }
+        if let Some(status) = active.filter(|_| !preview) {
             caption(ui, status.label());
-            if primary(ui, "Stop switching", self.pending.is_none()) {
+            if ready && !editing && !requested {
                 self.send(Job::StopRate(p.pid, status.slot));
             }
-        } else if let (Some(desktop), Some(fullscreen)) = (initial, rate) {
-            if primary(
-                ui,
-                "Start switching",
-                self.pending.is_none() && fullscreen != desktop && !self.catalog_preview(p.pid),
-            ) {
-                self.confirmation = Some(Job::Polling(Rule {
-                    pid: p.pid,
-                    desktop,
-                    fullscreen,
-                }));
-            }
-        } else {
+        } else if ready
+            && !editing
+            && requested
+            && let Some(rule) = start_rule
+        {
+            // A single confirmation contains the software compatibility
+            // disclosure when applicable (native rules need no such notice).
+            self.confirmation = Some(Job::Polling(rule));
+        } else if preview {
             caption(
                 ui,
-                "Read the desktop rate and select a different full-screen rate to start.",
+                "Local preview. Select the live device profile to start switching.",
             );
         }
     }
@@ -925,6 +994,24 @@ impl App {
             (_, "Screen Saver") if section == "OLED" => "Screen Timeout Options",
             _ => g.name,
         };
+        if g.name == layout::PAIRING {
+            heading(ui, g.name);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
+                self.artwork.symbol(ui, "pair", r.center(), 36.);
+                if ui
+                    .add_enabled(
+                        !self.pair.busy() && self.pending.is_none(),
+                        Label::new(RichText::new("Open Pairing Utility").color(INK).underline())
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    self.pair.open_for_connected(&self.hardware.connected);
+                }
+            });
+            return;
+        }
         if g.name == screens::report::TITLE {
             self.report_card(ui);
             return;
@@ -944,7 +1031,7 @@ impl App {
         }
         if section == "Performance" && g.name == "Sensitivity Matcher" {
             heading(ui, g.name);
-            ui.add_space(12.);
+            ui.add_space(4.);
             self.matcher_controls(ui, Some(p.pid));
             return;
         }
@@ -959,7 +1046,28 @@ impl App {
             self.gaming_card(ui, p, g, form);
             return;
         }
-        heading(ui, title);
+        let has_zones = self
+            .hardware
+            .readings
+            .iter()
+            .any(|(c, _, _)| matches!(c, crate::catalog::Control::Zone { .. }));
+        let special_brightness = crate::studio::quick::handles(p.pid)
+            && (p.pid == crate::catalog::hanbo::PID
+                || crate::catalog::speakers::v2::lighting(p.pid));
+        let inline_lighting_heading = section == "Lighting"
+            && ((g.name == "Smart Dimming"
+                && adaptive::panel(p.pid, g.name)
+                && g.fields
+                    .iter()
+                    .any(|f| f.label == "Enabled" && f.kind == "toggle"))
+                || (g.name == "Brightness"
+                    && crate::catalog::scenes::candidate(p.pid)
+                    && !power_sources::panel(p.pid, g.name)
+                    && !special_brightness
+                    && lighting::combined(g, has_zones)));
+        if !inline_lighting_heading {
+            heading(ui, title);
+        }
         if section == "OLED" && g.name == "OLED Language" && crate::catalog::oled::supported(p.pid)
         {
             self.oled_controls(ui, p.pid, true);
@@ -1081,8 +1189,33 @@ impl App {
                     .any(|(c, _, _)| matches!(c, crate::catalog::Control::Zone { .. })),
             )
         {
-            self.edit_quick_lighting(ui, p, g, form);
-            if let Some(group) = g.hardware {
+            if g.name == "Effects" {
+                let id = ui.id().with("lighting-effect-view");
+                let mut mode = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+                if let Some(next) = option_strip(ui, &["Quick Effects", "Advanced Effects"], mode) {
+                    mode = next;
+                    ui.data_mut(|d| d.insert_temp(id, mode));
+                }
+                if mode == 1 {
+                    caption(
+                        ui,
+                        "Create custom lighting effects and manage advanced RGB lighting across supported devices using UnSynapsed Studio.",
+                    );
+                    if primary(ui, "OPEN STUDIO", true) {
+                        self.open_studio(crate::studio::Output::Product(p.model));
+                    }
+                    return;
+                } else {
+                    caption(
+                        ui,
+                        "Quick effects can be saved to the device profile and applied to supported lighting zones.",
+                    );
+                    self.edit_quick_lighting(ui, p, g, form);
+                }
+            } else {
+                self.edit_quick_lighting(ui, p, g, form);
+            }
+            if let Some(group) = g.hardware.filter(|_| g.name != "Effects") {
                 ui.separator();
                 ui.collapsing("Individual zone controls", |ui| {
                     self.product_controls(ui, p.pid, Some((section, group)));
@@ -1110,6 +1243,15 @@ impl App {
             return;
         }
         if let Some(group) = g.hardware {
+            if group == "Polling Rate"
+                && (self.polling_profile_pending(p.pid) || self.hardware.reading == Some(p.pid))
+            {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    caption(ui, "Loading polling settings…");
+                });
+                return;
+            }
             self.product_controls(ui, p.pid, Some((section, group)));
             if group == "Home Screen Display" && crate::catalog::oled::supported(p.pid) {
                 self.oled_controls(ui, p.pid, false);
@@ -1117,9 +1259,13 @@ impl App {
             if group == "Polling Rate" {
                 self.catalog_switcher(ui, p, form);
             }
-            let values = form.model_values(section, g);
-            if !values.is_empty() {
-                ui.collapsing("Saved model preferences", |ui| {
+            let values = if group == "Polling Rate" {
+                Vec::new()
+            } else {
+                form.model_values(section, g)
+            };
+            if !values.is_empty() && !hardware::card_model_values(ui, values.clone()) {
+                ui.menu_button("Saved model preferences", |ui| {
                     caption(
                         ui,
                         "Shared across connections. Connection-specific settings take precedence.",
@@ -1224,14 +1370,26 @@ impl App {
         {
             self.offer_tutorial(guides::Topic::Dynamic, ui);
         }
-        if section == "Lighting"
+        let mut groups = groups(self, p, section);
+        let has_zones = self
+            .hardware
+            .readings
+            .iter()
+            .any(|(c, _, _)| matches!(c, crate::catalog::Control::Zone { .. }));
+        let studio_in_card = section == "Lighting"
             && crate::catalog::scenes::candidate(p.pid)
-            && command(ui, "Open Studio").clicked()
-        {
-            self.open_studio(crate::studio::Output::Product(p.model));
-            return;
-        }
-        let groups = groups(self, p, section);
+            && !crate::studio::quick::handles(p.pid)
+            && groups.iter().any(|g| {
+                g.name == "Effects"
+                    && !power_sources::panel(p.pid, g.name)
+                    && lighting::combined(g, has_zones)
+            });
+        let studio_action =
+            section == "Lighting" && crate::catalog::scenes::candidate(p.pid) && !studio_in_card;
+        let quick_lighting = crate::catalog::scenes::candidate(p.pid)
+            && section == "Lighting"
+            && p.pid != crate::catalog::hanbo::PID
+            && !crate::catalog::speakers::v2::lighting(p.pid);
         let live = groups
             .iter()
             .any(|g| g.hardware.is_some() || screens::handles(p.pid, g.name))
@@ -1276,91 +1434,15 @@ impl App {
                 let needs_read = live && self.hardware.readings.is_empty();
                 let review = section == "Customize" && crate::catalog::strips::spec(p.pid).is_some()
                     || section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty();
-                if preview || needs_read || tutorial || review || !live && has_local || !form.draft.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        if live {
-                            let online = self.hardware.connected.contains(&p.pid);
-                            if p.bluetooth && !online && !p.controls.is_empty() {
-                                self.bluetooth_scan_button(ui);
-                            }
-                            if needs_read
-                                && online
-                                && self.hardware.reading != Some(p.pid)
-                                && primary(ui, "Read controls", self.pending.is_none())
-                            {
-                                self.send(Job::Inspect(p.pid));
-                            }
-                            if tutorial && command(ui, "Dynamic sensitivity tutorial").clicked() {
-                                self.open_tutorial(guides::Topic::Dynamic);
-                            }
-                            if preview {
-                                caption(
-                                    ui,
-                                    "Preview · Changes stay in the local profile. Select its onboard slot to edit the device.",
-                                );
-                            } else if self.hardware.reading == Some(p.pid) {
-                                ui.spinner();
-                            } else if self.hardware.readings.is_empty() {
-                                caption(
-                                    ui,
-                                    if online {
-                                        "Read the device to check its current settings."
-                                    } else {
-                                        "Offline · Changes stay in this profile until you reconnect and review them."
-                                    },
-                                );
-                            } else {
-                                if section == "Customize" && crate::catalog::strips::spec(p.pid).is_some() {
-                                    caption(
-                                        ui,
-                                        "Layouts save locally. Review LED counts before writing them to the controller.",
-                                    );
-                                } else if section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty() {
-                                    caption(ui, "Changing the sampling rate requires confirmation.");
-                                }
-                            }
-                        }
-                        if has_local || !form.draft.is_empty() {
-                            if !form.draft.is_empty() && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
-                            {
-                                let fields = form.draft.keys().cloned().collect::<Vec<_>>();
-                                caption(ui, format!("{} unsaved in this profile", fields.len()));
-                                if command(ui, "Save local edits").clicked() {
-                                    let keep = form.draft.clone();
-                                    if self.save_completed_preferences(p, &mut form, &fields)
-                                        && crate::catalog::scenes::candidate(p.pid)
-                                    {
-                                        self.product.saved_lighting.include(&keep);
-                                    }
-                                }
-                                if command(ui, "Discard edits").clicked() {
-                                    form.draft.clear();
-                                }
-                            }
-                            if !live
-                                && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none())
-                            {
-                                caption(ui, "Edits save to this local profile only.");
-                            }
-                        }
-                    });
-                    ui.add_space(6.);
-                }
-                if !self.hardware.message.is_empty() {
-                    ui.label(&self.hardware.message);
-                    ui.add_space(6.);
-                }
                 #[cfg(target_os = "linux")]
                 if !preview && self.hardware.selected == Some(p.pid) && self.hardware.connected.contains(&p.pid) {
                     self.app_audio_card(ui, p, section, &form);
                 }
-                if crate::catalog::scenes::candidate(p.pid) && section == "Lighting"
-                    && p.pid != crate::catalog::hanbo::PID && !crate::catalog::speakers::v2::lighting(p.pid)
-                {
-                    self.quick_lighting_apply(ui, p.pid, &mut form);
-                    ui.add_space(12.);
-                }
-                if matches!(section, "Customize" | "Actuation")
+                let lighting_profile = if quick_lighting {
+                    self.prepare_quick_lighting(p.pid, &mut form)
+                } else { None };
+                let compact_keyboard = p.model == 0x02B3 && section == "Customize";
+                if !compact_keyboard && matches!(section, "Customize" | "Actuation")
                     && (section == "Customize"
                         || crate::game_keys::section(p) == Some(section)
                         || crate::game_keys::response::supported(p.pid))
@@ -1372,13 +1454,135 @@ impl App {
                     self.pod_modes(ui);
                 }
                 self.audio_default(ui, p, section);
-                self.shortcut_links(ui, p, section);
+                // The six-port USB controller owns its own three-column layout.
+                // Do not nest it in the generic 600-point single-group card.
+                if section == "Customize" && p.pid == crate::catalog::strips::USB
+                    && groups.iter().any(|g| g.name == "ARGB Port")
+                {
+                    ui.push_id((section, "ARGB Port"), |ui| {
+                        self.port_card(ui, p, &mut form);
+                    });
+                    groups.retain(|g| g.name != "ARGB Port");
+                }
                 if !groups.is_empty() {
                     self.render_columns(ui, p, section, &groups, &mut form, live);
                 }
-                if mapping && !self.playback.contains_key(&p.pid) {
+                if studio_in_card && section == "Lighting" {
+                    if let Some(group) = groups.iter().find(|g| g.name == "Effects").and_then(|g| g.hardware) {
+                        card(ui, |ui| {
+                            heading(ui, "Individual zone controls");
+                            ui.collapsing("Lighting zones", |ui| {
+                                self.product_controls(ui, p.pid, Some((section, group)));
+                            });
+                        });
+                    }
+                }
+                if !compact_keyboard && mapping && !self.playback.contains_key(&p.pid) {
                     self.special_inputs(ui, p);
                 }
+                let live_notice = live && (preview || needs_read || tutorial
+                    || self.hardware.reading == Some(p.pid)
+                    || p.bluetooth && !self.hardware.connected.contains(&p.pid) && !p.controls.is_empty());
+                let local_notice = !live && has_local
+                    && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none());
+                let draft_actions = !form.draft.is_empty()
+                    && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+                let general_controls = live_notice || live && review
+                    || local_notice || draft_actions;
+                let lighting_controls = quick_lighting && self.quick_lighting_controls_visible(p.pid, &form, lighting_profile);
+                let shortcuts = instructions::has_shortcut_links(p, section);
+                if compact_keyboard || general_controls || !self.hardware.message.is_empty() || studio_action || lighting_controls || shortcuts {
+                    card(ui, |ui| {
+                        heading(ui, "Device Controls");
+                        if general_controls {
+                            ui.horizontal_wrapped(|ui| {
+                                if live {
+                                    let online = self.hardware.connected.contains(&p.pid);
+                                    if p.bluetooth && !online && !p.controls.is_empty() {
+                                        self.bluetooth_scan_button(ui);
+                                    }
+                                    if needs_read
+                                        && online
+                                        && self.hardware.reading != Some(p.pid)
+                                        && primary(ui, "Read controls", self.pending.is_none())
+                                    {
+                                        self.send(Job::Inspect(p.pid));
+                                    }
+                                    if tutorial && command(ui, "Dynamic sensitivity tutorial").clicked() {
+                                        self.open_tutorial(guides::Topic::Dynamic);
+                                    }
+                                    if preview {
+                                        caption(
+                                            ui,
+                                            "Preview · Changes stay in the local profile. Select its onboard slot to edit the device.",
+                                        );
+                                    } else if self.hardware.reading == Some(p.pid) {
+                                        ui.spinner();
+                                    } else if self.hardware.readings.is_empty() {
+                                        caption(
+                                            ui,
+                                            if online {
+                                                "Read the device to check its current settings."
+                                            } else {
+                                                "Offline · Changes stay in this profile until you reconnect and review them."
+                                            },
+                                        );
+                                    } else {
+                                        if section == "Customize" && crate::catalog::strips::spec(p.pid).is_some() {
+                                            caption(
+                                                ui,
+                                                "Layouts save locally. Review LED counts before writing them to the controller.",
+                                            );
+                                        } else if section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty() {
+                                            caption(ui, "Changing the sampling rate requires confirmation.");
+                                        }
+                                    }
+                                }
+                                if has_local || !form.draft.is_empty() {
+                                    if !form.draft.is_empty() && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+                                    {
+                                        let fields = form.draft.keys().cloned().collect::<Vec<_>>();
+                                        caption(ui, format!("{} unsaved in this profile", fields.len()));
+                                        if command(ui, "Save local edits").clicked() {
+                                            let keep = form.draft.clone();
+                                            if self.save_completed_preferences(p, &mut form, &fields)
+                                                && crate::catalog::scenes::candidate(p.pid)
+                                            {
+                                                self.product.saved_lighting.include(&keep);
+                                            }
+                                        }
+                                        if command(ui, "Discard edits").clicked() {
+                                            form.draft.clear();
+                                        }
+                                    }
+                                    if !live
+                                        && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none())
+                                    {
+                                        caption(ui, "Edits save to this local profile only.");
+                                    }
+                                }
+                            });
+                            ui.add_space(6.);
+                        }
+                        if !self.hardware.message.is_empty() {
+                            ui.label(&self.hardware.message);
+                            ui.add_space(6.);
+                        }
+                        if studio_action && command(ui, "Open Studio").clicked() {
+                            self.open_studio(crate::studio::Output::Product(p.model));
+                        }
+                        if lighting_controls {
+                            self.quick_lighting_apply(ui, p.pid, &mut form, lighting_profile);
+                        }
+                        if shortcuts { self.shortcut_links(ui, p, section); }
+                        if compact_keyboard {
+                            ui.separator();
+                            self.key_session_card(ui, p);
+                            if mapping { self.special_inputs(ui, p); }
+                        }
+                    });
+                }
+
             });
         });
         if !form.draft.is_empty() {
@@ -1391,6 +1595,96 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_polling_uses_the_existing_card_on_new_connections() {
+        let app = App::workspace(&Context::default());
+        for pid in [0x62, 0x6e, 0x94, 0x99, 0x2b3, 0x2b4, 0x2eb] {
+            let p = &PRODUCTS[&pid];
+            assert!(p.switching());
+            let tab = p.polling_tab().unwrap();
+            let cards = groups(&app, p, tab);
+            assert_eq!(
+                cards
+                    .iter()
+                    .filter(|g| g.hardware == Some("Polling Rate"))
+                    .count(),
+                1,
+                "{pid:04x}: {tab}"
+            );
+        }
+        // Controller connections use the same card, but keep their own
+        // advertised rate lists (including lists without a 500 Hz option).
+        let gamepads: &[(u16, &[u16])] = &[
+            (0xa45, &[250, 1000]),
+            (0xa4c, &[250, 1000]),
+            (0x1013, &[250, 1000]),
+            (0x1025, &[250, 500, 1000, 2000]),
+            (0x1027, &[250, 500]),
+            (0x1030, &[250, 500, 1000, 2000]),
+            (0x1032, &[250, 500]),
+        ];
+        for &(pid, rates) in gamepads {
+            let p = &PRODUCTS[&pid];
+            assert!(p.software_switching(), "{pid:04x}");
+            assert!(!p.native_switching(), "{pid:04x}");
+            let c = p
+                .controls
+                .iter()
+                .find(|c| c.switchable_polling(pid))
+                .unwrap();
+            assert_eq!(c.rates_for(pid), rates, "{pid:04x}");
+            let cards = groups(&app, p, p.polling_tab().unwrap());
+            assert_eq!(
+                cards
+                    .iter()
+                    .filter(|g| g.hardware == Some("Polling Rate"))
+                    .count(),
+                1,
+                "{pid:04x}"
+            );
+        }
+        assert!(app.pending.is_none());
+        assert!(app.confirmation.is_none());
+    }
+
+    #[test]
+    fn smart_polling_toggle_requires_distinct_rates_and_a_live_profile() {
+        let pid = 0xcd;
+        for (desktop, fullscreen, preview) in [
+            (None, Some(4000), false),
+            (Some(1000), None, false),
+            (Some(1000), Some(1000), false),
+            (Some(1000), Some(4000), true),
+        ] {
+            assert!(switcher_rule(pid, desktop, fullscreen, preview).is_none());
+        }
+        let rule = switcher_rule(pid, Some(1000), Some(4000), false).unwrap();
+        assert_eq!((rule.pid, rule.desktop, rule.fullscreen), (pid, 1000, 4000));
+    }
+
+    #[test]
+    fn basilisk_wheel_pairing_is_present_only_on_supported_connections() {
+        let ctx = Context::default();
+        let app = App::workspace(&ctx);
+        for pid in [0xcc, 0xcd, 0xd6, 0xd7, 0xb00a, 0xb00b] {
+            let p = &PRODUCTS[&pid];
+            let cards = groups(&app, p, "Customize");
+            assert_eq!(
+                cards.iter().filter(|g| g.name == layout::PAIRING).count(),
+                1
+            );
+            assert!(cards.iter().any(|g| g.hardware == Some("Scroll Wheel")));
+        }
+        for pid in [0xce, 0xd8, 0xb00c, 203] {
+            assert!(
+                !groups(&app, &PRODUCTS[&pid], "Customize")
+                    .iter()
+                    .any(|g| g.name == layout::PAIRING)
+            );
+        }
+        assert!(app.pending.is_none());
+    }
 
     #[test]
     fn rgb_krakens_have_one_effects_card_and_old_profile_colors_are_previewable() {
@@ -1531,6 +1825,7 @@ mod tests {
                         card.hardware.is_some()
                             || !card.fields.is_empty()
                             || layout::has_pane(p.model, section, card.name)
+                            || (card.name == layout::PAIRING && layout::wheel_pairing(p, section))
                             || (section == "Performance"
                                 && card.name == "Sensitivity Matcher"
                                 && (p.controls.iter().any(|c| matches!(

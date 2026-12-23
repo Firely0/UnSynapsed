@@ -34,6 +34,7 @@ mod notifications;
 mod onboard;
 mod photos;
 mod plates;
+mod polling_edit;
 mod ports;
 mod preset;
 pub(crate) mod product_page;
@@ -142,6 +143,7 @@ pub struct App {
     wake: crate::wake::Wake,
     worker: Worker,
     writes: automatic::Writes,
+    polling_edits: polling_edit::Queue,
     switching: switching::State,
     resume: resume::State,
     studio: studio::State,
@@ -253,6 +255,7 @@ impl App {
             worker: Worker::start(wake.clone()),
             wake,
             writes: Default::default(),
+            polling_edits: Default::default(),
             switching: Default::default(),
             resume: Default::default(),
             studio: Default::default(),
@@ -472,6 +475,7 @@ impl App {
                 | Job::StoreButton(_)
                 | Job::LiveButtons(_)
                 | Job::Polling(_)
+                | Job::ReviseRate(..)
                 | Job::StopRate(..)
                 | Job::Wheel(..)
         );
@@ -747,6 +751,7 @@ impl App {
             self.wheel_monitor = None;
             self.product.wheel_stopped();
         }
+        self.cancel_rate_edit(pid);
         self.hardware.polling.remove(&pid);
         let confirmed = match self.confirmation.as_ref() {
             Some(Job::Change(c)) => Some(c.pid),
@@ -801,6 +806,7 @@ impl App {
                 None
             };
             event.finish(&mut self.scan);
+            self.finish_rate_edit(completed, &event.reply);
             match event.reply {
                 #[cfg(windows)]
                 Reply::InputSupport(pid, report) => {
@@ -1026,12 +1032,13 @@ impl App {
                     self.msg = msg;
                 }
                 Reply::Polling(pid, rules, status) => {
+                    self.update_polling_rows(pid, &rules, &status);
                     if rules.is_empty() {
                         self.hardware.polling.remove(&pid);
                     } else {
                         self.hardware.polling.insert(pid, rules);
                     }
-                    if self.hardware.selected == Some(pid) && !status.is_empty() {
+                    if self.hardware.selected == Some(pid) && (completed || !status.is_empty()) {
                         self.hardware.message = status;
                     }
                 }
@@ -1062,6 +1069,9 @@ impl App {
                             && (!self.hardware.connected.contains(pid)
                                 || result.as_ref().is_ok_and(|r| {
                                     r.radios.get(pid) != self.hardware.radios.get(pid)
+                                        || r.shared_dock != self.hardware.shared_dock
+                                            && (*pid == crate::model::DOCK
+                                                || r.radios.get(pid) == Some(&crate::model::DOCK))
                                 }))
                     });
                     self.hardware.refresh(result, detect);
@@ -1256,7 +1266,7 @@ impl App {
                     self.catalog_slot(pid, slot, key);
                     if changed {
                         self.remember_physical(pid);
-                        self.reconnect.selected(pid);
+                        self.polling_profile_selected(pid);
                     }
                 }
                 Reply::UsbMode(pid, mode) => {
@@ -2426,36 +2436,70 @@ impl eframe::App for App {
                 }
                 _ => None,
             };
-            Modal::new(Id::new("confirm")).show(root.ctx(), |ui| {
-                ui.set_max_width(370.);
-                heading(ui, "Confirm hardware change");
-                ScrollArea::vertical().max_height(310.).show(ui, |ui| {
-                    ui.label(message);
-                    if let Some(enabled)=&mut use_one_line {
-                        ui.separator();
-                        ui.checkbox(enabled,"Enable high-resolution scrolling for this session");
-                        caption(ui,"Temporarily sets Windows wheel scrolling to one line for ALL mice while a listed application is active. UnSynapsed restores the previous value on switching away or exiting, or on the next launch after a crash, unless changed elsewhere.");
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if command(ui, "Cancel").clicked() {
-                        result = Some(false)
-                    }
-                    if primary(
-                        ui,
-                        "Confirm",
-                        if let Job::StoreButton(plan) = job {
+            let id = Id::new("confirm");
+            Modal::new(id)
+                .area(Modal::default_area(id).anchor(Align2::CENTER_CENTER, Vec2::ZERO))
+                .backdrop_color(Color32::from_black_alpha(126))
+                .show(root.ctx(), |ui| {
+                    ui.set_width(390.);
+                    ui.set_max_width(390.);
+                    heading(ui, if matches!(job, Job::Polling(_)) {
+                        "Confirm Smart Polling"
+                    } else {
+                        "Confirm hardware change"
+                    });
+                    ScrollArea::vertical().max_height(310.).show(ui, |ui| {
+                        if let Job::Polling(rule) = job {
+                            caption(ui, crate::catalog::PRODUCTS[&rule.pid].name);
+                            ui.add_space(10.);
+                            ui.columns(3, |cols| {
+                                cols[0].vertical_centered(|ui| {
+                                    caption(ui, "Desktop");
+                                    ui.label(RichText::new(format!("{} Hz", rule.desktop)).size(22.));
+                                });
+                                cols[1].vertical_centered(|ui| {
+                                    ui.add_space(18.);
+                                    ui.label(RichText::new("→").size(22.).color(GREEN));
+                                });
+                                cols[2].vertical_centered(|ui| {
+                                    caption(ui, "Full-screen");
+                                    ui.label(RichText::new(format!("{} Hz", rule.fullscreen)).size(22.).color(GREEN));
+                                });
+                            });
+                            ui.add_space(8.);
+                            ui.label("Automatically switch polling rates while UnSynapsed is running.");
+                            if crate::catalog::PRODUCTS[&rule.pid].software_switching() {
+                                caption(ui, "Software-based Smart Polling is provided by UnSynapsed. Compatibility varies by device and connection.");
+                            }
+                            caption(ui, "This rule follows the current profile. Stop it on this profile before disconnecting or changing physical slots to restore the desktop rate.");
+                            caption(ui, "A change may persist after disconnection, a physical slot change or an error.");
+                        } else {
+                            ui.label(message);
+                        }
+                        if let Some(enabled) = &mut use_one_line {
+                            ui.separator();
+                            ui.checkbox(enabled, "Enable high-resolution scrolling for this session");
+                            caption(ui, "Temporarily sets Windows wheel scrolling to one line for ALL mice while a listed application is active. UnSynapsed restores the previous value on switching away or exiting, or on the next launch after a crash, unless changed elsewhere.");
+                        }
+                    });
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(6.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary(ui, "Confirm", if let Job::StoreButton(plan) = job {
                             self.current_button_store(plan)
                         } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {
                             self.ready()
-                        },
-                    ) {
-                        result = Some(true)
-                    }
+                        }) {
+                            result = Some(true);
+                        }
+                        if ui.add(Button::new("Cancel").min_size(vec2(100., 32.))).clicked() {
+                            result = Some(false);
+                        }
+                    });
                 });
-            });
             if let (Some(value), Some(Job::Wheel(_, Some(change)))) =
                 (use_one_line, &mut self.confirmation)
             {

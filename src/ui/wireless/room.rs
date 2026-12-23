@@ -342,18 +342,152 @@ impl App {
 
 impl App {
     pub(in crate::ui) fn dock_pairing_page(&mut self, ui: &mut Ui, p: &crate::catalog::Product) {
-        let (photo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 275.), Sense::hover());
-        if !self.photos.draw(ui, p.model, photo.shrink(10.)) {
-            self.artwork
-                .device_symbol(ui, p.family, photo.center(), 60.);
+        self.dock_wireless_card(ui, p.pid, Some(p));
+    }
+
+    pub(in crate::ui) fn dock_wireless_card(
+        &mut self,
+        ui: &mut Ui,
+        receiver: u16,
+        _product: Option<&crate::catalog::Product>,
+    ) {
+        let width = ui.available_width();
+        let (photo, _) = ui.allocate_exact_size(vec2(width, 275.), Sense::hover());
+        let center = photo.center();
+        for y in 1..12 {
+            for x in 1..(width / 22.) as usize {
+                let dot = photo.min + vec2(x as f32 * 22., y as f32 * 22.);
+                let opacity = (1. - ((dot.x - center.x) / (width / 2.).max(1.)).powi(2)).max(0.);
+                ui.painter().circle_filled(
+                    dot,
+                    0.95,
+                    Color32::from_gray(37 + (opacity * 24.) as u8),
+                );
+            }
         }
-        card(ui, |ui| {
-            heading(ui, "HyperPolling Wireless");
-            ui.horizontal_wrapped(|ui| {
-                if ui.link("Open Pairing Utility").clicked() {
-                    self.pair.receiver_for(p.pid);
-                }
+        let bounds = Rect::from_center_size(center, vec2(190., 220.));
+        if !self.photos.draw(ui, crate::pairing::DOCK_PRO, bounds) {
+            self.artwork.draw(ui, "dock", bounds);
+        }
+        // Dedicated routes are intentionally excluded from the generic radio map.
+        let dedicated = crate::model::ROUTES.iter().find(|r| {
+            r.pid == receiver && r.paired().is_some() && self.hardware.paired_routes.contains(&r.id)
+        });
+        let mut mice: Vec<u16> = self
+            .hardware
+            .radios
+            .iter()
+            .filter_map(|(&pid, &rx)| {
+                (rx == receiver && MICE.iter().any(|m| m.0 == pid)).then_some(pid)
+            })
+            .collect();
+        if let Some(pid) = dedicated.and_then(|r| r.paired()) {
+            if !mice.contains(&pid) {
+                mice.push(pid);
+            }
+        }
+        let connected = self.hardware.connected.contains(&receiver);
+        let enabled = self.pending.is_none() && !self.pair.busy();
+        let card_width = width.min(600.);
+        let mut inspect = false;
+        let mut utility = false;
+        let mut settings = false;
+        let mut performance = false;
+        let mut open_mouse = None;
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui_with_layout(vec2(card_width, 0.), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(card_width);
+                card(ui, |ui| {
+                    let at = ui.max_rect().right_top() + vec2(-2., 0.);
+                    help(ui, at, "Manage the receiver connection. Polling rate is configured on the mouse's Performance page.");
+                    heading(ui, "HyperPolling Wireless");
+                    let paired = !mice.is_empty() && (connected || dedicated.is_some());
+                    let v2 = receiver == DOCK;
+                    let actions = |ui: &mut Ui, inspect: &mut bool, utility: &mut bool, check: &mut bool| {
+                        if paired {
+                            *inspect |= ui.add_enabled_ui(enabled, |ui| command(ui, "UNPAIR").clicked()).inner;
+                            ui.add_space(4.);
+                        }
+                        *check |= ui.add_enabled_ui(enabled, |ui| ui.add(Label::new(RichText::new("Check connection").underline()).sense(Sense::click())).clicked()).inner;
+                        *utility |= ui.add_enabled_ui(enabled, |ui| ui.add(Label::new(RichText::new("Open Pairing Utility").underline()).sense(Sense::click())).clicked()).inner;
+                    };
+                    let mut check = false;
+                    let mut details = |ui: &mut Ui| {
+                        if paired {
+                            for &pid in &mice {
+                                let name = format!("Razer {}", radio_name(pid));
+                                if crate::catalog::PRODUCTS.get(&pid).is_some_and(|p| p.variant != "Shared") {
+                                    if ui.add(Label::new(RichText::new(name).underline()).sense(Sense::click()))
+                                        .on_hover_text("Open device settings").clicked()
+                                    {
+                                        open_mouse = Some(pid);
+                                    }
+                                } else {
+                                    ui.label(name);
+                                }
+                            }
+                            caption(ui, "Configure Polling Rate on the Performance settings of this device.");
+                            if v2 && self.online && self.pid == receiver {
+                                performance |= ui.add(Label::new(RichText::new("Configure Polling Rate").underline()).sense(Sense::click())).clicked();
+                            }
+                        } else {
+                            ui.label(if v2 || connected { "No paired mouse detected." } else { "Receiver offline" });
+                        }
+                        if v2 {
+                            settings |= ui.add(Label::new(RichText::new("Connection settings").underline()).sense(Sense::click())).clicked();
+                        }
+                    };
+                    ui.horizontal_top(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
+                        self.artwork.symbol(ui, "pair", icon.center(), 40.);
+                        let available = ui.available_width();
+                        if available >= 390. {
+                            let right = 160.;
+                            ui.allocate_ui_with_layout(vec2((available - right - 12.).max(0.), 0.), Layout::top_down(Align::Min), |ui| {
+                                ui.set_width((available - right - 12.).max(0.));
+                                details(ui);
+                            });
+                            ui.vertical(|ui| {
+                                actions(ui, &mut inspect, &mut utility, &mut check);
+                            });
+                        } else {
+                            ui.vertical(|ui| {
+                                details(ui);
+                                actions(ui, &mut inspect, &mut utility, &mut check);
+                            });
+                        }
+                    });
+                    if check {
+                        if v2 {
+                            self.discover();
+                            if !self.online || self.pid != DOCK || !self.hardware.paired_routes.contains(&self.pid) {
+                                self.send(Job::Open(DOCK));
+                            }
+                        } else {
+                            self.discover();
+                        }
+                    }
+                });
             });
         });
+        if inspect || utility {
+            self.pair.receiver_for(receiver);
+            if inspect && connected {
+                self.pair.checking = true;
+                self.send(Job::InspectDock(receiver));
+                if self.pending.is_none() {
+                    self.pair.checking = false;
+                    self.pair.message = self.msg.clone();
+                }
+            } else if inspect {
+                self.discover();
+            }
+        } else if settings {
+            self.go(Screen::General);
+        } else if performance {
+            self.go(Screen::Performance);
+        } else if let Some(pid) = open_mouse {
+            self.open_product(pid);
+        }
     }
 }

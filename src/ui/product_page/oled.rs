@@ -230,18 +230,38 @@ impl Editor {
             return primary(ui, "Read language", ready).then(|| Request::read(self.pid, None));
         };
         let mut job = None;
+        ui.label("Select a language");
+        let id = ui.id().with(("oled-language-draft", self.pid, v.language));
+        let mut selected = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(v.language);
         ui.horizontal_wrapped(|ui| {
-            for (i, name) in LANGUAGES.iter().enumerate() {
-                let n = i as u8;
-                if ui
-                    .add_enabled(ready, Button::selectable(v.language == n, *name))
-                    .clicked()
-                    && n != v.language
-                {
-                    job = Some(Request::change(v.clone(), Edit::Language(n)));
-                }
+            ui.add_enabled_ui(ready, |ui| {
+                ComboBox::from_id_salt(id)
+                    .width(210.)
+                    .selected_text(
+                        LANGUAGES
+                            .get(selected as usize)
+                            .copied()
+                            .unwrap_or("Select..."),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, name) in LANGUAGES.iter().enumerate() {
+                            ui.selectable_value(&mut selected, i as u8, *name);
+                        }
+                    });
+            });
+            if primary(
+                ui,
+                "APPLY",
+                ready && selected != v.language && (selected as usize) < LANGUAGES.len(),
+            ) {
+                job = Some(Request::change(v.clone(), Edit::Language(selected)));
             }
         });
+        ui.data_mut(|d| d.insert_temp(id, selected));
+        caption(
+            ui,
+            "Keep the device connected and UnSynapsed running while the language updates.",
+        );
         if v.language > 1 {
             caption(
                 ui,

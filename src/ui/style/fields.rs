@@ -106,6 +106,56 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
     unit: &str,
     enabled: bool,
 ) -> bool {
+    placed_labels(ui, r, id, value, bounds, step, (unit, None), enabled)
+}
+
+/// Five discrete wheel steps, with keyboard and pointer access.
+pub(in crate::ui) fn wheel_amount(ui: &mut Ui, level: &mut u8) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.), 42.), Sense::hover());
+    let mut fraction = ((*level).clamp(1, 5) as f32 - 1.) / 4.;
+    let active = ui.is_enabled();
+    let changed = rail(
+        ui,
+        Rect::from_min_size(r.min, vec2(r.width(), 20.)),
+        "wheel-force",
+        &mut fraction,
+        4.,
+        active,
+    );
+    for (x, align, label) in [
+        (r.left(), Align2::LEFT_CENTER, "LOW"),
+        (r.center().x, Align2::CENTER_CENTER, "MEDIUM"),
+        (r.right(), Align2::RIGHT_CENTER, "HIGH"),
+    ] {
+        text(
+            ui,
+            pos2(x, r.top() + 31.),
+            align,
+            label,
+            12.,
+            if active { INK } else { EDGE },
+        );
+    }
+    if changed {
+        *level = (fraction * 4.).round() as u8 + 1;
+    }
+    changed
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared positioned slider and scale labels."
+)]
+fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
+    ui: &mut Ui,
+    r: Rect,
+    id: &str,
+    value: &mut T,
+    bounds: std::ops::RangeInclusive<T>,
+    step: i32,
+    (unit, labels): (&str, Option<[&str; 3]>),
+    enabled: bool,
+) -> bool {
     let (lo, hi) = ((*bounds.start()).into(), (*bounds.end()).into());
     if hi <= lo || step <= 0 || r.width() <= 16. {
         return false;
@@ -142,18 +192,29 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
         n = next;
         changed = true;
     }
-    for (x, a, n) in [
-        (r.left(), Align2::LEFT_CENTER, lo),
-        (r.right(), Align2::RIGHT_CENTER, hi),
-    ] {
-        text(
-            ui,
-            pos2(x, r.top() + 57.),
-            a,
-            format!("{n}{unit}"),
-            14.,
-            if active { INK } else { EDGE },
-        );
+    let ink = if active { INK } else { EDGE };
+    if let Some([low, medium, high]) = labels {
+        for (x, align, label) in [
+            (r.left(), Align2::LEFT_CENTER, low),
+            (r.center().x, Align2::CENTER_CENTER, medium),
+            (r.right(), Align2::RIGHT_CENTER, high),
+        ] {
+            text(ui, pos2(x, r.top() + 57.), align, label, 12., ink);
+        }
+    } else {
+        for (x, a, n) in [
+            (r.left(), Align2::LEFT_CENTER, lo),
+            (r.right(), Align2::RIGHT_CENTER, hi),
+        ] {
+            text(
+                ui,
+                pos2(x, r.top() + 57.),
+                a,
+                format!("{n}{unit}"),
+                14.,
+                ink,
+            );
+        }
     }
     if changed && let Ok(next) = T::try_from(snap(n, lo, hi, step)) {
         *value = next;

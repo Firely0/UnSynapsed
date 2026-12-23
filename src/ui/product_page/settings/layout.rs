@@ -84,7 +84,35 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
     INDEX.get(&p.pid).is_some_and(|s| s.contains(query))
 }
 
+pub(super) const PAIRING: &str = "HyperSpeed Multi-Device Pairing";
+
+// A reference layout alone isn't evidence of pairing support. Require a
+// registered mouse radio and at least one compatible receiver in the utility.
+pub(super) fn wheel_pairing(p: &Product, section: &str) -> bool {
+    section == "Customize"
+        && plan(p.model, section).is_some_and(|layout| layout.names().any(|name| name == PAIRING))
+        && p.controls
+            .iter()
+            .any(|c| hardware::control_group(*c) == "Scroll Wheel")
+        && crate::pairing::MICE.iter().any(|&(radio, _)| {
+            PRODUCTS
+                .get(&radio)
+                .is_some_and(|device| device.model == p.model)
+                && crate::pairing::RECEIVERS
+                    .iter()
+                    .any(|&(receiver, _)| crate::pairing::supports(receiver, radio))
+        })
+}
+
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
+    if wheel_pairing(p, section) && !groups.iter().any(|g| g.name == PAIRING) {
+        groups.push(Group {
+            name: PAIRING,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+    }
     for name in extras(p.model, section) {
         if groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
             continue;
@@ -152,8 +180,71 @@ impl App {
         let only_link =
             has && g.fields.is_empty() && g.hardware.is_none() && !screens::handles(p.pid, g.name);
         let inset = ((ui.available_width() - 430.) / 4.).clamp(18., 40.) as i8;
-        let padding = Margin::symmetric(inset, 30);
-        Frame::new()
+        let compact_power =
+            section == "Power" && matches!(g.name, "Wireless Power Saving" | "Low Power Mode");
+        let padding = Margin::symmetric(
+            inset,
+            if compact_power || section == "OLED" || g.name == "Scroll Wheel" {
+                24
+            } else {
+                30
+            },
+        );
+        let tip = match (section, g.name) {
+            ("Power", "Wireless Power Saving") => {
+                Some("Set the idle timeout before the device enters sleep mode.")
+            }
+            ("Power", "Low Power Mode") => Some("Set the battery threshold for low power mode."),
+            ("Calibration", "Smart Tracking") => {
+                Some("Adjust tracking distance and saved model preferences.")
+            }
+            ("Customize", "Scroll Wheel") => {
+                Some("Adjust scrolling mode, Smart-Reel and scroll acceleration.")
+            }
+            ("Customize", PAIRING) => Some("Open the pairing utility for compatible devices."),
+            ("Performance", "Sensitivity") if p.family == "Mouse" => Some(
+                "DPI controls pointer sensitivity. Select a stage number to activate it; hover a row for axis options when supported.",
+            ),
+            ("Performance", "Polling Rate") if p.family == "Mouse" => Some(
+                "Choose a polling rate supported by this connection. Starting automatic switching requires confirmation.",
+            ),
+            ("Performance", "Mouse Properties") => {
+                Some("Opens the native operating system mouse settings.")
+            }
+            ("Performance", "Sensitivity Matcher") => {
+                Some("Calibrate against another mouse or apply a saved calibration.")
+            }
+            ("Lighting", "Brightness") => {
+                Some("Adjust the lighting brightness for supported zones.")
+            }
+            ("Lighting", "Effects") => {
+                Some("Choose a quick effect or edit individual lighting zones.")
+            }
+            ("Lighting", "Switch Off Lighting") => {
+                Some("Configure lighting rules for display power and inactivity.")
+            }
+            ("Lighting", "Smart Dimming") => {
+                Some("Reduce lighting during wireless mouse movement.")
+            }
+            ("OLED", "Home Screen Display") => {
+                Some("Choose the home screen shown after inactivity.")
+            }
+            ("OLED", "OLED Brightness") => Some("Adjust brightness for the entire OLED display."),
+            ("OLED", "OLED Language") => Some("Read or change the display menu language."),
+            ("OLED", "Time to Home Screen") => {
+                Some("Choose the delay before the home screen appears.")
+            }
+            ("OLED", "Dim OLED Display") => Some("Choose when the display dims."),
+            ("OLED", "Screen Saver" | "Screen Timeout Options") => {
+                Some("Choose the screensaver shown after dimming.")
+            }
+            _ => None,
+        };
+        let card_id = ui.id().with((p.pid, section, g.name, "profile-card"));
+        if tip.is_some() {
+            hardware::begin_card_profiles(ui, card_id);
+        }
+        let rendered = Frame::new()
             .fill(PANEL)
             .corner_radius(5)
             .inner_margin(padding)
@@ -184,6 +275,14 @@ impl App {
                     self.preferences_links(ui, g.name);
                 }
             });
+        if let Some(tip) = tip {
+            hardware::end_card_profiles(
+                ui,
+                card_id,
+                rendered.response.rect.right_top() + vec2(-17., 17.),
+                tip,
+            );
+        }
         ui.add_space((20. - ui.spacing().item_spacing.y).max(0.));
     }
     pub(super) fn render_columns(

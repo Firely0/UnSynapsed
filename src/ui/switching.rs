@@ -493,7 +493,7 @@ impl App {
             self.product.selected_catalog_profile();
         }
         if !edit_locally {
-            self.reconnect.selected(p.pid);
+            self.polling_profile_selected(p.pid);
         }
         true
     }
@@ -735,7 +735,7 @@ impl App {
                     self.product.selected_catalog_profile();
                 }
                 self.catalog_slot(s.pid, inv.active, inv.key(inv.active).ok());
-                self.reconnect.selected(s.pid);
+                self.polling_profile_selected(s.pid);
                 self.hardware.queue_read(s.pid);
             }
         }

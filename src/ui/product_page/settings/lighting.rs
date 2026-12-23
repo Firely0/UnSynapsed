@@ -186,6 +186,7 @@ impl Form {
     }
     fn level_fields(&mut self, ui: &mut Ui) {
         if !self.mixed_levels.is_empty() {
+            heading(ui, "Brightness");
             caption(
                 ui,
                 "Brightness differs by zone. Choose a level for all zones or edit them individually.",
@@ -208,7 +209,13 @@ impl Form {
             _ => None,
         };
         let mut value = stored.unwrap_or(33);
-        let toggled = field_switch(ui, &mut enabled, "Enabled").changed();
+        let toggled = ui
+            .horizontal(|ui| {
+                ui.label(RichText::new("BRIGHTNESS").size(15.).color(GREEN));
+                field_switch(ui, &mut enabled, "").changed()
+            })
+            .inner;
+        ui.add_space(6.);
         if toggled && enabled && value == 0 {
             value = 33;
         }
@@ -359,6 +366,9 @@ impl App {
         }
         let together = form.linked(p.model, level);
         if !together && can_write {
+            if level {
+                heading(ui, "Brightness");
+            }
             caption(
                 ui,
                 "Use the individual controls below, or link them to make one change across all zones.",
@@ -477,7 +487,92 @@ impl App {
             Err(e) => self.hardware.message = e.to_string(),
         }
     }
-    pub(super) fn quick_lighting_apply(&mut self, ui: &mut Ui, pid: u16, form: &mut Form) {
+    // Hydrate the main cards before drawing them, even though the profile
+    // actions now live below the main card grid.
+    pub(super) fn prepare_quick_lighting(
+        &mut self,
+        pid: u16,
+        form: &mut Form,
+    ) -> Option<SavedLighting> {
+        let actual = self.live_rows(pid);
+        let live = Live::read(pid, &actual)?;
+        let product = PRODUCTS.get(&pid)?;
+        if self.catalog_preview(pid) {
+            return None;
+        }
+        let levels = form.linked(product.model, true);
+        let effects = !crate::studio::quick::handles(pid) && form.linked(product.model, false);
+        let mut available = SavedLighting::default();
+        available.include(&form.saved);
+        available.brightness &= levels;
+        available.effects &= effects;
+        let mut edited = SavedLighting::default();
+        edited.include(&form.draft);
+        let source = &mut self.product.saved_lighting;
+        source.brightness &= available.brightness;
+        source.effects &= available.effects;
+        form.show_device(
+            &live,
+            SavedLighting {
+                brightness: source.brightness || !levels,
+                effects: source.effects || !effects,
+            },
+        );
+        (available.any() && !edited.any()).then_some(available)
+    }
+
+    pub(super) fn quick_lighting_controls_visible(
+        &self,
+        pid: u16,
+        form: &Form,
+        available: Option<SavedLighting>,
+    ) -> bool {
+        let actual = self.live_rows(pid);
+        let live = Live::read(pid, &actual);
+        if live.is_none() {
+            return true;
+        }
+        if self.catalog_preview(pid) {
+            return false;
+        }
+        if self.static_color_request(pid).is_some() {
+            return true;
+        }
+        if available.is_some()
+            || actual
+                .iter()
+                .any(|(c, _)| matches!(c, Control::Zone { .. } | Control::Effect { .. }))
+        {
+            return true;
+        }
+        let Some(product) = PRODUCTS.get(&pid) else {
+            return false;
+        };
+        let level = live
+            .as_ref()
+            .filter(|_| form.linked(product.model, true))
+            .and_then(|v| v.changed_level(form.live_level()));
+        let effect = if !crate::studio::quick::handles(pid) && form.linked(product.model, false) {
+            form.preset()
+        } else {
+            Ok(None)
+        };
+        let frame = matches!(effect, Ok(Some(Value::Effect(1, _))))
+            && static_frame::available(pid, &actual);
+        let effect =
+            effect.map(|e| e.filter(|&v| frame || live.as_ref().and_then(|l| l.effect) != Some(v)));
+        self.pending.is_none()
+            && self.confirmation.is_none()
+            && (level.is_some() || !matches!(effect, Ok(None)))
+    }
+
+    pub(super) fn quick_lighting_apply(
+        &mut self,
+        ui: &mut Ui,
+        pid: u16,
+        form: &mut Form,
+        available: Option<SavedLighting>,
+    ) {
         let actual = self.live_rows(pid);
         let live = Live::read(pid, &actual);
         let Some(product) = PRODUCTS.get(&pid) else {
@@ -486,40 +581,28 @@ impl App {
         let levels = form.linked(product.model, true);
         let linked_effects =
             !crate::studio::quick::handles(pid) && form.linked(product.model, false);
-        if let Some(live) = &live {
-            if self.catalog_preview(pid) {
-                return;
-            }
-            let mut available = SavedLighting::default();
-            available.include(&form.saved);
-            available.brightness &= levels;
-            available.effects &= linked_effects;
-            let mut edited = SavedLighting::default();
-            edited.include(&form.draft);
+        if live.is_some() && self.catalog_preview(pid) {
+            return;
+        }
+        if let Some(available) = available {
             let source = &mut self.product.saved_lighting;
-            source.brightness &= available.brightness;
-            source.effects &= available.effects;
-            if available.any() && !edited.any() {
-                let label = if source.any() {
-                    "Use device lighting"
+            let label = if source.any() {
+                "Use device lighting"
+            } else {
+                "Load saved lighting"
+            };
+            let mut clicked = false;
+            ui.menu_button("Lighting profile", |ui| {
+                clicked = command(ui, label).clicked();
+            });
+            if clicked {
+                *source = if source.any() {
+                    SavedLighting::default()
                 } else {
-                    "Load saved lighting"
+                    available
                 };
-                if command(ui, label).clicked() {
-                    *source = if source.any() {
-                        SavedLighting::default()
-                    } else {
-                        available
-                    };
-                }
+                ui.ctx().request_repaint();
             }
-            form.show_device(
-                live,
-                SavedLighting {
-                    brightness: source.brightness || !levels,
-                    effects: source.effects || !linked_effects,
-                },
-            );
         }
         let level = live
             .as_ref()
@@ -632,7 +715,13 @@ impl App {
                 "Read lighting controls to check which zones can follow this profile.",
             );
         } else {
-            caption(ui, status.join("     "));
+            if !status.is_empty() {
+                ui.menu_button("Live lighting details", |ui| {
+                    for line in &status {
+                        caption(ui, line.clone());
+                    }
+                });
+            }
         }
     }
 }
@@ -708,7 +797,8 @@ mod tests {
                 ..Default::default()
             };
             let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-                app.quick_lighting_apply(ui, pid, &mut form);
+                let available = app.prepare_quick_lighting(pid, &mut form);
+                app.quick_lighting_apply(ui, pid, &mut form, available);
             });
             let has = |text: &str| {
                 frame

@@ -115,6 +115,7 @@ impl App {
         self.poll_switches(ctx);
         self.poll_mouse_settings(ctx);
         self.poll_restores(ctx);
+        self.flush_polling_edits(ctx);
         self.poll_controls(ctx);
         self.poll_panels(ctx);
         self.poll_playback(ctx);

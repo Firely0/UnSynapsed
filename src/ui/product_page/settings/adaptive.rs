@@ -109,9 +109,25 @@ impl App {
                         let value = form
                             .get(&k)
                             .or_else(|| (field.label == "Dimming").then_some(&default));
-                        if let Some(v) = edit(ui, field, value, false) {
-                            form.set(k.clone(), v);
-                        }
+                        let changed = match (g.name, field.label.as_str(), field.kind.as_str()) {
+                            (DIM, "Enabled", "toggle") => {
+                                let mut on = matches!(value, Some(Preference::Toggle(true)));
+                                let changed = ui.horizontal(|ui| {
+                                    ui.label(RichText::new("SMART DIMMING").size(15.).color(GREEN));
+                                    field_switch(ui, &mut on, "").changed()
+                                }).inner;
+                                caption(ui, "Auto-dim mouse lighting during use in wireless mode to conserve battery.");
+                                changed.then_some(Preference::Toggle(on))
+                            }
+                            (OFF, "Display Off" | "Idle", "toggle") => {
+                                let mut on = matches!(value, Some(Preference::Toggle(true)));
+                                let label = if field.label == "Idle" { "When idle for (minutes)" } else { "When display is turned off" };
+                                check_option(ui, &mut on, label).changed().then_some(Preference::Toggle(on))
+                            }
+                            (OFF, "Idle Timeout", _) | (DIM, "Dimming", _) => edit(ui, field, value, true),
+                            _ => edit(ui, field, value, false),
+                        };
+                        if let Some(v) = changed { form.set(k.clone(), v); }
                     })
                 });
             }

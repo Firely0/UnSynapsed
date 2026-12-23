@@ -920,3 +920,73 @@ fn switching_eq_presets_does_not_authorize_writing_a_curve() {
         None
     );
 }
+
+#[test]
+fn profile_activation_requires_matching_approved_profile_and_slot() {
+    use crate::product::{Preference, Profiles};
+    let pid = 0x2b4;
+    let unit = Unit::new(pid, b"keyboard", 1);
+    let slot = Slot::named(2, "Default");
+    let mut profiles = Profiles::default();
+    let control = PRODUCTS[&pid]
+        .controls
+        .iter()
+        .copied()
+        .find(|c| c.switchable_polling(pid))
+        .unwrap();
+    let key = setting_key(control);
+    let rule = polling::Rule {
+        pid,
+        desktop: 1000,
+        fullscreen: 4000,
+    };
+    profiles
+        .settings
+        .entry("Default".into())
+        .or_default()
+        .entry(pid)
+        .or_default()
+        .insert(key.clone(), Value::Polling(1000));
+    profiles
+        .preferences
+        .entry("Default".into())
+        .or_default()
+        .insert(polling::preference(pid), Preference::Number(4000));
+    let mut saved = Saved {
+        slot: Some(slot.clone()),
+        polling: Some(rule),
+        values: BTreeMap::from([(key.clone(), Target::Setting(Value::Polling(1000)))]),
+        ..Default::default()
+    };
+    let make = |saved: Option<&Saved>, set: &Profiles, slot: Slot| {
+        Request::polling_activation(unit, Some(slot), saved, Some(set)).unwrap()
+    };
+    let request = make(Some(&saved), &profiles, slot.clone());
+    assert!(request.rules.activate_polling);
+    assert_eq!(request.rules.polling, Some(rule));
+    assert_eq!(request.rules.desktop_polling, Some(1000));
+    assert!(request.fields.is_empty());
+
+    // Draft values are not approvals, nor is another physical slot.
+    profiles.selected = "Imported".into();
+    let draft = make(Some(&saved), &profiles, slot.clone());
+    assert!(draft.rules.polling.is_none());
+    assert!(draft.rules.desktop_polling.is_none());
+    profiles.selected = "Default".into();
+    let other = make(Some(&saved), &profiles, Slot::named(3, "Other"));
+    assert!(other.rules.polling.is_none());
+    assert!(other.rules.desktop_polling.is_none());
+    saved.paused = true;
+    assert!(
+        make(Some(&saved), &profiles, slot.clone())
+            .rules
+            .polling
+            .is_none()
+    );
+    saved.paused = false;
+    saved.polling = None;
+    let manual = make(Some(&saved), &profiles, slot.clone());
+    assert!(manual.rules.polling.is_none());
+    assert_eq!(manual.rules.desktop_polling, Some(1000));
+    assert!(make(None, &profiles, slot).rules.desktop_polling.is_none());
+}

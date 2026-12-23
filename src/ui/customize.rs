@@ -666,54 +666,7 @@ impl App {
         }
     }
     pub(super) fn pairing(&mut self, ui: &mut Ui) {
-        let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 480.), Sense::hover());
-        let o = b.center_top();
-        for x in -29..30 {
-            for y in 0..12 {
-                ui.painter().circle_filled(
-                    o + vec2(x as f32 * 22., 24. + 22. * y as f32),
-                    1.,
-                    Color32::from_gray(56),
-                );
-            }
-        }
-        self.artwork
-            .draw(ui, "dock", rect(o, -105., 5., 210., 250.));
-        let b = rect(o, -300., 290., 600., 166.);
-        panel_at(
-            ui,
-            b,
-            "HYPERPOLLING WIRELESS",
-            "Pair a mouse or check the current connection.",
-        );
-        self.artwork.symbol(ui, "pair", b.min + vec2(62., 93.), 42.);
-        if self.online
-            && route(self.pid).paired().is_some()
-            && self.hardware.paired_routes.contains(&self.pid)
-        {
-            let mouse = format!("Razer {}", route(self.pid).model.name);
-            if link_at(ui, b.min + vec2(118., 80.), &mouse) {
-                self.go(Screen::Customize);
-            }
-            if link_at(ui, b.min + vec2(118., 106.), "Configure Polling Rate") {
-                self.go(Screen::Performance);
-            }
-        } else {
-            label_at(ui, b.min, 118., 80., "No paired mouse detected.");
-            if link_at(ui, b.min + vec2(118., 106.), "Connection settings") {
-                self.go(Screen::General);
-            }
-        }
-        if link_at(ui, b.min + vec2(408., 106.), "Open Pairing Utility") {
-            self.pair.receiver_for(DOCK);
-        }
-        if self.pending.is_none() && link_at(ui, b.min + vec2(408., 80.), "Check connection") {
-            self.discover();
-            if !self.online || self.pid != DOCK || !self.hardware.paired_routes.contains(&self.pid)
-            {
-                self.send(Job::Open(DOCK));
-            }
-        }
+        self.dock_wireless_card(ui, DOCK, None);
     }
 }
 #[cfg(test)]

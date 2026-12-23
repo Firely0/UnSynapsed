@@ -374,6 +374,12 @@ pub(super) fn active_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, bo
     active_key_with(l, id, mode)
 }
 
+/// Polling uses the normal control route and does not read or write device
+/// mode. Still verify the active slot and peer around the profile identity.
+pub(super) fn polling_key(l: &mut Link, id: u8) -> Result<crate::model::Slot> {
+    active_key_with(l, id, |_, _| Ok(())).map(|(key, ())| key)
+}
+
 pub(super) fn lighting_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, LightingMode)> {
     active_key_with(l, id, LightingMode::read)
 }
@@ -820,10 +826,16 @@ impl super::Session {
         Some((self.0.as_ref()?.0.pid, self.2?))
     }
     pub fn observed_key(&mut self) -> Option<crate::model::Slot> {
-        let (_, slot) = self.observed()?;
-        active_key(&mut self.0.as_mut()?.0, slot)
-            .ok()
-            .map(|(key, _)| key)
+        let (pid, slot) = self.observed()?;
+        let link = &mut self.0.as_mut()?.0;
+        // The editor consumes only the slot identity here, not device mode.
+        // Software polling must not lose its profile because an unrelated
+        // vendor mode query is unsupported on that connection.
+        if PRODUCTS[&pid].software_switching() {
+            polling_key(link, slot).ok()
+        } else {
+            active_key(link, slot).ok().map(|(key, _)| key)
+        }
     }
     pub fn physical_switch(&mut self) -> Option<(u16, u8)> {
         let (pid, slot) = self.observed()?;
