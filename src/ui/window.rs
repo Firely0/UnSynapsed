@@ -203,6 +203,9 @@ impl App {
         if !self.exit_after_io || self.closing {
             return;
         }
+        // tick skips run_devices while exiting. Settle the last explicit click
+        // here, then let replies finish any accepted write before teardown.
+        self.flush_polling_edits(ctx);
         if self.writing_import()
             || self.wifi.busy()
             || self.studio_writing()

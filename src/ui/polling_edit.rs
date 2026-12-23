@@ -245,18 +245,26 @@ impl App {
             return;
         }
         let delay = d.due.saturating_duration_since(Instant::now());
-        if !delay.is_zero() {
+        if !self.exit_after_io && !delay.is_zero() {
             ctx.request_repaint_after(delay);
             return;
         }
-        if self.pending.is_some()
-            || self.confirmation.is_some()
+        if self.pending.is_some() || self.writes.in_progress() {
+            ctx.request_repaint_after(DELAY);
+            return;
+        }
+        if self.confirmation.is_some()
             || self.hardware.pending_read(d.target.pid)
             || self.switching_busy()
             || self.pair.busy()
-            || self.writes.in_progress()
         {
-            ctx.request_repaint_after(DELAY);
+            // A new read, switch or confirmation cannot run during shutdown.
+            // Its old reading cannot authorize a write either.
+            if self.exit_after_io {
+                self.polling_edits.waiting = None;
+            } else {
+                ctx.request_repaint_after(DELAY);
+            }
             return;
         }
         let d = self.polling_edits.waiting.take().unwrap();
@@ -609,10 +617,42 @@ mod tests {
             assert!(app.exit_after_io && !app.closing);
             // The device vanishes before the deadline. No write should escape.
             app.hardware.connected.clear();
-            app.flush_polling_edits(&ctx);
-            assert!(!app.edits_pending() && app.pending.is_none());
-            let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
-            assert!(app.closing && app.pending.is_none());
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| app.tick(ctx));
+            assert!(app.closing && !app.edits_pending() && app.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn tray_exit_drains_a_recent_click_without_starting_background_work() {
+        for refresh in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+            let pid = 0x02b4;
+            let control = PRODUCTS[&pid]
+                .controls
+                .iter()
+                .copied()
+                .find(|c| c.polling_control())
+                .unwrap();
+            app.hardware.select(pid);
+            app.hardware.connected.push(pid);
+            app.hardware
+                .received(pid, Ok(vec![(control, Ok(Value::Polling(1000)))]));
+            app.switching.observed.insert(pid, 2);
+            app.queue_manual_rate(pid, control, 1000, 500);
+            if refresh {
+                app.hardware.queue_read(pid);
+                assert!(app.hardware.pending_read(pid));
+            }
+            // Exit must run the same identity check as a normal edit, unless a
+            // queued refresh has already invalidated the reading. Neither writes.
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| app.tick(ctx));
+            assert!(app.closing && !app.edits_pending() && app.pending.is_none());
+            assert_eq!(
+                app.hardware.message.contains("Read the active profile"),
+                !refresh
+            );
         }
     }
 
