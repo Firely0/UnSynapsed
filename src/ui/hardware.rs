@@ -2859,7 +2859,7 @@ fn wheel_mode(ui: &mut Ui, free: &mut bool) {
 
 fn wheel_cycle(ui: &mut Ui, cycle: &mut crate::catalog::scroll::Cycle) {
     use crate::catalog::scroll::{DISABLE, MODES};
-    if let Some(i) = option_strip(ui, &MODES, cycle.active as usize) {
+    if let Some(i) = option_strip(ui, &MODES.map(tr), cycle.active as usize) {
         cycle.pick(i as u8);
     }
     caption(ui, tr("Disable up to two modes when cycling."));
@@ -2867,7 +2867,7 @@ fn wheel_cycle(ui: &mut Ui, cycle: &mut crate::catalog::scroll::Cycle) {
         let mut disabled = cycle.enabled & (1 << n) == 0;
         if ui
             .add_enabled_ui(disabled || cycle.enabled.count_ones() > 1, |ui| {
-                check_option(ui, &mut disabled, name)
+                check_option(ui, &mut disabled, tr(name))
             })
             .inner
             .changed()
@@ -4097,6 +4097,35 @@ mod tests {
             assert!((62.0..=90.0).contains(&width));
         }
         assert_eq!(rate_width(250., 8., 6), 62.);
+    }
+
+    #[test]
+    fn three_mode_wheel_translates_the_options_and_exclusions() {
+        use crate::catalog::scroll::{Cycle, DISABLE, MODES};
+        Language::Japanese.activate();
+        let ctx = Context::default();
+        configure_fonts(&ctx);
+        let mut cycle = Cycle {
+            active: 2,
+            enabled: 5,
+        };
+        let original = cycle;
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(520.);
+            wheel_cycle(ui, &mut cycle);
+        });
+        assert_eq!(cycle, original);
+        for source in MODES.into_iter().chain(DISABLE) {
+            let label = tr(source);
+            assert_ne!(label, source);
+            assert!(
+                frame.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(t) if t.galley.text() == label)
+                }),
+                "{label}"
+            );
+        }
+        Language::English.activate();
     }
 
     #[test]

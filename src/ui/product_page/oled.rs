@@ -241,11 +241,12 @@ impl Editor {
                         LANGUAGES
                             .get(selected as usize)
                             .copied()
+                            .map(tr)
                             .unwrap_or(tr("Select…")),
                     )
                     .show_ui(ui, |ui| {
                         for (i, name) in LANGUAGES.iter().enumerate() {
-                            ui.selectable_value(&mut selected, i as u8, *name);
+                            ui.selectable_value(&mut selected, i as u8, tr(name));
                         }
                     });
             });
