@@ -2984,7 +2984,7 @@ fn tracking_distance_rail(ui: &mut Ui, levels: &[(u8, &str)], distance: &mut u8)
             ui,
             pos2(x, bounds.top() + 31.),
             align,
-            name.to_ascii_uppercase(),
+            crate::i18n::uppercase(tr(name)),
             14.,
             INK,
         );
@@ -4058,6 +4058,9 @@ mod tests {
     #[test]
     fn tracking_rail_preserves_supported_values_without_input() {
         use crate::catalog::calibration::Family;
+        Language::French.activate();
+        let ctx = Context::default();
+        configure_fonts(&ctx);
         for family in [
             Family::LowHigh,
             Family::Orca,
@@ -4066,15 +4069,24 @@ mod tests {
             Family::Standard,
         ] {
             for &(level, _) in family.levels() {
-                let ctx = Context::default();
                 let mut distance = level;
-                crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
                     ui.set_width(520.);
                     tracking_distance_rail(ui, family.levels(), &mut distance);
                 });
                 assert_eq!(distance, level);
+                for (_, title) in family.levels() {
+                    let expected = crate::i18n::uppercase(tr(title));
+                    assert!(
+                        frame.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, Shape::Text(t) if t.galley.text() == expected)
+                        }),
+                        "{expected}"
+                    );
+                }
             }
         }
+        Language::English.activate();
     }
 
     #[test]

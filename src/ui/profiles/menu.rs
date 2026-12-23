@@ -256,6 +256,7 @@ impl App {
                 let r = ui.add_enabled(
                     enabled,
                     Button::new(title)
+                        .wrap_mode(TextWrapMode::Extend)
                         .frame_when_inactive(false)
                         .min_size(vec2(ui.available_width(), 29.)),
                 );
