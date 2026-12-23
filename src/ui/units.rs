@@ -38,6 +38,7 @@ pub(super) struct Navigation {
     pub primary: Vec<u16>,
     pub cards: Vec<Card>,
     pub lighting_request: Option<bool>,
+    pub language_request: Option<Language>,
     pub game_lighting: bool,
     pub game_request: Option<bool>,
     next: Option<Destination>,
@@ -83,7 +84,7 @@ impl App {
         }
         if self.pending.is_some()
             || self.confirmation.is_some()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.pair.busy()
             || self.writing_import()
             || self.studio_writing()
@@ -318,15 +319,15 @@ impl Window {
     }
     // The Wayland tray can own this session without a native window or GL frame.
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
-        if self.active.is_some() {
-            self.primary.run(|| self.main.background(ctx));
-        }
-        let closing = self.foreground(|a| {
+        let (closing, waiting) = self.foreground(|a| {
             a.tick(ctx);
-            a.closing
+            (a.closing, a.exit_after_io)
         });
-        self.synchronize(ctx);
-        if !closing {
+        if !closing && !waiting {
+            if self.active.is_some() {
+                self.primary.run(|| self.main.background(ctx));
+            }
+            self.synchronize(ctx);
             self.tray_choices();
         }
         closing
@@ -337,7 +338,7 @@ impl eframe::App for Window {
         self.tick(ctx);
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
-        let (next, lighting, games, tabs) = self.foreground(|a| {
+        let (next, lighting, games, tabs, language) = self.foreground(|a| {
             if let Some((unit, _)) = a.devices.current {
                 root.push_id(unit, |ui| a.ui(ui, frame));
             } else {
@@ -348,8 +349,22 @@ impl eframe::App for Window {
                 a.devices.lighting_request.take(),
                 a.devices.game_request.take(),
                 a.desk.tabs.take_changes(),
+                a.devices.language_request.take(),
             )
         });
+        if let Some(language) = language {
+            if self.primary.run(|| self.main.save_language(language)) {
+                self.main.translate_empty_macro(language);
+                for window in self.peers.values_mut() {
+                    window.translate_empty_macro(language);
+                }
+                language.activate();
+                configure_fonts(root.ctx());
+            } else if self.active.is_some() {
+                self.foreground(|app| app.info("Could not save your language preference."));
+            }
+            root.ctx().request_repaint();
+        }
         if let Some(closed) = tabs {
             if !self.primary.run(|| self.main.save_tab_visibility(closed)) && self.active.is_some()
             {
@@ -392,6 +407,36 @@ impl eframe::App for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_language_from_a_second_device_only_updates_the_main_preferences() {
+        use eframe::App as _;
+
+        let ctx = Context::default();
+        configure(&ctx);
+        let main = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let unit = Unit::new(0xc4, b"second", 1);
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window.main.test_desktop(&main);
+        let mut secondary = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        secondary.devices.current = Some((unit, 2));
+        secondary.test_desktop(&other);
+        secondary.devices.language_request = Some(Language::Japanese);
+        window.peers.insert(unit, secondary);
+        window.focus_workspace(Some(unit));
+        let mut frame = eframe::Frame::_new_kittest();
+        offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+        assert_eq!(Language::current(), Language::Japanese);
+        assert!(!other.path().join("desktop.json").exists());
+        window.focus_workspace(None);
+        window.main.test_desktop(&main);
+        assert_eq!(
+            window.main.initial_language(|| unreachable!()),
+            Language::Japanese
+        );
+        Language::English.activate();
+    }
 
     #[test]
     fn physical_switch_waits_for_an_unsaved_assignment() {

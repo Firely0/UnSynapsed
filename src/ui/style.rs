@@ -1,10 +1,11 @@
 //! Coordinates use a centered 1280-point workspace at the system display scale.
+use crate::i18n::{Language, tr, uppercase};
 use eframe::egui::*;
 
 mod chart;
 mod fields;
 pub(super) use chart::frequency_chart;
-pub(super) use fields::{amount, check_option, field_switch, wheel_amount};
+pub(super) use fields::{amount, check_option, field_switch, labeled_level, wheel_amount};
 
 const WORKSPACE_WIDTH: f32 = 1280.;
 
@@ -53,7 +54,7 @@ pub(super) const SOFT: Color32 = Color32::from_gray(154);
 pub(super) const GREEN: Color32 = Color32::from_rgb(68, 214, 44);
 pub(super) const SELECTED: Color32 = Color32::from_rgb(32, 74, 24);
 pub(super) const BLACK: Color32 = Color32::BLACK;
-pub(super) fn configure(ctx: &Context) {
+fn system_font() -> Option<std::sync::Arc<FontData>> {
     #[cfg(windows)]
     let font = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
@@ -62,18 +63,63 @@ pub(super) fn configure(ctx: &Context) {
     let font = Some("/System/Library/Fonts/Supplemental/Arial.ttf");
     #[cfg(not(any(windows, target_os = "macos")))]
     let font = Some("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf");
-    if let Some(bytes) = font.and_then(|path| std::fs::read(path).ok()) {
-        let mut fonts = FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("system".into(), FontData::from_owned(bytes).into());
+    Some(FontData::from_owned(std::fs::read(font?).ok()?).into())
+}
+
+// Keep every native language name legible even on a minimal installation.
+// Pick the appropriate regional glyphs for shared Han code points first.
+pub(super) fn configure_fonts(ctx: &Context) {
+    static SYSTEM: std::sync::OnceLock<Option<std::sync::Arc<FontData>>> =
+        std::sync::OnceLock::new();
+    let mut fonts = bundled_fonts(Language::current());
+    if let Some(font) = SYSTEM.get_or_init(system_font) {
+        fonts.font_data.insert("system".into(), font.clone());
         fonts
             .families
             .get_mut(&FontFamily::Proportional)
             .unwrap()
             .insert(0, "system".into());
-        ctx.set_fonts(fonts);
     }
+    ctx.set_fonts(fonts);
+}
+
+fn bundled_fonts(language: Language) -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let mut fallbacks: [(&str, &[u8]); 6] = [
+        (
+            "base",
+            include_bytes!("../../assets/languages/fonts/Base.ttf"),
+        ),
+        (
+            "th",
+            include_bytes!("../../assets/languages/fonts/Thai.ttf"),
+        ),
+        ("ja", include_bytes!("../../assets/languages/fonts/JP.ttf")),
+        (
+            "zh-CN",
+            include_bytes!("../../assets/languages/fonts/SC.ttf"),
+        ),
+        (
+            "zh-TW",
+            include_bytes!("../../assets/languages/fonts/TC.ttf"),
+        ),
+        ("ko", include_bytes!("../../assets/languages/fonts/KR.ttf")),
+    ];
+    let active = language.code();
+    fallbacks.sort_by_key(|(name, _)| *name != active);
+    for (name, bytes) in fallbacks {
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(bytes).into());
+        for family in fonts.families.values_mut() {
+            family.push(name.into());
+        }
+    }
+    fonts
+}
+
+pub(super) fn configure(ctx: &Context) {
+    configure_fonts(ctx);
     ctx.set_theme(Theme::Dark);
     ctx.global_style_mut(|s| {
         s.animation_time = 0.;
@@ -150,9 +196,15 @@ pub(super) fn card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
 }
 pub(super) fn heading(ui: &mut Ui, t: &str) {
     let title = match t.strip_prefix(crate::APP_NAME) {
-        Some(rest) => format!("{}{}", crate::APP_NAME, rest.to_uppercase()),
-        None => t.to_uppercase(),
+        Some(rest) => format!("{}{}", crate::APP_NAME, uppercase(rest)),
+        None => uppercase(t),
     };
+    draw_heading(ui, title);
+}
+pub(super) fn product_heading(ui: &mut Ui, name: &str) {
+    draw_heading(ui, name.to_uppercase());
+}
+fn draw_heading(ui: &mut Ui, title: String) {
     ui.label(RichText::new(title).size(15.).color(GREEN));
     ui.add_space(6.);
 }
@@ -209,6 +261,37 @@ pub(super) fn hit(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Deb
 pub(super) fn text(ui: &Ui, at: Pos2, a: Align2, t: impl ToString, size: f32, c: Color32) -> Rect {
     ui.painter().text(at, a, t, FontId::proportional(size), c)
 }
+pub(super) fn text_width(ui: &Ui, label: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.into(), FontId::proportional(size), INK)
+        .size()
+        .x
+        .ceil()
+}
+
+/// Labels placed on top of device artwork and fixed-size controls cannot
+/// grow their parent. Wrap at word boundaries first, then fit the height.
+pub(super) fn fit_label(ui: &Ui, r: Rect, align: Align, label: &str, size: f32, ink: Color32) {
+    let mut size = size;
+    loop {
+        let mut job = text::LayoutJob::simple(
+            label.into(),
+            FontId::proportional(size),
+            ink,
+            r.width().max(1.),
+        );
+        job.halign = align;
+        let galley = ui.painter().layout_job(job);
+        if galley.size().y <= r.height() || size <= 10. {
+            let x = Align2([align, Align::Center]).pos_in_rect(&r).x;
+            let y = r.center().y - galley.size().y * 0.5;
+            ui.painter().galley(pos2(x, y), galley, ink);
+            return;
+        }
+        size -= 1.;
+    }
+}
+
 pub(super) fn label_at(ui: &Ui, o: Pos2, x: f32, y: f32, t: impl ToString) {
     text(ui, o + vec2(x, y), Align2::LEFT_CENTER, t, 14., INK);
 }
@@ -234,9 +317,9 @@ pub(super) fn help(ui: &mut Ui, at: Pos2, tip: &str) {
     text(ui, at, Align2::CENTER_CENTER, "?", 12., Color32::WHITE);
     response.on_hover_text(tip);
 }
-pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) {
+pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
     ui.painter().rect_filled(r, 5, PANEL);
-    text(
+    let bounds = text(
         ui,
         r.min + vec2(40., 42.),
         Align2::LEFT_CENTER,
@@ -245,6 +328,7 @@ pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) {
         GREEN,
     );
     help(ui, r.right_top() + vec2(-17., 17.), tip);
+    bounds
 }
 pub(super) fn toggle(ui: &mut Ui, at: Pos2, id: &str, value: &mut bool) {
     let r = Rect::from_min_size(at, vec2(32., 18.));
@@ -377,7 +461,7 @@ pub(super) fn selectable_segments(
         ComboBox::from_id_salt(id)
             .width(r.width())
             .truncate()
-            .selected_text(names.get(*value).copied().unwrap_or("Select…"))
+            .selected_text(names.get(*value).copied().unwrap_or(tr("Select…")))
             .show_ui(&mut sub, |ui| {
                 for (i, name) in names.iter().enumerate() {
                     ui.add_enabled_ui(enabled(i), |ui| {
@@ -516,6 +600,55 @@ pub(super) fn link_at(ui: &mut Ui, o: Pos2, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn product_headings_use_catalog_casing_in_turkish() {
+        let ctx = Context::default();
+        Language::Turkish.activate();
+        let out = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            product_heading(ui, "Mini Wireless");
+            heading(ui, tr("Device"));
+        });
+        Language::English.activate();
+        let drawn = |name: &str| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name))
+        };
+        assert!(drawn("MINI WIRELESS"));
+        assert!(drawn("CİHAZ"));
+    }
+
+    #[test]
+    fn bundled_fonts_cover_all_translations_without_system_fonts() {
+        let ctx = Context::default();
+        ctx.set_fonts(bundled_fonts(Language::English));
+        let characters: std::collections::BTreeSet<_> = Language::ALL
+            .iter()
+            .flat_map(|&language| language.characters())
+            // Local profile and macro names can use vocabulary outside the UI.
+            .chain("仕事用の必殺技 我的英雄联盟 鬥陣特攻 민준이의 사냥용".chars())
+            .filter(|c| !c.is_control())
+            .collect();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                    // has_glyph rejects characters that share a font with
+                    // the replacement character. Read the actual map.
+                    let mut font = fonts.fonts.font(&family);
+                    let available = font.characters();
+                    let missing: String = characters
+                        .iter()
+                        .filter(|c| !available.contains_key(c))
+                        .collect();
+                    assert!(
+                        missing.is_empty(),
+                        "Missing glyphs in {family:?}: {missing:?}"
+                    );
+                }
+            });
+        });
+    }
 
     #[test]
     fn every_segment_keeps_text_inside_the_selected_pill_at_display_scales() {

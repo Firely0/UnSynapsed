@@ -19,9 +19,9 @@ enum Source {
 impl Source {
     fn label(&self) -> String {
         match self {
-            Self::None => "None".into(),
-            Self::Profile(name) => format!("Profile · {name}"),
-            Self::Scene(name) => format!("Scene · {name}"),
+            Self::None => tr("None").into(),
+            Self::Profile(name) => trf!("Profile · {0}", name),
+            Self::Scene(name) => trf!("Scene · {0}", name),
         }
     }
 }
@@ -72,9 +72,10 @@ pub(super) fn choices(app: &App, rule: &Game) -> Vec<Choices> {
         if linked || !profiles.is_empty() || !names.is_empty() {
             result.push(Choices {
                 target,
-                label: target
-                    .dedicated()
-                    .map_or_else(|| target.name(), |t| app.profile_device_name(t)),
+                label: target.dedicated().map_or_else(
+                    || studio::output_name(target),
+                    |t| app.profile_device_name(t),
+                ),
                 profiles,
                 scenes: names,
             });
@@ -122,10 +123,12 @@ pub(super) fn show(ui: &mut Ui, choices: &[Choices], rule: &mut Game) {
         return;
     }
     ui.separator();
-    overline(ui, "LIGHTING");
+    overline(ui, tr("LIGHTING"));
     caption(
         ui,
-        "Choose device profile lighting or a Studio scene. None leaves that device alone. Previous lighting returns when the link ends.",
+        tr(
+            "Choose device profile lighting or a Studio scene. None leaves that device alone. Previous lighting returns when the link ends.",
+        ),
     );
     for c in choices {
         let t = c.target;
@@ -142,7 +145,7 @@ pub(super) fn show(ui: &mut Ui, choices: &[Choices], rule: &mut Game) {
         let label = if items.contains(&selected) {
             selected.label()
         } else {
-            format!("{} · Unavailable", selected.label())
+            trf!("{0} · Unavailable", selected.label())
         };
         ui.label(c.label);
         ComboBox::from_id_salt(("scene", t))

@@ -1,5 +1,8 @@
 use std::{env, fs, path::PathBuf};
 
+#[path = "build/locales.rs"]
+mod locales;
+
 // An MSVC .res file starts with an empty record. Each subsequent record has
 // a 32-byte header with numeric type/name, neutral language and padded data.
 fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
@@ -13,8 +16,65 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
 
+#[path = "src/ui/photos/archive.rs"]
+mod archive;
+
+// Leave the source artwork untouched. Sharing identical images in the
+// binary makes room for offline translations under the old update limit.
+fn pack_artwork(out: &std::path::Path) {
+    for name in ["products", "boards", "top", "sides", "guides", "surfaces"] {
+        let source = format!("assets/devices/{name}.art");
+        println!("cargo:rerun-if-changed={source}");
+        let bytes = fs::read(&source).unwrap();
+        let images = archive::index(&bytes).unwrap_or_else(|| panic!("Invalid {source}"));
+        let mut seen = std::collections::HashMap::<&[u8], u16>::new();
+        let mut packed = archive::PACKED.to_vec();
+        for (&id, &image) in &images {
+            packed.extend(id.to_le_bytes());
+            if let Some(first) = seen.get(image) {
+                packed.extend(0u32.to_le_bytes());
+                packed.extend(first.to_le_bytes());
+            } else {
+                seen.insert(image, id);
+                packed.extend((image.len() as u32).to_le_bytes());
+                packed.extend_from_slice(image);
+            }
+        }
+        assert!(
+            archive::index(&packed).as_ref() == Some(&images),
+            "Changed data in {source}"
+        );
+        fs::write(out.join(format!("{name}.art")), packed).unwrap();
+    }
+}
+
+// Each device contour is independent. Keep lazy loading in Studio without
+// retaining the complete uncompressed table or changing the source asset.
+fn pack_contours(out: &std::path::Path) {
+    let source = "devices/light-shapes.tsv";
+    println!("cargo:rerun-if-changed={source}");
+    let data = fs::read_to_string(source).unwrap();
+    let mut encoder = snap::raw::Encoder::new();
+    let mut packed = Vec::new();
+    for (i, line) in data
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty())
+        .enumerate()
+    {
+        let (index, parts) = line.split_once('\t').unwrap();
+        assert_eq!(index.parse::<usize>().unwrap(), i);
+        let shape = encoder.compress_vec(parts.as_bytes()).unwrap();
+        packed.extend(u32::try_from(shape.len()).unwrap().to_le_bytes());
+        packed.extend(shape);
+    }
+    fs::write(out.join("contours.bin"), packed).unwrap();
+}
+
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    locales::pack(&out);
+    pack_artwork(&out);
+    pack_contours(&out);
     // Keep the portable executable small enough for older updaters. The
     // original JSON remains available to catalog tools and contributors.
     // The engine packs its own tables in crates/engine/build.rs.

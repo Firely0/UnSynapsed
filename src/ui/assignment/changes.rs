@@ -295,12 +295,12 @@ impl App {
             let mut accept = false;
             let modal = Modal::new(Id::new("save-hypershift")).show(ctx, |ui| {
                 ui.set_width(412.);
-                heading(ui, "HYPERSHIFT");
-                ui.label("This button will activate Hypershift. Its secondary assignment will be unavailable while the button is used as the modifier.");
+                heading(ui, tr("HYPERSHIFT"));
+                ui.label(tr("This button will activate Hypershift. Its secondary assignment will be unavailable while the button is used as the modifier."));
                 ui.add_space(14.);
                 ui.horizontal(|ui| {
-                    let back = command(ui, "CANCEL").clicked();
-                    accept = primary(ui, "SAVE", ready);
+                    let back = command(ui, tr("CANCEL")).clicked();
+                    accept = primary(ui, tr("SAVE"), ready);
                     back
                 })
                 .inner
@@ -331,29 +331,29 @@ impl App {
         let modal = Modal::new(Id::new("save-assignment-draft")).show(ctx, |ui| {
             ui.set_width(429.);
             ui.horizontal(|ui| {
-                heading(ui, "UNSAVED CHANGES");
+                heading(ui, tr("UNSAVED CHANGES"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    keep = ui.button("×").on_hover_text("Keep editing").clicked();
+                    keep = ui.button("×").on_hover_text(tr("Keep editing")).clicked();
                 });
             });
             ui.add_space(8.);
-            ui.label("Save your changes to this button assignment?");
+            ui.label(tr("Save your changes to this button assignment?"));
             if can_keep_draft {
                 caption(
                     ui,
-                    "Choose Keep Editing, then Save Draft to keep the macro without activating its shortcut.",
+                    tr("Choose Keep Editing, then Save Draft to keep the macro without activating its shortcut."),
                 );
             } else if !ready {
                 caption(
                     ui,
-                    "Finish the assignment before saving, or discard these changes.",
+                    tr("Finish the assignment before saving, or discard these changes."),
                 );
             }
             ui.add_space(18.);
             ui.horizontal(|ui| {
-                discard = command(ui, "DON’T SAVE").clicked();
-                keep |= command(ui, "KEEP EDITING").clicked();
-                save = primary(ui, "SAVE", ready);
+                discard = command(ui, tr("DON’T SAVE")).clicked();
+                keep |= command(ui, tr("KEEP EDITING")).clicked();
+                save = primary(ui, tr("SAVE"), ready);
             });
         });
         if discard {

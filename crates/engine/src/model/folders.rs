@@ -251,17 +251,23 @@ impl Folders {
         );
         out
     }
-    pub fn attach(&mut self, name: &str, p: &[String]) {
+    fn include_path(&mut self, p: &[String]) -> bool {
         if p.is_empty() || p.len() > 16 || p.iter().any(|n| Self::check(n).is_err()) {
-            return;
+            return false;
         }
         let missing = (1..=p.len())
             .filter(|&i| !self.paths.contains(&p[..i]))
             .count();
         if self.paths.len() + missing > 1024 {
-            return;
+            return false;
         }
         self.paths.extend((1..=p.len()).map(|i| p[..i].to_vec()));
+        true
+    }
+    pub fn attach(&mut self, name: &str, p: &[String]) {
+        if !self.include_path(p) {
+            return;
+        }
         self.entries
             .entry(name.into())
             .or_insert_with(|| p.to_vec());
@@ -282,17 +288,30 @@ impl Folders {
                 self.created.entry(local.clone()).or_insert(date);
             }
         }
-        if !new.is_empty() {
-            for p in &src.paths {
-                if let Some((name, parent)) = p.split_last() {
-                    let _ = self.add(parent, name);
-                }
-            }
-        }
         for (name, path) in &src.entries {
             let local = names.and_then(|map| map.get(name.as_str())).unwrap_or(name);
             if included.contains(local.as_str()) {
                 self.attach(local, path);
+            }
+        }
+        if !new.is_empty() && !src.paths.is_empty() {
+            // Attach already created the parents of new macros. Preserve
+            // deliberately empty branches, but don't recreate a reused
+            // macro's old folder after the user has moved it locally.
+            let occupied: BTreeSet<_> = src
+                .entries
+                .values()
+                .map(Vec::as_slice)
+                .chain(
+                    src.paths
+                        .iter()
+                        .filter_map(|p| p.split_last().map(|(_, parent)| parent)),
+                )
+                .collect();
+            for p in &src.paths {
+                if !occupied.contains(p.as_slice()) {
+                    self.include_path(p);
+                }
             }
         }
         self.folder_dates.extend(
@@ -307,6 +326,40 @@ impl Folders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_entries_leave_no_empty_folders_but_backups_keep_empty_branches() -> Result<()> {
+        let mut out = Folders::default();
+        out.attach("Existing", &["Local".into()]);
+        let mut source = Folders::default();
+        source.attach("Alias", &["Old".into(), "Discard".into()]);
+        source.attach("Added", &["Keep".into()]);
+        let root = source.add(&[], "Empty")?;
+        let leaf = source.add(&root, "Child")?;
+        source.folder_dates = vec![(vec!["Old".into()], 10), (leaf.clone(), 20)];
+        let new = Sequence {
+            name: "Added".into(),
+            ..Default::default()
+        };
+        out.import(
+            &source,
+            &[new],
+            Some(&BTreeMap::from([("Alias", "Existing".into())])),
+        );
+        assert_eq!(out.entries["Existing"], ["Local"]);
+        assert_eq!(out.entries["Added"], ["Keep"]);
+        assert_eq!(
+            out.paths,
+            BTreeSet::from([
+                vec!["Local".into()],
+                vec!["Keep".into()],
+                root,
+                leaf.clone()
+            ])
+        );
+        assert_eq!(out.folder_dates, [(leaf, 20)]);
+        Ok(())
+    }
     #[test]
     fn nested_rename_move_and_unfolder_preserve_the_items() -> Result<()> {
         let mut f = Folders::default();

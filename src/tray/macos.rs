@@ -1,6 +1,7 @@
 //! A native menu bar item bound to the eframe main thread. Each action
 //! captures the exact choice the user saw, never an index into a later scan.
 use super::{Item, desktop::Signals};
+use crate::i18n::tr;
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
 use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString};
@@ -120,7 +121,7 @@ impl Platform {
             menu.addItem(&entry);
         };
         let menu = NSMenu::new(self.mtm);
-        add(&menu, "Show Window", Action::Show, false);
+        add(&menu, tr("Show Window"), Action::Show, false);
         for group in items.chunk_by(Item::same_device) {
             let submenu = NSMenu::new(self.mtm);
             for item in group {
@@ -136,7 +137,7 @@ impl Platform {
             menu.addItem(&entry);
         }
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
-        add(&menu, "Exit", Action::Exit, false);
+        add(&menu, tr("Exit"), Action::Exit, false);
         self.status.setMenu(Some(&menu));
         self.callbacks.replace(targets);
     }

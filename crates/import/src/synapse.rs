@@ -1,12 +1,18 @@
-//! Named, local-only Synapse migration. Never calls a device or executes a macro.
+//! Local-only profile and macro migration. Never calls a device or executes a macro.
+mod archive;
+mod batch;
 pub mod catalog;
 mod folders;
+#[cfg(any(target_os = "macos", test))]
+mod mac_store;
 pub mod profiles;
+pub mod sources;
 mod store;
 use crate::model::folders::Folders;
 mod editor_rows;
 mod multimedia;
 mod value;
+mod vendors;
 mod xml;
 use crate::{
     bindings::{MacroPart, Sequence, Step, keycodes::scan, parts::Layout},
@@ -16,19 +22,18 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 pub use xml::export::write as export_xml;
+const STORE_PATH: &str =
+    "Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps.razer.com_0.indexeddb.leveldb";
 
 pub fn default_store() -> Result<PathBuf> {
     Ok(PathBuf::from(
         std::env::var_os("LOCALAPPDATA")
-            .context("Drop a Razer XML or JSON backup, or specify a copied IndexedDB directory")?,
+            .context("Choose a macro file or a copied Synapse database directory")?,
     )
-    .join(
-        "Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps.razer.com_0.indexeddb.leveldb",
-    ))
+    .join(STORE_PATH))
 }
 #[cfg(test)]
 pub fn read(paths: &[PathBuf]) -> Result<Vec<Sequence>> {
@@ -49,84 +54,112 @@ pub fn verify_backup(path: &Path, macros: &[Sequence], folders: &Folders) -> Res
 }
 
 pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
-    let mut folders = Folders::default();
     let mut warnings = vec![];
-    let mut out = vec![];
+    let mut batch = batch::Batch::default();
     let mut xml = vec![];
     let mut engine = vec![];
-    for path in paths {
-        let mut group = read_one(path, &mut xml, &mut engine, &mut folders, &mut warnings)
-            .with_context(|| {
-                format!(
-                    "Could not import {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })?;
+    let mut budget = 2 * store::LIMIT;
+    let paths = sources::expand(paths)?;
+    for path in &paths {
         ensure!(
-            out.len() + group.len() + xml.len() + engine.len() <= 4096,
-            "Too many macros in one import"
+            paths.len() == 1 || !path.is_dir(),
+            "Import one Synapse database at a time"
         );
-        out.append(&mut group);
+        let mut folders = Folders::default();
+        let group = read_one(
+            path,
+            &mut xml,
+            &mut engine,
+            &mut folders,
+            &mut warnings,
+            &mut budget,
+        )
+        .with_context(|| {
+            format!(
+                "Could not import {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })?;
+        batch.add(group, folders, xml.len() + engine.len())?;
     }
-    for record in &xml {
+    let mut folders = Folders::default();
+    batch.add(
+        finish_xml(xml, &mut folders, &mut warnings)?,
+        folders,
+        engine.len(),
+    )?;
+    let mut folders = Folders::default();
+    record_delays(&mut folders, &engine);
+    batch.add(convert(&engine)?, folders, 0)?;
+    batch.finish(warnings)
+}
+
+fn finish_xml(
+    records: Vec<xml::Record>,
+    folders: &mut Folders,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Sequence>> {
+    xml::attach_folders(&records, folders);
+    for record in records.iter().filter(|r| !r.is_folder) {
         folders.set_delay_mode(&record.name, record.delay_mode);
         if record.uncertain_keys {
             warnings.push(format!("“{}” has versionless XML key codes that can mean different keys. These rows use virtual keys. Check them in the editor before assigning.", record.name));
         }
     }
-    record_delays(&mut folders, &engine);
-    out.extend(xml::resolve(xml)?);
-    out.extend(convert(&engine)?);
-    ensure!(!out.is_empty(), "No macros found");
-    Sequence::dependency_order(&out, &out)?;
-    Ok(Group {
-        drafts: out,
-        folders,
-        warnings,
-    })
+    xml::resolve(records)
 }
+
 fn read_one(
     path: &Path,
     xml: &mut Vec<xml::Record>,
     engine: &mut Vec<Value>,
     folders: &mut Folders,
     warnings: &mut Vec<String>,
+    budget: &mut usize,
 ) -> Result<Vec<Sequence>> {
     if path.is_dir() {
-        if path.join("CURRENT").is_file() {
-            let records = store::read_store(path, "macros", warnings)?;
-            let drafts = convert(&records)?;
-            record_delays(folders, &records);
-            match store::read_store(path, "editorProfiles", warnings) {
-                Ok(rows) => folders.import(&folders::from_records(&rows, &records), &drafts, None),
-                Err(e) => warnings.push(format!("Could not load macro folders · {e:#}")),
-            }
-            return Ok(drafts);
-        }
-        let mut files = vec![];
-        for item in fs::read_dir(path)? {
-            let item = item?;
-            if item.file_type()?.is_file() && is_xml(&item.path()) {
-                files.push(item.path());
-            }
-        }
         ensure!(
-            !files.is_empty() && files.len() <= 4096,
-            "Expected a directory of XML exports or a Razer database"
+            sources::directory(path) && vendors::regular(&path.join("CURRENT")),
+            "Choose a Synapse database or a regular macro folder"
         );
-        files.sort();
-        let group = read_group(&files)?;
-        folders.import(&group.folders, &group.drafts, None);
-        warnings.extend(group.warnings);
-        return Ok(group.drafts);
+        let records = store::read_store(path, "macros", warnings)?;
+        let drafts = convert(&records)?;
+        record_delays(folders, &records);
+        match store::read_store(path, "editorProfiles", warnings) {
+            Ok(rows) => folders.import(&folders::from_records(&rows, &records), &drafts, None),
+            Err(e) => warnings.push(format!("Could not load macro folders · {e:#}")),
+        }
+        return Ok(drafts);
     }
-    ensure!(
-        path.is_file() && path.metadata()?.len() <= 32 * 1024 * 1024,
-        "Expected a local macro file up to 32 MiB"
-    );
-    let bytes = fs::read(path)?;
-    if is_xml(path) {
-        xml.extend(xml::parse(&bytes)?);
+    #[cfg(target_os = "macos")]
+    if mac_store::installed().as_deref() == Some(path) {
+        let len = path.symlink_metadata()?.len();
+        ensure!(
+            vendors::regular(path) && len <= store::LIMIT.min(*budget) as u64,
+            "Invalid or oversized Synapse 2 store"
+        );
+        *budget -= len as usize;
+        return mac_store::read(path, warnings);
+    }
+    let bytes = vendors::read(path, budget)?;
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("synapse4"))
+    {
+        let records = profiles::package::macro_records(&bytes, warnings)?;
+        record_delays(folders, &records);
+        return convert(&records);
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        let mut entries = vec![];
+        archive::read(path, &bytes, &mut entries, budget)?;
+        return finish_xml(entries, folders, warnings);
+    }
+    if let Some(macros) = vendors::parse(path, &bytes, warnings, budget)? {
+        return Ok(macros);
+    }
+    if is_xml(path) || bytes.trim_ascii_start().starts_with(b"<") {
+        xml.extend(xml::parse_file(path, &bytes)?);
         return Ok(vec![]);
     }
     let doc: Value = serde_json::from_slice(&bytes)?;
@@ -679,6 +712,7 @@ fn mouse(mask: &mut u8, key: u8, down: bool) -> Result<Step> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn playback_axis_takes_precedence_over_legacy_editor_ids() -> Result<()> {

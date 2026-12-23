@@ -164,13 +164,49 @@ pub(super) fn samples(
             "Unexpected movement element"
         );
         let number = |key, old| text(b, key).or_else(|| text(b, old));
-        let x = number("x", "X").context("Missing movement X")?.parse()?;
-        let y = number("y", "Y").context("Missing movement Y")?.parse()?;
+        // Synapse 3's MouseMovementEvent uses XML DefaultValue(0) on both
+        // axes, so an entirely horizontal stroke can omit every Y element.
+        let axis = |key, old| -> Result<f64> {
+            if b.has_tag_name("MouseMovementEvent")
+                && child(b, key).is_none()
+                && child(b, old).is_none()
+            {
+                return Ok(0.);
+            }
+            Ok(number(key, old)
+                .with_context(|| format!("Missing movement {old}"))?
+                .parse()?)
+        };
+        let x = axis("x", "X")?;
+        let y = axis("y", "Y")?;
         steps.push(canvas.decode(mode, x, y)?);
         let ms = number("time", "Delay").unwrap_or("0").parse::<f64>()?;
         sample_delay(ms, &mut remainder, steps)?;
     }
     ensure!(steps.len() > start, "Empty movement buffer");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn only_legacy_movement_defaults_an_omitted_axis_to_zero() -> Result<()> {
+    let canvas = Canvas {
+        screen: None,
+        scale: 1.,
+    };
+    let xml = "<MacroEvent><MouseMovement>
+        <MouseMovementEvent><Type>3</Type><X>4</X></MouseMovementEvent>
+        <MouseMovementEvent><Type>3</Type><Y>-3</Y></MouseMovementEvent>
+    </MouseMovement></MacroEvent>";
+    let read = |s: &str| -> Result<Vec<Step>> {
+        let doc = roxmltree::Document::parse(s)?;
+        let mut steps = Vec::new();
+        samples(doc.root_element(), 3, canvas, &mut steps)?;
+        Ok(steps)
+    };
+    assert_eq!(read(xml)?, [Step::Offset(4, 0), Step::Offset(0, -3)]);
+    assert!(read(&xml.replace("MouseMovementEvent", "Buffer")).is_err());
+    assert!(read(&xml.replace("<X>", "<Y/><X>")).is_err());
     Ok(())
 }
 

@@ -7,6 +7,7 @@ pub const DONGLE: u16 = 0x00e8;
 // The physical ring-finger switch defaults to HyperShift. Its ID stays
 // the same when the user assigns a different action.
 pub const RING_FINGER: u8 = 0x39;
+pub const PROFILE_SWITCH: u8 = 14;
 pub static NAGA: Model = Model {
     key: "naga-v3-pro",
     name: "Naga V3 Pro",
@@ -24,7 +25,7 @@ pub static NAGA: Model = Model {
         (12, "Index rear"),
         (106, "Wheel mode"),
         (128, "Top button"),
-        (14, "Profile"),
+        (PROFILE_SWITCH, "Profile switch (underside)"),
     ],
     zones: &[(4, "Logo"), (1, "Wheel"), (5, "Thumb grid")],
     plates: &[(64, 12), (80, 6), (4, 2)],

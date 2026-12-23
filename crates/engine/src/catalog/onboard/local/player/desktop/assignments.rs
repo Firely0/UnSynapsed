@@ -13,9 +13,11 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Actions(Vec<Program>);
 impl Actions {
-    pub fn insert(&mut self, a: &Assignment, library: &[Sequence]) -> Result<usize> {
+    pub fn insert(&mut self, a: &Assignment, library: &[Sequence], pulse: bool) -> Result<usize> {
+        let program = Program::compile(a, library)?;
+        program.check_trigger(pulse)?;
         let index = self.0.len();
-        self.0.push(Program::compile(a, library)?);
+        self.0.push(program);
         Ok(index)
     }
     pub fn append(&mut self, mut other: Self) -> usize {

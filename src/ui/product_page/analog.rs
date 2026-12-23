@@ -88,12 +88,12 @@ impl Editor {
             .filter(|(id, _)| **id != b.id)
             .filter_map(|(key, rule)| Some((rule.mapping()?.target, key)))
             .collect::<BTreeMap<_, _>>();
-        overline(ui, self.port.title());
+        overline(ui, tr(self.port.title()));
         if self.port == Port::Joystick {
             let old = self.axes;
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.axes, false, "Button");
-                ui.radio_value(&mut self.axes, true, "Direction");
+                ui.radio_value(&mut self.axes, false, tr("Button"));
+                ui.radio_value(&mut self.axes, true, tr("Direction"));
             });
             if self.axes != old {
                 self.selected = None;
@@ -101,15 +101,15 @@ impl Editor {
             }
         }
         let title = if self.port == Port::Controller {
-            "Select controller action"
+            tr("Select controller action")
         } else if self.axes {
-            "Select direction"
+            tr("Select direction")
         } else {
-            "Select button"
+            tr("Select button")
         };
         let label = self
             .selected
-            .map(|d| d.name())
+            .map(|d| notice(d.name()))
             .unwrap_or_else(|| title.into());
         ComboBox::from_id_salt(("controller-pick", self.port.title()))
             .selected_text(&label)
@@ -120,11 +120,11 @@ impl Editor {
                     let disabled = used.get(&d);
                     let response = ui
                         .add_enabled_ui(disabled.is_none(), |ui| {
-                            ui.selectable_label(Some(d) == self.selected, d.name())
+                            ui.selectable_label(Some(d) == self.selected, notice(d.name()))
                         })
                         .inner;
                     if let Some(key) = disabled {
-                        response.on_disabled_hover_text(format!("Already assigned to {key}"));
+                        response.on_disabled_hover_text(trf!("Already assigned to {0}", key));
                     } else if response.clicked() {
                         self.selected = Some(d);
                         self.preview = 0;
@@ -162,14 +162,14 @@ impl Editor {
             .on_hover_text(label);
     }
     fn sensitivity(&mut self, ui: &mut Ui, model: u16) {
-        overline(ui, "Analog sensitivity");
+        overline(ui, tr("Analog sensitivity"));
         let prev = self.preset;
         ComboBox::from_id_salt("pad response")
-            .selected_text(PRESETS[prev])
+            .selected_text(tr(PRESETS[prev]))
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (i, label) in PRESETS.iter().enumerate() {
-                    ui.selectable_value(&mut self.preset, i, *label);
+                    ui.selectable_value(&mut self.preset, i, tr(label));
                 }
             });
         if prev != self.preset {
@@ -227,7 +227,7 @@ impl Editor {
             } else {
                 CursorIcon::Grab
             })
-            .on_hover_text("Drag a point to customize its response");
+            .on_hover_text(tr("Drag a point to customize its response"));
         let draw = ui.painter();
         draw.rect_filled(canvas, 3, TILE);
         for i in 0..=4 {
@@ -278,7 +278,7 @@ impl Editor {
                 }
             });
         }
-        if small(ui, "Reset curve").clicked() {
+        if small(ui, tr("Reset curve")).clicked() {
             self.curve = Curve::preset(model, 0);
             self.preset = 0;
             self.point = None;
@@ -290,13 +290,15 @@ impl Editor {
             ui.separator();
             caption(
                 ui,
-                "This input has two positions. Press for full output and release to return to neutral.",
+                tr(
+                    "This input has two positions. Press for full output and release to return to neutral.",
+                ),
             );
             caption(
                 ui,
-                "Save starts local playback while UnSynapsed runs. Release the control first.",
+                tr("Save starts local playback while UnSynapsed runs. Release the control first."),
             );
-            caption(ui, self.port.backend());
+            caption(ui, tr(self.port.backend()));
             return;
         }
         let max = crate::catalog::onboard::actuation::maximum(p.model);
@@ -307,7 +309,7 @@ impl Editor {
                     self.sensitivity(ui, p.model);
                 }
             } else {
-                overline(ui, "Actuation point");
+                overline(ui, tr("Actuation point"));
                 let min = (pad::limits(p.model).0 / 1000) as u8;
                 strokes::slider(
                     ui,
@@ -318,15 +320,15 @@ impl Editor {
                 );
             }
             ui.separator();
-            overline(ui, "Preview");
+            overline(ui, tr("Preview"));
             strokes::slider(ui, &mut self.preview, 0, max, ui.available_width() - 88.);
             if let Some(rule) = self.rule() {
                 let value = rule.value(p.model, u16::from(self.preview) * 1000);
                 let label = if !target.analog() {
                     if value > 0 {
-                        "Pressed".into()
+                        tr("Pressed").into()
                     } else {
-                        "Released".into()
+                        tr("Released").into()
                     }
                 } else {
                     format!("{value} / 255")
@@ -342,7 +344,7 @@ impl Editor {
                 ui.horizontal(|ui| {
                     ui.colored_label(GREEN, label);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small(ui, "Release").clicked() {
+                        if small(ui, tr("Release")).clicked() {
                             self.preview = 0;
                         }
                     });
@@ -352,9 +354,11 @@ impl Editor {
         ui.separator();
         caption(
             ui,
-            "Test switches and enable playback under Customize → Local key playback. Preview stays in this editor.",
+            tr(
+                "Test switches and enable playback under Customize → Local key playback. Preview stays in this editor.",
+            ),
         );
-        caption(ui, self.port.backend());
+        caption(ui, tr(self.port.backend()));
     }
 }
 
@@ -368,7 +372,7 @@ impl App {
         mut editor: Editor,
     ) -> bool {
         let saved = assigned(&self.library, p, b);
-        let remove = saved.is_some() && command(ui, "Remove local action").clicked();
+        let remove = saved.is_some() && command(ui, tr("Remove local action")).clicked();
         editor.body(ui, &self.library, p, b);
         let rule = editor.rule();
         let result = if pad::digital(p, b) {
@@ -383,17 +387,19 @@ impl App {
             Ok(())
         });
         if let Err(e) = &result {
-            caption(ui, e.to_string());
+            caption(ui, notice(e.to_string()));
         }
         let valid = (remove || rule.is_some() && result.is_ok()) && self.pending.is_none();
         let mut cancel = false;
         let mut save = false;
         footer.horizontal(|ui| {
-            cancel = ui.add_sized([84., 26.], Button::new("CANCEL")).clicked();
+            cancel = ui
+                .add_sized([84., 26.], Button::new(tr("CANCEL")))
+                .clicked();
             save = ui
                 .add_enabled(
                     valid,
-                    Button::new(RichText::new("SAVE LOCALLY").color(if valid {
+                    Button::new(RichText::new(tr("SAVE LOCALLY")).color(if valid {
                         BLACK
                     } else {
                         SOFT

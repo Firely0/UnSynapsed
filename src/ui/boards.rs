@@ -95,7 +95,7 @@ impl Group {
         let custom = members.iter().any(|(_, b)| mapped(b).is_some());
         let tip = members
             .iter()
-            .map(|(_, b)| b.label.as_str())
+            .map(|(_, b)| input_caption(&b.label))
             .collect::<Vec<_>>()
             .join("  ·  ");
         let (hover, clicked) = board.show(ui, index, active, custom, tip);
@@ -108,11 +108,11 @@ impl Group {
             INK
         };
         if board.labels() {
-            text(
+            fit_label(
                 ui,
-                r.center(),
-                Align2::CENTER_CENTER,
-                &self.name,
+                r,
+                Align::Center,
+                tr(&self.name),
                 (r.width() / 4.).clamp(8., 12.),
                 color,
             );
@@ -126,10 +126,10 @@ impl Group {
             .open_memory(None)
             .show(|ui| {
                 for (i, key) in &members {
-                    let mut title = key.label.clone();
+                    let mut title = input_caption(&key.label);
                     if let Some(current) = mapped(key) {
                         title.push_str("  ·  ");
-                        title.push_str(&current.label());
+                        title.push_str(&product_page::assignment_text(current, product));
                     }
                     if ui
                         .add_enabled(row.editable(product, key, shift), Button::new(title))

@@ -451,10 +451,8 @@ impl App {
             self.msg = match (plan.key_count(), plan.dpi) {
                 (0, None) => format!("{name} · Previous live settings released"),
                 (0, Some(_)) => format!("{name} · Live DPI verified"),
-                (n, dpi) => format!(
-                    "{name} · {n} live button assignments{} verified",
-                    if dpi.is_some() { " and DPI" } else { "" }
-                ),
+                (n, Some(_)) => format!("{name} · {n} live button assignments and DPI verified"),
+                (n, None) => format!("{name} · {n} live button assignments verified"),
             };
             self.hardware.message.clone_from(&self.msg);
             if self.hardware.selected == Some(plan.pid) {

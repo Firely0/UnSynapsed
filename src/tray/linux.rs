@@ -1,6 +1,7 @@
 //! StatusNotifierItem uses the local desktop session bus. If the desktop
 //! has no tray host, closing the window follows the normal quit path.
 use super::{Item, desktop::Signals};
+use crate::i18n::Language;
 use ksni::{
     MenuItem,
     blocking::TrayMethods,
@@ -10,6 +11,7 @@ use std::sync::{Arc, mpsc};
 
 struct Indicator {
     actions: Arc<Signals>,
+    language: Language,
     entries: Vec<Item>,
 }
 fn text(name: &str) -> String {
@@ -58,7 +60,7 @@ impl ksni::Tray for Indicator {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut menu = vec![
             StandardItem {
-                label: "Show Window".into(),
+                label: self.language.text("Show Window").into(),
                 activate: Box::new(|s: &mut Self| s.actions.show()),
                 ..Default::default()
             }
@@ -103,7 +105,7 @@ impl ksni::Tray for Indicator {
         menu.push(MenuItem::Separator);
         menu.push(
             StandardItem {
-                label: "Exit".into(),
+                label: self.language.text("Exit").into(),
                 activate: Box::new(|s: &mut Self| s.actions.exit()),
                 ..Default::default()
             }
@@ -114,7 +116,7 @@ impl ksni::Tray for Indicator {
 }
 
 enum Message {
-    Menu(Vec<Item>),
+    Menu(Vec<Item>, Language),
     Notice(String, String),
 }
 pub(super) struct Platform(mpsc::Sender<Message>);
@@ -155,11 +157,13 @@ impl Platform {
             return None;
         }
         let (tx, rx) = mpsc::channel::<Message>();
+        let language = Language::current();
         std::thread::Builder::new()
             .name("desktop-menu".into())
             .spawn(move || {
                 let icon = Indicator {
                     actions: actions.clone(),
+                    language,
                     entries: vec![],
                 };
                 let Ok(handle) = icon.spawn() else {
@@ -168,8 +172,14 @@ impl Platform {
                 actions.available(true);
                 while !handle.is_closed() {
                     match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-                        Ok(Message::Menu(rows)) => {
-                            if handle.update(|i| i.entries = rows).is_none() {
+                        Ok(Message::Menu(rows, language)) => {
+                            if handle
+                                .update(|i| {
+                                    i.language = language;
+                                    i.entries = rows;
+                                })
+                                .is_none()
+                            {
                                 break;
                             }
                         }
@@ -189,7 +199,9 @@ impl Platform {
         Some(Self(tx))
     }
     pub fn set_items(&self, items: &[Item]) {
-        let _ = self.0.send(Message::Menu(items.to_vec()));
+        let _ = self
+            .0
+            .send(Message::Menu(items.to_vec(), Language::current()));
     }
     pub fn notify(&self, title: &str, message: &str) {
         let _ = self.0.send(Message::Notice(title.into(), message.into()));

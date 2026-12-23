@@ -223,6 +223,9 @@ impl Transport for Radio {
         Some((self.receiver.pid, self.shared))
     }
     fn send(&mut self, report: &[u8; 90]) -> Result<()> {
+        self.send_observed(report, &std::cell::Cell::new(false))
+    }
+    fn send_observed(&mut self, report: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
         // Upper transaction bits select the dual-link endpoint. The low
         // five are request IDs. Never turn a receiver-specific operation
         // (0xe0) into a child command, or send it to the opposite endpoint.
@@ -247,7 +250,7 @@ impl Transport for Radio {
         if report[6] == 0 && report[7] & 0x7f == 0x40 {
             self.check_polling(report)?;
         }
-        self.receiver.io.send(report)
+        self.receiver.io.send_observed(report, written)
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.receiver.io.recv()
@@ -563,6 +566,13 @@ mod tests {
         assert!(mouse.request(MOUSE, 0, 0x40, 2, &[1, 1]).is_err());
         device.borrow_mut().slots[3] = 0xa6;
         assert!(mouse.request(MOUSE, 0, 0x40, 2, &[0, 4]).is_err());
+        // The receiver rejects a stale child before forwarding the SET.
+        let written = std::cell::Cell::new(false);
+        let mut report = [0; 90];
+        report[1] = MOUSE;
+        report[5..10].copy_from_slice(&[2, 0, 0x40, 0, 4]);
+        assert!(mouse.io.send_observed(&report, &written).is_err());
+        assert!(!written.get());
         assert_eq!(
             device
                 .borrow()

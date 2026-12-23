@@ -9,18 +9,20 @@ impl App {
         {
             caption(
                 ui,
-                "Choose the local target for this imported action. List positions can change between installations.",
+                tr(
+                    "Choose the local target for this imported action. List positions can change between installations.",
+                ),
             );
             for (key, title) in [
-                ("name", "Device"),
-                ("guid", "Profile ID"),
-                ("DPIndex", "Device index"),
-                ("RadioIndex", "Option"),
-                ("PIndex", "Profile index"),
-                ("Switch", "Switch lighting"),
-                ("EffectIndex", "Effect index"),
-                ("LIndex", "Lighting index"),
-                ("LId", "Lighting ID"),
+                ("name", tr("Device")),
+                ("guid", tr("Profile ID")),
+                ("DPIndex", tr("Device index")),
+                ("RadioIndex", tr("Option")),
+                ("PIndex", tr("Profile index")),
+                ("Switch", tr("Switch lighting")),
+                ("EffectIndex", tr("Effect index")),
+                ("LIndex", tr("Lighting index")),
+                ("LId", tr("Lighting ID")),
             ] {
                 if let Some(value) = source
                     .get(key)
@@ -43,17 +45,17 @@ impl App {
         }
         if let Action::Profile { scene, .. } = selected {
             let mut after = scene.clone();
-            overline(ui, "Switch lighting with this profile");
+            overline(ui, tr("Switch lighting with this profile"));
             let label = scene.as_ref().map_or_else(
-                || "Off".to_owned(),
-                |s| format!("{} · {}", s.target.name(), s.name),
+                || tr("Off").to_owned(),
+                |s| format!("{} · {}", studio::output_name(s.target), s.name),
             );
             ComboBox::from_id_salt("profile-scene")
                 .width(ui.available_width().min(244.))
                 .truncate()
                 .selected_text(&label)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut after, None, "Off");
+                    ui.selectable_value(&mut after, None, tr("Off"));
                     let scenes = self.room_scenes();
                     let mut available = false;
                     for target in self.scene_outputs() {
@@ -76,12 +78,12 @@ impl App {
                             ui.selectable_value(
                                 &mut after,
                                 Some(value),
-                                format!("{} · {name}", target.name()),
+                                format!("{} · {name}", studio::output_name(target)),
                             );
                         }
                     }
                     if !available {
-                        caption(ui, "Save a compatible scene in Gamer Room first.");
+                        caption(ui, tr("Save a compatible scene in Gamer Room first."));
                     }
                 })
                 .response
@@ -120,7 +122,7 @@ impl App {
                         continue;
                     };
                     if first {
-                        overline(ui, target.name());
+                        overline(ui, studio::output_name(target));
                         first = false;
                     }
                     available = true;
@@ -138,7 +140,7 @@ impl App {
             if !available {
                 caption(
                     ui,
-                    "Connect a lighting device and save a compatible scene in Gamer Room.",
+                    tr("Connect a lighting device and save a compatible scene in Gamer Room."),
                 );
             }
         } else {
@@ -152,7 +154,7 @@ impl App {
             if available.is_empty() {
                 caption(
                     ui,
-                    "Connect a device and store its profiles in Onboard Profiles first.",
+                    tr("Connect a device and store its profiles in Onboard Profiles first."),
                 );
             }
             for (model, items) in available {
@@ -171,7 +173,7 @@ impl App {
                     }
                 }
                 for item in items {
-                    let text = format!("Slot {} · {}", item.slot.id, item.name);
+                    let text = trf!("Slot {0} · {1}", item.slot.id, item.name);
                     choice(
                         ui,
                         Action::Profile {

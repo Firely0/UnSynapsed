@@ -89,22 +89,22 @@ fn matches(item: &Symbol, group: usize, query: &str) -> bool {
 fn draw(ui: &mut Ui, state: &mut Panel, width: f32) -> Option<char> {
     ui.horizontal_wrapped(|ui| {
         ComboBox::from_id_salt("character-category")
-            .selected_text(GROUPS[state.category])
+            .selected_text(tr(GROUPS[state.category]))
             .width(107.)
             .show_ui(ui, |ui| {
                 for (i, &g) in GROUPS.iter().enumerate() {
-                    if ui.selectable_value(&mut state.category, i, g).clicked() {
+                    if ui.selectable_value(&mut state.category, i, tr(g)).clicked() {
                         state.query.clear();
                     }
                 }
             });
-        if small(ui, "Clear").clicked() {
+        if small(ui, tr("Clear")).clicked() {
             state.query.clear();
         }
     });
     ui.add(
         TextEdit::singleline(&mut state.query)
-            .hint_text("Name or U+ code")
+            .hint_text(tr("Name or U+ code"))
             .desired_width(width)
             .char_limit(64),
     );
@@ -120,7 +120,7 @@ fn draw(ui: &mut Ui, state: &mut Panel, width: f32) -> Option<char> {
             .collect::<Vec<_>>()
     });
     if entries.is_empty() {
-        caption(ui, "No matching characters");
+        caption(ui, tr("No matching characters"));
         return None;
     }
     let mut pick = None;
@@ -170,11 +170,11 @@ pub(super) fn field(ui: &mut Ui, text: &mut String, limit: Limit, width: f32) {
     let mut output = match limit {
         Limit::Macro => TextEdit::multiline(text)
             .desired_rows(5)
-            .hint_text("Enter Text"),
+            .hint_text(tr("Enter Text")),
         Limit::Block => TextEdit::multiline(text)
             .desired_rows(4)
             .char_limit(4096)
-            .hint_text("Enter text to paste"),
+            .hint_text(tr("Enter text to paste")),
     }
     .desired_width(width)
     .show(ui);
@@ -189,9 +189,9 @@ pub(super) fn field(ui: &mut Ui, text: &mut String, limit: Limit, width: f32) {
     }
     ui.horizontal_wrapped(|ui| {
         let title = if state.opened {
-            "Hide symbols"
+            tr("Hide symbols")
         } else {
-            "Emoji & symbols"
+            tr("Emoji & symbols")
         };
         if small(ui, title).clicked() {
             state.opened = !state.opened;
@@ -207,12 +207,12 @@ pub(super) fn field(ui: &mut Ui, text: &mut String, limit: Limit, width: f32) {
             LazyLock::new(crate::launcher::properties::has_character_map);
         if *AVAILABLE {
             let name = if cfg!(target_os = "macos") {
-                "Character Viewer"
+                tr("Character Viewer")
             } else {
-                "Character Map"
+                tr("Character Map")
             };
             if small(ui, name)
-                .on_hover_text(format!("Launch {name}"))
+                .on_hover_text(trf!("Launch {0}", name))
                 .clicked()
             {
                 output.response.request_focus();
@@ -232,7 +232,7 @@ pub(super) fn field(ui: &mut Ui, text: &mut String, limit: Limit, width: f32) {
         }
     });
     if let Some(problem) = &state.tool_error {
-        caption(ui, problem);
+        caption(ui, notice(problem));
     }
     if state.opened {
         if let Some(ch) = draw(ui, &mut state, width) {
@@ -254,7 +254,7 @@ pub(super) fn field(ui: &mut Ui, text: &mut String, limit: Limit, width: f32) {
             }
         }
         if state.notice {
-            caption(ui, "Select text to replace or make more room.");
+            caption(ui, tr("Select text to replace or make more room."));
         }
     }
     ui.data_mut(|m| m.insert_temp(id, state));

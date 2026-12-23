@@ -136,19 +136,28 @@ impl App {
         CentralPanel::default().show(root, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(100.);
-                heading(ui, "Game recording");
+                heading(ui, tr("Game recording"));
                 ui.heading(&status);
-                ui.label(format!(
-                    "{} events  ·  Two-minute limit",
+                ui.label(trf!(
+                    "{0} events  ·  Two-minute limit",
                     self.seq
                         .steps
                         .len()
                         .saturating_sub(self.editor.record_start)
                 ));
-                ui.label(
+                ui.label(tr(
                     "Only selected game controls are included. Leaving the game stops recording.",
-                );
-                if command(ui, if take.active() { "Stop" } else { "Cancel" }).clicked() {
+                ));
+                if command(
+                    ui,
+                    if take.active() {
+                        tr("Stop")
+                    } else {
+                        tr("Cancel")
+                    },
+                )
+                .clicked()
+                {
                     end = true;
                 }
             });
@@ -161,7 +170,7 @@ impl App {
             ctx.show_viewport_immediate(
                 ViewportId::from_hash_of("game-take"),
                 ViewportBuilder::default()
-                    .with_title("UnSynapsed · Recording")
+                    .with_title(tr("UnSynapsed · Recording"))
                     .with_inner_size([318., 64.])
                     .with_position([16., 16.])
                     .with_active(false)
@@ -185,9 +194,9 @@ impl App {
                                 );
                                 ui.label(
                                     RichText::new(if take.active() {
-                                        "UnSynapsed · Game recording"
+                                        tr("UnSynapsed · Game recording")
                                     } else {
-                                        "UnSynapsed · Ready"
+                                        tr("UnSynapsed · Ready")
                                     })
                                     .strong(),
                                 );

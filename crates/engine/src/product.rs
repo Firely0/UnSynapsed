@@ -237,6 +237,17 @@ impl Product {
         tabs
     }
 }
+/// Linked Games includes the original label in its approval digest. Keep its
+/// serialized form intact and translate only the display copy. A macro name
+/// or key legend can look exactly like a built-in command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AssignmentLabel {
+    pub text: String,
+    #[serde(skip)]
+    pub literal: bool,
+}
+
 #[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Assignment {
     pub binding: Binding,

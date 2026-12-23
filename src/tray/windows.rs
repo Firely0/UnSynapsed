@@ -1,4 +1,5 @@
 //! A notification icon attached to the existing eframe window and event loop.
+use crate::i18n::tr;
 use eframe::egui::{Context, ViewportCommand, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -40,12 +41,20 @@ thread_local! {
     static WINDOWS: RefCell<HashMap<HWND, Rc<State>>> = RefCell::new(HashMap::new());
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Exit {
+    #[default]
+    Idle,
+    Posted,
+    Repaint,
+}
+
 struct State {
     hwnd: HWND,
     ctx: Context,
     available: Cell<bool>,
     menu_open: Cell<bool>,
-    exit: Cell<bool>,
+    exit: Cell<Exit>,
     items: RefCell<Vec<Item>>,
     chosen: RefCell<Option<Item>>,
 }
@@ -79,7 +88,7 @@ impl Tray {
             menu_open: Cell::new(false),
             items: Default::default(),
             chosen: Default::default(),
-            exit: Cell::new(false),
+            exit: Cell::default(),
         }));
         WINDOWS.with_borrow_mut(|windows| windows.insert(hwnd, tray.0.clone()));
         tray.0.available.set(add(hwnd));
@@ -87,7 +96,7 @@ impl Tray {
     }
 
     pub(crate) fn hide(&self) -> bool {
-        if !self.0.available.get() || self.0.exit.get() {
+        if !self.0.available.get() || self.0.exit.get() != Exit::Idle {
             return false;
         }
         self.0
@@ -97,7 +106,7 @@ impl Tray {
     }
 
     pub(crate) fn notify(&self, title: &str, message: &str) {
-        if !self.0.available.get() || self.0.exit.get() || self.0.hwnd.is_null() {
+        if !self.0.available.get() || self.0.exit.get() != Exit::Idle || self.0.hwnd.is_null() {
             return;
         }
         let data = NOTIFYICONDATAW {
@@ -120,12 +129,17 @@ impl Tray {
         self.0.chosen.take()
     }
     pub(crate) fn show(&self) {
-        if !self.0.hwnd.is_null() {
-            self.0.show();
-        }
+        self.0.show();
     }
     pub(crate) fn take_exit(&self) -> bool {
-        self.0.exit.replace(false)
+        // An unrelated repaint may arrive before our WM_CLOSE. Leave the
+        // request queued so that it cannot turn into an ordinary X later.
+        if self.0.exit.get() == Exit::Posted
+            && !self.0.ctx.input(|i| i.viewport().close_requested())
+        {
+            return false;
+        }
+        self.0.exit.take() != Exit::Idle
     }
 }
 
@@ -142,19 +156,36 @@ fn lookup(hwnd: HWND) -> Option<Rc<State>> {
 }
 
 impl State {
+    fn request_exit(&self) {
+        if self.exit.get() != Exit::Idle {
+            return;
+        }
+        // eframe throttles redraws while hidden. A close event wakes its
+        // normal, cancellable close path without restoring or focusing the
+        // window. Post it to our own window after the menu callback unwinds.
+        if !self.hwnd.is_null() && unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) } != 0 {
+            self.exit.set(Exit::Posted);
+        } else {
+            self.exit.set(Exit::Repaint);
+            self.ctx.request_repaint();
+        }
+    }
+
     fn show(&self) {
         // Restore natively even if a hidden viewport is no longer painting.
         // The viewport command also keeps winit's flags in sync and requests a repaint.
-        unsafe {
-            ShowWindow(
-                self.hwnd,
-                if IsIconic(self.hwnd) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                },
-            );
-            SetForegroundWindow(self.hwnd);
+        if !self.hwnd.is_null() {
+            unsafe {
+                ShowWindow(
+                    self.hwnd,
+                    if IsIconic(self.hwnd) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                SetForegroundWindow(self.hwnd);
+            }
         }
         self.ctx
             .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
@@ -184,11 +215,7 @@ impl State {
                     self.ctx.request_repaint();
                 }
             }
-            EXIT => {
-                // Let the app handle an unsaved macro and shut down its worker.
-                self.exit.set(true);
-                self.show();
-            }
+            EXIT => self.request_exit(),
             _ => unsafe {
                 Shell_NotifyIconW(NIM_SETFOCUS, &identifier(self.hwnd));
             },
@@ -206,9 +233,14 @@ impl Menu {
                 return None;
             }
             let menu = Self(handle);
-            if AppendMenuW(handle, MF_STRING, SHOW as usize, w!("Show Window")) == 0
+            if AppendMenuW(
+                handle,
+                MF_STRING,
+                SHOW as usize,
+                wide(tr("Show Window")).as_ptr(),
+            ) == 0
                 || AppendMenuW(handle, MF_SEPARATOR, 0, std::ptr::null()) == 0
-                || AppendMenuW(handle, MF_STRING, EXIT as usize, w!("Exit")) == 0
+                || AppendMenuW(handle, MF_STRING, EXIT as usize, wide(tr("Exit")).as_ptr()) == 0
             {
                 return None;
             }
@@ -422,6 +454,9 @@ unsafe extern "system" fn callback(
 
 #[cfg(test)]
 impl Tray {
+    pub(crate) fn mock_posted_exit(&self) {
+        self.0.exit.set(Exit::Posted);
+    }
     pub(crate) fn mock(ctx: &Context, available: bool, exit: bool) -> Self {
         Self(Rc::new(State {
             hwnd: std::ptr::null_mut(),
@@ -430,7 +465,7 @@ impl Tray {
             menu_open: Cell::new(false),
             items: Default::default(),
             chosen: Default::default(),
-            exit: Cell::new(exit),
+            exit: Cell::new(if exit { Exit::Repaint } else { Exit::Idle }),
         }))
     }
 }
@@ -504,12 +539,24 @@ mod tests {
     }
 
     #[test]
+    fn exit_wakes_logic_without_showing_the_window() {
+        let ctx = Context::default();
+        let tray = Tray::mock(&ctx, true, false);
+        let out = ctx.run_logic(&Default::default(), |_| tray.0.request_exit());
+        assert!(out.viewport_commands.is_empty());
+        assert!(tray.take_exit());
+        assert!(!tray.take_exit());
+        let out = ctx.run_logic(&Default::default(), |_| tray.show());
+        assert!(out.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Visible(true)));
+    }
+
+    #[test]
     fn hide_requires_a_live_icon_and_respects_a_queued_exit() {
         let ctx = Context::default();
         let tray = Tray::mock(&ctx, false, false);
         assert!(!tray.hide());
         tray.0.available.set(true);
-        tray.0.exit.set(true);
+        tray.0.exit.set(Exit::Repaint);
         assert!(!tray.hide());
         assert!(tray.take_exit());
         assert!(!tray.take_exit());

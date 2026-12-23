@@ -57,7 +57,7 @@ fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<Route> {
     let Some(first) = choices.next() else {
         caption(
             ui,
-            "Connect the headset by USB or its receiver to select a playback device.",
+            tr("Connect the headset by USB or its receiver to select a playback device."),
         );
         return None;
     };
@@ -73,7 +73,7 @@ fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<Route> {
         egui::ComboBox::from_id_salt(id)
             .width(ui.available_width().min(350.))
             .truncate()
-            .selected_text(selected.map_or("Choose output", |key| list.label(key)))
+            .selected_text(selected.map_or(tr("Choose output"), |key| list.label(key)))
             .show_ui(ui, |ui| {
                 for device in list.available.iter().filter(|o| o.pid == Some(pid)) {
                     ui.selectable_value(&mut selected, Some(device.key), &device.label);
@@ -146,19 +146,25 @@ impl App {
             heading(
                 ui,
                 if mic {
-                    "Mic processing for apps"
+                    tr("Mic processing for apps")
                 } else {
-                    "Audio processing for apps"
+                    tr("Audio processing for apps")
                 },
             );
             caption(
                 ui,
                 if mic {
-                    "Start your microphone, then select UnSynapsed Mic in your voice app for mic EQ and effects. Closing the window stops this input."
+                    tr(
+                        "Start your microphone, then select UnSynapsed Mic in your voice app for mic EQ and effects. Closing the window stops this input.",
+                    )
                 } else if p.controls.contains(&Control::PlaybackEq) {
-                    "Select UnSynapsed Audio in your game or music app for local effects. Device EQ still runs on the headset."
+                    tr(
+                        "Select UnSynapsed Audio in your game or music app for local effects. Device EQ still runs on the headset.",
+                    )
                 } else {
-                    "Select UnSynapsed Audio as the output in your game or music app to hear local effects."
+                    tr(
+                        "Select UnSynapsed Audio as the output in your game or music app to hear local effects.",
+                    )
                 },
             );
             if let Some(session) = self.app_audio.get(&flow) {
@@ -166,9 +172,9 @@ impl App {
                     if command(
                         ui,
                         if mic {
-                            "Stop app mic"
+                            tr("Stop app mic")
                         } else {
-                            "Stop app audio"
+                            tr("Stop app audio")
                         },
                     )
                     .clicked()
@@ -176,14 +182,14 @@ impl App {
                         session.stop();
                     }
                     if session.route.pid != p.pid {
-                        caption(ui, "Processing another device.");
+                        caption(ui, tr("Processing another device."));
                     } else if session.opened() {
                         caption(
                             ui,
                             if mic {
-                                "UnSynapsed Mic is active."
+                                tr("UnSynapsed Mic is active.")
                             } else {
-                                "UnSynapsed Audio is active."
+                                tr("UnSynapsed Audio is active.")
                             },
                         );
                     } else {
@@ -193,7 +199,7 @@ impl App {
                 return;
             }
             if self.surround.is_some() || self.mixer.session.is_some() {
-                caption(ui, "Stop the preview or audio mixer before starting.");
+                caption(ui, tr("Stop the preview or audio mixer before starting."));
                 return;
             }
             let route = if mic {
@@ -203,11 +209,11 @@ impl App {
                         Some(input::input_route(p.pid, channel))
                     }
                     Some(_) => {
-                        caption(ui, "Unmute your headset microphone first.");
+                        caption(ui, tr("Unmute your headset microphone first."));
                         None
                     }
                     None => {
-                        caption(ui, "Select the USB microphone under Microphone below.");
+                        caption(ui, tr("Select the USB microphone under Microphone below."));
                         None
                     }
                 }
@@ -218,7 +224,7 @@ impl App {
                 match self.output_list() {
                     Some(Ok(list)) => choose_output(ui, list, p.pid),
                     Some(Err(e)) => {
-                        caption(ui, e);
+                        caption(ui, notice(e));
                         None
                     }
                     None => {
@@ -233,9 +239,9 @@ impl App {
                 if primary(
                     ui,
                     if mic {
-                        "Start app mic"
+                        tr("Start app mic")
                     } else {
-                        "Start app audio"
+                        tr("Start app audio")
                     },
                     ready,
                 ) && let Some(route) = route
@@ -253,11 +259,11 @@ impl App {
                         Err(e) => self.info(format!("{e:#}")),
                     }
                 }
-                if !mic && command(ui, "Refresh outputs").clicked() {
+                if !mic && command(ui, tr("Refresh outputs")).clicked() {
                     self.refresh_speakers();
                 }
             });
-            caption(ui, "Requires PipeWire, pipewire-pulse and pw-cat.");
+            caption(ui, tr("Requires PipeWire, pipewire-pulse and pw-cat."));
         });
         ui.add_space(12.);
     }

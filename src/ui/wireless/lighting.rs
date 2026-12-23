@@ -30,7 +30,7 @@ pub(super) fn edit(
         *draft = None;
     }
     if let Some(on) = c.power
-        && command(ui, if on { "Turn off" } else { "Turn on" }).clicked()
+        && command(ui, if on { tr("Turn off") } else { tr("Turn on") }).clicked()
     {
         *draft = Some(Setting::Power(!on));
     }
@@ -40,7 +40,7 @@ pub(super) fn edit(
         } else {
             current
         };
-        ui.label("Temperature");
+        ui.label(tr("Temperature"));
         if amount(ui, "kelvin", &mut v, range, 100, " K", true) {
             *draft = Some(Setting::Temperature(v));
         }
@@ -52,7 +52,7 @@ pub(super) fn edit(
                     (Some(Setting::White(v)), true) | (Some(Setting::Chroma(v)), false) => v,
                     _ => current,
                 };
-                ui.label(name);
+                ui.label(tr(name));
                 let limit = c.limits[usize::from(!white)];
                 if amount(ui, "level", &mut v, 0..=limit, 1, "%", limit > 0) {
                     *draft = Some(if white {
@@ -62,14 +62,14 @@ pub(super) fn edit(
                     });
                 }
                 if limit < 100 {
-                    caption(ui, format!("Max {limit}%"));
+                    caption(ui, trf!("Max {0}%", limit));
                 }
             });
         }
     }
     if let Some(effects) = c.effects {
         ui.separator();
-        overline(ui, "QUICK EFFECTS");
+        overline(ui, tr("QUICK EFFECTS"));
         let prior = match *draft {
             Some(Setting::Effect(old, v)) if old == effects => v,
             _ => effects

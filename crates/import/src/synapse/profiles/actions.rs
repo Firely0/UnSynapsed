@@ -2,7 +2,11 @@
 //! Keep macro GUIDs until conversion, so a renamed or colliding macro retains
 //! its original sequence even when two Synapse records have the same name.
 use super::*;
-use crate::bindings::keycodes::modifier;
+use crate::bindings::{
+    Sequence,
+    keycodes::modifier,
+    parts::{Layout, layout},
+};
 
 pub(super) fn shortcut(keyboard: &Value) -> Result<Binding> {
     let mut mods = 0;
@@ -254,18 +258,22 @@ fn action(row: &Value) -> Result<Assignment> {
 
 pub(super) fn resolve_macro(
     guid: &str,
+    playback: Option<Layout>,
     macros: &[Value],
     names: &mut BTreeMap<String, String>,
     out: &mut Library,
     session: &mut reuse::Session,
 ) -> Result<String> {
     if let Some(local) = names.get(guid) {
+        if let Some(expected) = playback {
+            check_playback(expected, local, out)?;
+        }
         return Ok(local.clone());
     }
     let mut matches = macros.iter().filter(|entry| entry["guid"] == guid);
     let record = matches.next().context("Missing macro")?;
     ensure!(matches.next().is_none(), "Ambiguous macro GUID");
-    let local = import_macro(record, macros, names, out, session)?;
+    let local = import_macro(record, playback, macros, names, out, session)?;
     names.insert(guid.into(), local.clone());
     Ok(local)
 }
@@ -274,6 +282,7 @@ pub(super) fn resolve_macro(
 /// record before merging so a failed child cannot leave a partial import.
 pub(super) fn import_macro(
     record: &Value,
+    playback: Option<Layout>,
     macros: &[Value],
     names: &mut BTreeMap<String, String>,
     out: &mut Library,
@@ -290,6 +299,13 @@ pub(super) fn import_macro(
     while let Some(m) = todo.pop() {
         let name = m["name"].as_str().context("Unnamed macro")?;
         let seq = from_engine(name, m, macros).with_context(|| format!("Macro “{name}”"))?;
+        // Check only the root, before adding it or its callees to the shared
+        // library, GUID cache, delay modes or reuse session.
+        if drafts.is_empty()
+            && let Some(expected) = playback
+        {
+            check_layout(expected, &seq)?;
+        }
         // from_engine verified each source GUID and its unique target name.
         let raw = crate::synapse::uses_editor(m);
         let groups = if raw {
@@ -335,40 +351,53 @@ pub(super) fn import_macro(
 
 /// An assignment can specify a multipart playback mode independently
 /// of the macro file. Never turn a missing phase list into one long press.
-pub(super) fn check_playback(group: &Value, name: &str, library: &Library) -> Result<()> {
-    use crate::bindings::parts::{Layout, layout};
-    let expected = match group["macroPlaybackOption"].as_str() {
-        Some("Sequence") => Layout::Sequence,
-        Some("Phased" | "PhasedMacro") => Layout::Phased,
-        Some(
-            "Queue" | "ContinuousHeld" | "ContinuousToggle" | "NTimes" | "Repeat" | "WhilePressed"
-            | "Toggle",
-        ) => Layout::Standard,
-        _ => return Ok(()),
-    };
+pub(super) fn playback_layout(group: &Value) -> Option<Layout> {
+    match group["macroPlaybackOption"].as_str()? {
+        "Sequence" => Some(Layout::Sequence),
+        "Phased" | "PhasedMacro" => Some(Layout::Phased),
+        "Queue" | "ContinuousHeld" | "ContinuousToggle" | "NTimes" | "Repeat" | "WhilePressed"
+        | "Toggle" => Some(Layout::Standard),
+        _ => None,
+    }
+}
+
+pub(super) fn check_playback(expected: Layout, name: &str, library: &Library) -> Result<()> {
     let m = library
         .macros
         .iter()
         .find(|m| m.name == name)
         .context("Missing macro")?;
+    check_layout(expected, m)
+}
+
+fn check_layout(expected: Layout, m: &Sequence) -> Result<()> {
     ensure!(
         layout(&m.steps)? == expected,
-        "“{name}” has a different playback type. Check its original macro events."
+        "“{}” has a different playback type. Check its original macro events.",
+        m.name
     );
     Ok(())
 }
 
 pub(super) fn assignment(
     row: &Value,
+    allowed: impl FnOnce(&Binding) -> bool,
     macros: &[Value],
     names: &mut BTreeMap<String, String>,
     out: &mut Library,
     session: &mut reuse::Session,
 ) -> Result<Assignment> {
     let mut item = action(row)?;
+    ensure!(allowed(&item.binding), "Unsupported assignment");
     if let Some(guid) = item.name.as_mut() {
-        *guid = resolve_macro(guid, macros, names, out, session)?;
-        check_playback(&row["macroGroup"], guid, out)?;
+        *guid = resolve_macro(
+            guid,
+            playback_layout(&row["macroGroup"]),
+            macros,
+            names,
+            out,
+            session,
+        )?;
     }
     Ok(item)
 }

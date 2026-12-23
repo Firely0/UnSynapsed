@@ -19,14 +19,14 @@ fn action_label(profile: &Profile, snapshot: &Snapshot, key: u16, default: &str)
         return (name.clone(), true);
     }
     let Some(v) = mapping(profile, snapshot, key) else {
-        return (default.into(), false);
+        return (notice(default), false);
     };
     let macro_name = |slot| {
         profile
             .macro_names
             .get(&key)
             .cloned()
-            .unwrap_or_else(|| snapshot.macro_label(slot))
+            .unwrap_or_else(|| onboard_macro_name(snapshot, slot))
     };
     let kind = ActionKind::from_report(&v);
     if kind.is_some_and(ActionKind::is_macro) {
@@ -44,9 +44,9 @@ fn action_label(profile: &Profile, snapshot: &Snapshot, key: u16, default: &str)
             action.kind,
             ActionKind::Profile | ActionKind::Dpi | ActionKind::Disabled | ActionKind::TurboMouse
         ) {
-            return (value, false);
+            return (notice(&value), false);
         }
-        return (default.into(), false);
+        return (notice(default), false);
     }
     if value.eq_ignore_ascii_case(default)
         || (matches!(id, 4 | 5) && kind == Some(ActionKind::Mouse) && v[2] == id)
@@ -62,9 +62,14 @@ fn action_label(profile: &Profile, snapshot: &Snapshot, key: u16, default: &str)
                         | (naga_v3_pro::RING_FINGER, Some(ActionKind::HyperShift))
                 )))
     {
-        (default.into(), false)
+        (notice(default), false)
     } else {
-        (value, kind != Some(ActionKind::Disabled))
+        let label = if matches!(kind, Some(ActionKind::Shortcut | ActionKind::TurboKey)) {
+            value
+        } else {
+            notice(value)
+        };
+        (label, kind != Some(ActionKind::Disabled))
     }
 }
 
@@ -166,20 +171,20 @@ impl App {
             let default =
                 crate::product::defaults::mouse(u16::from(id) + 256 * u16::from(self.shift))
                     .and_then(|b| b.encode().ok())
-                    .map(|r| describe(&r, |n| self.snap.macro_label(n)))
+                    .map(|r| describe(&r, |n| onboard_macro_name(&self.snap, n)))
                     .unwrap_or_else(|| title.into());
-            add(id, "Top view", title.into(), default);
+            add(id, tr("Top view"), tr(title).into(), default);
         }
         for &(base, n) in model.plates.iter().rev() {
             for i in 0..n {
                 let id = base + i;
                 let default = side_name(base, n, i);
                 let input = if n == 2 {
-                    default.clone()
+                    notice(&default)
                 } else {
-                    format!("Button {}", i + 1)
+                    trf!("Button {0}", i + 1)
                 };
-                add(id, &format!("{n}-button plate"), input, default);
+                add(id, &trf!("{0}-button plate", n), input, default);
             }
         }
         rows
@@ -284,7 +289,7 @@ impl App {
                 (10, "Scroll Down", "ScrollDown"),
                 (52, "Repeat Scroll Left", "RepeatScrollLeft"),
                 (53, "Repeat Scroll Right", "RepeatScrollRight"),
-                (14, "Cycle Up Profile", "DKM_SB_01"),
+                (naga_v3_pro::PROFILE_SWITCH, "Cycle Up Profile", "DKM_SB_01"),
                 (11, "Sensitivity Stage Up", "DKM_M_01"),
                 (12, "Sensitivity Stage Down", "DKM_M_02"),
                 (128, "Top Button", "DKM_SB_210"),
@@ -347,6 +352,12 @@ impl App {
             );
             let mut hot = selected || res.hovered();
             let mut cap_click = false;
+            let control = if side.is_none() && id == naga_v3_pro::PROFILE_SWITCH {
+                tr("Profile switch (underside)").to_owned()
+            } else {
+                input_caption(&name)
+            };
+            let tooltip = format!("{control} • {title}");
             if side.is_none() && (id != 1 || shift) {
                 let target = hit(
                     ui,
@@ -354,7 +365,7 @@ impl App {
                     ("top", id),
                 );
                 hot |= target.hovered();
-                cap_click = target.on_hover_text(&title).clicked();
+                cap_click = target.on_hover_text(&tooltip).clicked();
             }
             if let Some((_, count)) = side
                 && let Some((image, bounds, surface)) = &panel
@@ -412,8 +423,7 @@ impl App {
                 };
                 leader(ui, at, o.x + sign * 99., o + end, ink);
             }
-            if (res.on_hover_text(format!("{name} • {title}")).clicked() || cap_click) && !disabled
-            {
+            if (res.on_hover_text(tooltip).clicked() || cap_click) && !disabled {
                 clicked = Some(id);
             }
         }
@@ -436,9 +446,9 @@ impl App {
             }
             if response
                 .on_hover_text(if n == 0 {
-                    "Top view".into()
+                    tr("Top view").into()
                 } else {
-                    format!("{n}-button plate")
+                    trf!("{0}-button plate", n)
                 })
                 .clicked()
                 && plate != idx
@@ -477,7 +487,7 @@ impl App {
             ui,
             rect(o, -77., 430., 177., 36.),
             "layer",
-            &["Standard", "Hypershift"],
+            &[tr("Standard"), "Hypershift"],
             &mut layer,
         );
         if self.shift != (layer == 1)
@@ -489,7 +499,9 @@ impl App {
         help(
             ui,
             o + vec2(117., 448.),
-            "Open the button list to see all or customized assignments. Select a label to edit it.",
+            tr(
+                "Open the button list to see all or customized assignments. Select a label to edit it.",
+            ),
         );
         // Leave the entire drawer column clear while scrolling the page.
         let wheel = if drawer {
@@ -506,11 +518,11 @@ impl App {
         panel_at(
             ui,
             b,
-            "HYPERSPEED MULTI-DEVICE PAIRING",
-            "Pair the mouse with a compatible receiver.",
+            tr("HYPERSPEED MULTI-DEVICE PAIRING"),
+            tr("Pair the mouse with a compatible receiver."),
         );
         self.artwork.symbol(ui, "pair", b.min + vec2(62., 93.), 43.);
-        if link_at(ui, b.min + vec2(104., 89.), "Open Pairing Utility") {
+        if link_at(ui, b.min + vec2(104., 89.), tr("Open Pairing Utility")) {
             self.pair.open_for_connected(&self.hardware.connected);
         }
     }
@@ -518,20 +530,22 @@ impl App {
         panel_at(
             ui,
             rect(o, 0., 0., 600., 626.),
-            "SCROLL WHEEL",
-            "Lift the mouse off its dock before changing modes. The wheel button cycles through enabled modes.",
+            tr("SCROLL WHEEL"),
+            tr(
+                "Lift the mouse off its dock before changing modes. The wheel button cycles through enabled modes.",
+            ),
         );
-        label_at(ui, o, 40., 80., "SCROLLING MODE");
+        label_at(ui, o, 40., 80., tr("SCROLLING MODE"));
         text(
             ui,
             o + vec2(40., 104.),
             Align2::LEFT_CENTER,
-            "Choose 24 tactile steps for precision or Free-Spin for speed.",
+            tr("Choose 24 tactile steps for precision or Free-Spin for speed."),
             13.,
             INK,
         );
         let mut mode = self.p.mode as usize;
-        let names = crate::device::WHEEL_MODES;
+        let names = crate::catalog::scroll::MODES.map(tr);
         selectable_segments(
             ui,
             rect(o, 40., 125., 348., 36.),
@@ -545,16 +559,16 @@ impl App {
             ui,
             o + vec2(40., 185.),
             Align2::LEFT_CENTER,
-            "Disable up to 2 scrolling modes to suit your preference.",
+            tr("Disable up to 2 scrolling modes to suit your preference."),
             13.,
             SOFT,
         );
-        for (i, t) in names.iter().enumerate() {
+        for (i, label) in crate::catalog::scroll::DISABLE.into_iter().enumerate() {
             let mut disabled = self.p.enabled & (1 << i) == 0;
             check(
                 ui,
                 o + vec2(40., 203. + i as f32 * 37.),
-                &format!("Disable {t}"),
+                tr(label),
                 &mut disabled,
             );
             if disabled {
@@ -591,11 +605,16 @@ impl App {
                 ui,
                 o + vec2(40., y),
                 Align2::LEFT_CENTER,
-                label,
+                tr(label),
                 14.,
                 foreground,
             );
-            let at = o + vec2(x, y - 9.);
+            let width = ui
+                .painter()
+                .layout_no_wrap(tr(label).into(), FontId::proportional(14.), foreground)
+                .size()
+                .x;
+            let at = o + vec2(f32::max(x, 52. + width), y - 9.);
             if free_spin {
                 toggle(ui, at, label, switch);
             } else {
@@ -603,16 +622,18 @@ impl App {
                 ui.painter().rect_filled(r, 9, EDGE);
                 ui.painter().circle_filled(at + vec2(9., 9.), 7., PANEL);
                 ui.interact(r, ui.id().with(label), Sense::hover())
-                    .on_hover_text("Enable Free-Spin to use this setting.");
+                    .on_hover_text(tr("Enable Free-Spin to use this setting."));
             }
             let first = y < 400.;
             let lines = if first {
-                &["Amplifies your scrolling speed when in Free-Spinning mode."][..]
+                &[tr(
+                    "Amplifies your scrolling speed when in Free-Spinning mode.",
+                )][..]
             } else {
                 &[
-                    "Flick the wheel to switch to Free-Spin automatically.",
-                    "When the wheel stops, it returns to Tactile mode.",
-                    "Choose how fast to spin the wheel to trigger Smart-Reel.",
+                    tr("Flick the wheel to switch to Free-Spin automatically."),
+                    tr("When the wheel stops, it returns to Tactile mode."),
+                    tr("Choose how fast to spin the wheel to trigger Smart-Reel."),
                 ][..]
             };
             for (i, t) in lines.iter().enumerate() {
@@ -637,7 +658,7 @@ impl App {
             ) {
                 *level = (4. * f).round() as u8;
             }
-            for (x, t) in [(54., "LOW"), (300., "MEDIUM"), (544., "HIGH")] {
+            for (x, t) in [(54., tr("LOW")), (300., tr("MEDIUM")), (544., tr("HIGH"))] {
                 text(
                     ui,
                     o + vec2(x, top + 23.),
@@ -659,14 +680,14 @@ impl App {
                 ui,
                 o + vec2(40., 590.),
                 Align2::LEFT_CENTER,
-                "Lift the mouse off the pad and move it to wake it.",
+                tr("Lift the mouse off the pad and move it to wake it."),
                 13.,
                 SOFT,
             );
         }
     }
     pub(super) fn pairing(&mut self, ui: &mut Ui) {
-        self.dock_wireless_card(ui, DOCK, None);
+        self.dock_wireless_card(ui, DOCK);
     }
 }
 #[cfg(test)]
@@ -797,6 +818,46 @@ mod tests {
         assert!(a.library == saved);
         assert!(a.pending.is_none());
         assert!(!action_label(&a.live_profile(Target::Mouse), &a.snap, 65, "2").1);
+    }
+
+    #[test]
+    fn translated_actions_keep_names_and_key_legends_intact() {
+        Language::Japanese.activate();
+        let mut snap = Snapshot::default();
+        let id = 17;
+        assert_eq!(
+            onboard_macro_name(&snap, id),
+            tr("Macro • name unavailable")
+        );
+        snap.names.insert(id, "Save".into());
+        assert_eq!(onboard_macro_name(&snap, id), "Save");
+        snap.names.insert(id + 1, "Save".into());
+        let name = onboard_macro_name(&snap, id);
+        assert_eq!(name, trf!("{0} (slot {1})", "Save", id));
+        let mut held = Binding::new(ActionKind::MacroHeld);
+        held.value = id;
+        assert_eq!(
+            action_text(&held.encode().unwrap(), |slot| onboard_macro_name(
+                &snap, slot
+            )),
+            trf!("{0} · held", name)
+        );
+        let key = Binding {
+            value: 76,
+            ..Binding::default()
+        };
+        let raw = key.encode().unwrap();
+        assert_eq!(action_text(&raw, |_| unreachable!()), "Delete");
+        assert_ne!(tr("Delete"), "Delete");
+        assert_eq!(input_caption("Delete"), "Delete");
+        assert_eq!(input_caption("Scroll up"), tr("Scroll up"));
+        assert_ne!(input_caption("Scroll up"), "Scroll up");
+        snap.bindings.insert(65, raw);
+        assert_eq!(
+            action_label(&Profile::default(), &snap, 65, "2"),
+            ("Delete".into(), true)
+        );
+        Language::English.activate();
     }
 
     #[test]

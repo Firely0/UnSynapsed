@@ -33,8 +33,13 @@ impl Target {
                         .usage
                         .and_then(|id| key_binds::unique_input(p, false, id, self.row))
                     {
-                        Some(i) => format!("Assigned Key  ·  {}", p.layout().buttons[i].label),
-                        None => "Choose an assignable key, or use the list in Key Binds.".into(),
+                        Some(i) => trf!(
+                            "Assigned Key  ·  {0}",
+                            input_caption(&p.layout().buttons[i].label)
+                        ),
+                        None => {
+                            tr("Choose an assignable key, or use the list in Key Binds.").into()
+                        }
                     },
                 );
             }
@@ -42,7 +47,7 @@ impl Target {
                 RichText::new(
                     self.note
                         .as_deref()
-                        .unwrap_or("Press the destination key in this window."),
+                        .unwrap_or(tr("Press the destination key in this window.")),
                 )
                 .color(GREEN),
             );
@@ -94,21 +99,21 @@ impl App {
         boards: &[(&Product, record_switch::Shortcut)],
     ) {
         ui.separator();
-        overline(ui, "ON-THE-FLY RECORDING");
+        overline(ui, tr("ON-THE-FLY RECORDING"));
         let start = !self.dirty() && self.load_error.is_none();
         if !start {
-            caption(ui, "Save this macro first.");
+            caption(ui, tr("Save this macro first."));
         } else {
             caption(
                 ui,
-                "Arm one take in this window. Press the shortcut twice, then choose a key.",
+                tr("Arm one take in this window. Press the shortcut twice, then choose a key."),
             );
         }
         for &(board, key) in boards {
             ui.add(Label::new(board.name).truncate())
                 .on_hover_text(board.name);
             if ui
-                .add_enabled(start, Button::new(format!("Arm {}", key.name)))
+                .add_enabled(start, Button::new(trf!("Arm {0}", key.name)))
                 .clicked()
             {
                 match record_switch::Switch::open(board) {
@@ -167,24 +172,29 @@ impl App {
         CentralPanel::default().show(root, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(108.);
-                heading(ui, "On-the-fly macro recording");
+                heading(ui, tr("On-the-fly macro recording"));
                 ui.label(PRODUCTS[&a.input.pid].name);
                 ui.add_space(24.);
                 if a.started.is_some() {
                     ui.heading(
-                        RichText::new(format!("Recording  ·  {} events", a.events.len()))
+                        RichText::new(trf!("Recording  ·  {0} events", a.events.len()))
                             .color(GREEN),
                     );
-                    ui.label(format!(
-                        "Press {key} to stop, then choose the destination key."
+                    ui.label(trf!(
+                        "Press {0} to stop, then choose the destination key.",
+                        key
                     ));
                 } else {
-                    ui.heading(format!("Press {key} to start"));
-                    ui.label("This records keystrokes, clicks and scrolling in this window only.");
+                    ui.heading(trf!("Press {0} to start", key));
+                    ui.label(tr(
+                        "This records keystrokes, clicks and scrolling in this window only.",
+                    ));
                 }
-                ui.label("Press Esc or switch windows to cancel. Two-minute limit.");
+                ui.label(tr(
+                    "Press Esc or switch windows to cancel. Two-minute limit.",
+                ));
                 ui.add_space(20.);
-                abort = command(ui, "Cancel").clicked();
+                abort = command(ui, tr("Cancel")).clicked();
             });
         });
         if abort {

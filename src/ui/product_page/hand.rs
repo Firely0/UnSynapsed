@@ -23,6 +23,19 @@ pub(super) fn physical<'a>(left: bool, layout: &'a [Input], key: &'a Input) -> &
         .find(|k| k.view == key.view && k.id == counterpart)
         .unwrap_or(key)
 }
+// Synapse draws the underside switch on the top view. Keep its physical
+// location separate from the factory action and from numbered side buttons.
+pub(super) fn profile_switch(p: &Product, key: &Input) -> bool {
+    p.family == "Mouse" && key.input == "DKM_SB_01"
+}
+pub(super) fn caption(p: &Product, key: &Input) -> String {
+    if profile_switch(p, key) {
+        super::tr("Profile switch (underside)").into()
+    } else {
+        super::input_caption(&key.label)
+    }
+}
+
 pub(super) fn default_action(p: &Product, key: &Input, shift: bool) -> String {
     // An input name such as "Left side 5" identifies a physical cap.
     // Its factory function can be Forward, Back or Disabled.
@@ -36,9 +49,9 @@ pub(super) fn default_action(p: &Product, key: &Input, shift: bool) -> String {
         && let Some(binding) = crate::product::defaults::binding(p.model, &key.id, shift)
         && let Ok(data) = binding.encode()
     {
-        return crate::bindings::describe(&data, |_| "Macro".into());
+        return super::action_text(&data, |_| super::tr("Macro").into());
     }
-    key.label.clone()
+    super::input_caption(&key.label)
 }
 impl App {
     pub(super) fn mouse_left_handed(&self, p: &Product) -> bool {
@@ -77,6 +90,41 @@ impl App {
 mod tests {
     use super::*;
     use crate::catalog::PRODUCTS;
+    #[test]
+    fn underside_control_is_separate_from_thumb_and_ring_switches() {
+        let mut routes = std::collections::BTreeSet::new();
+        for p in PRODUCTS.values() {
+            for b in &p.layout().buttons {
+                if profile_switch(p, b) {
+                    assert_eq!(b.view, "Top view");
+                    assert_eq!(
+                        crate::catalog::buttons::mouse_id(p, &b.input, &b.view),
+                        Some(14)
+                    );
+                    assert_eq!(caption(p, b), "Profile switch (underside)");
+                    assert_eq!(default_action(p, b, false), "Cycle up profile");
+                    routes.insert(p.pid);
+                } else if p.family == "Mouse" {
+                    assert_ne!(caption(p, b), "Profile switch (underside)");
+                }
+            }
+        }
+        for pid in [0x00a7, 0x00a8, 0x00a9, 0x00e7, 0x00e8] {
+            assert!(routes.contains(&pid));
+        }
+        let p = &PRODUCTS[&0x00a7];
+        let thumb = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| b.id == "side-2-KEY_1")
+            .unwrap();
+        assert_eq!(caption(p, thumb), "Side button 1");
+        assert_eq!(
+            crate::catalog::buttons::physical(p, &thumb.input, &thumb.view),
+            Some(80)
+        );
+    }
     #[test]
     fn mirrored_views_keep_input_ids_and_unpaired_buttons() {
         let mut routes = 0;

@@ -10,6 +10,9 @@ mod x11;
 pub mod assignments;
 pub mod controls;
 mod guard;
+pub use super::hold::held_chord;
+
+pub(super) const SESSION_LIMIT: Duration = Duration::from_secs(120);
 
 #[cfg(target_os = "linux")]
 fn desktop_output(program: &Program) -> Result<x11::Desktop> {
@@ -512,7 +515,7 @@ fn play(
         #[cfg(windows)]
         super::super::replacement::check_desktop()?;
         ensure!(
-            since.elapsed() < Duration::from_secs(120),
+            since.elapsed() < SESSION_LIMIT,
             "Local shortcut stopped after two minutes."
         );
         if !active() {

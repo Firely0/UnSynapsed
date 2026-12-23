@@ -60,41 +60,43 @@ pub(super) fn build(
         for r in &rows {
             if let Program::Navigate(a) = r.program {
                 a.target(*id, &order)
-                    .with_context(|| format!("Keymap {id} · {}", r.label))?;
+                    .with_context(|| format!("Keymap {id} · {} → {}", r.input, a.label()))?;
             }
-            if !triggers.contains(&r.trigger) {
-                triggers.push(r.trigger);
+            if !triggers.iter().any(|&(t, _)| t == r.trigger) {
+                triggers.push((r.trigger, r.input));
             }
         }
         layers.push(rows);
     }
-    if triggers.iter().any(|t| matches!(t, Trigger::Stick(_))) {
+    if triggers.iter().any(|(t, _)| matches!(t, Trigger::Stick(_))) {
         for input in &p.layout().buttons {
             let t = Trigger::Stick(&input.id);
-            if inputs::route(p, input) == Some(Route::Stick(eight)) && !triggers.contains(&t) {
-                triggers.push(t);
+            if inputs::route(p, input) == Some(Route::Stick(eight))
+                && !triggers.iter().any(|&(trigger, _)| trigger == t)
+            {
+                triggers.push((t, &input.label));
             }
         }
     }
     let mut rules = vec![];
-    for trigger in triggers {
+    for (trigger, input) in triggers {
         let mut commands = Vec::new();
         let mut lines = Vec::new();
         for (&id, rows) in order.iter().zip(&layers) {
             if let Some(r) = rows.iter().find(|r| r.trigger == trigger) {
-                lines.push(format!("{id} · {}", r.label));
+                lines.push((id, r.caption.clone()));
                 commands.push(r.program.clone());
             } else {
                 commands.push(standard(trigger).context("Missing default keypad output.")?);
             }
         }
-        if lines.is_empty()
-            && let Trigger::Stick(name) = trigger
-        {
-            lines.push(format!("{name} · Default"));
-        }
         rules.push(Rule {
-            label: lines.join("\n"),
+            input,
+            caption: if lines.is_empty() {
+                Caption::Default(None)
+            } else {
+                Caption::Bank(lines)
+            },
             trigger,
             program: Program::Bank(Bank {
                 start: current.id,

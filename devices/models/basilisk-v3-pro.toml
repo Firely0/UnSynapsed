@@ -1,0 +1,74 @@
+# Format: docs/device-files.md
+format = 1
+model = "00AA"
+name = "Basilisk V3 Pro"
+kind = "Mouse"
+
+[connections]
+cable = { id = "00AA", interface = 0, transaction_id = "1F" }
+receiver = { id = "00AB", interface = 0, transaction_id = "1F" }
+# Mouse Dock V2 Pro, Mouse Dock Pro and HyperPolling Wireless Dongle
+dock = { id = "00AB", through = ["00F1", "00A4", "00B3"], transaction_id = "1F" }
+hyperflux = { id = "00AB", through = ["00CF"], transaction_id = "1F" }
+bluetooth = { id = "00AC" } # identified only, no controls
+
+[features]
+dpi_stages = { status = "known" }
+battery = { status = "known" }
+low_battery_warning = { status = "known", transaction_id = { cable = "FF", receiver = "FF" } }
+sleep = { status = "known" }
+wheel = { status = "known" }
+
+[features.dpi]
+status = { cable = "known", receiver = "confirmed", dock = "known", hyperflux = "known" }
+max = 30000
+
+# The cable and the receiver in the box stop at 1000 Hz. A dock can go higher.
+[features.polling]
+status = "known"
+protocol = { cable = "profile", receiver = "profile", dock = "fast", hyperflux = "profile" }
+max = { dock = 4000 }
+newer_firmware = { dock = { from = [2, 0, 2, 0], max = 8000 } }
+
+[lighting]
+chroma = { status = "known" }
+brightness = { status = "known", protocol = "extended", lights = ["all", "logo", "wheel"] }
+map = { status = "known", layouts = [0] }
+
+[lighting.windows_lighting]
+status = { cable = "known", receiver = "known", dock = "none", hyperflux = "none" }
+
+[memory]
+status = "known"
+protocol = "rz25"
+profiles = 5
+transaction_id = "1F"
+switching = ["up", "down", "next", "previous"]
+actions = [
+    "CycleDown", "CycleUp", "DPI_Clutch", "DPI_CycleDown", "DPI_CycleUp", "DPI_Down", "DPI_Up",
+    "NextProfile", "PreviousProfile", "brightness", "disableGroup", "dpi",
+    "hasHardwareProfileSwitch", "hyperShiftGroup", "keyboardGroup", "macroGroup", "mouseGroup",
+    "multimediaGroup", "pollingRate", "profileNavigationGroup", "scrollWheel", "sensitivityGroup",
+]
+source = "mw"
+
+[[tests]]
+covers = ["features.dpi"]
+connection = "receiver"
+result = "works"
+by = "dudedagger42"
+app = "Lazer"
+os = "Windows"
+date = "2026-12-20"
+how = "Changed the live DPI on both axes and read it back"
+
+[[tests]]
+covers = ["lighting.map"]
+connection = "receiver"
+result = "works"
+by = "dudedagger42"
+app = "Lazer"
+os = "Windows"
+date = "2026-12-20"
+how = "Lit the wheel, logo and underglow with custom frames"
+differs = "Lazer has the wheel at LED 0 and the logo at LED 1. This LED map has them the other way round"

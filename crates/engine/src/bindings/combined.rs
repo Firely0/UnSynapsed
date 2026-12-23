@@ -43,13 +43,18 @@ impl Combined {
                 _ => false,
             }
     }
-    pub fn label(&self) -> String {
+    pub fn labels(&self) -> (String, String) {
         let label = |b: &Binding| {
             b.encode()
                 .map(|w| describe(&w, |_| String::new()))
                 .unwrap_or_default()
         };
-        format!("{} + {}", label(&self.keyboard), label(&self.mouse))
+        (label(&self.keyboard), label(&self.mouse))
+    }
+
+    pub fn label(&self) -> String {
+        let (key, mouse) = self.labels();
+        format!("{key} + {mouse}")
     }
 
     // Reuse the phased macro player so cancellation and focus loss release

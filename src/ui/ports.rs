@@ -8,7 +8,7 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, value: &mut Ports) {
     let mut auto = *value;
     auto.configured = [0; 6];
     if let Err(e) = auto.limits(pid) {
-        caption(ui, e.to_string());
+        caption(ui, notice(e.to_string()));
         return;
     }
     let mut empty = Vec::new();
@@ -25,22 +25,22 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, value: &mut Ports) {
             .clamp(1, u32::from(limit)) as u8;
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Port {}", i + 1));
+                ui.label(trf!("Port {0}", i + 1));
                 if ui
                     .add(
                         DragValue::new(&mut count)
                             .range(1..=left)
-                            .suffix(" LEDs")
+                            .suffix(format!(" {}", tr("LEDs")))
                             .clamp_existing_to_range(false),
                     )
                     .changed()
                 {
                     value.configured[i] = count;
                 }
-                caption(ui, format!("{detected} detected"));
+                caption(ui, trf!("{0} detected", detected));
                 if detected != u16::from(count)
                     && u16::from(left) >= detected
-                    && small(ui, "Use detected").clicked()
+                    && small(ui, tr("Use detected")).clicked()
                 {
                     value.configured[i] = detected as u8;
                 }
@@ -48,13 +48,18 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, value: &mut Ports) {
         });
     }
     if !empty.is_empty() {
-        caption(ui, format!("No strip on ports {}", empty.join(", ")))
+        caption(ui, trf!("No strip on ports {0}", empty.join(", ")))
     }
     caption(
         ui,
-        format!("{} / {TOTAL} LEDs · up to {limit} per port", value.total()),
+        trf!(
+            "{0} / {1} LEDs · up to {2} per port",
+            value.total(),
+            TOTAL,
+            limit
+        ),
     );
     if let Err(e) = value.limits(pid) {
-        caption(ui, e.to_string());
+        caption(ui, notice(e.to_string()));
     }
 }

@@ -1,5 +1,6 @@
 use super::{App, Job, PRODUCTS, Product, Screen, hardware, photos};
 use crate::catalog::calibration::surfaces::{self, Bank, Mat, Spec};
+use crate::i18n::{tr, trf};
 use crate::ui::style::*;
 use eframe::egui::*;
 use std::time::Duration;
@@ -53,6 +54,11 @@ fn tile(
         ),
     };
     let response = hit(ui, r, &name);
+    let name = match tile {
+        Tile::Add => tr("ADD A SURFACE").to_owned(),
+        Tile::Default => tr("DEFAULT").to_owned(),
+        Tile::Mat(_) => name,
+    };
     if ui.is_rect_visible(r) {
         let paint = ui.painter();
         let c = if response.hovered() || response.has_focus() {
@@ -132,7 +138,7 @@ fn tile(
                 ui,
                 r.center_bottom() - vec2(0., 28.),
                 Align2::CENTER_CENTER,
-                "No Calibration",
+                tr("No Calibration"),
                 12.,
                 SOFT,
             );
@@ -153,7 +159,7 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
         ui,
         r.center_top() + vec2(0., 35.),
         Align2::CENTER_CENTER,
-        "MOUSE MAT SURFACE CALIBRATION",
+        tr("MOUSE MAT SURFACE CALIBRATION"),
         if w < 495. { 16. } else { 23. },
         GREEN,
     );
@@ -165,11 +171,13 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
     hint.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
         ui.label(if direct {
-            "Adjust lift-off range (LOD) directly or save a level for each mat."
+            tr("Adjust lift-off range (LOD) directly or save a level for each mat.")
         } else {
-            "Choose Add a Surface or select a saved mat to adjust lift-off range (LOD)."
+            tr("Choose Add a Surface or select a saved mat to adjust lift-off range (LOD).")
         });
-        ui.label("Levels 1–10 are relative. The actual distance depends on your surface.");
+        ui.label(tr(
+            "Levels 1–10 are relative. The actual distance depends on your surface.",
+        ));
     });
     let close = hit(
         ui,
@@ -188,14 +196,18 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
 }
 fn lift(ui: &mut Ui, r: Rect, level: &mut u8, direct: bool) -> bool {
     let mut details = child(ui, r.shrink(20.), "surface-lift");
-    overline(&mut details, "LIFT-OFF RANGE (LOD)");
+    overline(&mut details, tr("LIFT-OFF RANGE (LOD)"));
     details.add_space(10.);
-    details.label("Lower the level to stop tracking sooner as you lift the mouse.");
+    details.label(tr(
+        "Lower the level to stop tracking sooner as you lift the mouse.",
+    ));
     details.add_space(7.);
     amount(&mut details, "mat-level", level, 1..=10, 1, "", true);
     details.add_space(6.);
-    let apply = direct && command(&mut details, "Use this level").clicked();
-    details.label("Choose Default to turn off calibration and keep your saved mats.");
+    let apply = direct && command(&mut details, tr("Use this level")).clicked();
+    details.label(tr(
+        "Choose Default to turn off calibration and keep your saved mats.",
+    ));
     apply
 }
 fn bounds(ui: &Ui) -> usize {
@@ -219,7 +231,9 @@ impl Editor {
         if detected && direct_level.is_none() {
             caption(
                 ui,
-                "An existing calibration is active on this mouse. Choose a surface to replace it.",
+                tr(
+                    "An existing calibration is active on this mouse. Choose a surface to replace it.",
+                ),
             )
         }
         let cols = bounds(ui);
@@ -286,7 +300,7 @@ impl Editor {
                         Rect::from_center_size(r.right_top() + vec2(-18., 17.), Vec2::splat(29.)),
                         "remove-mat",
                     )
-                    .on_hover_text("Remove surface");
+                    .on_hover_text(tr("Remove surface"));
                     text(
                         ui,
                         remove.rect.center(),
@@ -300,7 +314,7 @@ impl Editor {
                     }
                 }
                 res.context_menu(|ui| {
-                    if ui.button("Remove surface").clicked() {
+                    if ui.button(tr("Remove surface")).clicked() {
                         self.remove = Some(i);
                         ui.close()
                     }
@@ -352,20 +366,20 @@ impl Editor {
         {
             let modal = Modal::new("remove-surface".into()).show(ui.ctx(), |ui| {
                 ui.set_width(385.);
-                heading(ui, "REMOVE SURFACE");
-                ui.label(format!(
-                    "Remove {} from this profile?",
+                heading(ui, tr("REMOVE SURFACE"));
+                ui.label(trf!(
+                    "Remove {0} from this profile?",
                     surfaces::name(&mat.key)
                 ));
                 if bank.selected == Some(i) {
-                    ui.label("Tracking will return to Default.");
+                    ui.label(tr("Tracking will return to Default."));
                 }
                 ui.horizontal(|ui| {
-                    if primary(ui, "REMOVE", true) {
+                    if primary(ui, tr("REMOVE"), true) {
                         action = Some(Decision::Remove(i));
                         ui.close()
                     }
-                    if command(ui, "CANCEL").clicked() {
+                    if command(ui, tr("CANCEL")).clicked() {
                         ui.close()
                     }
                 });
@@ -393,15 +407,15 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("ADD A SURFACE").size(15.).color(SOFT));
+                    ui.label(RichText::new(tr("ADD A SURFACE")).size(15.).color(SOFT));
                 });
                 ui.separator();
                 ui.add_space(5.);
                 ui.vertical_centered(|ui| {
                     ui.label(if spec.custom {
-                        "Choose a Razer mouse mat or calibrate your own surface."
+                        tr("Choose a Razer mouse mat or calibrate your own surface.")
                     } else {
-                        "Choose a surface profile for your mouse sensor."
+                        tr("Choose a surface profile for your mouse sensor.")
                     });
                 });
                 ui.add_space(7.);
@@ -419,7 +433,7 @@ impl Editor {
                             Sense::hover(),
                         );
                         for i in 0..n {
-                            let name = spec.mats.get(i).map_or("CUSTOM", String::as_str);
+                            let name = spec.mats.get(i).map_or(tr("CUSTOM"), String::as_str);
                             let r = rect(
                                 r.min,
                                 (i % cols) as f32 * (w + 10.),
@@ -446,7 +460,7 @@ impl Editor {
                 if opts.selected == Some(spec.mats.len()) && spec.custom {
                     ui.add(
                         TextEdit::singleline(&mut opts.custom)
-                            .hint_text("Surface name")
+                            .hint_text(tr("Surface name"))
                             .char_limit(48)
                             .desired_width(360.),
                     );
@@ -459,16 +473,20 @@ impl Editor {
                     .as_ref()
                     .is_some_and(|key| bank.mats.iter().any(|m| m.key.eq_ignore_ascii_case(key)));
                 if used {
-                    caption(ui, "This surface is already in your profile.")
+                    caption(ui, tr("This surface is already in your profile."))
                 }
-                overline(ui, "LIFT-OFF RANGE (LOD)");
+                overline(ui, tr("LIFT-OFF RANGE (LOD)"));
                 amount(ui, "new-mat-level", &mut opts.level, 1..=10, 1, "", true);
                 ui.horizontal(|ui| {
-                    if primary(ui, "ADD", next.is_some() && !used && bank.mats.len() < 64) {
+                    if primary(
+                        ui,
+                        tr("ADD"),
+                        next.is_some() && !used && bank.mats.len() < 64,
+                    ) {
                         pick = next.map(|key| Decision::Add(key, opts.level));
                         ui.close()
                     }
-                    if command(ui, "CANCEL").clicked() {
+                    if command(ui, tr("CANCEL")).clicked() {
                         ui.close()
                     }
                 });
@@ -554,31 +572,29 @@ impl App {
                 .inner_margin(Margin::symmetric(20, 0))
                 .show(ui, |ui| {
                     if offline {
-                        caption(ui, "Editing this profile locally.")
+                        caption(ui, tr("Editing this profile locally."))
                     } else if let Some(Err(error)) = live {
                         caption(
                             ui,
-                            format!(
-                                "Sensor unavailable. Changes stay in the local profile. {error}"
-                            ),
+                            trf!("Sensor unavailable. Changes stay in the local profile. {0}", crate::i18n::notice(error)),
                         )
                     } else if previous.is_none() {
                         caption(
                             ui,
-                            "Changes stay in this profile until you read the mouse controls.",
+                            tr("Changes stay in this profile until you read the mouse controls."),
                         )
                     } else if spec.direct_lift() {
                         caption(
                             ui,
                             live_level.map_or_else(
-                                || "The mouse is using automatic tracking.".to_owned(),
-                                |n| format!("The mouse is using lift-off level {n}/10."),
+                                || tr("The mouse is using automatic tracking.").to_owned(),
+                                |n| trf!("The mouse is using lift-off level {0}/10.", n),
                             ),
                         )
                     } else if previous.is_some_and(|v| v != stored) && !detected {
                         caption(
                             ui,
-                            "The saved surface differs from the mouse. Select a card to apply it.",
+                            tr("The saved surface differs from the mouse. Select a card to apply it."),
                         );
                     }
                     ui.add_enabled_ui(!busy, |ui| {
@@ -702,23 +718,20 @@ impl Editor {
         let mut command_step = None;
         let panel = Modal::new(Id::new("calibrate-mouse-mat")).show(ctx, |ui| {
             ui.set_width(420.);
-            heading(ui, "CALIBRATE SURFACE");
+            heading(ui, tr("CALIBRATE SURFACE"));
             match stage {
                 Calibration::Prepare(mat) => {
-                    ui.label(format!(
-                        "Place the mouse on {}. Click Start and move the mouse in a zigzag across the surface without lifting it.",
-                        surfaces::name(&mat.key)
-                    ));
+                    ui.label(trf!("Place the mouse on {0}. Click Start and move the mouse in a zigzag across the surface without lifting it.", surfaces::name(&mat.key)));
                     if surfaces::art(&mat.key).is_some() {
-                        ui.label("The sample takes five seconds.");
+                        ui.label(tr("The sample takes five seconds."));
                     } else {
-                        ui.label("Click Finish when you have covered the surface.");
+                        ui.label(tr("Click Finish when you have covered the surface."));
                     }
                     caption(
                         ui,
-                        "This temporarily enables calibration. Default tracking returns when the measurement ends. Choose Save to use your result.",
+                        tr("This temporarily enables calibration. Default tracking returns when the measurement ends. Choose Save to use your result."),
                     );
-                    if primary(ui, "START", ready && !busy) {
+                    if primary(ui, tr("START"), ready && !busy) {
                         command_step = Some(Step::Start(mat.clone()))
                     }
                 }
@@ -726,27 +739,27 @@ impl Editor {
                     ui.ctx().request_repaint_after(Duration::from_millis(75));
                     let phase = handle.phase();
                     ui.label(match phase {
-                        0 => "Waiting for the sensor…",
-                        1 => "Keep moving the mouse across the surface.",
-                        2 => "Move the mouse more slowly.",
-                        _ => "Checking the sample…",
+                        0 => tr("Waiting for the sensor…"),
+                        1 => tr("Keep moving the mouse across the surface."),
+                        2 => tr("Move the mouse more slowly."),
+                        _ => tr("Checking the sample…"),
                     });
-                    if !*timed && primary(ui, "FINISH", matches!(phase, 1 | 2)) {
+                    if !*timed && primary(ui, tr("FINISH"), matches!(phase, 1 | 2)) {
                         handle.finish()
                     }
                 }
                 Calibration::Result(mat) => {
-                    ui.label(format!("Calibration complete for {}.", surfaces::name(&mat.key)));
+                    ui.label(trf!("Calibration complete for {0}.", surfaces::name(&mat.key)));
                     if busy {
-                        ui.label("Checking the mouse…");
+                        ui.label(tr("Checking the mouse…"));
                     }
-                    if primary(ui, "SAVE", ready && !busy) {
+                    if primary(ui, tr("SAVE"), ready && !busy) {
                         command_step = Some(Step::Accept(mat.clone()));
                         ui.close()
                     }
                 }
             }
-            if command(ui, "CANCEL").clicked() {
+            if command(ui, tr("CANCEL")).clicked() {
                 ui.close()
             }
         });

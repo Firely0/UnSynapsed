@@ -77,10 +77,13 @@ pub struct List {
 }
 impl List {
     pub fn label(&self, k: Key) -> &str {
+        self.label_or(k, "Unavailable")
+    }
+    pub fn label_or<'a>(&'a self, k: Key, fallback: &'a str) -> &'a str {
         self.available
             .iter()
             .find(|o| o.key == k)
-            .map_or("Unavailable", |o| &o.label)
+            .map_or(fallback, |o| &o.label)
     }
     fn target(&self, action: Action) -> Result<usize> {
         let outputs = &self.available;
@@ -225,6 +228,8 @@ mod tests {
         assert_eq!(list.target(Action::CycleDown)?, 1);
         assert_eq!(list.target(pair)?, 1);
         assert_eq!(list.label(key("C")), "Headset (2)");
+        assert_eq!(list.label_or(key("C"), "N/A"), "Headset (2)");
+        assert_eq!(list.label_or(key("missing"), "N/A"), "N/A");
         list.active = key("B");
         assert_eq!(list.target(pair)?, 2);
         list.active = key("C");

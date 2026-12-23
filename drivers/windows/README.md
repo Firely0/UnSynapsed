@@ -25,11 +25,11 @@ Only one interactive console client can hold a channel. Close, power loss, an in
 Use Windows x64, stable Rust for MSVC, Visual Studio 2022 C++ Build Tools, and the Windows SDK and WDK for 10.0.26100.0. The driver targets Windows 10 version 1903 or later with KMDF 1.27. From the repository root, run
 
 ```powershell
-cargo test --locked local::replacement --target-dir ../UnSynapsed-work/target
+cargo test --locked local::replacement
 .\drivers\windows\Build.ps1
 ```
 
-The script accepts `-SdkRoot`, `-WdkRoot` and `-Output`. For the extracted Microsoft.Windows.WDK.x64 NuGet package, pass its `c` directory as the WDK root. Each run builds into a fresh folder under the output directory. The script runs the Rust policy and ABI tests, compiles the driver, checks the INF and imported APIs, then uses Inf2Cat to create a catalog. No administrator privileges or device access are needed for these checks.
+The script accepts `-SdkRoot`, `-WdkRoot` and `-Output`. For the extracted Microsoft.Windows.WDK.x64 NuGet package, pass its `c` directory as the WDK root. Each run builds into a fresh folder under `dist/controls-x64/` by default. The script runs the Rust policy and ABI tests, compiles the driver, checks the INF and imported APIs, then uses Inf2Cat to create a catalog. No administrator privileges or device access are needed for these checks.
 
 ## Before distribution
 

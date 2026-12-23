@@ -131,10 +131,10 @@ fn row(
     } else {
         1
     };
-    let name = if item.folder {
+    let name: &str = if item.folder {
         &group.unwrap().name
     } else {
-        &layer.name
+        layer_label(layer)
     };
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
     let eye_rect = Rect::from_min_size(r.min, vec2(30., r.height()));
@@ -169,7 +169,7 @@ fn row(
     };
     eye(ui, eye_rect, on);
     let mut action = visible
-        .on_hover_text(if on { "Hide" } else { "Show" })
+        .on_hover_text(if on { tr("Hide") } else { tr("Show") })
         .clicked()
         .then_some(Action::Toggle);
     let mut start = area.left_center() + vec2(12., 0.);
@@ -206,7 +206,7 @@ fn row(
         action = Some(Action::Rename);
     }
     if body.clicked() && item.folder && !rack.closed.remove(name) {
-        rack.closed.insert(name.clone());
+        rack.closed.insert(name.to_owned());
     }
     body.dnd_set_drag_payload(item);
     if let Some(drag) = body.dnd_hover_payload::<Entry>()
@@ -225,14 +225,14 @@ fn row(
     }
     let select = !item.folder && (body.clicked() || body.secondary_clicked());
     body.context_menu(|ui| {
-        if ui.button("Rename").clicked() {
+        if ui.button(tr("Rename")).clicked() {
             action = Some(Action::Rename);
         }
         if !item.folder {
-            ui.menu_button("Change effect", |ui| {
+            ui.menu_button(tr("Change effect"), |ui| {
                 for kind in choices() {
                     if ui
-                        .selectable_label(kind == layer.kind, kind.label())
+                        .selectable_label(kind == layer.kind, tr(kind.label()))
                         .clicked()
                     {
                         action = Some(Action::Change(kind));
@@ -242,21 +242,21 @@ fn row(
             });
         }
         if ui
-            .add_enabled(t.layers.len() + count <= 32, Button::new("Duplicate"))
+            .add_enabled(t.layers.len() + count <= 32, Button::new(tr("Duplicate")))
             .clicked()
         {
             action = Some(Action::Duplicate);
         }
         if item.folder {
-            if ui.button("Ungroup").clicked() {
+            if ui.button(tr("Ungroup")).clicked() {
                 action = Some(Action::Ungroup);
             }
-        } else if group.is_some() && ui.button("Move out of folder").clicked() {
+        } else if group.is_some() && ui.button(tr("Move out of folder")).clicked() {
             action = Some(Action::Leave);
         }
         ui.separator();
         if ui
-            .add_enabled(count < t.layers.len(), Button::new("Delete"))
+            .add_enabled(count < t.layers.len(), Button::new(tr("Delete")))
             .clicked()
         {
             action = Some(Action::Delete);
@@ -265,8 +265,9 @@ fn row(
             ui.close();
         }
     });
-    body.on_hover_text(format!(
-        "{name} · Drag to reorder or right-click for options"
+    body.on_hover_text(trf!(
+        "{0} · Drag to reorder or right-click for options",
+        name
     ));
     (select, action)
 }
@@ -380,36 +381,40 @@ impl Editor {
         let unique =
             !v.is_empty() && (name.eq_ignore_ascii_case(v) || self.draft.free_name(v) == v);
         ui.horizontal(|ui| {
-            if ui.add_enabled(unique, Button::new("Rename")).clicked() {
+            if ui.add_enabled(unique, Button::new(tr("Rename"))).clicked() {
                 let mut f = self.draft.layers[ix].folder.clone().unwrap();
                 if self.rack.closed.remove(&name) {
                     self.rack.closed.insert(v.to_owned());
                 }
                 f.name = v.to_owned();
                 self.draft.group(self.draft.folder_range(ix), Some(f));
-            } else if !ui.button("Cancel").clicked() {
+            } else if !ui.button(tr("Cancel")).clicked() {
                 self.rack.rename = Some((name, value.clone()));
             }
         });
         if !unique {
-            ui.weak("Choose a unique folder name.");
+            ui.weak(tr("Choose a unique folder name."));
         }
     }
     pub(super) fn layer_panel(&mut self, ui: &mut Ui, height: f32) {
         let n = self.draft.layers.len();
         ui.horizontal(|ui| {
-            overline(ui, "EFFECT LAYERS");
+            let title = tr("EFFECT LAYERS");
+            let button = tr("+ Folder");
+            let space = ui.available_width()
+                - text_width(ui, button, 14.)
+                - 2. * ui.spacing().button_padding.x
+                - ui.spacing().item_spacing.x;
+            let (label, _) = ui.allocate_exact_size(vec2(space.max(1.), 32.), Sense::hover());
+            fit_label(ui, label, Align::LEFT, title, 14., GREEN);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let i = self.selected;
                 if ui
-                    .add_enabled(
-                        self.draft.layers[i].folder.is_none(),
-                        Button::new("+ Folder"),
-                    )
-                    .on_hover_text("Group the selected layer")
+                    .add_enabled(self.draft.layers[i].folder.is_none(), Button::new(button))
+                    .on_hover_text(tr("Group the selected layer"))
                     .clicked()
                 {
-                    let name = self.draft.free_name("Folder");
+                    let name = self.draft.free_name(tr("Folder"));
                     self.draft.layers[i].folder = Some(Folder {
                         name: name.clone(),
                         visible: true,
@@ -460,15 +465,18 @@ impl Editor {
                 index: self.selected,
                 folder: false,
             };
-            if ui.add_enabled(n < 32, Button::new("Duplicate")).clicked() {
+            if ui
+                .add_enabled(n < 32, Button::new(tr("Duplicate")))
+                .clicked()
+            {
                 self.act(active, Action::Duplicate);
             }
-            if ui.add_enabled(n > 1, Button::new("Delete")).clicked() {
+            if ui.add_enabled(n > 1, Button::new(tr("Delete"))).clicked() {
                 self.act(active, Action::Delete);
             }
         });
         ui.separator();
-        overline(ui, "ADD EFFECT");
+        overline(ui, tr("ADD EFFECT"));
         ui.add_enabled_ui(self.draft.layers.len() < 32, |ui| {
             let col = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).floor() - 1.;
             ui.horizontal_wrapped(|ui| {
@@ -478,14 +486,16 @@ impl Editor {
                         ui.painter().rect_filled(r, 2, Color32::from_gray(46));
                     }
                     badge(ui, r.left_center() + vec2(10., 0.), kind);
-                    let text = input_line(ui, kind.label(), 13., col - 22., INK);
-                    ui.painter().galley(
-                        r.left_center() + vec2(22., -text.size().y / 2.),
-                        text,
+                    fit_label(
+                        ui,
+                        Rect::from_min_max(r.min + vec2(22., 0.), r.max),
+                        Align::LEFT,
+                        tr(kind.label()),
+                        13.,
                         INK,
                     );
                     if response
-                        .on_hover_text(format!("Add {}", kind.label()))
+                        .on_hover_text(trf!("Add {0}", tr(kind.label())))
                         .clicked()
                     {
                         let mut l = Layer::new(kind, self.draft.length);

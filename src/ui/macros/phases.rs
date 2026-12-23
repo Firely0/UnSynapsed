@@ -204,14 +204,14 @@ impl Rows {
             ui,
             radio + vec2(20., 0.),
             Align2::LEFT_CENTER,
-            LABELS[phase],
+            tr(LABELS[phase]),
             14.,
             INK,
         );
         let tip = radio + vec2(108., 0.);
         ui.painter().circle_filled(tip, 7., EDGE);
         text(ui, tip, Align2::CENTER_CENTER, "?", 11., INK);
-        if hit_radio.on_hover_text(HINTS[phase]).clicked() {
+        if hit_radio.on_hover_text(tr(HINTS[phase])).clicked() {
             return Some(Op::Select(phase));
         }
         let c = r.right_center();
@@ -230,7 +230,7 @@ impl Rows {
             ui.painter()
                 .circle_filled(record, 4.5, Color32::from_rgb(213, 56, 64));
         }
-        if button.on_hover_text("Record in this section").clicked() {
+        if button.on_hover_text(tr("Record in this section")).clicked() {
             return Some(Op::Record(phase));
         }
         if available {
@@ -259,7 +259,11 @@ impl Rows {
                 Rect::from_center_size(at, Vec2::splat(24.)),
                 id.with("fold"),
             )
-            .on_hover_text(if section.closed { "Expand" } else { "Collapse" })
+            .on_hover_text(if section.closed {
+                tr("Expand")
+            } else {
+                tr("Collapse")
+            })
             .clicked()
         {
             return Some(Op::Fold(phase));

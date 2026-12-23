@@ -33,11 +33,11 @@ impl Panel {
     fn slides(&mut self, ui: &mut Ui, pid: u16) {
         let previous = self.layout;
         ui.horizontal_wrapped(|ui| {
-            if command(ui, "Reset to default").clicked() {
+            if command(ui, tr("Reset to default")).clicked() {
                 self.layout = Slides::default();
             }
-            if command(ui, "Basic layout")
-                .on_hover_text("CPU, memory and time")
+            if command(ui, tr("Basic layout"))
+                .on_hover_text(tr("CPU, memory and time"))
                 .clicked()
             {
                 self.layout = Slides::basic();
@@ -45,7 +45,9 @@ impl Panel {
         });
         caption(
             ui,
-            "Drag a reading to a slide or click a slot and choose a reading. Drag between slots to swap.",
+            tr(
+                "Drag a reading to a slide or click a slot and choose a reading. Drag between slots to swap.",
+            ),
         );
         let mut change = None;
         ui.horizontal_wrapped(|ui| {
@@ -66,7 +68,7 @@ impl Panel {
             for (i, row) in self.layout.pages.iter().enumerate() {
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    ui.label(format!("Slide {}", i + 1));
+                    ui.label(trf!("Slide {0}", i + 1));
                     ui.horizontal(|ui| {
                         for (j, &field) in row.iter().enumerate() {
                             let id = i * 2 + j;
@@ -103,28 +105,28 @@ impl Panel {
             self.pick(at, token);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Slide interval");
+            ui.label(tr("Slide interval"));
             for n in [3, 5, 10] {
-                ui.selectable_value(&mut self.layout.seconds, n, format!("{n}s"));
+                ui.selectable_value(&mut self.layout.seconds, n, trf!("{0} sec", n));
             }
             ui.separator();
-            ui.label("Temperature");
+            ui.label(tr("Temperature"));
             ui.selectable_value(&mut self.layout.fahrenheit, false, "°C");
             ui.selectable_value(&mut self.layout.fahrenheit, true, "°F");
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Date");
+            ui.label(tr("Date"));
             for (kind, text) in [
                 (Date::Month, "mm/dd/yyyy"),
                 (Date::Day, "dd/mm/yyyy"),
                 (Date::Year, "yyyy/mm/dd"),
             ] {
-                ui.selectable_value(&mut self.layout.day, kind, text);
+                ui.selectable_value(&mut self.layout.day, kind, tr(text));
             }
             ui.separator();
-            ui.label("Time");
-            ui.selectable_value(&mut self.layout.full_day, false, "12h");
-            ui.selectable_value(&mut self.layout.full_day, true, "24h");
+            ui.label(tr("Time"));
+            ui.selectable_value(&mut self.layout.full_day, false, tr("12h"));
+            ui.selectable_value(&mut self.layout.full_day, true, tr("24h"));
         });
         if self.layout != previous {
             self.sample = None;
@@ -133,16 +135,16 @@ impl Panel {
         if cfg!(windows) && self.layout.contains(Field::Temperature) {
             caption(
                 ui,
-                "CPU temperature needs the local LibreHardwareMonitor sensor service.",
+                tr("CPU temperature needs the local LibreHardwareMonitor sensor service."),
             );
         }
     }
 
     fn preview(&mut self, ui: &mut Ui, pid: u16) -> bool {
         let label = if self.sample.is_some() {
-            "End preview"
+            tr("End preview")
         } else {
-            "Preview live readings"
+            tr("Preview live readings")
         };
         if command(ui, label).clicked() {
             self.error.clear();
@@ -168,7 +170,7 @@ impl Panel {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         match s.read().and_then(|v| Ok((v, crate::daytime::local()?))) {
             Err(e) => {
-                caption(ui, e.to_string());
+                caption(ui, notice(e.to_string()));
                 false
             }
             Ok((values, clock)) => self.show_values(ui, values, clock),
@@ -190,12 +192,12 @@ impl Panel {
                     if !missing.contains(&f.name()) {
                         missing.push(f.name());
                     }
-                    "Unavailable".into()
+                    tr("Unavailable").into()
                 });
                 cells.push(format!("{}   {data}", f.name()));
             }
-            rows.push(format!(
-                "Slide {}     {}",
+            rows.push(trf!(
+                "Slide {0}     {1}",
                 i + 1,
                 cells.join("      ·      ")
             ));
@@ -211,7 +213,7 @@ impl Panel {
         if !missing.is_empty() {
             caption(
                 ui,
-                format!("Choose another reading for {}.", missing.join(", ")),
+                trf!("Choose another reading for {0}.", missing.join(", ")),
             );
         }
         missing.is_empty()
@@ -222,8 +224,8 @@ impl Editor {
         ui.separator();
         let mut close = false;
         let top = ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Edit System Info").color(GREEN));
-            close = command(ui, "Close editor").clicked();
+            ui.label(RichText::new(tr("Edit System Info")).color(GREEN));
+            close = command(ui, tr("Close editor")).clicked();
         });
         if self.jump {
             self.jump = false;
@@ -241,11 +243,13 @@ impl Editor {
         let view = self.view.as_ref().filter(|v| v.has_slides());
         caption(
             ui,
-            "Live readings require UnSynapsed. Stopping leaves the last values on the screen.",
+            tr("Live readings require UnSynapsed. Stopping leaves the last values on the screen."),
         );
         let mut job = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(ready, Button::new("Read slides")).clicked()
+            if ui
+                .add_enabled(ready, Button::new(tr("Read slides")))
+                .clicked()
                 || (view.is_none() && ready && !stats.asked)
             {
                 stats.asked = true;
@@ -253,7 +257,7 @@ impl Editor {
             }
             if primary(
                 ui,
-                "Apply System Info",
+                tr("Apply System Info"),
                 available && view.is_some() && ready,
             ) && let (Some(v), Some(s)) = (view, &stats.sample)
             {

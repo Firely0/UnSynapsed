@@ -9,9 +9,34 @@ pub(super) fn windows_filter_hint(ui: &mut Ui, route: Route, pid: u16) {
     if cfg!(windows) && route.windows_filter(pid) {
         caption(
             ui,
-            "Replacing the original action needs a device filter. See Local playback → Check Windows support.",
+            tr(
+                "Replacing the original action needs a device filter. See Local playback → Check Windows support.",
+            ),
         );
     }
+}
+
+fn playback_caption(p: &Product, input: &str, caption: &local::Caption) -> String {
+    use local::Caption;
+    match caption {
+        Caption::Assignment(a) => format!("{input} → {}", assignment_text(a, p)),
+        Caption::Pad(target) => format!(
+            "{input} → {} · {}",
+            tr(target.port().title()),
+            notice(target.name())
+        ),
+        Caption::Default(Some(key)) => format!("{input} → {} · {}", key_name(*key), tr("Default")),
+        Caption::Default(None) => format!("{input} · {}", tr("Default")),
+        Caption::Bank(maps) => maps
+            .iter()
+            .map(|(id, target)| format!("{id} · {}", playback_caption(p, input, target)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+fn playback_label(p: &Product, rule: &local::Rule) -> String {
+    playback_caption(p, &input_caption(rule.input), &rule.caption)
 }
 
 impl App {
@@ -33,8 +58,12 @@ impl App {
         let model = knob::model(p.model).filter(|_| route == Route::Paired);
         let dialog = Modal::new(Id::new("special-input")).show(ctx, |ui| {
             ui.set_width(420.);
-            heading(ui, if model.is_some() { "Command dial" } else { &b.label });
-            ui.label(route.description());
+            if model.is_some() {
+                heading(ui, tr("Command dial"));
+            } else {
+                heading(ui, &input_caption(&b.label));
+            }
+            ui.label(tr(route.description()));
             windows_filter_hint(ui, route, p.pid);
             if route == Route::StickGroup {
                 direction_choice(ui, &mut eight);
@@ -43,29 +72,38 @@ impl App {
                         continue;
                     }
                     let current = set.and_then(|s| s.entries[&s.selected][0].get(&key.id));
-                    if ui.button(current.map_or_else(|| key.label.clone(), |a| format!("{} → {}", key.label, a.label()))).clicked() {
+                    let input = input_caption(&key.label);
+                    let label = match current {
+                        Some(a) => format!("{input} → {}", assignment_text(a, p)),
+                        None => input,
+                    };
+                    if ui.button(label).clicked() {
                         direction = Some((i, current.cloned().unwrap_or_default()));
                     }
                 }
             }
             if route.local() {
-                caption(ui, "Switch to Standard to assign this control for local playback.");
+                caption(ui, tr("Switch to Standard to assign this control for local playback."));
             }
             if let Some(m) = model {
-                caption(ui, "This preset covers both layers. Use Onboard profiles to save it to the device.");
-                ui.radio_value(draft, None, "Keep the device's current mode");
+                caption(ui, tr("This preset covers both layers. Use Onboard profiles to save it to the device."));
+                ui.radio_value(draft, None, tr("Keep the device's current mode"));
                 for (i, &name) in m.modes.iter().enumerate() {
-                    ui.radio_value(draft, Some(i as u8), name);
+                    ui.radio_value(draft, Some(i as u8), tr(name));
                 }
-                save = primary(ui, "Save locally", *draft != current);
+                save = primary(ui, tr("Save locally"), *draft != current);
             }
             if let Some(a) = old {
                 ui.separator();
-                caption(ui, format!("Previous local assignment · {} → {}. Excluded from storage.", b.label, a.label()));
-                clear = ui.button("Clear local assignment").clicked();
+                caption(ui, trf!(
+                    "Previous local assignment · {0} → {1}. Excluded from storage.",
+                    input_caption(&b.label),
+                    assignment_text(a, p),
+                ));
+                clear = ui.button(tr("Clear local assignment")).clicked();
             }
             ui.separator();
-            command(ui, "Close").clicked()
+            command(ui, tr("Close")).clicked()
         });
         if let Some((index, assignment)) = direction {
             self.product.layer = 0;
@@ -171,10 +209,10 @@ impl App {
                 let inspect = crate::catalog::onboard::spec(p.pid).is_some_and(|s| s.slots > 1)
                     && self.hardware.connected.contains(&p.pid);
                 ui.horizontal_wrapped(|ui| {
-                    overline(ui, "Volume wheel");
+                    overline(ui, tr("Volume wheel"));
                     if custom {
-                        if ui.add_enabled(self.pending.is_none(), Button::new("Restore volume"))
-                            .on_hover_text("Clear both Standard wheel directions in this profile. Keep the center click and other assignments.")
+                        if ui.add_enabled(self.pending.is_none(), Button::new(tr("Restore volume")))
+                            .on_hover_text(tr("Clear both Standard wheel directions in this profile. Keep the center click and other assignments."))
                             .clicked()
                         {
                             let mut next = self.library.clone();
@@ -184,12 +222,12 @@ impl App {
                             }
                         }
                     } else {
-                        caption(ui, "No local overrides");
+                        caption(ui, tr("No local overrides"));
                     }
                     if inspect && ui.add_enabled(
                         !self.stopped && self.pending.is_none() && !self.playback.contains_key(&p.pid),
-                        Button::new("Check keyboard mode"),
-                    ).on_hover_text("If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.").clicked() {
+                        Button::new(tr("Check keyboard mode")),
+                    ).on_hover_text(tr("If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.")).clicked() {
                         self.open_catalog_memory(p);
                     }
                 });
@@ -203,13 +241,13 @@ impl App {
                     .and_then(|s| inputs::preset(p, s));
                 let label = mode.map_or("Keep current mode", |id| m.modes[id as usize]);
                 ui.horizontal_wrapped(|ui| {
-                    overline(ui, "Command dial");
-                    if ui.button(label).clicked()
+                    overline(ui, tr("Command dial"));
+                    if ui.button(tr(label)).clicked()
                         && let Some(index) = buttons.iter().position(|b| b.id == m.inputs[0])
                     {
                         self.product.start_assignment(index);
                     }
-                    caption(ui, "Both directions · Onboard profiles");
+                    caption(ui, tr("Both directions · Onboard profiles"));
                 });
                 ui.separator();
             }
@@ -226,12 +264,12 @@ impl App {
                 }
                 None => "Local playback",
             };
-            let panel = CollapsingHeader::new(title)
+            let panel = CollapsingHeader::new(tr(title))
                 .id_salt(("local-inputs", p.pid, running))
                 .default_open(running);
             panel.show(ui, |ui| self.playback_panel(ui, p));
         };
-        if p.model == 0x02B3 {
+        if super::oled_keyboard(p) {
             content(ui);
         } else {
             card(ui, content);
@@ -245,7 +283,9 @@ impl App {
         if self.hardware.radios.contains_key(&p.pid) {
             caption(
                 ui,
-                "Native controls work through the shared receiver. For local playback, use a USB cable or the device’s original receiver.",
+                tr(
+                    "Native controls work through the shared receiver. For local playback, use a USB cable or the device’s original receiver.",
+                ),
             );
             return;
         }
@@ -256,15 +296,17 @@ impl App {
         {
             caption(
                 ui,
-                "4-way holds two direction keys together on diagonals. 8-way assigns each diagonal separately.",
+                tr(
+                    "4-way holds two direction keys together on diagonals. 8-way assigns each diagonal separately.",
+                ),
             );
             let mut apply = false;
-            ui.menu_button("Set up WASD…", |ui| {
+            ui.menu_button(tr("Set up WASD…"), |ui| {
                 ui.set_max_width(330.);
-                ui.label("Replace the four Standard thumbstick directions in this profile and use 4-way mode? Your separate 8-way assignments stay saved.");
-                ui.label("Up → W   Left → A   Down → S   Right → D");
-                caption(ui, "Up + Right holds W + D. Keep UnSynapsed running for local playback.");
-                if ui.button("Save WASD locally").clicked() {
+                ui.label(tr("Replace the four Standard thumbstick directions in this profile and use 4-way mode? Your separate 8-way assignments stay saved."));
+                ui.label(tr("Up → W   Left → A   Down → S   Right → D"));
+                caption(ui, tr("Up + Right holds W + D. Keep UnSynapsed running for local playback."));
+                if ui.button(tr("Save WASD locally")).clicked() {
                     apply = true;
                     ui.close();
                 }
@@ -287,13 +329,17 @@ impl App {
         if !self.playback.contains_key(&p.pid) && self.foreground_inputs(p.pid) {
             caption(
                 ui,
-                "The active game is using these inputs. Automatic playback resumes when it releases them.",
+                tr(
+                    "The active game is using these inputs. Automatic playback resumes when it releases them.",
+                ),
             );
             return;
         }
         caption(
             ui,
-            "Save a Standard assignment to start playback automatically. Test inputs is optional and only applies to the current session.",
+            tr(
+                "Save a Standard assignment to start playback automatically. Test inputs is optional and only applies to the current session.",
+            ),
         );
         if let Some(s) = self.playback.get_mut(&p.pid) {
             let mut stop = false;
@@ -303,34 +349,34 @@ impl App {
             let keyed = s.checked & !wheels != 0;
             if armed == 0 && replacing == 0 {
                 ui.label(if p.pid == pod::PID {
-                    "Testing switches the entire pod to local playback. All listed gestures must pass together. Wait for the test before using them."
+                    tr("Testing switches the entire pod to local playback. All listed gestures must pass together. Wait for the test before using them.")
                 } else if wheels == 0 {
-                    "Choose the controls to replace. Wait for the replacement test before pressing them."
+                    tr("Choose the controls to replace. Wait for the replacement test before pressing them.")
                 } else if wheels.count_ones() as usize == s.rules.len() {
-                    "Turn each direction once to identify it, then select the ones to replace. Normal actions still work during this first test."
+                    tr("Turn each direction once to identify it, then select the ones to replace. Normal actions still work during this first test.")
                 } else {
-                    "Select special keys without pressing them. Turn a wheel direction once to identify it before selecting it."
+                    tr("Select special keys without pressing them. Turn a wheel direction once to identify it before selecting it.")
                 });
             } else if armed == 0 && s.isolated() {
                 ui.label(if p.pid == pod::PID {
-                    "Try each gesture within one minute. Volume, mute and track playback should stay unchanged during this test."
+                    tr("Try each gesture within one minute. Volume, mute and track playback should stay unchanged during this test.")
                 } else if p.family == "Keypad" {
-                    "Test each selected control. Release buttons and center the stick. Check that the original actions have stopped. The test lasts one minute."
+                    tr("Test each selected control. Release buttons and center the stick. Check that the original actions have stopped. The test lasts one minute.")
                 } else if keyed {
-                    "Press and release each selected key and turn any selected wheel directions. Check for unwanted actions. The test lasts one minute."
+                    tr("Press and release each selected key and turn any selected wheel directions. Check for unwanted actions. The test lasts one minute.")
                 } else {
-                    "Turn each selected direction again. Check that volume and scrolling stay put. The test lasts one minute."
+                    tr("Turn each selected direction again. Check that volume and scrolling stay put. The test lasts one minute.")
                 });
             } else if armed == 0 {
-                caption(ui, "Setting up replacement…");
+                caption(ui, tr("Setting up replacement…"));
             }
             if p.family == "Keypad" {
                 caption(
                     ui,
                     if s.eight {
-                        "8-way thumbstick"
+                        tr("8-way thumbstick")
                     } else {
-                        "4-way thumbstick"
+                        tr("4-way thumbstick")
                     },
                 );
             }
@@ -343,7 +389,9 @@ impl App {
             {
                 caption(
                     ui,
-                    "Default directions send navigation keys. Uncheck a direction to leave it inactive.",
+                    tr(
+                        "Default directions send navigation keys. Uncheck a direction to leave it inactive.",
+                    ),
                 );
             }
             for (i, rule) in s.rules.iter().enumerate() {
@@ -359,51 +407,51 @@ impl App {
                         if ui
                             .add_enabled(
                                 ready && p.pid != pod::PID,
-                                Checkbox::new(&mut selected, &rule.label),
+                                Checkbox::new(&mut selected, playback_label(p, rule)),
                             )
                             .changed()
                         {
                             s.checked ^= bit;
                         }
                         if detected {
-                            ui.colored_label(GREEN, "Detected");
+                            ui.colored_label(GREEN, tr("Detected"));
                         } else if !ready || s.keep_native {
-                            caption(ui, "Waiting for input");
+                            caption(ui, tr("Waiting for input"));
                         }
                     });
                 } else if armed == 0 && replacing & bit != 0 {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(&rule.label);
+                        ui.label(playback_label(p, rule));
                         if s.verified() & bit != 0 {
                             ui.colored_label(
                                 GREEN,
                                 if wheels & bit != 0 {
-                                    "Intercepted"
+                                    tr("Intercepted")
                                 } else {
-                                    "Signal verified"
+                                    tr("Signal verified")
                                 },
                             );
                         } else {
                             caption(
                                 ui,
                                 if p.pid == pod::PID {
-                                    "Waiting for gesture"
+                                    tr("Waiting for gesture")
                                 } else if wheels & bit != 0 {
-                                    "Waiting for turn"
+                                    tr("Waiting for turn")
                                 } else {
-                                    "Waiting for press and release"
+                                    tr("Waiting for press and release")
                                 },
                             );
                         }
                     });
                 } else if armed & bit != 0 || (armed == 0 && s.checked & bit != 0) {
-                    ui.colored_label(GREEN, &rule.label);
+                    ui.colored_label(GREEN, playback_label(p, rule));
                 }
             }
             if armed == 0 && replacing == 0 && s.checked != 0 {
                 if s.permits_native() {
                     if ui
-                        .checkbox(&mut s.keep_native, "Keep original actions too")
+                        .checkbox(&mut s.keep_native, tr("Keep original actions too"))
                         .changed()
                         && s.keep_native
                     {
@@ -415,57 +463,75 @@ impl App {
                 if s.keep_native {
                     caption(
                         ui,
-                        "Press and release each selected control to test it. Its normal action can also run during playback.",
+                        tr(
+                            "Press and release each selected control to test it. Its normal action can also run during playback.",
+                        ),
                     );
                 } else if p.pid == joystick::PID {
                     caption(
                         ui,
-                        "Testing temporarily replaces analog joystick output with digital directions. Cancel or stop to restore the previous mode.",
+                        tr(
+                            "Testing temporarily replaces analog joystick output with digital directions. Cancel or stop to restore the previous mode.",
+                        ),
                     );
                 } else if p.family == "Keypad" {
                     caption(
                         ui,
-                        "Release all keypad buttons and center the thumbstick. Selecting a direction replaces the entire stick.",
+                        tr(
+                            "Release all keypad buttons and center the thumbstick. Selecting a direction replaces the entire stick.",
+                        ),
                     );
                 } else if crate::catalog::onboard::keypad::side(p.pid) {
                     caption(
                         ui,
-                        "Release the side buttons first. During the test, the selected buttons should no longer type numbers or symbols.",
+                        tr(
+                            "Release the side buttons first. During the test, the selected buttons should no longer type numbers or symbols.",
+                        ),
                     );
                 } else if p.pid == pod::PID {
                     caption(
                         ui,
-                        "Source gestures run only if assigned. Stop playback to restore the previous mode.",
+                        tr(
+                            "Source gestures run only if assigned. Stop playback to restore the previous mode.",
+                        ),
                     );
                 } else if p.pid == cooling::PID {
                     caption(
                         ui,
-                        "Tap each selected button. Only short presses are remapped. Stop playback to restore the original button modes.",
+                        tr(
+                            "Tap each selected button. Only short presses are remapped. Stop playback to restore the original button modes.",
+                        ),
                     );
                 } else if s.needs_mode() {
                     caption(
                         ui,
                         if p.family == "Laptop" {
-                            "Testing temporarily puts the built-in keyboard in software mode. Check the other function keys too. Cancel or stop playback to restore the original mode."
+                            tr(
+                                "Testing temporarily puts the built-in keyboard in software mode. Check the other function keys too. Cancel or stop playback to restore the original mode.",
+                            )
                         } else if matches!(p.pid, 0x0f59 | 0x0f5c) {
-                            "This button sends the same press for a tap and a hold. The assignment replaces both while playback is active."
+                            tr(
+                                "This button sends the same press for a tap and a hold. The assignment replaces both while playback is active.",
+                            )
                         } else {
-                            "Testing uses software mode on this device. Other onboard assignments may pause until you cancel or stop playback."
+                            tr(
+                                "Testing uses software mode on this device. Other onboard assignments may pause until you cancel or stop playback.",
+                            )
                         },
                     );
                 }
             } else if armed == 0 && keyed && replacing != 0 && s.verified() == replacing {
                 ui.checkbox(
                     &mut s.checked_native,
-                    "I checked that the original actions stayed off",
+                    tr("I checked that the original actions stayed off"),
                 );
             } else if s.playing() {
                 caption(
                     ui,
                     if s.keep_native {
-                        "Original actions can still run."
+                        tr("Original actions can still run.")
                     } else {
-                        "Replacing selected controls on this device."
+                        tr("Replacing selected controls on this device.")
                     },
                 );
             }
@@ -474,20 +540,20 @@ impl App {
                     if replacing == 0 && !s.keep_native {
                         if primary(
                             ui,
-                            "Test replacement",
+                            tr("Test replacement"),
                             self.pending.is_none() && s.ready_to_test(),
                         ) {
                             s.test_replacement();
                         }
-                    } else if primary(ui, "Enable selected", s.ready_to_enable()) {
+                    } else if primary(ui, tr("Enable selected"), s.ready_to_enable()) {
                         s.enable(s.checked);
                     }
                 }
                 stop = ui
                     .button(if armed == 0 {
-                        "Cancel test"
+                        tr("Cancel test")
                     } else {
-                        "Stop playback"
+                        tr("Stop playback")
                     })
                     .clicked();
             });
@@ -516,7 +582,10 @@ impl App {
                 .iter()
                 .any(|b| inputs::route(p, b).is_some_and(|r| r.windows_filter(p.pid)))
             && ui
-                .add_enabled(self.pending.is_none(), Button::new("Check Windows support"))
+                .add_enabled(
+                    self.pending.is_none(),
+                    Button::new(tr("Check Windows support")),
+                )
                 .clicked()
         {
             self.send(Job::InputSupport(p.pid));
@@ -524,15 +593,15 @@ impl App {
         self.local_assignment_picker(ui, p, eight);
         let (rules, warnings, _) = local::playback_rules(p, &self.library, eight);
         for rule in &rules {
-            ui.label(&rule.label);
+            ui.label(playback_label(p, rule));
         }
         for msg in warnings {
-            caption(ui, msg);
+            caption(ui, notice(msg));
         }
         if rules.is_empty() {
             caption(
                 ui,
-                "Choose a control above and save a local assignment first.",
+                tr("Choose a control above and save a local assignment first."),
             );
             return;
         }
@@ -540,13 +609,15 @@ impl App {
             caption(
                 ui,
                 if p.pid == pod::PID {
-                    "Connect the Pod in system settings and scan paired Bluetooth devices to test."
+                    tr(
+                        "Connect the Pod in system settings and scan paired Bluetooth devices to test.",
+                    )
                 } else {
-                    "Connect the device by USB or its receiver to test."
+                    tr("Connect the device by USB or its receiver to test.")
                 },
             );
         }
-        if primary(ui, "Test inputs", ready) {
+        if primary(ui, tr("Test inputs"), ready) {
             match local::Session::start(p.pid, &self.library, eight, self.worker.input_mode()) {
                 Ok(s) => {
                     self.playback.insert(p.pid, s);
@@ -563,7 +634,7 @@ impl App {
             .get(&p.model)
             .map(|s| &s.entries[&s.selected][0]);
         ComboBox::from_id_salt(("local-assign", p.pid))
-            .selected_text("Assign a control…")
+            .selected_text(tr("Assign a control…"))
             .width(300.)
             .show_ui(ui, |ui| {
                 for (index, b) in p.layout().buttons.iter().enumerate() {
@@ -578,7 +649,10 @@ impl App {
                     let current = entries.and_then(|map| map.get(&b.id));
                     let pad = super::analog::saved(&self.library, p, b);
                     if ui
-                        .selectable_label(current.is_some() || pad.is_some(), &b.label)
+                        .selectable_label(
+                            current.is_some() || pad.is_some(),
+                            input_caption(&b.label),
+                        )
                         .clicked()
                     {
                         self.product.layer = 0;
@@ -608,22 +682,22 @@ impl App {
         let ready =
             self.hardware.connected.contains(&p.pid) && !self.stopped && self.pending.is_none();
         ui.horizontal_wrapped(|ui| {
-            overline(ui, "Thumbstick");
+            overline(ui, tr("Thumbstick"));
             if ui
-                .add_enabled(ready, Button::new("Read device mode"))
+                .add_enabled(ready, Button::new(tr("Read device mode")))
                 .clicked()
             {
                 self.product.joystick = None;
                 self.send(Job::Memory(Request::Thumbstick(p.pid, None)));
             }
             if let Some(state) = self.product.joystick {
-                ui.label(format!("Device · {}", state.label()));
+                ui.label(trf!("Device · {0}", notice(state.label())));
             }
         });
         if let Some(state) = self.product.joystick {
             ui.horizontal_wrapped(|ui| {
                 for (i, name) in ["Analog", "4-way", "8-way"].iter().enumerate() {
-                    ui.radio_value(&mut self.product.joystick_mode, Some(i as u8), *name);
+                    ui.radio_value(&mut self.product.joystick_mode, Some(i as u8), tr(name));
                 }
             });
             if let Some(mode) = self.product.joystick_mode
@@ -631,9 +705,11 @@ impl App {
             {
                 caption(
                     ui,
-                    "Changes the keypad's report mode and runtime mapping in profile 1. Digital directions require local playback. Select Analog to restore joystick output.",
+                    tr(
+                        "Changes the keypad's report mode and runtime mapping in profile 1. Digital directions require local playback. Select Analog to restore joystick output.",
+                    ),
                 );
-                if primary(ui, "Change device mode", ready) {
+                if primary(ui, tr("Change device mode"), ready) {
                     self.product.joystick = None;
                     self.send(Job::Memory(Request::Thumbstick(p.pid, Some((state, mode)))));
                 }
@@ -644,9 +720,9 @@ impl App {
 
 fn direction_choice(ui: &mut Ui, eight: &mut bool) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("Thumbstick directions");
-        ui.radio_value(eight, false, "4-way");
-        ui.radio_value(eight, true, "8-way");
+        ui.label(tr("Thumbstick directions"));
+        ui.radio_value(eight, false, tr("4-way"));
+        ui.radio_value(eight, true, tr("8-way"));
     });
 }
 
@@ -689,6 +765,42 @@ fn assign_wasd(set: &mut Profiles) {
         assignment.binding.value = usage;
         set.entries.get_mut(&set.selected).unwrap()[0].insert(id.to_owned(), assignment);
     }
+}
+
+#[test]
+fn playback_review_translates_functions_but_preserves_macro_names_and_key_legends() {
+    use crate::game_keys::pad::Destination;
+    use local::Caption;
+
+    let p = &PRODUCTS[&0x244];
+    let mut disabled = Assignment::default();
+    disabled.binding.kind = ActionKind::Disabled;
+    let mut named = Assignment::default();
+    named.binding.kind = ActionKind::MacroRepeat;
+    named.name = Some("Delete → Disabled · Default".into());
+    let bank = Caption::Bank(vec![
+        (1, Caption::Assignment(named)),
+        (2, Caption::Assignment(disabled)),
+        (
+            3,
+            Caption::Default(Some(crate::bindings::key_id("Delete").unwrap())),
+        ),
+        (4, Caption::Pad(Destination::Button(1))),
+    ]);
+    Language::Japanese.activate();
+    let rows = playback_caption(p, "F1", &bank);
+    assert_eq!(
+        rows,
+        format!(
+            "1 · F1 → Delete → Disabled · Default\n2 · F1 → {}\n3 · F1 → Delete · {}\n4 · F1 → {} · {}",
+            tr("Disabled"),
+            tr("Default"),
+            tr("Joystick"),
+            trf!("Button {0}", "01"),
+        )
+    );
+    assert!(!rows.lines().nth(1).unwrap().ends_with("Disabled"));
+    Language::English.activate();
 }
 
 #[test]

@@ -25,15 +25,15 @@ pub(super) enum Kind {
 impl Kind {
     fn title(self) -> &'static str {
         match self {
-            Self::Program | Self::Launch => "Choose an application",
-            Self::Cover => "Choose cover artwork",
-            Self::Display | Self::Emote => "Choose an image",
-            Self::Report => "Open calibration report",
-            Self::Profiles => "Open a profile",
-            Self::Lighting => "Open lighting effects",
-            Self::Macros => "Open a macro file",
-            Self::Folder => "Choose a folder",
-            Self::Running => "Running programs",
+            Self::Program | Self::Launch => tr("Choose an application"),
+            Self::Cover => tr("Choose cover artwork"),
+            Self::Display | Self::Emote => tr("Choose an image"),
+            Self::Report => tr("Open calibration report"),
+            Self::Profiles => tr("Open a profile"),
+            Self::Lighting => tr("Open lighting effects"),
+            Self::Macros => tr("Open a macro file"),
+            Self::Folder => tr("Choose a folder"),
+            Self::Running => tr("Running programs"),
         }
     }
 
@@ -51,7 +51,7 @@ impl Kind {
             Self::Program | Self::Launch => &[],
             Self::Profiles => &["synapse4", "unsynapsed"],
             Self::Lighting => &["ChromaEffects", "unsynapsed-lighting"],
-            Self::Macros => &["xml", "json"],
+            Self::Macros => crate::synapse::sources::EXTENSIONS,
             Self::Folder | Self::Running => &[],
         }
     }
@@ -161,9 +161,9 @@ impl Browser {
                 let width = (ui.available_width() - 108.).max(80.);
                 let changed = path_field(ui, text, hint, width).changed();
                 let label = if self.kind().is_some() {
-                    "Cancel"
+                    tr("Cancel")
                 } else {
-                    "Browse…"
+                    tr("Browse…")
                 };
                 if command(ui, label).clicked() {
                     self.toggle(mode, Some(input_path(text)));
@@ -175,16 +175,17 @@ impl Browser {
     }
 
     pub fn import_row(&mut self, ui: &mut Ui, text: &mut String) -> bool {
-        let changed = path_field(ui, text, "Local file or folder", ui.available_width()).changed();
+        let changed =
+            path_field(ui, text, tr("Local file or folder"), ui.available_width()).changed();
         ui.horizontal_wrapped(|ui| {
             for (mode, label) in [
-                (Kind::Macros, "Choose file…"),
-                (Kind::Folder, "Choose folder…"),
+                (Kind::Macros, tr("Choose file…")),
+                (Kind::Folder, tr("Choose folder…")),
             ] {
                 if command(
                     ui,
                     if self.kind() == Some(mode) {
-                        "Cancel"
+                        tr("Cancel")
                     } else {
                         label
                     },
@@ -241,10 +242,12 @@ impl Browser {
         // Keep the UI, device worker and global shortcuts responsive.
         #[cfg(windows)]
         let owner = dialog::owner();
+        let language = Language::current();
         let (tx, rx) = mpsc::channel();
         *self = match std::thread::Builder::new()
             .name("file-dialog".into())
             .spawn(move || {
+                language.activate();
                 let start = mode.folder(origin.as_deref());
                 #[cfg(windows)]
                 let result = dialog::pick(mode, start, owner);
@@ -294,17 +297,17 @@ impl Browser {
                 }
             }
             Self::Error(_, message) => {
-                ui.colored_label(Color32::LIGHT_RED, message.as_str());
+                ui.colored_label(Color32::LIGHT_RED, notice(message));
                 None
             }
             Self::Running { files, query } => {
-                if small(ui, "Refresh list").clicked() {
+                if small(ui, tr("Refresh list")).clicked() {
                     self.running();
                     return None;
                 }
                 ui.add(
                     TextEdit::singleline(query)
-                        .hint_text("Search running programs")
+                        .hint_text(tr("Search running programs"))
                         .desired_width(ui.available_width()),
                 );
                 let query = query.to_lowercase();
@@ -359,7 +362,7 @@ pub(super) fn path_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32
         return ui.add(
             TextEdit::singleline(value)
                 .id(id)
-                .hint_text(hint)
+                .hint_text(tr(hint))
                 .desired_width(width),
         );
     }

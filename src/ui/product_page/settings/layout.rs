@@ -72,11 +72,14 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
         PRODUCTS
             .values()
             .map(|p| {
-                let words = p
+                let mut words = p
                     .tabs()
                     .into_iter()
                     .flat_map(|tab| extras(p.model, tab))
                     .collect::<Vec<_>>();
+                if pairing_card(p, "Customize") {
+                    words.push(PAIRING);
+                }
                 (p.pid, words.join("\n").to_lowercase())
             })
             .collect()
@@ -86,26 +89,28 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
 
 pub(super) const PAIRING: &str = "HyperSpeed Multi-Device Pairing";
 
-// A reference layout alone isn't evidence of pairing support. Require a
-// registered mouse radio and at least one compatible receiver in the utility.
-pub(super) fn wheel_pairing(p: &Product, section: &str) -> bool {
+// The layout determines placement. Availability comes from the radio
+// compatibility registry, independently of the presence of a scroll wheel.
+pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
     section == "Customize"
+        && !p.bluetooth
+        && p.has_hardware()
         && plan(p.model, section).is_some_and(|layout| layout.names().any(|name| name == PAIRING))
-        && p.controls
+        && crate::pairing::MICE
             .iter()
-            .any(|c| hardware::control_group(*c) == "Scroll Wheel")
-        && crate::pairing::MICE.iter().any(|&(radio, _)| {
-            PRODUCTS
-                .get(&radio)
-                .is_some_and(|device| device.model == p.model)
-                && crate::pairing::RECEIVERS
-                    .iter()
-                    .any(|&(receiver, _)| crate::pairing::supports(receiver, radio))
-        })
+            .chain(crate::pairing::KEYBOARDS)
+            .any(|&(radio, _)| {
+                PRODUCTS
+                    .get(&radio)
+                    .is_some_and(|device| device.model == p.model)
+                    && crate::pairing::RECEIVERS
+                        .iter()
+                        .any(|&(receiver, _)| crate::pairing::supports(receiver, radio))
+            })
 }
 
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
-    if wheel_pairing(p, section) && !groups.iter().any(|g| g.name == PAIRING) {
+    if pairing_card(p, section) && !groups.iter().any(|g| g.name == PAIRING) {
         groups.push(Group {
             name: PAIRING,
             hardware: None,
@@ -156,7 +161,7 @@ impl App {
                         pane.label()
                     };
                     if ui
-                        .link(RichText::new(label).size(14.).color(INK).underline())
+                        .link(RichText::new(tr(label)).size(14.).color(INK).underline())
                         .clicked()
                         && let Err(e) = pane.open()
                     {
@@ -191,52 +196,54 @@ impl App {
             },
         );
         let tip = match (section, g.name) {
-            ("Power", "Wireless Power Saving") => {
-                Some("Set the idle timeout before the device enters sleep mode.")
+            ("Power", "Wireless Power Saving") => Some(tr(
+                "Set the idle timeout before the device enters sleep mode.",
+            )),
+            ("Power", "Low Power Mode") => {
+                Some(tr("Set the battery threshold for low power mode."))
             }
-            ("Power", "Low Power Mode") => Some("Set the battery threshold for low power mode."),
             ("Calibration", "Smart Tracking") => {
-                Some("Adjust tracking distance and saved model preferences.")
+                Some(tr("Adjust tracking distance and saved model preferences."))
             }
-            ("Customize", "Scroll Wheel") => {
-                Some("Adjust scrolling mode, Smart-Reel and scroll acceleration.")
-            }
-            ("Customize", PAIRING) => Some("Open the pairing utility for compatible devices."),
-            ("Performance", "Sensitivity") if p.family == "Mouse" => Some(
-                "DPI controls pointer sensitivity. Select a stage number to activate it; hover a row for axis options when supported.",
-            ),
-            ("Performance", "Polling Rate") if p.family == "Mouse" => Some(
-                "Choose a polling rate supported by this connection. Starting automatic switching requires confirmation.",
-            ),
-            ("Performance", "Mouse Properties") => {
-                Some("Opens the native operating system mouse settings.")
-            }
-            ("Performance", "Sensitivity Matcher") => {
-                Some("Calibrate against another mouse or apply a saved calibration.")
-            }
+            ("Customize", "Scroll Wheel") => Some(tr(
+                "Adjust scrolling mode, Smart-Reel and scroll acceleration.",
+            )),
+            ("Customize", PAIRING) => Some(tr("Open the pairing utility for compatible devices.")),
+            ("Performance", "Sensitivity") if p.family == "Mouse" => Some(tr(
+                "Select a DPI stage. Hover over a row for axis settings where available.",
+            )),
+            (_, "Polling Rate") if p.switching() => Some(tr(
+                "Choose a rate supported by this connection. Confirm before starting Smart Polling.",
+            )),
+            ("Performance", "Mouse Properties") => Some(tr("Open system mouse settings.")),
+            ("Performance", "Sensitivity Matcher") => Some(tr(
+                "Calibrate against another mouse or apply a saved calibration.",
+            )),
             ("Lighting", "Brightness") => {
-                Some("Adjust the lighting brightness for supported zones.")
+                Some(tr("Adjust the lighting brightness for supported zones."))
             }
-            ("Lighting", "Effects") => {
-                Some("Choose a quick effect or edit individual lighting zones.")
-            }
-            ("Lighting", "Switch Off Lighting") => {
-                Some("Configure lighting rules for display power and inactivity.")
-            }
+            ("Lighting", "Effects") => Some(tr(
+                "Choose a quick effect or edit individual lighting zones.",
+            )),
+            ("Lighting", "Switch Off Lighting") => Some(tr(
+                "Configure lighting rules for display power and inactivity.",
+            )),
             ("Lighting", "Smart Dimming") => {
-                Some("Reduce lighting during wireless mouse movement.")
+                Some(tr("Dim lighting during wireless use to save power."))
             }
             ("OLED", "Home Screen Display") => {
-                Some("Choose the home screen shown after inactivity.")
+                Some(tr("Choose the home screen shown after inactivity."))
             }
-            ("OLED", "OLED Brightness") => Some("Adjust brightness for the entire OLED display."),
-            ("OLED", "OLED Language") => Some("Read or change the display menu language."),
+            ("OLED", "OLED Brightness") => {
+                Some(tr("This function applies to the entire OLED display."))
+            }
+            ("OLED", "OLED Language") => Some(tr("Read or change the display menu language.")),
             ("OLED", "Time to Home Screen") => {
-                Some("Choose the delay before the home screen appears.")
+                Some(tr("Choose the delay before the home screen appears."))
             }
-            ("OLED", "Dim OLED Display") => Some("Choose when the display dims."),
+            ("OLED", "Dim OLED Display") => Some(tr("Choose when the display dims.")),
             ("OLED", "Screen Saver" | "Screen Timeout Options") => {
-                Some("Choose the screensaver shown after dimming.")
+                Some(tr("Choose what appears after the OLED display dims."))
             }
             _ => None,
         };
@@ -251,7 +258,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if only_link {
-                    heading(ui, title(g.name));
+                    heading(ui, tr(title(g.name)));
                 } else {
                     self.render_group(ui, p, section, g, form, live);
                 }
@@ -261,9 +268,9 @@ impl App {
                     ui.add_space(6.);
                     if ui
                         .link(if p.model == 1442 {
-                            "System Volume Mixer"
+                            tr("System Volume Mixer")
                         } else {
-                            "Volume Mixer"
+                            tr("Volume Mixer")
                         })
                         .clicked()
                         && let Err(e) = Pane::Mixer.open()
@@ -302,9 +309,10 @@ impl App {
         } else {
             full.min(600.)
         };
+        let scope = self.card_scope(p);
         let mut render = |ui: &mut Ui, column: &[&Group]| {
             for &g in column {
-                ui.push_id((section, g.name), |ui| {
+                ui.push_id((scope, section, g.name), |ui| {
                     self.render_card(ui, p, section, g, form, live)
                 });
             }
@@ -376,8 +384,12 @@ pub(super) fn switch_title(ui: &mut Ui, name: &str, on: &mut bool) -> Response {
     let r = ui
         .horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.;
-            ui.label(RichText::new(name.to_uppercase()).size(15.).color(GREEN));
-            field_switch(ui, on, "").on_hover_text(name)
+            ui.label(
+                RichText::new(crate::i18n::uppercase(tr(name)))
+                    .size(15.)
+                    .color(GREEN),
+            );
+            field_switch(ui, on, "").on_hover_text(tr(name))
         })
         .inner;
     ui.add_space(8.);

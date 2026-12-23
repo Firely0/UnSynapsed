@@ -28,21 +28,24 @@ impl Default for Options {
 impl Options {
     pub(super) fn edit(&mut self, ui: &mut Ui, tray: bool) -> bool {
         let before = *self;
-        ui.checkbox(&mut self.enabled, "Show desktop notifications");
+        ui.checkbox(&mut self.enabled, tr("Show desktop notifications"));
         if self.enabled {
             ui.indent("desktop-notices", |ui| {
-                ui.checkbox(&mut self.profiles, "Profile changes");
-                ui.checkbox(&mut self.scenes, "Lighting scene changes");
-                ui.checkbox(&mut self.dpi, "DPI changes");
-                ui.checkbox(&mut self.battery, "Low battery and fully charged");
+                ui.checkbox(&mut self.profiles, tr("Profile changes"));
+                ui.checkbox(&mut self.scenes, tr("Lighting scene changes"));
+                ui.checkbox(&mut self.dpi, tr("DPI changes"));
+                ui.checkbox(&mut self.battery, tr("Low battery and fully charged"));
                 if !tray {
-                    caption(ui, "A system tray is required for desktop notifications.");
+                    caption(
+                        ui,
+                        tr("A system tray is required for desktop notifications."),
+                    );
                 } else if cfg!(target_os = "macos") {
-                    caption(ui, "Changes appear briefly in the menu bar.");
+                    caption(ui, tr("Changes appear briefly in the menu bar."));
                 } else {
                     caption(
                         ui,
-                        "Notifications appear when UnSynapsed is in the background.",
+                        tr("Notifications appear when UnSynapsed is in the background."),
                     );
                 }
             });
@@ -74,7 +77,7 @@ impl State {
     fn slot(&mut self, pid: u16, id: u8, name: &str) {
         if self.slots.insert(pid, id).is_some_and(|old| old != id) {
             self.pending.remove(&(Some(pid), Kind::Dpi));
-            self.queue(pid, Kind::Profile, format!("Profile · {name}"));
+            self.queue(pid, Kind::Profile, trf!("Profile · {0}", name));
         }
     }
     fn dpi(&mut self, pid: u16, slot: u8, dpi: [u16; 2]) {
@@ -97,9 +100,9 @@ impl State {
             return;
         };
         if charging && level == 100 && old < 100 {
-            self.queue(pid, Kind::Battery, "Fully charged".into());
+            self.queue(pid, Kind::Battery, tr("Fully charged").into());
         } else if !charging && level <= 10 && (old > 10 || was_charging) {
-            self.queue(pid, Kind::Battery, format!("Low battery · {level}%"));
+            self.queue(pid, Kind::Battery, trf!("Low battery · {0}%", level));
         }
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
@@ -111,7 +114,7 @@ impl State {
     fn scene(&mut self, title: &str) {
         self.pending.insert(
             (None, Kind::Scene),
-            (Instant::now(), format!("Lighting · {title}")),
+            (Instant::now(), trf!("Lighting · {0}", title)),
         );
     }
     fn ready(&mut self, now: Instant) -> Option<(Option<u16>, String)> {
@@ -145,7 +148,7 @@ impl App {
         let config = self.notice_preferences();
         if config.enabled && config.profiles {
             self.notices
-                .queue(pid, Kind::Profile, format!("Keymap {id}"));
+                .queue(pid, Kind::Profile, trf!("Keymap {0}", id));
         }
     }
     pub(super) fn notify_scene(&mut self, title: &str) {
@@ -214,7 +217,7 @@ impl App {
             if options.profiles
                 && let Some(&slot) = self.switching.observed.get(&pid)
             {
-                let fallback = format!("Slot {slot}");
+                let fallback = trf!("Slot {0}", slot);
                 let name = self
                     .linked_catalog_slot(pid)
                     .and_then(|id| self.library.products.get(&p.model)?.onboard.get(&id))

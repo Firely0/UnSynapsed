@@ -164,13 +164,13 @@ pub(super) fn options(ui: &mut Ui, p: &mut Profile) {
     if p.disabled_stages.is_empty() {
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(p.stages.len() < 5, Button::new("Add stage"))
+                .add_enabled(p.stages.len() < 5, Button::new(tr("Add stage")))
                 .clicked()
             {
                 add_stage(p);
             }
             if ui
-                .add_enabled(p.stages.len() > 1, Button::new("Remove stage"))
+                .add_enabled(p.stages.len() > 1, Button::new(tr("Remove stage")))
                 .clicked()
             {
                 remove_stage(p, p.active);
@@ -179,7 +179,7 @@ pub(super) fn options(ui: &mut Ui, p: &mut Profile) {
     }
     let mut linked = !split(p, p.active);
     if ui
-        .checkbox(&mut linked, "Link X and Y for active stage")
+        .checkbox(&mut linked, tr("Link X and Y for active stage"))
         .changed()
     {
         set_split(p, p.active, !linked);
@@ -370,23 +370,29 @@ fn xy_button(ui: &mut Ui, center: Pos2, i: usize, enabled: bool) -> bool {
     let d = vec2(9., -9.);
     ui.painter()
         .line_segment([center - d, center + d], Stroke::new(2., color));
-    res.on_hover_text(if enabled { "Disable X-Y" } else { "Enable X-Y" })
-        .clicked()
+    res.on_hover_text(if enabled {
+        tr("Disable X-Y")
+    } else {
+        tr("Enable X-Y")
+    })
+    .clicked()
 }
 
 pub(super) fn panel(ui: &mut Ui, o: Pos2, p: &mut Profile, ruler: Ruler) {
     panel_at(
         ui,
         rect(o, 0., 0., 600., height(p)),
-        "SENSITIVITY",
-        "Select a stage number to activate it. Hover a stage to adjust X and Y separately or remove it. Disabling X-Y copies X to Y.",
+        tr("SENSITIVITY"),
+        tr(
+            "Select a stage number to activate it. Hover a stage to adjust X and Y separately or remove it. Disabling X-Y copies X to Y.",
+        ),
     );
     label_at(
         ui,
         o,
         40.,
         80.,
-        "The number of dots-per-inch (DPI) of mouse movement.",
+        tr("The number of dots-per-inch (DPI) of mouse movement."),
     );
     let area = rect(o, 20., 106., 560., height(p) - 106.);
     rows(
@@ -420,9 +426,10 @@ fn rows(
     if can_edit {
         if !two_way {
             let inset = if compact { 0. } else { 20. };
-            label_at(ui, o, inset, 16., "Sensitivity Stages");
+            label_at(ui, o, inset, 16., tr("Sensitivity Stages"));
             let mut next = multi;
-            toggle(ui, o + vec2(inset + 120., 7.), "stages", &mut next);
+            let x = (inset + 12. + text_width(ui, tr("Sensitivity Stages"), 14.)).max(inset + 120.);
+            toggle(ui, o + vec2(x, 7.), "stages", &mut next);
             if next != multi {
                 toggle_stages(p);
             }
@@ -446,7 +453,7 @@ fn rows(
                 if button.hovered() {
                     fill = BG;
                 }
-                if button.on_hover_text("Copy the active stage").clicked() {
+                if button.on_hover_text(tr("Copy the active stage")).clicked() {
                     add_stage(p);
                 }
             }
@@ -456,7 +463,7 @@ fn rows(
                 ui,
                 r.center(),
                 Align2::CENTER_CENTER,
-                "+ Add stage",
+                tr("+ Add stage"),
                 13.,
                 color,
             );
@@ -570,7 +577,7 @@ fn rows(
                 let color = if response.hovered() { GREEN } else { INK };
                 border(ui, del, 4, EDGE);
                 text(ui, del.center(), Align2::CENTER_CENTER, "−", 18., color);
-                if response.on_hover_text("Remove stage").clicked() {
+                if response.on_hover_text(tr("Remove stage")).clicked() {
                     remove_stage(p, i);
                     break;
                 }
@@ -681,7 +688,13 @@ pub(super) fn catalog(
         let basic = options.basic != Some(false) && in_basic(&p, field);
         let mut mode = usize::from(!basic);
         let (r, _) = ui.allocate_exact_size(vec2(204., 36.), Sense::hover());
-        segments(ui, r, "sensitivity-mode", &["Basic", "Advanced"], &mut mode);
+        segments(
+            ui,
+            r,
+            "sensitivity-mode",
+            &[tr("Basic"), tr("Advanced")],
+            &mut mode,
+        );
         if (mode == 0) != basic {
             options.basic = Some(mode == 0);
             if mode == 0 {
@@ -721,7 +734,7 @@ pub(super) fn catalog(
         if local {
             caption(
                 ui,
-                "Stages are saved in this profile. Only the selected DPI is sent to the mouse.",
+                tr("Stages are saved in this profile. Only the selected DPI is sent to the mouse."),
             );
             let [x, y] = p.stages[p.active];
             *edit = Value::Dpi(x, y);

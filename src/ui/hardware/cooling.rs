@@ -6,28 +6,31 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         .iter()
         .find(|m| m.code(v.battery) == v.code && m.shown(v.battery));
     let Some(current) = current else {
-        ui.label("Refresh to check the current power source.");
+        ui.label(tr("Refresh to check the current power source."));
         return;
     };
     caption(
         ui,
         if v.battery {
-            "On Battery"
+            tr("On Battery")
         } else {
-            "Plugged In"
+            tr("Plugged In")
         },
     );
     if current.pad {
-        ui.label("HyperBoost is controlled by the active cooling pad policy.");
+        ui.label(tr(
+            "HyperBoost is controlled by the active cooling pad policy.",
+        ));
         return;
     }
     if let Some(reason) = v.fan_warning() {
-        caption(ui, reason);
+        caption(ui, tr(reason));
         return;
     }
     if let Some(reason) = v.adapter_warning() {
-        ui.label(format!(
-            "{reason}. Only Balanced with automatic cooling is available."
+        ui.label(trf!(
+            "{0}. Only Balanced with automatic cooling is available.",
+            readout::adapter(&reason)
         ));
     }
     let initial = v.code;
@@ -36,7 +39,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         for m in modes(pid).iter().filter(|m| m.shown(battery) && !m.pad) {
             ui.add_enabled_ui(v.adequate() || m.code(false) == 0, |ui| {
                 let code = m.code(v.battery);
-                if ui.selectable_label(v.code == code, m.name).clicked() {
+                if ui.selectable_label(v.code == code, tr(m.name)).clicked() {
                     v.select(code);
                 }
             });
@@ -53,7 +56,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(kind);
                         for x in 0..=2 {
-                            ui.selectable_value(n, x, level_name(x));
+                            ui.selectable_value(n, x, tr(level_name(x)));
                         }
                     });
                 }
@@ -61,24 +64,31 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         } else {
             caption(
                 ui,
-                "A custom power override is active. Return to standard CPU and GPU levels before changing individual presets.",
+                tr(
+                    "A custom power override is active. Return to standard CPU and GPU levels before changing individual presets.",
+                ),
             );
         }
     }
     if v.battery || !current.fixed || !adequate {
-        if v.fixed() && ui.button("Return to automatic fan control").clicked() {
+        if v.fixed() && ui.button(tr("Return to automatic fan control")).clicked() {
             v.set_rpm(0);
         }
         return;
     }
     ui.add_space(8.);
-    ui.label("FAN CONTROL");
+    ui.label(tr("FAN CONTROL"));
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(!v.fixed(), "Auto (Default)").clicked() {
+        if ui
+            .selectable_label(!v.fixed(), tr("Auto (Default)"))
+            .clicked()
+        {
             v.set_rpm(0);
         }
         if let Some(range) = v.limits
-            && ui.selectable_label(v.fixed(), "Fixed Fan Speed").clicked()
+            && ui
+                .selectable_label(v.fixed(), tr("Fixed Fan Speed"))
+                .clicked()
             && !v.fixed()
         {
             v.set_rpm(range.default);
@@ -103,13 +113,13 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         } else if v.fixed() {
             caption(
                 ui,
-                "Use Auto to reset individual fan targets before choosing a shared speed.",
+                tr("Use Auto to reset individual fan targets before choosing a shared speed."),
             );
         } else {
             caption(
                 ui,
-                format!(
-                    "{}–{} RPM for this mode",
+                trf!(
+                    "{0}–{1} RPM for this mode",
                     u16::from(l.min) * 100,
                     u16::from(l.max) * 100
                 ),
@@ -118,13 +128,15 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         if l != current.reference {
             caption(
                 ui,
-                "Using the speed limits reported by this cooling assembly.",
+                tr("Using the speed limits reported by this cooling assembly."),
             );
         }
     } else {
         caption(
             ui,
-            "The controller did not supply a usable speed range. Only automatic control is available.",
+            tr(
+                "The controller did not supply a usable speed range. Only automatic control is available.",
+            ),
         );
     }
 }

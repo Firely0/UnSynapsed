@@ -20,7 +20,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
     let mut edit = None;
     for (index, &id) in ids.iter().enumerate() {
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::hover());
-        let label = name(id).unwrap_or("Unknown");
+        let label = tr(name(id).unwrap_or("Unknown"));
         let area = rect.shrink2(vec2(0., 1.));
         let switch = area.with_min_x(area.right() - 32.);
         let body = area.with_max_x(switch.left() - 4.);
@@ -75,11 +75,11 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
                 },
             )
             .on_hover_text(if !may_toggle {
-                "Keep at least one standard preset."
+                tr("Keep at least one standard preset.")
             } else if enabled {
-                "Move to unused presets"
+                tr("Move to unused presets")
             } else {
-                "Add to stored presets"
+                tr("Add to stored presets")
             });
         text(
             ui,
@@ -144,9 +144,9 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
         space.center(),
         Align2::CENTER_CENTER,
         if enabled {
-            "Drag here to add"
+            tr("Drag here to add")
         } else {
-            "Drag here to remove"
+            tr("Drag here to remove")
         },
         13.,
         color,
@@ -171,9 +171,9 @@ fn organize(ui: &mut Ui, pid: u16, b: Board) -> Option<Edit> {
                 caption(
                     ui,
                     if i == 0 {
-                        format!("Stored EQ Presets  ({} / 9)", b.count())
+                        trf!("Stored EQ Presets  ({0} / 9)", b.count())
                     } else {
-                        "Unused EQ Presets".into()
+                        tr("Unused EQ Presets").into()
                     },
                 );
                 if let Some(action) = list(ui, pid, b, i == 0) {
@@ -189,30 +189,30 @@ fn organize(ui: &mut Ui, pid: u16, b: Board) -> Option<Edit> {
     {
         let mut swap = ui.data(|d| d.get_temp::<u8>(key));
         ui.horizontal_wrapped(|ui| {
-            caption(ui, "Swap Esports EQ");
+            caption(ui, tr("Swap Esports EQ"));
             ComboBox::from_id_salt(("replace", pid))
                 .width(168.)
-                .selected_text(swap.and_then(name).unwrap_or("Select preset"))
+                .selected_text(tr(swap.and_then(name).unwrap_or("Select preset")))
                 .show_ui(ui, |ui| {
                     for id in b.ids.into_iter().filter(|i| *i >= 10) {
-                        ui.selectable_value(&mut swap, Some(id), name(id).unwrap_or("Unknown"));
+                        ui.selectable_value(&mut swap, Some(id), tr(name(id).unwrap_or("Unknown")));
                     }
                 });
-            ui.label(format!("with {other}"));
+            ui.label(trf!("with {0}", other));
         });
         if let Some(out) = swap {
             caption(
                 ui,
-                format!(
-                    "Replacing {} will discard its stored curve.",
-                    name(out).unwrap_or("this preset")
+                trf!(
+                    "Replacing {0} will discard its stored curve.",
+                    tr(name(out).unwrap_or("this preset"))
                 ),
             );
             ui.horizontal_wrapped(|ui| {
-                if command(ui, "Cancel").clicked() {
+                if command(ui, tr("Cancel")).clicked() {
                     swap = None;
                 }
-                if primary(ui, "Replace preset", true) {
+                if primary(ui, tr("Replace preset"), true) {
                     edit = Some(Edit::Replace { out, with });
                     swap = None;
                 }
@@ -243,7 +243,7 @@ impl App {
         if !eq.select("", b.title()) || !eq.set_curve(b.gains.map(i32::from).to_vec()) {
             caption(
                 ui,
-                "This headset reported an unrecognized equalizer curve. Read again.",
+                tr("This headset reported an unrecognized equalizer curve. Read again."),
             );
             return;
         }
@@ -257,7 +257,7 @@ impl App {
                 .collect::<Vec<_>>();
             let labels = active
                 .iter()
-                .map(|id| name(*id).unwrap_or("Unknown"))
+                .map(|id| tr(name(*id).unwrap_or("Unknown")))
                 .collect::<Vec<_>>();
             if let Some(index) = option_strip(
                 ui,
@@ -266,7 +266,7 @@ impl App {
             ) {
                 edit = Some(Edit::Activate(active[index]));
             }
-            CollapsingHeader::new("Manage EQ Presets")
+            CollapsingHeader::new(tr("Manage EQ Presets"))
                 .id_salt(key)
                 .show(ui, |ui| {
                     if let Some(op) = organize(ui, p.pid, b) {
@@ -288,11 +288,11 @@ impl App {
             let prior = gains;
             chart(ui, &mut eq, None);
             ui.horizontal_wrapped(|ui| {
-                caption(ui, format!("{} · Gain (dB)", b.title()));
-                if command(ui, "Reset bands").clicked() {
+                caption(ui, trf!("{0} · Gain (dB)", tr(b.title())));
+                if command(ui, tr("Reset bands")).clicked() {
                     eq.edit(vec![0; 10]);
                 }
-                if eq.changed() && command(ui, "Restore preset").clicked() {
+                if eq.changed() && command(ui, tr("Restore preset")).clicked() {
                     eq.reset();
                 }
             });

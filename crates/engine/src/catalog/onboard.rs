@@ -242,13 +242,19 @@ pub fn mode(l: &mut Link, s: Spec) -> Result<bool> {
 // Synapse 2.5 getDeviceMode (e.g. product 661, rzDevice25) decodes
 // 00:84 as a mode and a separate parameter. Only normal and driver
 // modes are eligible. In particular, 02 is a factory test mode.
-fn mode_bytes(l: &mut Link, tx: u8) -> Result<(u8, Option<u8>)> {
+fn mode_bytes(l: &mut Link, tx: u8, lighting: bool) -> Result<(u8, Option<u8>)> {
     let data = l.request(tx, 0, 0x84, 2, &[])?;
     // BlackWidow V4 Pro (#20) and V4 Pro 75% (#26) can return the
     // mode alone. Products 653 and 691 compare only jsonData.mode and
     // still send two bytes for SET. The wired and receiver variants of
     // 691 share the same decoder. Keep the reply shape for live checks.
-    let short = matches!((l.pid, tx), (0x028d | 0x02b3 | 0x02b4, 0));
+    // The same short GET occurs on the Huntsman V2 and BlackWidow
+    // Elite. Lighting only observes the reply. Do not extend permission
+    // to switch device mode to additional boards on a one-byte read.
+    let short = matches!((l.pid, tx), (0x028d | 0x02b3 | 0x02b4, 0))
+        || (lighting
+            && PRODUCTS[&l.pid].family == "Keyboard"
+            && spec(l.pid).is_some_and(|s| s.tx == tx && matches!(s.protocol, "rz25" | "oled")));
     let (mode, param) = match data[..] {
         [mode, param] => (mode, Some(param)),
         [mode] if short => (mode, None),
@@ -266,7 +272,7 @@ fn mode_bytes(l: &mut Link, tx: u8) -> Result<(u8, Option<u8>)> {
 }
 
 pub(crate) fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
-    let (mode, param) = mode_bytes(l, tx)?;
+    let (mode, param) = mode_bytes(l, tx, false)?;
     // Mode changes and restoration only know how to write parameter zero.
     if let Some(param) = param {
         ensure!(
@@ -292,13 +298,13 @@ impl LightingMode {
         );
         Ok(Self {
             pid: l.pid,
-            bytes: mode_bytes(l, s.tx)?,
+            bytes: mode_bytes(l, s.tx, true)?,
         })
     }
     pub(super) fn check(&self, l: &mut Link) -> Result<()> {
         let s = supported(l)?;
         ensure!(
-            self.pid == l.pid && self.bytes == mode_bytes(l, s.tx)?,
+            self.pid == l.pid && self.bytes == mode_bytes(l, s.tx, true)?,
             "Lighting device mode changed"
         );
         Ok(())
@@ -356,7 +362,22 @@ fn read_key(
     if id == 1 && (s.slots == 1 || PRODUCTS[&l.pid].family == "Mouse") {
         return Ok(Slot::named(id, "Default"));
     }
-    let head = l.read_profile_header(s.tx, id)?;
+    // Synapse obmEngineKeyboard treats the first profile on a non-V3
+    // board as special. Its name/GUID cache is optional (#24). Only an
+    // explicit rejection of that initial GET qualifies. Never substitute
+    // a slot name after a partial read or discard a readable identity.
+    let head = match l.read_profile_header(s.tx, id) {
+        Err(e)
+            if id == 1
+                && PRODUCTS[&l.pid].family == "Keyboard"
+                && matches!(s.protocol, "rz25" | "oled")
+                && !s.feature("analogKeyboardV3")
+                && e.is::<crate::link::DefaultNameRejected>() =>
+        {
+            return Ok(Slot::named(1, "Default"));
+        }
+        response => response?,
+    };
     let label = if id == 1 && head[16] == 0 {
         "Default".to_owned()
     } else {
@@ -826,16 +847,10 @@ impl super::Session {
         Some((self.0.as_ref()?.0.pid, self.2?))
     }
     pub fn observed_key(&mut self) -> Option<crate::model::Slot> {
-        let (pid, slot) = self.observed()?;
-        let link = &mut self.0.as_mut()?.0;
-        // The editor consumes only the slot identity here, not device mode.
-        // Software polling must not lose its profile because an unrelated
-        // vendor mode query is unsupported on that connection.
-        if PRODUCTS[&pid].software_switching() {
-            polling_key(link, slot).ok()
-        } else {
-            active_key(link, slot).ok().map(|(key, _)| key)
-        }
+        let (_, slot) = self.observed()?;
+        active_key(&mut self.0.as_mut()?.0, slot)
+            .ok()
+            .map(|(key, _)| key)
     }
     pub fn physical_switch(&mut self) -> Option<(u16, u8)> {
         let (pid, slot) = self.observed()?;

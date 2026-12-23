@@ -127,9 +127,10 @@ impl Capture {
                     let cap = |ui: &mut Ui, k: u8| {
                         ui.add_sized(
                             [84., 30.],
-                            Button::new(*keys.get(&k).unwrap_or(&"Choose key")).selected(editing),
+                            Button::new(*keys.get(&k).unwrap_or(&tr("Choose key")))
+                                .selected(editing),
                         )
-                        .on_hover_text("Press a new key for this position")
+                        .on_hover_text(tr("Press a new key for this position"))
                         .clicked()
                     };
                     if cap(ui, row.first) {
@@ -142,14 +143,17 @@ impl Capture {
                     if modes.len() > 1 {
                         ComboBox::from_id_salt("priority")
                             .width(148.)
-                            .selected_text(*modes.get(usize::from(row.mode)).unwrap_or(&"Priority"))
+                            .selected_text(tr(modes
+                                .get(usize::from(row.mode))
+                                .copied()
+                                .unwrap_or("Priority")))
                             .show_ui(ui, |ui| {
                                 for (i, &label) in modes.iter().enumerate() {
-                                    ui.selectable_value(&mut row.mode, i as u8, label);
+                                    ui.selectable_value(&mut row.mode, i as u8, tr(label));
                                 }
                             });
                     }
-                    if ui.small_button("Remove").clicked() {
+                    if ui.small_button(tr("Remove")).clicked() {
                         remove = Some(i);
                     }
                 });
@@ -165,17 +169,17 @@ impl Capture {
         if self.active() {
             ui.horizontal_wrapped(|ui| {
                 let prompt = if let Some(first) = self.first {
-                    format!(
-                        "{}   +   Press the second key",
+                    trf!(
+                        "{0}   +   Press the second key",
                         keys.get(&first).unwrap_or(&"?")
                     )
                 } else {
-                    "Press the first key".into()
+                    tr("Press the first key").into()
                 };
                 ui.colored_label(GREEN, &prompt);
                 ComboBox::from_id_salt("choose-pair-key")
                     .width(124.)
-                    .selected_text("Select key")
+                    .selected_text(tr("Select key"))
                     .show_ui(ui, |ui| {
                         for (&id, &label) in keys {
                             if ui.selectable_label(false, label).clicked() {
@@ -185,14 +189,14 @@ impl Capture {
                             }
                         }
                     });
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("Cancel")).clicked() {
                     self.cancel();
                 }
             });
             if let Some(error) = self.error {
-                caption(ui, error);
+                caption(ui, notice(error));
             }
-        } else if rule.rows.len() < limit && ui.button("+ Add pair").clicked() {
+        } else if rule.rows.len() < limit && ui.button(tr("+ Add pair")).clicked() {
             self.start(rule.rows.len(), None);
         }
         if self.active() {

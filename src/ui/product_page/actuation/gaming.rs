@@ -9,13 +9,17 @@ pub(super) struct Editor {
     pending: Option<Combos>,
 }
 fn key(ui: &mut Ui, id: &str, value: &mut u8, keys: &BTreeMap<u8, &str>, optional: bool) {
-    let placeholder = if optional { "None" } else { "Select key" };
+    let placeholder = if optional {
+        tr("None")
+    } else {
+        tr("Select key")
+    };
     ComboBox::from_id_salt(id)
         .width(118.)
         .selected_text(*keys.get(value).unwrap_or(&placeholder))
         .show_ui(ui, |ui| {
             if optional {
-                ui.selectable_value(value, 0, "None");
+                ui.selectable_value(value, 0, tr("None"));
             }
             for (&code, &name) in keys {
                 ui.selectable_value(value, code, name);
@@ -38,7 +42,7 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = entry.is_some();
                     if ui
-                        .checkbox(&mut enabled, format!("Disable combination {}", i + 1))
+                        .checkbox(&mut enabled, trf!("Disable combination {0}", i + 1))
                         .changed()
                     {
                         *entry = enabled.then(Combo::default);
@@ -59,12 +63,12 @@ impl Editor {
         }
         .validate(p.pid, &keys);
         if let Err(e) = &result {
-            caption(ui, e.to_string());
+            caption(ui, notice(e.to_string()));
         }
         let dirty = choices != original;
         ui.horizontal_wrapped(|ui| {
-            save = primary(ui, "Save", dirty && result.is_ok());
-            cancel = ui.add_enabled(dirty, Button::new("Cancel")).clicked();
+            save = primary(ui, tr("Save"), dirty && result.is_ok());
+            cancel = ui.add_enabled(dirty, Button::new(tr("Cancel"))).clicked();
         });
         if dirty && !save && !cancel {
             self.pending = Some(choices);
@@ -81,14 +85,16 @@ impl Editor {
     ) -> Filter {
         let mut delta = Filter::default();
         card(ui, |ui| {
-            heading(ui, "GAMING MODE SHORTCUTS");
+            heading(ui, tr("GAMING MODE SHORTCUTS"));
             if let Some(e) = snapshot.and_then(|s| s.gaming_error.as_ref()) {
-                caption(ui, format!("Unable to read Gaming Mode. {e}"));
+                caption(ui, trf!("Unable to read Gaming Mode. {0}", notice(e)));
                 return;
             }
             caption(
                 ui,
-                "Choose which shortcuts to block when Gaming Mode is on. The Windows preset includes the Windows and Menu keys.",
+                tr(
+                    "Choose which shortcuts to block when Gaming Mode is on. The Windows preset includes the Windows and Menu keys.",
+                ),
             );
             ui.add_enabled_ui(ready, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -101,7 +107,7 @@ impl Editor {
                             continue;
                         }
                         let mut on = value.unwrap_or_default();
-                        if ui.checkbox(&mut on, format!("Disable {name}")).changed() {
+                        if ui.checkbox(&mut on, trf!("Disable {0}", name)).changed() {
                             *target = Some(on);
                         }
                     }
@@ -109,7 +115,10 @@ impl Editor {
                 if gaming::custom(p.pid) {
                     ui.add_space(8.);
                     if let Some(e) = snapshot.and_then(|s| s.combo_error.as_ref()) {
-                        caption(ui, format!("Unable to read custom combinations. {e}"));
+                        caption(
+                            ui,
+                            trf!("Unable to read custom combinations. {0}", notice(e)),
+                        );
                     } else {
                         delta.combos =
                             self.combinations(ui, p, values.gaming.combos.unwrap_or_default());

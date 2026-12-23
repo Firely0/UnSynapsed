@@ -147,13 +147,13 @@ impl App {
         }
         let modal = Modal::new(Id::new("profile-reset")).show(ctx, |ui|{
             ui.set_width(440.);
-            heading(ui,"Reset profile?");
+            heading(ui,tr("Reset profile?"));
             ui.label(&owner.name);
-            caption(ui,"Reset assignments on both layers or reset all settings in this local profile. Your macros, linked games and onboard memory stay unchanged.");
+            caption(ui,tr("Reset assignments on both layers or reset all settings in this local profile. Your macros, linked games and onboard memory stay unchanged."));
             ui.horizontal_wrapped(|ui|{
-                if command(ui,"Cancel").clicked() {Some(None)}
-                else if command(ui,"Assignments only").clicked(){Some(Some(false))}
-                else if command(ui,"All settings").clicked(){Some(Some(true))}
+                if command(ui,tr("Cancel")).clicked() {Some(None)}
+                else if command(ui,tr("Assignments only")).clicked(){Some(Some(false))}
+                else if command(ui,tr("All settings")).clicked(){Some(Some(true))}
                 else {None}
             }).inner
         });

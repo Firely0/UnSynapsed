@@ -88,6 +88,9 @@ impl Artwork {
                 .insert(key.to_owned(), ctx.load_texture(key, image, options));
         };
         put("home", texture(LOGO));
+        for language in Language::ALL {
+            put(language.code(), texture(language.flag()));
+        }
         // Separate textures keep neighboring icons from bleeding into one another.
         let sheet = texture(include_bytes!("../../assets/interface.png"));
         for (i, &key) in MODULES.iter().enumerate() {
@@ -175,7 +178,12 @@ mod tests {
     fn embedded_device_layers_and_interface_symbols_have_unique_keys() {
         let ctx = Context::default();
         let art = Artwork::load(&ctx);
-        let expected = DEVICE_LAYERS.iter().chain(MODULES).chain(SYMBOLS);
+        let expected = DEVICE_LAYERS
+            .iter()
+            .chain(MODULES)
+            .chain(SYMBOLS)
+            .copied()
+            .chain(Language::ALL.iter().map(|language| language.code()));
         assert_eq!(art.0.len(), 1 + expected.clone().count());
         assert!(art.has("home"));
         for key in expected {

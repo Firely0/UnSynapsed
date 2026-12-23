@@ -2,11 +2,11 @@ use super::*;
 use crate::catalog::advanced::{Curve, Dynamic, MODES, Points};
 
 pub(super) fn rotation(ui: &mut Ui, on: &mut bool, degrees: &mut i8) {
-    ui.checkbox(on, "Enable rotation");
+    ui.checkbox(on, tr("Enable rotation"));
     ui.add_enabled_ui(*on, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add(Slider::new(degrees, -44..=44).suffix("°"));
-            if small(ui, "Reset").clicked() {
+            if small(ui, tr("Reset")).clicked() {
                 *degrees = 0;
             }
         });
@@ -65,11 +65,11 @@ fn moved(mut p: [[f64; 2]; 5], i: usize, x: f64, y: f64, xmax: f64, ymax: f64) -
     p
 }
 pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
-    ui.checkbox(&mut v.enabled, "Enable dynamic sensitivity");
+    ui.checkbox(&mut v.enabled, tr("Enable dynamic sensitivity"));
     ui.add_enabled_ui(v.enabled, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, name) in MODES.iter().enumerate() {
-                ui.selectable_value(&mut v.mode, i as u8, *name);
+                ui.selectable_value(&mut v.mode, i as u8, tr(name));
             }
         });
         let editable = v.mode == 3;
@@ -77,9 +77,9 @@ pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
         let mut zoom = ui.data(|d| d.get_temp::<Scale>(zoom_id)).unwrap_or_default();
         if editable {
             ui.horizontal_wrapped(|ui| {
-                caption(ui, "Start from");
+                caption(ui, tr("Start from"));
                 for (i, name) in MODES[..3].iter().enumerate() {
-                    if small(ui, *name).clicked() {
+                    if small(ui, tr(name)).clicked() {
                         v.custom = Curve::Points(Points::preset(i as u8));
                         zoom = Scale::default();
                     }
@@ -92,13 +92,13 @@ pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
             Curve::OnDevice(_) => {
                 caption(
                     ui,
-                    "The mouse has a custom curve. Load a matching saved profile or choose a starting template to replace it.",
+                    tr("The mouse has a custom curve. Load a matching saved profile or choose a starting template to replace it."),
                 );
                 return;
             }
         };
         if points.validate().is_err() {
-            caption(ui, "Choose a new starting template.");
+            caption(ui, tr("Choose a new starting template."));
             return;
         }
         let handles = points.handles();
@@ -185,24 +185,24 @@ pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
                 }
                 response
                     .on_hover_cursor(CursorIcon::Grab)
-                    .on_hover_text(format!("{x:.0} IPS · {y:.2}×"));
+                    .on_hover_text(trf!("{0} IPS · {1}×", format_args!("{x:.0}"), format_args!("{y:.2}")));
             }
             ui.horizontal_wrapped(|ui| {
-                caption(ui, "Speed (IPS)");
+                caption(ui, tr("Speed (IPS)"));
                 if small(ui, "−").clicked() {
                     zoom.adjust(1, 0);
                 }
                 if small(ui, "+").clicked() {
                     zoom.adjust(-1, 0);
                 }
-                caption(ui, "Multiplier");
+                caption(ui, tr("Multiplier"));
                 if small(ui, "−").clicked() {
                     zoom.adjust(0, 1);
                 }
                 if small(ui, "+").clicked() {
                     zoom.adjust(0, -1);
                 }
-                if small(ui, "Fit").clicked() {
+                if small(ui, tr("Fit")).clicked() {
                     zoom.x = (handles[4][0] / 35.).ceil().clamp(1., 8.) as i32;
                     zoom.y = (handles.into_iter().map(|p| p[1]).fold(0., f64::max) / 1.5)
                         .ceil()
@@ -211,7 +211,7 @@ pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
             });
             ui.data_mut(|d| d.insert_temp(zoom_id, zoom));
         } else {
-            caption(ui, "Sensitivity multiplier by mouse speed (IPS)");
+            caption(ui, tr("Sensitivity multiplier by mouse speed (IPS)"));
         }
     });
 }

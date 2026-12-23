@@ -35,7 +35,7 @@ impl Picker {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.spinner();
-                    caption(ui, "Checking application…");
+                    caption(ui, tr("Checking application…"));
                     return None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Err("Check interrupted.".into()),
@@ -48,10 +48,10 @@ impl Picker {
         }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_value(&mut self.web, false, "Program")
+                .selectable_value(&mut self.web, false, tr("Program"))
                 .changed()
                 || ui
-                    .selectable_value(&mut self.web, true, "Website")
+                    .selectable_value(&mut self.web, true, tr("Website"))
                     .changed()
             {
                 self.input.clear();
@@ -65,18 +65,18 @@ impl Picker {
                 .hint_text(if self.web {
                     "https://"
                 } else if cfg!(windows) {
-                    "Drop an .exe or .lnk, or enter its path"
+                    tr("Drop an .exe or .lnk, or enter its path")
                 } else {
-                    "Drop app or enter its full path"
+                    tr("Drop app or enter its full path")
                 }),
         );
         if !self.web {
             if small(
                 ui,
                 if self.files.kind().is_some() {
-                    "Cancel"
+                    tr("Cancel")
                 } else {
-                    "Browse…"
+                    tr("Browse…")
                 },
             )
             .clicked()
@@ -91,19 +91,21 @@ impl Picker {
             }
         }
         if !self.message.is_empty() {
-            ui.colored_label(Color32::LIGHT_RED, &self.message);
+            ui.colored_label(Color32::LIGHT_RED, notice(&self.message));
         }
         caption(
             ui,
             if self.web {
-                "The shortcut opens this address in your browser."
+                tr("The shortcut opens this address in your browser.")
             } else if cfg!(windows) {
-                "Use a local .exe or a Windows shortcut with no arguments. Review the executable before saving."
+                tr(
+                    "Use a local .exe or a Windows shortcut with no arguments. Review the executable before saving.",
+                )
             } else {
-                "The shortcut opens this application without arguments."
+                tr("The shortcut opens this application without arguments.")
             },
         );
-        if primary(ui, "Use target", !self.input.trim().is_empty()) {
+        if primary(ui, tr("Use target"), !self.input.trim().is_empty()) {
             let (tx, rx) = mpsc::channel();
             let input = self.input.clone();
             let web = self.web;
@@ -120,7 +122,7 @@ impl Picker {
 
 pub(super) fn choose(ui: &mut Ui, picker: &mut Option<Picker>) -> Option<Launch> {
     if picker.is_none() {
-        if small(ui, "Launch…").clicked() {
+        if small(ui, tr("Launch…")).clicked() {
             *picker = Some(Picker::default());
         }
         return None;
@@ -128,7 +130,7 @@ pub(super) fn choose(ui: &mut Ui, picker: &mut Option<Picker>) -> Option<Launch>
     let choice = ui
         .push_id("choose-launch-target", |ui| picker.as_mut()?.show(ui))
         .inner;
-    if choice.is_some() || small(ui, "Cancel launch").clicked() {
+    if choice.is_some() || small(ui, tr("Cancel launch")).clicked() {
         *picker = None;
     }
     choice

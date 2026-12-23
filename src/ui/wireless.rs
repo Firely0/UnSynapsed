@@ -1,5 +1,6 @@
 //! Explicit wireless setup. Opening the dashboard never starts discovery.
 use super::*;
+mod dock;
 mod hue;
 pub(super) use hue::HueSettings;
 mod lighting;
@@ -15,12 +16,20 @@ pub(super) struct PairDialog {
     removing: bool,
     pub found: Option<(crate::worker::RequestId, Vec<u16>)>,
     checking: bool,
-    waiting: bool,
+    pairing: Option<PairStage>,
     message: String,
 }
+enum PairStage {
+    Scanning,
+    Confirmed,
+}
+
 impl PairDialog {
+    pub(super) fn scanning(&self) -> bool {
+        matches!(self.pairing, Some(PairStage::Scanning))
+    }
     pub(super) fn busy(&self) -> bool {
-        self.open || self.waiting || self.checking || self.removing
+        self.open || self.pairing.is_some() || self.checking || self.removing
     }
     pub fn open_for_connected(&mut self, connected: &[u16]) {
         let mut receivers = RECEIVERS.iter().filter(|r| connected.contains(&r.0));
@@ -69,7 +78,7 @@ impl PairDialog {
         };
     }
     pub fn finished(&mut self, result: Result<u16, String>) {
-        self.waiting = false;
+        self.pairing = None;
         self.found = None;
         self.radios = None;
         self.message = match result {
@@ -92,7 +101,7 @@ fn radio_name(pid: u16) -> &'static str {
     MICE.iter()
         .chain(KEYBOARDS)
         .find(|m| m.0 == pid)
-        .map_or("Choose a device", |m| m.1)
+        .map_or(tr("Choose a device"), |m| m.1)
 }
 
 use crate::wifi::{self, Candidate, Controls, Light, Request, Response, Setting};
@@ -113,7 +122,7 @@ fn password_field(ui: &mut Ui, password: &mut String) -> Id {
         .password(true)
         .char_limit(ENTRY_CHARS)
         .desired_width(340.)
-        .hint_text("Wi-Fi passphrase")
+        .hint_text(tr("Wi-Fi passphrase"))
         .show(ui);
     // Masking hides the text but egui still snapshots it for Undo. Drop that
     // history every frame. This cannot scrub temporary input or OS buffers.
@@ -309,41 +318,45 @@ impl WifiDialog {
         }
     }
     fn provision(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
-        ui.label("Use the system Wi-Fi menu to join your Key Light Chroma’s setup network, then identify it here.");
+        ui.label(tr("Use the system Wi-Fi menu to join your Key Light Chroma’s setup network, then identify it here."));
         caption(
             ui,
-            "For Aether lights, complete Matter setup on your home network first. Then use Find lights.",
+            tr(
+                "For Aether lights, complete Matter setup on your home network first. Then use Find lights.",
+            ),
         );
         ui.add_space(8.);
-        if command(ui, "Identify Key Light").clicked() {
+        if command(ui, tr("Identify Key Light")).clicked() {
             self.clear_setup();
             *job = Some(Request::IdentifySetup);
         }
         if let Some(light) = self.identified {
             ui.checkbox(
                 &mut self.confirmed,
-                format!(
-                    "My Key Light · {} flashed and I trust this setup network",
+                trf!(
+                    "My Key Light · {0} flashed and I trust this setup network",
                     light.suffix()
                 ),
             );
             caption(
                 ui,
-                "The light’s setup protocol sends your passphrase directly over this network without encryption. UnSynapsed never saves it.",
+                tr(
+                    "The light’s setup protocol sends your passphrase directly over this network without encryption. UnSynapsed never saves it.",
+                ),
             );
             ui.add_enabled_ui(self.confirmed, |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.ssid)
                         .desired_width(340.)
-                        .hint_text("Home Wi-Fi name"),
+                        .hint_text(tr("Home Wi-Fi name")),
                 );
                 password_field(ui, &mut self.password);
                 let valid =
                     (8..=63).contains(&self.password.len()) && !self.password.contains('\0');
                 if !self.password.is_empty() && !valid {
-                    caption(ui, "Enter an 8 to 63 byte Wi-Fi passphrase.");
+                    caption(ui, tr("Enter an 8 to 63 byte Wi-Fi passphrase."));
                 }
-                if primary(ui, "Connect light", !self.ssid.is_empty() && valid) {
+                if primary(ui, tr("Connect light"), !self.ssid.is_empty() && valid) {
                     *job = Some(Request::Join(
                         light,
                         self.ssid.clone(),
@@ -354,22 +367,26 @@ impl WifiDialog {
         }
     }
     fn find(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
-        ui.label("Connect your computer and the light to the same local network.");
+        ui.label(tr(
+            "Connect your computer and the light to the same local network.",
+        ));
         caption(
             ui,
-            "Search uses local multicast for Key Light Chroma and Aether lighting. Only selected devices are contacted.",
+            tr(
+                "Search uses local multicast for Key Light Chroma and Aether lighting. Only selected devices are contacted.",
+            ),
         );
         ui.horizontal(|ui| {
-            if primary(ui, "Search", true) {
+            if primary(ui, tr("Search"), true) {
                 self.discovered.clear();
                 *job = Some(Request::Discover);
             }
             ui.add(
                 TextEdit::singleline(&mut self.address)
                     .desired_width(172.)
-                    .hint_text("Private IPv4 address"),
+                    .hint_text(tr("Private IPv4 address")),
             );
-            if command(ui, "Add by IP").clicked() {
+            if command(ui, tr("Add by IP")).clicked() {
                 match self.address.trim().parse() {
                     Ok(ip) => *job = Some(Request::Add(ip)),
                     Err(_) => self.message = "Enter the light’s numeric IPv4 address.".into(),
@@ -378,18 +395,18 @@ impl WifiDialog {
         });
         for c in &self.discovered {
             ui.horizontal(|ui| {
-                let name = c.pid.map_or("Unverified lighting service", |p| {
+                let name = c.pid.map_or(tr("Unverified lighting service"), |p| {
                     crate::catalog::PRODUCTS[&p].name
                 });
                 ui.label(format!("{name}   {}", c.ip));
-                if command(ui, "Verify and add").clicked() {
+                if command(ui, tr("Verify and add")).clicked() {
                     *job = Some(Request::Add(c.ip));
                 }
             });
         }
         if !self.lights.is_empty() {
             ui.add_space(9.);
-            overline(ui, "MY LIGHTS");
+            overline(ui, tr("MY LIGHTS"));
             ui.horizontal_wrapped(|ui| {
                 for &l in &self.lights {
                     if ui
@@ -412,21 +429,21 @@ impl WifiDialog {
         }
         if let Some(l) = self.selected {
             if self.room.active(l) {
-                ui.label("UnSynapsed override is active on the device page.");
-                if command(ui, "Stop override").clicked() {
+                ui.label(tr("UnSynapsed override is active on the device page."));
+                if command(ui, tr("Stop override")).clicked() {
                     self.room.stop_light(l);
                 }
                 return;
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label(l.ip.to_string());
-                if command(ui, "Identify").clicked() {
+                if command(ui, tr("Identify")).clicked() {
                     *job = Some(Request::Identify(l));
                 }
-                if command(ui, "Read settings").clicked() {
+                if command(ui, tr("Read settings")).clicked() {
                     *job = Some(Request::Read(l));
                 }
-                if command(ui, "Forget locally").clicked() {
+                if command(ui, tr("Forget locally")).clicked() {
                     let mut list = self.lights.clone();
                     list.retain(|x| *x != l);
                     if self.save(list) {
@@ -465,12 +482,12 @@ impl WifiDialog {
         let busy = self.pending.is_some();
         let m = dialog("wifi-setup").show(ctx, |ui| {
             ui.set_width(516.);
-            heading(ui, "Add WiFi Device");
+            heading(ui, tr("Add WiFi Device"));
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal(|ui| {
                     let old = self.setup;
-                    ui.selectable_value(&mut self.setup, false, "Find lights");
-                    ui.selectable_value(&mut self.setup, true, "Set up Key Light");
+                    ui.selectable_value(&mut self.setup, false, tr("Find lights"));
+                    ui.selectable_value(&mut self.setup, true, tr("Set up Key Light"));
                     if command(ui, "Philips Hue").clicked() {
                         self.open = false;
                         self.clear_setup();
@@ -498,10 +515,10 @@ impl WifiDialog {
                 ui.spinner();
             }
             if !self.message.is_empty() {
-                ui.label(&self.message);
+                ui.label(notice(&self.message));
             }
             ui.add_space(6.);
-            command(ui, "Close").clicked()
+            command(ui, tr("Close")).clicked()
         });
         if m.should_close() || m.inner {
             self.open = false;
@@ -522,12 +539,12 @@ impl App {
         let mut job = None;
         let m = dialog("pair-mouse").show(ctx, |ui| {
             ui.set_width(510.);
-            heading(ui, "HyperSpeed Pairing Utility");
+            heading(ui, tr("HyperSpeed Pairing Utility"));
             ui.add_enabled_ui(self.pending.is_none() && d.remove.is_none(), |ui| {
                 let prev_receiver = d.receiver;
-                let receiver_name = RECEIVERS.iter().find(|r| r.0 == d.receiver).map_or("Choose a receiver", |r| r.1);
+                let receiver_name = RECEIVERS.iter().find(|r| r.0 == d.receiver).map_or(tr("Choose a receiver"), |r| r.1);
                 Grid::new("pair-settings").spacing(vec2(14., 8.)).show(ui, |ui| {
-                    ui.label("Receiver");
+                    ui.label(tr("Receiver"));
                     ComboBox::from_id_salt("receiver")
                         .width(380.)
                         .selected_text(receiver_name)
@@ -544,66 +561,63 @@ impl App {
             });
             ui.add_space(10.);
             if let Some(radios) = d.radios {
-                overline(ui, "PAIRED DEVICES");
+                overline(ui, tr("PAIRED DEVICES"));
                 for device in radios.devices() {
                     ui.horizontal_wrapped(|ui| {
                         let label = if supports(d.receiver, device.pid) {
                             radio_name(device.pid).to_owned()
                         } else {
-                            format!("Radio {:04X}", device.pid)
+                            trf!("Radio {0}", format_args!("{:04X}", device.pid))
                         };
                         ui.label(label);
-                        caption(ui, if device.awake { "Awake" } else { "Asleep" });
-                        if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, "Unpair…").clicked() {
+                        caption(ui, if device.awake { tr("Awake") } else { tr("Asleep") });
+                        if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
                             d.remove = Some(device.pid);
                         }
                     });
                 }
                 if radios.devices().next().is_none() {
-                    caption(ui, "No paired devices.");
+                    caption(ui, tr("No paired devices."));
                 }
                 ui.separator();
             }
             if d.removing {
                 ui.spinner();
-                ui.label("Checking the receiver after unpairing…");
+                ui.label(tr("Checking the receiver after unpairing…"));
                 return;
             }
             if let Some(pid) = d.remove {
-                heading(ui, "Unpair device?");
-                ui.label(format!(
-                    "Disconnect {} from this receiver? To reconnect it you’ll need to pair it again.",
-                    radio_name(pid)
-                ));
+                heading(ui, tr("Unpair device?"));
+                ui.label(trf!("Disconnect {0} from this receiver? To reconnect it you’ll need to pair it again.", radio_name(pid)));
                 caption(
                     ui,
-                    "Have another keyboard or mouse available. Your local profiles stay saved.",
+                    tr("Have another keyboard or mouse available. Your local profiles stay saved."),
                 );
                 ui.horizontal(|ui| {
-                    if command(ui, "Cancel").clicked() {
+                    if command(ui, tr("Cancel")).clicked() {
                         d.remove = None;
                     }
-                    if primary(ui, "Unpair device", self.pending.is_none()) {
+                    if primary(ui, tr("Unpair device"), self.pending.is_none()) {
                         d.removing = true;
                         job = Some(Job::Unpair(d.receiver, pid));
                     }
                 });
                 return;
             }
-            if !d.waiting && !d.checking {
-                ui.label("1   Connect the receiver by USB and close other Razer software.");
-                ui.label("2   Unplug the new device's cable and original receiver.");
-                ui.label("3   Select 2.4 GHz mode. Check the receiver, then scan.");
-                caption(ui, "Bluetooth pairing is separate. Keep other devices of the same model off.");
+            if d.pairing.is_none() && !d.checking {
+                ui.label(tr("1   Connect the receiver by USB and close other Razer software."));
+                ui.label(tr("2   Unplug the new device's cable and original receiver."));
+                ui.label(tr("3   Select 2.4 GHz mode. Check the receiver, then scan."));
+                caption(ui, tr("Bluetooth pairing is separate. Keep other devices of the same model off."));
                 ui.separator();
             }
             if let Some((id, devices)) = &d.found {
-                heading(ui, "Compatible devices");
-                caption(ui, "Only pair a device you recognize.");
+                heading(ui, tr("Compatible devices"));
+                caption(ui, tr("Only pair a device you recognize."));
                 let mut choice = None;
                 for &pid in devices {
                     ui.horizontal_wrapped(|ui| {
-                        if primary(ui, "Pair device", true) {
+                        if primary(ui, tr("Pair device"), true) {
                             choice = Some(pid);
                         }
                         ui.label(radio_name(pid));
@@ -611,57 +625,58 @@ impl App {
                 }
                 if let Some(pid) = choice {
                     if self.worker.submit(Job::ConfirmPair(*id, d.receiver, pid)).is_ok() {
+                        d.pairing = Some(PairStage::Confirmed);
                         d.found = None;
                     } else {
                         d.finished(Err("Device worker stopped".into()));
                     }
                 }
-            } else if d.waiting || d.checking {
+            } else if d.pairing.is_some() || d.checking {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if d.waiting {
-                        "Wake the device near the receiver. Press a button to make it discoverable…"
+                    ui.label(if d.pairing.is_some() {
+                        tr("Wake the device near the receiver. Press a button to make it discoverable…")
                     } else {
-                        "Checking the receiver…"
+                        tr("Checking the receiver…")
                     });
                 });
-                if d.waiting {
-                    caption(ui, "Stopping the check cannot undo a pairing already sent.");
+                if d.pairing.is_some() {
+                    caption(ui, tr("Stopping the check cannot undo a pairing already sent."));
                 }
             } else if !d.message.is_empty() {
-                ui.label(&d.message);
+                ui.label(notice(&d.message));
             }
             ui.add_space(8.);
             ui.horizontal_wrapped(|ui| {
-                if d.waiting {
-                    if command(ui, "Stop waiting").clicked() && self.worker.submit(Job::StopPairing).is_err() {
+                if d.pairing.is_some() {
+                    if command(ui, tr("Stop waiting")).clicked() && self.worker.submit(Job::StopPairing).is_err() {
                         d.finished(Err("Device worker stopped".into()));
                     }
                 } else if !d.checking {
-                    if primary(ui, "Check receiver", d.receiver != 0 && self.pending.is_none()) {
+                    if primary(ui, tr("Check receiver"), d.receiver != 0 && self.pending.is_none()) {
                         d.message.clear();
                         d.checking = true;
                         d.radios = None;
                         job = Some(Job::InspectDock(d.receiver));
                     }
                     if let Some(radios) = d.radios {
-                        for kind in [Kind::Mouse, Kind::Keyboard] {
+                        for (kind, scan) in [(Kind::Mouse, tr("Scan for mouse")), (Kind::Keyboard, tr("Scan for keyboard"))] {
                             if radios.available(kind)
-                                && primary(ui, &format!("Scan for {}", kind.label()), self.pending.is_none())
+                                && primary(ui, scan, self.pending.is_none())
                             {
-                                d.waiting = true;
+                                d.pairing = Some(PairStage::Scanning);
                                 d.radios = None;
                                 job = Some(Job::Pair(d.receiver, kind));
                             }
                         }
                     }
-                    if command(ui, "Close").clicked() {
+                    if command(ui, tr("Close")).clicked() {
                         d.open = false;
                     }
                 }
             });
         });
-        if m.should_close() && !d.waiting && !d.checking && !d.removing {
+        if m.should_close() && d.pairing.is_none() && !d.checking && !d.removing {
             d.open = false;
         }
         if let Some(job) = job {

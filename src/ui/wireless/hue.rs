@@ -83,22 +83,22 @@ impl HueDialog {
     pub(in crate::ui) fn launcher(&mut self, ui: &mut Ui) {
         if let Some(s) = &self.entertainment.session {
             ui.label(if s.stopping() {
-                "Stopping Hue…"
+                tr("Stopping Hue…")
             } else if s.active() {
-                "Hue Entertainment is running."
+                tr("Hue Entertainment is running.")
             } else {
-                "Connecting to Hue Entertainment…"
+                tr("Connecting to Hue Entertainment…")
             });
-            if !s.stopping() && command(ui, "Stop streaming").clicked() {
+            if !s.stopping() && command(ui, tr("Stop streaming")).clicked() {
                 s.stop();
             }
         } else {
             caption(
                 ui,
-                "Control individual lights or stream an effect to a local Entertainment area.",
+                tr("Control individual lights or stream an effect to a local Entertainment area."),
             );
         }
-        if primary(ui, "Open Philips Hue", true) {
+        if primary(ui, tr("Open Philips Hue"), true) {
             self.open = true;
         }
     }
@@ -202,9 +202,9 @@ impl HueDialog {
     }
 
     fn setup(&mut self, ui: &mut Ui) {
-        ui.label("Search this network or enter the bridge’s local IPv4 address. Press the link button on the bridge, then choose Pair within 30 seconds.");
+        ui.label(tr("Search this network or enter the bridge’s local IPv4 address. Press the link button on the bridge, then choose Pair within 30 seconds."));
         ui.horizontal_wrapped(|ui| {
-            if command(ui, "Search").clicked() {
+            if command(ui, tr("Search")).clicked() {
                 self.start(ui.ctx(), || Ok(Reply::Found(discover()?)));
             }
             for ip in &self.found {
@@ -212,7 +212,7 @@ impl HueDialog {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Bridge address");
+            ui.label(tr("Bridge address"));
             ui.text_edit_singleline(&mut self.address);
         });
         let ip = self
@@ -222,20 +222,20 @@ impl HueDialog {
             .ok()
             .filter(Ipv4Addr::is_private);
         let Some(ip) = ip else {
-            caption(ui, "Use a private address such as 192.168.1.10.");
+            caption(ui, tr("Use a private address such as 192.168.1.10."));
             return;
         };
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Pair", true) {
+            if primary(ui, tr("Pair"), true) {
                 self.start(ui.ctx(), move || Ok(Reply::Connected(Bridge::pair(ip)?)));
             }
             #[cfg(windows)]
-            if command(ui, "Use saved key").clicked() {
+            if command(ui, tr("Use saved key")).clicked() {
                 self.start(ui.ctx(), move || Ok(Reply::Connected(Bridge::recall(ip)?)));
             }
             #[cfg(windows)]
-            if command(ui, "Forget saved key")
-                .on_hover_text("Remove this address from Windows Credential Manager. The bridge keeps its authorization.")
+            if command(ui, tr("Forget saved key"))
+                .on_hover_text(tr("Remove this address from Windows Credential Manager. The bridge keeps its authorization."))
                 .clicked()
             {
                 self.start(ui.ctx(), move || {
@@ -247,11 +247,11 @@ impl HueDialog {
     }
 
     fn controls(&mut self, ui: &mut Ui, b: Bridge, saved: &BTreeMap<String, Timeline>) {
-        ui.label(format!("Bridge {}  ·  {}", b.id(), b.ip()));
+        ui.label(trf!("Bridge {0}  ·  {1}", b.id(), b.ip()));
         if self.save_failed {
             ui.horizontal_wrapped(|ui| {
-                caption(ui, "Hue settings are only in memory.");
-                if command(ui, "Retry save").clicked() {
+                caption(ui, tr("Hue settings are only in memory."));
+                if command(ui, tr("Retry save")).clicked() {
                     self.presets_dirty = true;
                 }
             });
@@ -259,17 +259,17 @@ impl HueDialog {
         ui.add_enabled_ui(!self.streaming(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_value(&mut self.streaming_tab, false, "Lights")
+                    .selectable_value(&mut self.streaming_tab, false, tr("Lights"))
                     .changed()
                 {
                     let bridge = b.clone();
                     self.start(ui.ctx(), move || Ok(Reply::Lights(bridge.lights()?)));
                 }
                 let load = ui
-                    .selectable_value(&mut self.streaming_tab, true, "Entertainment areas")
+                    .selectable_value(&mut self.streaming_tab, true, tr("Entertainment areas"))
                     .changed();
-                if command(ui, "Refresh")
-                    .on_hover_text("Reload the selected tab from this bridge")
+                if command(ui, tr("Refresh"))
+                    .on_hover_text(tr("Reload the selected tab from this bridge"))
                     .clicked()
                     || load
                 {
@@ -285,7 +285,7 @@ impl HueDialog {
             });
             ui.horizontal_wrapped(|ui| {
                 #[cfg(windows)]
-                if command(ui, "Remember bridge").clicked() {
+                if command(ui, tr("Remember bridge")).clicked() {
                     let bridge = b.clone();
                     self.start(ui.ctx(), move || {
                     bridge.remember()?;
@@ -294,7 +294,7 @@ impl HueDialog {
                     ))
                 });
                 }
-                if command(ui, "Disconnect").clicked() {
+                if command(ui, tr("Disconnect")).clicked() {
                     self.refresh = LightRefresh::default();
                     self.bridge = None;
                     self.lights.clear();
@@ -325,9 +325,9 @@ impl HueDialog {
             self.refresh.poll(ui.ctx(), &b, &mut self.lights);
         }
         if let Some(problem) = &self.refresh.problem {
-            caption(ui, problem);
+            caption(ui, notice(problem));
         } else if self.lights.is_empty() && self.message.is_empty() {
-            caption(ui, "This bridge has no lights.");
+            caption(ui, tr("This bridge has no lights."));
         }
         for i in 0..self.lights.len() {
             let l = &self.lights[i];
@@ -362,11 +362,11 @@ impl HueDialog {
                         ui.spinner();
                     }
                     if !self.message.is_empty() {
-                        ui.label(&self.message);
+                        ui.label(notice(&self.message));
                     }
                 });
             ui.add_space(8.);
-            command(ui, "Close").clicked()
+            command(ui, tr("Close")).clicked()
         });
         if modal.should_close() || modal.inner {
             self.open = false;
@@ -406,7 +406,7 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
     let mut next = draft;
     ui.horizontal_wrapped(|ui| {
         ui.label(&l.name);
-        if command(ui, if l.on { "Turn off" } else { "Turn on" }).clicked() {
+        if command(ui, if l.on { tr("Turn off") } else { tr("Turn on") }).clicked() {
             next = Some(Change::Power(!l.on));
         }
     });
@@ -417,7 +417,7 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
             } else {
                 current
             };
-            ui.label("Brightness");
+            ui.label(tr("Brightness"));
             if amount(ui, "brightness", &mut level, l.minimum..=100, 1, "%", true) {
                 next = Some(Change::Brightness(level));
             }
@@ -428,9 +428,9 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
             } else {
                 current.unwrap_or(3000).clamp(*range.start(), *range.end())
             };
-            ui.label("White");
+            ui.label(tr("White"));
             if amount(ui, "temperature", &mut k, range, 1, " K", true)
-                || current.is_none() && command(ui, "Use white").clicked()
+                || current.is_none() && command(ui, tr("Use white")).clicked()
             {
                 next = Some(Change::Temperature(k));
             }
@@ -442,14 +442,14 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
                 current
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label("Color");
+                ui.label(tr("Color"));
                 if ui.color_edit_button_srgb(&mut rgb).changed()
                     || l.temperature().is_some_and(|(k, _)| k.is_some())
-                        && command(ui, "Use color").clicked()
+                        && command(ui, tr("Use color")).clicked()
                 {
                     next = Some(Change::Color(rgb));
                 }
-                caption(ui, "Set brightness separately.");
+                caption(ui, tr("Set brightness separately."));
             });
         }
     }
@@ -471,12 +471,12 @@ impl App {
     pub(in crate::ui) fn hue_page(&mut self, ui: &mut Ui) {
         let mut hue = std::mem::take(&mut self.wifi.hue);
         card(ui, |ui| {
-            heading(ui, "Hue Chroma Integration");
+            heading(ui, tr("Hue Chroma Integration"));
             ui.add_enabled_ui(!hue.open && !hue.busy(), |ui| {
                 if let Some(b) = hue.bridge.clone() {
                     hue.controls(ui, b, self.timelines());
                 } else {
-                    ui.label("Scan for a Hue Bridge to begin.");
+                    ui.label(tr("Scan for a Hue Bridge to begin."));
                     hue.setup(ui);
                 }
             });
@@ -484,7 +484,7 @@ impl App {
                 ui.spinner();
             }
             if !hue.message.is_empty() {
-                ui.label(&hue.message);
+                ui.label(notice(&hue.message));
             }
         });
         self.wifi.hue = hue;

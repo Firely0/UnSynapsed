@@ -315,8 +315,12 @@ pub fn from_preferences<'a>(
         "Spectrum Cycling" => Value::Effect(3, [0; 3]),
         "Wave" => Value::Preset(Preset::Wave {
             direction: match number("Wave Direction", 2)? {
-                1 => 2,
-                2 => 1,
+                // The profile uses distinct direction IDs for each layout.
+                // The standard two-way 0F/02 wave always uses a single flag.
+                // Split waves and multi-axis Wi-Fi effects stay with their
+                // own renderers, never collapse them into a two-way effect.
+                1 | 3 | 11 => 2,
+                2 | 4 | 12 => 1,
                 _ => bail!("Unknown wave direction"),
             },
             rate: number("Wave Rate", 33)?,
@@ -363,7 +367,20 @@ pub const FIELDS: [&str; 10] = [
     "Breathing Speed",
     "Spectrum Speed",
 ];
-pub fn show_effect(value: Value, mut set: impl FnMut(&'static str, crate::product::Preference)) {
+/// Translate a two-way wave readback (or an old left/right preference)
+/// into the equivalent option on the device's lighting panel.
+pub fn wave_option(code: i32, directions: &[u8]) -> i32 {
+    match (code, directions) {
+        (1, [3, 4] | [11, 12]) => directions[0].into(),
+        (2, [3, 4] | [11, 12]) => directions[1].into(),
+        _ => code,
+    }
+}
+pub fn show_effect(
+    value: Value,
+    directions: &[u8],
+    mut set: impl FnMut(&'static str, crate::product::Preference),
+) {
     use crate::product::Preference::*;
     let name = match value {
         Value::Effect(0, _) => "None",
@@ -423,7 +440,10 @@ pub fn show_effect(value: Value, mut set: impl FnMut(&'static str, crate::produc
             }
         }
         Value::Preset(Preset::Wave { direction, rate }) => {
-            set("Wave Direction", Number(if direction == 1 { 2 } else { 1 }));
+            set(
+                "Wave Direction",
+                Number(wave_option(if direction == 1 { 2 } else { 1 }, directions)),
+            );
             set("Wave Rate", Number(rate.into()));
         }
         Value::Preset(Preset::Wheel { reverse }) => {
@@ -436,6 +456,38 @@ pub fn show_effect(value: Value, mut set: impl FnMut(&'static str, crate::produc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave_directions_keep_the_panel_axis_and_round_trip_the_hardware_flag() {
+        use crate::product::Preference;
+        for (pid, codes) in [(0x0c04, [11, 12]), (0x0086, [3, 4]), (0x0099, [11, 12])] {
+            let directions = &quick_field(pid).unwrap().directions;
+            assert_eq!(directions.as_slice(), codes);
+            for (code, flag) in codes.into_iter().zip([2, 1]) {
+                let raw = [0, 0, 4, flag, 33, 0];
+                let wave = decode(&raw, 1 << 4, 0, 0).unwrap();
+                let mut prefs = std::collections::BTreeMap::new();
+                show_effect(wave, directions, |key, pref| {
+                    prefs.insert(key, pref);
+                });
+                assert_eq!(prefs["Wave Direction"], Preference::Number(code.into()));
+                let next = from_preferences(|k| prefs.get(k)).unwrap().unwrap();
+                assert_eq!(data(0, 0, next).unwrap(), raw);
+            }
+        }
+        for unsupported in [0, 5, 6, 7, 8, 9, 10, 13] {
+            let choice = Preference::Choice("Wave".into());
+            let dir = Preference::Number(unsupported);
+            assert!(
+                from_preferences(|k| match k {
+                    "Quick Effect" => Some(&choice),
+                    "Wave Direction" => Some(&dir),
+                    _ => None,
+                })
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn palette_diagnostics_name_only_a_matching_advertised_effect() {
@@ -525,7 +577,7 @@ mod tests {
             for slot in [0, 3] {
                 let v = Value::Preset(p);
                 let mut fields = std::collections::BTreeMap::new();
-                show_effect(v, |key, pref| {
+                show_effect(v, &[], |key, pref| {
                     fields.insert(key.to_string(), pref);
                 });
                 assert_eq!(from_preferences(|k| fields.get(k))?, Some(v));

@@ -18,9 +18,12 @@ impl Editor {
     ) -> Option<Interrupt> {
         let mut edit = None;
         card(ui, |ui| {
-            heading(ui, "MACRO & KEYSTROKE INTERRUPTION");
+            heading(ui, tr("MACRO & KEYSTROKE INTERRUPTION"));
             if let Some(e) = snapshot.and_then(|s| s.interruption_error.as_ref()) {
-                caption(ui, format!("Unable to read interruption settings. {e}"));
+                caption(
+                    ui,
+                    trf!("Unable to read interruption settings. {0}", notice(e)),
+                );
                 return;
             }
             let mixed = snapshot.is_some_and(|s| s.mixed_interruption);
@@ -28,23 +31,23 @@ impl Editor {
             let mut rule = self.pending.take().unwrap_or_else(|| original.clone());
             caption(
                 ui,
-                "Stop a macro or dynamic keystroke by pressing another key.",
+                tr("Stop a macro or dynamic keystroke by pressing another key."),
             );
             if mixed {
-                ui.label("The two interruption lists differ. Save replaces both with the macro list shown here.");
+                ui.label(tr("The two interruption lists differ. Save replaces both with the macro list shown here."));
             }
             let mut cancel = false;
             ui.add_enabled_ui(ready, |ui| {
-                ui.checkbox(&mut rule.enabled, "Enable interruption");
+                ui.checkbox(&mut rule.enabled, tr("Enable interruption"));
                 ui.add_enabled_ui(rule.enabled, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .radio_value(&mut rule.dedicated, false, "Any key")
+                            .radio_value(&mut rule.dedicated, false, tr("Any key"))
                             .changed()
                         {
                             rule.keys.clear();
                         }
-                        ui.radio_value(&mut rule.dedicated, true, "Dedicated keys");
+                        ui.radio_value(&mut rule.dedicated, true, tr("Dedicated keys"));
                     });
                 });
                 let keys: BTreeMap<_, _> = p
@@ -60,7 +63,7 @@ impl Editor {
                             for (i, key) in rule.keys.iter().enumerate() {
                                 if ui
                                     .button(format!("{}  ×", keys.get(key).unwrap_or(&"?")))
-                                    .on_hover_text("Remove key")
+                                    .on_hover_text(tr("Remove key"))
                                     .clicked()
                                 {
                                     remove = Some(i);
@@ -71,7 +74,7 @@ impl Editor {
                             }
                             if rule.keys.len() < 4 {
                                 ComboBox::from_id_salt("add-interruption-key")
-                                    .selected_text("Add key")
+                                    .selected_text(tr("Add key"))
                                     .width(116.)
                                     .show_ui(ui, |ui| {
                                         for (&id, &name) in &keys {
@@ -85,19 +88,19 @@ impl Editor {
                                     });
                             }
                         });
-                        caption(ui, "Choose up to four keys on this keyboard.");
+                        caption(ui, tr("Choose up to four keys on this keyboard."));
                     });
                 }
                 let valid = rule.validate(p.pid, &keys);
                 if let Err(e) = &valid {
-                    caption(ui, e.to_string());
+                    caption(ui, notice(e.to_string()));
                 }
                 let dirty = rule != original;
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, "Save", (mixed || dirty) && valid.is_ok()) {
+                    if primary(ui, tr("Save"), (mixed || dirty) && valid.is_ok()) {
                         edit = Some(rule.clone());
                     }
-                    cancel = ui.add_enabled(dirty, Button::new("Cancel")).clicked();
+                    cancel = ui.add_enabled(dirty, Button::new(tr("Cancel"))).clicked();
                 });
             });
             if edit.is_none() && !cancel && rule != original {
@@ -122,14 +125,14 @@ impl Editor {
         let have_keys = interrupts(p.pid);
         ui.columns(if have_keys { 2 } else { 1 }, |cols| {
             card(&mut cols[0], |ui| {
-                heading(ui, "SWITCH DEAD-ZONE");
+                heading(ui, tr("SWITCH DEAD-ZONE"));
                 if let Some(e) = snapshot.and_then(|s| s.zone_error.as_ref()) {
-                    caption(ui, format!("Unable to read switch dead-zone. {e}"));
+                    caption(ui, trf!("Unable to read switch dead-zone. {0}", notice(e)));
                     return;
                 }
                 caption(
                     ui,
-                    "Choose how the switches respond near the bottom of a press.",
+                    tr("Choose how the switches respond near the bottom of a press."),
                 );
                 ui.add_enabled_ui(ready, |ui| {
                     ui.horizontal_wrapped(|ui| {

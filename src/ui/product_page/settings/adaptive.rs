@@ -112,22 +112,38 @@ impl App {
                         let changed = match (g.name, field.label.as_str(), field.kind.as_str()) {
                             (DIM, "Enabled", "toggle") => {
                                 let mut on = matches!(value, Some(Preference::Toggle(true)));
-                                let changed = ui.horizontal(|ui| {
-                                    ui.label(RichText::new("SMART DIMMING").size(15.).color(GREEN));
-                                    field_switch(ui, &mut on, "").changed()
-                                }).inner;
-                                caption(ui, "Auto-dim mouse lighting during use in wireless mode to conserve battery.");
+                                let changed = ui
+                                    .horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(tr("SMART DIMMING"))
+                                                .size(15.)
+                                                .color(GREEN),
+                                        );
+                                        field_switch(ui, &mut on, "").changed()
+                                    })
+                                    .inner;
+                                caption(ui, tr("Dim lighting during wireless use to save power."));
                                 changed.then_some(Preference::Toggle(on))
                             }
                             (OFF, "Display Off" | "Idle", "toggle") => {
                                 let mut on = matches!(value, Some(Preference::Toggle(true)));
-                                let label = if field.label == "Idle" { "When idle for (minutes)" } else { "When display is turned off" };
-                                check_option(ui, &mut on, label).changed().then_some(Preference::Toggle(on))
+                                let label = if field.label == "Idle" {
+                                    tr("When idle for (minutes)")
+                                } else {
+                                    tr("When display is turned off")
+                                };
+                                check_option(ui, &mut on, label)
+                                    .changed()
+                                    .then_some(Preference::Toggle(on))
                             }
-                            (OFF, "Idle Timeout", _) | (DIM, "Dimming", _) => edit(ui, field, value, true),
+                            (OFF, "Idle Timeout", _) | (DIM, "Dimming", _) => {
+                                edit(ui, field, value, true)
+                            }
                             _ => edit(ui, field, value, false),
                         };
-                        if let Some(v) = changed { form.set(k.clone(), v); }
+                        if let Some(v) = changed {
+                            form.set(k.clone(), v);
+                        }
                     })
                 });
             }
@@ -136,9 +152,9 @@ impl App {
             caption(
                 ui,
                 if motion {
-                    "Normal brightness returns after three seconds without cursor movement."
+                    tr("Normal brightness returns after three seconds without cursor movement.")
                 } else {
-                    "Smart Dimming is saved for the wireless connection."
+                    tr("Smart Dimming is saved for the wireless connection.")
                 },
             );
         }
@@ -150,10 +166,12 @@ impl App {
         if wanted.is_none() {
             caption(
                 ui,
-                "Saved locally. Connect the device and read its active profile to run lighting rules.",
+                tr(
+                    "Saved locally. Connect the device and read its active profile to run lighting rules.",
+                ),
             );
         } else if current.is_none() {
-            caption(ui, "Lighting rules run while UnSynapsed is open.");
+            caption(ui, tr("Lighting rules run while UnSynapsed is open."));
         }
         if dim {
             return;
@@ -162,8 +180,11 @@ impl App {
             let free = self.pending.is_none() && !self.stopped;
             let mut change = None;
             if let Some(running) = &current {
-                ui.colored_label(GREEN, format!("Running · {}", running.profile));
-                if ui.add_enabled(free, Button::new("Stop rules")).clicked() {
+                ui.colored_label(GREEN, trf!("Running · {0}", running.profile));
+                if ui
+                    .add_enabled(free, Button::new(tr("Stop rules")))
+                    .clicked()
+                {
                     change = Some(None);
                 }
             }
@@ -171,9 +192,9 @@ impl App {
                 && primary(
                     ui,
                     if current.is_some() {
-                        "Use saved rules"
+                        tr("Use saved rules")
                     } else {
-                        "Start saved rules"
+                        tr("Start saved rules")
                     },
                     free,
                 )

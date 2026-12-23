@@ -13,8 +13,8 @@ impl App {
         self.mixer_presets()
             .presets
             .get(&id)
-            .map(|p| format!("Stream Mixer · {}", p.name))
-            .unwrap_or_else(|| "Mixer preset unavailable".into())
+            .map(|p| trf!("Stream Mixer · {0}", p.name))
+            .unwrap_or_else(|| tr("Mixer preset unavailable").into())
     }
     pub(super) fn mixer_available(&self) -> bool {
         self.hardware
@@ -26,9 +26,9 @@ impl App {
         let link = self.global_links().iter().find(|l| l.action == action);
         let current = link.map(|l| l.chord);
         let label = match link {
-            Some(l) if !l.enabled => format!("{} · Off", l.chord.label()),
+            Some(l) if !l.enabled => trf!("{0} · Off", l.chord.label()),
             Some(l) => l.chord.label(),
-            None => "Enter shortcut key".into(),
+            None => tr("Enter shortcut key").into(),
         };
         let mut next = self.global_links().to_vec();
         let mut changed = false;
@@ -60,15 +60,15 @@ impl App {
             changed = true;
         }
         if let Some(key) = current {
-            if small(ui, "Clear")
-                .on_hover_text("Remove this preset shortcut")
+            if small(ui, tr("Clear"))
+                .on_hover_text(tr("Remove this preset shortcut"))
                 .clicked()
             {
                 next.retain(|l| l.chord != key);
                 changed = true;
             }
             if let Some(e) = self.shortcuts.registry.errors.get(&key) {
-                ui.colored_label(Color32::LIGHT_RED, e);
+                ui.colored_label(Color32::LIGHT_RED, notice(e));
             }
         }
         if changed {

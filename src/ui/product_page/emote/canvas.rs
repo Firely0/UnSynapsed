@@ -74,7 +74,11 @@ pub(super) fn draw(ui: &Ui, r: Rect, p: &Picture, amount: u8, gap: f32) {
 }
 impl Pen {
     pub(super) fn tools(&mut self, ui: &mut Ui) {
-        if let Some(i) = option_strip(ui, &["Draw", "Eraser", "Fill", "Pick"], self.tool as usize) {
+        if let Some(i) = option_strip(
+            ui,
+            &[tr("Draw"), tr("Eraser"), tr("Fill"), tr("Pick")],
+            self.tool as usize,
+        ) {
             self.tool = [Tool::Brush, Tool::Eraser, Tool::Fill, Tool::Pick][i];
         }
         ui.add_space(6.);
@@ -84,15 +88,15 @@ impl Pen {
             }
             ui.add_space(3.);
             for (label, swatch) in [
-                ("Green", [65, 225, 40]),
-                ("Teal", [0, 231, 208]),
-                ("Blue", [50, 130, 255]),
-                ("Purple", [147, 68, 255]),
-                ("Pink", [255, 49, 153]),
-                ("Red", [255, 33, 33]),
-                ("Orange", [255, 123, 0]),
-                ("Yellow", [255, 231, 43]),
-                ("White", [255; 3]),
+                (tr("Green"), [65, 225, 40]),
+                (tr("Teal"), [0, 231, 208]),
+                (tr("Blue"), [50, 130, 255]),
+                (tr("Purple"), [147, 68, 255]),
+                (tr("Pink"), [255, 49, 153]),
+                (tr("Red"), [255, 33, 33]),
+                (tr("Orange"), [255, 123, 0]),
+                (tr("Yellow"), [255, 231, 43]),
+                (tr("White"), [255; 3]),
             ] {
                 let (r, response) = ui.allocate_exact_size(Vec2::splat(25.), Sense::click());
                 ui.painter().rect_filled(

@@ -41,7 +41,7 @@ impl Video {
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(view) = &self.view {
-                if command(ui, "Stop preview").clicked() {
+                if command(ui, tr("Stop preview")).clicked() {
                     *self = Self::default();
                     return;
                 }
@@ -61,7 +61,7 @@ impl Video {
                     }
                 }
             } else {
-                if command(ui, "Enable Preview").clicked() {
+                if command(ui, tr("Enable Preview")).clicked() {
                     self.error = None;
                     match preview::start(pid) {
                         Ok(view) => self.view = Some(view),
@@ -69,7 +69,7 @@ impl Video {
                     }
                 }
                 if let Some(e) = self.error.as_deref() {
-                    caption(ui, e);
+                    caption(ui, notice(e));
                 }
             }
         });
@@ -91,7 +91,7 @@ impl Video {
                     ui.painter().text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        "Starting camera…",
+                        tr("Starting camera…"),
                         FontId::proportional(15.),
                         Color32::LIGHT_GRAY,
                     );

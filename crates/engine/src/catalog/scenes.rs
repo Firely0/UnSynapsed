@@ -4,6 +4,7 @@
 pub mod adaptive;
 mod ambient;
 mod cooler;
+pub mod dock;
 mod game;
 mod matrix;
 pub(super) mod nommo;
@@ -577,7 +578,11 @@ impl Player {
     }
 }
 #[derive(Default)]
-pub struct Bank(BTreeMap<Output, Player>, Option<Box<cooler::Cooler>>);
+pub struct Bank(
+    BTreeMap<Output, Player>,
+    Option<Box<cooler::Cooler>>,
+    BTreeMap<u16, dock::Reading>,
+);
 impl Bank {
     pub fn probe(&mut self, pid: u16, routes: &radio::Routes) -> Result<Panel> {
         if pid == hanbo::PID
@@ -688,13 +693,15 @@ impl Bank {
                     && prior.is_none_or(|p| p.token != group.token),
                 "The lighting target changed."
             );
+            let mut selected = program.clone();
+            self.prepare_dock(panel.pid, &mut selected)?;
             let p = scope.run(|| {
                 Player::prepare(
                     open(panel.pid, routes)?,
                     routes,
                     panel,
                     group,
-                    program.clone(),
+                    selected,
                     prior,
                 )
             })?;

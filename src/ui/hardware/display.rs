@@ -7,11 +7,11 @@ fn choose(ui: &mut Ui, label: &str, v: &mut u8, items: &[&str]) {
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         ComboBox::from_id_salt(("display", label))
-            .selected_text(items.get(*v as usize).copied().unwrap_or_default())
+            .selected_text(tr(items.get(*v as usize).copied().unwrap_or_default()))
             .width(ui.available_width().min(195.))
             .show_ui(ui, |ui| {
                 for (i, text) in items.iter().enumerate() {
-                    ui.selectable_value(v, i as u8, *text);
+                    ui.selectable_value(v, i as u8, tr(text));
                 }
             });
     });
@@ -29,7 +29,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
             if last.preset == 5 {
                 ui.data_mut(|d| d.insert_temp(key, last));
             }
-            choose(ui, "Preset", &mut g.preset, &GAMES);
+            choose(ui, tr("Preset"), &mut g.preset, &GAMES);
             if g.preset != last.preset {
                 *g = if g.preset == 5 {
                     ui.data_mut(|d| d.get_temp::<Gaming>(key))
@@ -39,19 +39,19 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
                 };
             }
             let prev = *g;
-            level(ui, &mut g.brightness, "Screen Brightness");
-            level(ui, &mut g.contrast, "Screen Contrast");
+            level(ui, &mut g.brightness, tr("Screen Brightness"));
+            level(ui, &mut g.contrast, tr("Screen Contrast"));
             choose(
                 ui,
-                "Overdrive",
+                tr("Overdrive"),
                 &mut g.overdrive,
                 &["Off", "Weak", "Strong"],
             );
-            choose(ui, "Gamma", &mut g.gamma, &["1.4", "1.8", "2.2"]);
+            choose(ui, tr("Gamma"), &mut g.gamma, &["1.4", "1.8", "2.2"]);
             if pid == FAST {
                 choose(
                     ui,
-                    "Color Gamut",
+                    tr("Color Gamut"),
                     &mut g.gamut,
                     &["Native", "DCI-P3", "Rec. 709"],
                 );
@@ -66,7 +66,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
             if was == 5 {
                 ui.data_mut(|d| d.insert_temp(key, *gain));
             }
-            choose(ui, "Preset", preset, &COLORS);
+            choose(ui, tr("Preset"), preset, &COLORS);
             if was != *preset {
                 *gain = if *preset == 5 {
                     ui.data_mut(|d| d.get_temp(key)).unwrap_or([50; 3])
@@ -75,18 +75,21 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
                 };
             }
             if *preset == 5 {
-                for (level_name, n) in ["Red", "Green", "Blue"].into_iter().zip(gain.iter_mut()) {
+                for (level_name, n) in [tr("Red"), tr("Green"), tr("Blue")]
+                    .into_iter()
+                    .zip(gain.iter_mut())
+                {
                     level(ui, n, level_name);
                 }
             }
         }
-        Panel::Input(n) => choose(ui, "Input Source", n, &INPUTS),
+        Panel::Input(n) => choose(ui, tr("Input Source"), n, &INPUTS),
         Panel::Counter(n) => {
             let mut enabled = *n > 0;
-            field_switch(ui, &mut enabled, "Show refresh rate");
+            field_switch(ui, &mut enabled, tr("Show refresh rate"));
             if enabled {
                 let mut index = n.saturating_sub(1);
-                choose(ui, "Position", &mut index, &CORNERS);
+                choose(ui, tr("Position"), &mut index, &CORNERS);
                 *n = index + 1;
             } else {
                 *n = 0;
@@ -97,9 +100,9 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
                 ui,
                 on,
                 match f {
-                    Field::Hdr => "Automatic HDR",
-                    Field::Adaptive => "Enable Adaptive Sync",
-                    _ => "Enable THX Cinema",
+                    Field::Hdr => tr("Automatic HDR"),
+                    Field::Adaptive => tr("Enable Adaptive Sync"),
+                    _ => tr("Enable THX Cinema"),
                 },
             );
         }
@@ -109,14 +112,19 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
             size,
             position,
         } => {
-            choose(ui, "Mode", mode, &LAYOUTS);
+            choose(ui, tr("Mode"), mode, &LAYOUTS);
             if *mode != 0 {
                 let mut src = input.saturating_sub(1);
-                choose(ui, "Input Source", &mut src, &INPUTS[1..]);
+                choose(ui, tr("Input Source"), &mut src, &INPUTS[1..]);
                 *input = src + 1;
                 if *mode == 1 {
-                    choose(ui, "Size", size, &["Small", "Medium", "Large"]);
-                    choose(ui, "Position", position, &CORNERS);
+                    choose(
+                        ui,
+                        tr("Size"),
+                        size,
+                        &[tr("Small"), tr("Medium"), tr("Large")],
+                    );
+                    choose(ui, tr("Position"), position, &CORNERS);
                 } else {
                     *size = 0;
                     *position = 3;

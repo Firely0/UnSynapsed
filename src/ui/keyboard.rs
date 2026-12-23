@@ -142,9 +142,9 @@ pub(super) fn field(ui: &mut Ui, label: &str, accept: impl Fn(u8, u8) -> bool) -
     }
     let invalid = live && ctx.data(|d| d.get_temp::<bool>(error) == Some(true));
     let title = if invalid {
-        "Try another shortcut"
+        tr("Try another shortcut")
     } else if live {
-        "Press a key combination"
+        tr("Press a key combination")
     } else {
         label
     };
@@ -172,8 +172,9 @@ pub(super) fn field(ui: &mut Ui, label: &str, accept: impl Fn(u8, u8) -> bool) -
         line,
         color,
     );
-    response.on_hover_text(format!(
-        "{label}\nClick and press a key combination. Esc cancels."
+    response.on_hover_text(trf!(
+        "{0}\nClick and press a key combination. Esc cancels.",
+        label
     ));
     value
 }
@@ -190,13 +191,13 @@ pub(super) fn assignment(ui: &mut Ui, action: &mut Binding, supported: impl Fn(u
     let width = ui.available_width().min(300.);
     ComboBox::from_id_salt("category")
         .width(width)
-        .selected_text(GROUPS[group].label)
+        .selected_text(tr(GROUPS[group].label))
         .show_ui(ui, |ui| {
             for (i, g) in GROUPS.iter().enumerate() {
                 if i != 0 && !g.keys.iter().copied().any(&supported) {
                     continue;
                 }
-                if ui.selectable_value(&mut group, i, g.label).changed() && i != 0 {
+                if ui.selectable_value(&mut group, i, tr(g.label)).changed() && i != 0 {
                     if i == 5 || action.value >= 224 {
                         action.mods = 0;
                     }
@@ -208,7 +209,7 @@ pub(super) fn assignment(ui: &mut Ui, action: &mut Binding, supported: impl Fn(u
         });
     if group == 0 {
         let label = action.encode().map_or_else(
-            |_| "Enter a key".to_string(),
+            |_| tr("Enter a key").to_string(),
             |b| describe(&b, |_| String::new()),
         );
         if let Some((key, mods)) = field(ui, &label, |k, _| supported(k)) {
@@ -236,15 +237,15 @@ pub(super) fn assignment(ui: &mut Ui, action: &mut Binding, supported: impl Fn(u
                     .is_some_and(|last| frame.saturating_sub(last) <= 1)
             });
         ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut enabled, "Include modifiers").changed() && !enabled {
+            if ui.checkbox(&mut enabled, tr("Include modifiers")).changed() && !enabled {
                 action.mods = 0;
             }
             if !cfg!(target_os = "macos")
                 && action.mods & 0x88 == 0
                 && (1..224).contains(&action.value)
                 && ui
-                    .button("+ Super (Win)")
-                    .on_hover_text("Capture the other keys first, then add Super without triggering a desktop shortcut.")
+                    .button(tr("+ Super (Win)"))
+                    .on_hover_text(tr("Capture the other keys first, then add Super without triggering a desktop shortcut."))
                     .clicked()
             {
                 enabled = true;

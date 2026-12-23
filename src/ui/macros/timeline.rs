@@ -21,7 +21,7 @@ pub(super) fn trash(ui: &mut Ui, c: Pos2, id: impl std::hash::Hash + std::fmt::D
     p.rect_filled(rect(c, -6., -4., 12., 14.), 1, fill);
     p.rect_filled(rect(c, -8., -8., 16., 2.5), 1, fill);
     p.rect_filled(rect(c, -3., -10., 6., 3.), 1, fill);
-    r.on_hover_text("Delete").clicked()
+    r.on_hover_text(tr("Delete")).clicked()
 }
 fn duplicate(ui: &mut Ui, c: Pos2, i: usize, base: Color32) -> bool {
     let r = hit(ui, Rect::from_center_size(c, vec2(27., 31.)), ("copy", i));
@@ -36,7 +36,7 @@ fn duplicate(ui: &mut Ui, c: Pos2, i: usize, base: Color32) -> bool {
     let front = rect(c, -9., -4., 13., 13.);
     p.rect_filled(front.expand(1.), 2, base);
     p.rect_filled(front, 2, fill);
-    r.on_hover_text("Duplicate").clicked()
+    r.on_hover_text(tr("Duplicate")).clicked()
 }
 fn arrow(ui: &Ui, c: Pos2, down: bool) {
     let d = if down { 1. } else { -1. };
@@ -91,27 +91,27 @@ fn details(steps: &[Step], i: usize, pairs: &Pairs) -> (&'static str, Option<boo
             "keys",
             Some(matches!(step, Down(_))),
             if *k == 0 {
-                "No key set".into()
+                tr("No key set").into()
             } else {
                 key_name(*k).into()
             },
         ),
-        UnassignedMouse(d) => ("buttons", Some(*d), "Select an action".into()),
+        UnassignedMouse(d) => ("buttons", Some(*d), tr("Select an action").into()),
         Buttons(_) | MouseEdge(..) => {
             if let Some((bit, d)) = mouse_delta(steps, i) {
-                ("buttons", Some(d), properties::button_name(bit).into())
+                ("buttons", Some(d), tr(properties::button_name(bit)).into())
             } else {
-                ("buttons", None, step.label())
+                ("buttons", None, notice(step.label()))
             }
         }
-        DoubleClick(d) => ("buttons", Some(*d), "Double Click".into()),
+        DoubleClick(d) => ("buttons", Some(*d), tr("Double Click").into()),
         HorizontalWheel(right) => (
             "buttons",
             None,
             if *right {
-                "Scroll Right"
+                tr("Scroll Right")
             } else {
-                "Scroll Left"
+                tr("Scroll Left")
             }
             .into(),
         ),
@@ -123,36 +123,43 @@ fn details(steps: &[Step], i: usize, pairs: &Pairs) -> (&'static str, Option<boo
         Wheel(up) => (
             "buttons",
             None,
-            if *up { "Scroll Up" } else { "Scroll Down" }.into(),
+            if *up {
+                tr("Scroll Up")
+            } else {
+                tr("Scroll Down")
+            }
+            .into(),
         ),
-        Path(_) | Cursor(..) | Offset(..) | Foreground(..) => ("cursor", None, step.label()),
-        Part(_) => ("macro", None, step.label().to_uppercase()),
+        Path(_) | Cursor(..) | Offset(..) | Foreground(..) => {
+            ("cursor", None, notice(step.label()))
+        }
+        Part(_) => ("macro", None, crate::i18n::uppercase(&notice(step.label()))),
         Delay(n) => ("delay", None, format!("{}s", *n as f64 / 1000.)),
-        LoopStart(n) => ("loop", None, format!("Start Loop     × {n}")),
-        LoopEnd => ("loop", None, "End Loop".into()),
-        Text(s) => ("text", None, format!("Text:  {}", short(s, "Enter Text"))),
-        Launch { target, .. } => ("launch", None, short(target, "Program or Website")),
+        LoopStart(n) => ("loop", None, trf!("Start Loop     × {0}", n)),
+        LoopEnd => ("loop", None, tr("End Loop").into()),
+        Text(s) => ("text", None, trf!("Text:  {0}", short(s, tr("Enter Text")))),
+        Launch { target, .. } => ("launch", None, short(target, tr("Program or Website"))),
         RunCommand(s) => (
             "command",
             None,
-            format!("Run Command:  {}", short(s, "Enter command")),
+            trf!("Run Command:  {0}", short(s, tr("Enter command"))),
         ),
         Macro(s) => (
             "insert-macro",
             None,
-            format!("Macro:  {}", short(s, "Select a Macro")),
+            trf!("Macro:  {0}", short(s, tr("Select a Macro"))),
         ),
         LegacyMacro(s) => (
             "insert-macro",
             None,
-            format!("Relink:  {}", short(s, "Select a Macro")),
+            trf!("Relink:  {0}", short(s, tr("Select a Macro"))),
         ),
         Switch(s) => (
             if s.lighting() { "scene" } else { "layers" },
             None,
-            s.label(),
+            notice(s.label()),
         ),
-        Audio(action) => ("media", None, action.name().into()),
+        Audio(action) => ("media", None, tr(action.name()).into()),
         Media(v) => {
             let id = if *v == 0 {
                 pairs.other[i]
@@ -170,7 +177,7 @@ fn details(steps: &[Step], i: usize, pairs: &Pairs) -> (&'static str, Option<boo
             (
                 "media",
                 Some(*v != 0),
-                format!("Multimedia:  {}", label(MEDIA, id)),
+                trf!("Multimedia:  {0}", tr(label(MEDIA, id))),
             )
         }
     }
@@ -207,18 +214,18 @@ impl App {
             let (n, total) = self.editor.action_counts(&self.seq.steps);
             if let Some(i) = row
                 && n == 1
-                && ui.button("Edit").clicked()
+                && ui.button(tr("Edit")).clicked()
             {
                 action = Some(Action::Edit(i));
                 ui.close();
             }
             for (label, command, key) in [
-                ("Cut", Cut, Key::X),
-                ("Copy", Copy, Key::C),
-                ("Paste", Paste, Key::V),
-                ("Duplicate", Duplicate, Key::D),
-                ("Delete", Delete, Key::Delete),
-                ("Select all", SelectAll, Key::A),
+                (tr("Cut"), Cut, Key::X),
+                (tr("Copy"), Copy, Key::C),
+                (tr("Paste"), Paste, Key::V),
+                (tr("Duplicate"), Duplicate, Key::D),
+                (tr("Delete"), Delete, Key::Delete),
+                (tr("Select all"), SelectAll, Key::A),
             ] {
                 let enabled = match command {
                     Paste => !self.editor.clipboard.is_empty(),
@@ -304,14 +311,14 @@ impl App {
                 } else {
                     details(&self.seq.steps, index, pairs).0
                 };
-                (icon, format!("Move {n} action(s)"))
+                (icon, trf!("Move {0} action(s)", n))
             }
             Drag::Tool(tool) => {
                 let Some((_, name, icon)) = Tool::ALL.iter().find(|(kind, ..)| *kind == tool)
                 else {
                     return;
                 };
-                (*icon, (*name).into())
+                (*icon, tr(name).into())
             }
         };
         let ctx = ui.ctx();

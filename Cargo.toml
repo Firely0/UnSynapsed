@@ -39,9 +39,13 @@ raw-window-handle = "0.6"
 nusb = { version = "=0.2.9", default-features = false }
 tempfile = "3"
 snap = "1.1.1"
+sys-locale = "0.3.2"
 crc32c = "0.6"
 crossbeam-queue = "0.3"
 roxmltree = "0.21"
+# Local peripheral software databases and deflated Synapse backups.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "serialize", "limits", "hooks"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 dtls = "=0.17.4"
 tokio = { version = "1", default-features = false, features = ["rt", "time", "net", "io-util", "sync", "macros"] }
 mdns-sd = { version = "0.23", default-features = false }
@@ -49,6 +53,8 @@ if-addrs = "0.15"
 socket2 = { version = "0.6", features = ["all"] }
 zeroize = "1"
 semver = "1"
+# Reads the proposed device files. Only tests use it.
+toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
 skrifa = { version = "0.44.0", default-features = false, features = ["std"] }
 ring = "0.17"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
@@ -58,6 +64,13 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev"] }
 mach2 = "0.6.0"
 objc2 = "0.6.5"
+block2 = "0.6"
+objc2-core-data = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "NSAttributeDescription", "NSEntityDescription", "NSFetchRequest",
+    "NSManagedObject", "NSManagedObjectContext", "NSManagedObjectID", "NSManagedObjectModel",
+    "NSPersistentStore", "NSPersistentStoreCoordinator", "NSPersistentStoreRequest",
+    "NSPersistentStoreResult", "NSPropertyDescription", "NSRelationshipDescription",
+] }
 objc2-core-bluetooth = { version = "0.3.2", default-features = false, features = [
     "std",
     "CBAttribute",
@@ -184,6 +197,8 @@ name = "UnSynapsed"
 path = "src/main.rs"
 
 [build-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
 snap.workspace = true
 
 [dependencies]
@@ -196,6 +211,7 @@ anyhow.workspace = true
 arboard.workspace = true
 directories.workspace = true
 eframe.workspace = true
+flate2.workspace = true
 image.workspace = true
 ring.workspace = true
 semver.workspace = true
@@ -203,6 +219,7 @@ serde.workspace = true
 serde_json.workspace = true
 skrifa.workspace = true
 snap.workspace = true
+sys-locale.workspace = true
 tempfile.workspace = true
 ureq.workspace = true
 zeroize.workspace = true

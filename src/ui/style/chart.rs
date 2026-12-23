@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::trf;
 pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], gains: &mut [i32]) {
     if bands.is_empty() || bands.len() != gains.len() {
         return;
@@ -89,6 +90,10 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
             12.,
             if val == 0 { SOFT } else { GREEN },
         );
-        res.on_hover_text(format!("{}   {val:+} dB · Double-click to reset", f.0));
+        res.on_hover_text(trf!(
+            "{0}   {1} dB · Double-click to reset",
+            f.0,
+            format_args!("{val:+}")
+        ));
     }
 }

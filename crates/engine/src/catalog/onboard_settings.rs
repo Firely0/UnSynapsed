@@ -396,9 +396,15 @@ impl Control {
                 l.request(tx, 15, 4, 3, &[slot, zone, raw])?;
             }
             (Self::Effect { tx, zone, .. }, value) => {
-                ensure!(
+                let available = if super::quick_lighting::monochrome(l.pid) {
+                    slot == 0
+                        && matches!((before, value),
+                        (Value::Effect(1 | 2, a), Value::Effect(1 | 2, b)) if a == b)
+                } else {
                     regions(l, tx)?.contains(&Self::Zone { tx, zone })
-                        && effect_control(l, tx, zone)? == self,
+                };
+                ensure!(
+                    available && effect_control(l, tx, zone)? == self,
                     "Lighting capabilities changed"
                 );
                 let data = super::presets::data(slot, zone, value)?;

@@ -167,6 +167,33 @@ impl Edit {
         Some(self)
     }
 
+    /// A manual SET can succeed even if the acknowledgement was lost.
+    /// Never replay its old desktop rate over that uncertain result.
+    pub fn revoke_rate(&self, book: &mut Book) {
+        if !self.change.control.polling_control() {
+            return;
+        }
+        let Some(saved) = book
+            .get_mut(&self.unit.folder())
+            .filter(|d| d.pid == self.unit.pid)
+            .and_then(|d| d.profiles.get_mut(&self.profile))
+            .filter(|s| s.slot == self.slot)
+        else {
+            return;
+        };
+        let key = setting_key(self.change.control);
+        if let Some(Target::Setting(Value::Polling(hz))) = saved.values.get(&key)
+            && (Value::Polling(*hz) == self.change.previous
+                || self
+                    .change
+                    .control
+                    .saved_polling()
+                    .is_some_and(|(_, old)| *hz == old))
+        {
+            saved.values.remove(&key);
+        }
+    }
+
     pub fn confirm(self, rows: &Readings, book: &mut Book) {
         let control = self.change.control;
         if multi_slot(self.unit.pid)
@@ -354,7 +381,6 @@ fn confirmed_polling(
 ) -> Option<polling::Rule> {
     let p = PRODUCTS.get(&pid)?;
     let prefs = set.preferences.get(&set.selected)?;
-    let fields = set.settings.get(&set.selected).and_then(|s| s.get(&pid));
     saved.polling.filter(|r| {
         !saved.paused
             && p.switching()
@@ -368,12 +394,7 @@ fn confirmed_polling(
                         .into_iter()
                         .all(|hz| c.rates_for(pid).contains(&hz) || polling::saved_rate(pid, hz))
             })
-            && p.controls.iter().all(|c| {
-                !c.polling_control()
-                    || fields
-                        .and_then(|f| f.get(&setting_key(*c)))
-                        .is_none_or(|v| *v == Value::Polling(r.desktop))
-            })
+            && r.matches_desktop(set)
     })
 }
 
@@ -528,6 +549,14 @@ impl Request {
         if let Some(prefs) = set.preferences.get(&set.selected) {
             let p = &PRODUCTS[&unit.pid];
             result.rules.polling = confirmed_polling(unit.pid, saved, set);
+            if let Some(rule) = result.rules.polling
+                && result.fields.iter().any(|(c, value)| {
+                    c.switchable_polling(unit.pid)
+                        && *value == Target::Setting(Value::Polling(rule.desktop))
+                })
+            {
+                result.rules.desktop_polling = Some(rule.desktop);
+            }
             if let Some(options) = saved
                 .lighting
                 .filter(|o| o.enabled() && adaptive::candidate(unit.pid))

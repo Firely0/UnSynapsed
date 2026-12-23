@@ -29,6 +29,26 @@ use crate::{
         function_row::{self, Row as FunctionRow},
     },
 };
+pub(super) fn input_location(p: &Product, b: &Input) -> String {
+    format!("{} · {}", tr(&b.view), hand::caption(p, b))
+}
+
+// Macro names are user content, even if they match a localized action.
+pub(super) fn assignment_text(a: &Assignment, p: &Product) -> String {
+    if let Some(name) = &a.name {
+        return name.clone();
+    }
+    // Match the live binding display. Key names are keyboard legends, and
+    // an unnamed onboard macro needs a localized fallback label.
+    if (matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::TurboKey)
+        || a.binding.kind.is_macro())
+        && let Ok(report) = a.binding.encode()
+    {
+        return action_text(&report, |_| tr("Macro").into());
+    }
+    notice(a.for_product(p))
+}
+
 // A dedicated page owns its content. Keep dispatch and the catalog audit
 // together so the ordinary card renderer is never used as an empty fallback.
 enum DevicePanel {
@@ -432,6 +452,10 @@ pub(super) fn input_views(p: &Product) -> Vec<&'static str> {
     views
 }
 
+pub(super) fn oled_keyboard(p: &Product) -> bool {
+    p.family == "Keyboard" && crate::catalog::oled::supported(p.pid)
+}
+
 // Keep every row of extra keyboard controls centered, including partial rows.
 fn keyboard_extra_rect(b: Rect, board_height: f32, extras: usize, index: usize) -> Rect {
     let w = (b.width() - 112.) / 8.;
@@ -470,6 +494,10 @@ fn unavailable_inputs<'a>(
 
 fn short_label(label: &str) -> &str {
     match label {
+        "Left" => "←",
+        "Right" => "→",
+        "Up" => "↑",
+        "Down" => "↓",
         "Print Screen" | "Prnt Scrn" => "PrtSc",
         "Scroll Lock" => "ScrLk",
         "Page Down" => "PgDn",
@@ -516,18 +544,35 @@ fn keycap_line(
     ui: &Ui,
     label: &str,
     width: f32,
-    stock: bool,
+    stock: Option<&str>,
     ink: Color32,
 ) -> std::sync::Arc<Galley> {
     let width = width - 4.;
+    // On numbered keypads the number identifies the key. A translated
+    // prefix can otherwise fill the entire keycap and hide the number.
+    let physical = stock.filter(|raw| *raw == label || notice(raw) == label);
+    if let Some(number) = physical.and_then(|raw| raw.strip_prefix("Key "))
+        && number.parse::<u16>().is_ok()
+    {
+        return input_line(ui, number, 12., width, ink);
+    }
     let full = input_line(ui, label, 12., width, ink);
     if !full.elided {
         return full;
     }
     // Never substitute a keyboard abbreviation for the user's own macro name.
     // The tooltip always shows the complete action and physical input.
-    let compact = if stock { short_label(label) } else { label };
-    input_line(ui, compact, 10., width, ink)
+    let small = input_line(ui, label, 10., width, ink);
+    if small.elided
+        && let Some(raw) = physical
+    {
+        // The printed legend fits even if the full translated name does not.
+        let compact = raw
+            .strip_prefix("Dynamic key ")
+            .unwrap_or_else(|| short_label(raw));
+        return input_line(ui, compact, 10., width, ink);
+    }
+    small
 }
 impl App {
     pub(super) fn receive_catalog_button(
@@ -675,14 +720,14 @@ impl App {
             .width(229.)
             .truncate()
             .selected_text(if self.live_catalog_profile(p.pid) {
-                format!("{} · Local", profiles.selected)
+                trf!("{0} · Local", profiles.selected)
             } else if self.catalog_preview(p.pid) {
-                format!("{} · Preview", profiles.selected)
+                trf!("{0} · Preview", profiles.selected)
             } else if let Some(id) = active
                 && profiles.onboard.get(&id) == Some(&profiles.selected)
                 && crate::catalog::onboard::spec(p.pid).is_some_and(|s| s.controller())
             {
-                format!("{} · Slot {id}", profiles.selected)
+                trf!("{0} · Slot {1}", profiles.selected, id)
             } else {
                 profiles.selected.clone()
             })
@@ -692,11 +737,11 @@ impl App {
                         Some(id)
                             if Some(id) == active && !self.switching.local.contains_key(&p.pid) =>
                         {
-                            format!("{name}   • Active")
+                            trf!("{0}   • Active", name)
                         }
-                        Some(id) => format!("{name}   · Slot {id}"),
+                        Some(id) => trf!("{0}   · Slot {1}", name, id),
                         None if self.switching.local.get(&p.pid) == Some(name) => {
-                            format!("{name}   • Active")
+                            trf!("{0}   • Active", name)
                         }
                         None => name.clone(),
                     };
@@ -712,7 +757,7 @@ impl App {
                         || crate::game_keys::assignments::linkable(p, p.family == "Mouse"))
                 {
                     ui.separator();
-                    ui.menu_button("Preview without switching", |ui| {
+                    ui.menu_button(tr("Preview without switching"), |ui| {
                         for name in profiles.entries.keys() {
                             if ui.button(name).clicked() {
                                 preview = true;
@@ -750,7 +795,10 @@ impl App {
         // Support and transport details remain reachable through Help.
         // Reserve the main strip for the original device sections.
         let visible = &tabs[..overview.max(1)];
-        let labels: Vec<_> = visible.iter().map(|t| t.to_uppercase()).collect();
+        let labels: Vec<_> = visible
+            .iter()
+            .map(|t| crate::i18n::uppercase(tr(t)))
+            .collect();
         let widths: Vec<_> = labels
             .iter()
             .map(|label| {
@@ -784,11 +832,15 @@ impl App {
             ComboBox::from_id_salt("section")
                 .width(256.)
                 .selected_text(
-                    RichText::new(tabs[self.product.section].to_uppercase()).color(GREEN),
+                    RichText::new(crate::i18n::uppercase(tr(tabs[self.product.section])))
+                        .color(GREEN),
                 )
                 .show_ui(&mut menu, |ui| {
                     for (i, &t) in visible.iter().enumerate() {
-                        if ui.selectable_label(i == self.product.section, t).clicked() {
+                        if ui
+                            .selectable_label(i == self.product.section, tr(t))
+                            .clicked()
+                        {
                             self.open_section(i);
                         }
                     }
@@ -797,7 +849,7 @@ impl App {
         if crate::catalog::room_lights::supported(p.pid) || p.pid == 0x301 {
             self.light_header(ui, o, p.pid);
         } else if tabs.len() == 1 && !onboard {
-            if link_at(ui, o + vec2(23., 101.), "Devices & Modules") {
+            if link_at(ui, o + vec2(23., 101.), tr("Devices & Modules")) {
                 self.go(Screen::Devices);
             }
         } else {
@@ -812,7 +864,7 @@ impl App {
         if onboard {
             self.artwork.symbol(ui, "memory", o + vec2(333., 101.), 18.);
             if hit(ui, rect(o, 320., 87., 26., 28.), "model-memory")
-                .on_hover_text("Onboard profiles")
+                .on_hover_text(tr("Onboard profiles"))
                 .clicked()
             {
                 self.open_catalog_memory(p);
@@ -840,16 +892,16 @@ impl App {
             BLACK,
         );
         let tip = if self.product.section == overview && overview != 0 {
-            "Back to device controls".to_string()
+            tr("Back to device controls").to_string()
         } else if crate::catalog::switchblade::supported(p.pid) {
-            format!(
-                "Device information · {}\nKeys use local playback. Send images from Display.",
-                p.connection_id()
+            trf!(
+                "Device information · {0}\nKeys use local playback. Send images from Display.",
+                notice(p.connection_id())
             )
         } else {
-            format!(
-                "Device information · {}\nRefresh checks live settings. A click or slider release updates the active device.",
-                p.connection_id()
+            trf!(
+                "Device information · {0}\nRefresh checks live settings. A click or slider release updates the active device.",
+                notice(p.connection_id())
             )
         };
         if info.on_hover_text(tip).clicked() {
@@ -868,9 +920,9 @@ impl App {
             Self::draw_charge(ui, edge - vec2(49., 0.), Some(power));
         } else if !online || self.stopped || self.hardware.reading == Some(p.pid) {
             let state = if !online || self.stopped {
-                "Offline"
+                tr("Offline")
             } else {
-                "Reading…"
+                tr("Reading…")
             };
             text(
                 ui,
@@ -965,8 +1017,11 @@ impl App {
                             self.artwork.device_symbol(ui, p.family, b.center(), 85.);
                         }
                         ui.add_space(14.);
-                        heading(ui, p.name);
-                        caption(ui, format!("{}  ·  {}", p.family, p.connection_id()));
+                        product_heading(ui, p.name);
+                        caption(
+                            ui,
+                            format!("{}  ·  {}", tr(p.family), notice(p.connection_id())),
+                        );
                         ui.horizontal_wrapped(|ui| {
                             for q in PRODUCTS
                                 .values()
@@ -977,7 +1032,11 @@ impl App {
                                         q.pid == p.pid,
                                         format!(
                                             "{} {:04X}",
-                                            if q.bluetooth { "Bluetooth" } else { q.variant },
+                                            if q.bluetooth {
+                                                "Bluetooth"
+                                            } else {
+                                                tr(q.variant)
+                                            },
                                             q.pid
                                         ),
                                     )
@@ -987,7 +1046,7 @@ impl App {
                                 }
                             }
                         });
-                        if command(ui, "Devices & Modules").clicked() {
+                        if command(ui, tr("Devices & Modules")).clicked() {
                             self.go(Screen::Devices);
                         }
                     });
@@ -1000,7 +1059,7 @@ impl App {
                     }
                     card(ui, |ui| {
                         if !self.hardware.message.is_empty() {
-                            ui.label(&self.hardware.message);
+                            ui.label(notice(&self.hardware.message));
                             ui.separator();
                         }
                         self.product_support(ui, p);
@@ -1022,7 +1081,7 @@ impl App {
     }
 
     fn product_support(&mut self, ui: &mut Ui, p: &Product) {
-        heading(ui, "Device support");
+        heading(ui, tr("Device support"));
         if crate::catalog::room_lights::supported(p.pid) {
             self.wifi_support(ui, p.pid);
             return;
@@ -1036,11 +1095,11 @@ impl App {
         if memory::available(p) {
             let spec = crate::catalog::onboard::MODELS[&p.model];
             let action = if spec.controller() {
-                format!("Up to {} onboard profiles", spec.slots)
+                trf!("Up to {0} onboard profiles", spec.slots)
             } else if spec.slots > 1 {
-                format!("{} onboard profiles", spec.slots)
+                trf!("{0} onboard profiles", spec.slots)
             } else {
-                "One onboard profile".to_owned()
+                tr("One onboard profile").to_owned()
             };
             if ui.link(action).clicked() {
                 self.open_catalog_memory(p);
@@ -1048,14 +1107,18 @@ impl App {
         } else if crate::catalog::switchblade::supported(p.pid) {
             caption(
                 ui,
-                "Use Customize to assign the ten dynamic keys. Display sends key icons and trackpad images over USB. Pictures are saved in your local profile and the display has no read-back.",
+                tr(
+                    "Use Customize to assign the ten dynamic keys. Display sends key icons and trackpad images over USB. Pictures are saved in your local profile and the display has no read-back.",
+                ),
             );
         } else if tabs.len() == 1 {
-            caption(ui, "This connection supports identification only.");
+            caption(ui, tr("This connection supports identification only."));
         } else {
             caption(
                 ui,
-                "Local settings stay on this computer. Live controls update the device on selection or slider release after a successful read.",
+                tr(
+                    "Local settings stay on this computer. Live controls update the device on selection or slider release after a successful read.",
+                ),
             );
         }
         for (i, &section) in tabs.iter().enumerate() {
@@ -1063,7 +1126,7 @@ impl App {
                 continue;
             }
             if ui
-                .link(RichText::new(section).underline().color(INK))
+                .link(RichText::new(tr(section)).underline().color(INK))
                 .clicked()
             {
                 self.open_section(i);
@@ -1089,16 +1152,20 @@ impl App {
                     .count();
                 caption(
                     ui,
-                    format!("{count} assignable inputs · {physical} with hardware mapping"),
+                    trf!(
+                        "{0} assignable inputs · {1} with hardware mapping",
+                        count,
+                        physical
+                    ),
                 );
             }
             if p.model == NAGA_V2 && section == "Scrolling" {
                 caption(
                     ui,
                     if crate::wheel::supports_haptics(p.pid) {
-                        "Hardware · Haptic stages, custom curves, acceleration and browser mode"
+                        tr("Hardware · Haptic stages, custom curves, acceleration and browser mode")
                     } else {
-                        "Haptic profiles · Use USB or the receiver to apply"
+                        tr("Haptic profiles · Use USB or the receiver to apply")
                     },
                 );
                 continue;
@@ -1108,30 +1175,30 @@ impl App {
                     || crate::game_keys::response::supported(p.pid))
             {
                 use crate::catalog::onboard::actuation as table;
-                let mut features = vec!["Per-key actuation"];
+                let mut features = vec![tr("Per-key actuation")];
                 if table::rapid(p.pid) {
-                    features.extend(["Rapid Trigger", "Continuous Rapid Trigger"]);
+                    features.extend([tr("Rapid Trigger"), tr("Continuous Rapid Trigger")]);
                 }
                 features.extend(
                     table::priority::FEATURES
                         .into_iter()
                         .filter(|item| item.available(p.pid))
-                        .map(|item| item.title()),
+                        .map(|item| tr(item.title())),
                 );
-                caption(ui, format!("Hardware · {}", features.join(" · ")));
+                caption(ui, trf!("Hardware · {0}", features.join(" · ")));
             }
             let local = settings::local_count(self, p, section);
             if local > 0 {
-                caption(ui, format!("Local profile settings · {local}"));
+                caption(ui, trf!("Local profile settings · {0}", local));
             }
             let names = p
                 .controls
                 .iter()
                 .filter(|c| c.tab_for(p.pid) == section)
-                .map(|c| c.label())
+                .map(|c| tr(c.label()))
                 .collect::<Vec<_>>();
             if !names.is_empty() {
-                caption(ui, format!("Hardware · {}", names.join(" · ")));
+                caption(ui, trf!("Hardware · {0}", names.join(" · ")));
             }
         }
         if p.bluetooth {
@@ -1139,7 +1206,7 @@ impl App {
                 self.bluetooth_scan_button(ui);
             }
         } else if !crate::catalog::room_lights::supported(p.pid)
-            && command(ui, "Rescan USB").clicked()
+            && command(ui, tr("Rescan USB")).clicked()
         {
             self.discover();
         }
@@ -1203,13 +1270,17 @@ impl App {
     ) -> (String, bool, &'static str) {
         let row = self.function_row(p, profile);
         if let Some(label) = row.media(p, key, shift) {
-            return (label.into(), false, "Multimedia");
+            return (tr(label).into(), false, "Multimedia");
         }
         if self.shift_key_at(p, key, shift, profile) {
             return ("Hypershift".into(), false, "Modifier");
         }
         if let Some(c) = self.pending_combo(p.model, &key.id, shift) {
-            return (format!("{} · Review", c.label()), true, "Keyboard + mouse");
+            return (
+                trf!("{0} · Review", shortcuts::combined::title(c)),
+                true,
+                "Keyboard + mouse",
+            );
         }
         let active = self.library.products.get(&p.model);
         let layer = active
@@ -1231,31 +1302,35 @@ impl App {
         {
             // A local draft has no approved trigger. Keep its name visible
             // without the green highlight used for an active assignment.
-            return (format!("Draft · {}", a.for_product(p)), false, "Macro");
+            return (trf!("Draft · {0}", assignment_text(a, p)), false, "Macro");
         }
         let changed = custom.is_some() || stroke.is_some();
         let value = if let Some(rule) = stroke {
-            format!("{} · {}", rule.title(), rule.summary())
+            format!(
+                "{} · {}",
+                tr(rule.title()),
+                game_keys::labels::summary(rule)
+            )
         } else if let Some(s) = audio {
             if s == headset::Setting::Single {
-                s.group().to_owned()
+                tr(s.group()).to_owned()
             } else {
                 self.hardware
                     .readings
                     .iter()
                     .find_map(|(c, value, _)| {
                         (*c == crate::catalog::Control::Headset(s))
-                            .then(|| value.as_ref().ok().map(|v| v.display()))
+                            .then(|| value.as_ref().ok().map(|v| hardware::control_value(*v)))
                             .flatten()
                     })
-                    .unwrap_or_else(|| s.group().to_owned())
+                    .unwrap_or_else(|| tr(s.group()).to_owned())
             }
         } else {
             custom.map_or_else(
                 || hand::default_action(p, key, shift),
                 |a| {
                     self.linked_action(&a.binding)
-                        .unwrap_or_else(|| a.for_product(p))
+                        .unwrap_or_else(|| assignment_text(a, p))
                 },
             )
         };
@@ -1285,9 +1360,9 @@ impl App {
             let label = if views.len() == 1 {
                 String::new()
             } else if view.starts_with("Side view") {
-                format!("{count}-button plate")
+                trf!("{0}-button plate", count)
             } else {
-                view.to_string()
+                tr(view).to_owned()
             };
             for (i, key) in p.layout().buttons.iter().enumerate().filter(|(_, b)| {
                 b.view == *view
@@ -1300,9 +1375,7 @@ impl App {
                 rows.push(assignment::Row {
                     key: i,
                     view: label.clone(),
-                    input: hand::physical(left_handed, &p.layout().buttons, key)
-                        .label
-                        .clone(),
+                    input: hand::caption(p, hand::physical(left_handed, &p.layout().buttons, key)),
                     output,
                     category: category.into(),
                     custom,
@@ -1624,21 +1697,21 @@ impl App {
                 } else {
                     function_row.editable(p, key, shift)
                 };
-            // Synapse draws the underside profile switch on the top view.
-            // Its DKM name is neither a side-plate number nor a ring click.
-            let control = if p.family == "Mouse" && physical.input == "DKM_SB_01" {
-                "Profile switch (underside)".to_owned()
+            let physical_name = hand::caption(p, physical);
+            let underside = hand::profile_switch(p, physical);
+            let control = if underside {
+                physical_name.clone()
             } else {
-                format!("{}   ·   {}", physical.label, key.input)
+                format!("{}   ·   {}", physical_name, key.input)
             };
             let tooltip = format!(
                 "{control}\n{}",
                 if enabled {
                     value.as_str()
                 } else if is_shift {
-                    "This button activates Hypershift."
+                    tr("This button activates Hypershift.")
                 } else {
-                    "Fixed input"
+                    tr("Fixed input")
                 }
             );
             let shaped = keyboard && positioned(key);
@@ -1670,7 +1743,7 @@ impl App {
             {
                 let (hot, clicked) =
                     surface.paint_cap(ui, polygon, enabled, changed, hover, || {
-                        format!("{}  ·  {}", physical.label, value)
+                        format!("{physical_name}  ·  {value}")
                     });
                 hover = hot;
                 plate_click |= clicked;
@@ -1680,7 +1753,9 @@ impl App {
             {
                 let cap = hit(ui, Rect::from_center_size(at, Vec2::splat(15.)), ("top", i));
                 hover |= cap.hovered();
-                plate_click |= cap.on_hover_text(&value).clicked();
+                plate_click |= cap
+                    .on_hover_text(format!("{physical_name}  ·  {value}"))
+                    .clicked();
             }
             hover |= highlighted;
             let col = if !enabled {
@@ -1697,7 +1772,13 @@ impl App {
                     border(ui, r, 3, if hover { GREEN } else { EDGE });
                 }
                 if !shaped || board.as_ref().is_some_and(boards::Board::labels) {
-                    let galley = keycap_line(ui, &value, r.width(), !changed, col);
+                    let galley = keycap_line(
+                        ui,
+                        &value,
+                        r.width(),
+                        (!changed).then_some(key.label.as_str()),
+                        col,
+                    );
                     ui.painter()
                         .with_clip_rect(ui.clip_rect().intersect(r.shrink(1.)))
                         .galley(point - galley.size() * 0.5, galley, col);
@@ -1754,9 +1835,10 @@ impl App {
                     let bounds = align.anchor_size(label + vec2(0., dy), line.size());
                     paint.galley(bounds.min, line, ink);
                 };
-                draw(if changed { -8. } else { 0. }, &value, 14., col);
-                if changed {
-                    draw(10., &physical.label, 11., SOFT);
+                let subtitle = changed || underside;
+                draw(if subtitle { -8. } else { 0. }, &value, 14., col);
+                if subtitle {
+                    draw(10., &physical_name, 11., SOFT);
                 }
             }
             if plate_click && enabled {
@@ -1808,9 +1890,9 @@ impl App {
                 }
                 if resp
                     .on_hover_text(if side.is_some() {
-                        format!("{n}-button plate")
+                        trf!("{0}-button plate", n)
                     } else {
-                        name.to_owned()
+                        tr(name).to_owned()
                     })
                     .clicked()
                 {
@@ -1822,8 +1904,8 @@ impl App {
                 ui.add_space(((width - views.len() as f32 * 124.) * 0.5).max(20.));
                 for (i, &name) in views.iter().enumerate() {
                     let label = if name.starts_with("Side view") {
-                        format!(
-                            "{} buttons",
+                        trf!(
+                            "{0} buttons",
                             p.layout()
                                 .buttons
                                 .iter()
@@ -1831,7 +1913,7 @@ impl App {
                                 .count()
                         )
                     } else {
-                        name.to_owned()
+                        tr(name).to_owned()
                     };
                     let active = matches!(p.model, 0x67 | 0x8f)
                         && name.starts_with("Side view")
@@ -1886,7 +1968,7 @@ impl App {
                 ui,
                 Rect::from_center_size(s.center(), vec2(209., 36.)),
                 "button-layers",
-                &["Standard", "Hypershift"],
+                &[tr("Standard"), "Hypershift"],
                 &mut self.product.layer,
             );
         }
@@ -1895,7 +1977,7 @@ impl App {
         self.map_bar(ui, p);
         self.local_activation(ui, p);
         self.controller_cards(ui, p);
-        if p.model != 0x02B3 && self.playback.contains_key(&p.pid) {
+        if !oled_keyboard(p) && self.playback.contains_key(&p.pid) {
             self.special_inputs(ui, p);
         }
     }
@@ -1924,31 +2006,31 @@ impl App {
         // Build the exact review only while the menu is open. Ordinary
         // rendering and importing a profile must never activate its inputs.
         ui.vertical_centered(|ui| {
-            ui.menu_button("Activate local assignments…", |ui| {
+            ui.menu_button(tr("Activate local assignments…"), |ui| {
                 ui.set_max_width(396.);
                 ui.label(RichText::new(&name).strong());
                 let plan = match self.manual_plan(p, &name) {
                     Ok(Some(plan)) if plan.key_count() != 0 => plan,
                     Ok(_) => {
-                        caption(ui, "No supported assignments for this connection and attached plate.");
+                        caption(ui, tr("No supported assignments for this connection and attached plate."));
                         return;
                     }
                     Err(e) => {
-                        caption(ui, format!("{e:#}"));
+                        caption(ui, notice(format!("{e:#}")));
                         return;
                     }
                 };
-                caption(ui, "Use the listed settings on this device and remember them on this computer. Onboard slots stay unchanged. Any macros must already match copies on the device.");
+                caption(ui, tr("Use the listed settings on this device and remember them on this computer. Onboard slots stay unchanged. Any macros must already match copies on the device."));
                 ScrollArea::vertical().max_height(210.).show(ui, |ui| {
-                    for label in plan.labels() {
-                        ui.label(label);
+                    for label in plan.review_labels() {
+                        ui.label(game_keys::labels::assignment(&label));
                     }
                     if let Some([x, y]) = plan.dpi {
-                        ui.label(format!("DPI   {x} × {y}"));
+                        ui.label(trf!("DPI   {0} × {1}", x, y));
                     }
                 });
                 let ready = self.pending.is_none() && !self.assignment_pending() && !self.switching_busy() && !self.foreground_inputs(p.pid);
-                if primary(ui, "Activate locally", ready) {
+                if primary(ui, tr("Activate locally"), ready) {
                     ui.close();
                     self.activate_catalog_inputs(plan);
                 }
@@ -1959,12 +2041,12 @@ impl App {
     fn product_profiles(&mut self, ctx: &Context, p: &Product) {
         let m = Modal::new(Id::new("model-profiles-dialog")).show(ctx, |ui| {
             ui.set_width(430.);
-            heading(ui, "Local profiles");
+            heading(ui, tr("Local profiles"));
             let existing = self.library.products.get(&p.model).cloned().unwrap_or_default();
             ui.label(format!("{}   ·   {}", p.name, existing.selected));
             ui.add(
                 TextEdit::singleline(&mut self.product.profile_name)
-                    .hint_text("Profile name")
+                    .hint_text(tr("Profile name"))
                     .char_limit(80)
                     .desired_width(416.),
             );
@@ -1972,7 +2054,7 @@ impl App {
             let can = !name.is_empty() && !existing.entries.contains_key(&name);
             ui.horizontal(|ui| {
                 use profiles::names::Action;
-                for (label, action) in [("New", Action::New), ("Duplicate", Action::Duplicate), ("Rename", Action::Rename)] {
+                for (label, action) in [(tr("New"), Action::New), (tr("Duplicate"), Action::Duplicate), (tr("Rename"), Action::Rename)] {
                     if ui.add_enabled(can && self.pending.is_none(),Button::new(label)).clicked() && self.save_profile_edits() {
                         match self.save_profile_name(profiles::Group::Catalog(p.model), action, &existing.selected, &name, Some(p.pid)) {
                             Ok(()) => self.product.manage = false,
@@ -1980,7 +2062,7 @@ impl App {
                         }
                     }
                 }
-                if self.library.products.contains_key(&p.model) && command(ui, "Remove").clicked() {
+                if self.library.products.contains_key(&p.model) && command(ui, tr("Remove")).clicked() {
                     self.product.manage = false;
                     self.profile_removal = Some((profiles::Group::Catalog(p.model), existing.selected.clone()));
                 }
@@ -1988,18 +2070,18 @@ impl App {
             ui.separator();
             caption(
                 ui,
-                "Button assignments follow this model across connections. Hardware settings are saved per connection.",
+                tr("Button assignments follow this model across connections. Hardware settings are saved per connection."),
             );
             let missing = unavailable_inputs(p, &existing);
             if !missing.is_empty() {
                 ui.separator();
-                ui.label("Assignments from an older layout");
-                caption(ui, "These controls are unavailable. Clearing an assignment keeps the macro and leaves the device unchanged.");
+                ui.label(tr("Assignments from an older layout"));
+                caption(ui, tr("These controls are unavailable. Clearing an assignment keeps the macro and leaves the device unchanged."));
                 ScrollArea::vertical().max_height(150.).show(ui, |ui| {
                     for (layer, id, assignment) in missing {
-                        let name = if layer == 0 { "Standard" } else { "Hypershift" };
+                        let name = if layer == 0 { tr("Standard") } else { "Hypershift" };
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Clear").clicked() {
+                            if ui.button(tr("Clear")).clicked() {
                                 let mut next = self.library.clone();
                                 if let Some(current) = next.products.get_mut(&p.model)
                                     && let Some(layers) = current.entries.get_mut(&existing.selected)
@@ -2009,7 +2091,7 @@ impl App {
                                     self.update_library(next);
                                 }
                             }
-                            ui.label(format!("{name} · {id} → {}", assignment.label()));
+                            ui.label(format!("{name} · {id} → {}", assignment_text(assignment, p)));
                         });
                     }
                 });
@@ -2019,11 +2101,11 @@ impl App {
                     self.product.manage = false;
                 }
             });
-            if crate::synapse::profiles::can_import(p) && command(ui, "Import Razer profiles").clicked() {
+            if crate::synapse::profiles::can_import(p) && command(ui, tr("Import Razer profiles")).clicked() {
                 self.product.manage = false;
                 self.import_source(imports::Source::Product(p.pid));
             }
-            command(ui, "Close").clicked()
+            command(ui, tr("Close")).clicked()
         });
         if m.inner || m.should_close() {
             self.product.manage = false;
@@ -2182,7 +2264,7 @@ impl App {
         }
         if self.product.draft.binding.kind.is_macro()
             && self.shortcuts.panel().is_none()
-            && ui.link("Configure Macros").clicked()
+            && ui.link(tr("Configure Macros")).clicked()
         {
             self.configure_macro(self.product.draft.name.clone());
         }
@@ -2229,7 +2311,10 @@ impl App {
             .pending_combo(p.model, &input.id, self.product.layer == 1)
             .is_some()
         {
-            caption(ui, "Imported shortcut. Review both actions before saving.");
+            caption(
+                ui,
+                tr("Imported shortcut. Review both actions before saving."),
+            );
         }
         if Self::binding_controls(ui, p, input, &mut shown, &self.library.macros, route, kinds) {
             if let Some(binding) =
@@ -2283,9 +2368,9 @@ impl App {
         ComboBox::from_id_salt("action-type")
             .width(ui.available_width() - 2.)
             .selected_text(if macro_action {
-                "Macro"
+                tr("Macro")
             } else {
-                action.kind.label()
+                tr(action.kind.label())
             })
             .show_ui(ui, |ui| {
                 for &kind in kinds {
@@ -2297,7 +2382,7 @@ impl App {
                     if ui
                         .selectable_label(
                             kind == action.kind || kind.is_macro() && macro_action,
-                            label,
+                            tr(label),
                         )
                         .clicked()
                     {
@@ -2326,7 +2411,7 @@ impl App {
                 ComboBox::from_id_salt("local-macro")
                     .width(ui.available_width() - 2.)
                     .truncate()
-                    .selected_text(draft.name.as_deref().unwrap_or("Choose a local macro"))
+                    .selected_text(draft.name.as_deref().unwrap_or(tr("Choose a local macro")))
                     .show_ui(ui, |ui| {
                         for s in macros {
                             ui.selectable_value(&mut draft.name, Some(s.name.clone()), &s.name);
@@ -2347,16 +2432,27 @@ impl App {
                     if action.kind == MacroQueue && local {
                         caption(
                             ui,
-                            "Run queued macros in order while local playback is active.",
+                            tr("Run queued macros in order while local playback is active."),
                         );
                     }
                 } else {
-                    caption(ui, "This macro uses its own press and release behavior.");
-                }
-                if !local {
+                    // Selecting a sequence or phased macro hides the repeat
+                    // picker. Do not leave a stale toggle or repeat behind.
+                    crate::bindings::playback::Playback::Once.apply(action);
                     caption(
                         ui,
-                        "Save reuses an exact onboard copy. You’ll be asked before a new upload.",
+                        tr("This macro uses its own press and release behavior."),
+                    );
+                    if !local && input.macro_shortcut(p) {
+                        caption(ui, tr("Choose Play in UnSynapsed to run this macro."));
+                    }
+                }
+                if standard && !local {
+                    caption(
+                        ui,
+                        tr(
+                            "Save reuses an exact onboard copy. You’ll be asked before a new upload.",
+                        ),
                     );
                 }
             }
@@ -2371,7 +2467,7 @@ impl App {
             ScrollStage => choice(ui, "scroll-stage", &stages, &mut action.value),
             Perfect180 => (),
             Controller => choice(ui, "gamepad-output", &controller, &mut action.value),
-            NativeDefault => caption(ui, label(input::SPECIAL, action.value)),
+            NativeDefault => caption(ui, tr(label(input::SPECIAL, action.value))),
             Profile if !navigation.is_empty() => {
                 choice(ui, "profile", &navigation, &mut action.value)
             }
@@ -2379,7 +2475,7 @@ impl App {
                 ui.add(
                     DragValue::new(&mut action.value)
                         .range(1..=u16::from(s.slots.min(5)))
-                        .prefix("Slot "),
+                        .prefix(format!("{} ", tr("Slot"))),
                 );
             }
             Media if local => {
@@ -2401,7 +2497,7 @@ impl App {
                 DragValue::new(&mut action.count)
                     .range(1..=if local { 30 } else { 50 })
                     .clamp_existing_to_range(false)
-                    .suffix(" / sec"),
+                    .suffix(format!(" / {}", tr("sec"))),
             );
         }
         button6
@@ -2411,11 +2507,11 @@ impl App {
         if let Some(s) = headset::input(p, &input.id) {
             let dialog = Modal::new(Id::new("headset-function")).show(ctx, |ui| {
                 ui.set_width(414.);
-                heading(ui, s.group());
+                heading(ui, tr(s.group()));
                 if p.controls.contains(&crate::catalog::Control::Headset(s)) {
                     if self.hardware.connected.contains(&p.pid)
                         && self.hardware.readings.is_empty()
-                        && primary(ui, "Read controls", self.pending.is_none())
+                        && primary(ui, tr("Read controls"), self.pending.is_none())
                     {
                         self.send(Job::Inspect(p.pid));
                     }
@@ -2425,15 +2521,15 @@ impl App {
                 } else if s == headset::Setting::Dial {
                     caption(
                         ui,
-                        "Connect the OLED receiver to configure the control knob.",
+                        tr("Connect the OLED receiver to configure the control knob."),
                     );
                 } else {
                     caption(
                         ui,
-                        "Connect the headset by USB or its receiver to change this assignment.",
+                        tr("Connect the headset by USB or its receiver to change this assignment."),
                     );
                 }
-                command(ui, "Close").clicked()
+                command(ui, tr("Close")).clicked()
             });
             if dialog.inner || dialog.should_close() {
                 self.product.editing = None;
@@ -2513,7 +2609,10 @@ impl App {
         let drawer = assignment::Drawer {
             id: Id::new(("assign-input", p.pid, &input.id, layer)),
             current: self.product.draft.binding.clone(),
-            title: &hand::physical(self.mouse_left_handed(p), &p.layout().buttons, input).label,
+            title: &hand::caption(
+                p,
+                hand::physical(self.mouse_left_handed(p), &p.layout().buttons, input),
+            ),
             types: &kinds,
             pid: p.pid,
             model: p.model,
@@ -2576,7 +2675,7 @@ impl App {
             if dynamic {
                 let saved = strokes::existing(&app.library, p, input);
                 let edit = if saved.is_some() {
-                    "Edit Dynamic Keystroke"
+                    tr("Edit Dynamic Keystroke")
                 } else {
                     crate::game_keys::depth::TITLE
                 };
@@ -2588,14 +2687,14 @@ impl App {
                 }
                 if let Some(rule) = saved {
                     ui.colored_label(GREEN, rule.summary());
-                    caption(ui, "Saving another assignment here will replace this local action.");
+                    caption(ui, tr("Saving another assignment here will replace this local action."));
                 }
                 ui.separator();
             }
             if route.is_none()
                 && let Some(original) = row.factory(p, input, layer == 1)
-                && small(ui, format!("Default · {}", original.for_product(p)))
-                    .on_hover_text("Restore the factory action on Save")
+                && small(ui, trf!("Default · {0}", assignment_text(&original, p)))
+                    .on_hover_text(tr("Restore the factory action on Save"))
                     .clicked()
             {
                 app.reset_assignment_link();
@@ -2620,7 +2719,7 @@ impl App {
                 route.map(|r| crate::catalog::onboard::local::validate(r, draft, &app.library.macros)).transpose()
             };
             if let Err(e) = &local {
-                caption(ui, format!("{e:#}"));
+                caption(ui, notice(format!("{e:#}")));
             }
             let action = &draft.binding;
             let sequence = draft.name.as_ref().and_then(|n| app.library.macros.iter().find(|s| &s.name == n));
@@ -2646,19 +2745,19 @@ impl App {
             let busy = connected && target.is_some() && (app.pending.is_some() || read.is_some());
             let blocked = app.load_error.as_deref()
                 .or_else(|| app.shortcuts.blocker())
-                .or_else(|| busy.then_some("Waiting for the device. Try again when the current operation finishes."))
-                .or_else(|| (!turn_valid).then_some("Finish setting up the game for this turn."))
-                .or_else(|| local.is_err().then_some("Check the local action above."))
+                .or_else(|| busy.then_some(tr("Waiting for the device. Try again when the current operation finishes.")))
+                .or_else(|| (!turn_valid).then_some(tr("Finish setting up the game for this turn.")))
+                .or_else(|| local.is_err().then_some(tr("Check the local action above.")))
                 .or_else(|| (!valid).then_some(if needs_trigger && action.kind.is_macro() {
-                    "Choose Play in UnSynapsed and then Use macro to create the shortcut."
+                    tr("Choose Play in UnSynapsed and then Use macro to create the shortcut.")
                 } else if action.kind.is_macro() {
-                    "Choose a local macro first."
+                    tr("Choose a local macro first.")
                 } else {
-                    "Choose a valid action for this input."
+                    tr("Choose a valid action for this input.")
                 }));
             footer.horizontal(|ui| {
-                let label = if live.is_some() { "SAVE" } else { "SAVE LOCALLY" };
-                if ui.add_sized([84., 26.], Button::new("CANCEL")).clicked() {
+                let label = if live.is_some() { tr("SAVE") } else { tr("SAVE LOCALLY") };
+                if ui.add_sized([84., 26.], Button::new(tr("CANCEL"))).clicked() {
                     cancel = true;
                 }
                 let enabled = blocked.is_none();
@@ -2677,8 +2776,8 @@ impl App {
                     .note(action, draft.name.as_deref(), app.shortcuts.proposed() || changed_game, enabled);
                 if let Some(local_macro) = inactive.as_ref() {
                     if ui.push_id("save-inactive", |ui| {
-                        ui.add_sized([121., 26.], Button::new("SAVE DRAFT"))
-                            .on_hover_text("Keep the macro in the local profile. Reopen the button to approve playback. The device stays unchanged.")
+                        ui.add_sized([121., 26.], Button::new(tr("SAVE DRAFT")))
+                            .on_hover_text(tr("Keep the macro in the local profile. Reopen the button to approve playback. The device stays unchanged."))
                             .clicked()
                     }).inner {
                         save_draft = Some(local_macro.clone());
@@ -2721,62 +2820,62 @@ impl App {
                 }
             });
             if inactive.is_some() {
-                caption(ui, "Save Draft keeps this macro in your local profile. Reopen the button and approve playback to activate it.");
+                caption(ui, tr("Save Draft keeps this macro in your local profile. Reopen the button and approve playback to activate it."));
             } else if let Some(reason) = blocked
                 && (app.load_error.is_some() || busy || !valid && local.is_ok() && !app.shortcuts.unfinished())
             {
-                caption(ui, reason);
+                caption(ui, notice(reason));
             }
-            if current && !busy && ui.link("Clear local assignment").clicked() {
+            if current && !busy && ui.link(tr("Clear local assignment")).clicked() {
                 save = Some(false);
             }
             if let Some(t) = target {
                 ui.separator();
-                overline(ui, "On device");
+                overline(ui, tr("On device"));
                 if let Err(e) = &playback {
-                    caption(ui, format!("Local only · {e:#}"));
+                    caption(ui, trf!("Local only · {0}", notice(format!("{e:#}"))));
                 }
                 if let Some((_, bytes)) = baseline {
-                    ui.label(format!("Current  ·  {}", describe(&bytes, |n| format!("Onboard slot {n}"))));
+                    ui.label(trf!("Current  ·  {0}", action_text(&bytes, |n| trf!("Onboard slot {0}", n))));
                 }
                 if inactive.is_some() {
-                    caption(ui, "The current mouse button will stay unchanged.");
+                    caption(ui, tr("The current mouse button will stay unchanged."));
                 } else if live.is_some() {
-                    caption(ui, "Save updates this profile and assigns the button on the mouse.");
+                    caption(ui, tr("Save updates this profile and assigns the button on the mouse."));
                 } else if preview {
-                    caption(ui, "Save Locally keeps this edit on your computer. Select the active profile to update the mouse.");
+                    caption(ui, tr("Save Locally keeps this edit on your computer. Select the active profile to update the mouse."));
                 } else if !busy && baseline.is_none() {
                     caption(ui, if connected {
-                        "Save Locally leaves the mouse unchanged. Read the button first to enable Save."
+                        tr("Save Locally leaves the mouse unchanged. Read the button first to enable Save.")
                     } else {
-                        "Save Locally leaves the mouse unchanged. Connect the mouse to assign this button."
+                        tr("Save Locally leaves the mouse unchanged. Connect the mouse to assign this button.")
                     });
                 }
                 if !inspected {
-                    if primary(ui, "Read controls", ready && !busy) {
+                    if primary(ui, tr("Read controls"), ready && !busy) {
                         app.product.button_read = ButtonRead::Assignment;
                         read = Some(Job::Inspect(p.pid));
                     }
-                } else if primary(ui, "Read button", ready && !busy) {
+                } else if primary(ui, tr("Read button"), ready && !busy) {
                     app.product.button_read = ButtonRead::Idle;
                     read = Some(Job::Button(t, None));
                 }
                 if !app.hardware.message.is_empty() {
-                    caption(ui, &app.hardware.message);
+                    caption(ui, notice(&app.hardware.message));
                 }
             } else if let Some(route) = route {
-                caption(ui, route.description());
+                caption(ui, tr(route.description()));
                 let native = route.native_volume(&draft.binding);
                 caption(
                     ui,
                     if native {
-                        "Save clears this local override and leaves volume to the keyboard."
+                        tr("Save clears this local override and leaves volume to the keyboard.")
                     } else if preview {
-                        "Preview only. Select the active profile before saving to enable local playback."
+                        tr("Preview only. Select the active profile before saving to enable local playback.")
                     } else if app.hardware.radios.contains_key(&p.pid) {
-                        "For custom playback, connect the device by USB or use its original receiver."
+                        tr("For custom playback, connect the device by USB or use its original receiver.")
                     } else {
-                        "Save starts local playback for this control while UnSynapsed runs. Release the control before saving."
+                        tr("Save starts local playback for this control while UnSynapsed runs. Release the control before saving.")
                     },
                 );
                 if !native && !app.hardware.radios.contains_key(&p.pid) {
@@ -2785,28 +2884,28 @@ impl App {
                 if crate::game_keys::assignments::available(p, input) {
                     caption(
                         ui,
-                        "Local button playback can also remap the matching keyboard key in one game without a device filter.",
+                        tr("Local button playback can also remap the matching keyboard key in one game without a device filter."),
                     );
                 }
             } else if crate::game_keys::assignments::available(p, input) {
                 if crate::game_keys::assignments::legacy_macro_key(p.model, &input.id).is_some() {
-                    caption(ui, game_keys::LEGACY_MACRO_HINT);
+                    caption(ui, tr(game_keys::LEGACY_MACRO_HINT));
                 }
                 caption(
                     ui,
                     if p.family == "Mouse" {
-                        "Save here, then enable Local button playback in Customize for the selected game."
+                        tr("Save here, then enable Local button playback in Customize for the selected game.")
                     } else {
-                        "Save here, then enable Local key playback in Customize for the selected game."
+                        tr("Save here, then enable Local key playback in Customize for the selected game.")
                     },
                 );
                 if layer == 1 {
-                    caption(ui, "Hold a Standard key mapped to Hypershift to use this layer.");
+                    caption(ui, tr("Hold a Standard key mapped to Hypershift to use this layer."));
                 }
             } else if buttons::stored_address(p, input).is_some() {
-                caption(ui, "Save locally, then use Onboard profiles to review and store this assignment.");
+                caption(ui, tr("Save locally, then use Onboard profiles to review and store this assignment."));
             } else {
-                caption(ui, "Local profile only. This input has no verified hardware mapping.");
+                caption(ui, tr("Local profile only. This input has no verified hardware mapping."));
             }
         });
         if let Some(set) = save {
@@ -2925,26 +3024,35 @@ impl App {
             .iter()
             .find(|b| b.id == plan.input_id())
             .map_or_else(
-                || format!("Button {}", t.id),
+                || trf!("Button {0}", t.id),
                 |b| {
-                    hand::physical(self.mouse_left_handed(p), &p.layout().buttons, b)
-                        .label
-                        .clone()
+                    hand::caption(
+                        p,
+                        hand::physical(self.mouse_left_handed(p), &p.layout().buttons, b),
+                    )
                 },
             );
-        let layer = if t.shift { "Hypershift" } else { "Standard" };
-        let action = |bytes: [u8; 7]| describe(&bytes, |id| format!("Macro {id}"));
+        let layer = if t.shift {
+            "Hypershift"
+        } else {
+            tr("Standard")
+        };
+        let action = |bytes: [u8; 7]| action_text(&bytes, |id| trf!("Macro {0}", id));
         let from = action(plan.previous());
         let to = plan
             .binding()
             .encode()
-            .map_or_else(|_| "Unknown".into(), action);
-        format!(
-            "{} accepted your live change, but its active onboard profile still has a different assignment. Save this button to the mouse too?\n\nProfile · {}\nSlot {} · {}\n{layer} · {input}\n{from} → {to}\n\nCancel leaves the stored slot unchanged and keeps your local edit.",
+            .map_or_else(|_| tr("Unknown").into(), action);
+        trf!(
+            "{0} accepted your live change, but its active onboard profile still has a different assignment. Save this button to the mouse too?\n\nProfile · {1}\nSlot {2} · {3}\n{4} · {5}\n{6} → {7}\n\nCancel leaves the stored slot unchanged and keeps your local edit.",
             p.name,
             plan.profile(),
             plan.slot(),
-            plan.slot_name()
+            plan.slot_name(),
+            layer,
+            input,
+            from,
+            to
         )
     }
 
@@ -3031,6 +3139,34 @@ mod tests {
     }
 
     #[test]
+    fn translated_assignments_distinguish_physical_keys_from_actions_and_macro_names() {
+        Language::Japanese.activate();
+        let p = &PRODUCTS[&0xd3];
+        let show = |kind, value, name: Option<&str>| {
+            let mut binding = Binding::new(kind);
+            binding.value = value;
+            assignment_text(
+                &Assignment {
+                    binding,
+                    name: name.map(str::to_owned),
+                },
+                p,
+            )
+        };
+        assert_eq!(show(ActionKind::Shortcut, 76, None), "Delete");
+        assert_eq!(
+            show(ActionKind::MacroRepeat, 1, None),
+            format!("{} × 1", tr("Macro"))
+        );
+        assert_eq!(
+            show(ActionKind::MacroRepeat, 1, Some("Settings")),
+            "Settings"
+        );
+        assert_eq!(show(ActionKind::Disabled, 0, None), tr("Disabled"));
+        Language::English.activate();
+    }
+
+    #[test]
     fn basilisk_mobile_third_side_button_accepts_an_extended_key_without_modifiers() {
         for pid in [0xd3, 0xd4] {
             let p = &PRODUCTS[&pid];
@@ -3061,6 +3197,38 @@ mod tests {
             );
             buttons::validate_stored(pid, &layers).unwrap();
         }
+    }
+
+    #[test]
+    fn phased_macro_clears_hidden_repeat_mode_in_local_customize() {
+        let (p, input, route) = PRODUCTS
+            .values()
+            .find_map(|p| {
+                p.layout().buttons.iter().find_map(|b| {
+                    let route = inputs::route(p, b)?;
+                    (route.local() && !route.pulse() && b.accepts_macro(p, false))
+                        .then_some((p, b, route))
+                })
+            })
+            .unwrap();
+        let library = [
+            crate::catalog::onboard::local::desktop::held_chord(&Sequence {
+                name: "Hold".into(),
+                steps: vec![Step::Down(4)],
+            })
+            .unwrap(),
+        ];
+        let mut draft = Assignment {
+            binding: Binding::new(ActionKind::MacroToggle),
+            name: Some(library[0].name.clone()),
+        };
+        let kinds = App::assignment_kinds(p, input, Some(route));
+        let _ = crate::ui::offscreen_frame(&Context::default(), Default::default(), |ui| {
+            App::binding_controls(ui, p, input, &mut draft, &library, Some(route), &kinds);
+        });
+        assert_eq!(draft.binding.kind, ActionKind::MacroRepeat);
+        assert_eq!(draft.binding.count, 1);
+        crate::catalog::onboard::local::validate(route, &draft, &library).unwrap();
     }
 
     #[test]
@@ -3466,7 +3634,7 @@ mod tests {
                         continue;
                     }
                     let bounds = board.bounds(i);
-                    let line = keycap_line(ui, &key.label, bounds.width(), true, INK);
+                    let line = keycap_line(ui, &key.label, bounds.width(), Some(&key.label), INK);
                     assert!(
                         !line.elided
                             && line.size().x <= bounds.width() - 3.

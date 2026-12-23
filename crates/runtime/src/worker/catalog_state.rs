@@ -70,6 +70,7 @@ impl Devices {
         master: crate::catalog::units::Unit,
         radios: &crate::pairing::radio::Routes,
         lighting: bool,
+        activated: &mut Option<Status>,
     ) -> Result<usize> {
         use crate::catalog::{Change, Control};
         let pid = request.unit.pid;
@@ -77,15 +78,15 @@ impl Devices {
             request.skip_lighting();
         }
         let rules = request.rules.clone();
-        let slot = rules.slot.as_ref().map_or(0, |s| s.id);
-        // A profile activation owns its polling handover; the generic
-        // restore path must not write the desktop rate ahead of the rule.
+        let unit = request.unit;
         if rules.activate_polling {
-            return self.activate_profile_rate(request.unit, master, radios, &rules);
+            *activated = self.activate_profile_rate(unit, master, radios, &rules)?;
+            return Ok(0);
         }
-        let resume_polling = rules.polling.is_some() && !self.policies.contains_key(&(pid, slot));
-        if resume_polling {
-            self.activate_profile_rate(request.unit, master, radios, &rules)?;
+        // A switching rule owns both the temporary rate and any separately
+        // confirmed desktop selector. Never restore the same fields twice.
+        if rules.polling.is_some() {
+            request.skip_polling();
         }
         let count = request.restore(master, radios, |control| {
             self.presets.requested(pid, control)
@@ -96,11 +97,18 @@ impl Devices {
                 || matches!(control, Control::Dpi { .. } | Control::Stages { .. })
                     && self.local.contains_key(&pid)
         })?;
+        let polling = rules.polling.filter(|_| {
+            let slot = rules.slot.as_ref().map_or(0, |s| s.id);
+            !self.policies.contains_key(&(pid, slot))
+        });
         let game = rules.game.filter(|(c, _)| {
             !self.presets.requested(pid, *c)
                 && !self.gaming.contains_key(&pid)
                 && !self.latency.contains_key(&pid)
         });
+        if polling.is_some() {
+            *activated = self.activate_profile_rate(unit, master, radios, &rules)?;
+        }
         if game.is_none() {
             return Ok(count);
         }
@@ -138,7 +146,7 @@ impl Devices {
         master: crate::catalog::units::Unit,
         radios: &crate::pairing::radio::Routes,
         rules: &crate::catalog::restore::Rules,
-    ) -> Result<usize> {
+    ) -> Result<Option<Status>> {
         let pid = unit.pid;
         anyhow::ensure!(
             master.endpoint(pid) == unit && radios.get(&pid).copied().unwrap_or(pid) == master.pid,
@@ -153,7 +161,7 @@ impl Devices {
             })
         });
         if desired.is_none() && !self.policies.contains_key(&key) {
-            return Ok(0);
+            return Ok(None);
         }
         // Capture the foreground before choosing a rate. No focus debounce
         // or intermediate desktop restore on an approved profile switch.
@@ -169,15 +177,25 @@ impl Devices {
             crate::catalog::units::Scope::Device(master).run(|| -> Result<Option<Guarded>> {
                 let editor = self.get(pid);
                 editor.read_via(pid, radios)?;
-                anyhow::ensure!(
-                    editor.observed_key() == rules.slot,
-                    "The active slot no longer matches this profile"
-                );
+                // Guarded verifies the full profile identity before any write.
+                // A stop without a replacement must verify the same target.
+                if desired.is_none() {
+                    anyhow::ensure!(
+                        editor.observed_key() == rules.slot,
+                        "The active slot no longer matches this profile"
+                    );
+                }
                 if let Some(old) = &previous {
                     old.verify_handover(editor)?;
                 }
                 if let Some(rule) = desired {
-                    let policy = Guarded::activate(editor, rule, full, rules.slot.as_ref())?;
+                    let policy = Guarded::activate(
+                        editor,
+                        rule,
+                        full,
+                        rules.desktop_polling == Some(rule.desktop),
+                        rules.slot.as_ref(),
+                    )?;
                     Ok(rules.polling.map(|_| policy))
                 } else {
                     // No approved incoming rate: safely retire the old rule
@@ -188,10 +206,11 @@ impl Devices {
                     Ok(None)
                 }
             })?;
-        if let Some(policy) = policy {
+        Ok(policy.map(|policy| {
+            let status = policy.status();
             self.policies.insert(key, policy);
-        }
-        Ok(0)
+            status
+        }))
     }
 
     pub fn select_audio(&mut self, change: crate::catalog::Change) -> Result<()> {
@@ -301,8 +320,42 @@ impl Devices {
     pub fn reply(&self, pid: u16, message: String) -> Reply {
         Reply::Polling(pid, self.status(pid), message)
     }
-    pub fn start(&mut self, rule: Rule) -> Result<()> {
-        let policy = Guarded::start(self.get(rule.pid), rule)?;
+    pub fn inspected(&mut self, pid: u16, explicit: bool, send: &impl Fn(Reply)) {
+        let editor = if explicit {
+            self.get(pid)
+        } else if let Some(session) = self.linked.get_mut(&pid) {
+            session
+        } else {
+            return;
+        };
+        let observed = editor.observed();
+        let key = if explicit && let Some((device, slot)) = observed {
+            let key = editor.observed_key();
+            send(Reply::CatalogSlot(device, slot, key.clone()));
+            key
+        } else {
+            None
+        };
+        let bank = (pid, observed.map_or(0, |(_, slot)| slot));
+        let (Some(policy), Some(session)) = (self.policies.get(&bank), self.linked.get(&pid))
+        else {
+            return;
+        };
+        let checked = if explicit {
+            policy.check_inspection(session, key.as_ref())
+        } else {
+            policy.check_readings(session)
+        };
+        if let Err(error) = checked {
+            self.policies.remove(&bank);
+            // Publish the removal before Controls replaces the editor rows.
+            // A polling error status would invalidate them and request a reread.
+            send(self.reply(pid, String::new()));
+            send(Reply::Error(format!("Smart Polling stopped. {error:#}")));
+        }
+    }
+    pub fn start(&mut self, rule: Rule, slot: Option<&Slot>) -> Result<()> {
+        let policy = Guarded::start_reviewed(self.get(rule.pid), rule, slot)?;
         let key = (rule.pid, policy.status().slot);
         anyhow::ensure!(
             !self.policies.contains_key(&key),
@@ -442,6 +495,9 @@ impl Devices {
                 pid
             }
             Job::Change(c) if matches!(c.next, Value::Polling(_)) => {
+                anyhow::bail!("Review the polling rate on the current profile first.")
+            }
+            Job::ManualRate(c, _) => {
                 let slot = self.get(c.pid).observed().map_or(0, |(_, i)| i);
                 anyhow::ensure!(
                     !self.policies.contains_key(&(c.pid, slot))
@@ -479,10 +535,16 @@ impl Devices {
             let Some(session) = self.linked.get_mut(&pid) else {
                 anyhow::bail!("Read the device again")
             };
-            if let Err(e) = policy.step(session, Some(false)) {
-                self.policies.remove(&(pid, slot));
-                send(self.reply(pid, format!("Smart Polling stopped. {e:#}")));
-                return Err(e);
+            // Restoring the desktop rate can be the only state change if
+            // the switch stays on this slot, fails, or saves another slot.
+            match policy.step(session, Some(false)) {
+                Ok(true) => send(self.reply(pid, String::new())),
+                Ok(false) => {}
+                Err(e) => {
+                    self.policies.remove(&(pid, slot));
+                    send(self.reply(pid, format!("Smart Polling stopped. {e:#}")));
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -655,7 +717,7 @@ impl Devices {
                     let more = rule
                         .restore(session)
                         .err()
-                        .map_or(String::new(), |e| format!(" {e:#}"));
+                        .map_or(String::new(), |e| format!("\n{e:#}"));
                     send(Reply::Error(format!("Power lighting stopped. {e:#}{more}")));
                     false
                 }
@@ -695,9 +757,9 @@ impl Devices {
                     let extra = rule
                         .stop()
                         .err()
-                        .map_or(String::new(), |error| format!(" {error:#}"));
+                        .map_or(String::new(), |error| format!("\n{error:#}"));
                     send(Reply::Error(format!(
-                        "Automatic fan control stopped. {e:#}.{extra} Read the current fan settings."
+                        "Automatic fan control stopped.\n{e:#}{extra}\nRead the current fan settings."
                     )));
                 }
             }
@@ -729,7 +791,7 @@ impl Devices {
             && let Err(e) = c.cooler_tick(false)
         {
             send(Reply::Error(format!(
-                "Radiator control stopped. {e:#}. Check the cooling settings."
+                "Radiator control stopped.\n{e:#}\nCheck the cooling settings."
             )));
         }
         for (pid, mut rule) in std::mem::take(&mut self.fans) {
@@ -742,9 +804,9 @@ impl Devices {
                     let result = rule
                         .stop()
                         .err()
-                        .map_or(String::new(), |e| format!(" {e:#}"));
+                        .map_or(String::new(), |e| format!("\n{e:#}"));
                     send(Reply::Error(format!(
-                        "Fan session stopped. {e:#}.{result} Check the fan settings."
+                        "Fan session stopped.\n{e:#}{result}\nCheck the fan settings."
                     )));
                 }
             }

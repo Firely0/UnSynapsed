@@ -190,9 +190,10 @@ impl State {
     }
 }
 pub(super) fn device_name(model: u16) -> String {
-    PRODUCTS
-        .get(&model)
-        .map_or_else(|| format!("Device {model:04X}"), |p| p.name.to_string())
+    PRODUCTS.get(&model).map_or_else(
+        || trf!("Device {0}", format_args!("{model:04X}")),
+        |p| p.name.to_string(),
+    )
 }
 impl App {
     /// A game using a headset, lighting scene or a different input device
@@ -427,26 +428,26 @@ impl App {
         }
         let modal = Modal::new(Id::new("game-options")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 72.).clamp(280., 560.));
-            heading(ui, "Linked Games");
+            heading(ui, tr("Linked Games"));
             ScrollArea::vertical()
                 .id_salt("linked-games-edit")
                 .max_height((ctx.content_rect().height() - 238.).max(130.))
                 .show(ui, |ui| {
-                    ui.label("Display name");
+                    ui.label(tr("Display name"));
                     ui.add(
                         TextEdit::singleline(&mut d.rule.title)
-                            .hint_text("Use program name")
+                            .hint_text(tr("Use program name"))
                             .desired_width(f32::INFINITY)
                             .char_limit(64),
                     );
-                    ui.label("Game or program");
-                    file_browser::path_field(ui, &mut d.name, "Drop an application or enter its file name", ui.available_width());
+                    ui.label(tr("Game or program"));
+                    file_browser::path_field(ui, &mut d.name, tr("Drop an application or enter its file name"), ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        if small(ui, if d.search.open() { "Hide games" } else { "Scan for games" })
+                        if small(ui, if d.search.open() { tr("Hide games") } else { tr("Scan for games") })
                             .on_hover_text(if cfg!(target_os = "linux") {
-                                "Read local Steam, Lutris and Faugus Launcher installations"
+                                tr("Read local Steam, Lutris and Faugus Launcher installations")
                             } else {
-                                "Read local Steam and Epic Games installations"
+                                tr("Read local Steam and Epic Games installations")
                             })
                             .clicked()
                         {
@@ -457,26 +458,26 @@ impl App {
                             }
                         }
                         for (label, kind) in [
-                            (if d.original.is_some() { "Relocate…" } else { "Browse…" }, Kind::Program),
-                            ("Running programs", Kind::Running),
-                            ("Choose cover…", Kind::Cover),
+                            (if d.original.is_some() { tr("Relocate…") } else { tr("Browse…") }, Kind::Program),
+                            (tr("Running programs"), Kind::Running),
+                            (tr("Choose cover…"), Kind::Cover),
                         ] {
                             let label = if d.files.kind() != Some(kind) { label }
-                            else if kind == Kind::Running { "Hide list" } else { "Cancel" };
+                            else if kind == Kind::Running { tr("Hide list") } else { tr("Cancel") };
                             if small(ui, label).clicked() {
                                 d.search = Default::default();
                                 let origin = (kind == Kind::Program).then(|| file_browser::input_path(&d.name));
                                 d.files.toggle(kind, origin);
                             }
                         }
-                        if (d.cover.preview().is_some() || d.rule.cover.is_some()) && small(ui, "Reset cover").clicked() {
+                        if (d.cover.preview().is_some() || d.rule.cover.is_some()) && small(ui, tr("Reset cover")).clicked() {
                             d.cover = Default::default();
                             d.rule.cover = None;
                         }
                     });
                     d.installed(ui);
                     if d.files.kind() == Some(Kind::Program) {
-                        caption(ui, "Choose the application that stays open while you play.");
+                        caption(ui, tr("Choose the application that stays open while you play."));
                     }
                     if let Some(kind) = d.files.kind()
                         && let Some(path) = d.files.show(ui)
@@ -494,18 +495,18 @@ impl App {
                     if let Some(id) = d.cover.preview().or_else(|| d.rule.cover.and_then(|id| cache.get(ctx, id))) {
                         ui.image((id, vec2(180., 102.)));
                     }
-                    caption(ui, "A full path matches one installation. A file name matches any program with that name.");
+                    caption(ui, tr("A full path matches one installation. A file name matches any program with that name."));
                     if d.rule.removed {
-                        caption(ui, "Removed games keep their links paused until you restore them.");
+                        caption(ui, tr("Removed games keep their links paused until you restore them."));
                     }
                     ui.separator();
-                    overline(ui, "LOCAL PROFILES");
-                    caption(ui, "Switch supported inputs when this program has focus. No onboard slot required.");
+                    overline(ui, tr("LOCAL PROFILES"));
+                    caption(ui, tr("Switch supported inputs when this program has focus. No onboard slot required."));
                     let old_keyboard = d.rule.keyboard.clone();
                     let old_mouse = d.rule.mouse.clone();
                     for (label, profiles, key) in [
-                        ("Keyboard or keypad", &keyboard_profiles, &mut d.rule.keyboard),
-                        ("Mouse", &mouse_profiles, &mut d.rule.mouse),
+                        (tr("Keyboard or keypad"), &keyboard_profiles, &mut d.rule.keyboard),
+                        (tr("Mouse"), &mouse_profiles, &mut d.rule.mouse),
                     ] {
                         if profiles.is_empty() && key.is_none() {
                             continue;
@@ -515,9 +516,9 @@ impl App {
                         ComboBox::from_id_salt(("game-local", label))
                             .width(320.0f32.min(ui.available_width()))
                             .truncate()
-                            .selected_text(key.as_ref().map_or_else(|| "None".into(), title))
+                            .selected_text(key.as_ref().map_or_else(|| tr("None").into(), title))
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(key, None, "None");
+                                ui.selectable_value(key, None, tr("None"));
                                 for k in profiles {
                                     ui.selectable_value(key, Some(k.clone()), title(k));
                                 }
@@ -530,42 +531,42 @@ impl App {
                     }
                     if let Some((_, [x,y])) = sensitivities.iter().find(|(k,_)| Some(*k) == d.rule.mouse.as_ref()) {
                         let value = if x == y { x.to_string() } else { format!("{x} × {y}") };
-                        ui.checkbox(&mut d.rule.local_dpi, format!("Use {value} DPI while focused"));
+                        ui.checkbox(&mut d.rule.local_dpi, trf!("Use {0} DPI while focused", value));
                     } else if d.rule.local_dpi {
-                        ui.checkbox(&mut d.rule.local_dpi, "Use profile DPI while focused (unavailable)");
+                        ui.checkbox(&mut d.rule.local_dpi, tr("Use profile DPI while focused (unavailable)"));
                     }
                     if d.rule.local_inputs().next().is_some() {
-                        caption(ui, "Choose the full program path. After saving, review and enable the mappings in Linked Games. You can remember them between restarts.");
+                        caption(ui, tr("Choose the full program path. After saving, review and enable the mappings in Linked Games. You can remember them between restarts."));
                     } else if keyboard_profiles.is_empty() && mouse_profiles.is_empty() {
-                        caption(ui, "Save a profile with supported assignments on the device page to link it here.");
+                        caption(ui, tr("Save a profile with supported assignments on the device page to link it here."));
                     }
                     ui.separator();
-                    overline(ui, "ONBOARD PROFILES, AUDIO AND LIGHTING");
+                    overline(ui, tr("ONBOARD PROFILES, AUDIO AND LIGHTING"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut d.rule.while_focused, true, "While focused");
-                        ui.selectable_value(&mut d.rule.while_focused, false, "While running");
+                        ui.selectable_value(&mut d.rule.while_focused, true, tr("While focused"));
+                        ui.selectable_value(&mut d.rule.while_focused, false, tr("While running"));
                     });
                     if cfg!(target_os = "linux") {
-                        caption(ui, "On Wayland, choose While running. Focus detection requires X11.");
+                        caption(ui, tr("On Wayland, choose While running. Focus detection requires X11."));
                     }
                     if !choices.is_empty() || !d.rule.devices.is_empty() {
-                        caption(ui, "Optional. Select an existing slot and restore the previous one afterward unless you switch manually.");
+                        caption(ui, tr("Optional. Select an existing slot and restore the previous one afterward unless you switch manually."));
                     }
                     for model in choices.iter().map(|s| s.model).chain(d.rule.devices.keys().copied()).collect::<BTreeSet<_>>() {
                         let selected = d.rule.devices.get(&model);
                         let label = match selected {
-                            None => "None".into(),
+                            None => tr("None").into(),
                             Some(key) => choices
                                 .iter()
                                 .find(|c| c.model == model && key.matches(&c.slot))
-                                .map_or_else(|| format!("Slot {} · Unavailable", key.id), |c| c.name.clone()),
+                                .map_or_else(|| trf!("Slot {0} · Unavailable", key.id), |c| c.name.clone()),
                         };
                         ui.label(device_name(model));
                         let mut pick = selected.cloned();
                         ComboBox::from_id_salt(("game-profile", model)).width(320.0f32.min(ui.available_width())).truncate().selected_text(label).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut pick, None, "None");
+                            ui.selectable_value(&mut pick, None, tr("None"));
                             for c in choices.iter().filter(|s| s.model == model) {
-                                ui.selectable_value(&mut pick, Some(c.slot.clone()), format!("{} · Slot {}", c.name, c.slot.id));
+                                ui.selectable_value(&mut pick, Some(c.slot.clone()), trf!("{0} · Slot {1}", c.name, c.slot.id));
                             }
                         });
                         if let Some(k) = pick {
@@ -578,26 +579,26 @@ impl App {
                     lighting::show(ui, &lighting, &mut d.rule);
                 });
             if !d.error.is_empty() {
-                ui.colored_label(Color32::LIGHT_RED, &d.error);
+                ui.colored_label(Color32::LIGHT_RED, notice(&d.error));
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 save = ui
                     .add_enabled(
                         !d.cover.pending() && !d.name.trim().is_empty(),
-                        Button::new(if d.rule.removed { "Restore" } else { "Save" }),
+                        Button::new(if d.rule.removed { tr("Restore") } else { tr("Save") }),
                     )
                     .clicked();
-                close = command(ui, "Cancel").clicked();
+                close = command(ui, tr("Cancel")).clicked();
                 if d.original.is_some() {
                     if d.rule.removed {
                         if d.forget {
-                            forget = command(ui, "Confirm permanent removal").clicked();
+                            forget = command(ui, tr("Confirm permanent removal")).clicked();
                         } else {
-                            d.forget = command(ui, "Delete permanently…").clicked();
+                            d.forget = command(ui, tr("Delete permanently…")).clicked();
                         }
                     } else {
-                        remove = command(ui, "Remove").clicked();
+                        remove = command(ui, tr("Remove")).clicked();
                     }
                 }
             });
@@ -675,9 +676,9 @@ impl App {
         let mut pick = None;
         self.linked_key_panel(ui);
         card(ui, |ui| {
-            heading(ui, "Linked profiles");
+            heading(ui, tr("Linked profiles"));
             if self.games.monitor.failed {
-                ui.label("Program detection unavailable. Links are paused.");
+                ui.label(tr("Program detection unavailable. Links are paused."));
             }
             for (name, rule) in self.game_links().iter().filter(|(_, rule)| !rule.removed) {
                 ui.horizontal_wrapped(|ui| {
@@ -693,25 +694,29 @@ impl App {
                         .as_deref()
                         .is_some_and(|path| rule.matches_focus(name, path))
                     {
-                        ui.colored_label(GREEN, "In focus");
+                        ui.colored_label(GREEN, tr("In focus"));
                     } else if self.games.monitor.running.contains(name) {
-                        ui.colored_label(GREEN, "Running");
+                        ui.colored_label(GREEN, tr("Running"));
                     }
                     for n in rule.scenes.values().collect::<BTreeSet<_>>() {
-                        ui.label(format!("Lighting · {n}"));
+                        ui.label(trf!("Lighting · {0}", n));
                     }
                     for (target, name) in &rule.profile_lighting {
-                        ui.label(format!("{} lighting · {name}", target.name()));
+                        ui.label(trf!(
+                            "{0} lighting · {1}",
+                            studio::output_name(*target),
+                            name
+                        ));
                     }
                     for k in rule.local_inputs() {
                         ui.label(format!("{} · {}", device_name(k.model), k.profile));
                     }
                     for (&model, key) in &rule.devices {
-                        ui.label(format!("{} · Slot {}", device_name(model), key.id));
+                        ui.label(trf!("{0} · Slot {1}", device_name(model), key.id));
                     }
                 });
             }
-            if command(ui, "Add game or program").clicked() {
+            if command(ui, tr("Add game or program")).clicked() {
                 pick = Some(None);
             }
         });

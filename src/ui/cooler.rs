@@ -5,12 +5,15 @@ use crate::catalog::hanbo::{Mode, Part, Setting};
 pub(super) fn levels(ui: &mut Ui, x: &mut u8, y: &mut u8) {
     let key = ui.id().with("unified-levels");
     let mut linked = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(true) && x == y;
-    if ui.checkbox(&mut linked, "Global Brightness").changed() && linked {
+    if ui.checkbox(&mut linked, tr("Global Brightness")).changed() && linked {
         *y = *x;
     }
     ui.data_mut(|d| d.insert_temp(key, linked));
     let mut shared = *x;
-    for (i, (n, title)) in [(x, "Pump Cap"), (y, "Fans")].into_iter().enumerate() {
+    for (i, (n, title)) in [(x, tr("Pump Cap")), (y, tr("Fans"))]
+        .into_iter()
+        .enumerate()
+    {
         if i == 1 && linked {
             *n = shared;
             break;
@@ -19,7 +22,7 @@ pub(super) fn levels(ui: &mut Ui, x: &mut u8, y: &mut u8) {
             let memory = ui.id().with("before-off");
             let mut on = *n > 0;
             if ui
-                .checkbox(&mut on, if linked { "Enabled" } else { title })
+                .checkbox(&mut on, if linked { tr("Enabled") } else { title })
                 .changed()
             {
                 *n = if on {
@@ -47,7 +50,10 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
     }
     ui.horizontal_wrapped(|ui| {
         for mode in Mode::ALL {
-            if ui.selectable_label(v.mode == mode, mode.label()).clicked() {
+            if ui
+                .selectable_label(v.mode == mode, tr(mode.label()))
+                .clicked()
+            {
                 *v = if mode == Mode::Advanced {
                     ui.data(|d| d.get_temp::<Setting>(memory))
                         .unwrap_or_else(|| Setting::new(part, mode))
@@ -63,9 +69,9 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
     caption(
         ui,
         if part == Part::Pump {
-            "Coolant temperature"
+            tr("Coolant temperature")
         } else {
-            "CPU temperature · requires UnSynapsed"
+            tr("CPU temperature · requires UnSynapsed")
         },
     );
     let count = part.count();
@@ -149,11 +155,11 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
             );
         }
     }
-    if small(ui, "Reset curve").clicked() {
+    if small(ui, tr("Reset curve")).clicked() {
         *v = Setting::new(part, Mode::Advanced)
     }
     caption(
         ui,
-        "Drag a point vertically to adjust speed. The last point stays at 100%.",
+        tr("Drag a point vertically to adjust speed. The last point stays at 100%."),
     );
 }

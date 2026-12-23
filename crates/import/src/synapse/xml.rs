@@ -3,33 +3,91 @@
 pub(super) mod export;
 mod inputs;
 pub(super) mod movement;
+mod synapse2;
 use super::{MacroNames, checked, mouse};
 use crate::bindings::{Sequence, Step};
+use crate::model::folders::Folders;
 use anyhow::{Context, Result, bail, ensure};
 use movement::Canvas;
 use roxmltree::Node;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 /// XML exports often put a caller and its child in separate files.
 /// Keep GUIDs private until the entire selection has been read.
 pub(super) struct Record {
     pub(super) name: String,
     guid: Option<String>,
+    pub(super) is_folder: bool,
+    parent: Option<String>,
+    store: Option<Arc<Path>>,
     pub(super) delay_mode: u8,
     pub(super) uncertain_keys: bool,
     steps: Vec<Step>,
+}
+
+/// Synapse 3 stores folder records beside the macros. A missing parent is
+/// normal for a single exported file. Never attach it to another account.
+pub(super) fn attach_folders(records: &[Record], folders: &mut Folders) {
+    let mut by_id = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for record in records {
+        if let Some(id) = &record.guid {
+            by_id
+                .entry((record.store.as_deref(), id))
+                .and_modify(|v| *v = None)
+                .or_insert(Some(record));
+        }
+        if !record.is_folder {
+            *counts.entry(&record.name).or_insert(0usize) += 1;
+        }
+    }
+    for record in records
+        .iter()
+        .filter(|r| !r.is_folder && counts[&r.name] == 1)
+    {
+        let mut path = Vec::new();
+        let mut parent = record.parent.as_ref();
+        while let Some(id) = parent {
+            let Some(Some(folder)) = by_id.get(&(record.store.as_deref(), id)) else {
+                break;
+            };
+            // Match the model's depth limit and bound cycles in bad input.
+            if !folder.is_folder || path.len() == 16 || folder.name.len() > 99 {
+                break;
+            }
+            path.push(folder.name.clone());
+            parent = folder.parent.as_ref();
+        }
+        if parent.is_none() && !path.is_empty() {
+            path.reverse();
+            folders.attach(&record.name, &path);
+        }
+    }
 }
 
 pub(super) fn resolve(records: Vec<Record>) -> Result<Vec<Sequence>> {
     let names = MacroNames::new(
         records
             .iter()
-            .map(|r| (r.guid.as_deref(), Some(r.name.as_str()))),
+            .map(|r| (r.guid.as_deref(), (!r.is_folder).then_some(r.name.as_str()))),
     );
+    let stores = records
+        .iter()
+        .filter_map(|r| Some((r.guid.as_deref()?, r.store.as_deref())))
+        .collect::<BTreeMap<_, _>>();
     records
         .iter()
+        .filter(|r| !r.is_folder)
         .map(|record| {
             let mut steps = record.steps.clone();
             for step in &mut steps {
                 if let Step::Macro(id) = step {
+                    ensure!(
+                        stores
+                            .get(id.as_str())
+                            .is_none_or(|s| *s == record.store.as_deref()),
+                        "A nested macro in {} belongs to a different Razer account",
+                        record.name
+                    );
                     *step = names.resolve(id)?;
                 }
             }
@@ -43,11 +101,43 @@ fn decode(bytes: &[u8]) -> Result<Vec<Sequence>> {
     resolve(parse(bytes)?)
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Record>> {
+#[cfg(test)]
+fn parse(bytes: &[u8]) -> Result<Vec<Record>> {
     parse_at(bytes, Canvas::local)
 }
 
+pub(super) fn parse_file(path: &Path, bytes: &[u8]) -> Result<Vec<Record>> {
+    let store = path.parent().filter(|p| {
+        p.file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Macros"))
+            && p.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Emily3"))
+    });
+    parse_with_store(bytes, Canvas::local, store.map(Arc::from), store.is_some())
+}
+
+/// Use the enclosing archive as the reference scope. The archive need not
+/// exist on disk and no path in a ZIP entry is opened.
+pub(super) fn parse_archive(name: &str, bytes: &[u8], synapse3: bool) -> Result<Vec<Record>> {
+    parse_with_store(
+        bytes,
+        Canvas::local,
+        Some(Arc::from(Path::new(name))),
+        synapse3,
+    )
+}
+
 fn parse_at(bytes: &[u8], canvas: impl FnOnce() -> Canvas) -> Result<Vec<Record>> {
+    parse_with_store(bytes, canvas, None, false)
+}
+
+fn parse_with_store(
+    bytes: &[u8],
+    canvas: impl FnOnce() -> Canvas,
+    store: Option<Arc<Path>>,
+    legacy_store: bool,
+) -> Result<Vec<Record>> {
     let canvas = std::cell::LazyCell::new(canvas);
     let utf16;
     let xml = if bytes.starts_with(&[0xff, 0xfe]) {
@@ -74,21 +164,49 @@ fn parse_at(bytes: &[u8], canvas: impl FnOnce() -> Canvas) -> Result<Vec<Record>
         n.has_tag_name("Macro") && !n.parent().is_some_and(|p| p.has_tag_name("MacroEvent"))
     });
     for m in macros {
+        if child(m, "EventList").is_some() || child(m, "MacroName").is_some() {
+            out.push(synapse2::record(m)?);
+            continue;
+        }
         let guid = child(m, "Guid")
             .or_else(|| child(m, "guid"))
             .and_then(|n| n.text())
             .map(|s| s.trim().to_owned());
+        let parent = child(m, "FolderGuid")
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "00000000-0000-0000-0000-000000000000")
+            .map(str::to_owned);
         let version = child(m, "Version").and_then(|v| v.text()).map(str::trim);
         let name = m
             .children()
             .find(|n| n.has_tag_name("Name"))
             .and_then(|v| v.text())
             .context("Missing XML name")?;
-        let list = m
-            .children()
-            .find(|v| v.has_tag_name("MacroEvents"))
-            .context("No MacroEvents")?;
-        let format = inputs::Format::read(m, list, version)?;
+        let list = child(m, "MacroEvents");
+        match child(m, "IsFolder").and_then(|n| n.text()).map(str::trim) {
+            Some("true" | "True" | "1") => {
+                ensure!(
+                    !list.is_some_and(|n| n.children().any(|c| c.is_element())),
+                    "XML folder {name} also contains actions"
+                );
+                out.push(Record {
+                    name: name.to_owned(),
+                    guid,
+                    is_folder: true,
+                    parent,
+                    store: store.clone(),
+                    delay_mode: 0,
+                    uncertain_keys: false,
+                    steps: Vec::new(),
+                });
+                continue;
+            }
+            None | Some("false" | "False" | "0") => (),
+            _ => bail!("Invalid XML folder flag in {name}"),
+        }
+        let list = list.context("No MacroEvents")?;
+        let format = inputs::Format::read(m, list, version, legacy_store)?;
         let tracking = std::cell::LazyCell::new(|| movement::mode(m, list));
         let mut mask = 0;
         let mut media = super::multimedia::Press::default();
@@ -123,19 +241,12 @@ fn parse_at(bytes: &[u8], canvas: impl FnOnce() -> Canvas) -> Result<Vec<Record>
                 } else {
                     let b = tag("MouseButton")?;
                     let id = mouse_id(version, b)?;
-                    match id {
-                        0..=5 => {
-                            for &pressed in format.edges(kind, state)? {
-                                steps.push(if id == 5 {
-                                    Step::DoubleClick(pressed)
-                                } else {
-                                    mouse(&mut mask, id, pressed)?
-                                });
-                            }
+                    if id <= 5 {
+                        for &pressed in format.edges(kind, state)? {
+                            steps.push(mouse_row(&mut mask, id, pressed)?);
                         }
-                        6 | 7 => steps.push(Step::HorizontalWheel(id == 7)),
-                        8 | 9 => steps.push(Step::Wheel(id == 8)),
-                        _ => bail!("Unsupported XML mouse button {b}"),
+                    } else {
+                        steps.push(mouse_row(&mut mask, id, true)?);
                     }
                 }
                 continue;
@@ -229,6 +340,9 @@ fn parse_at(bytes: &[u8], canvas: impl FnOnce() -> Canvas) -> Result<Vec<Record>
         out.push(Record {
             name: name.to_owned(),
             guid,
+            is_folder: false,
+            parent,
+            store: store.clone(),
             uncertain_keys: format.uncertain_keys,
             delay_mode: child(m, "DelaySetting")
                 .and_then(|v| v.text()?.trim().parse::<u8>().ok())
@@ -273,14 +387,28 @@ fn mouse_id(version: Option<&str>, button: &str) -> Result<u8> {
             let n = button.parse::<u8>()?;
             match version {
                 Some("4") => n,
-                Some("3") | None => match n {
-                    45 => 6,
-                    46 => 7,
-                    _ => n.checked_sub(1).context("Invalid legacy mouse button")?,
-                },
+                Some("2" | "3") | None => legacy_button(n)?,
                 _ => bail!("Unsupported XML mouse version"),
             }
         }
+    })
+}
+
+fn legacy_button(n: u8) -> Result<u8> {
+    Ok(match n {
+        45 => 6,
+        46 => 7,
+        _ => n.checked_sub(1).context("Invalid legacy mouse button")?,
+    })
+}
+
+fn mouse_row(mask: &mut u8, id: u8, pressed: bool) -> Result<Step> {
+    Ok(match id {
+        0..=4 => mouse(mask, id, pressed)?,
+        5 => Step::DoubleClick(pressed),
+        6 | 7 => Step::HorizontalWheel(id == 7),
+        8 | 9 => Step::Wheel(id == 8),
+        _ => bail!("Unsupported XML mouse button {id}"),
     })
 }
 
@@ -370,6 +498,72 @@ pub(super) fn virtual_key(v: u16) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_and_archived_synapse_3_disambiguate_an_undelayed_key() -> Result<()> {
+        let xml = "<Macro><Name>Key</Name><Guid>test</Guid><MacroEvents>
+            <MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode></KeyEvent></MacroEvent>
+            <MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode><State>1</State></KeyEvent></MacroEvent>
+            </MacroEvents></Macro>";
+        let store = Path::new("user/Emily3/Macros/key.xml");
+        let export = xml.replace("</Macro>", "<IsFolder>false</IsFolder><FolderGuid>00000000-0000-0000-0000-000000000000</FolderGuid></Macro>");
+        for mut records in [
+            parse_file(store, xml.as_bytes())?,
+            parse_archive("backup.synapse3", xml.as_bytes(), true)?,
+            parse(export.as_bytes())?,
+        ] {
+            let row = records.remove(0);
+            assert_eq!(row.steps, [Step::Down(64), Step::Up(64)]);
+            assert!(!row.uncertain_keys);
+        }
+        let current = export.replace("<Name>", "<Version>4</Version><Name>");
+        let row = parse_file(store, current.as_bytes())?.remove(0);
+        assert_eq!(row.steps, [Step::Down(4), Step::Up(4)]);
+        assert!(!row.uncertain_keys);
+        Ok(())
+    }
+
+    #[test]
+    fn folders_only_attach_to_unambiguous_children_in_the_same_store() -> Result<()> {
+        let folders = b"<Macros>
+            <Macro><Name>One</Name><Guid>a</Guid><IsFolder>true</IsFolder></Macro>
+            <Macro><Name>Two</Name><Guid>b</Guid><MacroEvents/><IsFolder>true</IsFolder><FolderGuid>a</FolderGuid></Macro>
+            </Macros>";
+        let child = b"<Macro><Name>Test</Name><Guid>c</Guid><MacroEvents>
+            <MacroEvent><Type>1</Type><KeyEvent><Makecode>30</Makecode></KeyEvent></MacroEvent>
+            <MacroEvent><Type>1</Type><KeyEvent><Makecode>30</Makecode><State>1</State></KeyEvent></MacroEvent>
+            </MacroEvents><IsFolder>false</IsFolder><FolderGuid>b</FolderGuid></Macro>";
+        for (store, expected) in [("first", true), ("second", false)] {
+            let mut rows = parse_archive("first", folders, true)?;
+            rows.extend(parse_archive(store, child, true)?);
+            let mut layout = Folders::default();
+            attach_folders(&rows, &mut layout);
+            assert_eq!(
+                layout
+                    .contents(&["One".into(), "Two".into()])
+                    .contains("Test"),
+                expected
+            );
+            let result = resolve(rows)?;
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].name, "Test");
+        }
+        for (store, target, expected) in [
+            ("first", "a", false),
+            ("second", "c", false),
+            ("first", "c", true),
+        ] {
+            let mut rows = parse_archive("first", folders, true)?;
+            rows.extend(parse_archive("first", child, true)?);
+            let caller = format!(
+                "<Macro><Name>Parent</Name><MacroEvents><MacroEvent><Type>7</Type>
+                <MacroGroup><Guid>{target}</Guid></MacroGroup></MacroEvent></MacroEvents></Macro>"
+            );
+            rows.extend(parse_archive(store, caller.as_bytes(), true)?);
+            assert_eq!(resolve(rows).is_ok(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn imported_switches_preserve_their_selectors_without_choosing_a_device() -> Result<()> {

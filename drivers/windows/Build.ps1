@@ -3,7 +3,7 @@
 param(
     [string] $SdkRoot = (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10'),
     [string] $WdkRoot = $SdkRoot,
-    [string] $Output = (Join-Path $PSScriptRoot '..\..\..\UnSynapsed-work\controls-x64'),
+    [string] $Output = (Join-Path $PSScriptRoot '..\..\dist\controls-x64'),
     [switch] $PrepareSubmission
 )
 Set-StrictMode -Version Latest

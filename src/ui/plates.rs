@@ -170,7 +170,7 @@ pub(super) fn attached(ui: &Ui, center: Pos2) {
 
 pub(super) fn label(base: u8, count: u8, id: u8) -> String {
     if count == 2 {
-        format!("Mouse Button {id}")
+        crate::i18n::trf!("Mouse Button {0}", id)
     } else {
         (id.saturating_sub(base) + 1).to_string()
     }

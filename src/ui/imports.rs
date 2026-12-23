@@ -2,9 +2,12 @@
 //! Worker cancellation drops the receiver. A read can never save on its own.
 use super::*;
 mod files;
+mod libraries;
 mod review;
+mod selection;
 use crate::{model::recovery::Recovery, synapse};
 use anyhow::{Context as _, Result, anyhow};
+pub(super) use libraries::Libraries;
 pub(super) use review::{Change, Data};
 use std::{
     path::PathBuf,
@@ -143,16 +146,18 @@ impl Dialog {
             Dialog::Confirm(change) => {
                 let unchanged = !change.pending() && change.before == change.after;
                 if unchanged {
-                    heading(ui, "No new changes");
+                    heading(ui, tr("No new changes"));
                     caption(
                         ui,
-                        "Your local library is unchanged. Check the details for skipped items.",
+                        tr("Your local library is unchanged. Check the details for skipped items."),
                     );
                 } else {
-                    heading(ui, "Review import");
+                    heading(ui, tr("Review import"));
                     caption(
                         ui,
-                        "Only your local library will change. Your devices and source files will stay as they are.",
+                        tr(
+                            "Only your local library will change. Your devices and source files will stay as they are.",
+                        ),
                     );
                 }
                 ScrollArea::vertical()
@@ -161,15 +166,16 @@ impl Dialog {
                 ui.separator();
                 return ui
                     .horizontal(|ui| {
-                        if command(ui, if unchanged { "Done" } else { "Cancel" }).clicked() {
+                        if command(ui, if unchanged { tr("Done") } else { tr("Cancel") }).clicked()
+                        {
                             Action::Close
                         } else if change.pending() {
-                            if primary(ui, "Update preview", change.can_refresh()) {
+                            if primary(ui, tr("Update preview"), change.can_refresh()) {
                                 Action::Refresh
                             } else {
                                 Action::Wait
                             }
-                        } else if !unchanged && primary(ui, "Import", true) {
+                        } else if !unchanged && primary(ui, tr("Import"), change.can_save()) {
                             Action::SaveFile
                         } else {
                             Action::Wait
@@ -178,15 +184,15 @@ impl Dialog {
                     .inner;
             }
             Dialog::Written(path) => {
-                heading(ui, "Profiles exported");
+                heading(ui, tr("Profiles exported"));
                 let shown = path.display().to_string();
                 ui.add(Label::new(&shown).wrap());
                 return ui
                     .horizontal(|ui| {
-                        if command(ui, "Copy path").clicked() {
+                        if command(ui, tr("Copy path")).clicked() {
                             ui.ctx().copy_text(shown);
                         }
-                        if command(ui, "Close").clicked() {
+                        if command(ui, tr("Close")).clicked() {
                             Action::Close
                         } else {
                             Action::Wait
@@ -200,14 +206,16 @@ impl Dialog {
                 selected,
                 browser,
             } => {
-                heading(ui, "Import Razer profiles");
+                heading(ui, tr("Import Razer profiles"));
                 let name = product
                     .and_then(|id| crate::catalog::PRODUCTS.get(&id))
-                    .map_or("all supported devices", |p| p.name);
-                ui.label(format!("Import profiles and their referenced macros for {name} into your local library. Your device settings stay unchanged."));
+                    .map_or(tr("all supported devices"), |p| p.name);
+                ui.label(trf!("Import profiles and their referenced macros for {0} into your local library. Your device settings stay unchanged.", name));
                 caption(
                     ui,
-                    "Drop the copied Synapse 4 database folder containing CURRENT, or paste its path.",
+                    tr(
+                        "Drop the copied Synapse 4 database folder containing CURRENT, or paste its path.",
+                    ),
                 );
                 let dropped = ui.ctx().input(|i| match i.raw.dropped_files.as_slice() {
                     [one] => Some(one.path().to_string_lossy().into_owned()),
@@ -218,19 +226,22 @@ impl Dialog {
                     browser.close();
                     *path = folder;
                 }
-                if browser.path_row(ui, path, file_browser::Kind::Folder, "Database folder")
+                if browser.path_row(ui, path, file_browser::Kind::Folder, tr("Database folder"))
                     || changed
                 {
                     *selected = database_folder(path);
                 }
                 if !path.is_empty() && selected.is_none() {
-                    caption(ui, "Use the full path to the folder that contains CURRENT.");
+                    caption(
+                        ui,
+                        tr("Use the full path to the folder that contains CURRENT."),
+                    );
                 }
                 return ui
                     .horizontal(|ui| {
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, tr("Cancel")).clicked() {
                             Action::Close
-                        } else if primary(ui, "Import", selected.is_some())
+                        } else if primary(ui, tr("Import"), selected.is_some())
                             && let Some(dir) = selected
                         {
                             Action::Import(dir.clone())
@@ -244,27 +255,27 @@ impl Dialog {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(match phase {
-                        Phase::Writing => "Saving…",
-                        Phase::Reading => "Checking profiles and macros…",
+                        Phase::Writing => tr("Saving…"),
+                        Phase::Reading => tr("Checking profiles and macros…"),
                     });
                 });
-                if *phase == Phase::Reading && command(ui, "Cancel").clicked() {
+                if *phase == Phase::Reading && command(ui, tr("Cancel")).clicked() {
                     return Action::Close;
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(80));
             }
             Dialog::Review(_, report) => {
-                heading(ui, "Review library recovery");
-                ui.label("Restore will back up the complete original file beside your library, then replace the library with the readable entries. Your devices will stay unchanged.");
+                heading(ui, tr("Review library recovery"));
+                ui.label(tr("Restore will back up the complete original file beside your library, then replace the library with the readable entries. Your devices will stay unchanged."));
                 ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.45)
-                    .show(ui, |ui| ui.label(report.as_str()));
+                    .show(ui, |ui| ui.label(notice(report)));
                 ui.separator();
                 return ui
                     .horizontal(|ui| {
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, tr("Cancel")).clicked() {
                             Action::Close
-                        } else if primary(ui, "Back up and restore", true) {
+                        } else if primary(ui, tr("Back up and restore"), true) {
                             Action::Restore
                         } else {
                             Action::Wait
@@ -276,8 +287,8 @@ impl Dialog {
                 heading(ui, crate::APP_NAME);
                 ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.5)
-                    .show(ui, |ui| ui.label(message.as_str()));
-                if command(ui, "Close").clicked() {
+                    .show(ui, |ui| ui.label(notice(message)));
+                if command(ui, tr("Close")).clicked() {
                     return Action::Close;
                 }
             }
@@ -357,7 +368,7 @@ impl App {
                     backup.display()
                 )))
             }
-            Transfer::Accepted(change) => {
+            Transfer::Accepted(mut change) => {
                 if self.load_error.is_some()
                     || self.library != change.before
                     || route(self.pid).model.key != change.model.key
@@ -368,6 +379,11 @@ impl App {
                     ));
                 }
                 Some(start(Phase::Writing, move || {
+                    change.apply_selection()?;
+                    change
+                        .after
+                        .folders
+                        .record_new(&change.before, &change.after.macros);
                     change.after.save(change.model, &change.before)?;
                     Ok(Transfer::Saved(change))
                 }))
@@ -402,14 +418,14 @@ impl App {
             {
                 let ask = Modal::new(Id::new("library-error")).show(ctx, |ui| {
                     ui.set_width(468.);
-                    heading(ui, "Local library unavailable");
-                    ui.label(error);
-                    caption(ui, "Review recoverable profiles and macros before making changes. You can return here from Profiles.");
+                    heading(ui, tr("Local library unavailable"));
+                    ui.label(notice(error));
+                    caption(ui, tr("Review recoverable profiles and macros before making changes. You can return here from Profiles."));
                     ui.horizontal(|ui| {
-                        if command(ui, "Keep library read-only").clicked() {
+                        if command(ui, tr("Keep library read-only")).clicked() {
                             self.imports.deferred = true;
                         }
-                        primary(ui, "Review recovery", true)
+                        primary(ui, tr("Review recovery"), true)
                     })
                     .inner
                 });

@@ -3,6 +3,11 @@
 use super::*;
 use crate::product::{Assignment, Preference, Profiles};
 
+pub(in crate::ui) fn title(combo: &Combined) -> String {
+    let (chord, mouse) = combo.labels();
+    format!("{chord} + {}", notice(mouse))
+}
+
 impl App {
     pub(super) fn start_combination(&mut self, trigger: Chord, c: Combined) {
         self.shortcuts.cancel_playback();
@@ -112,7 +117,7 @@ impl App {
         }
         let mut enabled = old.is_some();
         if ui
-            .checkbox(&mut enabled, "Combine with mouse function")
+            .checkbox(&mut enabled, tr("Combine with mouse function"))
             .changed()
             && !enabled
         {
@@ -131,14 +136,14 @@ impl App {
                 label(MICE, mouse.value)
             };
             ComboBox::from_id_salt("mouse-command")
-                .selected_text(title)
+                .selected_text(tr(title))
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for &(value, name) in MICE {
                         if ui
                             .selectable_label(
                                 mouse.kind != ActionKind::DoubleClick && mouse.value == value,
-                                name,
+                                tr(name),
                             )
                             .clicked()
                         {
@@ -149,7 +154,7 @@ impl App {
                         }
                     }
                     if ui
-                        .selectable_label(mouse.kind == ActionKind::DoubleClick, "Double click")
+                        .selectable_label(mouse.kind == ActionKind::DoubleClick, tr("Double click"))
                         .clicked()
                     {
                         mouse = Binding::new(ActionKind::DoubleClick);
@@ -157,7 +162,7 @@ impl App {
                 });
             if matches!(mouse.value, 9 | 10 | 104 | 105) && mouse.kind != ActionKind::DoubleClick {
                 let mut repeat = mouse.kind == ActionKind::TurboMouse;
-                if ui.checkbox(&mut repeat, "Repeat while held").changed() {
+                if ui.checkbox(&mut repeat, tr("Repeat while held")).changed() {
                     mouse.kind = if repeat {
                         ActionKind::TurboMouse
                     } else {
@@ -173,7 +178,9 @@ impl App {
         };
         caption(
             ui,
-            "UnSynapsed must be running. The keyboard command starts 30 ms before the mouse action.",
+            tr(
+                "UnSynapsed must be running. The keyboard command starts 30 ms before the mouse action.",
+            ),
         );
         if old.as_ref() == Some(&c) {
             return original;

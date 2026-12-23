@@ -222,7 +222,7 @@ impl App {
         let mut back = false;
         let m = Modal::new(Id::new("saved-macro-copies")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 530.));
-            heading(ui, "Onboard macro copies");
+            heading(ui, tr("Onboard macro copies"));
             if let Some(review) = &d.preview {
                 let p = &PRODUCTS[&review.source.pid];
                 ui.label(p.name);
@@ -233,32 +233,32 @@ impl App {
                 let unchanged =
                     self.hardware.connected.contains(&p.pid) && memory::named_source(&self.library, p, &review.source.name).as_ref() == Some(&review.source);
                 if !unchanged {
-                    ui.label("The device or profile changed. Review it again.");
+                    ui.label(tr("The device or profile changed. Review it again."));
                 }
                 let blocked = self.hardware.lighting_disabled && review.settings.has_lighting();
                 if blocked {
-                    caption(ui, "This update includes lighting. Enable Manage device lighting in Settings to save it to the device.");
+                    caption(ui, tr("This update includes lighting. Enable Manage device lighting in Settings to save it to the device."));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    back = command(ui, "Back").clicked();
-                    store = primary(ui, if upload { "Upload macros and save to device" } else { "Save to device" }, unchanged && !blocked);
+                    back = command(ui, tr("Back")).clicked();
+                    store = primary(ui, if upload { tr("Upload macros and save to device") } else { tr("Save to device") }, unchanged && !blocked);
                 });
                 return;
             }
-            ui.label(format!("Saved “{}” locally. These profiles still have separate onboard copies.", d.saved));
+            ui.label(trf!("Saved “{0}” locally. These profiles still have separate onboard copies.", d.saved));
             caption(
                 ui,
-                "Review each profile before replacing its settings and assignments. Keeping the local edit leaves the device unchanged.",
+                tr("Review each profile before replacing its settings and assignments. Keeping the local edit leaves the device unchanged."),
             );
             ScrollArea::vertical().max_height((ctx.content_rect().height() - 255.).max(100.)).show(ui, |ui| {
                 for (i, c) in d.copies.iter().enumerate() {
                     ui.separator();
                     ui.push_id(i, |ui| {
-                        ui.strong(format!("{} · {} · Slot {}", games::device_name(c.model), c.name, c.slot));
+                        ui.strong(trf!("{0} · {1} · Slot {2}", games::device_name(c.model), c.name, c.slot));
                         if let Some(id) = c.map {
-                            ui.label(format!("Keymap {id}"));
+                            ui.label(trf!("Keymap {0}", id));
                             if self.library.products.get(&c.model).is_none_or(|s| s.onboard.get(&c.slot) != Some(&c.name)) {
-                                caption(ui, "Switch to this keymap in Onboard profiles before updating its assignments.");
+                                caption(ui, tr("Switch to this keymap in Onboard profiles before updating its assignments."));
                                 return;
                             }
                         }
@@ -268,7 +268,7 @@ impl App {
                             return;
                         }
                         if c.model == WIRED && self.hardware.lighting_disabled {
-                            caption(ui, "This update includes lighting. Enable Manage device lighting in Settings to save it to the mouse.");
+                            caption(ui, tr("This update includes lighting. Enable Manage device lighting in Settings to save it to the mouse."));
                             return;
                         }
                         let pid = if c.model == WIRED {
@@ -279,17 +279,17 @@ impl App {
                                 .filter(|p| self.hardware.connected.contains(p) && storage::spec(*p).is_some())
                         };
                         if let Some(pid) = pid {
-                            if command(ui, "Review update").clicked() {
+                            if command(ui, tr("Review update")).clicked() {
                                 open = Some((i, pid));
                             }
                         } else {
-                            caption(ui, "Connect the device to review this copy.");
+                            caption(ui, tr("Connect the device to review this copy."));
                         }
                     });
                 }
             });
             ui.separator();
-            close = command(ui, "Keep local only").clicked();
+            close = command(ui, tr("Keep local only")).clicked();
         });
         if close || m.should_close() {
             return;

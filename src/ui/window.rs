@@ -113,7 +113,7 @@ impl App {
     pub(super) fn close_window(&mut self, ctx: &Context) {
         // Queued edits are committed by the visible editor. Wait for it to
         // drain the queue before giving up the native surface.
-        if self.writes.in_progress() {
+        if self.edits_pending() {
             self.close_after_edits = true;
             ctx.request_repaint();
             return;
@@ -134,7 +134,7 @@ impl App {
         if crate::tray::releasing_window(ctx) {
             return;
         }
-        if self.writes.in_progress() {
+        if self.edits_pending() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.close_window(ctx);
         } else if self.hide_to_tray() {
@@ -159,13 +159,41 @@ impl App {
     }
 
     pub(super) fn poll_tray(&mut self, ctx: &Context) {
-        if self.tray.as_ref().is_some_and(crate::tray::Tray::take_exit) {
+        let exit = self.tray.as_ref().is_some_and(crate::tray::Tray::take_exit);
+        let native_exit =
+            (exit || self.exit_after_io) && ctx.input(|i| i.viewport().close_requested());
+        if !native_exit {
+            self.guard_window_close(ctx);
+        }
+        self.advance_exit(ctx, exit);
+        // On Windows the tray uses WM_CLOSE to wake a hidden window. A
+        // draft or a queued write must still be able to veto the close.
+        if native_exit && !self.closing {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+    }
+
+    fn advance_exit(&mut self, ctx: &Context, exit: bool) {
+        if exit {
             self.exit_after_io = true;
+            // A receiver scan can otherwise wait for a choice until timeout.
+            // Let confirmed requests finish their hardware verification.
+            if self.pair.scanning() {
+                let _ = self.worker.submit(Job::StopPairing);
+            }
+            // These queues are drained by the visible editor. Normal worker
+            // completions, including a device read, progress while hidden.
+            #[cfg(windows)]
+            if (self.writing_import() || self.studio_writing() || self.writes.in_progress())
+                && let Some(tray) = &self.tray
+            {
+                tray.show();
+            }
         }
         if self.close_after_edits {
             if self.exit_after_io || self.desk.message.is_some() || self.confirmation.is_some() {
                 self.close_after_edits = false;
-            } else if !self.writes.in_progress() && self.pending.is_none() {
+            } else if !self.edits_pending() && self.pending.is_none() {
                 self.close_after_edits = false;
                 self.close_window(ctx);
             } else {
@@ -178,7 +206,7 @@ impl App {
         if self.writing_import()
             || self.wifi.busy()
             || self.studio_writing()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.pending.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -187,6 +215,14 @@ impl App {
         self.exit_after_io = false;
         self.updates.cancel();
         self.request_exit(ctx);
+        #[cfg(windows)]
+        if !self.closing
+            && !self.exit_after_io
+            && let Some(tray) = &self.tray
+        {
+            // Finishing a recording can itself create an unsaved draft.
+            tray.show();
+        }
     }
 
     pub(super) fn request_exit(&mut self, ctx: &Context) {
@@ -197,7 +233,7 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if self.studio_writing() || self.writes.in_progress() || self.pending.is_some() {
+        if self.studio_writing() || self.edits_pending() || self.pending.is_some() {
             self.exit_after_io = true;
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
@@ -226,6 +262,9 @@ impl App {
             return;
         }
         self.closing = true;
+        // Remove the icon before joining workers that restore live settings.
+        #[cfg(windows)]
+        self.tray.take();
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 }
@@ -284,7 +323,13 @@ mod tests {
             app.desk.changes.note(&app.action, None, true, true);
             if tray {
                 app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
-                let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+                let output = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+                if cfg!(windows) {
+                    assert!(
+                        output.viewport_commands[&ViewportId::ROOT]
+                            .contains(&ViewportCommand::Visible(true))
+                    );
+                }
             } else {
                 let out = ctx.run_logic(&close_event(), |ctx| app.guard_window_close(ctx));
                 assert!(
@@ -296,6 +341,56 @@ mod tests {
             assert!(app.desk.changes.asking());
             assert!(app.assignment_pending());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn posted_close_cannot_be_stolen_by_a_refresh_or_bypass_a_draft() {
+        for dirty in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let tray = crate::tray::Tray::mock(&ctx, true, false);
+            tray.mock_posted_exit();
+            app.tray = Some(tray);
+            if dirty {
+                app.seq.steps.push(Step::Delay(100));
+            }
+            let early = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+            assert!(early.viewport_commands.is_empty());
+            assert!(!app.closing && !app.exit_after_io);
+            let out = ctx.run_logic(&close_event(), |ctx| app.poll_tray(ctx));
+            let cmds = &out.viewport_commands[&ViewportId::ROOT];
+            assert!(!cmds.contains(&ViewportCommand::Visible(false)));
+            assert_eq!(cmds.contains(&ViewportCommand::Visible(true)), dirty);
+            assert_eq!(cmds.contains(&ViewportCommand::CancelClose), dirty);
+            assert_eq!(app.closing, !dirty);
+            assert_eq!(app.tray.is_some(), dirty);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_hidden_exit_waits_for_accepted_work_without_restoring_the_window() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let tray = crate::tray::Tray::mock(&ctx, true, false);
+        tray.mock_posted_exit();
+        app.tray = Some(tray);
+        // Issue a harmless request. The completion is only consumed by replies().
+        app.pending = Some(app.worker.submit(Job::StopPairing).unwrap());
+        let output = ctx.run_logic(&close_event(), |ctx| app.poll_tray(ctx));
+        assert_eq!(
+            output.viewport_commands[&ViewportId::ROOT],
+            [ViewportCommand::CancelClose]
+        );
+        assert!(app.exit_after_io && !app.closing);
+        app.pending = None;
+        let output = ctx.run_logic(&RawInput::default(), |ctx| app.tick(ctx));
+        assert_eq!(
+            output.viewport_commands[&ViewportId::ROOT],
+            [ViewportCommand::Close]
+        );
+        assert!(app.closing && app.tray.is_none());
     }
 
     #[test]
@@ -375,7 +470,13 @@ mod tests {
             ]
         );
         app.tray = Some(Tray::mock(&ctx, true, true));
-        let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+        let output = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+        if cfg!(windows) {
+            assert!(
+                output.viewport_commands[&ViewportId::ROOT]
+                    .contains(&ViewportCommand::Visible(true))
+            );
+        }
         assert!(!app.closing && app.dirty());
         app.seq.steps.clear();
         app.tray = Some(Tray::mock(&ctx, true, true));

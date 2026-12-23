@@ -61,9 +61,9 @@ impl Viewer {
             .show(ui.ctx(), |ui| {
                 ui.set_width((screen.x - 96.).clamp(280., 942.));
                 ui.horizontal_wrapped(|ui| {
-                    heading(ui, "Display calibration report");
+                    heading(ui, tr("Display calibration report"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = command(ui, "Close").clicked()
+                        close = command(ui, tr("Close")).clicked()
                     });
                 });
                 ui.separator();
@@ -78,15 +78,24 @@ impl Viewer {
     fn choose(&mut self, ui: &mut Ui) -> bool {
         let selecting = self.files.kind().is_some();
         if !self.message.is_empty() {
-            ui.label(&self.message);
+            ui.label(notice(&self.message));
         }
         ui.horizontal_wrapped(|ui| {
-            if command(ui, if selecting { "Cancel" } else { "Browse CSV…" }).clicked() {
+            if command(
+                ui,
+                if selecting {
+                    tr("Cancel")
+                } else {
+                    tr("Browse CSV…")
+                },
+            )
+            .clicked()
+            {
                 self.files
                     .toggle(Kind::Report, self.report.as_ref().map(|r| r.file.as_path()));
             }
             if let Some(path) = self.report.as_ref().map(|r| r.file.clone()) {
-                if command(ui, "Reload").clicked() {
+                if command(ui, tr("Reload")).clicked() {
                     self.read(&path);
                 }
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -109,19 +118,23 @@ impl Viewer {
         ui.horizontal_wrapped(|ui| {
             caption(
                 ui,
-                format!("{} rows · {} columns", report.records.len(), report.columns),
+                trf!(
+                    "{0} rows · {1} columns",
+                    report.records.len(),
+                    report.columns
+                ),
             );
-            ui.label("Plot column");
+            ui.label(tr("Plot column"));
             let prev = self.column;
             ComboBox::from_id_salt("report-plot-column")
                 .selected_text(if prev == 0 {
-                    "None".into()
+                    tr("None").to_owned()
                 } else {
                     prev.to_string()
                 })
                 .width(96.)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.column, 0, "None");
+                    ui.selectable_value(&mut self.column, 0, tr("None"));
                     for col in 1..=report.columns {
                         ui.selectable_value(&mut self.column, col, col.to_string());
                     }
@@ -150,7 +163,9 @@ impl Viewer {
         }
         caption(
             ui,
-            "Select a cell to plot the numeric values in its column. Measurements and labels come directly from the file.",
+            tr(
+                "Select a cell to plot the numeric values in its column. Measurements and labels come directly from the file.",
+            ),
         );
     }
 }
@@ -217,7 +232,7 @@ fn grid(
 
 fn plot(ui: &mut Ui, points: &[(usize, f64)], row: &mut Option<usize>) {
     if points.is_empty() {
-        caption(ui, "No numeric values in this column.");
+        caption(ui, tr("No numeric values in this column."));
         return;
     }
     let min = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
@@ -265,11 +280,19 @@ fn plot(ui: &mut Ui, points: &[(usize, f64)], row: &mut Option<usize>) {
             *row = Some(p.0);
         }
     }
-    let detail = active.map_or_else(String::new, |p| format!(" · Row {}  {:.5}", p.0 + 1, p.1));
+    let detail = active.map_or_else(String::new, |p| {
+        format!(
+            " · {}",
+            trf!("Row {0}  {1}", p.0 + 1, format_args!("{:.5}", p.1))
+        )
+    });
     ui.add(
-        Label::new(format!(
-            "{} samples · Min {min:.4} · Max {max:.4}{detail}",
-            points.len()
+        Label::new(trf!(
+            "{0} samples · Min {1} · Max {2}{3}",
+            points.len(),
+            format_args!("{min:.4}"),
+            format_args!("{max:.4}"),
+            detail
         ))
         .truncate(),
     );
@@ -277,11 +300,11 @@ fn plot(ui: &mut Ui, points: &[(usize, f64)], row: &mut Option<usize>) {
 
 impl App {
     pub(super) fn report_card(&mut self, ui: &mut Ui) {
-        heading(ui, report::TITLE);
+        heading(ui, tr(report::TITLE));
         ui.add_space(14.);
-        ui.label("View the factory measurements for your laptop display.");
+        ui.label(tr("View the factory measurements for your laptop display."));
         ui.add_space(10.);
-        if primary(ui, "View Calibration Report", true) {
+        if primary(ui, tr("View Calibration Report"), true) {
             self.product.report = Some(Box::new(Viewer::open()));
         }
         if self

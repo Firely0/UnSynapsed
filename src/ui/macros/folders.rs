@@ -57,10 +57,10 @@ pub(super) enum Sort {
 impl Sort {
     fn label(self) -> &'static str {
         match self {
-            Self::Asc => "Alphabetical (A to Z)",
-            Self::Desc => "Alphabetical (Z to A)",
-            Self::Latest => "Latest",
-            Self::Oldest => "Oldest",
+            Self::Asc => tr("Alphabetical (A to Z)"),
+            Self::Desc => tr("Alphabetical (Z to A)"),
+            Self::Latest => tr("Latest"),
+            Self::Oldest => tr("Oldest"),
         }
     }
 }
@@ -159,14 +159,14 @@ fn move_menu(ui: &mut Ui, f: &Folders, item: &Item, choose: &mut Option<Choice>)
     if f.paths.is_empty() {
         return;
     }
-    ui.menu_button("Move to", |ui| {
+    ui.menu_button(tr("Move to"), |ui| {
         ScrollArea::vertical().max_height(236.).show(ui, |ui| {
             for dest in std::iter::once(&vec![]).chain(&f.paths) {
                 if !item.can_move(dest, f) {
                     continue;
                 }
                 let name = if dest.is_empty() {
-                    "My Macros".into()
+                    tr("My Macros").into()
                 } else {
                     dest.join("  /  ")
                 };
@@ -247,30 +247,27 @@ impl App {
         let result = Modal::new(Id::new("macro-folder")).show(ctx, |ui| {
             ui.set_width(350.);
             let title = match dialog {
-                Dialog::New(..) => "Add folder",
-                Dialog::Rename(..) => "Rename folder",
-                Dialog::Remove(..) => "Remove folder",
+                Dialog::New(..) => tr("Add folder"),
+                Dialog::Rename(..) => tr("Rename folder"),
+                Dialog::Remove(..) => tr("Remove folder"),
             };
             heading(ui, title);
             let mut accept = false;
             match &mut dialog {
                 Dialog::New(_, n) | Dialog::Rename(_, n) => {
-                    let r = ui.add(TextEdit::singleline(n).desired_width(344.).hint_text("Folder name"));
+                    let r = ui.add(TextEdit::singleline(n).desired_width(344.).hint_text(tr("Folder name")));
                     r.request_focus();
                     accept = ui.input(|i| i.key_pressed(Key::Enter));
                 }
                 Dialog::Remove(path, contents) => {
-                    ui.label(format!("Remove “{}”?", path.join(" / ")));
+                    ui.label(trf!("Remove “{0}”?", path.join(" / ")));
                     let names = self.library.folders.contents(path);
                     if !names.is_empty() || self.library.folders.paths.iter().any(|p| p.len() > path.len() && p.starts_with(path)) {
-                        ui.checkbox(contents, "Also delete all macros and subfolders");
+                        ui.checkbox(contents, tr("Also delete all macros and subfolders"));
                         if *contents {
                             caption(
                                 ui,
-                                format!(
-                                    "{} local macros will be deleted. This cannot be undone. Onboard copies stay on the device.",
-                                    names.len()
-                                ),
+                                trf!("{0} local macros will be deleted. This cannot be undone. Onboard copies stay on the device.", names.len()),
                             );
                             ScrollArea::vertical().max_height(148.).show(ui, |ui| {
                                 for n in &names {
@@ -278,7 +275,7 @@ impl App {
                                 }
                             });
                         } else {
-                            caption(ui, "Keep all contents and move them up one level.");
+                            caption(ui, tr("Keep all contents and move them up one level."));
                         }
                     }
                 }
@@ -286,15 +283,15 @@ impl App {
             let mut f = self.library.folders.clone();
             let check = dialog.apply(&mut f);
             if let Err(e) = &check {
-                caption(ui, e.to_string());
+                caption(ui, notice(e.to_string()));
             }
             let button = match dialog {
-                Dialog::Remove(_, true) => "Delete folder and contents",
-                Dialog::Remove(_, false) => "Remove",
-                _ => "Save",
+                Dialog::Remove(_, true) => tr("Delete folder and contents"),
+                Dialog::Remove(_, false) => tr("Remove"),
+                _ => tr("Save"),
             };
             ui.horizontal_wrapped(|ui| {
-                done = command(ui, "Cancel").clicked();
+                done = command(ui, tr("Cancel")).clicked();
                 if (primary(ui, button, check.is_ok()) || accept) && check.is_ok() {
                     saved = Some(f);
                 }
@@ -354,18 +351,18 @@ impl App {
                         r.dnd_set_drag_payload(item.clone());
                         self.drop_folder(&r, &p, choice, ui);
                         r.context_menu(|ui| {
-                            if ui.button("New Macro").clicked() {
+                            if ui.button(tr("New Macro")).clicked() {
                                 *choice = Some(Choice::Action(Intent::InFolder(p.clone())));
                             }
-                            if ui.button("Add folder").clicked() {
+                            if ui.button(tr("Add folder")).clicked() {
                                 *choice = Some(Choice::Edit(Dialog::New(p.clone(), String::new())));
                             }
-                            if ui.button("Rename").clicked() {
+                            if ui.button(tr("Rename")).clicked() {
                                 *choice =
                                     Some(Choice::Edit(Dialog::Rename(p.clone(), name.clone())));
                             }
                             move_menu(ui, &self.library.folders, &item, choice);
-                            if ui.button("Remove folder").clicked() {
+                            if ui.button(tr("Remove folder")).clicked() {
                                 *choice = Some(Choice::Edit(Dialog::Remove(p.clone(), false)));
                             }
                         });
@@ -395,9 +392,9 @@ impl App {
                     }
                     r.context_menu(|ui| {
                         for (label, op) in [
-                            ("Duplicate", LibraryAction::Duplicate),
-                            ("Rename", LibraryAction::Rename),
-                            ("Delete", LibraryAction::Remove),
+                            (tr("Duplicate"), LibraryAction::Duplicate),
+                            (tr("Rename"), LibraryAction::Rename),
+                            (tr("Delete"), LibraryAction::Remove),
                         ] {
                             if ui.button(label).clicked() {
                                 *choice = Some(Choice::Action(Intent::Library(i, op)));
@@ -413,12 +410,12 @@ impl App {
         ui.set_width(290.);
         ui.add(
             TextEdit::singleline(&mut self.editor.search)
-                .hint_text("Search macros")
+                .hint_text(tr("Search macros"))
                 .desired_width(286.),
         );
         let q = self.editor.search.to_lowercase();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("SORT BY").color(SOFT));
+            ui.label(RichText::new(tr("SORT BY")).color(SOFT));
             let org = &mut self.editor.organization;
             let sort = &mut self.editor.record.sort;
             let b = ui.add(
@@ -448,9 +445,9 @@ impl App {
         let tree = Tree::build(&self.library, &q);
         let mut choice = None;
         ui.horizontal(|ui| {
-            let root = ui.add(Button::selectable(false, "My Macros").min_size(vec2(158., 25.)));
+            let root = ui.add(Button::selectable(false, tr("My Macros")).min_size(vec2(158., 25.)));
             self.drop_folder(&root, &vec![], &mut choice, ui);
-            if ui.button("+ Folder").clicked() {
+            if ui.button(tr("+ Folder")).clicked() {
                 choice = Some(Choice::Edit(Dialog::New(vec![], String::new())));
             }
         });
@@ -458,15 +455,15 @@ impl App {
             caption(
                 ui,
                 if q.is_empty() {
-                    "No saved macros"
+                    tr("No saved macros")
                 } else {
-                    "No matches"
+                    tr("No matches")
                 },
             );
         }
         self.folder_tree(ui, &tree, &vec![], &mut choice);
         ui.separator();
-        if ui.button("Import or export…").clicked() {
+        if ui.button(tr("Import or export…")).clicked() {
             self.open_files();
             ui.close();
         }

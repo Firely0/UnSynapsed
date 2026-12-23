@@ -259,6 +259,8 @@ pub(crate) fn validate_reports(receiver: u16, mask: u8) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub(crate) const NOTIFICATIONS: i32 = 1;
+#[cfg(not(target_os = "macos"))]
 struct Listener(Vec<hidapi::HidDevice>);
 
 #[cfg(not(target_os = "macos"))]
@@ -269,7 +271,9 @@ impl Listener {
             .device_list()
             .filter(|d| crate::catalog::units::hid(d))
             .filter(|d| {
-                d.vendor_id() == 0x1532 && d.product_id() == receiver && d.interface_number() == 1
+                d.vendor_id() == 0x1532
+                    && d.product_id() == receiver
+                    && d.interface_number() == NOTIFICATIONS
             });
         // Windows splits interface 1 into top-level collections. On 00f1
         // only Col06 and Col08 carry reports 5 and 9. On Linux hidraw

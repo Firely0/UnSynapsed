@@ -4,6 +4,8 @@ A model describes the mouse. A route describes a USB connection to it. A wireles
 
 ## Shared device controls
 
+Four models also have a proposed [device file](device-files.md). Tests fail if it differs from the tables, so change both.
+
 The [device catalog](../devices/catalog.tsv) separates identification from commands. One tab-separated row describes a connection ID. The [catalog loader](../crates/engine/src/catalog.rs) validates that table at startup. Rebuild after editing the source table. Modifying a table beside the executable cannot add a command.
 
 The Razer [dashboard device index](https://apps.razer.com/synapse/dashboard/AvailableDevices.json) supplies model and variant IDs. Product names and families come from each available public middleware manifest, such as the [Naga V2 Pro manifest](https://apps.razer.com/synapse/products/167/mw/manifest.json). Public [lighting metadata](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_167_0.json) identifies the control interface and protocol family when available. The entry for 02A8 has no confirmed product name. The shared IDs 0904, 0A21 and 0A65 have separate identification-only rows. See the [catalog audit](catalog-audit.md) for conflicting metadata and coverage limits.

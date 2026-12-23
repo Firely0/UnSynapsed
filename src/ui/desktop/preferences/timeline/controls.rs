@@ -77,14 +77,15 @@ impl Editor {
         let mut action = None;
         let mut save = false;
         ui.horizontal_wrapped(|ui| {
-            overline(ui, "STUDIO");
+            overline(ui, tr("STUDIO"));
+            let width = (text_width(ui, tr("New timeline"), 14.) + 44.).max(175.);
             ComboBox::from_id_salt("scene-list")
-                .width(175.)
+                .width(width)
                 .truncate()
-                .selected_text(self.loaded.as_deref().unwrap_or("New timeline"))
+                .selected_text(self.loaded.as_deref().unwrap_or(tr("New timeline")))
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(self.loaded.is_none(), "New timeline")
+                        .selectable_label(self.loaded.is_none(), tr("New timeline"))
                         .clicked()
                     {
                         action = Some(Intent::New(None));
@@ -99,26 +100,27 @@ impl Editor {
                         }
                     }
                 });
-            let field = title_field(ui, &mut self.name, "Timeline name", 175.);
+            let width = (text_width(ui, tr("Timeline name"), 14.) + 16.).max(175.);
+            let field = title_field(ui, &mut self.name, "Timeline name", width);
             let can_save = self.changed(p) && self.validate(p).is_ok();
-            save = primary(ui, "Save", can_save)
+            save = primary(ui, tr("Save"), can_save)
                 || can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if small(ui, "+ New").clicked() {
+            if small(ui, tr("+ New")).clicked() {
                 action = Some(Intent::New(None));
             }
             if ui
-                .add_enabled(self.loaded.is_some(), Button::new("Save as copy"))
+                .add_enabled(self.loaded.is_some(), Button::new(tr("Save as copy")))
                 .clicked()
             {
-                self.name = p.unique_scene(&format!(
-                    "{} copy",
+                self.name = p.unique_scene(&trf!(
+                    "{0} copy",
                     self.name.trim().chars().take(37).collect::<String>()
                 ));
                 self.loaded = None;
                 save = self.validate(p).is_ok();
             }
             if let Some(name) = &self.loaded
-                && small(ui, "Remove").clicked()
+                && small(ui, tr("Remove")).clicked()
             {
                 action = Some(Intent::Delete(name.clone()));
             }
@@ -220,25 +222,23 @@ impl App {
             let m = Modal::new(Id::new("studio-change")).show(ctx, |ui| {
                 ui.set_width(420.);
                 if let Intent::Delete(name) = &action {
-                    heading(ui, "Remove timeline");
-                    ui.label(format!(
-                        "Remove “{name}” and its game and shortcut links? Unsaved edits to this timeline will be discarded."
-                    ));
+                    heading(ui, tr("Remove timeline"));
+                    ui.label(trf!("Remove “{0}” and its game and shortcut links? Unsaved edits to this timeline will be discarded.", name));
                     ui.horizontal(|ui| {
-                        proceed = primary(ui, "Remove", true);
-                        cancel = command(ui, "Cancel").clicked();
+                        proceed = primary(ui, tr("Remove"), true);
+                        cancel = command(ui, tr("Cancel")).clicked();
                     });
                 } else {
-                    heading(ui, "Save lighting changes?");
-                    ui.label("The current Studio timeline has unsaved changes.");
+                    heading(ui, tr("Save lighting changes?"));
+                    ui.label(tr("The current Studio timeline has unsaved changes."));
                     let valid = state.validate(&self.desk.prefs.data);
                     if let Err(e) = &valid {
-                        caption(ui, e.to_string());
+                        caption(ui, notice(e.to_string()));
                     }
                     ui.horizontal(|ui| {
-                        save = primary(ui, "Save", valid.is_ok());
-                        proceed = command(ui, "Discard changes").clicked();
-                        cancel = command(ui, "Cancel").clicked();
+                        save = primary(ui, tr("Save"), valid.is_ok());
+                        proceed = command(ui, tr("Discard changes")).clicked();
+                        cancel = command(ui, tr("Cancel")).clicked();
                     });
                 }
             });
@@ -271,9 +271,9 @@ impl App {
                 && let Err(error) = state.validate(&prefs.data)
             {
                 if state.name.trim().is_empty() {
-                    caption(ui, error.to_string());
+                    caption(ui, notice(error.to_string()));
                 } else {
-                    ui.colored_label(Color32::LIGHT_RED, error.to_string());
+                    ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
                 }
             }
         });
@@ -287,7 +287,7 @@ impl App {
         let state = &self.desk.prefs.studio;
         if state.draft.validate().is_ok() {
             let name = if state.name.is_empty() {
-                "Timeline".to_owned()
+                tr("Timeline").to_owned()
             } else {
                 state.name.clone()
             };

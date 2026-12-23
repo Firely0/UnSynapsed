@@ -53,7 +53,12 @@ impl Editor {
         }
     }
     fn header(&mut self, ui: &mut Ui, max: u8) {
-        let names = ["↓  Upper", "↓  Lower", "↑  Lower", "↑  Upper"];
+        let names = [
+            tr("↓  Upper"),
+            tr("↓  Lower"),
+            tr("↑  Lower"),
+            tr("↑  Upper"),
+        ];
         let width = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(width, 55.), Sense::hover());
         let dx = (width - 220.) / 4.;
@@ -61,7 +66,7 @@ impl Editor {
             ui,
             r.left_center() + vec2(2., 0.),
             Align2::LEFT_CENTER,
-            "KEYBOARD ACTION",
+            tr("KEYBOARD ACTION"),
             13.,
             SOFT,
         );
@@ -97,16 +102,16 @@ impl Editor {
                 14.,
                 GREEN,
             );
-            hit.on_hover_text("Adjust this trigger point");
+            hit.on_hover_text(tr("Adjust this trigger point"));
         }
         if let Some(i) = self.selected {
             let [a, b, c, d] = self.rule.levels;
             let (lo, hi) = [(1, b - 1), (a + 1, max), (d + 1, max), (1, c - 1)][i];
             ui.horizontal(|ui| {
-                let action = if i < 2 { "Press" } else { "Release" };
+                let action = if i < 2 { tr("Press") } else { tr("Release") };
                 ui.label(format!("{action}   {}", names[i]));
                 slider(ui, &mut self.rule.levels[i], lo, hi, width - 340.);
-                if small(ui, "Done").clicked() {
+                if small(ui, tr("Done")).clicked() {
                     self.selected = None;
                 }
             });
@@ -126,8 +131,12 @@ impl Editor {
                 .unwrap()
         };
         let mut k = child(ui, rect(r.min, 1., 9., 146., 29.), ("keyboard", index));
-        if let Some((key, mods)) = keyboard::field(&mut k, &row.label(), |k, _| key_name(k) != "?")
-        {
+        let label = if row.key == 0 {
+            tr("Choose key").to_owned()
+        } else {
+            row.label()
+        };
+        if let Some((key, mods)) = keyboard::field(&mut k, &label, |k, _| key_name(k) != "?") {
             row.key = key;
             row.mods = mods;
         }
@@ -143,10 +152,10 @@ impl Editor {
                 }
             })
             .response
-            .on_hover_text("Choose a key or modifier");
+            .on_hover_text(tr("Choose a key or modifier"));
         let clear = rect(r.min, 184., 9., 26., 28.);
         if *row != Row::default() {
-            let del = hit(ui, clear, ("clear", index)).on_hover_text("Clear this action");
+            let del = hit(ui, clear, ("clear", index)).on_hover_text(tr("Clear this action"));
             text(
                 ui,
                 clear.center(),
@@ -183,7 +192,7 @@ impl Editor {
             {
                 row.span(start, nearest(p));
             }
-            response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Click to toggle a tap. Drag to another point to hold. Repeat the drag to clear it.");
+            response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr("Click to toggle a tap. Drag to another point to hold. Repeat the drag to clear it."));
         }
         let paint = ui.painter();
         paint.line_segment([r.left_bottom(), r.right_bottom()], (1., BG));
@@ -223,9 +232,9 @@ impl Editor {
     fn preview(&mut self, ui: &mut Ui, max: u8) {
         let mut level = (self.travel.position / TENTH) as u8;
         ui.horizontal(|ui| {
-            ui.label("Preview");
+            ui.label(tr("Preview"));
             slider(ui, &mut level, 0, max, ui.available_width() - 180.);
-            if small(ui, "Release").clicked() {
+            if small(ui, tr("Release")).clicked() {
                 level = 0;
             }
         });
@@ -233,9 +242,9 @@ impl Editor {
         self.travel
             .update(&self.rule, u16::from(level) * TENTH, |index, edge| {
                 let action = match edge {
-                    Edge::Press => "Down",
-                    Edge::Release => "Up",
-                    Edge::Tap => "Tap",
+                    Edge::Press => tr("Down"),
+                    Edge::Release => tr("Up"),
+                    Edge::Tap => tr("Tap"),
                 };
                 actions.push(format!("{}   {action}", self.rule.rows[index].label()));
             });
@@ -245,7 +254,7 @@ impl Editor {
         if self.last.is_empty() {
             caption(
                 ui,
-                "Drag the preview slider to test the stroke without sending any keys.",
+                tr("Drag the preview slider to test the stroke without sending any keys."),
             );
         } else {
             ui.colored_label(GREEN, self.last.join("    ·    "));
@@ -255,8 +264,11 @@ impl Editor {
         let max = maximum(model);
         let initial = self.rule.clone();
         ui.horizontal_wrapped(|ui| {
-            caption(ui, "Click a point for a tap. Drag between points to hold.");
-            if small(ui, "Reset depths").clicked() {
+            caption(
+                ui,
+                tr("Click a point for a tap. Drag between points to hold."),
+            );
+            if small(ui, tr("Reset depths")).clicked() {
                 self.rule.levels = Rule::new(model).levels;
             }
         });
@@ -297,28 +309,28 @@ impl App {
         let saved = existing(&self.library, p, input).is_some();
         let dialog = Modal::new(Id::new(("depth", p.pid, &input.id))).show(ctx, |ui| {
             ui.set_width(620.);
-            heading(ui, &format!("{}    ·    {}", depth::TITLE, input.label));
+            heading(ui, &format!("{}    ·    {}", tr(depth::TITLE), input_caption(&input.label)));
             ScrollArea::vertical().max_height((ctx.content_rect().height() - 150.).max(205.)).show(ui, |ui| {
                 ed.body(ui, p.model);
                 ui.add_space(8.);
                 caption(
                     ui,
-                    "Local profile only. Choose a game and test the switches in Customize → Local key playback. The keyboard keeps its normal action when playback is off.",
+                    tr("Local profile only. Choose a game and test the switches in Customize → Local key playback. The keyboard keeps its normal action when playback is off."),
                 );
             });
             ui.separator();
             let valid = ed.rule.validate(p.model);
             if let Err(e) = &valid {
-                caption(ui, e.to_string());
+                caption(ui, notice(e.to_string()));
             }
             ui.horizontal_wrapped(|ui| {
-                if command(ui, "Cancel").clicked() {
+                if command(ui, tr("Cancel")).clicked() {
                     cancel = true;
                 }
-                if saved && command(ui, "Remove dynamic action").clicked() {
+                if saved && command(ui, tr("Remove dynamic action")).clicked() {
                     save = Some(None);
                 }
-                if primary(ui, "SAVE", valid.is_ok()) {
+                if primary(ui, tr("SAVE"), valid.is_ok()) {
                     save = Some(Some(ed.rule.clone()));
                 }
             });

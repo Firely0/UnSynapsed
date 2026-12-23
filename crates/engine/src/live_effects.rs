@@ -21,6 +21,15 @@ pub fn next_frame(start: Instant, end: Instant, quiet: Duration) -> Instant {
 fn tx(id: u8) -> u8 {
     if id == DOCK_ZONE { BASE } else { MOUSE }
 }
+pub(crate) fn battery_color(level: u8) -> [u8; 3] {
+    match level {
+        0..=5 => [255, 0, 0],
+        6..=25 => [255, 65, 0],
+        26..=50 => [255, 180, 0],
+        51..=75 => [160, 255, 0],
+        _ => [0, 255, 0],
+    }
+}
 pub fn color(l: Light, time: f32, battery: Option<u8>, peak: f32) -> Result<[u8; 3]> {
     let blend = |a: [u8; 3], b: [u8; 3], f: f32| {
         std::array::from_fn(|i| {
@@ -28,13 +37,7 @@ pub fn color(l: Light, time: f32, battery: Option<u8>, peak: f32) -> Result<[u8;
         })
     };
     Ok(match l.effect {
-        7 => match battery.context("No battery level available")? {
-            0..=5 => [255, 0, 0],
-            6..=25 => [255, 65, 0],
-            26..=50 => [255, 180, 0],
-            51..=75 => [160, 255, 0],
-            _ => [0, 255, 0],
-        },
+        7 => battery_color(battery.context("No battery level available")?),
         8 => blend(
             [215, 32, 0],
             [255, 170, 8],

@@ -83,8 +83,116 @@ fn groups(data: &mut Value, mut visit: impl FnMut(&mut Vec<Value>)) {
         }
     }
 }
-fn reference(row: &Value) -> Option<&str> {
+fn reference(row: &Value, model: u16) -> Option<&str> {
+    let row = if matches!(model, WIRED | DOCK) {
+        row
+    } else {
+        catalog_action(row)?
+    };
+    if row["outputType"] != "macroGroup" {
+        return None;
+    }
     row["macroGroup"]["guid"].as_str().filter(|s| !s.is_empty())
+}
+
+fn keep_assignment(row: &mut Value, model: u16, skip: &BTreeSet<&str>) -> bool {
+    if reference(row, model).is_none_or(|id| !skip.contains(id)) {
+        return true;
+    }
+    if matches!(model, WIRED | DOCK) || row["inputType"] != "AnalogInput" {
+        return false;
+    }
+    // Actuation and rapid trigger can share the same row as the assignment.
+    // Omit just the macro, leaving settings and the second depth intact.
+    let action = if row.get("mapping").is_some() {
+        &mut row["mapping"][0]
+    } else {
+        row
+    };
+    if let Some(fields) = action.as_object_mut() {
+        fields.remove("macroGroup");
+        fields.insert("outputType".into(), Value::from("defaultGroup"));
+    }
+    true
+}
+
+fn unpack_macros(
+    entries: Vec<Envelope>,
+    options: &mut Options,
+) -> Result<(Vec<Value>, BTreeMap<String, String>)> {
+    ensure!(entries.len() <= 4096, "Too many macros");
+    let mut macros = Vec::new();
+    let mut names = BTreeMap::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        let mut m = match entry.unpack() {
+            Ok(m) => m,
+            Err(e) => {
+                options
+                    .warnings
+                    .push(format!("Skipped macro {} · {e:#}", i + 1));
+                continue;
+            }
+        };
+        let id = m["guid"].as_str().unwrap().to_owned();
+        ensure!(
+            names
+                .insert(id, m["name"].as_str().unwrap().to_owned())
+                .is_none(),
+            "Ambiguous macro identifier"
+        );
+        for k in [
+            "sourceScreen",
+            "sourceScale",
+            "playbackTiming",
+            "legacyWheel",
+        ] {
+            m.as_object_mut().unwrap().remove(k);
+        }
+        let rows = m["macroEvents"].as_array().context("Missing macro rows")?;
+        ensure!(rows.len() <= 100_000, "Too many editor rows");
+        for row in rows {
+            if row["Type"] == 3 {
+                let mode = &m["macroEvents"][0]["recordProfile"]["mmtSetting"];
+                options.movement = true;
+                options.assume_screen |= mode.is_null();
+            }
+            if row["Type"] == 2
+                && matches!(row["MouseEvent"]["MouseButton"].as_i64(), Some(6 | 7))
+                && row["MouseEvent"]["State"].is_null()
+            {
+                options.wheel = true;
+            }
+        }
+        macros.push(m);
+    }
+
+    Ok((macros, names))
+}
+
+// The Macro picker can recover macros from a share file without importing
+// profiles for the source device or applying any of their assignments.
+pub(in crate::synapse) fn macro_records(
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Value>> {
+    #[derive(Deserialize)]
+    struct MacroFile {
+        macros: Vec<Envelope>,
+    }
+    let doc: MacroFile = serde_json::from_slice(bytes)?;
+    let mut options = Options::default();
+    let (mut macros, _) = unpack_macros(doc.macros, &mut options)?;
+    warnings.append(&mut options.warnings);
+    if options.wheel {
+        warnings.push("Check wheel directions in the editor. The profile importer also offers the legacy wheel layout.".to_owned());
+    }
+    if options.movement {
+        warnings.push("Mouse movement uses this display’s dimensions. Use the profile importer to specify a different source display.".to_owned());
+    }
+    for m in &mut macros {
+        m["playbackTiming"] = Value::Bool(true);
+    }
+    Ok(macros)
 }
 
 impl Package {
@@ -100,55 +208,12 @@ impl Package {
         );
         options.model = pid;
         ensure!(
-            !doc.profiles.is_empty() && doc.profiles.len() <= 512 && doc.macros.len() <= 4096,
-            "Invalid number of profiles or macros"
+            !doc.profiles.is_empty() && doc.profiles.len() <= 512,
+            "Invalid number of profiles"
         );
         let mut profiles = Vec::new();
-        let mut macros = Vec::new();
-        let mut names = BTreeMap::new();
+        let (macros, names) = unpack_macros(doc.macros, options)?;
         let mut seen = BTreeSet::new();
-        for (i, entry) in doc.macros.into_iter().enumerate() {
-            let mut m = match entry.unpack() {
-                Ok(m) => m,
-                Err(e) => {
-                    options
-                        .warnings
-                        .push(format!("Skipped macro {} · {e:#}", i + 1));
-                    continue;
-                }
-            };
-            let id = m["guid"].as_str().unwrap().to_owned();
-            ensure!(
-                names
-                    .insert(id, m["name"].as_str().unwrap().to_owned())
-                    .is_none(),
-                "Ambiguous macro identifier"
-            );
-            for k in [
-                "sourceScreen",
-                "sourceScale",
-                "playbackTiming",
-                "legacyWheel",
-            ] {
-                m.as_object_mut().unwrap().remove(k);
-            }
-            let rows = m["macroEvents"].as_array().context("Missing macro rows")?;
-            ensure!(rows.len() <= 100_000, "Too many editor rows");
-            for row in rows {
-                if row["Type"] == 3 {
-                    let mode = &m["macroEvents"][0]["recordProfile"]["mmtSetting"];
-                    options.movement = true;
-                    options.assume_screen |= mode.is_null();
-                }
-                if row["Type"] == 2
-                    && matches!(row["MouseEvent"]["MouseButton"].as_i64(), Some(6 | 7))
-                    && row["MouseEvent"]["State"].is_null()
-                {
-                    options.wheel = true;
-                }
-            }
-            macros.push(m);
-        }
         for (i, entry) in doc.profiles.into_iter().enumerate() {
             let mut data = match entry.unpack().and_then(records::validated) {
                 Ok(d) => d,
@@ -167,7 +232,7 @@ impl Package {
             let mut refs = BTreeSet::new();
             groups(&mut data, |rows| {
                 for r in rows {
-                    if let Some(id) = reference(r) {
+                    if let Some(id) = reference(r, pid) {
                         refs.insert(id.to_string());
                     }
                 }
@@ -212,7 +277,7 @@ impl Package {
             }
             let skip = choice.omissions();
             groups(&mut data, |rows| {
-                rows.retain(|row| reference(row).is_none_or(|id| !skip.contains(id)))
+                rows.retain_mut(|row| keep_assignment(row, options.model, &skip))
             });
             records.push(records::Record {
                 data,

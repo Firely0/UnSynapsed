@@ -90,35 +90,60 @@ impl State {
 
 impl App {
     pub(in crate::ui) fn game_gallery_menus(&mut self, ui: &mut Ui, right: Pos2) {
-        label_at(ui, right, -431., 102., "Views");
-        let mut views = child(ui, rect(right, -384., 88., 160., 31.), "game-views");
+        let order_label = tr("Order");
+        let views_label = tr("Views");
+        // Grow left into the space between the section tabs and the filters.
+        let order_x = -168. - (text_width(ui, order_label, 14.) + 10.).max(45.);
+        let views_width = [
+            View::All.label(),
+            View::Linked.label(),
+            View::Removed.label(),
+            "Linked devices",
+        ]
+        .into_iter()
+        .map(|label| text_width(ui, tr(label), 14.) + 44.)
+        .fold(160., f32::max)
+        .min(215.);
+        let views_x = order_x - views_width - 11.;
+        let label_x = views_x - (text_width(ui, views_label, 14.) + 10.).max(47.);
+        label_at(ui, right, label_x, 102., views_label);
+        let mut views = child(
+            ui,
+            rect(right, views_x, 88., views_width, 31.),
+            "game-views",
+        );
         let label = if self.page == Screen::LinkedDevices {
             "Linked devices"
         } else {
             self.games.view.label()
         };
         ComboBox::from_id_salt("views")
-            .width(160.)
-            .selected_text(label)
+            .width(views_width)
+            .truncate()
+            .selected_text(tr(label))
             .show_ui(&mut views, |ui| {
                 for v in [View::All, View::Linked, View::Removed] {
-                    if ui.selectable_label(label == v.label(), v.label()).clicked() {
+                    if ui
+                        .selectable_label(label == v.label(), tr(v.label()))
+                        .clicked()
+                    {
                         self.games.view = v;
                         self.go(Screen::Games);
                     }
                 }
                 if ui
-                    .selectable_label(self.page == Screen::LinkedDevices, "Linked devices")
+                    .selectable_label(self.page == Screen::LinkedDevices, tr("Linked devices"))
                     .clicked()
                 {
                     self.go(Screen::LinkedDevices);
                 }
             });
-        label_at(ui, right, -213., 102., "Order");
+        label_at(ui, right, order_x, 102., order_label);
         let mut order = child(ui, rect(right, -168., 88., 160., 31.), "game-order");
         ComboBox::from_id_salt("order")
             .width(160.)
-            .selected_text(self.games.order.label())
+            .truncate()
+            .selected_text(tr(self.games.order.label()))
             .show_ui(&mut order, |ui| {
                 for o in [
                     Order::Ascending,
@@ -126,9 +151,9 @@ impl App {
                     Order::Recent,
                     Order::Most,
                 ] {
-                    let r = ui.selectable_value(&mut self.games.order, o, o.label());
+                    let r = ui.selectable_value(&mut self.games.order, o, tr(o.label()));
                     if matches!(o, Order::Recent | Order::Most) {
-                        r.on_hover_text("Only this session. No play history is saved.");
+                        r.on_hover_text(tr("Only this session. No play history is saved."));
                     }
                 }
             });
@@ -146,9 +171,9 @@ impl App {
                 caption(
                     ui,
                     if self.desk.game_filter.is_empty() {
-                        "No games in this view."
+                        tr("No games in this view.")
                     } else {
-                        "No matching games."
+                        tr("No matching games.")
                     },
                 )
             });
@@ -214,20 +239,20 @@ impl App {
                         .sense(Sense::hover()),
                     );
                     let (state, color) = if rule.removed {
-                        ("Removed", SOFT)
+                        (tr("Removed"), SOFT)
                     } else if self
                         .games
                         .focus
                         .as_deref()
                         .is_some_and(|path| rule.matches_focus(name, path))
                     {
-                        ("In focus", GREEN)
+                        (tr("In focus"), GREEN)
                     } else if self.games.monitor.running.contains(name) {
-                        ("Running", GREEN)
+                        (tr("Running"), GREEN)
                     } else if rule.linked() {
-                        ("Linked", GREEN)
+                        (tr("Linked"), GREEN)
                     } else {
-                        ("No links", SOFT)
+                        (tr("No links"), SOFT)
                     };
                     ui.label(RichText::new(state).size(12.).color(color));
                 });
@@ -235,21 +260,21 @@ impl App {
                 res.context_menu(|ui| {
                     if ui
                         .button(if rule.removed {
-                            "Restore or delete…"
+                            tr("Restore or delete…")
                         } else {
-                            "Manage links…"
+                            tr("Manage links…")
                         })
                         .clicked()
                     {
                         open = true;
                         ui.close();
                     }
-                    if ui.button("Change cover…").clicked() {
+                    if ui.button(tr("Change cover…")).clicked() {
                         self.edit_game(Some(name.clone()));
                         self.games.draft.files.toggle(Kind::Cover, None);
                         ui.close();
                     }
-                    if ui.button("Relocate…").clicked() {
+                    if ui.button(tr("Relocate…")).clicked() {
                         self.edit_game(Some(name.clone()));
                         self.games
                             .draft
@@ -272,7 +297,7 @@ impl App {
                     ui,
                     b.center() + vec2(0., 57.),
                     Align2::CENTER_CENTER,
-                    "ADD A GAME/PROGRAM\nOR DRAG AND DROP HERE",
+                    tr("ADD A GAME/PROGRAM\nOR DRAG AND DROP HERE"),
                     13.,
                     INK,
                 );

@@ -68,7 +68,7 @@ impl App {
                 .unwrap_or_default()
         });
         ui.separator();
-        overline(ui, "Game");
+        overline(ui, tr("Game"));
         let width = ui.available_width().clamp(96., 199.);
         ComboBox::from_id_salt("turn-game")
             .width(width)
@@ -83,7 +83,7 @@ impl App {
                     {
                         if !header {
                             ui.separator();
-                            overline(ui, "Linked Games");
+                            overline(ui, tr("Linked Games"));
                             header = true;
                         }
                         ui.selectable_value(
@@ -98,9 +98,9 @@ impl App {
         if small(
             ui,
             if self.product.turn_files.kind().is_some() {
-                "Cancel"
+                tr("Cancel")
             } else {
-                "Browse…"
+                tr("Browse…")
             },
         )
         .clicked()
@@ -116,11 +116,11 @@ impl App {
         }
         let valid = game.valid() && self.product.turn_files.kind().is_none();
         if !game.valid() {
-            caption(ui, "Choose a game executable.");
+            caption(ui, tr("Choose a game executable."));
         }
         self.product.turn = Some(game);
         ui.add_space(6.);
-        overline(ui, "Direction");
+        overline(ui, tr("Direction"));
         let (area, _) = ui.allocate_exact_size(vec2(width, 36.), Sense::hover());
         let b = &mut self.product.draft.binding;
         let mut direction = usize::from(b.mods);
@@ -128,18 +128,18 @@ impl App {
             ui,
             area,
             "turn-direction",
-            &["Right", "Left"],
+            &[tr("Right"), tr("Left")],
             &mut direction,
         );
         b.mods = direction as u8;
-        overline(ui, "Turn amount");
+        overline(ui, tr("Turn amount"));
         ui.horizontal(|ui| {
             ui.add(
                 DragValue::new(&mut b.value)
                     .range(100..=5000)
-                    .suffix(" reports"),
+                    .suffix(format!(" {}", tr("reports"))),
             );
-            if small(ui, "Reset").clicked() {
+            if small(ui, tr("Reset")).clicked() {
                 b.value = Binding::new(ActionKind::Perfect180).value;
             }
         });
@@ -153,12 +153,14 @@ impl App {
         if wrong_slot {
             caption(
                 ui,
-                "Select onboard slot 1 before saving this assignment to the mouse.",
+                tr("Select onboard slot 1 before saving this assignment to the mouse."),
             );
         } else {
             caption(
                 ui,
-                "Save to onboard slot 1 to turn while this game has focus. Keep UnSynapsed running to detect the game. Tune the amount to your in-game sensitivity.",
+                tr(
+                    "Save to onboard slot 1 to turn while this game has focus. Keep UnSynapsed running to detect the game. Tune the amount to your in-game sensitivity.",
+                ),
             );
         }
         valid && !wrong_slot

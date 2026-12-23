@@ -657,6 +657,7 @@ impl App {
             }
         }
         let edit = Edit {
+            rate_due: None,
             pid: o.pid,
             target: self.edit_target(o.target),
             area,

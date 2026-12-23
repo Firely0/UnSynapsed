@@ -137,18 +137,18 @@ impl Choice {
         ui.horizontal_wrapped(|ui| {
             if self.press.is_some() {
                 ui.label(
-                    RichText::new("Press one key in this window · Esc to cancel").color(GREEN),
+                    RichText::new(tr("Press one key in this window · Esc to cancel")).color(GREEN),
                 );
-                if small(ui, "Cancel").clicked() {
+                if small(ui, tr("Cancel")).clicked() {
                     self.press = None;
                 }
             } else {
-                if small(ui, "Select by pressing a key").clicked() {
+                if small(ui, tr("Select by pressing a key")).clicked() {
                     self.press = Some((frame, now + 10.));
                     self.hint = None;
                 }
                 if let Some(note) = self.hint {
-                    caption(ui, note);
+                    caption(ui, notice(note));
                 }
             }
         });
@@ -185,7 +185,7 @@ fn assignment_tile(
         .with_clip_rect(tile.shrink(6.).intersect(ui.clip_rect()));
     for (y, s, size, color) in [
         (46., device.to_uppercase(), 14., INK),
-        (65., format!("Profile · {profile}"), 12., SOFT),
+        (65., trf!("Profile · {0}", profile), 12., SOFT),
         (83., label.to_owned(), 12., SOFT),
     ] {
         let ink = if response.hovered() { GREEN } else { color };
@@ -202,7 +202,7 @@ fn assignment_tile(
     );
     let mut remove = false;
     let mut menu = |ui: &mut Ui| {
-        if ui.button("Remove Key Bind").clicked() {
+        if ui.button(tr("Remove Key Bind")).clicked() {
             remove = true;
             ui.close();
         }
@@ -228,10 +228,16 @@ fn assignment_tile(
 
 fn layer_choice(ui: &mut Ui, shift: &mut bool) {
     ui.vertical(|ui| {
-        ui.label("Layer");
+        ui.label(tr("Layer"));
         let (r, _) = ui.allocate_exact_size(vec2(200., 34.), Sense::hover());
         let mut layer = usize::from(*shift);
-        segments(ui, r, "bind-layer", &["Standard", "Hypershift"], &mut layer);
+        segments(
+            ui,
+            r,
+            "bind-layer",
+            &[tr("Standard"), "Hypershift"],
+            &mut layer,
+        );
         *shift = layer == 1;
     });
 }
@@ -240,13 +246,13 @@ fn buttons(model: &Model) -> Vec<(u8, String)> {
     let mut list: Vec<_> = model
         .buttons
         .iter()
-        .map(|&(k, s)| (k, s.to_string()))
+        .map(|&(k, s)| (k, tr(s).to_owned()))
         .collect();
     for &(base, n) in model.plates.iter().rev() {
         for key in base..base + n {
             list.push((
                 key,
-                format!("{n}-button plate · {}", plates::label(base, n, key)),
+                trf!("{0}-button plate · {1}", n, plates::label(base, n, key)),
             ));
         }
     }
@@ -263,13 +269,18 @@ impl App {
         for &name in deleting {
             if let Some(stand) = self.stand_macro_links(name).first() {
                 let (profile, label) = (&stand.profile, stand.label);
-                return Some(format!(
-                    "“{name}” is assigned to {label} in headset stand profile “{profile}”. Change that action in Customize before deleting this macro."
+                return Some(trf!(
+                    "“{0}” is assigned to {1} in headset stand profile “{2}”. Change that action in Customize before deleting this macro.",
+                    name,
+                    label,
+                    profile
                 ));
             }
             if let Some(trigger) = self.macro_trigger(name) {
-                return Some(format!(
-                    "“{name}” is assigned to {trigger}. Remove or change that link in App Shortcuts before deleting the macro."
+                return Some(trf!(
+                    "“{0}” is assigned to {1}. Remove or change that link in App Shortcuts before deleting the macro.",
+                    name,
+                    trigger
                 ));
             }
         }
@@ -287,9 +298,11 @@ impl App {
                     _ => None,
                 })
             {
-                return Some(format!(
-                    "“{}” calls “{name}”. Change that macro call and save it before deleting “{name}”.",
-                    caller.name
+                return Some(trf!(
+                    "“{0}” calls “{1}”. Change that macro call and save it before deleting “{2}”.",
+                    caller.name,
+                    name,
+                    name
                 ));
             }
         }
@@ -303,36 +316,45 @@ impl App {
                             .map(|n| (key, n))
                     }) {
                         let product = PRODUCTS.get(&id);
-                        let device = product.map_or("Device", |p| p.name);
+                        let device = product.map_or(tr("Device"), |p| p.name);
                         let label = product
                             .and_then(|p| {
                                 p.layout()
                                     .buttons
                                     .iter()
                                     .find(|b| &b.id == key)
-                                    .map(|b| format!("{} · {}", b.view, b.label))
+                                    .map(|b| input_location(p, b))
                             })
                             .unwrap_or_else(|| key.clone());
-                        let layer = if index == 0 { "Standard" } else { "Hypershift" };
-                        return Some(format!(
-                            "“{name}” is assigned in {device} · {profile} · {layer} · {label}. Open Key Binds to change or clear the saved assignment."
+                        let layer = if index == 0 {
+                            tr("Standard")
+                        } else {
+                            "Hypershift"
+                        };
+                        return Some(trf!(
+                            "“{0}” is assigned in {1} · {2} · {3} · {4}. Open Key Binds to change or clear the saved assignment.",
+                            name,
+                            device,
+                            profile,
+                            layer,
+                            label
                         ));
                     }
                 }
             }
         }
         let draft_action = if self.online || self.assignment_profile().is_some() {
-            "Save"
+            tr("Save")
         } else {
-            "Stage"
+            tr("Stage")
         };
         let saved = self
             .library
             .profiles
             .iter()
-            .map(|p| (p, p.name.as_str(), "Save"));
+            .map(|p| (p, p.name.as_str(), tr("Save")));
         for (p, profile, action) in
-            saved.chain([(&self.p, "Current Customize draft", draft_action)])
+            saved.chain([(&self.p, tr("Current Customize draft"), draft_action)])
         {
             if let Some((key, name)) = p
                 .local_assignments()
@@ -340,9 +362,19 @@ impl App {
             {
                 let device = self.profile_device_name(p.target);
                 let label = button_label(route(self.pid).model, key);
-                let layer = if key >= 256 { "Hypershift" } else { "Standard" };
-                return Some(format!(
-                    "“{name}” is assigned in {device} · {profile} · {layer} · {label}. Change the assignment in Customize and click {action} first."
+                let layer = if key >= 256 {
+                    "Hypershift"
+                } else {
+                    tr("Standard")
+                };
+                return Some(trf!(
+                    "“{0}” is assigned in {1} · {2} · {3} · {4}. Change the assignment in Customize and click {5} first.",
+                    name,
+                    device,
+                    profile,
+                    layer,
+                    label,
+                    action
                 ));
             }
         }
@@ -395,33 +427,42 @@ impl App {
         hold: bool,
     ) -> bool {
         let required = host == DesktopPlayback::Required;
-        let available = host != DesktopPlayback::Unavailable
-            && self
-                .editor
-                .saved
-                .as_deref()
-                .is_some_and(|n| self.allows_desktop_macro(n))
-            && !self.dirty();
-        if required && !available {
-            caption(
-                ui,
-                "This control needs a saved macro that UnSynapsed can play.",
-            );
+        let Some(name) = self.editor.saved.as_deref().filter(|_| !self.dirty()) else {
+            caption(ui, tr("Save this macro in My Macros before assigning it."));
+            return false;
+        };
+        let playable =
+            (local || host != DesktopPlayback::Unavailable) && self.allows_desktop_macro(name);
+        let available = host != DesktopPlayback::Unavailable && playable;
+        // Preserve valid onboard-only assignments. A control requiring
+        // desktop playback needs the actual reason the saved rows failed.
+        if !playable
+            && (required
+                || local
+                || (host == DesktopPlayback::Optional
+                    && self.seq.encode_in(&self.library.macros).is_err()))
+            && let Err(error) =
+                crate::catalog::onboard::local::desktop::revision(name, &self.library.macros)
+        {
+            caption(ui, notice(format!("{error:#}")));
             return false;
         }
         let queue = available || local;
         let mut method = Playback::from_binding(&draft.action);
-        if matches!(self.seq.steps.first(), Some(Step::Part(_))) {
+        if let Some(Step::Part(first)) = self.seq.steps.first() {
             method = Playback::Once;
-            if !hold
-                && matches!(
-                    self.seq.steps.first(),
-                    Some(Step::Part(crate::bindings::MacroPart::Press))
-                )
-            {
+            if *first == MacroPart::Sequence {
+                ui.colored_label(GREEN, tr("One command per press"));
+            } else if !hold {
+                caption(ui, tr("Choose a control that can be held."));
                 return false;
+            } else {
+                ui.colored_label(GREEN, tr("Press, hold and release"));
             }
         } else {
+            if !hold && matches!(method, Playback::Held | Playback::Toggle) {
+                method = Playback::Once;
+            }
             playback_editor(ui, &mut method, hold, hold, queue);
         }
         method.apply(&mut draft.action);
@@ -430,15 +471,26 @@ impl App {
             if !queue {
                 caption(
                     ui,
-                    "Choose an input with local playback or a different playback option.",
+                    tr("Choose an input with local playback or a different playback option."),
                 );
                 return false;
             }
-            caption(ui, "Queue plays in UnSynapsed. Keep the app running.");
+            caption(ui, tr("Queue plays in UnSynapsed. Keep the app running."));
         } else {
             self.desktop_option(ui, &mut draft.desktop, available && !local, required);
         }
-        hold || !matches!(method, Playback::Held | Playback::Toggle)
+        true
+    }
+    fn edit_failed_playback(&mut self, ui: &mut Ui) -> bool {
+        if let Some(before) = self.hold_action(ui) {
+            self.editor.remember(before);
+            return true;
+        }
+        if ui.link(tr("Edit in My Macros")).clicked() {
+            self.editor.view = 0;
+            return true;
+        }
+        false
     }
     fn desktop_option(&self, ui: &mut Ui, desktop: &mut bool, available: bool, required: bool) {
         if !available {
@@ -447,14 +499,14 @@ impl App {
         }
         if required || self.seq.encode_in(&self.library.macros).is_err() {
             *desktop = true;
-            ui.colored_label(GREEN, "Play in UnSynapsed");
+            ui.colored_label(GREEN, tr("Play in UnSynapsed"));
         } else {
-            ui.checkbox(desktop, "Play in UnSynapsed");
+            ui.checkbox(desktop, tr("Play in UnSynapsed"));
         }
         if *desktop {
             caption(
                 ui,
-                "Keep the app running. Review the shortcut in Customize before saving.",
+                tr("Keep the app running. Review the shortcut in Customize before saving."),
             );
         }
     }
@@ -481,7 +533,7 @@ impl App {
         let mut valid_playback = false;
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
-                ui.label("Profile");
+                ui.label(tr("Profile"));
                 ComboBox::from_id_salt("bind-profile")
                     .width(210.)
                     .truncate()
@@ -506,10 +558,10 @@ impl App {
                 .input
                 .filter(|&i| inputs.get(i).is_some_and(available));
             ui.vertical(|ui| {
-                ui.label("Assigned Key");
+                ui.label(tr("Assigned Key"));
                 let selection = draft.input.and_then(|i| inputs.get(i)).map_or_else(
-                    || "Choose a control".to_owned(),
-                    |b| format!("{} · {}", b.view, b.label),
+                    || tr("Choose a control").to_owned(),
+                    |b| input_location(product, b),
                 );
                 ComboBox::from_id_salt("bind-input")
                     .width(245.)
@@ -520,7 +572,7 @@ impl App {
                             ui.selectable_value(
                                 &mut draft.input,
                                 Some(i),
-                                format!("{} · {}", b.view, b.label),
+                                input_location(product, b),
                             );
                         }
                     });
@@ -539,26 +591,22 @@ impl App {
             valid_playback = self.bind_playback(ui, draft, desktop_ok, local, hold);
         });
         if !valid_playback {
-            caption(ui, "Choose a playback option supported by this control.");
-        }
-        if self.dirty() || self.editor.saved.is_none() {
-            caption(ui, "Save this macro in My Macros before assigning it.");
-            return false;
+            return self.edit_failed_playback(ui);
         }
         if !profiles.entries.contains_key(name) {
             caption(
                 ui,
-                "Choose another profile. This saved profile is unavailable.",
+                tr("Choose another profile. This saved profile is unavailable."),
             );
             return false;
         }
         if name != &profiles.selected {
-            caption(ui, "Opening Customize will select this local profile.");
+            caption(ui, tr("Opening Customize will select this local profile."));
         }
         draft.profile = Some(name.clone());
         if primary(
             ui,
-            "ASSIGN IN CUSTOMIZE",
+            tr("ASSIGN IN CUSTOMIZE"),
             draft.input.is_some() && valid_playback && draft.press.is_none(),
         ) && let Some(index) = draft.input
         {
@@ -661,7 +709,7 @@ impl App {
                     ui,
                     r.center() + vec2(0., 47.),
                     Align2::CENTER_CENTER,
-                    "ADD KEY BIND",
+                    tr("ADD KEY BIND"),
                     14.,
                     ink,
                 );
@@ -713,7 +761,7 @@ impl App {
                         let Some((button, label)) = options.iter().find(|(k, _)| *k == key as u8) else {
                             continue;
                         };
-                        let layer = if key >= 256 { "Hypershift" } else { "Standard" };
+                        let layer = if key >= 256 { "Hypershift" } else { tr("Standard") };
                         let label = format!("{layer} · {label}");
                         let tile = assignment_tile(ui, model.name, &p.name, &label, action, |ui, rect| {
                             self.artwork.draw(ui, "v3", rect.shrink2(vec2(49.5, 0.)))
@@ -755,16 +803,16 @@ impl App {
                                     continue;
                                 }
                                 let input = product.layout().buttons.iter().enumerate().find(|(_, b)| &b.id == key);
-                                let mode = if layer == 1 { "Hypershift" } else { "Standard" };
+                                let mode = if layer == 1 { "Hypershift" } else { tr("Standard") };
                                 let label = input.map_or_else(
                                     || format!("{mode} · {key}"),
                                     |(_, b)| {
-                                        let prefix = if action.binding.kind.is_macro() && b.requires_macro_shortcut(product) {
-                                            "Draft · "
+                                        let label = format!("{mode} · {}", input_location(product,b));
+                                        if action.binding.kind.is_macro() && b.requires_macro_shortcut(product) {
+                                            trf!("Draft · {0}", label)
                                         } else {
-                                            ""
-                                        };
-                                        format!("{prefix}{mode} · {} · {}", b.view, b.label)
+                                            label
+                                        }
                                     },
                                 );
                                 let tile = assignment_tile(ui, product.name, profile, &label, &action.binding, |ui, rect| {
@@ -835,19 +883,19 @@ impl App {
                                 ui.horizontal(|ui| {
                                     if !draft.map.choose
                                         && products.len() + usize::from(mouse) > 1
-                                        && ui.button("‹ Devices").clicked()
+                                        && ui.button(tr("‹ Devices")).clicked()
                                     {
                                         draft.map.choose = true;
                                     }
-                                    heading(ui, "Assign macro to your devices");
-                                    close = ui.button("Cancel").clicked();
+                                    heading(ui, tr("Assign macro to your devices"));
+                                    close = ui.button(tr("Cancel")).clicked();
                                 });
                                 if !mouse && products.is_empty() {
                                     caption(
                                         ui,
-                                        "Connect an assignable device or create a local profile in Devices & Modules.",
+                                        tr("Connect an assignable device or create a local profile in Devices & Modules."),
                                     );
-                                    if command(ui, "Devices & Modules").clicked() {
+                                    if command(ui, tr("Devices & Modules")).clicked() {
                                         self.go(Screen::Devices);
                                         close = true;
                                     }
@@ -863,10 +911,10 @@ impl App {
                                     _ => products
                                         .iter()
                                         .find(|p| Some(p.model) == selected)
-                                        .map_or("Choose a device", |p| p.name),
+                                        .map_or(tr("Choose a device"), |p| p.name),
                                 };
                                 ui.horizontal(|ui| {
-                                    ui.label("Device");
+                                    ui.label(tr("Device"));
                                     ComboBox::from_id_salt("bind-device")
                                         .width(300.)
                                         .truncate()
@@ -920,7 +968,7 @@ impl App {
         let mut valid_playback = false;
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
-                ui.label("Profile");
+                ui.label(tr("Profile"));
                 let current = self.profile_label(Target::Mouse);
                 ComboBox::from_id_salt("bind-profile")
                     .width(210.)
@@ -930,7 +978,7 @@ impl App {
                         ui.selectable_value(
                             &mut draft.profile,
                             None,
-                            format!("{current} (current)"),
+                            trf!("{0} (current)", current),
                         );
                         for p in self
                             .library
@@ -944,7 +992,7 @@ impl App {
             });
             layer_choice(ui, &mut draft.shift);
             ui.vertical(|ui| {
-                ui.label("Assigned Key");
+                ui.label(tr("Assigned Key"));
                 let profile = draft
                     .profile
                     .as_ref()
@@ -990,7 +1038,7 @@ impl App {
             );
         });
         if !valid_playback {
-            caption(ui, "Choose different playback for this control.");
+            *close |= self.edit_failed_playback(ui);
             return;
         }
         let profile = draft.profile.as_ref().map_or(Some(&self.p), |name| {
@@ -1002,7 +1050,7 @@ impl App {
         let Some(profile) = profile else {
             caption(
                 ui,
-                "Choose another profile. This saved profile is unavailable.",
+                tr("Choose another profile. This saved profile is unavailable."),
             );
             return;
         };
@@ -1012,25 +1060,21 @@ impl App {
         {
             ui.checkbox(
                 &mut draft.replace,
-                "Replace unsaved Customize changes with the selected profile",
+                tr("Replace unsaved Customize changes with the selected profile"),
             );
             if !draft.replace {
                 return;
             }
         }
-        if self.dirty() || self.editor.saved.is_none() {
-            caption(ui, "Save this macro in My Macros before assigning it.");
-            return;
-        }
         if !draft.desktop
             && let Err(error) = self.seq.encode_in(&self.library.macros)
         {
-            caption(ui, error.to_string());
+            caption(ui, notice(error.to_string()));
             return;
         }
         if primary(
             ui,
-            "ASSIGN IN CUSTOMIZE",
+            tr("ASSIGN IN CUSTOMIZE"),
             self.mouse_macro_key(profile, draft.button, draft.shift),
         ) {
             self.set_editor(profile.clone());

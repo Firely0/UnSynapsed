@@ -102,14 +102,18 @@ fn comparison(
 ) -> Option<String> {
     Some(match (current, listed) {
         (Some(now), Some(new)) if now < new && applicable => {
-            format!("{label} {now}  ·  Update available {new}")
+            trf!("{0} {1}  ·  Update available {2}", label, now, new)
         }
         (Some(now), Some(new)) if now == new => {
-            format!("{label} {now}  ·  Matches Razer’s listing")
+            trf!("{0} {1}  ·  Matches Razer’s listing", label, now)
         }
-        (Some(now), Some(new)) => format!("{label} {now}  ·  Razer lists {new}"),
+        (Some(now), Some(new)) => trf!("{0} {1}  ·  Razer lists {2}", label, now, new),
         (Some(now), None) => format!("{label} {now}"),
-        (None, Some(new)) => format!("{label}  ·  Razer lists {new}  ·  Installed version unknown"),
+        (None, Some(new)) => trf!(
+            "{0}  ·  Razer lists {1}  ·  Installed version unknown",
+            label,
+            new
+        ),
         (None, None) => return None,
     })
 }
@@ -132,7 +136,7 @@ impl App {
 
     pub(super) fn firmware_card(&mut self, parent: &mut Ui) {
         card(parent, |ui| {
-            heading(ui, "Device firmware");
+            heading(ui, tr("Device firmware"));
             let products: Vec<_> = self
                 .hardware
                 .connected_models()
@@ -149,9 +153,11 @@ impl App {
                 caption(
                     ui,
                     if self.devices.cards.is_empty() {
-                        "Connect a device to check its firmware."
+                        tr("Connect a device to check its firmware.")
                     } else {
-                        "Open a numbered device from the dashboard, then return to Settings to check its firmware."
+                        tr(
+                            "Open a numbered device from the dashboard, then return to Settings to check its firmware.",
+                        )
                     },
                 );
                 return;
@@ -182,25 +188,27 @@ impl App {
             if published {
                 caption(
                     ui,
-                    "Checking sends the model ID to Razer. Use Razer’s updater to install firmware.",
+                    tr(
+                        "Checking sends the model ID to Razer. Use Razer’s updater to install firmware.",
+                    ),
                 );
             } else {
                 caption(
                     ui,
-                    "Use Razer Support to check for firmware for this model.",
+                    tr("Use Razer Support to check for firmware for this model."),
                 );
             }
             if p.family == "Laptop" {
                 caption(
                     ui,
-                    "Check BIOS and embedded controller updates separately on Razer Support.",
+                    tr("Check BIOS and embedded controller updates separately on Razer Support."),
                 );
             }
             ui.horizontal_wrapped(|ui| {
                 if published
                     && primary(
                         ui,
-                        "Check firmware",
+                        tr("Check firmware"),
                         !self.firmware.busy() && self.pending.is_none() && !self.pair.busy(),
                     )
                 {
@@ -216,12 +224,12 @@ impl App {
                         }
                     }
                 }
-                self.website_link(ui, "Razer Support", support(p));
+                self.website_link(ui, tr("Razer Support"), support(p));
             });
             if self.firmware.busy() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    caption(ui, "Checking firmware…");
+                    caption(ui, tr("Checking firmware…"));
                 });
                 return;
             }
@@ -231,7 +239,10 @@ impl App {
             let current = match &self.firmware.installed {
                 Some(Ok(versions)) => Some(versions),
                 Some(Err(reason)) => {
-                    caption(ui, format!("Couldn’t read the installed version. {reason}"));
+                    caption(
+                        ui,
+                        trf!("Couldn’t read the installed version. {0}", notice(reason)),
+                    );
                     None
                 }
                 None => None,
@@ -241,13 +252,18 @@ impl App {
                     if info.device.is_none() && info.receiver.is_none() {
                         caption(
                             ui,
-                            "Razer’s Synapse listing has no firmware version for this model. Check Razer Support.",
+                            tr(
+                                "Razer’s Synapse listing has no firmware version for this model. Check Razer Support.",
+                            ),
                         );
                     }
                     Some(info)
                 }
                 Err(reason) => {
-                    caption(ui, format!("Couldn’t check Razer’s listing. {reason}"));
+                    caption(
+                        ui,
+                        trf!("Couldn’t check Razer’s listing. {0}", notice(reason)),
+                    );
                     None
                 }
             };
@@ -263,14 +279,14 @@ impl App {
                             .map_or_else(|| format!("USB {id:04X}"), |p| p.name.to_owned())
                     })
                     .collect::<Vec<_>>()
-                    .join(" or ");
+                    .join(&format!(" {} ", tr("or")));
                 caption(
                     ui,
-                    format!("Razer lists this version for use with {devices}."),
+                    trf!("Razer lists this version for use with {0}.", devices),
                 );
             }
             if let Some(line) = comparison(
-                selected.device_label(),
+                tr(selected.device_label()),
                 current.and_then(|i| i.device),
                 published.and_then(|p| p.device),
                 applicable,
@@ -278,7 +294,7 @@ impl App {
                 ui.label(line);
             }
             if let Some(line) = comparison(
-                "Receiver",
+                tr("Receiver"),
                 current.and_then(|i| i.receiver),
                 published
                     .filter(|_| selected.has_receiver())
@@ -288,10 +304,10 @@ impl App {
                 ui.label(line);
             }
             if applicable && let Some(link) = published.and_then(|p| p.guide.clone()) {
-                self.website_link(ui, "Razer firmware updater guide", link);
+                self.website_link(ui, tr("Razer firmware updater guide"), link);
                 caption(
                     ui,
-                    "Confirm your exact model and connection on Razer’s page before updating.",
+                    tr("Confirm your exact model and connection on Razer’s page before updating."),
                 );
             }
         });

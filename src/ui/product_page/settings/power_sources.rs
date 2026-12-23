@@ -41,7 +41,7 @@ pub(super) fn choose(ui: &mut Ui, id: Id, actual: Option<Source>) -> Source {
         ui,
         r,
         "power-source",
-        &[Source::Plugged.label(), Source::Battery.label()],
+        &[tr(Source::Plugged.label()), tr(Source::Battery.label())],
         &mut i,
     );
     let source = [Source::Plugged, Source::Battery][i];
@@ -50,16 +50,16 @@ pub(super) fn choose(ui: &mut Ui, id: Id, actual: Option<Source>) -> Source {
 }
 
 fn shutoff(ui: &mut Ui, source: Source, off: &mut Off) {
-    check_option(ui, &mut off.display, "When display is turned off");
+    check_option(ui, &mut off.display, tr("When display is turned off"));
     let mut timed = off.idle.is_some();
     let mut minutes = off.idle.unwrap_or(15);
-    check_option(ui, &mut timed, "When idle for (minutes)");
+    check_option(ui, &mut timed, tr("When idle for (minutes)"));
     amount(ui, "minutes", &mut minutes, 1..=60, 1, " min", timed);
     off.idle = timed.then_some(minutes);
     if source != Source::Plugged {
         let mut low = off.low.is_some();
         let mut threshold = off.low.unwrap_or(20);
-        check_option(ui, &mut low, "When battery level falls below");
+        check_option(ui, &mut low, tr("When battery level falls below"));
         amount(ui, "low", &mut threshold, 10..=50, 1, "%", low);
         off.low = low.then_some(threshold);
     }
@@ -70,7 +70,7 @@ fn illuminate(ui: &mut Ui, pid: u16, group: &str, source: Source, lights: &mut b
             enabled: true,
             level: 100,
         });
-        let toggle = field_switch(ui, &mut b.enabled, "Enabled").changed();
+        let toggle = field_switch(ui, &mut b.enabled, tr("Enabled")).changed();
         if toggle && b.enabled && b.level == 0 {
             b.level = 100;
         }
@@ -89,13 +89,13 @@ fn illuminate(ui: &mut Ui, pid: u16, group: &str, source: Source, lights: &mut b
         if lights.keyboard.is_none() {
             caption(
                 ui,
-                "Choose a brightness or read the keyboard to start from its current level.",
+                tr("Choose a brightness or read the keyboard to start from its current level."),
             );
         }
         return;
     }
     if Mode::Lid.supported(pid) {
-        ui.label("Logo Effect");
+        ui.label(tr("Logo Effect"));
         let modes = [Logo::Static, Logo::Breathing, Logo::Off];
         let mut selected = modes
             .iter()
@@ -103,7 +103,7 @@ fn illuminate(ui: &mut Ui, pid: u16, group: &str, source: Source, lights: &mut b
             .unwrap_or(modes.len());
         let (r, _) =
             ui.allocate_exact_size(vec2(ui.available_width().min(340.), 36.), Sense::hover());
-        segments(ui, r, "lid", &modes.map(|m| m.name()), &mut selected);
+        segments(ui, r, "lid", &modes.map(|m| tr(m.name())), &mut selected);
         if let Some(&logo) = modes.get(selected) {
             lights.lid = Some(logo);
         }
@@ -111,7 +111,7 @@ fn illuminate(ui: &mut Ui, pid: u16, group: &str, source: Source, lights: &mut b
     if Mode::Vapor.supported(pid) {
         ui.add_space(8.);
         let mut on = lights.vapor.unwrap_or_default();
-        if field_switch(ui, &mut on, "Vapor Chamber Lighting").changed() {
+        if field_switch(ui, &mut on, tr("Vapor Chamber Lighting")).changed() {
             lights.vapor = Some(on)
         }
         if source != Source::Plugged {
@@ -124,10 +124,10 @@ fn illuminate(ui: &mut Ui, pid: u16, group: &str, source: Source, lights: &mut b
                 let mut timer = mode.mode == 2;
                 let mut minutes = if timer { mode.minutes } else { 20 };
                 let changed =
-                    check_option(ui, &mut enabled, "Keep lighting on during sleep").changed();
+                    check_option(ui, &mut enabled, tr("Keep lighting on during sleep")).changed();
                 let timed = ui
                     .add_enabled_ui(enabled, |ui| {
-                        check_option(ui, &mut timer, "Switch off after")
+                        check_option(ui, &mut timer, tr("Switch off after"))
                     })
                     .inner
                     .changed();
@@ -266,8 +266,12 @@ impl App {
         } else {
             &mut b.linked
         };
-        let toggled =
-            field_switch(ui, linked, "Use the same settings for both power sources").changed();
+        let toggled = field_switch(
+            ui,
+            linked,
+            tr("Use the same settings for both power sources"),
+        )
+        .changed();
         let both = *linked;
         if toggled {
             link(&mut b, off, prior)
@@ -312,26 +316,26 @@ impl App {
         let matching = b.current(power, off) == Some(src);
         if !both || g.name == BRIGHT {
             if let Some(current) = power.source {
-                ui.weak(format!("Current power source  ·  {}", current.label()));
+                ui.weak(trf!("Current power source  ·  {0}", tr(current.label())));
             } else {
-                ui.weak("Power source unavailable");
+                ui.weak(tr("Power source unavailable"));
             }
         }
         if !both && !matching {
             caption(
                 ui,
-                "These settings are saved for the selected power source.",
+                tr("These settings are saved for the selected power source."),
             );
         }
         if g.name == BRIGHT {
             if let Some(rule) = self.hardware.power_rules.get(&pid) {
                 ui.separator();
-                ui.label(format!("Following power changes  ·  {}", rule.profile));
-                if active && command(ui, "Stop following").clicked() {
+                ui.label(trf!("Following power changes  ·  {0}", rule.profile));
+                if active && command(ui, tr("Stop following")).clicked() {
                     action = Some(Action::Stop)
                 }
             }
-            if active && form.get(&k).is_some() && command(ui, "Use saved lighting").clicked() {
+            if active && form.get(&k).is_some() && command(ui, tr("Use saved lighting")).clicked() {
                 action = Some(Action::Follow)
             }
             if g.hardware.is_some()
@@ -341,7 +345,7 @@ impl App {
                     .iter()
                     .any(|(c, _, _)| matches!(c, Control::Zone { .. }))
             {
-                ui.collapsing("Individual zone controls", |ui| {
+                ui.collapsing(tr("Individual zone controls"), |ui| {
                     self.product_controls(ui, pid, Some(("Lighting", BRIGHT)));
                 });
             }

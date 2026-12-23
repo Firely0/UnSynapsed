@@ -1,0 +1,40 @@
+# Format: docs/device-files.md
+format = 1
+model = "0226"
+name = "Huntsman Elite"
+kind = "Keyboard"
+
+[connections]
+cable = { id = "0226", interface = { windows = 2, other = 1 }, transaction_id = "1F" }
+
+[features]
+game_mode = { status = "known" }
+
+[lighting]
+chroma = { status = "known" }
+brightness = { status = "known", protocol = "extended", lights = ["backlight"], transaction_id = "3F" }
+map = { status = "known", layouts = [1, 3, 4, 5, 6, 7, 9, 11, 12, 16] }
+
+[memory]
+status = "known"
+protocol = "rz25"
+profiles = 5
+transaction_id = "00"
+switching = ["up", "down", "next", "previous"]
+actions = [
+    "CycleDown", "CycleUp", "NextProfile", "PreviousProfile", "brightness", "disableGroup",
+    "hasHardwareProfileSwitch", "hyperShiftGroup", "keyboardGroup", "macroGroup", "mouseGroup",
+    "multimediaGroup", "profileNavigationGroup",
+]
+source = "mw"
+
+[[tests]]
+covers = ["lighting.chroma"]
+connection = "cable"
+result = "works"
+by = "dudedagger42"
+app = "Lazer"
+os = "Windows"
+date = "2026-12-20"
+how = "Built-in static effect in red, seen on the keyboard with the Chroma SDK services paused"
+differs = "Lazer sent it with transaction ID FF, this file has 1F"

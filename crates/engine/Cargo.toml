@@ -17,6 +17,9 @@ test-support = []
 [build-dependencies]
 snap.workspace = true
 
+[dev-dependencies]
+toml.workspace = true
+
 [dependencies]
 unsynapsed-base.workspace = true
 anyhow.workspace = true

@@ -8,6 +8,7 @@ struct State {
     mode: Vec<u8>,
     slot: u8,
     identity: u8,
+    reject_default_name: bool,
     lose_ack: bool,
     writes: Vec<Vec<u8>>,
 }
@@ -72,7 +73,11 @@ impl Transport for Device {
             }
             _ => return self.lights.io.recv(),
         };
-        b[0] = 2;
+        b[0] = if s.reject_default_name && b[6..11] == [5, 0x88, 1, 0, 0] {
+            3
+        } else {
+            2
+        };
         b[5] = data.len() as u8;
         b[8..8 + data.len()].copy_from_slice(&data);
         b[88] = b[2..88].iter().fold(0, |a, v| a ^ v);
@@ -84,6 +89,7 @@ fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         mode: mode.to_vec(),
         slot: 1,
         identity: 7,
+        reject_default_name: false,
         lose_ack: false,
         writes: Vec::new(),
     }));
@@ -255,6 +261,73 @@ fn blackwidow_short_mode_is_checked_for_every_lighting_session() -> Result<()> {
 }
 
 #[test]
+fn single_byte_keyboard_modes_allow_lighting_and_stay_bound_to_the_full_reply() -> Result<()> {
+    for pid in [0x026b, 0x026c, 0x0228, 0x0295] {
+        let (mut link, state) = device(pid, &[3]);
+        let (_, panel, _) = Panel::capture(&mut link, &Default::default())?;
+        panel.check(&mut link, true)?;
+        assert!(onboard::driver_mode(&mut link, 0).is_err());
+        state.borrow_mut().mode = vec![3, 0];
+        assert!(panel.check(&mut link, true).is_err());
+        state.borrow_mut().mode = vec![2];
+        assert!(Profile::current(&mut link).is_err());
+        assert!(state.borrow().writes.is_empty());
+    }
+    let (mut link, _) = device(0xa7, &[0]);
+    assert!(Profile::current(&mut link).is_err());
+    Ok(())
+}
+
+#[test]
+fn battery_effect_follows_one_live_mouse_then_restores_without_a_brightness_write() -> Result<()> {
+    let pid = 0x7e;
+    let (mut link, state) = device(pid, &[0, 0]);
+    let routes = radio::Routes::new();
+    let (panel, _, _) = Panel::capture(&mut link, &routes)?;
+    let mut program = panel.battery_level(None).unwrap();
+    let target = Output::Product(pid);
+    let group = Group {
+        pid: 0,
+        slot: 0,
+        token: 91,
+        targets: Default::default(),
+        panels: Default::default(),
+        replacing: Default::default(),
+        start: Instant::now(),
+    };
+    let mut bank = Bank::default();
+    assert!(bank.prepare_dock(pid, &mut program.clone()).is_err());
+    let mut devices = BTreeMap::from([
+        (pid, Unit::new(pid, b"dock", 0)),
+        (0x7b, Unit::new(0x7b, b"mouse", 0)),
+    ]);
+    let mut levels = BTreeMap::from([(0x7b, (4, false))]);
+    bank.dock_levels(&devices, &[], &routes, &levels);
+    bank.prepare_dock(pid, &mut program)?;
+    let player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+    bank.0.insert(target, player);
+    bank.tick()?;
+    bank.tick()?;
+    levels.insert(0x7b, (45, true));
+    bank.dock_levels(&devices, &[], &routes, &levels);
+    bank.tick()?;
+    // A different arrival at the same port is not the selected device.
+    devices.insert(0x7b, Unit::new(0x7b, b"mouse", 1));
+    bank.dock_levels(&devices, &[], &routes, &levels);
+    assert!(bank.tick().is_err());
+    assert!(bank.0.is_empty());
+    assert_eq!(
+        state.borrow().writes,
+        [
+            vec![15, 2, 0, 5, 1, 0, 0, 1, 255, 0, 0],
+            vec![15, 2, 0, 5, 1, 0, 0, 1, 255, 180, 0],
+            vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn linked_profiles_switch_live_effects_and_restore_omitted_fields_and_original_levels() -> Result<()>
 {
     use crate::product::{Preference, Profiles, preference_key};
@@ -263,6 +336,7 @@ fn linked_profiles_switch_live_effects_and_restore_omitted_fields_and_original_l
     for (pid, zone) in [(0xa7, 5), (0x28d, 5), (0xa4, 10)] {
         let mode: &[u8] = if pid == 0x028d { &[0] } else { &[0, 0] };
         let (mut link, state) = device(pid, mode);
+        state.borrow_mut().reject_default_name = pid == 0x028d;
         let routes = radio::Routes::new();
         let (panel, _, _) = Panel::capture(&mut link, &routes)?;
         let group = Group {
@@ -340,9 +414,17 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
         saved: frames[&5],
         last: frames[&5],
     };
+    // Even a valid short reply cannot replace the long reply captured
+    // above. A fresh lighting session has to observe the same shape twice.
+    state.borrow_mut().mode = vec![0];
+    assert!(key.check(&mut l, true).is_err());
+    assert!(
+        zone.put(&mut l, &key, Frame::from_light(Light::default()))
+            .is_err()
+    );
     for invalid in [
         &[][..],
-        &[0],
+        &[2],
         &[0, 0, 0],
         &[1, 0],
         &[2, 0],

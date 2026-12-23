@@ -4,7 +4,7 @@ use super::Library;
 use crate::bindings::{Sequence, Step, motion};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -27,28 +27,90 @@ struct Staged {
     destination: usize,
 }
 
-/// Find the original name or its first free numbered variant. An ambiguous
-/// local name is always occupied and cannot stand in for a unique target.
-pub(super) fn resolve_name<'a>(
-    macros: impl Iterator<Item = &'a Sequence> + Clone,
-    seq: &mut Sequence,
-) -> Option<usize> {
-    let mut base = seq.name.clone();
-    while base.len() > 80 {
-        base.pop();
-    }
-    let mut i = 2;
-    loop {
-        let mut matches = macros
-            .clone()
-            .enumerate()
-            .filter(|(_, m)| m.name == seq.name);
-        let (index, existing) = matches.next()?;
-        if matches.next().is_none() && existing.same_import(seq) {
-            return Some(index);
+/// Only one append-only merge uses these indexes. A subsequent group, edit
+/// or rollback always starts with the names actually in the library.
+#[derive(Default)]
+pub(super) struct Resolver<'a> {
+    originals: BTreeMap<&'a str, String>,
+    preview: Names,
+    actual: Names,
+}
+
+#[derive(Default)]
+struct Names {
+    indexed: Option<usize>,
+    // None is an ambiguous saved name. It occupies a slot but cannot match.
+    exact: HashMap<String, Option<usize>>,
+    numbered: HashMap<String, Vec<Option<usize>>>,
+}
+
+impl Names {
+    fn resolve(
+        &mut self,
+        seq: &mut Sequence,
+        saved: &[Sequence],
+        staged: &[Staged],
+    ) -> Option<usize> {
+        let get = |i: usize| {
+            saved
+                .get(i)
+                .unwrap_or_else(|| &staged[i - saved.len()].original)
+        };
+        let count = saved.len() + staged.len();
+        // Single-action profile imports are common. Pay for an index only
+        // on a second lookup, including the first numbered-name collision.
+        let start = self.indexed.replace(0);
+        if start.is_none() {
+            let mut matches = (0..count).filter(|&i| get(i).name == seq.name);
+            let i = matches.next()?;
+            if matches.next().is_none() && get(i).same_import(seq) {
+                return Some(i);
+            }
         }
-        seq.name = format!("{base} ({i})");
-        i += 1;
+        for i in start.unwrap_or(0)..count {
+            self.exact
+                .entry(get(i).name.clone())
+                .and_modify(|e| *e = None)
+                .or_insert(Some(i));
+        }
+        self.indexed = Some(count);
+        if let Some(i) = *self.exact.get(&seq.name)?
+            && get(i).same_import(seq)
+        {
+            return Some(i);
+        }
+        let base = &seq.name[..seq.name.floor_char_boundary(80)];
+        // Track only the uninterrupted run starting at (2). Never infer an
+        // alias from a literal suffix, or reuse a copy beyond a numbering gap.
+        let occupied = self.numbered.entry(base.to_owned()).or_default();
+        let mut n = 0;
+        loop {
+            if n == occupied.len() {
+                let name = format!("{base} ({})", n + 2);
+                let Some(&entry) = self.exact.get(&name) else {
+                    seq.name = name;
+                    return None;
+                };
+                occupied.push(entry);
+            }
+            if let Some(i) = occupied[n]
+                && get(i).same_actions(seq)
+            {
+                seq.name.clone_from(&get(i).name);
+                return Some(i);
+            }
+            n += 1;
+        }
+    }
+}
+
+impl Resolver<'_> {
+    pub(super) fn insert(&mut self, library: &mut Library, mut seq: Sequence) -> usize {
+        if let Some(i) = self.actual.resolve(&mut seq, &library.macros, &[]) {
+            return i;
+        }
+        library.macros.push(seq);
+        library.macros.len() - 1
     }
 }
 
@@ -190,18 +252,20 @@ impl Session {
         library: &mut Library,
         source: &'a Sequence,
         names: &BTreeMap<&str, String>,
-        originals: &mut BTreeMap<&'a str, String>,
+        resolver: &mut Resolver<'a>,
     ) -> Result<usize> {
         let mut seq = redirect(source, names);
         if self.choices.0.is_empty() {
-            return Ok(library.merge_one(seq));
+            return Ok(resolver.insert(library, seq));
         }
-        let mut original = redirect(source, originals);
-        let preview = library.macros[..self.saved]
-            .iter()
-            .chain(self.staged.iter().map(|m| &m.original));
-        let existing = resolve_name(preview, &mut original);
-        originals.insert(&source.name, original.name.clone());
+        let mut original = redirect(source, &resolver.originals);
+        let existing =
+            resolver
+                .preview
+                .resolve(&mut original, &library.macros[..self.saved], &self.staged);
+        resolver
+            .originals
+            .insert(&source.name, original.name.clone());
         if let Some(index) = existing {
             let destination = if index < self.saved {
                 index
@@ -217,7 +281,7 @@ impl Session {
         }
         let destination = if let Some(target) = self.choices.0.get(&original.name) {
             Self::target(&library.macros, &seq, target)?
-        } else if let Some(index) = resolve_name(library.macros.iter(), &mut seq) {
+        } else if let Some(index) = resolver.actual.resolve(&mut seq, &library.macros, &[]) {
             // Resolving children can make a repeated import an exact match.
             index
         } else {
@@ -260,6 +324,101 @@ mod tests {
             name: name.into(),
             steps,
         }
+    }
+
+    #[test]
+    fn same_name_import_uses_first_gap_and_ignores_ambiguous_matches() -> Result<()> {
+        let delay = |name, ms| seq(name, vec![Delay(ms)]);
+        let mut lib = Library {
+            macros: vec![
+                delay("Tap", 1),
+                delay("Tap (2)", 2),
+                delay("Tap (2)", 2),
+                delay("Tap (4)", 4),
+            ],
+            ..Default::default()
+        };
+        let incoming = [
+            delay("Tap", 4),
+            delay("Tap", 2),
+            delay("Tap (2)", 2),
+            delay("Tap (6)", 6),
+            delay("Tap", 6),
+            delay("Tap", 4),
+        ];
+        let names = lib.merge_group(&incoming, &Choices::default())?;
+        assert_eq!(names["Tap"], "Tap (3)");
+        assert_eq!(
+            &lib.macros[4..],
+            &[
+                delay("Tap (3)", 4),
+                delay("Tap (5)", 2),
+                delay("Tap (2) (2)", 2),
+                delay("Tap (6)", 6),
+            ]
+        );
+        let imported = lib.clone();
+        lib.merge_group(&incoming, &Choices::default())?;
+        assert_eq!(lib, imported);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_long_names_share_a_utf8_safe_numbering_prefix_only_on_conflict() -> Result<()> {
+        let prefix = "x".repeat(79);
+        let a = format!("{prefix}é");
+        let b = format!("{prefix}ö");
+        let mut lib = Library::default();
+        let incoming = (0..64)
+            .map(|n| seq(if n % 2 == 0 { &a } else { &b }, vec![Delay(n)]))
+            .collect::<Vec<_>>();
+        lib.merge_group(&incoming, &Choices::default())?;
+        assert_eq!(&lib.macros[..2], &incoming[..2]);
+        for (n, m) in lib.macros.iter().enumerate().skip(2) {
+            assert_eq!(m.name, format!("{prefix} ({n})"));
+            assert_eq!(m.steps, incoming[n].steps);
+        }
+        lib.merge_group(&incoming, &Choices::default())?;
+        assert_eq!(lib.macros.len(), incoming.len());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reuse_rolls_back_nested_names_before_retry() -> Result<()> {
+        let mut lib = Library {
+            macros: vec![
+                seq("Child", vec![Delay(1)]),
+                seq("Saved", vec![Delay(2)]),
+                seq("Caller", vec![Macro("Saved".into())]),
+            ],
+            ..Default::default()
+        };
+        let before = lib.clone();
+        let choices = Choices(
+            [
+                ("Child (2)".into(), "Saved".into()),
+                ("Last".into(), "Saved".into()),
+            ]
+            .into(),
+        );
+        let mut session = Session::new(&choices, lib.macros.len());
+        let mut incoming = [
+            seq("Caller", vec![Macro("Child".into())]),
+            seq("Child", vec![Delay(2)]),
+            seq("Caller (2)", vec![Delay(3)]),
+            seq("Last", vec![Delay(9)]),
+        ];
+        assert!(lib.merge_session(&incoming, &mut session).is_err());
+        assert_eq!(lib, before);
+        assert_eq!(session.checkpoint(), 0);
+        incoming[3].steps = vec![Delay(2)];
+        let names = lib.merge_session(&incoming, &mut session)?;
+        session.verify()?;
+        assert_eq!(names["Caller"], "Caller");
+        assert_eq!(names["Child"], "Saved");
+        assert_eq!(names["Caller (2)"], "Caller (2) (2)");
+        assert_eq!(&lib.macros[3..], &[seq("Caller (2) (2)", vec![Delay(3)])]);
+        Ok(())
     }
 
     #[test]

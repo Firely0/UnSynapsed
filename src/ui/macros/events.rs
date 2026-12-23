@@ -41,11 +41,11 @@ impl Tool {
     pub(super) fn unavailable(self, layout: MacroLayout) -> Option<&'static str> {
         match (self, layout) {
             (Tool::Delay, MacroLayout::Sequence | MacroLayout::Phased) => {
-                Some("Use Standard Macro for recorded and inserted delays.")
+                Some(tr("Use Standard Macro for recorded and inserted delays."))
             }
-            (Tool::Macro, MacroLayout::Phased) => {
-                Some("Use Standard or Sequence Macro to insert another macro.")
-            }
+            (Tool::Macro, MacroLayout::Phased) => Some(tr(
+                "Use Standard or Sequence Macro to insert another macro.",
+            )),
             _ => None,
         }
     }

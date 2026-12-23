@@ -1,6 +1,6 @@
 use super::*;
 pub(super) fn label(model: u16, action: Adjustment) -> String {
-    format!("{} · {}", games::device_name(model), action.label())
+    format!("{} · {}", games::device_name(model), notice(action.label()))
 }
 pub(super) fn valid(model: u16, action: Adjustment, key: Chord) -> bool {
     if matches!(action, Adjustment::Clutch(_)) && key.mods != 0 {
@@ -76,7 +76,7 @@ pub(super) fn editor(ui: &mut Ui, d: &mut Destination, key: Chord) -> bool {
     let id = ui.make_persistent_id(("dpi-clutch-split", *model));
     let mut split = xy[0] != xy[1] || ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     ui.horizontal_wrapped(|ui| {
-        ui.label("Hold for");
+        ui.label(tr("Hold for"));
         ui.add(
             DragValue::new(&mut xy[0])
                 .speed(step)
@@ -84,7 +84,7 @@ pub(super) fn editor(ui: &mut Ui, d: &mut Destination, key: Chord) -> bool {
                 .suffix(" DPI"),
         );
         if f.xy == Some(true) {
-            ui.checkbox(&mut split, "Enable X/Y");
+            ui.checkbox(&mut split, tr("Enable X/Y"));
         }
         if split {
             ui.label("Y");
@@ -102,14 +102,14 @@ pub(super) fn editor(ui: &mut Ui, d: &mut Destination, key: Chord) -> bool {
     if key.mods != 0 {
         caption(
             ui,
-            "Choose a function key without modifiers for a held action.",
+            tr("Choose a function key without modifiers for a held action."),
         );
         return false;
     }
     if !valid(*model, Adjustment::Clutch(*xy), key) {
         caption(
             ui,
-            format!("Use a multiple of {step} DPI in the sensor range."),
+            trf!("Use a multiple of {0} DPI in the sensor range.", step),
         );
         return false;
     }

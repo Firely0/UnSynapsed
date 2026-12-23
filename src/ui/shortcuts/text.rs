@@ -16,9 +16,9 @@ impl Block {
     }
     pub(super) fn label(&self) -> String {
         if self.name.is_empty() {
-            "Text Function".into()
+            tr("Text Function").into()
         } else {
-            format!("Text · {}", self.name)
+            trf!("Text · {0}", self.name)
         }
     }
     pub(super) fn paste(&self, owner: &mut Option<arboard::Clipboard>) -> anyhow::Result<()> {
@@ -31,12 +31,14 @@ impl Block {
             TextEdit::singleline(&mut self.name)
                 .char_limit(48)
                 .desired_width(width)
-                .hint_text("Name this text block"),
+                .hint_text(tr("Name this text block")),
         );
         characters::field(ui, &mut self.body, characters::Limit::Block, width);
         caption(
             ui,
-            "Each press replaces the clipboard and pastes into the active application. Text is stored in local settings. Avoid passwords and secrets.",
+            tr(
+                "Each press replaces the clipboard and pastes into the active application. Text is stored in local settings. Avoid passwords and secrets.",
+            ),
         );
     }
     pub(super) fn allowed(&self, key: Chord, links: &[Link]) -> bool {

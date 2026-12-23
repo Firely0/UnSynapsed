@@ -9,8 +9,10 @@ mod effect;
 mod files;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
-type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 use std::time::Instant;
+type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
+
+use crate::ui::studio::output_name;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Handle {
@@ -116,6 +118,7 @@ fn panel(ui: &mut Ui, width: f32, height: f32, contents: impl FnOnce(&mut Ui)) {
 }
 fn title_field(ui: &mut Ui, title: &mut String, placeholder: &str, width: f32) -> Response {
     let id = ui.make_persistent_id(("studio-name", placeholder));
+    let placeholder = tr(placeholder);
     if ui.memory(|m| m.has_focus(id)) || title.is_empty() {
         return ui.add(
             TextEdit::singleline(title)
@@ -141,6 +144,27 @@ fn title_field(ui: &mut Ui, title: &mut String, placeholder: &str, width: f32) -
 fn swatch(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
+// The engine treats a layer with the effect's built-in name as unnamed
+// and follows effect changes. Never change a stored name just to render it.
+fn layer_label(layer: &Layer) -> &str {
+    if layer.name == layer.kind.label() {
+        tr(layer.kind.label())
+    } else {
+        &layer.name
+    }
+}
+
+fn blend_label(mode: Blend) -> &'static str {
+    match mode {
+        Blend::Normal => tr("Normal"),
+        Blend::Add => tr("Additive"),
+        Blend::Multiply => tr("Multiply"),
+        Blend::Screen => tr("Screen blend"),
+        Blend::Lighten => tr("Lighten"),
+        Blend::Darken => tr("Darken"),
+    }
+}
+
 impl Editor {
     fn load(&mut self, name: &str, t: Timeline) {
         *self = Self {
@@ -184,7 +208,7 @@ impl Editor {
             });
         let undo = can_undo && !redo && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
         if (ui
-            .add_enabled(!self.history.is_empty(), Button::new("Undo"))
+            .add_enabled(!self.history.is_empty(), Button::new(tr("Undo")))
             .clicked()
             || undo)
             && let Some(old) = self.history.pop()
@@ -192,7 +216,7 @@ impl Editor {
             self.redo.push(std::mem::replace(&mut self.draft, old));
         }
         if (ui
-            .add_enabled(!self.redo.is_empty(), Button::new("Redo"))
+            .add_enabled(!self.redo.is_empty(), Button::new(tr("Redo")))
             .clicked()
             || redo)
             && let Some(next) = self.redo.pop()
@@ -203,16 +227,16 @@ impl Editor {
         if command(
             ui,
             if playing {
-                "Pause preview"
+                tr("Pause preview")
             } else {
-                "Play preview"
+                tr("Play preview")
             },
         )
         .clicked()
         {
             self.animation = (!playing).then(|| (Instant::now(), self.position));
         }
-        if command(ui, "Rewind").clicked() {
+        if command(ui, tr("Rewind")).clicked() {
             self.animation = None;
             self.position = 0;
         }
@@ -238,7 +262,7 @@ impl Editor {
         ui.painter().text(
             r.left_center(),
             Align2::LEFT_CENTER,
-            "TIMELINE",
+            tr("TIMELINE"),
             FontId::proportional(13.),
             SOFT,
         );
@@ -289,7 +313,7 @@ impl Editor {
                             }
                         }
                         let color = if l.enabled() { INK } else { SOFT };
-                        let name = input_line(ui, &l.name, 14., left.width() - 22., color);
+                        let name = input_line(ui, layer_label(l), 14., left.width() - 22., color);
                         painter.galley(
                             left.left_center() + vec2(18., -name.size().y / 2.),
                             name,
@@ -402,7 +426,7 @@ impl Editor {
                             }
                         }
                         if s.hovered() && s.hover_pos().is_some_and(|p| left.contains(p)) {
-                            s.on_hover_text(format!("{} · Drag to reorder layers", l.name));
+                            s.on_hover_text(trf!("{0} · Drag to reorder layers", layer_label(l)));
                         }
                     });
                 }
@@ -426,24 +450,31 @@ impl Editor {
     }
     fn properties(&mut self, ui: &mut Ui, zones: &Zones) {
         let l = &mut self.draft.layers[self.selected];
-        overline(ui, &l.kind.label().to_uppercase());
+        overline(ui, &crate::i18n::uppercase(tr(l.kind.label())));
         ui.add_space(7.);
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
         ui.horizontal_wrapped(|ui| {
+            let mut label = layer_label(l).to_owned();
             let name_response =
-                title_field(ui, &mut l.name, "Layer name", ui.available_width() - 10.);
+                title_field(ui, &mut label, "Layer name", ui.available_width() - 10.);
+            if name_response.changed() {
+                l.name = label;
+            }
             if std::mem::take(&mut self.canvas.rename) {
                 name_response.request_focus();
             }
         });
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("kind")
-                .selected_text(l.kind.label())
+                .width((text_width(ui, tr(l.kind.label()), 14.) + 44.).clamp(84., 224.))
+                .selected_text(tr(l.kind.label()))
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
                         if (kind != Kind::Audio || crate::meter::AVAILABLE)
-                            && ui.selectable_label(l.kind == kind, kind.label()).clicked()
+                            && ui
+                                .selectable_label(l.kind == kind, tr(kind.label()))
+                                .clicked()
                         {
                             l.change(kind);
                             ui.close();
@@ -451,16 +482,17 @@ impl Editor {
                     }
                 });
             ComboBox::from_id_salt("blend")
-                .selected_text(format!("{:?}", l.blend))
+                .width((text_width(ui, blend_label(l.blend), 14.) + 44.).clamp(84., 224.))
+                .selected_text(blend_label(l.blend))
                 .show_ui(ui, |ui| {
                     for b in Blend::ALL {
-                        ui.selectable_value(&mut l.blend, b, format!("{b:?}"));
+                        ui.selectable_value(&mut l.blend, b, blend_label(b));
                     }
                 });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut l.visible, "Visible");
-            if small(ui, "Reset effect").clicked() {
+            ui.checkbox(&mut l.visible, tr("Visible"));
+            if small(ui, tr("Reset effect")).clicked() {
                 l.reset();
             }
         });
@@ -468,7 +500,7 @@ impl Editor {
             ui.add(
                 Slider::new(&mut l.opacity, 0..=100)
                     .suffix("%")
-                    .text("Opacity"),
+                    .text(tr("Opacity")),
             );
             if !matches!(
                 l.kind,
@@ -477,25 +509,26 @@ impl Editor {
                 ui.checkbox(
                     &mut l.reverse,
                     if l.kind == Kind::Wheel {
-                        "Counterclockwise"
+                        tr("Counterclockwise")
                     } else {
-                        "Reverse"
+                        tr("Reverse")
                     },
                 );
             }
             if matches!(l.kind, Kind::Wave | Kind::Tidal | Kind::Fire) {
-                ui.label("Angle");
+                ui.label(tr("Angle"));
                 ui.add(DragValue::new(&mut l.angle).range(0..=359).suffix("°"));
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Start");
+        Grid::new("layer-time").num_columns(2).show(ui, |ui| {
+            ui.label(tr("Start time"));
             ui.add(
                 DragValue::new(&mut l.start)
                     .range(0..=l.end - 1)
                     .suffix(" ms"),
             );
-            ui.label("End");
+            ui.end_row();
+            ui.label(tr("End time"));
             ui.add(
                 DragValue::new(&mut l.end)
                     .range(l.start + 1..=self.draft.length)
@@ -503,9 +536,9 @@ impl Editor {
             );
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Zones");
+            ui.label(tr("Zones"));
             if ui
-                .selectable_label(l.mask.is_empty() && l.pixels.is_none(), "All zones")
+                .selectable_label(l.mask.is_empty() && l.pixels.is_none(), tr("All zones"))
                 .clicked()
             {
                 l.mask.clear();
@@ -517,10 +550,13 @@ impl Editor {
                 .flat_map(|(_, items)| items.iter().copied())
                 .collect();
             if l.target.is_some() && available.is_empty() && l.pixels.is_none() {
-                ui.label("Device unavailable");
+                ui.label(tr("Device unavailable"));
             }
             for (id, label) in available {
-                if ui.selectable_label(l.mask.contains(&id), label).clicked() && !l.mask.remove(&id)
+                if ui
+                    .selectable_label(l.mask.contains(&id), tr(label))
+                    .clicked()
+                    && !l.mask.remove(&id)
                 {
                     l.pixels = None;
                     l.mask.insert(id);
@@ -541,7 +577,7 @@ impl Editor {
                 self.toolbar(ui);
                 let prior = self.draft.clone();
                 let mut length = self.draft.length;
-                ui.label("Duration");
+                ui.label(tr("Duration"));
                 if ui
                     .add(
                         DragValue::new(&mut length)
@@ -556,7 +592,7 @@ impl Editor {
                 ui.add(
                     Slider::new(&mut self.draft.level, 0..=100)
                         .suffix("%")
-                        .text("Brightness"),
+                        .text(tr("Brightness")),
                 );
                 prior
             })
@@ -601,7 +637,7 @@ impl Editor {
         if zones.is_empty()
             && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, 0.)
         {
-            preview_chip(ui, rgb, self.draft.level, "Preview");
+            preview_chip(ui, rgb, self.draft.level, tr("Preview"));
         }
         for (&target, items) in zones {
             let selected = self.draft.selected(target);
@@ -610,12 +646,12 @@ impl Editor {
                 continue;
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label(target.name());
+                ui.label(output_name(target));
                 for (rank, &(id, label)) in items.iter().enumerate() {
                     if selected.uses(id)
                         && let Ok(rgb) = selected.sample(self.position, id, rank, battery, 0.)
                     {
-                        preview_chip(ui, rgb, selected.level, label);
+                        preview_chip(ui, rgb, selected.level, tr(label));
                     }
                 }
             });

@@ -29,6 +29,8 @@ For changes to the optional Windows accessory driver, follow `drivers/windows/RE
 
 Some devices can only acknowledge receipt. For those commands, document the missing readback and any manual recovery steps. Report the result as acknowledged unless you independently verified the change.
 
+For translation changes, see [Editing the desktop translations](locales/README.md). Include the page name, language and original label when reporting a wording or layout issue.
+
 ## Open a pull request
 
 Describe the change, how you tested it, and what remains unverified. Distinguish simulated results from physical device tests. Include a screenshot for visible UI changes.

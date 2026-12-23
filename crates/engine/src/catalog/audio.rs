@@ -15,7 +15,8 @@ pub(super) mod nommo;
 use anyhow::Context;
 use anyhow::{Result, ensure};
 pub(super) use modern::{
-    earbuds, headset_controls, headset_power, modern_receiver, receiver_online, validate_display,
+    dock_status, earbuds, headset_controls, headset_power, modern_receiver, receiver_online,
+    validate_display,
 };
 
 #[derive(Clone, Copy)]

@@ -10,7 +10,7 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
     ui.horizontal_wrapped(|ui| {
         for &m in vent::modes(pid) {
             if ui
-                .selectable_label(program.mode == m, m.label(pid))
+                .selectable_label(program.mode == m, tr(m.label(pid)))
                 .clicked()
             {
                 program.mode = m
@@ -20,13 +20,13 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
     if program.mode == Mode::Off {
         caption(
             ui,
-            "The pad stops cooling until you select another mode or use its fan button.",
+            tr("The pad stops cooling until you select another mode or use its fan button."),
         );
         return;
     }
     if pid == PAD || pid == CORE && program.mode == Mode::Curve {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Display");
+            ui.label(tr("Display"));
             if ui.selectable_label(!*rpm, "%").clicked() {
                 *rpm = false
             }
@@ -36,11 +36,11 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
         });
     }
     if program.mode == Mode::Auto && pid == CORE {
-        caption(ui, "The enclosure manages its fan automatically.");
+        caption(ui, tr("The enclosure manages its fan automatically."));
         return;
     }
     if pid != PWM || program.mode == Mode::Auto {
-        let labels = program.options(pid);
+        let labels = program.options(pid).into_iter().map(tr).collect::<Vec<_>>();
         if let Some(index) = option_strip(ui, &labels, usize::from(program.index_for(pid))) {
             if program.mode == Mode::Fixed {
                 program.fixed = index as u8
@@ -53,7 +53,7 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
         Mode::Fixed => {
             let n = &mut program.levels[program.fixed as usize];
             let (lo, hi) = vent::limits(pid);
-            let unit = if pid == PWM { "% duty" } else { " RPM" };
+            let unit = if pid == PWM { tr("% duty") } else { " RPM" };
             let pct = pid == PAD && !*rpm;
             let mut v = if pct {
                 (u32::from(*n) * 100 / u32::from(hi)) as u16
@@ -82,8 +82,8 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
             if pid == PAD {
                 caption(
                     ui,
-                    format!(
-                        "{} RPM · {}%",
+                    trf!(
+                        "{0} RPM · {1}%",
                         *n,
                         (u32::from(*n) * 100 + u32::from(hi) / 2) / u32::from(hi)
                     ),
@@ -92,10 +92,10 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
         }
         Mode::Curve => {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Temperature");
+                ui.label(tr("Temperature"));
                 for &sensor in vent::sources(pid) {
                     if ui
-                        .selectable_label(program.source == sensor, sensor.name())
+                        .selectable_label(program.source == sensor, tr(sensor.name()))
                         .clicked()
                     {
                         program.source = sensor;
@@ -162,7 +162,7 @@ impl App {
                         .names
                         .get(&i)
                         .cloned()
-                        .unwrap_or_else(|| vent::name(pid, i));
+                        .unwrap_or_else(|| notice(vent::name(pid, i)));
                     if let Some(n) = rpm.get(&i) {
                         label.push_str(&format!(" · {n} RPM"))
                     }
@@ -185,9 +185,9 @@ impl App {
             let mut label = ui
                 .data(|d| d.get_temp::<String>(key))
                 .or_else(|| plans.names.get(&port).cloned())
-                .unwrap_or_else(|| vent::name(pid, port));
+                .unwrap_or_else(|| notice(vent::name(pid, port)));
             ui.horizontal_wrapped(|ui| {
-                ui.label("Fan name");
+                ui.label(tr("Fan name"));
                 let response = ui.add(
                     TextEdit::singleline(&mut label)
                         .desired_width(178.)
@@ -196,31 +196,36 @@ impl App {
                 if response.changed() {
                     ui.data_mut(|d| d.insert_temp(key, label.clone()));
                 }
-                if response.lost_focus() {
-                    if !label.trim().is_empty() && !label.chars().any(char::is_control) {
-                        plans.names.insert(port, label.trim().into());
-                    }
-                    ui.data_mut(|d| d.remove::<String>(key));
+                // Keep the translated default out of the user's saved names.
+                if response.lost_focus()
+                    && let Some(edited) = ui.data_mut(|d| d.remove_temp::<String>(key))
+                    && !edited.trim().is_empty()
+                    && !edited.chars().any(char::is_control)
+                {
+                    plans.names.insert(port, edited.trim().to_owned());
                 }
             });
         }
+        let idle = self.pending.is_none() && self.confirmation.is_none();
         ui.push_id(channel_key, |ui| {
-            channel(ui, pid, &mut program, &mut plans.show_rpm)
+            ui.add_enabled_ui(pid != PAD || !connected || idle, |ui| {
+                channel(ui, pid, &mut program, &mut plans.show_rpm)
+            });
         });
         if let Some(v) = current {
-            caption(ui, format!("On device · {}", v.title()));
+            caption(ui, trf!("On device · {0}", notice(v.title())));
             if let Reading::Core { low, high, .. } = v {
-                caption(ui, format!("Available   {low}–{high} RPM"));
+                caption(ui, trf!("Available   {0}–{1} RPM", low, high));
             }
         } else if let Some(e) = errors.get(&port) {
-            caption(ui, e);
+            caption(ui, notice(e));
         }
         let mut saved_all = false;
         if pid == PWM {
             ui.horizontal_wrapped(|ui| {
                 let linked_now =
-                    ui.checkbox(&mut plans.linked, "Link ports").changed() && plans.linked;
-                if (!plans.linked && small(ui, "Copy to all fans").clicked())
+                    ui.checkbox(&mut plans.linked, tr("Link ports")).changed() && plans.linked;
+                if (!plans.linked && small(ui, tr("Copy to all fans")).clicked())
                     || linked_now
                     || (plans.linked && program != base)
                 {
@@ -236,11 +241,18 @@ impl App {
             }
             plans.channels.insert(port, program.clone());
             if let Err(e) = plans.validate(pid) {
-                caption(ui, e.to_string());
+                caption(ui, notice(e.to_string()));
                 return;
             }
             form.set(k.clone(), Preference::Fans(Box::new(plans.clone())));
         }
+        let direct = pid == PAD
+            && session.is_none()
+            && program.mode != Mode::Curve
+            && matches!(
+                current,
+                Some(Reading::Pad { .. } | Reading::PadTargets { .. })
+            );
         let mut review = false;
         if let Some(old) =
             hardware::completed_edit(ui, channel_key.with("change"), before, plans.clone())
@@ -248,8 +260,8 @@ impl App {
             if !self.save_completed_preferences(p, form, std::slice::from_ref(&k)) {
                 return;
             }
-            // Changing units, names or curve points is a local edit. Enter
-            // review on a completed single-channel preset or speed edit.
+            // Changing units, names or curve points is local. Only a
+            // completed single-channel preset or speed edit can reach the fan.
             review = !plans.linked
                 && program.mode != Mode::Curve
                 && current.is_some_and(|v| {
@@ -257,11 +269,13 @@ impl App {
                         .get(&port)
                         .map_or_else(|| v.initial(pid) != program, |prior| prior != &program)
                         && v.allows(program.mode)
-                        && v.target(&program, None).is_ok_and(|next| !v.same(next))
+                        && v.target(&program, None).is_ok_and(|next| {
+                            (pid == PAD && program.mode == Mode::Off) || !v.same(next)
+                        })
                 });
         }
         if let Some(status) = session {
-            caption(ui, format!("Fan control active · {}", status.profile));
+            caption(ui, trf!("Fan control active · {0}", status.profile));
             if profile != status.profile
                 || status
                     .active
@@ -271,16 +285,25 @@ impl App {
             {
                 caption(
                     ui,
-                    "Stop the session and review the saved changes to use them.",
+                    tr("Stop the session and review the saved changes to use them."),
                 );
             }
             if let Some(t) = status.temperature {
-                caption(ui, format!("Temperature   {:.1} °C", f32::from(t) / 10.));
+                caption(
+                    ui,
+                    trf!(
+                        "Temperature   {0} °C",
+                        format_args!("{:.1}", f32::from(t) / 10.)
+                    ),
+                );
             }
             for (&i, v) in &status.reported {
-                caption(ui, format!("{} · {}", vent::name(pid, i), v.title()));
+                caption(
+                    ui,
+                    format!("{} · {}", notice(vent::name(pid, i)), notice(v.title())),
+                );
             }
-            if command(ui, "Stop fan session").clicked() && self.pending.is_none() {
+            if command(ui, tr("Stop fan session")).clicked() && self.pending.is_none() {
                 self.send(Job::Fans(Box::new(Request {
                     pid,
                     profile,
@@ -293,22 +316,34 @@ impl App {
             if !errors.contains_key(&port) {
                 caption(
                     ui,
-                    "Connect the controller and read fan settings to use this profile.",
+                    tr("Connect the controller and read fan settings to use this profile."),
                 );
             }
             return;
         }
-        if self.pending.is_some() {
-            caption(ui, "Waiting for the device before reviewing fan settings.");
+        if !idle {
+            caption(
+                ui,
+                tr("Waiting for the device before reviewing fan settings."),
+            );
             return;
         }
         ui.horizontal_wrapped(|ui| {
             if current.is_some_and(|v| v.allows(program.mode)) {
-                review |= command(ui, "Review fan settings").clicked();
+                if direct {
+                    if let Some(v) = current
+                        && let Ok(target) = v.target(&program, None)
+                        && !v.same(target)
+                    {
+                        review |= command(ui, trf!("Apply saved {0}", notice(target.title()))).clicked();
+                    }
+                } else {
+                    review |= command(ui, tr("Review fan settings")).clicked();
+                }
             } else if matches!(current, Some(Reading::PadUnknown(_))) {
-                caption(ui, "Set a fixed speed or preset first. Curves need a verified fan setting to restore.");
+                caption(ui, tr("Set a fixed speed or preset first. Curves need a verified fan setting to restore."));
             } else if current.is_some() {
-                caption(ui, "Check the current fan speed before changing it.");
+                caption(ui, tr("Check the current fan speed before changing it."));
             }
             if pid == PWM
                 && plans
@@ -318,7 +353,7 @@ impl App {
                     .count()
                     > 1
             {
-                saved_all = command(ui, "Review connected fans").clicked();
+                saved_all = command(ui, tr("Review connected fans")).clicked();
             }
         });
         if review || saved_all {
@@ -334,14 +369,66 @@ impl App {
                     .iter()
                     .all(|(n, p)| live.get(n).is_some_and(|v| v.allows(p.mode)))
             {
-                self.confirmation = Some(Job::Fans(Box::new(Request {
+                let job = Job::Fans(Box::new(Request {
                     pid,
                     profile,
                     start: Some((plans, live)),
-                })));
+                }));
+                if direct && !saved_all {
+                    self.send(job);
+                } else {
+                    self.confirmation = Some(job);
+                }
             } else {
                 self.info("Check the selected fan channels and read the controller again.");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_pad_settings_never_sends_a_saved_speed_or_skips_curve_review() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &crate::catalog::PRODUCTS[&PAD];
+        app.hardware.connected.push(PAD);
+        app.hardware.selected = Some(PAD);
+        let off = Reading::Pad {
+            software: false,
+            mode: 6,
+            step: 0,
+        };
+        for (actual, mode, quick) in [
+            (off, Mode::Fixed, true),
+            (off, Mode::Curve, false),
+            (Reading::PadUnknown([9, 9, 0]), Mode::Fixed, false),
+        ] {
+            app.hardware
+                .received(PAD, Ok(vec![(Control::Vent(1), Ok(Value::Vent(actual)))]));
+            let mut program = Program::default_for(PAD);
+            program.mode = mode;
+            let plans = Plans {
+                channels: BTreeMap::from([(1, program)]),
+                ..Default::default()
+            };
+            let mut form = Form {
+                saved: Preferences::from([(vent::key(PAD), Preference::Fans(Box::new(plans)))]),
+                ..Default::default()
+            };
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(430.);
+                app.fan_card(ui, p, &mut form);
+            });
+            let review = output.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text()==tr("Review fan settings"))
+            });
+            assert_eq!(review, !quick, "{actual:?} {mode:?}");
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+            assert!(form.draft.is_empty());
         }
     }
 }

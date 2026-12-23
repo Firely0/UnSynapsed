@@ -20,9 +20,9 @@ pub(super) fn show(
         ui.add_enabled_ui(!live, |ui| {
             let more = p.channels.iter().any(|c| !c.visible);
             ui.add_enabled_ui(more, |ui| {
-                ui.menu_button("Add input", |ui| {
+                ui.menu_button(tr("Add input"), |ui| {
                     for (i, c) in p.channels.iter_mut().enumerate() {
-                        if !c.visible && ui.button(CHANNELS[i]).clicked() {
+                        if !c.visible && ui.button(tr(CHANNELS[i])).clicked() {
                             c.visible = true;
                             ui.close();
                         }
@@ -31,9 +31,9 @@ pub(super) fn show(
             });
         });
         let tip = if live {
-            "Stop the mixer to change audio devices."
+            tr("Stop the mixer to change audio devices.")
         } else {
-            "Choose a separate playback device for each source. Route apps to those devices in system sound settings."
+            tr("Choose a separate playback device for each source. Route apps to those devices in system sound settings.")
         };
         caption(ui, tip);
     });
@@ -80,21 +80,23 @@ impl Panel<'_> {
     fn outputs(&mut self, ui: &mut Ui, p: &mut Preset) {
         let width = 2. * WIDTH + ui.spacing().item_spacing.x;
         ui.set_width(width);
-        heading(ui, "Output");
+        heading(ui, tr("Output"));
         ui.horizontal_top(|ui| {
             for (bus, title) in OUTPUTS.into_iter().enumerate() {
                 ui.push_id(("master", bus), |ui| {
                     strip(ui, |ui| {
-                        ui.strong(title);
+                        ui.strong(tr(title));
                         let out = &mut p.outputs[bus];
-                        let label = out.map_or("No output", |k| self.devices.outputs.label(k));
+                        let label = out.map_or(tr("No output"), |k| {
+                            self.devices.outputs.label_or(k, tr("Unavailable"))
+                        });
                         ui.add_enabled_ui(!self.live, |ui| {
                             ComboBox::from_id_salt("out")
                                 .width(WIDTH - 10.)
                                 .truncate()
                                 .selected_text(label)
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(out, None, "No output");
+                                    ui.selectable_value(out, None, tr("No output"));
                                     for d in &self.devices.outputs.available {
                                         ui.selectable_value(out, Some(d.key), &d.label);
                                     }
@@ -104,11 +106,19 @@ impl Panel<'_> {
                         });
                         meter(ui, self.peaks[N + bus]);
                         let level = &mut p.master[bus];
-                        let kind = if bus == 0 { "Stream" } else { "Playback" };
-                        let (value, active) = fader(ui, level.value, title, kind);
+                        let kind = if bus == 0 {
+                            tr("Stream")
+                        } else {
+                            tr("Playback")
+                        };
+                        let (value, active) = fader(ui, level.value, tr(title), kind);
                         self.dragging |= active;
                         level.value = value;
-                        let text = if level.enabled { "Mute" } else { "Muted" };
+                        let text = if level.enabled {
+                            tr("Mute")
+                        } else {
+                            tr("Muted")
+                        };
                         if ui.selectable_label(!level.enabled, text).clicked() {
                             level.enabled = !level.enabled;
                         }
@@ -121,18 +131,18 @@ impl Panel<'_> {
             true,
             |ui| {
                 ui.add_enabled_ui(p.outputs[1].is_some() || p.monitor, |ui| {
-                    ui.checkbox(&mut p.monitor, "Monitor Stream Mix")
-                        .on_hover_text("Listen to the stream channels through the playback output at its own master level.");
+                    ui.checkbox(&mut p.monitor, tr("Monitor Stream Mix"))
+                        .on_hover_text(tr("Listen to the stream channels through the playback output at its own master level."));
                 });
             },
             |ui, bus| {
-                ui.add_sized(vec2(width, 28.), Label::new(OUTPUTS[bus]));
+                ui.add_sized(vec2(width, 28.), Label::new(tr(OUTPUTS[bus])));
             },
         );
     }
     fn inputs(&mut self, ui: &mut Ui, p: &mut Preset) {
         ui.vertical(|ui| {
-            heading(ui, "Input");
+            heading(ui, tr("Input"));
             ui.horizontal_top(|ui| {
                 for index in (HEADPHONES..N).chain(0..HEADPHONES) {
                     let c = &mut p.channels[index];
@@ -149,16 +159,20 @@ impl Panel<'_> {
     fn channel(&mut self, ui: &mut Ui, index: usize, c: &mut Channel, monitor: bool) {
         ui.set_width(WIDTH);
         strip(ui, |ui| {
-            ui.strong(CHANNELS[index]);
+            ui.strong(tr(CHANNELS[index]));
             ui.add_enabled_ui(!self.live, |ui| {
                 source(ui, self.devices, self.pid, index, &mut c.source);
             });
             meter(ui, self.peaks[index]);
-            self.dragging |= pair(ui, CHANNELS[index], c);
-            let text = if c.linked { "Linked" } else { "Link levels" };
+            self.dragging |= pair(ui, tr(CHANNELS[index]), c);
+            let text = if c.linked {
+                tr("Linked")
+            } else {
+                tr("Link levels")
+            };
             if ui
                 .selectable_label(c.linked, text)
-                .on_hover_text("Use the stream level for both mixes")
+                .on_hover_text(tr("Use the stream level for both mixes"))
                 .clicked()
             {
                 c.linked = !c.linked;
@@ -173,8 +187,8 @@ impl Panel<'_> {
             |ui| {
                 if index < HEADPHONES
                     && ui
-                        .add_enabled(!self.live, Button::new("Remove").small())
-                        .on_hover_text("Hide this input and clear its source")
+                        .add_enabled(!self.live, Button::new(tr("Remove")).small())
+                        .on_hover_text(tr("Hide this input and clear its source"))
                         .clicked()
                 {
                     c.visible = false;
@@ -184,7 +198,7 @@ impl Panel<'_> {
             |ui, bus| {
                 ui.add_enabled_ui(!(monitor && bus == 1), |ui| {
                     let mut value = c.mix[if monitor { 0 } else { bus }].enabled;
-                    let text = format!("{} → {}", CHANNELS[index], OUTPUTS[bus]);
+                    let text = format!("{} → {}", tr(CHANNELS[index]), tr(OUTPUTS[bus]));
                     if ui
                         .add_sized(vec2(28., 28.), Checkbox::without_text(&mut value))
                         .on_hover_text(text)
@@ -216,7 +230,7 @@ fn routing(
         ui.painter().text(
             marker.left_center(),
             Align2::LEFT_CENTER,
-            "ROUTING",
+            tr("ROUTING"),
             FontId::proportional(15.),
             GREEN,
         );
@@ -243,21 +257,23 @@ fn strip(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
         });
 }
 fn source(ui: &mut Ui, devices: &Devices, pid: u16, index: usize, choice: &mut Option<Feed>) {
-    let label = choice.map_or("Choose source", |s| devices.source(s).label(s.key()));
+    let label = choice.map_or(tr("Choose source"), |s| {
+        devices.source(s).label_or(s.key(), tr("Unavailable"))
+    });
     ComboBox::from_id_salt("source")
         .selected_text(label)
         .truncate()
         .width(WIDTH - 10.)
         .show_ui(ui, |ui| {
-            ui.selectable_value(choice, None, "No input");
+            ui.selectable_value(choice, None, tr("No input"));
             for (title, list, map) in [
                 (
-                    "Playback devices",
+                    tr("Playback devices"),
                     &devices.outputs,
                     Feed::Output as fn(outputs::Key) -> Feed,
                 ),
                 (
-                    "Recording devices",
+                    tr("Recording devices"),
                     &devices.inputs,
                     Feed::Input as fn(outputs::Key) -> Feed,
                 ),
@@ -274,7 +290,7 @@ fn source(ui: &mut Ui, devices: &Devices, pid: u16, index: usize, choice: &mut O
                     }
                 }
                 if !found {
-                    caption(ui, "No matching devices");
+                    caption(ui, tr("No matching devices"));
                 }
             }
         })
@@ -329,7 +345,11 @@ fn pair(ui: &mut Ui, name: &str, c: &mut Channel) -> bool {
                     ui,
                     c.mix[bus].value,
                     name,
-                    if bus == 0 { "Stream" } else { "Playback" },
+                    if bus == 0 {
+                        tr("Stream")
+                    } else {
+                        tr("Playback")
+                    },
                 );
                 if v != c.mix[bus].value {
                     c.edit(bus, v);

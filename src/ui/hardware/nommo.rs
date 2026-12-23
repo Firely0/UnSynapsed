@@ -18,7 +18,7 @@ pub(super) fn editor(ui: &mut Ui, eq: &mut Equalizer) {
         }
         Mode::Custom => 2,
     };
-    if let Some(i) = option_strip(ui, &["THX", "Dolby", "Preset"], active) {
+    if let Some(i) = option_strip(ui, &["THX", "Dolby", tr("Preset")], active) {
         eq.mode = match i {
             0 => Mode::Thx,
             1 => Mode::Dolby(programs[0]),
@@ -31,7 +31,7 @@ pub(super) fn editor(ui: &mut Ui, eq: &mut Equalizer) {
     ui.add_space(10.);
     let dolby = matches!(eq.mode, Mode::Dolby(_));
     let options = [Program::Game, Program::Movie, Program::Music];
-    let labels = &["Game", "Movie", "Music", "Custom"][..if dolby { 3 } else { 4 }];
+    let labels = &[tr("Game"), tr("Movie"), tr("Music"), tr("Custom")][..if dolby { 3 } else { 4 }];
     let selected = match eq.mode {
         Mode::Custom => 3,
         Mode::Preset(p) | Mode::Dolby(p) => options
@@ -66,8 +66,8 @@ pub(super) fn editor(ui: &mut Ui, eq: &mut Equalizer) {
             eq.edit(gains);
         }
         ui.horizontal_wrapped(|ui| {
-            caption(ui, "Gain (dB)");
-            if small(ui, "Reset bands").clicked() {
+            caption(ui, tr("Gain (dB)"));
+            if small(ui, tr("Reset bands")).clicked() {
                 eq.reset();
             }
         });

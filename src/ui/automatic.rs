@@ -11,7 +11,6 @@ pub(super) mod remember;
 #[derive(Default)]
 pub(super) struct Writes {
     waiting: VecDeque<Pending>,
-    rate_due: Option<std::time::Instant>,
 }
 
 // Named profiles are saved independently of the HID queue. A busy worker,
@@ -31,6 +30,7 @@ struct Edit {
     area: Section,
     before: Profile,
     after: Profile,
+    rate_due: Option<std::time::Instant>,
 }
 
 pub(super) struct Frame {
@@ -84,6 +84,11 @@ impl Frame {
 }
 
 impl Edit {
+    fn rate_changed(&self) -> bool {
+        self.area == Section::Sensor
+            && (self.before.rates(self.pid) != self.after.rates(self.pid)
+                || self.before.smart != self.after.smart)
+    }
     fn changed(&self) -> bool {
         let (a, b) = (&self.before, &self.after);
         match self.area {
@@ -392,9 +397,12 @@ impl Writes {
                 matches!(pending,Pending::Controls(e) if e.after.games != e.before.games)))
     }
 
-    fn push(&mut self, edit: Edit) {
+    fn push(&mut self, mut edit: Edit) {
         if !edit.changed() {
             return;
+        }
+        if edit.rate_changed() {
+            edit.rate_due = Some(std::time::Instant::now() + super::polling_edit::DELAY);
         }
         if let Some(Pending::Controls(last)) = self.waiting.back_mut()
             && last.pid == edit.pid
@@ -403,6 +411,11 @@ impl Writes {
             && last.after == edit.before
         {
             last.after = edit.after;
+            last.rate_due = if last.rate_changed() {
+                edit.rate_due.or(last.rate_due)
+            } else {
+                None
+            };
             if !last.changed() {
                 self.waiting.pop_back();
             }
@@ -506,13 +519,8 @@ impl App {
             area,
             before,
             after: after.clone(),
+            rate_due: None,
         };
-        if edit.area == Section::Sensor
-            && (edit.before.rates(edit.pid) != edit.after.rates(edit.pid)
-                || edit.before.smart != edit.after.smart)
-        {
-            self.writes.rate_due = Some(std::time::Instant::now() + Duration::from_millis(300));
-        }
         if let Some(name) = self.editing_profile(edit.after.target).map(str::to_owned) {
             self.profile_edits.stage(&edit, &name);
         }
@@ -622,13 +630,14 @@ impl App {
         if !self.ready() || self.confirmation.is_some() || self.desk.message.is_some() {
             return;
         }
-        if let Some(due) = self.writes.rate_due {
+        if let Some(Pending::Controls(edit)) = self.writes.waiting.front()
+            && let Some(due) = edit.rate_due
+        {
             let delay = due.saturating_duration_since(std::time::Instant::now());
             if !delay.is_zero() {
                 ctx.request_repaint_after(delay);
                 return;
             }
-            self.writes.rate_due = None;
         }
         let Some(item) = self.writes.waiting.pop_front() else {
             return;

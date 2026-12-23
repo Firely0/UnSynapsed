@@ -11,9 +11,9 @@ pub(in crate::ui) enum Choose {
 impl Choose {
     pub(in crate::ui) fn label(&self) -> String {
         match self {
-            Self::Up => "Cycle up lighting effects".into(),
-            Self::Down => "Cycle down lighting effects".into(),
-            Self::Specific(s) => format!("All compatible devices · {s}"),
+            Self::Up => tr("Cycle up lighting effects").into(),
+            Self::Down => tr("Cycle down lighting effects").into(),
+            Self::Specific(s) => trf!("All compatible devices · {0}", s),
         }
     }
     fn select(&self, names: &[&str], current: Option<&str>) -> Option<usize> {

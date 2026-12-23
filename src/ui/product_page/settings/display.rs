@@ -17,12 +17,12 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
             .saturating_duration_since(std::time::Instant::now())
             .as_secs_f32()
             .ceil() as u64;
-        ui.label(format!("Keep this refresh rate? Reverting in {secs} s."));
+        ui.label(trf!("Keep this refresh rate? Reverting in {0} s.", secs));
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Keep", secs > 0) {
+            if primary(ui, tr("Keep"), secs > 0) {
                 action = Some(Action::Keep)
             }
-            if command(ui, "Revert").clicked() {
+            if command(ui, tr("Revert")).clicked() {
                 action = Some(Action::Revert)
             }
         });
@@ -38,7 +38,7 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
         });
     });
     if screen.rates.len() == 1 {
-        caption(ui, "Only one rate is available at this resolution.");
+        caption(ui, tr("Only one rate is available at this resolution."));
     }
     if screens::handles(v.pid, screens::DISPLAY)
         && let Some(low) = screen.battery()
@@ -46,7 +46,7 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
         let mut battery = v.battery;
         ui.add_enabled_ui(screen.rate > low || v.battery, |ui| {
             if ui
-                .checkbox(&mut battery, format!("Use {} on battery", hz(low)))
+                .checkbox(&mut battery, trf!("Use {0} on battery", hz(low)))
                 .changed()
             {
                 action = Some(Action::Battery(battery));
@@ -55,12 +55,12 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
         if v.battery {
             caption(
                 ui,
-                "Returns to the desktop rate on AC power. Turn off the rule to change rates.",
+                tr("Returns to the desktop rate on AC power. Turn off the rule to change rates."),
             );
         } else if screen.rate <= low {
             caption(
                 ui,
-                "Select a higher refresh rate to use a separate battery setting.",
+                tr("Select a higher refresh rate to use a separate battery setting."),
             );
         }
     }
@@ -71,12 +71,12 @@ fn colors(ui: &mut Ui, v: &View) -> Option<Action> {
     let profiles = match &v.panel.colors {
         Ok(list) => list,
         Err(e) => {
-            caption(ui, e);
+            caption(ui, notice(e));
             return None;
         }
     };
     let mut action = None;
-    ui.label("Display profile");
+    ui.label(tr("Display profile"));
     ui.add_enabled_ui(v.testing.is_none(), |ui| {
         ComboBox::from_id_salt("display-profiles")
             .selected_text(screens::friendly(&profiles.current))
@@ -98,7 +98,10 @@ fn colors(ui: &mut Ui, v: &View) -> Option<Action> {
             });
     });
     if profiles.names.len() == 1 {
-        caption(ui, "This is the only profile associated with this display.")
+        caption(
+            ui,
+            tr("This is the only profile associated with this display."),
+        )
     }
     action
 }
@@ -106,7 +109,7 @@ fn colors(ui: &mut Ui, v: &View) -> Option<Action> {
 impl App {
     fn open_display_settings(&mut self, ui: &mut Ui) {
         let pane = crate::launcher::properties::Pane::Display;
-        if ui.link(pane.label()).clicked()
+        if ui.link(tr(pane.label())).clicked()
             && let Err(err) = pane.open()
         {
             self.info(format!("Could not open display settings. {err}"));
@@ -125,7 +128,7 @@ impl App {
             && !self.hardware.readings.is_empty()
             && ui
                 .add_enabled_ui(may_change && !self.hardware.pending_read(p.pid), |ui| {
-                    small(ui, "Refresh display modes")
+                    small(ui, tr("Refresh display modes"))
                 })
                 .inner
                 .clicked()
@@ -141,14 +144,14 @@ impl App {
         {
             Some(Ok(v)) if v.pid == p.pid => v,
             Some(Err(e)) => {
-                caption(ui, e);
+                caption(ui, notice(e));
                 if laptop {
                     self.open_display_settings(ui);
                 }
                 return;
             }
             _ => {
-                caption(ui, "Read controls to check this display.");
+                caption(ui, tr("Read controls to check this display."));
                 return;
             }
         };

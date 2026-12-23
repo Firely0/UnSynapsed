@@ -265,29 +265,33 @@ impl App {
                     format!("{device} · {profile}")
                 }
             }
-            Destination::Mic(action) => action.name().into(),
+            Destination::Mic(action) => tr(action.name()).into(),
             Destination::Speakers(action) => self.sound_title(*action),
             Destination::Mixer(id) => self.mixer_shortcut_name(*id),
             Destination::AudioEq(a) => format!(
                 "{} · {}",
                 games::device_name(a.target.pid),
-                a.choice.label()
+                notice(a.choice.label())
             ),
             Destination::GlobalBrightness(action) => brightness::label(*action).into(),
-            Destination::Combined(c) => c.label(),
-            Destination::MouseButton6 { .. } => "Mouse Button 6".into(),
+            Destination::Combined(c) => combined::title(c),
+            Destination::MouseButton6 { .. } => tr("Mouse Button 6").into(),
             Destination::Sensitivity { model, action } => sensitivity::label(*model, *action),
             Destination::Backlight { model, action } => {
-                format!("{} · {}", games::device_name(*model), action.name())
+                format!("{} · {}", games::device_name(*model), tr(action.name()))
             }
             Destination::Cycle { model, backward } => format!(
-                "{} · Cycle {}",
+                "{} · {}",
                 games::device_name(*model),
-                if *backward { "down" } else { "up" }
+                if *backward {
+                    tr("Cycle down")
+                } else {
+                    tr("Cycle up")
+                }
             ),
             Destination::Room(choice) => choice.label(),
-            Destination::Lighting { name, .. } => format!("Lighting · {name}"),
-            Destination::Keymap { action, .. } => action.label(),
+            Destination::Lighting { name, .. } => trf!("Lighting · {0}", name),
+            Destination::Keymap { action, .. } => notice(action.label()),
             Destination::Macro { name, .. } => name.clone(),
             Destination::Launch(a) => a.label(),
             Destination::Text(block) => block.label(),
@@ -377,7 +381,7 @@ impl App {
         let mut chosen = None;
         let mut binding = None;
         if let Some(panel) = self.shortcuts.panel() {
-            heading(ui, panel.label());
+            heading(ui, tr(panel.label()));
             match panel {
                 Extra::DesktopMacro => {
                     chosen = self.desktop_macro_picker(ui);
@@ -393,7 +397,10 @@ impl App {
                             .get(&model)
                             .is_some_and(|s| s.slots > 1 && s.navigation.contains('S'));
                     if targets.is_empty() {
-                        caption(ui, "Store profiles on the device to choose one by name.");
+                        caption(
+                            ui,
+                            tr("Store profiles on the device to choose one by name."),
+                        );
                     } else {
                         let actions = self.destinations();
                         let draft = &mut self.shortcuts.inline;
@@ -406,10 +413,12 @@ impl App {
                         ComboBox::from_id_salt("profile-target")
                             .width(ui.available_width())
                             .truncate()
-                            .selected_text(selected.map_or("Choose a profile", |s| s.name.as_str()))
+                            .selected_text(
+                                selected.map_or(tr("Choose a profile"), |s| s.name.as_str()),
+                            )
                             .show_ui(ui, |ui| {
                                 for dest in &targets {
-                                    let title = format!("{} · Slot {}", dest.name, dest.slot.id);
+                                    let title = trf!("{0} · Slot {1}", dest.name, dest.slot.id);
                                     ui.selectable_value(
                                         &mut draft.slot,
                                         Some(dest.slot.clone()),
@@ -422,10 +431,13 @@ impl App {
                         if hardware {
                             caption(
                                 ui,
-                                "This device can switch to the slot with UnSynapsed closed.",
+                                tr("This device can switch to the slot with UnSynapsed closed."),
                             );
                         } else {
-                            caption(ui, "UnSynapsed must be running to activate this shortcut.");
+                            caption(
+                                ui,
+                                tr("UnSynapsed must be running to activate this shortcut."),
+                            );
                         }
                         let selected = targets.iter().find(|s| {
                             draft
@@ -442,7 +454,7 @@ impl App {
                                 )
                             })
                         });
-                        if primary(ui, "Use profile", light_ok && selected.is_some())
+                        if primary(ui, tr("Use profile"), light_ok && selected.is_some())
                             && let Some(target) = selected
                         {
                             if hardware {
@@ -484,11 +496,13 @@ impl App {
                 Extra::GlobalBrightness => {
                     caption(
                         ui,
-                        "Adjust all available Chroma outputs. Each turn changes live brightness by 1%. Saved profiles stay unchanged.",
+                        tr(
+                            "Adjust all available Chroma outputs. Each turn changes live brightness by 1%. Saved profiles stay unchanged.",
+                        ),
                     );
                     let available = !self.brightness_targets().is_empty();
                     if !available {
-                        caption(ui, "Connect a supported lighting device first.");
+                        caption(ui, tr("Connect a supported lighting device first."));
                     }
                     for action in backlight::Action::ALL {
                         if ui
@@ -501,7 +515,7 @@ impl App {
                 }
                 Extra::Brightness => {
                     for action in backlight::Action::ALL {
-                        if ui.button(action.name()).clicked() {
+                        if ui.button(tr(action.name())).clicked() {
                             chosen = Some(Destination::Backlight { model, action });
                         }
                     }
@@ -516,10 +530,10 @@ impl App {
                         if conflict {
                             caption(
                                 ui,
-                                "Remove the shortcut assigned to Paste in App Shortcuts first.",
+                                tr("Remove the shortcut assigned to Paste in App Shortcuts first."),
                             );
                         }
-                        if primary(ui, "Use text", block.valid() && !conflict) {
+                        if primary(ui, tr("Use text"), block.valid() && !conflict) {
                             chosen = Some(Destination::Text(block));
                         } else {
                             self.shortcuts.inline.block = Some(block);
@@ -556,7 +570,7 @@ impl App {
                         .show(ui, profile, previous.as_ref());
                 }
                 Extra::Devices | Extra::Lighting => {
-                    caption(ui, "Choose an action. UnSynapsed must be running.");
+                    caption(ui, tr("Choose an action. UnSynapsed must be running."));
                     let mut found = false;
                     for (action, title) in
                         self.destinations()
@@ -589,7 +603,7 @@ impl App {
                             .peekable();
                         if available.peek().is_some() {
                             ui.separator();
-                            heading(ui, "APP SHORTCUTS");
+                            heading(ui, tr("APP SHORTCUTS"));
                         }
                         for l in available {
                             let title = self.shortcut_title(&l.action);
@@ -606,10 +620,10 @@ impl App {
                         caption(
                             ui,
                             match panel {
-                                Extra::Lighting => "Save a lighting scene first.",
-                                _ => {
-                                    "Connect a device with a stored profile, or save a lighting scene."
-                                }
+                                Extra::Lighting => tr("Save a lighting scene first."),
+                                _ => tr(
+                                    "Connect a device with a stored profile, or save a lighting scene.",
+                                ),
                             },
                         );
                     }
@@ -625,10 +639,10 @@ impl App {
             && self.shortcuts.panel().is_none()
             && !local
             && binding.is_none()
-            && small(ui, Extra::DesktopMacro.label())
-                .on_hover_text(
+            && small(ui, tr(Extra::DesktopMacro.label()))
+                .on_hover_text(tr(
                     "Run this macro on the computer instead of using a hardware macro slot.",
-                )
+                ))
                 .clicked()
         {
             self.select_desktop_macro(
@@ -642,7 +656,7 @@ impl App {
         }
         if matches!(current.kind, ActionKind::Profile | ActionKind::ProfileSlot)
             && self.shortcuts.panel().is_none()
-            && small(ui, "Specific profile…").clicked()
+            && small(ui, tr("Specific profile…")).clicked()
         {
             self.start_extra(Extra::Profiles);
         }
@@ -661,10 +675,10 @@ impl App {
                 && let Some(e) = self.shortcuts.registry.errors.get(&l.chord)
             {
                 if e == crate::hotkeys::wayland::PENDING {
-                    caption(ui, e);
+                    caption(ui, notice(e));
                 } else {
-                    ui.colored_label(Color32::LIGHT_RED, e);
-                    if small(ui, "Retry Wayland access").clicked() {
+                    ui.colored_label(Color32::LIGHT_RED, notice(e));
+                    if small(ui, tr("Retry Wayland access")).clicked() {
                         self.shortcuts
                             .registry
                             .prepare_portal(&self.wake, BTreeSet::new());
@@ -677,26 +691,30 @@ impl App {
             if l.mouse6() {
                 caption(
                     ui,
-                    format!(
-                        "Save reserves {} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
+                    trf!(
+                        "Save reserves {0} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
                         l.chord.label()
                     ),
                 );
                 #[cfg(target_os = "macos")]
                 caption(
                     ui,
-                    "Allow Accessibility and Input Monitoring in macOS settings. Games that read only hardware events may ignore it.",
+                    tr(
+                        "Allow Accessibility and Input Monitoring in macOS settings. Games that read only hardware events may ignore it.",
+                    ),
                 );
                 #[cfg(target_os = "linux")]
                 caption(
                     ui,
-                    "X11 reports this as button 10. Games that read only hardware events may ignore it.",
+                    tr(
+                        "X11 reports this as button 10. Games that read only hardware events may ignore it.",
+                    ),
                 );
             } else {
                 caption(
                     ui,
-                    format!(
-                        "Save adds {} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.",
+                    trf!(
+                        "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.",
                         l.chord.label()
                     ),
                 );
@@ -711,24 +729,26 @@ impl App {
             let title = self.shortcut_title(&link.action);
             caption(
                 ui,
-                format!("App shortcut · {} · {title}", link.chord.label()),
+                trf!("App shortcut · {0} · {1}", link.chord.label(), title),
             );
             if let Destination::Launch(action) = &link.action {
                 ui.add(Label::new(action.display()).wrap());
-                caption(ui, "Keep UnSynapsed running to use this shortcut.");
+                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
             }
             if link.mouse6() {
                 caption(
                     ui,
-                    "All modifiers work with this trigger on any keyboard. Keep UnSynapsed running on macOS or X11.",
+                    tr(
+                        "All modifiers work with this trigger on any keyboard. Keep UnSynapsed running on macOS or X11.",
+                    ),
                 );
             }
             if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.colored_label(Color32::LIGHT_RED, notice(error));
             }
         }
         if let Some(e) = &self.shortcuts.inline.error {
-            ui.colored_label(Color32::LIGHT_RED, e);
+            ui.colored_label(Color32::LIGHT_RED, notice(e));
         }
         binding
     }
@@ -810,7 +830,9 @@ impl App {
     fn desktop_macro_picker(&mut self, ui: &mut Ui) -> Option<Destination> {
         caption(
             ui,
-            "Use a saved macro with the active app. Keep UnSynapsed running. No macro slot is required.",
+            tr(
+                "Use a saved macro with the active app. Keep UnSynapsed running. No macro slot is required.",
+            ),
         );
         let mut pick = self.shortcuts.inline.sequence.take();
         let mut names = self
@@ -821,13 +843,13 @@ impl App {
             .collect::<Vec<_>>();
         names.sort_by_cached_key(|s| s.to_lowercase());
         if names.is_empty() {
-            caption(ui, "Create or import a macro first.");
+            caption(ui, tr("Create or import a macro first."));
             return None;
         }
         ComboBox::from_id_salt("local-playback")
             .width(ui.available_width())
             .truncate()
-            .selected_text(pick.as_deref().unwrap_or("Choose a macro"))
+            .selected_text(pick.as_deref().unwrap_or(tr("Choose a macro")))
             .show_ui(ui, |ui| {
                 for name in names {
                     if ui
@@ -842,7 +864,10 @@ impl App {
         let name = pick?;
         let Some(&revision) = self.revisions().get(&name) else {
             if let Err(e) = playback::revision(&name, &self.library.macros) {
-                caption(ui, format!("{e:#}"));
+                caption(ui, notice(format!("{e:#}")));
+            }
+            if ui.link(tr("Edit in My Macros")).clicked() {
+                self.configure_macro(Some(name));
             }
             return None;
         };
@@ -857,13 +882,13 @@ impl App {
             match layout(&seq.steps) {
                 Ok(Layout::Sequence) => {
                     *method = Playback::Once;
-                    ui.colored_label(GREEN, "One command per press");
+                    ui.colored_label(GREEN, tr("One command per press"));
                 }
                 Ok(Layout::Phased) => {
                     *method = Playback::Once;
-                    ui.colored_label(GREEN, "Press, hold and release");
+                    ui.colored_label(GREEN, tr("Press, hold and release"));
                     if !can_hold {
-                        caption(ui, "Choose a control that can be held.");
+                        caption(ui, tr("Choose a control that can be held."));
                         return None;
                     }
                 }
@@ -873,32 +898,32 @@ impl App {
                     }
                     playback_editor(ui, method, can_hold, can_hold, true);
                     if *method == Playback::Queue {
-                        caption(ui, "Queued macros run in order.");
+                        caption(ui, tr("Queued macros run in order."));
                     }
                 }
             }
             caption(
                 ui,
-                format!(
-                    "{} rows · Review the shortcut again after editing this macro.",
+                trf!(
+                    "{0} rows · Review the shortcut again after editing this macro.",
                     seq.steps.len()
                 ),
             );
         }
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session() {
-            caption(ui, crate::hotkeys::wayland::NOTICE);
+            caption(ui, tr(crate::hotkeys::wayland::NOTICE));
         } else {
             caption(
                 ui,
-                "Unicode text replaces the clipboard and pastes with Ctrl+V.",
+                tr("Unicode text replaces the clipboard and pastes with Ctrl+V."),
             );
         }
-        if ui.link("Configure Macros").clicked() {
+        if ui.link(tr("Configure Macros")).clicked() {
             self.configure_macro(Some(name));
             return None;
         }
-        if primary(ui, "Use macro", true) {
+        if primary(ui, tr("Use macro"), true) {
             if let Err(e) = self.check_macro_link(&name, revision, self.global_links()) {
                 self.shortcuts.inline.error = Some(e.to_string());
                 return None;
@@ -1038,7 +1063,7 @@ pub(super) fn with_lighting(
         return;
     }
     let mut toggle = scene.is_some();
-    if ui.checkbox(&mut toggle, "Switch lighting").changed() {
+    if ui.checkbox(&mut toggle, tr("Switch lighting")).changed() {
         *scene = if toggle {
             choices.first().map(|(v, _)| v.clone())
         } else {
@@ -1051,7 +1076,7 @@ pub(super) fn with_lighting(
     let label = choices
         .iter()
         .find_map(|(v, label)| (scene.as_ref() == Some(v)).then_some(label.as_str()))
-        .unwrap_or("Scene unavailable");
+        .unwrap_or(tr("Scene unavailable"));
     ComboBox::from_id_salt("switch-lighting")
         .width(ui.available_width().min(392.))
         .truncate()

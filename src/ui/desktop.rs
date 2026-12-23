@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use eframe::emath::GuiRounding;
 
+mod language;
 mod preferences;
 mod tabs;
 
@@ -372,9 +373,9 @@ impl App {
         self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
         if hit(ui, rect(o, 83., 45., 30., 30.), "refresh")
             .on_hover_text(match self.page {
-                Screen::Macro => "Refresh the macro library",
-                Screen::Games | Screen::LinkedDevices => "Scan for installed games",
-                _ => "Refresh devices and live settings. Keeps unsaved edits.",
+                Screen::Macro => tr("Refresh the macro library"),
+                Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
+                _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
             })
             .clicked()
         {
@@ -395,7 +396,7 @@ impl App {
             .and_then(|pid| crate::catalog::PRODUCTS.get(&pid));
         let title = match self.page.group() {
             Workspace::Product => active.map_or_else(
-                || "DEVICES & MODULES".into(),
+                || tr("DEVICES & MODULES").into(),
                 |p| {
                     #[cfg(target_os = "linux")]
                     if p.pid == crate::catalog::display::FAST
@@ -415,9 +416,9 @@ impl App {
             Workspace::Dock => device_title(self.profile_device_name(Target::Dock)),
             Workspace::Mouse => device_title(self.profile_device_name(Target::Mouse)),
             Workspace::Dashboard => crate::APP_NAME.into(),
-            Workspace::Macros => "MACRO".into(),
-            Workspace::Games => "LINKED GAMES".into(),
-            Workspace::Settings => "SETTINGS".into(),
+            Workspace::Macros => tr("MACRO").into(),
+            Workspace::Games => tr("LINKED GAMES").into(),
+            Workspace::Settings => tr("SETTINGS").into(),
         };
         let title = if let Some((unit, n)) = self.devices.current {
             if matches!(
@@ -431,14 +432,16 @@ impl App {
         } else {
             title
         };
-        let title = text(
-            ui,
-            o + vec2(w / 2., 60.),
-            Align2::CENTER_CENTER,
-            title,
-            14.,
-            SOFT,
-        );
+        let language = self.language_menu(ui, o + vec2(w - 145., 60.));
+        let center = o + vec2(w / 2., 60.);
+        let width = (language.left() - center.x - 12.) * 2.;
+        let galley = input_line(ui, &title, 14., width, SOFT);
+        let title_rect = Rect::from_center_size(center, galley.size());
+        if galley.elided {
+            ui.interact(title_rect, ui.id().with("full-title"), Sense::hover())
+                .on_hover_text(title);
+        }
+        ui.painter().galley(title_rect.min, galley, SOFT);
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(135., 60.);
@@ -448,14 +451,14 @@ impl App {
             + usize::from(self.game_keys.blocks.is_some());
         #[cfg(target_os = "linux")]
         let count = count + usize::from(!self.app_audio.is_empty());
-        let wide = title.left() - start.x > 115. * count as f32;
+        let wide = title_rect.left() - start.x > 115. * count as f32;
         if self.freyja.active() {
             if stop_session(
                 ui,
                 start,
                 wide,
-                "Haptics",
-                "Stop audio pulses and close the playback monitor",
+                tr("Haptics"),
+                tr("Stop audio pulses and close the playback monitor"),
             ) {
                 self.freyja.stop();
             }
@@ -467,11 +470,11 @@ impl App {
                 start,
                 wide,
                 if s.started() {
-                    "Mixer live"
+                    tr("Mixer live")
                 } else {
-                    "Opening…"
+                    tr("Opening…")
                 },
-                "Stop Stream Mixer and close audio inputs",
+                tr("Stop Stream Mixer and close audio inputs"),
             ) {
                 s.stop();
             }
@@ -479,13 +482,13 @@ impl App {
         }
         if let Some(s) = &self.surround {
             let label = if !s.opened() {
-                "Opening…"
+                tr("Opening…")
             } else if s.mode == crate::catalog::levels::surround::Mode::Mic {
-                "Mic preview"
+                tr("Mic preview")
             } else {
-                "Surround"
+                tr("Surround")
             };
-            if stop_session(ui, start, wide, label, "Stop audio preview or routing") {
+            if stop_session(ui, start, wide, label, tr("Stop audio preview or routing")) {
                 s.stop();
             }
             start.x += if wide { 115. } else { 36. };
@@ -497,14 +500,14 @@ impl App {
                 .contains_key(&crate::catalog::levels::Flow::Capture)
             {
                 if self.app_audio.len() > 1 {
-                    "Mic + audio"
+                    tr("Mic + audio")
                 } else {
-                    "App mic"
+                    tr("App mic")
                 }
             } else {
-                "App audio"
+                tr("App audio")
             };
-            if stop_session(ui, start, wide, label, "Stop audio processing for apps") {
+            if stop_session(ui, start, wide, label, tr("Stop audio processing for apps")) {
                 for s in self.app_audio.values() {
                     s.stop();
                 }
@@ -513,13 +516,13 @@ impl App {
         }
         if let Some(block) = &self.game_keys.blocks {
             let label = if block.active() {
-                "Key blocking"
+                tr("Key blocking")
             } else {
-                "Waiting"
+                tr("Waiting")
             };
-            let hint = format!(
-                "Stop blocking shortcuts on all keyboards · {}",
-                block.keys.description()
+            let hint = trf!(
+                "Stop blocking shortcuts on all keyboards · {0}",
+                game_keys::labels::blocked(block.keys)
             );
             if stop_session(ui, start, wide, label, &hint) {
                 self.game_keys.blocks = None;
@@ -533,7 +536,7 @@ impl App {
                 Rect::from_center_size(c, Vec2::splat(29.)),
                 ("utility", i),
             )
-            .on_hover_text(["Devices & Modules", "Settings", "Local profiles"][i])
+            .on_hover_text(tr(["Devices & Modules", "Settings", "Local profiles"][i]))
             .clicked()
             {
                 self.go([Screen::Devices, Screen::Settings, Screen::Profiles][i]);
@@ -593,6 +596,7 @@ impl App {
             }
         }
         for (_, title, width) in &mut tabs {
+            *title = tr(title);
             let text = ui
                 .painter()
                 .layout_no_wrap((*title).into(), FontId::proportional(12.), INK);
@@ -627,7 +631,7 @@ impl App {
             if group == Workspace::Mouse && self.supports_onboard() {
                 self.artwork.symbol(ui, "memory", o + vec2(333., 101.), 18.);
                 if hit(ui, rect(o, 320., 87., 26., 28.), "onboard")
-                    .on_hover_text("Onboard profiles")
+                    .on_hover_text(tr("Onboard profiles"))
                     .clicked()
                 {
                     self.open_onboard();
@@ -640,13 +644,21 @@ impl App {
                 .symbol(ui, "help", o + vec2(w - 21., 101.), 20.);
             if hit(ui, rect(o, w - 32., 90., 22., 22.), "help").clicked() {
                 let help = if group == Workspace::Dock {
-                    "Choose a dock profile to review its lighting before writing it. Change a single control to save just that setting."
+                    tr(
+                        "Choose a dock profile to review its lighting before writing it. Change a single control to save just that setting.",
+                    )
                 } else if self.live_mouse() && self.mouse_preview() {
-                    "Local buttons and DPI are active. Other edits stay on this computer to protect the current onboard slot. Use the memory icon to review a full write."
+                    tr(
+                        "Local buttons and DPI are active. Other edits stay on this computer to protect the current onboard slot. Use the memory icon to review a full write.",
+                    )
                 } else if self.mouse_preview() {
-                    "Preview keeps changes on this computer. Choose a profile from the main list to activate it."
+                    tr(
+                        "Preview keeps changes on this computer. Choose a profile from the main list to activate it.",
+                    )
                 } else {
-                    "Choose a local profile to activate its buttons and DPI or a linked profile to switch onboard slots. Choose Preview without switching to edit a local copy. Use the memory icon to review stored settings."
+                    tr(
+                        "Choose a local profile to activate its buttons and DPI or a linked profile to switch onboard slots. Choose Preview without switching to edit a local copy. Use the memory icon to review stored settings.",
+                    )
                 };
                 self.info(
                     [help, &self.msg, &self.notice]
@@ -674,23 +686,26 @@ impl App {
             Some(Screen::Pairing) => self.selected_profile(Target::Dock).map_or_else(
                 || {
                     if self.online && route(self.pid).paired().is_some() {
-                        "On dock"
+                        tr("On dock")
                     } else {
-                        "Offline"
+                        tr("Offline")
                     }
                 },
                 |p| p.name.as_str(),
             ),
-            Some(_) => self
-                .selected_profile(Target::Mouse)
-                .map_or(if self.online { "On mouse" } else { "Offline" }, |p| {
-                    p.name.as_str()
-                }),
-            None => PRODUCTS.get(&pid).map_or("USB device", |p| {
+            Some(_) => self.selected_profile(Target::Mouse).map_or(
+                if self.online {
+                    tr("On mouse")
+                } else {
+                    tr("Offline")
+                },
+                |p| p.name.as_str(),
+            ),
+            None => PRODUCTS.get(&pid).map_or(tr("USB device"), |p| {
                 self.library
                     .products
                     .get(&p.model)
-                    .map_or(p.family, |set| &set.selected)
+                    .map_or(tr(p.family), |set| &set.selected)
             }),
         }
     }
@@ -741,7 +756,7 @@ impl App {
                 .map(|(i, light)| Tile::Product(light.pid, Some(i))),
         );
         let modules: [Tile; MODULES.len()] = std::array::from_fn(Tile::Module);
-        for (section, label) in ["DEVICES", "MODULES"].into_iter().enumerate() {
+        for (section, label) in [tr("DEVICES"), tr("MODULES")].into_iter().enumerate() {
             let b = rect(o, 30., y, 160., 27.);
             let at = b.left_center() + vec2(5., 0.);
             let open = !self.desk.collapsed[section];
@@ -767,9 +782,9 @@ impl App {
             };
             if items.is_empty() {
                 let hint = if self.scan.is_some() {
-                    "Scanning for devices…"
+                    tr("Scanning for devices…")
                 } else {
-                    "No devices detected. Browse the catalog in Devices & Modules."
+                    tr("No devices detected. Browse the catalog in Devices & Modules.")
                 };
                 label_at(ui, o, 50., y + 13., hint);
                 y += 44.;
@@ -834,7 +849,7 @@ impl App {
                             |c| device_title(&c.title()),
                         )
                     } else {
-                        let name = product.map_or("Unknown device", |p| p.name);
+                        let name = product.map_or(tr("Unknown device"), |p| p.name);
                         match items[slot] {
                             #[cfg(target_os = "linux")]
                             Tile::Raptor(index) => raptor_title(index),
@@ -848,7 +863,7 @@ impl App {
                                 |c| c.status.clone(),
                             )
                         },
-                        |l| format!("Saved Wi-Fi light · {}", l.suffix()),
+                        |l| trf!("Saved Wi-Fi light · {0}", l.suffix()),
                     );
                     let image = card_content(
                         ui,
@@ -903,7 +918,7 @@ impl App {
                     ][i];
                     self.artwork.symbol(ui, icon, center, 101.);
                     let title = ui.painter().layout(
-                        MODULES[i].to_string(),
+                        tr(MODULES[i]).to_string(),
                         FontId::proportional(14.),
                         INK,
                         tile - 16.,
@@ -927,9 +942,122 @@ impl App {
         ui.allocate_space(vec2(w, y));
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_permissions(&self, ui: &mut Ui) {
+        use crate::catalog::units::access;
+        fn show_command(ui: &mut Ui, name: Option<String>, setup: String) {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(name) = name {
+                    ui.label(name);
+                }
+                let copied = ui.make_persistent_id("copied");
+                let now = ui.input(|i| i.time);
+                if command(ui, tr("Copy setup command")).clicked() {
+                    ui.ctx().copy_text(setup.clone());
+                    ui.data_mut(|d| d.insert_temp(copied, now + 3.));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(3));
+                }
+                if ui
+                    .data(|d| d.get_temp::<f64>(copied))
+                    .is_some_and(|end| end > now)
+                {
+                    ui.colored_label(GREEN, tr("Copied"));
+                }
+            });
+            ui.collapsing(tr("Review command"), |ui| {
+                ui.add(
+                    Label::new(RichText::new(setup).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        }
+        // Receivers can also list a paired child. Only a physical USB
+        // interface has a hidraw node that a udev rule can match.
+        let devices = self
+            .hardware
+            .arrivals
+            .values()
+            .chain(&self.hardware.units)
+            .filter(|u| !u.bluetooth && access::interface(u.pid).is_some())
+            .map(|u| (u.pid, *u))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if devices.is_empty() {
+            return;
+        }
+        card(ui, |ui| {
+            heading(ui, tr("Linux device permissions"));
+            caption(
+                ui,
+                tr(
+                    "A listed device can still need permission. Run each affected device’s command in your desktop terminal outside any container. Unplug and reconnect the USB device, then open its page to check access.",
+                ),
+            );
+            caption(
+                ui,
+                tr(
+                    "This grants apps in the active desktop session access to this model’s control interface. It may also carry input events. Only use it on a trusted computer.",
+                ),
+            );
+            for (pid, unit) in devices {
+                // Cache the USB descriptor check by physical arrival. A
+                // reconnect gets its own result, even at the same port.
+                let mut direct = None;
+                if let Some(check) = access::direct_check(unit) {
+                    use std::sync::{Arc, OnceLock};
+                    let key = ui.make_persistent_id(("usb-permission", unit));
+                    let result = ui
+                        .data(|d| d.get_temp::<Arc<OnceLock<Option<String>>>>(key))
+                        .unwrap_or_else(|| {
+                            let result = Arc::new(OnceLock::new());
+                            let output = result.clone();
+                            let ctx = ui.ctx().clone();
+                            if std::thread::Builder::new()
+                                .name("usb-permissions".into())
+                                .spawn(move || {
+                                    let _ = output.set(check());
+                                    ctx.request_repaint();
+                                })
+                                .is_err()
+                            {
+                                let _ = result.set(None);
+                            }
+                            ui.data_mut(|d| d.insert_temp(key, result.clone()));
+                            result
+                        });
+                    let Some(command) = result.get() else {
+                        ui.label(tr("Checking USB devices…"));
+                        continue;
+                    };
+                    direct.clone_from(command);
+                }
+                let Some(setup) = access::commands(pid) else {
+                    continue;
+                };
+                ui.push_id(pid, |ui| {
+                    let label = format!("{} · 1532:{pid:04X}", PRODUCTS[&pid].name);
+                    if let Some(rule) = direct {
+                        ui.label(label);
+                        caption(ui, tr("Linux provides no control interface for this keyboard. This rule gives apps in your desktop session access to the entire USB device, including key input."));
+                        show_command(ui, None, rule);
+                    } else {
+                        show_command(ui, Some(label), setup);
+                    }
+                    if let Some(pairing) = access::pairing_commands(pid) {
+                        ui.collapsing(tr("Pairing permissions"), |ui| {
+                            caption(ui, tr("Only needed to pair a device. This also lets apps in your desktop session read keystrokes and mouse input from this receiver."));
+                            ui.push_id("pairing", |ui| show_command(ui, None, pairing));
+                        });
+                    }
+                });
+            }
+        });
+    }
+
     fn game_header(&mut self, ui: &mut Ui, o: Pos2) {
         if hit(ui, rect(o, 7., 85., 31., 32.), "add-game")
-            .on_hover_text("Add a game or program")
+            .on_hover_text(tr("Add a game or program"))
             .clicked()
         {
             self.edit_game(None);
@@ -944,7 +1072,7 @@ impl App {
         );
         self.artwork.symbol(ui, "games", o + vec2(59., 102.), 19.);
         if hit(ui, rect(o, 42., 85., 31., 32.), "game-device")
-            .on_hover_text("Scan for installed games")
+            .on_hover_text(tr("Scan for installed games"))
             .clicked()
         {
             self.scan_games(ui.ctx());
@@ -952,7 +1080,7 @@ impl App {
         let mut filter = child(ui, rect(o, 80., 88., 174., 28.), "filter");
         filter.add(
             TextEdit::singleline(&mut self.desk.game_filter)
-                .hint_text("Search")
+                .hint_text(tr("Search"))
                 .desired_width(164.),
         );
         let right = ui.max_rect().right_top();
@@ -960,13 +1088,13 @@ impl App {
     }
     fn polling_devices(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            heading(ui, "Full-screen polling");
+            heading(ui, tr("Full-screen polling"));
             let mut found = false;
             for pid in self.hardware.connected_models() {
                 if let Some(p) = PRODUCTS.get(&pid).filter(|p| p.switching()) {
                     found = true;
                     let tab = p.polling_tab().unwrap_or("Performance");
-                    if command(ui, format!("{} · {tab}", p.name)).clicked() {
+                    if command(ui, format!("{} · {}", p.name, tr(tab))).clicked() {
                         self.open_performance(p);
                     }
                 }
@@ -974,10 +1102,12 @@ impl App {
             if !found {
                 caption(
                     ui,
-                    "Connect a device that supports switching polling rates for full-screen apps.",
+                    tr(
+                        "Connect a device that supports switching polling rates for full-screen apps.",
+                    ),
                 );
             }
-            if command(ui, "Devices & Modules").clicked() {
+            if command(ui, tr("Devices & Modules")).clicked() {
                 self.go(Screen::Devices);
             }
         });
@@ -991,18 +1121,20 @@ impl App {
                     return;
                 }
                 card(ui, |ui| {
-                    heading(ui, "Full-screen polling");
-                    ui.checkbox(&mut self.p.smart, "Smart Polling Rate Switcher");
+                    heading(ui, tr("Full-screen polling"));
+                    ui.checkbox(&mut self.p.smart, tr("Smart Polling Rate Switcher"));
                     caption(
                         ui,
-                        "Enter full-screen game executable names, separated by commas. Leave blank to match all full-screen apps.",
+                        tr(
+                            "Enter full-screen game executable names, separated by commas. Leave blank to match all full-screen apps.",
+                        ),
                     );
                     ui.add(
                         TextEdit::singleline(&mut self.p.games)
                             .desired_width(ui.available_width())
                             .hint_text("game.exe, another.exe"),
                     );
-                    ui.label("Polling rate in game");
+                    ui.label(tr("Polling rate in game"));
                     let supported = self.hardware.mouse_rates(self.pid);
                     let selected = self.p.edit_rate(self.pid, true);
                     if let Some(hz) =
@@ -1016,16 +1148,16 @@ impl App {
             Screen::Shortcuts => self.shortcuts(ui),
             _ => {
                 card(ui, |ui| {
-                    heading(ui, "Connection status");
+                    heading(ui, tr("Connection status"));
                     if self.online {
                         let active = route(self.pid);
-                        ui.label(format!("{}   •   {}", active.model.name, active.name));
+                        ui.label(format!("{}   •   {}", active.model.name, tr(active.name)));
                     }
-                    ui.label(&self.msg);
-                    caption(ui, &self.notice);
+                    ui.label(notice(&self.msg));
+                    caption(ui, notice(&self.notice));
                     if self.online {
-                        ui.label(format!(
-                            "Onboard profile {}    •    {} × {} DPI    •    {}",
+                        ui.label(trf!(
+                            "Onboard profile {0}    •    {1} × {2} DPI    •    {3}",
                             self.snap.slot,
                             self.snap.dpi[0],
                             self.snap.dpi[1],
@@ -1034,7 +1166,7 @@ impl App {
                     }
                     ui.add_enabled_ui(self.pending.is_none(), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if command(ui, "Auto detect").clicked() {
+                            if command(ui, tr("Auto detect")).clicked() {
                                 self.detect_devices()
                             }
                             for r in ROUTES {
@@ -1045,9 +1177,9 @@ impl App {
                                     continue;
                                 }
                                 let label = if r.paired().is_some() {
-                                    "Paired dock"
+                                    tr("Paired dock")
                                 } else {
-                                    r.name
+                                    tr(r.name)
                                 };
                                 if command(ui, label).clicked() {
                                     self.send(Job::Open(r.id));
@@ -1056,25 +1188,36 @@ impl App {
                         });
                     });
                     if let Some(e) = &self.load_error {
-                        ui.colored_label(GREEN, e);
+                        ui.colored_label(GREEN, notice(e));
                     }
                 });
+                #[cfg(target_os = "linux")]
+                self.linux_permissions(ui);
                 card(ui, |ui| {
-                    heading(ui, "About");
-                    ui.label("UnSynapsed is an open-source control panel for Razer devices.");
+                    heading(ui, tr("About"));
+                    ui.label(tr(
+                        "UnSynapsed is an open-source control panel for Razer devices.",
+                    ));
                     caption(
                         ui,
-                        "Profiles and macros stay on this computer. UnSynapsed runs without a cloud login, automatic update checks or telemetry.",
+                        tr(
+                            "Profiles and macros stay on this computer. UnSynapsed runs without a cloud login, automatic update checks or telemetry.",
+                        ),
                     );
-                    if command(ui, "Import or export macros").clicked() {
+                    if command(ui, tr("Import or export macros")).clicked() {
                         self.go(Screen::Macro);
                         self.open_files();
                     }
-                    ui.collapsing("Headphone audio measurements", |ui| {
+                    ui.collapsing(tr("Headphone audio measurements"), |ui| {
                         ui.label("Bill Gardner and Keith Martin, HRTF Measurements of a KEMAR Dummy-Head Microphone. Copyright 1994 MIT Media Laboratory.");
                     });
-                    ui.collapsing("Unicode character data", |ui| {
+                    ui.collapsing(tr("Unicode character data"), |ui| {
                         ui.label(include_str!("../../assets/unicode-license.txt"));
+                    });
+                    ui.collapsing(tr("Fonts and flags"), |ui| {
+                        ui.label(include_str!("../../assets/languages/fonts/OFL.txt"));
+                        ui.separator();
+                        ui.label(include_str!("../../assets/languages/flags/LICENSE.md"));
                     });
                 });
             }
@@ -1203,6 +1346,68 @@ mod tests {
         .collect::<Vec<_>>()
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permissions_offers_each_physical_control_once_and_only_copies_the_selected_rule() {
+        use crate::catalog::units::{Unit, access};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mouse = Unit::new(0x00ef, b"mouse", 1);
+        app.hardware.arrivals.insert(mouse.pid, mouse);
+        app.hardware.units = vec![
+            mouse,
+            Unit::new(0x0568, b"audio", 1),
+            Unit::paired(0x0567, b"bt"),
+            Unit::new(0x00f1, b"dock", 1),
+        ];
+        let frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1000., 810.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.linux_permissions(ui),
+            )
+        };
+        let out = frame(vec![]);
+        let buttons: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Copy setup command" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(
+            out.shapes
+                .iter()
+                .filter(
+                    |s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Pairing permissions")
+                )
+                .count(),
+            1
+        );
+        assert!(out.platform_output.commands.is_empty());
+        let pos = buttons[2];
+        frame(vec![Event::PointerMoved(pos)]);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        frame(vec![click(true)]);
+        let out = frame(vec![click(false)]);
+        assert!(
+            matches!(out.platform_output.commands.as_slice(), [OutputCommand::CopyText(s)] if Some(s) == access::commands(0x0568).as_ref())
+        );
+    }
+
     #[test]
     fn wide_macro_workspace_centers_controls_and_click_targets_together() {
         let ctx = Context::default();
@@ -1272,6 +1477,37 @@ mod tests {
             app.library.selected.insert(target, name.into());
         }
         app
+    }
+
+    #[test]
+    fn dashboard_localizes_sections_and_tiles_but_preserves_devices_and_profile_names() {
+        let ctx = Context::default();
+        let mut app = paired_app(&ctx, &[(Target::Mouse, "Save"), (Target::Dock, "Settings")]);
+        app.show_device_settings();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            let visible = labels(&ctx, &mut app);
+            for source in ["DEVICES", "MODULES"].into_iter().chain(MODULES) {
+                let label = tr(source);
+                assert!(visible.iter().any(|s| s == label), "{language:?}: {source}");
+                if language == Language::Japanese {
+                    assert_ne!(label, source);
+                }
+            }
+            for original in [
+                "RAZER MOUSE DOCK V2 PRO",
+                "RAZER NAGA V3 PRO",
+                "Save",
+                "Settings",
+            ] {
+                assert!(
+                    visible.iter().any(|s| s == original),
+                    "{language:?}: {original}"
+                );
+            }
+        }
+        Language::English.activate();
     }
 
     #[test]

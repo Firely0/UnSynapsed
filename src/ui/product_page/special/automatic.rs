@@ -145,22 +145,27 @@ impl App {
     pub(super) fn automatic_panel(&mut self, ui: &mut Ui, p: &Product) -> bool {
         if let Some(s) = self.playback.get(&p.pid).filter(|s| s.automatic()) {
             if s.identifying() {
-                ui.label("Turn the wheel once to identify its input. The first turn can still change volume or scroll.");
+                ui.label(tr("Turn the wheel once to identify its input. The first turn can still change volume or scroll."));
             } else if s.playing() {
                 caption(
                     ui,
-                    "These controls work while UnSynapsed runs. Save another assignment to update playback.",
+                    tr(
+                        "These controls work while UnSynapsed runs. Save another assignment to update playback.",
+                    ),
                 );
             } else {
                 caption(
                     ui,
-                    "Starting local playback. Release the controls and center any thumbstick.",
+                    tr("Starting local playback. Release the controls and center any thumbstick."),
                 );
             }
             for rule in &s.rules {
-                ui.colored_label(if s.playing() { GREEN } else { SOFT }, &rule.label);
+                ui.colored_label(
+                    if s.playing() { GREEN } else { SOFT },
+                    playback_label(p, rule),
+                );
             }
-            if command(ui, "Stop playback").clicked() {
+            if command(ui, tr("Stop playback")).clicked() {
                 let mut plan = self
                     .local_approvals()
                     .get(&p.pid)
@@ -181,7 +186,7 @@ impl App {
             return false;
         }
         if let Some(msg) = self.playback_error(p) {
-            ui.label(format!("Saved, inactive · {msg}"));
+            ui.label(trf!("Saved, inactive · {0}", notice(msg)));
         }
         if let Some(a) = self.local_approvals().get(&p.pid)
             && self
@@ -192,9 +197,9 @@ impl App {
             && (a.paused || self.playback_error(p).is_some())
         {
             let label = if a.paused {
-                "Resume playback"
+                tr("Resume playback")
             } else {
-                "Retry playback"
+                tr("Retry playback")
             };
             if command(ui, label).clicked() {
                 let mut plan = a.clone();

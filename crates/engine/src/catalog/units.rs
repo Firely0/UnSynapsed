@@ -331,14 +331,16 @@ pub fn node(pid: u16, id: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-mod audio_access;
+pub mod access;
+#[cfg(target_os = "linux")]
+pub(crate) mod feature;
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {
     // hidraw numbers can be recycled between enumeration and open.
     let opened = d.open_device(api);
     #[cfg(target_os = "linux")]
-    let opened = opened.map_err(|e| audio_access::explain(d, e));
+    let opened = opened.map_err(|e| access::explain(d, e));
     let device = opened?;
     anyhow::ensure!(
         hid(d),

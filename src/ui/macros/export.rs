@@ -7,8 +7,14 @@ impl App {
     pub(super) fn export_macros(&self, current: bool, xml: bool) -> Result<String> {
         let dir = crate::storage::exports()?;
         std::fs::create_dir_all(&dir)?;
-        self.export_in(&dir, current, xml)
-            .map(|(path, warning)| format!("Exported to {}{warning}", path.display()))
+        self.export_in(&dir, current, xml).map(|(path, warning)| {
+            let mut text = trf!("Exported to {0}", path.display());
+            if !warning.is_empty() {
+                text.push('\n');
+                text.push_str(tr(warning));
+            }
+            text
+        })
     }
 
     fn export_in(&self, dir: &Path, current: bool, xml: bool) -> Result<(PathBuf, &'static str)> {
@@ -55,7 +61,7 @@ fn xml_warning(macros: &[Sequence]) -> &'static str {
         .flat_map(|m| &m.steps)
         .any(|s| matches!(s, Step::Audio(_) | Step::Media(_)))
     {
-        "\nSome Synapse versions skip multimedia actions. Keep a JSON backup and check those rows after importing XML."
+        "Some Synapse versions skip multimedia actions. Keep a JSON backup and check those rows after importing XML."
     } else {
         ""
     }

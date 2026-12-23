@@ -90,9 +90,12 @@ impl App {
         shortcuts::keymaps::editor(ui, &mut action, &names, !pulse);
         self.product.draft.binding = action.binding();
         if names.len() < 2 {
-            caption(ui, "Add another map under Keymap to use local switching.");
+            caption(
+                ui,
+                tr("Add another map under Keymap to use local switching."),
+            );
         } else {
-            caption(ui, "Switches your saved local assignments.");
+            caption(ui, tr("Switches your saved local assignments."));
         }
     }
 
@@ -111,7 +114,7 @@ impl App {
         let playing = self.playback.get(&p.pid);
         let mut op = None;
         ui.horizontal_wrapped(|ui| {
-            overline(ui, "Keymap");
+            overline(ui, tr("Keymap"));
             let shown = active.map_or_else(
                 || set.selected.clone(),
                 |m| format!("{} · {}", m.id, set.selected),
@@ -135,14 +138,14 @@ impl App {
                                 }
                             }
                             if names.is_empty() {
-                                ui.label("Add a second keymap with •••");
+                                ui.label(tr("Add a second keymap with •••"));
                             }
                         });
                     crate::ui::style::editable_menu(ui, "•••", |ui| {
                         ui.set_width(236.);
                         ui.add(
                             TextEdit::singleline(&mut self.product.keymap_name)
-                                .hint_text("New keymap name")
+                                .hint_text(tr("New keymap name"))
                                 .char_limit(80)
                                 .desired_width(225.),
                         );
@@ -150,20 +153,22 @@ impl App {
                         let ok = free(&names).is_some()
                             && !name.is_empty()
                             && !set.entries.contains_key(&name);
-                        for (label, copy) in [("Add keymap", false), ("Duplicate keymap", true)] {
+                        for (label, copy) in
+                            [(tr("Add keymap"), false), (tr("Duplicate keymap"), true)]
+                        {
                             if ui.add_enabled(ok, Button::new(label)).clicked() {
                                 op = Some(Change::Create(name.clone(), copy));
                                 ui.close();
                             }
                         }
-                        if ui.button("Rename…").clicked() {
+                        if ui.button(tr("Rename…")).clicked() {
                             self.product.profile_name = set.selected.clone();
                             self.product.manage = true;
                             ui.close();
                         }
                         if let Some(m) = active {
                             if let Some(id) = free(&names) {
-                                ui.menu_button("Add existing profile", |ui| {
+                                ui.menu_button(tr("Add existing profile"), |ui| {
                                     let mut count = 0;
                                     for name in set
                                         .entries
@@ -181,13 +186,15 @@ impl App {
                                         }
                                     }
                                     if count == 0 {
-                                        caption(ui, "No unlinked profiles.");
+                                        caption(ui, tr("No unlinked profiles."));
                                     }
                                 });
                             }
                             if ui
-                                .button("Remove from bank")
-                                .on_hover_text("Keeps the saved profile and all its assignments")
+                                .button(tr("Remove from bank"))
+                                .on_hover_text(tr(
+                                    "Keeps the saved profile and all its assignments",
+                                ))
                                 .clicked()
                             {
                                 op = Some(Change::Leave);
@@ -204,9 +211,11 @@ impl App {
                                 if let Ok(list) = maps::members(set, tag)
                                     && let Some(id) = free(&list)
                                     && ui
-                                        .button(format!(
-                                            "Join {}",
-                                            list.values().next().map_or("keymaps", String::as_str)
+                                        .button(trf!(
+                                            "Join {0}",
+                                            list.values()
+                                                .next()
+                                                .map_or(tr("keymaps"), String::as_str)
                                         ))
                                         .clicked()
                                 {
@@ -225,9 +234,9 @@ impl App {
             if let Some(id) = playing.and_then(|s| s.keymap())
                 && let Some(name) = names.get(&id)
             {
-                ui.colored_label(GREEN, format!("Active · {id} · {name}"));
+                ui.colored_label(GREEN, trf!("Active · {0} · {1}", id, name));
             } else {
-                caption(ui, format!("{}/8 · Local playback", names.len().max(1)));
+                caption(ui, trf!("{0}/8 · Local playback", names.len().max(1)));
             }
         });
         if let Some(change) = op {

@@ -78,18 +78,18 @@ pub(super) fn hover(ui: &Ui, id: Id, row: Rect, at: Pos2, path: &Path) {
 }
 
 pub(super) fn properties(ui: &mut Ui, path: &Path) -> Option<Step> {
-    ui.label("Mouse Movement");
+    ui.label(tr("Mouse Movement"));
     let kind = match path.space {
-        Space::Screen => "Screen",
-        Space::Window => "Foreground",
-        Space::Start => "Start Point",
+        Space::Screen => tr("Screen"),
+        Space::Window => tr("Foreground"),
+        Space::Start => tr("Start Point"),
     };
-    caption(ui, format!("{kind} · {} positions", path.samples.len()));
+    caption(ui, trf!("{0} · {1} positions", kind, path.samples.len()));
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 126.), Sense::hover());
     ui.painter().rect_filled(r, 3, BG);
     draw(ui.painter(), r, path, 1.);
     let mut t = path.duration() as f64 / 1000.;
-    ui.label("Duration");
+    ui.label(tr("Duration"));
     ui.add(
         DragValue::new(&mut t)
             .range(0.0..=99999.999)

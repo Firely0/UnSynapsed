@@ -1,0 +1,46 @@
+# Format: docs/device-files.md
+format = 1
+model = "02D7"
+name = "BlackWidow V4 Tenkeyless Hyperspeed"
+kind = "Keyboard"
+
+[connections]
+cable = { id = "02D7", interface = 3, transaction_id = "1F" }
+receiver = { id = "02D5", interface = 2, transaction_id = "9F" }
+dock = { id = "02D5", through = ["00F1"], transaction_id = "9F" } # Mouse Dock V2 Pro
+hyperflux = { id = "02D5", through = ["00CF"], transaction_id = "9F" }
+bluetooth = { id = "02D6" } # identified only, no controls
+
+[features]
+game_mode = { status = "known" }
+switch_optimization = { status = "known" }
+battery = { status = "known" }
+power_timers = { status = "known" }
+
+# Only a dock paired with nothing but this keyboard goes above 1000 Hz.
+[features.polling]
+status = "known"
+protocol = "fast"
+max = { cable = 1000, receiver = 1000, dock = 4000, hyperflux = 1000 }
+
+[lighting]
+chroma = { status = "known" }
+brightness = { status = "known", protocol = "extended", lights = ["backlight"] }
+map = { status = "known", layouts = [1, 3, 4, 6, 9, 12, 16] }
+
+[lighting.windows_lighting]
+status = { cable = "known", receiver = "known", dock = "none", hyperflux = "none" }
+
+[memory]
+status = "known"
+protocol = "rz25"
+profiles = 5
+transaction_id = "00"
+switching = ["up", "down", "next", "previous", "specific"]
+actions = [
+    "CycleDown", "CycleUp", "NextProfile", "PreviousProfile", "Specific", "brightness",
+    "disableGroup", "hasHardwareProfileSwitch", "highSpeedPollingRate", "hyperShiftGroup",
+    "keyboardGroup", "macroGroup", "mouseGroup", "multimediaGroup", "pollingRate",
+    "profileNavigationGroup", "snapTap",
+]
+source = "mw"

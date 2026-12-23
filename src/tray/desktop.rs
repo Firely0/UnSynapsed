@@ -5,6 +5,7 @@ use super::Item;
 use super::linux::Platform;
 #[cfg(target_os = "macos")]
 use super::macos::Platform;
+use crate::i18n::Language;
 use eframe::egui::{Context, ViewportCommand, ViewportId};
 use std::sync::{Arc, Mutex};
 
@@ -102,6 +103,7 @@ pub(crate) struct Tray {
     actions: Arc<Signals>,
     platform: Option<Platform>,
     items: std::cell::RefCell<Vec<Item>>,
+    language: std::cell::Cell<Language>,
 }
 impl Tray {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
@@ -114,6 +116,7 @@ impl Tray {
             actions,
             platform,
             items: Default::default(),
+            language: std::cell::Cell::new(Language::current()),
         })
     }
     pub(crate) fn hide(&self) -> bool {
@@ -157,7 +160,8 @@ impl Tray {
         self.actions.show();
     }
     pub(crate) fn set_items(&self, items: Vec<Item>) {
-        if *self.items.borrow() == items {
+        let language = Language::current();
+        if self.language.replace(language) == language && *self.items.borrow() == items {
             return;
         }
         if let Some(p) = &self.platform {
@@ -187,6 +191,7 @@ impl Tray {
             actions,
             platform: None,
             items: Default::default(),
+            language: std::cell::Cell::new(Language::current()),
         }
     }
 }

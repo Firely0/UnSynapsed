@@ -117,17 +117,17 @@ impl Picker {
         let o = &mut file.options;
         let count = o.rows.iter().filter(|c| c.enabled).count();
         ui.horizontal_wrapped(|ui| {
-            if small(ui, "Select all").clicked() {
+            if small(ui, tr("Select all")).clicked() {
                 for p in &mut o.rows {
                     p.select(true);
                 }
             }
-            if small(ui, "Deselect all").clicked() {
+            if small(ui, tr("Deselect all")).clicked() {
                 for p in &mut o.rows {
                     p.select(false);
                 }
             }
-            caption(ui, format!("{count} of {} profiles", o.rows.len()));
+            caption(ui, trf!("{0} of {1} profiles", count, o.rows.len()));
         });
         ui.separator();
         for (index, p) in o.rows.iter_mut().enumerate() {
@@ -145,8 +145,8 @@ impl Picker {
                             if m.enabled
                                 && let Some(allow) = checks.get_mut(&p.name).and_then(|row| row.get_mut(&m.name))
                             {
-                                caption(ui, "The onboard macro may differ. To read it directly, use Export slot.");
-                                ui.checkbox(allow, format!("Use the local copy of “{}”", m.name));
+                                caption(ui, tr("The onboard macro may differ. To read it directly, use Export slot."));
+                                ui.checkbox(allow, trf!("Use the local copy of “{0}”", m.name));
                             }
                         }
                     });
@@ -156,18 +156,22 @@ impl Picker {
         if o.rows.iter().any(|p| !p.assignments.is_empty()) {
             caption(
                 ui,
-                "Unchecked macros leave out their button assignments. Selected macros include any macros they call.",
+                tr(
+                    "Unchecked macros leave out their button assignments. Selected macros include any macros they call.",
+                ),
             );
         }
         if vendor && o.rows.iter().any(|p| !p.assignments.is_empty()) {
             ui.separator();
-            ui.checkbox(&mut o.timing,"Include Synapse playback delays").on_hover_text("Include short pauses added during playback, even when absent from the visible rows.");
+            ui.checkbox(&mut o.timing,tr("Include Synapse playback delays")).on_hover_text(tr("Include short pauses added during playback, even when absent from the visible rows."));
             if o.wheel {
-                ui.checkbox(&mut o.legacy, "Use older wheel codes (6 up, 7 down)")
-                    .on_hover_text("Use when vertical scroll steps appear as horizontal tilt.");
+                ui.checkbox(&mut o.legacy, tr("Use older wheel codes (6 up, 7 down)"))
+                    .on_hover_text(tr(
+                        "Use when vertical scroll steps appear as horizontal tilt.",
+                    ));
             }
             if o.movement {
-                ui.label("Original screen size and scale");
+                ui.label(tr("Original screen size and scale"));
                 ui.horizontal_wrapped(|ui| {
                     ui.add(DragValue::new(&mut o.screen[0]).range(1..=131072));
                     ui.label("×");
@@ -182,20 +186,20 @@ impl Picker {
                 if o.assume_screen {
                     caption(
                         ui,
-                        "Mouse movements with no recording mode use screen coordinates.",
+                        tr("Mouse movements with no recording mode use screen coordinates."),
                     );
                 }
             }
         }
         for message in &o.warnings {
-            ui.colored_label(Color32::LIGHT_RED, message);
+            ui.colored_label(Color32::LIGHT_RED, notice(message));
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui) -> Action {
         let title = if self.exporting {
-            "Export profiles"
+            tr("Export profiles")
         } else {
-            "Import profiles"
+            tr("Import profiles")
         };
         heading(ui, title);
         if let Some(model) = self
@@ -215,12 +219,12 @@ impl Picker {
                 if self.exporting {
                     caption(
                         ui,
-                        "Save as an .unsynapsed file. The file excludes slot ownership, linked games and desktop permissions.",
+                        tr("Save as an .unsynapsed file. The file excludes slot ownership, linked games and desktop permissions."),
                     );
-                    self.browser.path_row(ui, &mut self.path, Kind::Folder, "Destination folder");
+                    self.browser.path_row(ui, &mut self.path, Kind::Folder, tr("Destination folder"));
                 } else if self.file.is_none() {
-                    caption(ui, "Choose a .synapse4 or .unsynapsed file, or drop one onto the main window.");
-                    self.browser.path_row(ui, &mut self.path, Kind::Profiles, "Profile file path");
+                    caption(ui, tr("Choose a .synapse4 or .unsynapsed file, or drop one onto the main window."));
+                    self.browser.path_row(ui, &mut self.path, Kind::Profiles, tr("Profile file path"));
                 }
                 if let Some(file) = self.file.as_mut() {
                     Self::options(ui, file, &mut self.confirmations);
@@ -234,17 +238,21 @@ impl Picker {
         let picking = matches!(self.browser, Browser::Native(..));
         ui.separator();
         ui.horizontal(|ui| {
-            if command(ui, "Cancel").clicked() {
+            if command(ui, tr("Cancel")).clicked() {
                 Action::Close
             } else if self.file.is_none() {
-                if primary(ui, "Open", !picking && !self.path.trim().is_empty()) {
+                if primary(ui, tr("Open"), !picking && !self.path.trim().is_empty()) {
                     Action::OpenFile(file_browser::input_path(&self.path).to_owned())
                 } else {
                     Action::Wait
                 }
             } else if primary(
                 ui,
-                if self.exporting { "Export" } else { "Review" },
+                if self.exporting {
+                    tr("Export")
+                } else {
+                    tr("Review")
+                },
                 ok && !picking,
             ) {
                 Action::CheckFile
@@ -413,13 +421,13 @@ impl App {
         }
         let choices = saved_models(&self.library);
         let mut export = None;
-        let import = command(ui, "Import file…").clicked();
+        let import = command(ui, tr("Import file…")).clicked();
         if let Some(m) = model {
-            if choices.iter().any(|(_, id)| *id == m) && command(ui, "Export…").clicked() {
+            if choices.iter().any(|(_, id)| *id == m) && command(ui, tr("Export…")).clicked() {
                 export = Some(m);
             }
         } else if !choices.is_empty() {
-            ui.menu_button("Export…", |ui| {
+            ui.menu_button(tr("Export…"), |ui| {
                 ScrollArea::vertical().max_height(276.).show(ui, |ui| {
                     for (name, m) in choices {
                         if ui.selectable_label(false, name).clicked() {

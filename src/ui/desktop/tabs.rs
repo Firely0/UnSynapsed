@@ -164,21 +164,21 @@ impl App {
             ),
             Item::module(
                 Screen::Macro,
-                "MACRO",
+                tr("MACRO"),
                 "macro",
                 97.,
                 group == Workspace::Macros,
             ),
             Item::module(
                 Screen::Games,
-                "LINKED GAMES",
+                tr("LINKED GAMES"),
                 "games",
                 144.,
                 group == Workspace::Games,
             ),
             Item::module(
                 Screen::Settings,
-                "SETTINGS",
+                tr("SETTINGS"),
                 "gear",
                 112.,
                 group == Workspace::Settings,
@@ -354,13 +354,13 @@ impl App {
                 if close.clicked() || close.middle_clicked() || response.middle_clicked() {
                     closing = item.key.map(|key| (key, item.selected));
                 }
-                close.on_hover_text(format!("Close {}", item.text));
+                close.on_hover_text(trf!("Close {0}", item.text));
             }
             if response.clicked() {
                 action = Some(item.destination);
             }
             response.on_hover_text(if item.destination == Open::Module(Screen::Dashboard) {
-                "UnSynapsed • Local dashboard".into()
+                tr("UnSynapsed • Local dashboard").into()
             } else {
                 item.text
             });
@@ -381,7 +381,7 @@ impl App {
                             if let Some(key) = item.key
                                 && (ui
                                     .small_button("×")
-                                    .on_hover_text(format!("Close {}", item.text))
+                                    .on_hover_text(trf!("Close {0}", item.text))
                                     .clicked()
                                     || row.middle_clicked())
                             {
@@ -393,7 +393,7 @@ impl App {
                 });
             })
             .response
-            .on_hover_text("More tabs");
+            .on_hover_text(tr("More tabs"));
             x += 42.;
         }
         if let Some((key, selected)) = closing {

@@ -128,13 +128,13 @@ impl Palette {
                     ui,
                     head.left_center(),
                     Align2::LEFT_CENTER,
-                    "CONTROLLER",
+                    tr("CONTROLLER"),
                     14.,
                     GREEN,
                 );
                 let x =
                     Rect::from_center_size(head.right_center() - vec2(12., 0.), Vec2::splat(22.));
-                let exit = hit(ui, x, "close").on_hover_text("Close controller");
+                let exit = hit(ui, x, "close").on_hover_text(tr("Close controller"));
                 text(
                     ui,
                     x.center(),
@@ -147,10 +147,11 @@ impl Palette {
                 let (b, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
                 images.draw(ui, 0, b);
                 let hovered = r.hover_pos().and_then(|p| at(p, b));
-                let owned = |c: Control| keys.get(&c).map(|s| format!("{}   ·   {s}", c.label()));
+                let owned =
+                    |c: Control| keys.get(&c).map(|s| format!("{}   ·   {s}", tr(c.label())));
                 if let Some(c) = hovered {
                     r.clone()
-                        .on_hover_text(owned(c).unwrap_or_else(|| c.label().into()));
+                        .on_hover_text(owned(c).unwrap_or_else(|| tr(c.label()).into()));
                     if !self.dragging {
                         ctx.set_cursor_icon(CursorIcon::Grab);
                     }
@@ -175,9 +176,9 @@ impl Palette {
                     .selected
                     .or(hovered)
                     .map(|c| {
-                        owned(c).unwrap_or_else(|| format!("{}   ·   Select a key", c.label()))
+                        owned(c).unwrap_or_else(|| trf!("{0}   ·   Select a key", tr(c.label())))
                     })
-                    .unwrap_or_else(|| "Drag a control to a key or click both in turn.".into());
+                    .unwrap_or_else(|| tr("Drag a control to a key or click both in turn.").into());
                 caption(ui, line);
             });
         if close || ctx.input(|i| !i.focused || i.key_pressed(Key::Escape)) {
@@ -269,7 +270,7 @@ impl App {
                     .ctx()
                     .layer_painter(LayerId::new(Order::Tooltip, Id::new("controller drag")));
                 let line = painter.layout_no_wrap(
-                    c.label().to_owned(),
+                    tr(c.label()).to_owned(),
                     FontId::proportional(14.),
                     if highlight.is_some() { BLACK } else { INK },
                 );
@@ -327,9 +328,9 @@ impl App {
         border(ui, b, 14, if on || r.hovered() { GREEN } else { EDGE });
         self.artwork.symbol(ui, "games", mid, 19.);
         if r.on_hover_text(if on {
-            "Hide controller"
+            tr("Hide controller")
         } else {
-            "Remap controller actions"
+            tr("Remap controller actions")
         })
         .clicked()
         {
@@ -355,7 +356,7 @@ impl App {
             if sensor {
                 caption(
                     ui,
-                    "Connect by USB for quick remapping and live controller testing.",
+                    tr("Connect by USB for quick remapping and live controller testing."),
                 );
             }
             return;
@@ -374,17 +375,17 @@ impl App {
                 ui.set_width(w);
                 if options.iter().any(|(_, ok, _)| *ok) {
                     card(ui, |ui| {
-                        heading(ui, "QUICK REMAPPING");
+                        heading(ui, tr("QUICK REMAPPING"));
                         for (q, _, enabled) in options.iter().copied().filter(|(_, ok, _)| *ok) {
                             let (id, label) = match q {
-                                Quick::Movement => ("WASD", "Left stick"),
-                                Quick::Triggers => ("Q / E", "Left and right triggers"),
+                                Quick::Movement => ("WASD", tr("Left stick")),
+                                Quick::Triggers => ("Q / E", tr("Left and right triggers")),
                             };
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_sized([54., 22.], Label::new(RichText::new(id).color(if enabled { GREEN } else { INK })));
                                 ui.label("→");
                                 ui.label(label);
-                                if ui.add_enabled(self.pending.is_none(), Button::new(if enabled { "Unbind" } else { "Bind" })).clicked() {
+                                if ui.add_enabled(self.pending.is_none(), Button::new(if enabled { tr("Unbind") } else { tr("Bind") })).clicked() {
                                     edit = Some((q, !enabled));
                                 }
                             });
@@ -393,37 +394,37 @@ impl App {
                     ui.add_space(6.);
                 }
                 card(ui, |ui| {
-                    heading(ui, "GAMEPAD INPUT CUSTOMIZATION");
+                    heading(ui, tr("GAMEPAD INPUT CUSTOMIZATION"));
                     if can_toggle_input(p) {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(Keyboard::PASS);
+                            ui.label(tr(Keyboard::PASS));
                             let (area, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
                             toggle(ui, area.min, "pad passthrough", &mut keys.passthrough);
                         });
                         caption(
                             ui,
                             if keys.passthrough {
-                                "Keep typing with the other keys during playback."
+                                tr("Keep typing with the other keys during playback.")
                             } else {
-                                "Mutes ordinary keys across keyboards while the selected game has focus. Escape and system shortcuts stay available."
+                                tr("Mutes ordinary keys across keyboards while the selected game has focus. Escape and system shortcuts stay available.")
                             },
                         );
                         ui.add_space(7.);
                     }
                     ui.add_enabled_ui(keys.passthrough || !can_toggle_input(p), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(Keyboard::OVERRIDE);
+                            ui.label(tr(Keyboard::OVERRIDE));
                             let (area, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
                             toggle(ui, area.min, "pad override", &mut keys.override_mapped);
                         });
-                        caption(ui, "Suppress keyboard input for mapped controls during playback.");
+                        caption(ui, tr("Suppress keyboard input for mapped controls during playback."));
                     });
                 });
             });
             ui.vertical(|ui| {
                 ui.set_width(w);
                 card(ui, |ui| {
-                    heading(ui, "GAMEPAD TESTER");
+                    heading(ui, tr("GAMEPAD TESTER"));
                     let width = ui.available_width();
                     let wide = width >= 435.;
                     let content = |ui: &mut Ui| {

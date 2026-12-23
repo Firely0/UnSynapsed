@@ -222,19 +222,23 @@ impl Canvas {
     fn choose(&mut self, ui: &mut Ui, l: &mut Layer, zones: &Zones) -> Option<Output> {
         let old = l.target;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Device");
+            ui.label(tr("Device"));
             ComboBox::from_id_salt("layer-output")
                 .width(230.)
                 .truncate()
-                .selected_text(l.target.map_or("All devices", Output::name))
+                .selected_text(l.target.map_or(tr("All devices"), output_name))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut l.target, None, "All devices");
+                    ui.selectable_value(&mut l.target, None, tr("All devices"));
                     if l.target.is_none() && zones.len() > 1 {
-                        ui.menu_button("Show on canvas", |ui| {
+                        ui.menu_button(tr("Show on canvas"), |ui| {
                             for &t in zones.keys() {
                                 if layout::variants(model(t)).next().is_some()
                                     && ui
-                                        .selectable_value(&mut self.current, Some(t), t.name())
+                                        .selectable_value(
+                                            &mut self.current,
+                                            Some(t),
+                                            output_name(t),
+                                        )
                                         .clicked()
                                 {
                                     self.reset_view();
@@ -244,13 +248,13 @@ impl Canvas {
                         });
                     }
                     for &t in zones.keys() {
-                        ui.selectable_value(&mut l.target, Some(t), t.name());
+                        ui.selectable_value(&mut l.target, Some(t), output_name(t));
                     }
                 });
-            crate::ui::style::editable_menu(ui, "Design offline", |ui| {
+            crate::ui::style::editable_menu(ui, tr("Design offline"), |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.search)
-                        .hint_text("Find a lighting layout")
+                        .hint_text(tr("Find a lighting layout"))
                         .desired_width(250.),
                 );
                 let filter = self.search.trim().to_lowercase();
@@ -258,19 +262,20 @@ impl Canvas {
                     .map(Output::model)
                     .filter(|t| {
                         !zones.contains_key(t)
-                            && t.name().to_lowercase().contains(&filter)
+                            && (output_name(*t).to_lowercase().contains(&filter)
+                                || t.name().to_lowercase().contains(&filter))
                             && (matches!(t, Output::Mouse | Output::Dock)
                                 || layout::variants(model(*t)).any(|(_, m)| m.frames))
                     })
                     .collect::<Vec<_>>();
-                models.sort_by_key(|t| t.name());
+                models.sort_by_key(|t| output_name(*t));
                 ScrollArea::vertical().max_height(300.).show(ui, |ui| {
                     if models.is_empty() {
-                        ui.weak("No matching layouts");
+                        ui.weak(tr("No matching layouts"));
                     }
                     for t in models {
                         if ui
-                            .selectable_value(&mut l.target, Some(t), t.name())
+                            .selectable_value(&mut l.target, Some(t), output_name(t))
                             .clicked()
                         {
                             self.search.clear();
@@ -305,15 +310,23 @@ impl Canvas {
             for (tool, name, tip) in [
                 (
                     Tool::Select,
-                    "Select",
-                    "S · Drag a box or Ctrl-click individual lights",
+                    tr("Select"),
+                    tr("S · Drag a box or Ctrl-click individual lights"),
                 ),
-                (Tool::Pen, "Pen", "P · Draw onto lights. Alt-drag to erase"),
-                (Tool::Bucket, "Bucket", "B · Fill the highlighted group"),
+                (
+                    Tool::Pen,
+                    tr("Pen"),
+                    tr("P · Draw onto lights. Alt-drag to erase"),
+                ),
+                (
+                    Tool::Bucket,
+                    tr("Bucket"),
+                    tr("B · Fill the highlighted group"),
+                ),
                 (
                     Tool::Move,
-                    "Move",
-                    "M · Arrange devices to direct traveling effects",
+                    tr("Move"),
+                    tr("M · Arrange devices to direct traveling effects"),
                 ),
             ] {
                 if ui
@@ -342,7 +355,7 @@ impl Canvas {
                 }
                 if ui
                     .small_button(format!("{:.0}%", zoom * 100.))
-                    .on_hover_text("Actual size · Ctrl + F")
+                    .on_hover_text(tr("Actual size · Ctrl + F"))
                     .clicked()
                 {
                     self.reset_view();
@@ -351,16 +364,16 @@ impl Canvas {
                 if small(ui, "+").clicked() {
                     self.zoom = steps.into_iter().find(|&s| s > zoom + 0.001).unwrap_or(4.);
                 }
-                if small(ui, "Fit")
-                    .on_hover_text("Fit to canvas · Ctrl + Shift + F")
+                if small(ui, tr("Fit"))
+                    .on_hover_text(tr("Fit to canvas · Ctrl + Shift + F"))
                     .clicked()
                 {
                     self.reset_view();
                 }
-                ui.toggle_value(&mut self.hand, "Pan")
-                    .on_hover_text("Space + drag to pan · Ctrl + wheel to zoom");
+                ui.toggle_value(&mut self.hand, tr("Pan"))
+                    .on_hover_text(tr("Space + drag to pan · Ctrl + wheel to zoom"));
             }
-            if !self.notice.is_empty() && ui.small_button(&self.notice).clicked() {
+            if !self.notice.is_empty() && ui.small_button(notice(&self.notice)).clicked() {
                 self.notice.clear();
             }
         });
@@ -437,15 +450,15 @@ impl Board<'_> {
         ui.horizontal_wrapped(|ui| {
             let all = self.layout.all();
             let n = self.selection(l).len();
-            ui.label(format!("{} / {} lights", n, all.len()));
-            if small(ui, "All").clicked() {
+            ui.label(trf!("{0} / {1} lights", n, all.len()));
+            if small(ui, tr("All")).clicked() {
                 self.set(l, all.clone())
             }
-            if small(ui, "Invert").clicked() {
+            if small(ui, tr("Invert")).clicked() {
                 self.set(l, all.difference(&self.selection(l)).copied().collect())
             }
             if bits != 0 {
-                ui.menu_button("Quick selections", |ui| {
+                ui.menu_button(tr("Quick selections"), |ui| {
                     for (i, &label) in GROUPS.iter().enumerate() {
                         if bits & (1 << i) != 0 && ui.button(label).clicked() {
                             let hits = self
@@ -506,14 +519,14 @@ impl Canvas {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if small(ui, "Reset positions").clicked() {
+            if small(ui, tr("Reset positions")).clicked() {
                 t.positions.clear();
             }
             let mut show = !self.no_names;
-            if ui.checkbox(&mut show, "Device names").changed() {
+            if ui.checkbox(&mut show, tr("Device names")).changed() {
                 self.no_names = !show;
             }
-            ui.weak("Drag devices to set the path of waves and ripples.");
+            ui.weak(tr("Drag devices to set the path of waves and ripples."));
         });
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 285.), Sense::hover());
         ui.painter().rect_filled(r, 5, Color32::from_gray(11));
@@ -582,12 +595,12 @@ impl Canvas {
             }
             if !self.no_names {
                 let max = ((rect.width() - 8.) / 7.5).max(0.) as usize;
-                let text = if id.name().chars().count() <= max {
-                    id.name().to_owned()
+                let text = if output_name(id).chars().count() <= max {
+                    output_name(id).to_owned()
                 } else {
                     format!(
                         "{}…",
-                        id.name()
+                        output_name(id)
                             .chars()
                             .take(max.saturating_sub(1))
                             .collect::<String>()
@@ -607,7 +620,7 @@ impl Canvas {
                 } else {
                     CursorIcon::Grab
                 })
-                .on_hover_text(id.name());
+                .on_hover_text(output_name(id));
         }
     }
 
@@ -949,11 +962,11 @@ impl Canvas {
                     b.zones
                         .iter()
                         .find(|p| p.0 == zone(c, b.zones))
-                        .map(|p| p.1)
+                        .map(|p| tr(p.1))
                 })
                 .unwrap_or("LED");
-            response.on_hover_text(format!(
-                "{} · Row {}, column {}",
+            response.on_hover_text(trf!(
+                "{0} · Row {1}, column {2}",
                 label,
                 1 + c.id / 256,
                 1 + c.id % 256
@@ -970,7 +983,7 @@ impl Editor {
         if target.is_none() && zones.is_empty() {
             caption(
                 ui,
-                "Use Design offline to choose a lighting layout, or connect a device.",
+                tr("Use Design offline to choose a lighting layout, or connect a device."),
             );
             return;
         }
@@ -1002,18 +1015,18 @@ impl Editor {
         };
         if live.is_none() && !dedicated {
             ui.horizontal_wrapped(|ui| {
-                ui.weak("Offline preview");
+                ui.weak(tr("Offline preview"));
                 if available.len() > 1 {
                     ui.add_enabled_ui(saved.is_none(), |ui| {
                         ComboBox::from_id_salt("layout")
-                            .selected_text(format!("{} ({id})", locale(id)))
+                            .selected_text(format!("{} ({id})", tr(locale(id))))
                             .show_ui(ui, |ui| {
                                 for &n in &available {
                                     if ui
                                         .selectable_value(
                                             &mut id,
                                             n,
-                                            format!("{} ({n})", locale(n)),
+                                            format!("{} ({n})", tr(locale(n))),
                                         )
                                         .clicked()
                                     {
@@ -1047,7 +1060,7 @@ impl Editor {
             return;
         }
         if saved.is_some() && live.is_some_and(|x| x != (id, true)) {
-            ui.colored_label(Color32::LIGHT_RED,"This layout is preview only. The connected device cannot play its saved LED selection.");
+            ui.colored_label(Color32::LIGHT_RED,tr("This layout is preview only. The connected device cannot play its saved LED selection."));
         }
         if !pixels
             && items.len() > 1

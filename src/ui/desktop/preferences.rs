@@ -80,6 +80,8 @@ struct Preferences {
     schema_version: u32,
     #[serde(flatten)]
     extensions: BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
     welcome_complete: bool,
     manage_lighting: bool,
     game_lighting: bool,
@@ -131,6 +133,7 @@ impl Default for Preferences {
         Self {
             schema_version: 1,
             extensions: Default::default(),
+            language: None,
             welcome_complete: false,
             manage_lighting: true,
             game_lighting: false,
@@ -491,7 +494,7 @@ impl App {
         self.start_desktop();
         self.welcome = None;
     }
-    pub(in crate::ui) fn start_desktop(&mut self) {
+    pub(in crate::ui) fn start_desktop(&mut self) -> bool {
         match self
             .desk
             .prefs
@@ -514,13 +517,41 @@ impl App {
                     self.welcome = Some(welcome::Welcome::new());
                 }
                 self.desk.prefs.data = data;
+                true
             }
             Err(e) => {
                 self.set_lighting_management(false);
                 self.desk.prefs.data.manage_lighting = false;
                 self.info(format!("Could not load desktop preferences. {e:#}"));
+                false
             }
         }
+    }
+
+    // Only the primary window chooses a language. Keep an unfamiliar code
+    // intact if the user has run a newer version with additional languages.
+    pub(in crate::ui) fn initial_language(
+        &mut self,
+        detect: impl FnOnce() -> Language,
+    ) -> Language {
+        if let Some(code) = &self.desk.prefs.data.language {
+            return Language::from_code(code).unwrap_or(Language::English);
+        }
+        let language = detect();
+        self.save_language(language);
+        language
+    }
+
+    pub(in crate::ui) fn save_language(&mut self, language: Language) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.language = Some(language.code().into());
+        let status = self.msg.clone();
+        let saved = self.store_preferences(next);
+        // A first launch or language change shouldn't hide device status.
+        if saved {
+            self.msg = status;
+        }
+        saved
     }
 
     pub(in crate::ui) fn save_tab_visibility(
@@ -956,7 +987,7 @@ impl App {
 
     fn launch_and_device_settings(&mut self, left: &mut Ui) {
         card(left, |ui| {
-            heading(ui, "Auto-launch");
+            heading(ui, tr("Auto-launch"));
             let status = self
                 .desk
                 .prefs
@@ -965,25 +996,28 @@ impl App {
             match status {
                 Ok(enabled) => {
                     if ui
-                        .checkbox(enabled, "Start UnSynapsed when I sign in")
+                        .checkbox(enabled, tr("Start UnSynapsed when I sign in"))
                         .changed()
                     {
                         *status = launch(Some(*enabled)).map_err(|e| e.to_string());
                     }
                 }
                 Err(reason) => {
-                    ui.label(reason.as_str());
-                    if command(ui, "Check again").clicked() {
+                    ui.label(notice(reason));
+                    if command(ui, tr("Check again")).clicked() {
                         self.desk.prefs.launch = None;
                     }
                 }
             }
-            caption(ui, "Turn off sign-in launch before moving the executable.");
+            caption(
+                ui,
+                tr("Turn off sign-in launch before moving the executable."),
+            );
             let mut tray = self.start_in_tray();
             if ui
                 .add_enabled(
                     self.tray.is_some() || tray,
-                    Checkbox::new(&mut tray, "Start in the system tray"),
+                    Checkbox::new(&mut tray, tr("Start in the system tray")),
                 )
                 .changed()
             {
@@ -993,29 +1027,36 @@ impl App {
             }
             caption(
                 ui,
-                "Open the app again or choose Show Window in the tray. If the tray is unavailable the window stays open.",
+                tr(
+                    "Open the app again or choose Show Window in the tray. If the tray is unavailable the window stays open.",
+                ),
             );
         });
         card(left, |ui| {
-            heading(ui, "Device lighting");
+            heading(ui, tr("Device lighting"));
             let mut enabled = !self.hardware.lighting_disabled;
             let ready = self.pending.is_none() && !self.writes.in_progress();
             if ui
-                .add_enabled(ready, Checkbox::new(&mut enabled, "Manage device lighting"))
+                .add_enabled(
+                    ready,
+                    Checkbox::new(&mut enabled, tr("Manage device lighting")),
+                )
                 .changed()
             {
                 self.devices.lighting_request = Some(enabled);
             }
             caption(
                 ui,
-                "Turn this off to use another RGB app. UnSynapsed stops sending effects without changing the current colors. Switching onboard profiles can still recall saved lighting.",
+                tr(
+                    "Turn this off to use another RGB app. UnSynapsed stops sending effects without changing the current colors. Switching onboard profiles can still recall saved lighting.",
+                ),
             );
             ui.add_space(12.);
             let mut games = self.devices.game_lighting;
             if ui
                 .add_enabled(
                     ready && enabled,
-                    Checkbox::new(&mut games, "Allow Chroma game lighting"),
+                    Checkbox::new(&mut games, tr("Allow Chroma game lighting")),
                 )
                 .changed()
             {
@@ -1023,7 +1064,9 @@ impl App {
             }
             caption(
                 ui,
-                "Let local games and apps using the Chroma REST API temporarily control supported lights. Keep UnSynapsed running, even in the tray.",
+                tr(
+                    "Let local games and apps using the Chroma REST API temporarily control supported lights. Keep UnSynapsed running, even in the tray.",
+                ),
             );
             if games
                 && enabled
@@ -1040,10 +1083,10 @@ impl App {
             }
         });
         card(left, |ui| {
-            heading(ui, "Notifications");
+            heading(ui, tr("Notifications"));
             let mut show = !self.desk.hide_notices;
             if ui
-                .checkbox(&mut show, "Show status messages in UnSynapsed")
+                .checkbox(&mut show, tr("Show status messages in UnSynapsed"))
                 .changed()
             {
                 let mut next = self.desk.prefs.data.clone();
@@ -1058,7 +1101,7 @@ impl App {
             }
             caption(
                 ui,
-                "Progress indicators and hardware confirmations always appear.",
+                tr("Progress indicators and hardware confirmations always appear."),
             );
         });
         if let Some(url) = self.updates.card(left) {
@@ -1066,26 +1109,26 @@ impl App {
         }
         self.firmware_card(left);
         card(left, |ui| {
-            heading(ui, "Device controls");
+            heading(ui, tr("Device controls"));
             ui.horizontal_wrapped(|ui| {
-                if command(ui, "Devices & Modules")
-                    .on_hover_text("For supported devices, open the device page and choose … > Import Razer profiles.")
+                if command(ui, tr("Devices & Modules"))
+                    .on_hover_text(tr("For supported devices, open the device page and choose … > Import Razer profiles."))
                     .clicked()
                 {
                     self.go(Screen::Devices);
                 }
-                if command(ui, "Connection status").clicked() {
+                if command(ui, tr("Connection status")).clicked() {
                     self.go(Screen::General);
                 }
-                if command(ui, "Gamer Room").clicked() {
+                if command(ui, tr("Gamer Room")).clicked() {
                     self.go(Screen::GamerRoom);
                 }
-                if !self.desk.tabs.closed.is_empty() && command(ui, "Restore closed tabs").clicked() {
+                if !self.desk.tabs.closed.is_empty() && command(ui, tr("Restore closed tabs")).clicked() {
                     self.desk.tabs.restore_all();
                 }
             });
             if self.has_profile_target(Target::Mouse)
-                && command(ui, "Show calibration guide").clicked()
+                && command(ui, tr("Show calibration guide")).clicked()
             {
                 self.desk.banner_closed = false;
                 self.go(Screen::Calibration);
@@ -1094,10 +1137,10 @@ impl App {
     }
     fn shortcut_and_file_settings(&mut self, right: &mut Ui) {
         card(right, |ui| {
-            heading(ui, "Keyboard navigation");
+            heading(ui, tr("Keyboard navigation"));
             let mut enabled = self.key_navigation();
             if ui
-                .checkbox(&mut enabled, "Use Tab and arrow keys to navigate")
+                .checkbox(&mut enabled, tr("Use Tab and arrow keys to navigate"))
                 .changed()
             {
                 let mut next = self.desk.prefs.data.clone();
@@ -1107,25 +1150,33 @@ impl App {
             if enabled {
                 caption(
                     ui,
-                    "Use Enter or Space to choose. On a slider, press Left or Right to adjust. Hold Shift for larger steps.",
+                    tr(
+                        "Use Enter or Space to choose. On a slider, press Left or Right to adjust. Hold Shift for larger steps.",
+                    ),
                 );
             }
             ui.separator();
             caption(
                 ui,
-                format!("Assign {CMD}+1 through {CMD}+9 to your favorite pages."),
+                trf!(
+                    "Assign {0}+1 through {1}+9 to your favorite pages.",
+                    CMD,
+                    CMD
+                ),
             );
-            if command(ui, "Edit app shortcuts").clicked() {
+            if command(ui, tr("Edit app shortcuts")).clicked() {
                 self.go(Screen::Shortcuts);
             }
         });
         card(right, |ui| {
-            heading(ui, "Tutorials");
+            heading(ui, tr("Tutorials"));
             caption(
                 ui,
-                "Show the guides again the next time you open My Macros or Dynamic Sensitivity.",
+                tr(
+                    "Show the guides again the next time you open My Macros or Dynamic Sensitivity.",
+                ),
             );
-            if command(ui, "Reset tutorials").clicked() {
+            if command(ui, tr("Reset tutorials")).clicked() {
                 let mut next = self.desk.prefs.data.clone();
                 for topic in [
                     guides::Topic::Macro,
@@ -1143,41 +1194,45 @@ impl App {
             }
         });
         card(right, |ui| {
-            heading(ui, "UnSynapsed profile migration");
+            heading(ui, tr("UnSynapsed profile migration"));
             caption(
                 ui,
-                "Review your Synapse 4 profiles and macros together, or manage them separately.",
+                tr(
+                    "Import Synapse 4 profiles or review macros from Synapse and other installed apps.",
+                ),
             );
             ui.horizontal_wrapped(|ui| {
-                if command(ui, "Open setup").clicked() {
+                if command(ui, tr("Open setup")).clicked() {
                     self.welcome = Some(welcome::Welcome::new());
                 }
-                if command(ui, "Open profiles").clicked() {
+                if command(ui, tr("Open profiles")).clicked() {
                     self.go(Screen::Profiles);
                 }
-                if command(ui, "Import or export macros").clicked() {
+                if command(ui, tr("Import or export macros")).clicked() {
                     self.go(Screen::Macro);
                     self.open_files();
                 }
             });
         });
         card(right, |ui| {
-            heading(ui, "Local storage");
+            heading(ui, tr("Local storage"));
             match crate::storage::directory() {
                 Ok(path) => {
                     let folder = path.display().to_string();
                     caption(
                         ui,
-                        "Back up this folder to keep your profiles, macros, lighting scenes and shortcuts.",
+                        tr(
+                            "Back up this folder to keep your profiles, macros, lighting scenes and shortcuts.",
+                        ),
                     );
                     ui.label(folder.as_str());
-                    if command(ui, "Copy folder path").clicked() {
+                    if command(ui, tr("Copy folder path")).clicked() {
                         ui.ctx().copy_text(folder);
                         self.msg = "Settings folder path copied.".into();
                     }
                 }
                 Err(e) => {
-                    ui.label(e.to_string());
+                    ui.label(notice(e.to_string()));
                 }
             }
         });
@@ -1188,7 +1243,7 @@ impl App {
         let mut next = self.desk.prefs.data.clone();
         let mut destinations: Vec<_> = DESTINATIONS
             .iter()
-            .map(|&(page, name)| (page as usize, name))
+            .map(|&(page, name)| (page as usize, tr(name)))
             .filter(|(id, _)| self.shortcut_page(*id).is_some())
             .collect();
         for model in self.profile_models() {
@@ -1197,14 +1252,16 @@ impl App {
             }
         }
         card(ui, |ui| {
-            heading(ui, "App shortcuts");
+            heading(ui, tr("App shortcuts"));
             ui.checkbox(
                 &mut next.shortcuts,
-                "Enable keyboard navigation in UnSynapsed",
+                tr("Enable keyboard navigation in UnSynapsed"),
             );
             caption(
                 ui,
-                "These keys work in the focused window outside text fields, menus and recordings. Alt + Left and Alt + Right move through page history.",
+                tr(
+                    "These keys work in the focused window outside text fields, menus and recordings. Alt + Left and Alt + Right move through page history.",
+                ),
             );
             Grid::new("navigation")
                 .num_columns(2)
@@ -1218,7 +1275,7 @@ impl App {
                                 destinations
                                     .iter()
                                     .find(|(id, _)| id == page)
-                                    .map_or("Choose device", |(_, name)| *name),
+                                    .map_or(tr("Choose device"), |(_, name)| *name),
                             )
                             .show_ui(ui, |ui| {
                                 for &(id, name) in &destinations {
@@ -1228,19 +1285,21 @@ impl App {
                         ui.end_row();
                     }
                 });
-            if command(ui, "Restore default shortcuts").clicked() {
+            if command(ui, tr("Restore default shortcuts")).clicked() {
                 next.pages = Preferences::default().pages;
                 next.shortcuts = true;
             }
         });
         self.store_preferences(next);
         card(ui, |ui| {
-            heading(ui, "Device shortcuts");
+            heading(ui, tr("Device shortcuts"));
             caption(
                 ui,
-                "To use a shortcut outside UnSynapsed, assign a key combination to a button on a supported device.",
+                tr(
+                    "To use a shortcut outside UnSynapsed, assign a key combination to a button on a supported device.",
+                ),
             );
-            if command(ui, "Choose device").clicked() {
+            if command(ui, tr("Choose device")).clicked() {
                 self.go(Screen::Devices);
             }
         });
@@ -1249,9 +1308,9 @@ impl App {
     pub(super) fn gamer_room(&mut self, ui: &mut Ui) {
         self.studio_editor(ui);
         card(ui, |ui| {
-            heading(ui, "Wi-Fi lights");
+            heading(ui, tr("Wi-Fi lights"));
             ui.horizontal_wrapped(|ui| {
-                if primary(ui, "Add WiFi Device", true) {
+                if primary(ui, tr("Add WiFi Device"), true) {
                     self.wifi.open = true;
                 }
                 if command(ui, "Philips Hue").clicked() {
@@ -1268,10 +1327,10 @@ impl App {
         let mut next = self.desk.prefs.data.clone();
         let state = &mut self.desk.prefs;
         card(ui, |ui| {
-            heading(ui, "Lighting scenes");
+            heading(ui, tr("Lighting scenes"));
             caption(
                 ui,
-                "Design a lighting effect and save it locally to reuse across profiles.",
+                tr("Design a lighting effect and save it locally to reuse across profiles."),
             );
             ui.horizontal_wrapped(|ui| {
                 for (name, source) in &next.scenes {
@@ -1286,21 +1345,23 @@ impl App {
             ui.horizontal(|ui| {
                 ComboBox::from_id_salt("scene-effect")
                     .width(160.)
-                    .selected_text(FX[l.effect as usize])
+                    .selected_text(tr(FX[l.effect as usize]))
                     .show_ui(ui, |ui| {
                         for (i, name) in FX.iter().enumerate() {
                             if (i != 10 || crate::meter::AVAILABLE)
-                                && ui.selectable_value(&mut l.effect, i as u8, *name).changed()
+                                && ui
+                                    .selectable_value(&mut l.effect, i as u8, tr(name))
+                                    .changed()
                             {
                                 l.random = false;
                             }
                         }
                     });
                 if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
-                    ui.label("Color");
+                    ui.label(tr("Color"));
                     ui.color_edit_button_srgb(&mut l.rgb);
                     if matches!(l.effect, 6 | 9 | 10) {
-                        ui.label("Second color");
+                        ui.label(tr("Second color"));
                         ui.color_edit_button_srgb(&mut l.alt);
                     }
                 }
@@ -1309,14 +1370,14 @@ impl App {
                 ui.add(
                     Slider::new(&mut l.level, 0..=100)
                         .suffix("%")
-                        .text("Brightness"),
+                        .text(tr("Brightness")),
                 );
             }
             if matches!(l.effect, 4 | 5) {
-                ui.add(Slider::new(&mut l.speed, 1..=3).text("Speed"));
+                ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
             }
             if l.effect == 4 {
-                ui.checkbox(&mut l.reverse, "Reverse direction");
+                ui.checkbox(&mut l.reverse, tr("Reverse direction"));
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -1324,7 +1385,7 @@ impl App {
                     .add(
                         TextEdit::singleline(&mut state.name)
                             .char_limit(48)
-                            .hint_text("Scene name")
+                            .hint_text(tr("Scene name"))
                             .desired_width(210.),
                     )
                     .changed()
@@ -1336,9 +1397,9 @@ impl App {
                 if primary(
                     ui,
                     if existing.is_some() {
-                        "Update scene"
+                        tr("Update scene")
                     } else {
-                        "Save scene"
+                        tr("Save scene")
                     },
                     !key.is_empty() && existing != Some(l) && !next.timelines.contains_key(key),
                 ) {
@@ -1346,7 +1407,7 @@ impl App {
                     state.delete = false;
                 } else if existing.is_some() {
                     if state.delete {
-                        if command(ui, "Remove scene and its links").clicked() {
+                        if command(ui, tr("Remove scene and its links")).clicked() {
                             next.global.retain(|link| !link.uses_scene(key));
                             next.scenes.remove(key);
                             for game in next.games.values_mut() {
@@ -1355,10 +1416,10 @@ impl App {
                             state.name.clear();
                             state.delete = false;
                         }
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, tr("Cancel")).clicked() {
                             state.delete = false;
                         }
-                    } else if command(ui, "Delete").clicked() {
+                    } else if command(ui, tr("Delete")).clicked() {
                         state.delete = true;
                     }
                 }
@@ -1368,7 +1429,9 @@ impl App {
         if self.hardware.lighting_disabled {
             caption(
                 ui,
-                "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
+                tr(
+                    "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
+                ),
             );
             return;
         }
@@ -1378,7 +1441,7 @@ impl App {
         self.scene_play_controls(
             ui,
             if name.is_empty() {
-                "Quick effect"
+                tr("Quick effect")
             } else {
                 &name
             },
@@ -1390,16 +1453,18 @@ impl App {
             return;
         }
         card(ui, |ui| {
-            heading(ui, "Sync lighting");
+            heading(ui, tr("Sync lighting"));
             caption(
                 ui,
-                "Staging a scene replaces lighting edits in the selected editor. Review and apply each device separately from its Lighting tab.",
+                tr(
+                    "Staging a scene replaces lighting edits in the selected editor. Review and apply each device separately from its Lighting tab.",
+                ),
             );
             ui.horizontal_wrapped(|ui| {
                 for (label, mouse, dock) in [
-                    ("Stage mouse", true, false),
-                    ("Stage dock", false, true),
-                    ("Stage both", true, true),
+                    (tr("Stage mouse"), true, false),
+                    (tr("Stage dock"), false, true),
+                    (tr("Stage both"), true, true),
                 ] {
                     let fx = self.desk.prefs.light.effect;
                     if (mouse && (!show_mouse || !Light::available(fx, false)))
@@ -1429,7 +1494,7 @@ impl App {
             for (id, name) in zones
                 .iter()
                 .copied()
-                .chain(show_dock.then_some((DOCK_ZONE, "Dock")))
+                .chain(show_dock.then_some((DOCK_ZONE, tr("Dock"))))
             {
                 let p = if id == DOCK_ZONE {
                     &self.desk.dock
@@ -1437,28 +1502,28 @@ impl App {
                     &self.p
                 };
                 ui.horizontal(|ui| {
-                    ui.label(name);
+                    ui.label(tr(name));
                     if let Some(l) = p.lights.get(&id) {
-                        let text = format!("{} · {}%", FX[l.effect as usize], l.level);
+                        let text = format!("{} · {}%", tr(FX[l.effect as usize]), l.level);
                         if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
                             ui.colored_label(Color32::from_rgb(l.rgb[0], l.rgb[1], l.rgb[2]), "■");
                         }
                         caption(ui, text);
-                        if small(ui, "Use as scene").clicked() {
+                        if small(ui, tr("Use as scene")).clicked() {
                             self.desk.prefs.light = *l;
                             self.desk.prefs.name.clear();
                             self.desk.prefs.delete = false;
                         }
                     } else {
-                        caption(ui, "No effect loaded");
+                        caption(ui, tr("No effect loaded"));
                     }
                 });
             }
             ui.horizontal_wrapped(|ui| {
-                if show_mouse && command(ui, "Mouse lighting").clicked() {
+                if show_mouse && command(ui, tr("Mouse lighting")).clicked() {
                     self.go(Screen::Lighting);
                 }
-                if show_dock && command(ui, "Dock lighting").clicked() {
+                if show_dock && command(ui, tr("Dock lighting")).clicked() {
                     self.go(Screen::DockLighting);
                 }
             });
@@ -1470,16 +1535,20 @@ impl App {
 impl App {
     fn lighting_owner_settings(&mut self, ui: &mut Ui) {
         use crate::catalog::dynamic_lighting::Owner;
-        ui.label("Windows Dynamic Lighting");
+        ui.label(tr("Windows Dynamic Lighting"));
         if self.hardware.owners.is_empty() {
             caption(
                 ui,
-                "Windows can control compatible USB lights. Connect a device with Dynamic Lighting support to switch controllers here.",
+                tr(
+                    "Windows can control compatible USB lights. Connect a device with Dynamic Lighting support to switch controllers here.",
+                ),
             );
         } else {
             caption(
                 ui,
-                "Choosing Windows stops this device’s live scene and dimming rules. Turn on Dynamic Lighting in Windows Settings to use it.",
+                tr(
+                    "Choosing Windows stops this device’s live scene and dimming rules. Turn on Dynamic Lighting in Windows Settings to use it.",
+                ),
             );
         }
         for (pid, mode) in self.hardware.owners.clone() {
@@ -1497,7 +1566,7 @@ impl App {
                     ui,
                     rect,
                     "lighting-owner",
-                    &["UnSynapsed", "Dynamic Lighting"],
+                    &["UnSynapsed", tr("Dynamic Lighting")],
                     &mut next,
                     |_| self.pending.is_none(),
                 );
@@ -1508,13 +1577,13 @@ impl App {
         }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
-            if ui.link("Windows Dynamic Lighting settings").clicked()
+            if ui.link(tr("Windows Dynamic Lighting settings")).clicked()
                 && let Err(err) = crate::launcher::lighting_settings()
             {
                 self.msg = err.to_string();
             }
             if ui
-                .add_enabled(self.pending.is_none(), Button::new("Refresh"))
+                .add_enabled(self.pending.is_none(), Button::new(tr("Refresh")))
                 .clicked()
             {
                 self.send(Job::Discover);
@@ -1776,6 +1845,53 @@ mod tests {
         assert!(paused.iter().any(|s| s == "WI-FI LIGHTS"));
         assert!(paused.iter().any(|s| s == "LIGHTING SCENES"));
         assert!(!paused.iter().any(|s| s == "SYNC LIGHTING"));
+    }
+
+    #[test]
+    fn first_language_is_saved_once_and_explicit_choice_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&temp);
+        assert_eq!(
+            app.initial_language(|| Language::Japanese),
+            Language::Japanese
+        );
+        let mut reopened = App::workspace(&ctx);
+        reopened.test_desktop(&temp);
+        assert_eq!(
+            reopened.initial_language(|| panic!("detected twice")),
+            Language::Japanese
+        );
+        assert!(reopened.save_language(Language::Ukrainian));
+        // The stale desktop still holds the Japanese preference.
+        assert!(!app.save_language(Language::English));
+        assert_eq!(app.initial_language(|| unreachable!()), Language::Japanese);
+        app.test_desktop(&temp);
+        assert_eq!(app.initial_language(|| unreachable!()), Language::Ukrainian);
+    }
+
+    #[test]
+    fn upgrading_an_existing_desktop_preserves_unrelated_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("desktop.json");
+        fs::write(
+            &path,
+            r#"{"welcome_complete":true,"manage_lighting":false,"other":{"value":7}}"#,
+        )
+        .unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&temp);
+        assert_eq!(app.initial_language(|| Language::Thai), Language::Thai);
+        let prefs = Preferences::read(&path).unwrap();
+        assert_eq!(prefs.language.as_deref(), Some("th"));
+        assert!(prefs.welcome_complete && !prefs.manage_lighting);
+        assert_eq!(prefs.extensions["other"]["value"], 7);
+        let newer = r#"{"language":"nl","hide_notices":true}"#;
+        fs::write(&path, newer).unwrap();
+        app.test_desktop(&temp);
+        assert_eq!(app.initial_language(|| unreachable!()), Language::English);
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
     }
 
     #[test]

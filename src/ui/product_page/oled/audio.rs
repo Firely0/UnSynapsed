@@ -56,11 +56,11 @@ impl Panel {
         let before = self.config;
         let s = &mut self.config;
         ui.horizontal_wrapped(|ui| {
-            field_switch(ui, &mut s.media, "Media information");
+            field_switch(ui, &mut s.media, tr("Media information"));
             ui.add_enabled_ui(s.media, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut s.bottom, false, "Top");
-                    ui.radio_value(&mut s.bottom, true, "Bottom");
+                    ui.radio_value(&mut s.bottom, false, tr("Top"));
+                    ui.radio_value(&mut s.bottom, true, tr("Bottom"));
                 });
             });
         });
@@ -68,29 +68,35 @@ impl Panel {
             #[cfg(target_os = "macos")]
             caption(
                 ui,
-                "Read the current track and artist in Apple Music. Allow Automation if prompted.",
+                tr(
+                    "Read the current track and artist in Apple Music. Allow Automation if prompted.",
+                ),
             );
             #[cfg(not(target_os = "macos"))]
             caption(
                 ui,
-                "Read the current track title and artist from the local media player.",
+                tr("Read the current track title and artist from the local media player."),
             );
             caption(
                 ui,
-                "Applying this option stores changing track titles in display memory. The last title can remain after exit.",
+                tr(
+                    "Applying this option stores changing track titles in display memory. The last title can remain after exit.",
+                ),
             );
         }
-        field_switch(ui, &mut s.visualizer, "Visualizer");
+        field_switch(ui, &mut s.visualizer, tr("Visualizer"));
         if s.visualizer {
             if pid == oled::RECEIVER {
                 caption(
                     ui,
-                    "The receiver creates the waveform directly from playback.",
+                    tr("The receiver creates the waveform directly from playback."),
                 );
             } else {
                 caption(
                     ui,
-                    "Preview uses the default playback device. Live updates require UnSynapsed. No microphone input or audio files.",
+                    tr(
+                        "Preview uses the default playback device. Live updates require UnSynapsed. No microphone input or audio files.",
+                    ),
                 );
             }
             ui.horizontal_wrapped(|ui| {
@@ -132,7 +138,7 @@ impl Panel {
                         FontId::proportional(13.),
                         color,
                     );
-                    if r.on_hover_text(label).clicked() {
+                    if r.on_hover_text(tr(label)).clicked() {
                         s.pattern = i as u8;
                     }
                 }
@@ -143,14 +149,14 @@ impl Panel {
             self.changed = true;
         }
         if !self.config.valid() {
-            caption(ui, "Turn on media information or the visualizer.");
+            caption(ui, tr("Turn on media information or the visualizer."));
         }
     }
     fn display(&self, ui: &mut Ui, packet: Option<[u8; 33]>, title: Option<String>) {
         let Some(frame) = packet else {
             if let Some(text) = title {
                 ui.label(if text.is_empty() {
-                    "No media playing".into()
+                    tr("No media playing").into()
                 } else {
                     text
                 });
@@ -172,7 +178,7 @@ impl Panel {
                 plot.min.y = band.bottom();
             }
             let label = if text.is_empty() {
-                "No media playing"
+                tr("No media playing")
             } else {
                 &text
             };
@@ -206,11 +212,11 @@ impl Panel {
             return self.config.valid();
         }
         if self.preview.is_some() {
-            if command(ui, "End preview").clicked() {
+            if command(ui, tr("End preview")).clicked() {
                 self.stop();
             }
         } else if ui
-            .add_enabled(self.config.valid(), Button::new("Start live preview"))
+            .add_enabled(self.config.valid(), Button::new(tr("Start live preview")))
             .clicked()
         {
             self.stop();
@@ -230,11 +236,11 @@ impl Panel {
                     self.display(ui, packet, title);
                     return true;
                 }
-                Err(e) => caption(ui, format!("{e:#}")),
+                Err(e) => caption(ui, notice(format!("{e:#}"))),
             }
         }
         if !self.error.is_empty() {
-            caption(ui, &self.error);
+            caption(ui, notice(&self.error));
         }
         false
     }
@@ -244,9 +250,9 @@ impl Editor {
         ui.separator();
         let mut cancel = false;
         let top = ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Edit Audio Meter").color(GREEN));
-            cancel = command(ui, "Close editor").clicked();
-            if command(ui, "Reset to default").clicked() {
+            ui.label(RichText::new(tr("Edit Audio Meter")).color(GREEN));
+            cancel = command(ui, tr("Close editor")).clicked();
+            if command(ui, tr("Reset to default")).clicked() {
                 self.audio = Panel {
                     changed: true,
                     ..Default::default()
@@ -271,15 +277,18 @@ impl Editor {
         let mut job = None;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(ready, Button::new("Read audio display"))
+                .add_enabled(ready, Button::new(tr("Read audio display")))
                 .clicked()
                 || (ready && view.is_none() && !panel.asked)
             {
                 panel.asked = true;
                 job = Some(Request::audio(pid));
             }
-            if primary(ui, "Apply Audio Meter", playing && ready && view.is_some())
-                && let Some(v) = view
+            if primary(
+                ui,
+                tr("Apply Audio Meter"),
+                playing && ready && view.is_some(),
+            ) && let Some(v) = view
             {
                 let program = match panel.preview.take() {
                     Some(p) => Ok(p),
@@ -292,7 +301,7 @@ impl Editor {
             }
         });
         if !self.message.is_empty() {
-            caption(ui, &self.message);
+            caption(ui, notice(&self.message));
         }
         job
     }

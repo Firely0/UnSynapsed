@@ -56,13 +56,6 @@ fn source_from(lib: &Library, p: &Product, set: &Profiles) -> Option<Source> {
 
 impl App {
     pub(in crate::ui) fn inactive_catalog_edit(&self, job: &Job) -> bool {
-        match job {
-            Job::Change(change) if change.control.polling_control() => {
-                return self.polling_preview(change.pid);
-            }
-            Job::Polling(rule) | Job::ReviseRate(_, rule) => return self.polling_preview(rule.pid),
-            _ => {}
-        }
         let pid = match job {
             Job::Boss(_) => crate::product::boss::MODEL,
             Job::StoreButton(plan) => plan.target().pid,
@@ -87,8 +80,12 @@ impl App {
             Job::CalibrateKeys(r) if !r.reads_only() => r.pid,
             Job::Actuation(r) if r.edit.is_some() => r.pid,
             Job::Change(change) => change.pid,
+            Job::ManualRate(change, _) => return self.polling_preview(change.pid),
             Job::SystemAudio(r) if r.edit.is_some() => r.pid,
             Job::SampleRate(r, _) if r.edit.is_some() => r.pid,
+            Job::Polling(rule, _) | Job::ReviseRate(_, rule) => {
+                return self.polling_preview(rule.pid);
+            }
             Job::LightingRule(rule) if rule.target.is_some() => rule.pid,
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => r.pid,
             _ => return false,
@@ -302,13 +299,13 @@ impl App {
                                     self.product.profile_selected();
                                 }
                             } else {
-                                message.push_str(" Could not save the local selection.");
+                                message.push_str("\nCould not save the local selection.");
                             }
                         }
                     }
                     if !linked {
                         message.push_str(
-                            " No linked local profile. The editor still shows your last selection.",
+                            "\nNo linked local profile. The editor still shows your last selection.",
                         );
                     }
                 }
@@ -333,9 +330,9 @@ impl App {
                     false
                 };
                 let note = if !recorded {
-                    " Could not save the local slot link."
+                    "\nCould not save the local slot link."
                 } else if slot != inv.active {
-                    " Choose Activate to use it."
+                    "\nChoose Activate to use it."
                 } else {
                     if visible && self.library.products[&model].selected == name {
                         self.product.preview = false;
@@ -387,17 +384,17 @@ impl App {
         let mut request = None;
         let modal = Modal::new(Id::new(("catalog-memory", p.pid))).show(ctx, |ui| {
             ui.set_width(530.);
-            heading(ui, "Onboard profiles");
+            heading(ui, tr("Onboard profiles"));
             ui.label(p.name);
             ui.separator();
             if !connected {
-                ui.label(
+                ui.label(tr(
                     "Connect this device and refresh Devices & Modules to read onboard memory.",
-                );
+                ));
             } else if busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Waiting for the device…");
+                    ui.label(tr("Waiting for the device…"));
                 });
             } else {
                 request = ScrollArea::vertical()
@@ -411,12 +408,12 @@ impl App {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy && connected, Button::new("Refresh"))
+                    .add_enabled(!busy && connected, Button::new(tr("Refresh")))
                     .clicked()
                 {
                     request = Some(Request::Inspect(p.pid));
                 }
-                ui.add_enabled(!busy, Button::new("Close")).clicked()
+                ui.add_enabled(!busy, Button::new(tr("Close"))).clicked()
             })
             .inner
         });
@@ -439,7 +436,7 @@ impl Dialog {
         lighting_disabled: bool,
     ) -> Option<Request> {
         if !self.message.is_empty() {
-            ui.label(&self.message);
+            ui.label(notice(&self.message));
             ui.add_space(8.);
         }
         if let Some(review) = &self.review {
@@ -447,19 +444,21 @@ impl Dialog {
             let upload = summary(ui, p, review);
             let unchanged = source(lib, p).as_ref() == Some(&review.source);
             if !unchanged {
-                ui.label("The local profile changed. Go back and review it again.");
+                ui.label(tr(
+                    "The local profile changed. Go back and review it again.",
+                ));
             }
             let blocked = lighting_disabled && review.settings.has_lighting();
             if blocked {
-                ui.label("This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.");
+                ui.label(tr("This profile includes lighting. Enable Manage device lighting in Settings to save it to the device."));
             }
             let store = ui
                 .horizontal_wrapped(|ui| {
-                    back = ui.button("Back").clicked();
+                    back = ui.button(tr("Back")).clicked();
                     let label = if upload {
-                        "Upload macros and save to device"
+                        tr("Upload macros and save to device")
                     } else {
-                        "Save to device"
+                        tr("Save to device")
                     };
                     ui.add_enabled(unchanged && !blocked, Button::new(label))
                         .clicked()
@@ -474,45 +473,54 @@ impl Dialog {
         }
         let inv = self.inventory.as_ref()?;
         let set = lib.products.get(&p.model);
-        let local = set.map_or("Default", |s| s.selected.as_str());
+        let local = set.map_or(tr("Default"), |s| s.selected.as_str());
         let wireless = storage::bluetooth(p.pid);
         if wireless {
-            ui.label("Use USB or the receiver to save or export profiles.");
+            ui.label(tr("Use USB or the receiver to save or export profiles."));
         } else {
-            ui.label(format!("Selected local profile · {local}"));
-            ui.label("Review reads the assignments and settings for this connection. You confirm each save before the profile changes.");
+            ui.label(trf!("Selected local profile · {0}", local));
+            ui.label(tr("Review reads the assignments and settings for this connection. You confirm each save before the profile changes."));
             caption(
                 ui,
-                "Export copies supported slot settings, assignments and referenced macros without switching profiles.",
+                tr(
+                    "Export copies supported slot settings, assignments and referenced macros without switching profiles.",
+                ),
             );
             if p.pid == storage::joystick::PID {
-                ui.checkbox(&mut self.allow_target, "Allow temporary keymap selection");
+                ui.checkbox(
+                    &mut self.allow_target,
+                    tr("Allow temporary keymap selection"),
+                );
                 caption(
                     ui,
-                    "If needed, address the slot’s active keymap during review and save, then restore the previous address. Your active keymap stays the same.",
+                    tr(
+                        "If needed, address the slot’s active keymap during review and save, then restore the previous address. Your active keymap stays the same.",
+                    ),
                 );
             }
         }
         if inv.driver {
-            ui.label("Saving or activating a profile switches this device to standalone mode. Close other device software first.");
+            ui.label(tr("Saving or activating a profile switches this device to standalone mode. Close other device software first."));
         }
         if inv.capacity > 1 && !wireless && inputs::volume_wheel(p).is_some() {
             if inv.driver {
                 caption(
                     ui,
-                    "Keyboard in driver mode. If the wheel scrolls, close Synapse and choose Activate standalone on the active slot. This keeps the same profile.",
+                    tr(
+                        "Keyboard in driver mode. If the wheel scrolls, close Synapse and choose Activate standalone on the active slot. This keeps the same profile.",
+                    ),
                 );
             } else {
-                caption(ui, "Keyboard in standalone mode.");
+                caption(ui, tr("Keyboard in standalone mode."));
             }
         }
         if storage::spec(p.pid).is_some_and(|s| s.controller()) {
             caption(
                 ui,
-                "Only slots reported by the controller are shown. Saving keeps the slot name.",
+                tr("Only slots reported by the controller are shown. Saving keeps the slot name."),
             );
         } else if inv.capacity == 1 {
-            ui.label("This device stores one profile.");
+            ui.label(tr("This device stores one profile."));
         }
         let mut request = None;
         for (slot, stored) in slot_rows(p.pid, inv.capacity, &inv.slots) {
@@ -529,8 +537,8 @@ impl Dialog {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 let label = match stored {
-                    None => "Empty",
-                    Some("") => "Unnamed",
+                    None => tr("Empty"),
+                    Some("") => tr("Unnamed"),
                     Some(name) => name,
                 };
                 ui.strong(format!("{slot}   {label}"));
@@ -538,35 +546,35 @@ impl Dialog {
                     ui.label(format!("· {name}"));
                 }
                 if inv.active == slot {
-                    ui.colored_label(GREEN, "Active");
+                    ui.colored_label(GREEN, tr("Active"));
                 }
                 if stored.is_some()
                     && inv.capacity > 1
                     && (inv.active != slot || inv.driver)
                     && ui
                         .button(if inv.driver {
-                            "Activate standalone"
+                            tr("Activate standalone")
                         } else {
-                            "Activate"
+                            tr("Activate")
                         })
                         .clicked()
                 {
                     request = Some(Request::Activate(inv.clone(), slot));
                 }
-                if !wireless && stored.is_some() && ui.button("Export…").clicked() {
+                if !wireless && stored.is_some() && ui.button(tr("Export…")).clicked() {
                     request = Some(Request::Export(inv.clone(), slot));
                 }
-                if !wireless && ui.button("Review save").clicked() {
+                if !wireless && ui.button(tr("Review save")).clicked() {
                     if let Some(profile) = source(lib, p) {
                         request = Some(Request::Review(Box::new(profile), slot, self.allow_target));
                     } else {
                         self.message =
-                            "Save an assignment or setting to a local profile first.".into();
+                            tr("Save an assignment or setting to a local profile first.").into();
                     }
                 }
                 if p.pid == storage::joystick::PID
                     && inv.active == slot
-                    && ui.button("Read keymaps").clicked()
+                    && ui.button(tr("Read keymaps")).clicked()
                 {
                     request = Some(Request::Keymaps(inv.clone(), None));
                 }
@@ -580,9 +588,9 @@ impl Dialog {
                     caption(
                         ui,
                         if inv.driver {
-                            "Activate standalone before switching keymaps."
+                            tr("Activate standalone before switching keymaps.")
                         } else {
-                            "Switching selects an existing keymap on the device. Review save targets the active keymap."
+                            tr("Switching selects an existing keymap on the device. Review save targets the active keymap.")
                         },
                     );
                     for entry in &maps.entries {
@@ -592,8 +600,8 @@ impl Dialog {
                                 caption(ui, format!("· {name}"));
                             }
                             if entry.id == maps.active {
-                                ui.colored_label(GREEN, "Active");
-                            } else if !inv.driver && ui.button("Switch keymap").clicked() {
+                                ui.colored_label(GREEN, tr("Active"));
+                            } else if !inv.driver && ui.button(tr("Switch keymap")).clicked() {
                                 request = Some(Request::Keymaps(inv.clone(), Some((maps.clone(), entry.id))));
                             }
                         });
@@ -606,51 +614,61 @@ impl Dialog {
 }
 
 pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool {
-    ui.strong(format!(
-        "Save “{}” to slot {}?",
-        review.source.name, review.slot
+    ui.strong(trf!(
+        "Save “{0}” to slot {1}?",
+        review.source.name,
+        review.slot
     ));
     if let Some(label) = review.inventory.slots.get(&review.slot) {
         if label.is_empty() {
-            ui.label("Replace the listed settings and assignments. Keep all other inputs.");
+            ui.label(tr(
+                "Replace the listed settings and assignments. Keep all other inputs.",
+            ));
         } else {
-            ui.label(format!("Replace the listed settings and assignments in “{label}”. Keep the slot name and all other inputs."));
+            ui.label(trf!("Replace the listed settings and assignments in “{0}”. Keep the slot name and all other inputs.", label));
         }
     } else {
-        ui.label(
+        ui.label(tr(
             "Create a profile in this empty slot. Unspecified controls keep their initial values.",
-        );
+        ));
     }
-    ui.label(format!(
-        "{} assignments · {} settings",
+    ui.label(trf!(
+        "{0} assignments · {1} settings",
         review.key_count(),
         review.settings.len() + usize::from(review.dial.is_some()) + review.tuning.included().len()
     ));
     if let Some(id) = review.keymap() {
-        ui.label(format!("Target keymap · {id}"));
+        ui.label(trf!("Target keymap · {0}", id));
     }
     for item in review.tuning.included() {
-        ui.label(item);
+        ui.label(notice(item));
     }
     if let Some(plan) = &review.dial {
-        ui.label(format!("Command dial · {} (both directions)", plan.label()));
+        ui.label(trf!(
+            "Command dial · {0} (both directions)",
+            tr(plan.label())
+        ));
     }
     for item in &review.settings.included {
-        ui.label(item);
+        ui.label(notice(item));
     }
     if review.key_count() > 0 {
-        ui.collapsing("Button assignments", |ui| {
+        ui.collapsing(tr("Button assignments"), |ui| {
             for (layer, map) in review.source.layers.iter().enumerate() {
                 for (id, assignment) in map {
                     if let Some(input) = p.layout().buttons.iter().find(|b| b.id == *id)
                         && review.includes_key(input, layer == 1)
                     {
-                        let mode = if layer == 1 { "HyperShift" } else { "Standard" };
+                        let mode = if layer == 1 {
+                            "HyperShift"
+                        } else {
+                            tr("Standard")
+                        };
                         ui.label(format!(
                             "{mode} · {} · {} → {}",
-                            input.view,
-                            input.label,
-                            assignment.label()
+                            notice(&input.view),
+                            input_caption(&input.label),
+                            assignment_text(assignment, p)
                         ));
                     }
                 }
@@ -658,28 +676,34 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
         });
     }
     if !review.skipped.is_empty() {
-        ui.strong("Kept locally · excluded from this save");
+        ui.strong(tr("Kept locally · excluded from this save"));
         for item in &review.skipped {
-            ui.label(item);
+            ui.label(notice(item));
         }
     }
     if !review.settings.skipped.is_empty() {
-        ui.label(format!(
-            "Excluded from storage · {}",
-            review.settings.skipped.join(", ")
+        ui.label(trf!(
+            "Excluded from storage · {0}",
+            review
+                .settings
+                .skipped
+                .iter()
+                .map(notice)
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     let missing = review.missing().cloned().collect::<Vec<_>>();
     if !missing.is_empty() {
-        ui.colored_label(GREEN, format!("Upload {} new macros", missing.len()));
+        ui.colored_label(GREEN, trf!("Upload {0} new macros", missing.len()));
         for name in &missing {
             ui.label(name);
             let keep = review.earlier_copies(name);
             if !keep.is_empty() {
                 caption(
                     ui,
-                    format!(
-                        "Save as a new version. Keep earlier macro IDs {} for other assignments.",
+                    trf!(
+                        "Save as a new version. Keep earlier macro IDs {0} for other assignments.",
                         keep.iter()
                             .map(u16::to_string)
                             .collect::<Vec<_>>()
@@ -690,7 +714,7 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
         }
     }
     if review.inventory.driver {
-        ui.label("Switch this device to standalone mode so it can use its stored profiles with both apps closed.");
+        ui.label(tr("Switch this device to standalone mode so it can use its stored profiles with both apps closed."));
     }
     ui.add_space(8.);
     !missing.is_empty()

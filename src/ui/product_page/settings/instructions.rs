@@ -70,7 +70,7 @@ fn sleep_keys(ui: &mut Ui, art: &mut photos::Photos, k: u16) {
             ui.label(RichText::new("FN").monospace().strong());
             ui.label("+");
             ui.label(
-                RichText::new(if k == 756 { "BACKSPACE" } else { "ESC" })
+                RichText::new(if k == 756 { tr("BACKSPACE") } else { "ESC" })
                     .monospace()
                     .strong(),
             );
@@ -80,25 +80,28 @@ fn sleep_keys(ui: &mut Ui, art: &mut photos::Photos, k: u16) {
         ui.vertical_centered(|ui| figure(ui, art, k, 176., 111.));
     }
     if matches!(k, 691 | 717) {
-        ui.label("Press Fn + Esc to toggle Power Saving Mode.");
+        ui.label(tr("Press Fn + Esc to toggle Power Saving Mode."));
         if k == 691 {
             caption(
                 ui,
-                "This turns off lighting and the Command Dial, and limits polling to 1,000 Hz.",
+                tr("This turns off lighting and the Command Dial, and limits polling to 1,000 Hz."),
             );
         }
     } else {
         let keys = if k == 756 {
             "Fn + Backspace"
         } else {
-            "the battery level key"
+            tr("the battery level key")
         };
-        ui.label(format!(
-            "Hold {keys} for 3 seconds to toggle Power Saving Mode."
+        ui.label(trf!(
+            "Hold {0} for 3 seconds to toggle Power Saving Mode.",
+            keys
         ));
         caption(
             ui,
-            "Lighting turns off, only the active Bluetooth profile remains available and polling is limited to 250 Hz.",
+            tr(
+                "Lighting turns off, only the active Bluetooth profile remains available and polling is limited to 250 Hz.",
+            ),
         );
     }
 }
@@ -126,10 +129,12 @@ impl App {
                     }
                     ui.separator();
                 }
-                ui.label("Use the USB Audio Controller’s buttons for volume and its wheels for bass and Game/Chat balance.");
+                ui.label(tr("Use the USB Audio Controller’s buttons for volume and its wheels for bass and Game/Chat balance."));
                 caption(
                     ui,
-                    "Connect through the USB Audio Controller to adjust sidetone on the Mic tab. A 3.5 mm connection alone has no USB controls.",
+                    tr(
+                        "Connect through the USB Audio Controller to adjust sidetone on the Mic tab. A 3.5 mm connection alone has no USB controls.",
+                    ),
                 );
                 ui.add_space(12.);
                 let width = ui.available_width();
@@ -147,23 +152,25 @@ impl App {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         let span = vec2((width - image) / 2. - gap, height);
-                        ui.add_sized(span, Label::new("Volume").wrap());
+                        ui.add_sized(span, Label::new(tr("Volume")).wrap());
                         figure(ui, &mut self.illustrations, model, image, height);
-                        ui.add_sized(span, Label::new("Game/Chat Balance").wrap());
+                        ui.add_sized(span, Label::new(tr("Game/Chat Balance")).wrap());
                     },
                 );
             }
             "Activate Power Saving Mode" => sleep_keys(ui, &mut self.illustrations, model),
             "Power Source" => {
                 let watts = if model == 3942 { 45 } else { 27 };
-                ui.label(format!("Use a USB-C power bank or adapter with Power Delivery 2.0 or later and at least {watts} W output."));
+                ui.label(trf!("Use a USB-C power bank or adapter with Power Delivery 2.0 or later and at least {0} W output.", watts));
             }
             "Input Source" => {
-                ui.label("Double-press SmartSwitch to switch between 2.4 GHz and Bluetooth.");
-                if ui.link("Show me how").clicked() {
+                ui.label(tr(
+                    "Double-press SmartSwitch to switch between 2.4 GHz and Bluetooth.",
+                ));
+                if ui.link(tr("Show me how")).clicked() {
                     self.product.shortcuts = Some(Guide::Chair);
                 }
-                caption(ui, "Device settings are unavailable over Bluetooth.");
+                caption(ui, tr("Device settings are unavailable over Bluetooth."));
             }
             _ => {}
         }
@@ -178,7 +185,7 @@ impl App {
             Layout::right_to_left(Align::Center).with_main_wrap(true),
             |ui| {
                 for &guide in guides.iter().rev() {
-                    if ui.link(guide.link(p.model)).clicked() {
+                    if ui.link(tr(guide.link(p.model))).clicked() {
                         self.product.shortcuts = Some(guide);
                     }
                 }
@@ -188,7 +195,8 @@ impl App {
     }
 
     pub(super) fn mix_shortcut(&mut self, ui: &mut Ui, model: u16) {
-        if Guide::pages(model).contains(&Guide::SmartSwitch) && ui.link("Show me how").clicked() {
+        if Guide::pages(model).contains(&Guide::SmartSwitch) && ui.link(tr("Show me how")).clicked()
+        {
             self.product.shortcuts = Some(Guide::SmartSwitch);
         }
     }
@@ -210,9 +218,9 @@ impl App {
                 ui.set_width((size.x - 68.).clamp(248., 660.));
                 ui.set_max_height((size.y - 70.).max(156.));
                 ui.horizontal(|ui| {
-                    heading(ui, guide.title());
+                    heading(ui, tr(guide.title()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = ui.button("×").on_hover_text("Close").clicked();
+                        close = ui.button("×").on_hover_text(tr("Close")).clicked();
                     });
                 });
                 ScrollArea::vertical()
@@ -221,7 +229,7 @@ impl App {
                         draw(ui, &mut self.illustrations, guide, p.model);
                         if guide == Guide::SmartSwitch {
                             ui.add_space(8.);
-                            eq = ui.link("Customize EQ presets").clicked();
+                            eq = ui.link(tr("Customize EQ presets")).clicked();
                         }
                     });
             });
@@ -239,9 +247,11 @@ fn line(ui: &mut Ui, data: &[&str], title: bool) {
         for (col, &cell) in columns.iter_mut().zip(data) {
             col.add(
                 Label::new(if title {
-                    RichText::new(cell.to_uppercase()).size(13.).color(GREEN)
+                    RichText::new(crate::i18n::uppercase(tr(cell)))
+                        .size(13.)
+                        .color(GREEN)
                 } else {
-                    RichText::new(cell)
+                    RichText::new(tr(cell))
                 })
                 .wrap(),
             );
@@ -330,16 +340,16 @@ fn draw(ui: &mut Ui, art: &mut photos::Photos, guide: Guide, k: u16) {
             table(ui, calls, &rows);
             caption(
                 ui,
-                "Call shortcuts require a connected Bluetooth mobile device.",
+                tr("Call shortcuts require a connected Bluetooth mobile device."),
             );
         }
         MultiFunction if k == 1462 => {
             table(
                 ui,
-                ["Press", "Action"],
+                [tr("Press"), tr("Action")],
                 &[
-                    ["Single press", "Cycle Chroma effects"],
-                    ["Double press", "Enable / disable Chroma"],
+                    [tr("Single press"), tr("Cycle Chroma effects")],
+                    [tr("Double press"), tr("Enable / disable Chroma")],
                 ],
             );
         }
@@ -350,79 +360,98 @@ fn draw(ui: &mut Ui, art: &mut photos::Photos, guide: Guide, k: u16) {
                 &[
                     media,
                     [
-                        "Double press",
-                        "ANC on / Ambient / Off",
-                        "ANC on / Ambient / Off",
-                        "ANC on / Ambient / Off",
+                        tr("Double press"),
+                        tr("ANC on / Ambient / Off"),
+                        tr("ANC on / Ambient / Off"),
+                        tr("ANC on / Ambient / Off"),
                     ],
                     [
-                        "Triple press",
-                        "Cycle audio EQ",
-                        "Cycle audio EQ",
-                        "Cycle audio EQ",
+                        tr("Triple press"),
+                        tr("Cycle audio EQ"),
+                        tr("Cycle audio EQ"),
+                        tr("Cycle audio EQ"),
                     ],
                     [
-                        "Hold 2 seconds",
-                        "Mute / unmute mic",
-                        "Mute / unmute mic",
-                        "Mute / unmute mic",
+                        tr("Hold 2 seconds"),
+                        tr("Mute / unmute mic"),
+                        tr("Mute / unmute mic"),
+                        tr("Mute / unmute mic"),
                     ],
                     [
-                        "Double press and hold 2 seconds",
-                        "Cycle Chroma effects",
+                        tr("Double press and hold 2 seconds"),
+                        tr("Cycle Chroma effects"),
                         "—",
-                        "Cycle Chroma effects",
+                        tr("Cycle Chroma effects"),
                     ],
                 ],
             );
-            caption(ui, "Call shortcuts can vary by connected device.");
+            caption(ui, tr("Call shortcuts can vary by connected device."));
         }
         SmartSwitch => {
             table(
                 ui,
-                ["SmartSwitch", "Action"],
+                ["SmartSwitch", tr("Action")],
                 &[
-                    ["Single press", "Cycle onboard EQ presets"],
+                    [tr("Single press"), tr("Cycle onboard EQ presets")],
                     [
-                        "Double press",
-                        "Cycle HyperSpeed Wireless, Bluetooth and simultaneous audio",
+                        tr("Double press"),
+                        tr("Cycle HyperSpeed Wireless, Bluetooth and simultaneous audio"),
                     ],
-                    ["Hold 5 seconds", "Bluetooth pairing"],
+                    [tr("Hold 5 seconds"), tr("Bluetooth pairing")],
                 ],
             );
             caption(
                 ui,
-                "Simultaneous audio keeps the game audible during Bluetooth calls. Device settings are unavailable in Bluetooth-only mode.",
+                tr(
+                    "Simultaneous audio keeps the game audible during Bluetooth calls. Device settings are unavailable in Bluetooth-only mode.",
+                ),
             );
         }
         Chair => {
             table(
                 ui,
-                ["Press", "SmartSwitch", "Preset", "Adjustments"],
+                [tr("Press"), "SmartSwitch", tr("Preset"), tr("Adjustments")],
                 &[
                     [
-                        "Single press",
-                        "Cycle Audio, Chroma or Sensa HD",
-                        "Cycle presets for this mode",
-                        "Adjust level for this mode",
+                        tr("Single press"),
+                        tr("Cycle Audio, Chroma or Sensa HD"),
+                        tr("Cycle presets for this mode"),
+                        tr("Adjust level for this mode"),
                     ],
-                    ["Double press", "Switch 2.4 GHz / Bluetooth", "—", "—"],
-                    ["Hold 5 seconds", "Bluetooth pairing", "—", "—"],
+                    [
+                        tr("Double press"),
+                        tr("Switch 2.4 GHz / Bluetooth"),
+                        "—",
+                        "—",
+                    ],
+                    [tr("Hold 5 seconds"), tr("Bluetooth pairing"), "—", "—"],
                 ],
             );
-            caption(ui, "Device settings are unavailable over Bluetooth.");
+            caption(ui, tr("Device settings are unavailable over Bluetooth."));
         }
         Speaker => {
             table(
                 ui,
-                ["Press", "Volume / Power wheel", "Audio source button"],
+                [
+                    tr("Press"),
+                    tr("Volume / Power wheel"),
+                    tr("Audio source button"),
+                ],
                 &[
-                    ["Single press", "Play / Pause", "Cycle audio sources"],
-                    ["Double press", "Mute / unmute speakers", "—"],
-                    ["Hold 2 seconds", "Power on / off", "Bluetooth pairing"],
+                    [
+                        tr("Single press"),
+                        tr("Play / Pause"),
+                        tr("Cycle audio sources"),
+                    ],
+                    [tr("Double press"), tr("Mute / unmute speakers"), "—"],
+                    [
+                        tr("Hold 2 seconds"),
+                        tr("Power on / off"),
+                        tr("Bluetooth pairing"),
+                    ],
                 ],
             );
-            caption(ui, "Device settings are unavailable over Bluetooth.");
+            caption(ui, tr("Device settings are unavailable over Bluetooth."));
         }
     }
 }

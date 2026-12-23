@@ -90,14 +90,14 @@ impl Panel {
         let mut edited = false;
         ui.horizontal_wrapped(|ui| {
             let mut enabled = self.settings.layout.image.is_some();
-            if field_switch(ui, &mut enabled, "Banner image").changed() {
+            if field_switch(ui, &mut enabled, tr("Banner image")).changed() {
                 self.settings.layout.image = enabled.then_some(0);
             }
             if enabled {
-                ui.radio_value(&mut self.settings.layout.bottom, false, "Top");
-                ui.radio_value(&mut self.settings.layout.bottom, true, "Bottom");
+                ui.radio_value(&mut self.settings.layout.bottom, false, tr("Top"));
+                ui.radio_value(&mut self.settings.layout.bottom, true, tr("Bottom"));
             }
-            if command(ui, "Reset to default").clicked() {
+            if command(ui, tr("Reset to default")).clicked() {
                 self.settings = Format::default();
                 self.text.clear();
                 edited = true;
@@ -140,7 +140,7 @@ impl Panel {
                         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                         Color32::WHITE,
                     );
-                    if r.on_hover_text(format!("Image {}", i + 1)).clicked() {
+                    if r.on_hover_text(trf!("Image {0}", i + 1)).clicked() {
                         *selected = i as u8;
                     }
                 }
@@ -151,16 +151,16 @@ impl Panel {
             let text = TextEdit::singleline(&mut self.text)
                 .char_limit(512)
                 .desired_width(w)
-                .hint_text("Banner text");
+                .hint_text(tr("Banner text"));
             edited |= ui.add(text).changed();
-            caption(ui, format!("{} characters", self.text.chars().count()));
+            caption(ui, trf!("{0} characters", self.text.chars().count()));
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Font");
+            ui.label(tr("Font"));
             let f = &mut self.settings;
             let current = fonts::installed(false)
                 .and_then(|list| f.font.and_then(|i| list.get(i)))
-                .map_or("Default", |face| face.name.as_str());
+                .map_or(tr("Default"), |face| face.name.as_str());
             ComboBox::from_id_salt("oled-font")
                 .width(175.)
                 .selected_text(current)
@@ -168,10 +168,10 @@ impl Panel {
                     ui.set_min_width(202.);
                     ui.add(
                         TextEdit::singleline(&mut self.search)
-                            .hint_text("Find a font")
+                            .hint_text(tr("Find a font"))
                             .desired_width(188.),
                     );
-                    ui.selectable_value(&mut f.font, None, "Default");
+                    ui.selectable_value(&mut f.font, None, tr("Default"));
                     if let Some(list) = fonts::installed(true) {
                         let query = self.search.trim().to_lowercase();
                         for (index, face) in list.iter().enumerate() {
@@ -181,20 +181,23 @@ impl Panel {
                         }
                     } else {
                         ui.spinner();
-                        ui.label("Reading installed fonts…");
+                        ui.label(tr("Reading installed fonts…"));
                     }
                 });
             ui.add(DragValue::new(&mut f.size).range(8..=50).suffix(" px"));
-            ui.toggle_value(&mut f.style.bold, RichText::new("Bold").strong());
-            ui.toggle_value(&mut f.style.italic, RichText::new("Italic").italics());
+            ui.toggle_value(&mut f.style.bold, RichText::new(tr("Bold")).strong());
+            ui.toggle_value(&mut f.style.italic, RichText::new(tr("Italic")).italics());
             ui.toggle_value(
                 &mut f.style.underline,
-                RichText::new("Underline").underline(),
+                RichText::new(tr("Underline")).underline(),
             );
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Scroll");
-            for (i, d) in ["Left", "Right", "Up", "Down"].into_iter().enumerate() {
+            ui.label(tr("Scroll"));
+            for (i, d) in [tr("Left"), tr("Right"), tr("Up"), tr("Down")]
+                .into_iter()
+                .enumerate()
+            {
                 ui.selectable_value(&mut self.settings.layout.direction, i as u8, d);
             }
         });
@@ -212,7 +215,7 @@ impl Panel {
             *preview = None;
             message.clear();
         }
-        if command(ui, "Preview text").clicked() || (changed && !self.text.trim().is_empty()) {
+        if command(ui, tr("Preview text")).clicked() || (changed && !self.text.trim().is_empty()) {
             match self.settings.render(ui, pid, &self.text) {
                 Ok(art) => {
                     message.clear();
@@ -225,7 +228,10 @@ impl Panel {
     pub(in crate::ui::product_page::oled) fn show_preview(&self, ui: &mut Ui, p: &mut Preview) {
         let b = self.layout();
         if !b.valid(p.art.width, p.art.height) {
-            caption(ui, "Choose a matching image size or render the text again.");
+            caption(
+                ui,
+                tr("Choose a matching image size or render the text again."),
+            );
             return;
         }
         if p.texture.is_none() {
@@ -287,9 +293,9 @@ impl Panel {
             if command(
                 ui,
                 if p.paused.is_some() {
-                    "Play banner"
+                    tr("Play banner")
                 } else {
-                    "Pause banner"
+                    tr("Pause banner")
                 },
             )
             .clicked()

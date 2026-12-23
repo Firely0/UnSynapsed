@@ -12,7 +12,35 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A rule may be paused while another physical slot or local profile is
+// selected. Stopping it must revoke the original approval, not the selection.
+struct RateOwner {
+    profile: String,
+    slot: Option<Slot>,
+    rule: polling::Rule,
+}
+
+// A session-only start can precede a stable unit identification. Keep its
+// editor pinned to the reviewed local profile without granting auto-resume.
+struct SessionRate {
+    profile: String,
+    slot: Option<Slot>,
+}
+
+// A selected profile may take over an existing rule on its own bank.
+// Do not let the later general restore repeat even a failed activation.
+#[derive(Default)]
+enum Handover {
+    #[default]
+    Idle,
+    Selected(String, Option<Slot>),
+    Applying,
+    Done,
+}
+
 struct Watch {
+    rate: Handover,
+    owners: BTreeMap<u8, RateOwner>,
     unit: Unit,
     online: Option<bool>,
     check_at: Instant,
@@ -20,10 +48,6 @@ struct Watch {
     due: bool,
     device_due: bool,
     error: Option<String>,
-    // A real selection, not the name currently being browsed in the editor.
-    rate_selection: Option<(String, Option<Slot>)>,
-    rate_done: bool,
-    rate_switching: bool,
 }
 impl Watch {
     fn new(unit: Unit) -> Self {
@@ -32,12 +56,11 @@ impl Watch {
             online: None,
             check_at: Instant::now(),
             checking: false,
+            owners: BTreeMap::new(),
+            rate: Handover::Idle,
             due: true,
             device_due: Self::shared(unit.pid),
             error: None,
-            rate_selection: None,
-            rate_done: false,
-            rate_switching: false,
         }
     }
     fn shared(pid: u16) -> bool {
@@ -62,9 +85,7 @@ impl Watch {
         if !online {
             self.due = true;
             self.device_due = Self::shared(self.unit.pid);
-            self.rate_selection = None;
-            self.rate_done = false;
-            self.rate_switching = false;
+            self.rate = Handover::Idle;
         }
         self.online = Some(online);
         self.error = None;
@@ -74,6 +95,7 @@ impl Watch {
 #[derive(Default)]
 pub(super) struct State {
     watches: BTreeMap<u16, Watch>,
+    sessions: BTreeMap<(u16, u8), SessionRate>,
     pub edits: Vec<Edit>,
     pub rule: Option<RuleEdit>,
     pub button: Option<ButtonEdit>,
@@ -88,7 +110,11 @@ pub(super) struct ButtonEdit {
 }
 
 enum Action {
-    Polling(Option<polling::Rule>),
+    Resuming(polling::Rule),
+    Polling {
+        previous: Option<polling::Rule>,
+        next: Option<polling::Rule>,
+    },
     Lighting(Option<adaptive::Options>),
 }
 pub(super) struct RuleEdit {
@@ -96,19 +122,22 @@ pub(super) struct RuleEdit {
     profile: String,
     slot: Option<Slot>,
     action: Action,
-    polling_key: Option<String>,
 }
 impl RuleEdit {
     fn confirmed(&self, reply: &Reply) -> bool {
         match (&self.action, reply) {
-            (Action::Polling(expected), Reply::Polling(pid, rules, message))
-                if *pid == self.unit.pid && message.is_empty() =>
+            (Action::Polling { next, .. }, Reply::Polling(pid, rules, message))
+                if *pid == self.unit.pid =>
             {
                 let slot = self.slot.as_ref().map_or(0, |s| s.id);
-                let active = rules.iter().find(|s| s.slot == slot);
-                match expected {
-                    Some(rule) => active.is_some_and(|s| s.rule == *rule && s.rate.is_some()),
-                    None => active.is_none(),
+                let actual = rules.iter().find(|s| s.slot == slot);
+                match next {
+                    Some(rule) => {
+                        message.is_empty()
+                            && actual.is_some_and(|s| s.rate.is_some() && s.rule == *rule)
+                    }
+                    // A failed restoration must not re-arm a rule the user stopped.
+                    None => actual.is_none(),
                 }
             }
             (Action::Lighting(rule), Reply::LightingRule(pid, Ok(active))) => {
@@ -117,23 +146,136 @@ impl RuleEdit {
             _ => false,
         }
     }
-    fn save(self, book: &mut restore::Book) {
-        let Some(saved) = restore::entry(book, self.unit, self.profile, self.slot) else {
+    fn stopped_on_error(&self, reply: &Reply) -> bool {
+        let Action::Polling {
+            previous: Some(_),
+            next: Some(_),
+        } = self.action
+        else {
+            return false;
+        };
+        matches!(reply, Reply::Polling(pid, rules, message)
+            if *pid == self.unit.pid && !message.is_empty() &&
+                !rules.iter().any(|s| s.slot == self.slot.as_ref().map_or(0, |s| s.id)))
+    }
+
+    fn revoke(&self, book: &mut restore::Book) {
+        let Action::Polling {
+            previous: Some(previous),
+            next,
+        } = self.action
+        else {
             return;
         };
-        match self.action {
-            Action::Polling(rule) => {
-                saved.polling = rule;
-                if let (Some(rule), Some(key)) = (rule, self.polling_key) {
-                    // Confirm only the unique polling setting, not any
-                    // unrelated control from the product catalog.
-                    saved.values.insert(
-                        key,
-                        restore::Target::Setting(crate::catalog::Value::Polling(rule.desktop)),
-                    );
+        let Some(saved) = book
+            .get_mut(&self.unit.folder())
+            .filter(|d| d.pid == self.unit.pid)
+            .and_then(|d| d.profiles.get_mut(&self.profile))
+            .filter(|s| s.slot == self.slot)
+        else {
+            return;
+        };
+        if saved.polling == Some(previous) {
+            saved.polling = None;
+        }
+        // A failed revision can have already changed the saved selector.
+        // Keep the draft, but don't replay an old authorization on reconnect.
+        if next.is_some_and(|n| n.desktop != previous.desktop || n == previous) {
+            for key in self.polling_keys() {
+                if saved.values.get(&key)
+                    == Some(&restore::Target::Setting(crate::catalog::Value::Polling(
+                        previous.desktop,
+                    )))
+                {
+                    saved.values.remove(&key);
                 }
             }
-            Action::Lighting(rule) => saved.lighting = rule,
+        }
+    }
+
+    fn polling_keys(&self) -> impl Iterator<Item = String> + use<> {
+        PRODUCTS[&self.unit.pid]
+            .controls
+            .iter()
+            .copied()
+            .filter(|c| c.polling_control())
+            .map(crate::catalog::saved::setting_key)
+    }
+
+    fn reported_rate(&self, reply: &Reply) -> Option<u16> {
+        let Reply::Polling(pid, rules, message) = reply else {
+            return None;
+        };
+        if !message.is_empty() || *pid != self.unit.pid {
+            return None;
+        }
+        let id = self.slot.as_ref().map_or(0, |s| s.id);
+        rules.iter().find(|s| s.slot == id)?.rate
+    }
+
+    fn save(self, book: &mut restore::Book, reported: Option<u16>) {
+        match self.action {
+            Action::Polling { next: None, .. } => self.revoke(book),
+            Action::Polling {
+                previous,
+                next: Some(new),
+            } => {
+                let pid = self.unit.pid;
+                let saved = if let Some(old) = previous {
+                    // A revision can update an existing approval only. An
+                    // equal-rate rule is idle but still belongs to this session.
+                    book.get_mut(&self.unit.folder())
+                        .filter(|d| d.pid == self.unit.pid)
+                        .and_then(|d| d.profiles.get_mut(&self.profile))
+                        .filter(|s| {
+                            s.slot == self.slot
+                                && s.polling == (old.desktop != old.fullscreen).then_some(old)
+                        })
+                } else {
+                    restore::entry(book, self.unit, self.profile, self.slot)
+                };
+                let Some(saved) = saved else { return };
+                if let Some(old) = previous
+                    && (old.desktop != new.desktop || old == new)
+                    && let Some(live) = reported
+                    && let Some(&control) =
+                        PRODUCTS[&pid].controls.iter().find(|c| c.polling_control())
+                    && restore::eligible(pid, control)
+                    && !restore::device_setting(pid, control)
+                {
+                    use crate::catalog::{Control, Value, saved::setting_key};
+                    // An ordinary control may still be showing its fullscreen
+                    // override. A dual-selector edit separately verifies the
+                    // stored rate, even when the live override stays active.
+                    let key = setting_key(control);
+                    if control.editor_rate(new, live) == new.desktop
+                        || matches!(
+                            control,
+                            Control::FastPolling {
+                                store_tx: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        saved
+                            .values
+                            .insert(key, restore::Target::Setting(Value::Polling(new.desktop)));
+                    } else if saved.values.get(&key)
+                        == Some(&restore::Target::Setting(Value::Polling(old.desktop)))
+                    {
+                        saved.values.remove(&key);
+                    }
+                }
+                // Equal targets are useful midway through swapping two rates.
+                // There is nothing to switch or resume until they differ again.
+                saved.polling = (new.desktop != new.fullscreen).then_some(new);
+            }
+            Action::Lighting(rule) => {
+                if let Some(saved) = restore::entry(book, self.unit, self.profile, self.slot) {
+                    saved.lighting = rule;
+                }
+            }
+            Action::Resuming(_) => {}
         }
     }
 }
@@ -147,13 +289,27 @@ impl State {
         }
         self.observe(&devices);
     }
+    pub fn disconnected(&mut self, pid: u16) {
+        self.watches.remove(&pid);
+        self.sessions.retain(|(device, _), _| *device != pid);
+        if self.rule.as_ref().is_some_and(|r| r.unit.pid == pid) {
+            self.rule = None;
+        }
+    }
+    pub fn rate_status(&mut self, pid: u16, rules: &[polling::Status]) {
+        self.sessions
+            .retain(|(device, id), _| *device != pid || rules.iter().any(|s| s.slot == *id));
+        if let Some(watch) = self.watches.get_mut(&pid) {
+            watch
+                .owners
+                .retain(|id, owner| rules.iter().any(|s| s.slot == *id && s.rule == owner.rule));
+        }
+    }
     pub fn selected(&mut self, pid: u16) {
         if let Some(watch) = self.watches.get_mut(&pid) {
             watch.due = true;
             watch.error = None;
-            watch.rate_selection = None;
-            watch.rate_done = false;
-            watch.rate_switching = false;
+            watch.rate = Handover::Idle;
         }
     }
     pub fn observe(&mut self, devices: &BTreeMap<u16, Unit>) {
@@ -206,12 +362,149 @@ impl App {
             .shared
             .as_ref()
     }
+    pub(super) fn pin_session_rate(&mut self, job: &Job, remembered: bool) {
+        let Job::Polling(rule, slot) = job else {
+            return;
+        };
+        let key = (rule.pid, slot.as_ref().map_or(0, |s| s.id));
+        if remembered {
+            self.reconnect.sessions.remove(&key);
+        } else {
+            let profile = self.restore_profile_name(rule.pid).to_owned();
+            self.reconnect.sessions.insert(
+                key,
+                SessionRate {
+                    profile,
+                    slot: slot.clone(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn editing_rate_owner(&self, status: polling::Status) -> bool {
+        let pid = status.rule.pid;
+        let matches = |profile: &str, slot: Option<&Slot>| {
+            profile == self.restore_profile_name(pid)
+                && slot.is_none_or(|s| self.switching.identities.get(&pid) == Some(s))
+        };
+        if let Some(owner) = self
+            .reconnect
+            .watches
+            .get(&pid)
+            .and_then(|w| w.owners.get(&status.slot))
+        {
+            return owner.rule == status.rule && matches(&owner.profile, owner.slot.as_ref());
+        }
+        self.reconnect
+            .sessions
+            .get(&(pid, status.slot))
+            .is_some_and(|owner| matches(&owner.profile, owner.slot.as_ref()))
+    }
+
+    fn can_remember_rate(&self, rule: polling::Rule) -> bool {
+        let pid = rule.pid;
+        restore::supported(pid)
+            && self
+                .library
+                .products
+                .get(&PRODUCTS[&pid].model)
+                .is_none_or(|p| rule.matches_desktop(p))
+    }
+
+    // Save the reviewed fullscreen rate under this connection only. Older
+    // profiles have one shared preference. Never copy it during preview,
+    // cancellation, a failed start, automatic resume or across transports.
+    fn scoped_polling_profile(&self, rule: polling::Rule) -> Result<Option<Library>, ()> {
+        if !self.can_remember_rate(rule) {
+            return Err(());
+        }
+        let pid = rule.pid;
+        let model = PRODUCTS[&pid].model;
+        let key = polling::preference(pid);
+        let value = crate::product::Preference::Number(i32::from(rule.fullscreen));
+        if let Some(existing) = self
+            .library
+            .products
+            .get(&model)
+            .and_then(|p| p.preferences.get(&p.selected))
+            .and_then(|prefs| prefs.get(&key))
+        {
+            return (*existing == value).then_some(None).ok_or(());
+        }
+        let mut next = self.library.clone();
+        let set = next.products.entry(model).or_default();
+        set.preferences
+            .entry(set.selected.clone())
+            .or_default()
+            .insert(key, value);
+        Ok(Some(next))
+    }
+
+    fn remember_fullscreen(&mut self, rule: polling::Rule) -> bool {
+        match self.scoped_polling_profile(rule) {
+            Ok(Some(next)) => self.update_library(next),
+            Ok(None) => true,
+            Err(()) => false,
+        }
+    }
+
     pub(super) fn rule_edit(&self, job: &Job) -> Option<RuleEdit> {
         let (pid, action) = match job {
-            Job::Polling(rule) | Job::ReviseRate(_, rule) => {
-                (rule.pid, Action::Polling(Some(*rule)))
+            Job::Polling(rule, _) if self.can_remember_rate(*rule) => (
+                rule.pid,
+                Action::Polling {
+                    previous: None,
+                    next: Some(*rule),
+                },
+            ),
+            Job::ReviseRate(prior, rule)
+                if prior.rule.pid == rule.pid && self.editing_rate_owner(*prior) =>
+            {
+                // A session-only start must stay session-only even if a later
+                // read resolves the unit or active slot. Never mint a new
+                // startup approval by editing a rule that is already running.
+                let watch = self.reconnect.watches.get(&rule.pid)?;
+                let owner = watch.owners.get(&prior.slot)?;
+                return Some(RuleEdit {
+                    unit: watch.unit,
+                    profile: owner.profile.clone(),
+                    slot: owner.slot.clone(),
+                    action: Action::Polling {
+                        previous: Some(prior.rule),
+                        next: Some(*rule),
+                    },
+                });
             }
-            Job::StopRate(pid, _) => (*pid, Action::Polling(None)),
+            Job::StopRate(pid, id) => {
+                let watch = self.reconnect.watches.get(pid)?;
+                let owner = watch.owners.get(id)?;
+                return Some(RuleEdit {
+                    unit: watch.unit,
+                    profile: owner.profile.clone(),
+                    slot: owner.slot.clone(),
+                    action: Action::Polling {
+                        previous: Some(owner.rule),
+                        next: None,
+                    },
+                });
+            }
+            Job::RestoreSettings(request) => {
+                let rule = request.rules.polling?;
+                let watch = self.reconnect.watches.get(&rule.pid)?;
+                let slot = request.rules.slot.clone();
+                let id = slot.as_ref().map_or(0, |s| s.id);
+                if watch.unit != request.unit
+                    || !request.rules.activate_polling && watch.owners.contains_key(&id)
+                {
+                    return None;
+                }
+                return Some(RuleEdit {
+                    unit: watch.unit,
+                    slot,
+                    profile: self.restore_profile_name(rule.pid).to_owned(),
+                    action: Action::Resuming(rule),
+                });
+            }
             Job::LightingRule(r) => (
                 r.pid,
                 Action::Lighting(r.target.as_ref().map(|s| s.options)),
@@ -233,40 +526,16 @@ impl App {
             slot = active.slot.clone();
             profile = active.profile.clone();
         }
-        if matches!(
-            job,
-            Job::Polling(_) | Job::ReviseRate(..) | Job::StopRate(..)
-        ) && self.polling_preview(pid)
+        if let Job::Polling(_, reviewed) = job
+            && *reviewed != slot
         {
             return None;
         }
-        let expected_slot = slot.as_ref().map_or(0, |s| s.id);
-        if matches!(job, Job::StopRate(_, id) if *id != expected_slot)
-            || matches!(job, Job::ReviseRate(status, _) if status.slot != expected_slot)
-        {
-            return None;
-        }
-        let polling_key = if matches!(&action, Action::Polling(Some(_))) {
-            let mut keys = PRODUCTS[&pid]
-                .controls
-                .iter()
-                .copied()
-                .filter(|c| c.switchable_polling(pid))
-                .map(crate::catalog::saved::setting_key);
-            let key = keys.next()?;
-            if keys.any(|other| other != key) {
-                return None;
-            }
-            Some(key)
-        } else {
-            None
-        };
         Some(RuleEdit {
             unit,
             profile,
             slot,
             action,
-            polling_key,
         })
     }
     pub(super) fn restore_button(&self, job: &Job) -> Option<ButtonEdit> {
@@ -295,7 +564,7 @@ impl App {
     }
     pub(super) fn restore_edits(&self, job: &Job) -> Vec<Edit> {
         let changes = match job {
-            Job::Change(c) => std::slice::from_ref(c),
+            Job::Change(c) | Job::ManualRate(c, _) => std::slice::from_ref(c),
             Job::QuickLighting(plan) => plan.live_edits(),
             _ => &[],
         };
@@ -308,59 +577,33 @@ impl App {
             })
             .collect()
     }
-    // A click on the already verified rate can confirm a local profile
-    // without sending a redundant SET. The same arrival, slot and
-    // independent storage reading are mandatory as for an ordinary edit.
-    pub(super) fn confirm_unchanged_polling(
-        &mut self,
-        pid: u16,
-        control: crate::catalog::Control,
-        hz: u16,
-    ) {
-        let Some(unit) = self.reconnect.watches.get(&pid).map(|w| w.unit) else {
+    // RestoreSettings publishes the worker's current policy list immediately
+    // before SettingsRestored. A partial restore may still have armed polling.
+    fn track_rate_owner(&mut self, edit: &RuleEdit, reply: &Reply) {
+        let id = edit.slot.as_ref().map_or(0, |s| s.id);
+        let pid = edit.unit.pid;
+        let Some(watch) = self.reconnect.get(edit.unit) else {
             return;
         };
-        let value = crate::catalog::Value::Polling(hz);
-        let Some(edit) = Edit::new(
-            unit,
-            self.restore_profile_name(pid).into(),
-            crate::catalog::Change {
-                pid,
-                control,
-                previous: value,
-                next: value,
+        let rule = match edit.action {
+            Action::Polling { next: Some(r), .. } if edit.confirmed(reply) => r,
+            Action::Resuming(r)
+                if matches!(reply, Reply::SettingsRestored(u, _, Some(status))
+                        if *u == edit.unit && status.slot == id && status.rule == r) =>
+            {
+                r
+            }
+            _ => return,
+        };
+        watch.owners.insert(
+            id,
+            RateOwner {
+                profile: edit.profile.clone(),
+                slot: edit.slot.clone(),
+                rule,
             },
-        )
-        .and_then(|e| e.pin(self.switching.identities.get(&pid).cloned())) else {
-            return;
-        };
-        if self.polling_preview(pid)
-            || self.active_rate(pid).is_some()
-            || !self
-                .hardware
-                .readings
-                .iter()
-                .any(|(c, v, _)| *c == control && *v == Ok(value))
-            || control
-                .saved_polling()
-                .is_some_and(|(_, saved)| saved != hz)
-        {
-            return;
-        }
-        // The local write must have succeeded before granting a receipt.
-        let key = crate::catalog::saved::setting_key(control);
-        if self
-            .library
-            .products
-            .get(&PRODUCTS[&pid].model)
-            .and_then(|set| set.settings.get(&set.selected))
-            .and_then(|fields| fields.get(&pid))
-            .and_then(|fields| fields.get(&key))
-            != Some(&value)
-        {
-            return;
-        }
-        self.save_restore_settings(|book| edit.confirm(&vec![(control, Ok(value))], book));
+        );
+        self.reconnect.sessions.remove(&(pid, id));
     }
 
     pub(super) fn confirm_restore_edits(&mut self, reply: &Reply) {
@@ -380,53 +623,45 @@ impl App {
                 }
             });
         }
-        if let Some(rule) = self.reconnect.rule.take()
-            && rule.confirmed(reply)
-            && self.reconnect.get(rule.unit).is_some()
-        {
-            let pid = rule.unit.pid;
-            let current = self.restore_profile_name(pid) == rule.profile
-                && rule
-                    .slot
-                    .as_ref()
-                    .is_none_or(|slot| self.switching.identities.get(&pid) == Some(slot))
-                && !self.polling_preview(pid);
-            match &rule.action {
-                Action::Polling(Some(rate)) if current => {
-                    // Persist both targets as one confirmed profile edit.
-                    // A temporary fullscreen override is never a saved rate.
-                    let mut next = self.library.clone();
-                    let set = next.products.entry(PRODUCTS[&pid].model).or_default();
-                    let fields = set
-                        .settings
-                        .entry(rule.profile.clone())
-                        .or_default()
-                        .entry(pid)
-                        .or_default();
-                    if let Some(key) = &rule.polling_key {
-                        fields.insert(key.clone(), crate::catalog::Value::Polling(rate.desktop));
+        if let Some(rule) = self.reconnect.rule.take() {
+            self.track_rate_owner(&rule, reply);
+            if rule.stopped_on_error(reply) {
+                self.save_restore_settings(|book| rule.revoke(book));
+            } else if rule.confirmed(reply) {
+                let current = match rule.action {
+                    Action::Polling { next: None, .. } => true,
+                    Action::Polling { next: Some(_), .. } => {
+                        self.reconnect.get(rule.unit).is_some()
+                            && self.restore_profile_name(rule.unit.pid) == rule.profile
+                            && rule.slot.as_ref().is_none_or(|key| {
+                                self.switching.identities.get(&rule.unit.pid) == Some(key)
+                            })
                     }
-                    set.preferences
-                        .entry(rule.profile.clone())
-                        .or_default()
-                        .insert(
-                            polling::preference(pid),
-                            crate::product::Preference::Number(i32::from(rate.fullscreen)),
-                        );
-                    if next == self.library || self.update_library(next) {
-                        self.save_restore_settings(|book| rule.save(book));
+                    Action::Lighting(_) => self.reconnect.get(rule.unit).is_some(),
+                    Action::Resuming(_) => false,
+                };
+                if current {
+                    if let Action::Polling {
+                        previous: None,
+                        next: Some(start),
+                    } = rule.action
+                        && !self.remember_fullscreen(start)
+                    {
+                        self.info("Smart Polling started for this session only. Check the saved profile before restarting.");
+                        return;
                     }
+                    let rate = rule.reported_rate(reply);
+                    self.save_restore_settings(|book| rule.save(book, rate));
                 }
-                Action::Polling(None) if current => {
-                    self.save_restore_settings(|book| rule.save(book));
-                }
-                Action::Lighting(_) => self.save_restore_settings(|book| rule.save(book)),
-                _ => {}
             }
         }
         let edits = std::mem::take(&mut self.reconnect.edits);
         let Some(first) = edits.first() else { return };
         let unit = first.unit;
+        if matches!(reply, Reply::UnconfirmedRate(pid, _) if *pid == unit.pid) {
+            self.save_restore_settings(|book| first.revoke_rate(book));
+            return;
+        }
         if first.profile != self.restore_profile_name(unit.pid) {
             return;
         }
@@ -451,6 +686,33 @@ impl App {
         }
     }
     pub(super) fn follow_restore_settings(&mut self, model: u16, old: &str, new: Option<&str>) {
+        for ((pid, _), owner) in &mut self.reconnect.sessions {
+            if PRODUCTS[pid].model == model && owner.profile == old {
+                owner.profile = new.unwrap_or_default().to_owned();
+            }
+        }
+        for watch in self
+            .reconnect
+            .watches
+            .values_mut()
+            .filter(|w| PRODUCTS[&w.unit.pid].model == model)
+        {
+            if let Handover::Selected(name, _) = &mut watch.rate
+                && name == old
+            {
+                if let Some(new) = new {
+                    new.clone_into(name);
+                } else {
+                    watch.rate = Handover::Done;
+                    watch.due = false;
+                }
+            }
+            for owner in watch.owners.values_mut().filter(|o| o.profile == old) {
+                // A deleted profile may later be recreated with the same name.
+                // An empty name cannot identify an approved local profile.
+                owner.profile = new.unwrap_or_default().to_owned();
+            }
+        }
         if self.restore_settings().is_empty() {
             return;
         }
@@ -470,16 +732,25 @@ impl App {
         self.reconnect
             .watches
             .get(&pid)
-            .is_some_and(|w| w.rate_selection.is_some() || w.rate_switching)
+            .is_some_and(|w| matches!(w.rate, Handover::Selected(..) | Handover::Applying))
+    }
+
+    // An unopened device editor is read-only for manual edits. A verified
+    // physical switch or a tray selection can still activate a linked
+    // profile while another device is being edited.
+    fn polling_selection_live(&self, pid: u16) -> bool {
+        !self.game_owns_profile(pid)
+            && if self.product.opened(pid) {
+                !self.polling_preview(pid)
+            } else {
+                !self.catalog_inactive(pid, false)
+            }
     }
 
     pub(super) fn polling_profile_selected(&mut self, pid: u16) {
         self.cancel_rate_edit(pid);
         self.reconnect.selected(pid);
-        if !PRODUCTS.get(&pid).is_some_and(|p| p.switching())
-            || self.game_owns_profile(pid)
-            || self.polling_preview(pid)
-        {
+        if !PRODUCTS.get(&pid).is_some_and(|p| p.switching()) || !self.polling_selection_live(pid) {
             return;
         }
         let slot = if restore::multi_slot(pid) {
@@ -497,7 +768,7 @@ impl App {
         };
         let profile = self.restore_profile_name(pid).to_owned();
         if let Some(w) = self.reconnect.watches.get_mut(&pid) {
-            w.rate_selection = Some((profile, slot));
+            w.rate = Handover::Selected(profile, slot);
         }
     }
 
@@ -513,7 +784,7 @@ impl App {
             || self.pair.busy()
             || self.switching_busy()
             || self.recorder.is_some()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.product.memory_busy()
             || ctx.input(|i| i.pointer.primary_down())
         {
@@ -534,10 +805,9 @@ impl App {
             }
             // Only the explicitly selected profile may take over a running
             // rule, and only once for this exact connection and slot.
-            if let Some((name, slot)) = w.rate_selection.clone() {
+            if let Handover::Selected(name, slot) = &w.rate {
                 let current = name == self.restore_profile_name(pid)
-                    && !self.polling_preview(pid)
-                    && !self.game_owns_profile(pid)
+                    && self.polling_selection_live(pid)
                     && slot.as_ref().is_none_or(|key| {
                         self.switching.identities.get(&pid) == Some(key)
                             && self.active_catalog_slot(pid) == Some(key.id)
@@ -546,17 +816,23 @@ impl App {
                     .then(|| {
                         Request::polling_activation(
                             unit,
-                            slot,
+                            slot.clone(),
                             self.saved_settings(unit),
                             self.library.products.get(&PRODUCTS[&pid].model),
                         )
                     })
                     .flatten();
-                let w = self.reconnect.get(unit).unwrap();
-                w.rate_selection = None;
+                let Some(w) = self.reconnect.get(unit) else {
+                    continue;
+                };
+                w.rate = Handover::Done;
+                if !current {
+                    // A superseded selection must not apply the replacement
+                    // profile's other settings as a side effect either.
+                    w.due = false;
+                }
                 if let Some(request) = request {
-                    w.rate_done = true;
-                    w.rate_switching = true;
+                    w.rate = Handover::Applying;
                     if self.hardware.selected == Some(pid) {
                         // A stop reply must not briefly present the old
                         // rule's desktop rate as the incoming live value.
@@ -569,10 +845,10 @@ impl App {
                         }
                     }
                     self.send(Job::RestoreSettings(Box::new(request)));
-                    if self.pending.is_none() {
-                        if let Some(w) = self.reconnect.get(unit) {
-                            w.rate_switching = false;
-                        }
+                    if self.pending.is_none()
+                        && let Some(w) = self.reconnect.get(unit)
+                    {
+                        w.rate = Handover::Done;
                     }
                     return;
                 }
@@ -581,7 +857,7 @@ impl App {
                 .reconnect
                 .watches
                 .get(&pid)
-                .is_some_and(|w| w.rate_done);
+                .is_some_and(|w| matches!(w.rate, Handover::Done));
             let request = self.saved_settings(unit).and_then(|s| {
                 Request::from_profile(
                     unit,
@@ -649,7 +925,9 @@ impl App {
         let Some(w) = self.reconnect.get(unit) else {
             return;
         };
-        w.rate_switching = false;
+        if matches!(w.rate, Handover::Applying) {
+            w.rate = Handover::Done;
+        }
         if let Err(e) = &result {
             w.error = Some(e.clone());
             self.info(format!(
@@ -668,12 +946,12 @@ impl App {
         };
         let unit = w.unit;
         if let Some(e) = &w.error {
-            ui.colored_label(Color32::LIGHT_RED, e);
+            ui.colored_label(Color32::LIGHT_RED, notice(e));
         }
         let mut shown = false;
         for (shared, label) in [
-            (true, "Restore device settings on reconnect"),
-            (false, "Restore profile settings on reconnect"),
+            (true, tr("Restore device settings on reconnect")),
+            (false, tr("Restore profile settings on reconnect")),
         ] {
             let Some(saved) = (if shared {
                 self.shared_settings(unit)
@@ -684,25 +962,25 @@ impl App {
             };
             let mut fields = saved
                 .controls(pid, shared)
-                .map(|(c, _)| c.label().to_owned())
+                .map(|(c, _)| tr(c.label()).to_owned())
                 .collect::<Vec<_>>();
             if !shared {
                 for key in saved.values.keys() {
                     if let Some(n) = key.strip_prefix("zone-") {
-                        fields.push(format!("Zone {n} brightness"));
+                        fields.push(trf!("Zone {0} brightness", n));
                     } else if let Some(n) = key.strip_prefix("effect-") {
-                        fields.push(format!("Zone {n} effect"));
+                        fields.push(trf!("Zone {0} effect", n));
                     }
                 }
             }
             if saved.polling.is_some() {
-                fields.push("Smart Polling".into());
+                fields.push(tr("Smart Polling").into());
             }
             if !saved.buttons.is_empty() {
-                fields.push("Button assignments".into());
+                fields.push(tr("Button assignments").into());
             }
             if saved.lighting.is_some() {
-                fields.push("Lighting rules".into());
+                fields.push(tr("Lighting rules").into());
             }
             if fields.is_empty() {
                 continue;
@@ -730,7 +1008,7 @@ impl App {
         if !shown {
             caption(
                 ui,
-                "Confirmed settings can be restored when this device reconnects.",
+                tr("Confirmed settings can be restored when this device reconnects."),
             );
         }
     }
@@ -739,6 +1017,499 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_rule_review_scopes_legacy_rates_and_never_grants_a_different_desktop() {
+        use crate::catalog::{Value, saved::setting_key};
+        use crate::product::{Preference, preference_key};
+        let mut app = App::workspace(&Context::default());
+        let pid = 0x02b4;
+        let model = PRODUCTS[&pid].model;
+        let unit = Unit::new(pid, b"receiver", 1);
+        let rule = polling::Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let slot = Slot::named(2, "Desk");
+        app.reconnect.observe(&BTreeMap::from([(pid, unit)]));
+        app.switching.identities.insert(pid, slot.clone());
+        let job = Job::Polling(rule, Some(slot.clone()));
+        let legacy = preference_key("Performance", "Polling Rate", "Full-Screen Polling Rate");
+        let set = app.library.products.entry(model).or_default();
+        let name = set.selected.clone();
+        set.preferences
+            .entry(name.clone())
+            .or_default()
+            .insert(legacy.clone(), Preference::Number(4000));
+        let edit = app.rule_edit(&job).unwrap();
+        let mut book = restore::Book::new();
+        edit.save(&mut book, None);
+        let original = &app.library.products[&model];
+        let saved = &book[&unit.folder()].profiles[&name];
+        let resumes = |p: &crate::product::Profiles| {
+            Request::from_profile(unit, saved, Some(p), &[], None)
+                .and_then(|request| request.rules.polling)
+        };
+        assert!(resumes(original).is_none());
+        let scoped = app.scoped_polling_profile(rule).unwrap().unwrap();
+        let profiles = &scoped.products[&model];
+        assert_eq!(resumes(profiles), Some(rule));
+        let form = &profiles.preferences[&name];
+        assert_eq!(form[&legacy], Preference::Number(4000));
+        assert!(!form.contains_key(&polling::preference(0x02b3)));
+        assert!(!original.preferences[&name].contains_key(&polling::preference(pid)));
+        assert!(profiles.settings.is_empty());
+        app.library = scoped;
+        assert!(app.scoped_polling_profile(rule).unwrap().is_none());
+        let control = PRODUCTS[&pid]
+            .controls
+            .iter()
+            .find(|c| c.polling_control())
+            .unwrap();
+        let set = app.library.products.get_mut(&model).unwrap();
+        set.settings
+            .entry(name)
+            .or_default()
+            .entry(pid)
+            .or_default()
+            .insert(setting_key(*control), Value::Polling(500));
+        assert!(resumes(set).is_none());
+        assert!(app.rule_edit(&job).is_none());
+        assert!(app.scoped_polling_profile(rule).is_err());
+    }
+
+    #[test]
+    fn session_only_rate_edits_follow_the_reviewed_profile_without_approving_resume() {
+        let pid = 0x02b4;
+        let model = PRODUCTS[&pid].model;
+        let mut app = App::workspace(&Context::default());
+        let slot = Slot {
+            id: 1,
+            label: "Bank".into(),
+            identity: Some([1; 16]),
+        };
+        let rule = polling::Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let mut status = polling::Status {
+            rule,
+            slot: 1,
+            rate: Some(1000),
+        };
+        let job = Job::Polling(rule, Some(slot.clone()));
+        app.switching.identities.insert(pid, slot.clone());
+        app.library.products.entry(model).or_default().selected = "Work".into();
+        assert!(app.rule_edit(&job).is_none());
+        app.pin_session_rate(&job, false);
+        app.reconnect.rate_status(pid, &[status]);
+        assert!(app.editing_rate_owner(status));
+        app.library.products.get_mut(&model).unwrap().selected = "Play".into();
+        assert!(!app.editing_rate_owner(status));
+        app.follow_restore_settings(model, "Work", Some("Desk"));
+        app.library.products.get_mut(&model).unwrap().selected = "Desk".into();
+        status.rule.fullscreen = 2000;
+        app.reconnect.rate_status(pid, &[status]);
+        assert!(app.editing_rate_owner(status));
+        let unit = Unit::new(pid, b"later", 1);
+        app.reconnect.observe(&BTreeMap::from([(pid, unit)]));
+        assert!(app.rule_edit(&Job::ReviseRate(status, rule)).is_none());
+        assert!(app.rule_edit(&Job::StopRate(pid, 1)).is_none());
+        app.switching.identities.get_mut(&pid).unwrap().identity = Some([2; 16]);
+        assert!(!app.editing_rate_owner(status));
+        app.switching.identities.insert(pid, slot);
+        app.follow_restore_settings(model, "Desk", None);
+        assert!(!app.editing_rate_owner(status));
+        app.reconnect.rate_status(pid, &[]);
+        assert!(app.reconnect.sessions.is_empty());
+        app.pin_session_rate(&job, false);
+        app.reconnect.disconnected(pid);
+        assert!(app.reconnect.sessions.is_empty());
+    }
+
+    #[test]
+    fn rate_revisions_require_the_exact_active_bank_and_keep_the_desktop_restore() {
+        use crate::catalog::{Value, saved::setting_key};
+        let unit = Unit::new(0x2b4, b"receiver", 1);
+        let old = polling::Rule {
+            pid: unit.pid,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let next = polling::Rule {
+            desktop: 500,
+            fullscreen: 2000,
+            ..old
+        };
+        let slot = Slot {
+            id: 2,
+            label: "Desk".into(),
+            identity: Some([7; 16]),
+        };
+        let prior = polling::Status {
+            slot: slot.id,
+            rule: old,
+            rate: Some(1000),
+        };
+        let mut app = App::workspace(&Context::default());
+        app.reconnect.observe(&BTreeMap::from([(unit.pid, unit)]));
+        app.switching.identities.insert(unit.pid, slot.clone());
+        let job = Job::ReviseRate(prior, next);
+        // No recorded owner, e.g. a session-only rule that started before
+        // this unit could be identified, cannot become a remembered rule.
+        assert!(app.rule_edit(&job).is_none());
+        let start = app
+            .rule_edit(&Job::Polling(old, Some(slot.clone())))
+            .unwrap();
+        app.track_rate_owner(
+            &start,
+            &Reply::Polling(unit.pid, vec![prior], String::new()),
+        );
+        let edit = app.rule_edit(&job).unwrap();
+        let status = polling::Status {
+            rule: next,
+            rate: Some(2000),
+            ..prior
+        };
+        let reply = |s| Reply::Polling(unit.pid, vec![s], String::new());
+        assert!(!edit.confirmed(&reply(polling::Status { slot: 1, ..status })));
+        assert!(!edit.confirmed(&reply(polling::Status {
+            rate: None,
+            ..status
+        })));
+        assert!(!edit.confirmed(&Reply::Polling(unit.pid, vec![status], "Failed".into())));
+        assert!(edit.confirmed(&reply(status)));
+        let mut book = restore::Book::new();
+        let key = setting_key(
+            *PRODUCTS[&unit.pid]
+                .controls
+                .iter()
+                .find(|c| c.polling_control())
+                .unwrap(),
+        );
+        let profile = edit.profile.clone();
+        let saved = restore::entry(&mut book, unit, profile.clone(), Some(slot.clone())).unwrap();
+        saved
+            .values
+            .insert(key.clone(), restore::Target::Setting(Value::Polling(1000)));
+        // A revoked rule must stay revoked even on a successful reply.
+        let mut revoked = book.clone();
+        let before = revoked.clone();
+        app.rule_edit(&job).unwrap().save(&mut revoked, Some(2000));
+        assert!(revoked == before);
+        let saved = restore::entry(&mut book, unit, profile.clone(), Some(slot.clone())).unwrap();
+        saved.polling = Some(old);
+        let confirmed = edit.reported_rate(&reply(status));
+        let mut first = book.clone();
+        first
+            .get_mut(&unit.folder())
+            .unwrap()
+            .profiles
+            .get_mut(&profile)
+            .unwrap()
+            .values
+            .clear();
+        app.rule_edit(&job).unwrap().save(&mut first, confirmed);
+        assert!(matches!(
+            first[&unit.folder()].profiles[&profile].values.get(&key),
+            Some(restore::Target::Setting(Value::Polling(500)))
+        ));
+        edit.save(&mut book, confirmed);
+        let saved = restore::entry(&mut book, unit, profile, Some(slot.clone())).unwrap();
+        assert_eq!(saved.polling, Some(next));
+        assert!(matches!(
+            saved.values.get(&key),
+            Some(restore::Target::Setting(Value::Polling(500)))
+        ));
+        app.switching.identities.get_mut(&unit.pid).unwrap().id = 1;
+        assert!(app.rule_edit(&job).is_none());
+    }
+
+    #[test]
+    fn full_screen_edits_never_approve_a_desktop_that_was_not_confirmed() {
+        let unit = Unit::new(0x6e, b"mouse", 1);
+        let old = polling::Rule {
+            pid: unit.pid,
+            desktop: 1000,
+            fullscreen: 500,
+        };
+        let mut book = restore::Book::new();
+        let saved = restore::entry(&mut book, unit, "Work".into(), None).unwrap();
+        saved.polling = Some(old);
+        for (new, live, authorized) in [
+            (
+                polling::Rule {
+                    fullscreen: 125,
+                    ..old
+                },
+                1000,
+                false,
+            ),
+            (
+                polling::Rule {
+                    desktop: 125,
+                    ..old
+                },
+                500,
+                false,
+            ),
+            (
+                polling::Rule {
+                    desktop: 125,
+                    ..old
+                },
+                125,
+                true,
+            ),
+        ] {
+            let mut state = book.clone();
+            let edit = RuleEdit {
+                unit,
+                profile: "Work".into(),
+                slot: None,
+                action: Action::Polling {
+                    previous: Some(old),
+                    next: Some(new),
+                },
+            };
+            edit.save(&mut state, Some(live));
+            let saved = &state[&unit.folder()].profiles["Work"];
+            assert_eq!(saved.polling, Some(new));
+            assert_eq!(!saved.values.is_empty(), authorized);
+        }
+    }
+
+    #[test]
+    fn uncertain_rate_revision_revokes_only_the_old_desktop_and_rule() {
+        use crate::catalog::{Value, saved::setting_key};
+        let unit = Unit::new(0x6e, b"mouse", 1);
+        let previous = polling::Rule {
+            pid: unit.pid,
+            desktop: 1000,
+            fullscreen: 500,
+        };
+        let next = polling::Rule {
+            desktop: 500,
+            ..previous
+        };
+        let mut book = restore::Book::new();
+        let saved = restore::entry(&mut book, unit, "Work".into(), None).unwrap();
+        saved.polling = Some(previous);
+        let key = setting_key(
+            *PRODUCTS[&unit.pid]
+                .controls
+                .iter()
+                .find(|c| c.polling_control())
+                .unwrap(),
+        );
+        saved
+            .values
+            .insert(key.clone(), restore::Target::Setting(Value::Polling(1000)));
+        saved.paused = true;
+        let edit = RuleEdit {
+            unit,
+            slot: None,
+            profile: "Work".into(),
+            action: Action::Polling {
+                previous: Some(previous),
+                next: Some(next),
+            },
+        };
+        let busy = polling::Status {
+            slot: 0,
+            rate: Some(1000),
+            rule: previous,
+        };
+        assert!(!edit.stopped_on_error(&Reply::Polling(unit.pid, vec![busy], "Busy".into())));
+        assert!(edit.stopped_on_error(&Reply::Polling(
+            unit.pid,
+            vec![],
+            "Verify the live rate".into()
+        )));
+        let mut idle = book.clone();
+        edit.revoke(&mut book);
+        let saved = &book[&unit.folder()].profiles["Work"];
+        assert!(saved.paused);
+        assert!(saved.polling.is_none() && !saved.values.contains_key(&key));
+        edit.save(&mut idle, Some(next.desktop));
+        let saved = &idle[&unit.folder()].profiles["Work"];
+        assert!(saved.polling.is_none() && saved.values.contains_key(&key));
+    }
+
+    #[test]
+    fn stopping_an_inactive_bank_revokes_only_the_origin_even_if_restore_failed() {
+        let unit = Unit::new(0x2b4, b"receiver", 1);
+        let slot = Slot {
+            id: 1,
+            label: "Work".into(),
+            identity: Some([1; 16]),
+        };
+        let other = Slot {
+            id: 2,
+            label: "Play".into(),
+            identity: Some([2; 16]),
+        };
+        let rule = polling::Rule {
+            pid: unit.pid,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let status = polling::Status {
+            rule,
+            slot: 1,
+            rate: Some(1000),
+        };
+        let mut app = App::workspace(&Context::default());
+        app.reconnect.observe(&BTreeMap::from([(unit.pid, unit)]));
+        app.switching.identities.insert(unit.pid, slot.clone());
+        let mut book = restore::Book::new();
+        let start = app
+            .rule_edit(&Job::Polling(rule, Some(slot.clone())))
+            .unwrap();
+        let owner = start.profile.clone();
+        app.track_rate_owner(
+            &start,
+            &Reply::Polling(unit.pid, vec![status], String::new()),
+        );
+        start.save(&mut book, None);
+        restore::entry(&mut book, unit, "Play".into(), Some(other.clone()))
+            .unwrap()
+            .polling = Some(rule);
+        assert!(app.editing_rate_owner(status));
+        let set = app
+            .library
+            .products
+            .entry(PRODUCTS[&unit.pid].model)
+            .or_default();
+        set.selected = "Play".into();
+        assert!(!app.editing_rate_owner(status));
+        assert!(app.rule_edit(&Job::ReviseRate(status, rule)).is_none());
+        app.switching.identities.insert(unit.pid, other);
+        let stop = Job::StopRate(unit.pid, 1);
+        let edit = app.rule_edit(&stop).unwrap();
+        assert!(!edit.confirmed(&Reply::Polling(unit.pid, vec![status], String::new())));
+        assert!(edit.confirmed(&Reply::Polling(unit.pid, vec![], "Slot changed".into())));
+        edit.save(&mut book, None);
+        let profiles = &book[&unit.folder()].profiles;
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles[&owner].polling.is_none());
+        assert_eq!(profiles[&owner].slot.as_ref(), Some(&slot));
+        assert_eq!(profiles["Play"].polling, Some(rule));
+
+        // Don't transfer a stop to a new bank at the same physical index.
+        let replacement = Slot {
+            identity: Some([9; 16]),
+            ..slot
+        };
+        restore::entry(&mut book, unit, owner, Some(replacement))
+            .unwrap()
+            .polling = Some(rule);
+        let before = book.clone();
+        app.rule_edit(&stop).unwrap().save(&mut book, None);
+        assert!(book == before);
+        app.reconnect.rate_status(unit.pid, &[]);
+        assert!(app.rule_edit(&stop).is_none());
+    }
+
+    #[test]
+    fn a_resumed_rule_keeps_its_original_unit_and_does_not_create_an_approval() {
+        let unit = Unit::new(0x6e, b"mouse", 1);
+        let rule = polling::Rule {
+            pid: unit.pid,
+            desktop: 1000,
+            fullscreen: 500,
+        };
+        let status = polling::Status {
+            slot: 0,
+            rule,
+            rate: Some(500),
+        };
+        let mut app = App::workspace(&Context::default());
+        app.reconnect.observe(&BTreeMap::from([(unit.pid, unit)]));
+        let edit = RuleEdit {
+            unit,
+            profile: "Work".into(),
+            slot: None,
+            action: Action::Resuming(rule),
+        };
+        let stop = Job::StopRate(unit.pid, 0);
+        app.hardware.polling.insert(unit.pid, vec![status]);
+        app.track_rate_owner(&edit, &Reply::SettingsRestored(unit, Ok(1), None));
+        assert!(app.rule_edit(&stop).is_none());
+        app.track_rate_owner(
+            &edit,
+            &Reply::SettingsRestored(unit, Err("Lighting failed".into()), Some(status)),
+        );
+        let mut book = restore::Book::new();
+        let stop_edit = app.rule_edit(&stop).unwrap();
+        assert_eq!(stop_edit.profile, "Work");
+        stop_edit.save(&mut book, None);
+        assert!(book.is_empty());
+
+        // A stale snapshot, an unrelated success or a rejected handoff
+        // cannot transfer ownership, even for identical rates.
+        let next = RuleEdit {
+            profile: "Play".into(),
+            ..edit
+        };
+        for reply in [
+            Reply::SettingsRestored(unit, Err("Connection changed".into()), None),
+            Reply::SettingsRestored(unit, Ok(1), None),
+            Reply::SettingsRestored(unit, Ok(1), Some(polling::Status { slot: 1, ..status })),
+        ] {
+            app.track_rate_owner(&next, &reply);
+            assert_eq!(app.rule_edit(&stop).unwrap().profile, "Work");
+        }
+        app.track_rate_owner(&next, &Reply::SettingsRestored(unit, Ok(0), Some(status)));
+        assert_eq!(app.rule_edit(&stop).unwrap().profile, "Play");
+        let other = Unit::new(unit.pid, b"another", 2);
+        app.reconnect.observe(&BTreeMap::from([(unit.pid, other)]));
+        assert!(app.rule_edit(&stop).is_none());
+    }
+
+    #[test]
+    fn background_slot_selection_follows_a_rename_but_not_a_replacement() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x02b4;
+        let model = PRODUCTS[&pid].model;
+        let unit = Unit::new(pid, b"receiver", 2);
+        let slot = Slot {
+            id: 2,
+            label: "Desk".into(),
+            identity: Some([1; 16]),
+        };
+        app.hardware.connected.push(pid);
+        app.reconnect.observe(&BTreeMap::from([(pid, unit)]));
+        let set = app.library.products.entry(model).or_default();
+        set.selected = "Desk".into();
+        set.entries.insert("Desk".into(), Default::default());
+        set.link_slot(2, None, "Desk".into());
+        set.stored_slots.insert(2, slot.clone());
+        app.switching.observe(pid, 2, Some(slot.clone()));
+        assert!(!app.product.opened(pid));
+        assert!(
+            app.catalog_preview(pid),
+            "background editors cannot issue manual writes"
+        );
+        app.polling_profile_selected(pid);
+        assert!(app.polling_profile_pending(pid));
+        app.follow_restore_settings(model, "Desk", Some("Work"));
+        assert!(matches!(&app.reconnect.get(unit).unwrap().rate,
+            Handover::Selected(name, Some(key)) if name == "Work" && key == &slot));
+        app.follow_restore_settings(model, "Work", None);
+        assert!(!app.polling_profile_pending(pid));
+        assert!(!app.reconnect.get(unit).unwrap().due);
+
+        app.polling_profile_selected(pid);
+        assert!(app.polling_profile_pending(pid));
+        app.switching.identities.get_mut(&pid).unwrap().identity = Some([2; 16]);
+        assert!(!app.polling_selection_live(pid));
+        app.polling_profile_selected(pid);
+        assert!(!app.polling_profile_pending(pid));
+    }
 
     #[test]
     fn wake_on_the_same_receiver_rearms_once_and_ignores_timeouts() {

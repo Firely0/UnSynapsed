@@ -31,19 +31,19 @@ pub(in crate::ui) enum Mode {
 impl Mode {
     fn name(self) -> &'static str {
         match self {
-            Self::Volume => "Volume",
-            Self::Microphone => "Microphone",
-            Self::Multimedia => "Multimedia",
-            Self::Vertical => "Scroll up / down",
-            Self::Horizontal => "Scroll left / right",
-            Self::Switch => "Switch apps",
-            Self::Magnifier => "Windows zoom",
-            Self::Zoom => "Office zoom",
-            Self::Brightness => "Device brightness",
-            Self::GlobalBrightness => "Global brightness",
-            Self::Equalizer(_) => "Switch audio EQ",
-            Self::Lighting => "Switch lighting effect",
-            Self::Playback => "Switch playback device",
+            Self::Volume => tr("Volume"),
+            Self::Microphone => tr("Microphone"),
+            Self::Multimedia => tr("Multimedia"),
+            Self::Vertical => tr("Scroll up / down"),
+            Self::Horizontal => tr("Scroll left / right"),
+            Self::Switch => tr("Switch apps"),
+            Self::Magnifier => tr("Windows zoom"),
+            Self::Zoom => tr("Office zoom"),
+            Self::Brightness => tr("Device brightness"),
+            Self::GlobalBrightness => tr("Global brightness"),
+            Self::Equalizer(_) => tr("Switch audio EQ"),
+            Self::Lighting => tr("Switch lighting effect"),
+            Self::Playback => tr("Switch playback device"),
         }
     }
 }
@@ -372,9 +372,9 @@ impl App {
         overline(
             ui,
             if wheel.roller {
-                "Roller function"
+                tr("Roller function")
             } else {
-                "Multi-function dial"
+                tr("Multi-function dial")
             },
         );
         ComboBox::from_id_salt("wheel-preset")
@@ -402,7 +402,7 @@ impl App {
             }
             let ready =
                 sound::select_device(ui, selected, self.output_list().map(|v| v.as_deref()));
-            if command(ui, "Refresh devices").clicked() {
+            if command(ui, tr("Refresh devices")).clicked() {
                 self.refresh_speakers();
             }
             ready
@@ -419,11 +419,11 @@ impl App {
         if let Ok(plan) = &result {
             changed = !self.wheel_matches(p, plan);
             if mode == Mode::Microphone {
-                caption(ui, "Uses the default microphone.");
+                caption(ui, tr("Uses the default microphone."));
             }
             for (input, b) in &plan.rows {
                 ui.add_space(5.);
-                caption(ui, &input.label);
+                caption(ui, notice(&input.label));
                 let text = plan
                     .links
                     .iter()
@@ -431,16 +431,18 @@ impl App {
                     .map(|l| {
                         let action = match &l.action {
                             Destination::Mic(a) => match a {
-                                crate::catalog::levels::MicAction::Up => "Mic volume up".into(),
-                                crate::catalog::levels::MicAction::Down => "Mic volume down".into(),
+                                crate::catalog::levels::MicAction::Up => tr("Mic volume up").into(),
+                                crate::catalog::levels::MicAction::Down => {
+                                    tr("Mic volume down").into()
+                                }
                                 crate::catalog::levels::MicAction::ToggleAll => {
-                                    "Toggle mic and output mute".into()
+                                    tr("Toggle mic and output mute").into()
                                 }
                                 crate::catalog::levels::MicAction::Toggle => {
-                                    "Toggle mic mute".into()
+                                    tr("Toggle mic mute").into()
                                 }
                             },
-                            Destination::Backlight { action, .. } => action.name().into(),
+                            Destination::Backlight { action, .. } => tr(action.name()).into(),
                             Destination::GlobalBrightness(action) => {
                                 brightness::label(*action).into()
                             }
@@ -449,49 +451,61 @@ impl App {
                         format!("{action} · {}", l.chord.label())
                     })
                     .unwrap_or_else(|| {
-                        Assignment {
-                            binding: b.clone(),
-                            name: None,
-                        }
-                        .for_product(p)
+                        notice(
+                            Assignment {
+                                binding: b.clone(),
+                                name: None,
+                            }
+                            .for_product(p),
+                        )
                     });
                 ui.colored_label(GREEN, text);
             }
             if let Some(click) = wheel.click
                 && !plan.rows.iter().any(|(row, _)| row.id == click.id)
             {
-                caption(ui, "Center click stays unchanged.");
+                caption(ui, tr("Center click stays unchanged."));
             }
             if plan.rows.len() == 1 && wheel.click.is_some() {
-                caption(ui, "Both rotations stay unchanged.");
+                caption(ui, tr("Both rotations stay unchanged."));
             }
             ui.separator();
             if plan.links.len() > self.global_links().len() {
-                caption(ui, "Save registers these shortcuts.");
+                caption(ui, tr("Save registers these shortcuts."));
             }
             if plan.local && mode == Mode::Volume && inputs::volume_wheel(p).is_some() {
                 caption(
                     ui,
-                    "Use the keyboard’s native volume controls without local wheel playback.",
+                    tr("Use the keyboard’s native volume controls without local wheel playback."),
                 );
             } else if plan.local && self.hardware.radios.contains_key(&p.pid) {
                 caption(
                     ui,
-                    "For custom playback, connect the device by USB or use its original receiver.",
+                    tr(
+                        "For custom playback, connect the device by USB or use its original receiver.",
+                    ),
                 );
             } else if plan.local && mode != Mode::Volume {
                 caption(
                     ui,
-                    "Save starts local playback. If prompted, turn the wheel once to identify its input.",
+                    tr(
+                        "Save starts local playback. If prompted, turn the wheel once to identify its input.",
+                    ),
                 );
                 if cfg!(windows)
                     && inputs::route(p, wheel.up).is_some_and(|r| r.windows_filter(p.pid))
                 {
-                    caption(ui, "Replacing volume on Windows requires a device filter.");
+                    caption(
+                        ui,
+                        tr("Replacing volume on Windows requires a device filter."),
+                    );
                 }
             }
             if plan.onboard {
-                caption(ui, "Store this profile onboard for the hardware buttons.");
+                caption(
+                    ui,
+                    tr("Store this profile onboard for the hardware buttons."),
+                );
             }
         } else if let Err(e) = &result {
             caption(ui, format!("{e:#}"));
@@ -500,11 +514,13 @@ impl App {
         let mut cancel = false;
         let mut save = false;
         footer.horizontal(|ui| {
-            cancel = ui.add_sized([84., 26.], Button::new("CANCEL")).clicked();
+            cancel = ui
+                .add_sized([84., 26.], Button::new(tr("CANCEL")))
+                .clicked();
             save = ui
                 .add_enabled(
                     ready,
-                    Button::new(RichText::new("SAVE LOCALLY").color(if ready {
+                    Button::new(RichText::new(tr("SAVE LOCALLY")).color(if ready {
                         BLACK
                     } else {
                         SOFT

@@ -150,11 +150,15 @@ impl Snapshot {
                 .then_some(old)
         })
     }
+    /// Equal names need the slot number as well, in any display language.
+    pub fn needs_macro_slot(&self, name: &str) -> bool {
+        self.names.values().filter(|s| *s == name).nth(1).is_some()
+    }
     pub fn macro_label(&self, id: u16) -> String {
         let Some(name) = self.display_name(id) else {
             return "Macro • name unavailable".to_owned();
         };
-        if self.names.values().filter(|s| *s == name).count() > 1 {
+        if self.needs_macro_slot(name) {
             format!("{name} (slot {id})")
         } else {
             name.clone()
@@ -713,11 +717,12 @@ impl Link {
                     continue;
                 }
                 let expected = p.macro_names.get(&key);
-                ensure!(
-                    macro_ids.contains(&a.value),
-                    "{} is missing from the mouse. Reassign it in Customize",
-                    expected.map_or("A macro", String::as_str)
-                );
+                if !macro_ids.contains(&a.value) {
+                    if let Some(name) = expected {
+                        bail!("{name} is missing from the mouse. Reassign it in Customize");
+                    }
+                    bail!("An assigned macro is missing from the mouse. Reassign it in Customize");
+                }
                 if let Some(expected) = expected {
                     ensure!(
                         self.macro_name(a.value)? == *expected,

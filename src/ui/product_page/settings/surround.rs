@@ -87,7 +87,7 @@ fn fields(ui: &mut Ui, form: &mut Form, g: &Group, pid: u16, direct: bool) {
             }
         });
     }
-    if g.name == EQ && command(ui, "Reset equalizer").clicked() {
+    if g.name == EQ && command(ui, tr("Reset equalizer")).clicked() {
         for b in BANDS.into_iter().flatten() {
             form.set(field_key(EQ, b), Preference::Number(0));
         }
@@ -112,7 +112,7 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
         (1, "Rear speakers", &mut r.rear),
         (2, "Playback source", &mut r.source),
     ] {
-        ui.label(label);
+        ui.label(tr(label));
         let placeholder = if n == 2 {
             "Use front speaker output"
         } else {
@@ -121,10 +121,10 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
         egui::ComboBox::from_id_salt(("surround-output", n))
             .width(ui.available_width().min(390.))
             .truncate()
-            .selected_text(value.map_or(placeholder, |key| list.label(key)))
+            .selected_text(value.map_or(tr(placeholder), |key| list.label(key)))
             .show_ui(ui, |ui| {
                 if n == 2 {
-                    ui.selectable_value(value, None, placeholder);
+                    ui.selectable_value(value, None, tr(placeholder));
                 }
                 for o in &list.available {
                     if (o.pid == Some(r.pid)) == (n == 1) {
@@ -136,7 +136,9 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
     if !r.ready(list) {
         caption(
             ui,
-            "Choose separate connected outputs for the front and rear speakers. An independent source must be a third output.",
+            tr(
+                "Choose separate connected outputs for the front and rear speakers. An independent source must be a third output.",
+            ),
         );
     }
 }
@@ -227,7 +229,7 @@ impl App {
             if g.name == MODE {
                 caption(
                     ui,
-                    "Choose Surround to use this device as the rear speakers.",
+                    tr("Choose Surround to use this device as the rear speakers."),
                 );
             }
             return;
@@ -235,52 +237,60 @@ impl App {
         if g.name == DELAY {
             caption(
                 ui,
-                "Positive values delay the rear speakers. Negative values delay the front speakers when using a separate source.",
+                tr(
+                    "Positive values delay the rear speakers. Negative values delay the front speakers when using a separate source.",
+                ),
             );
         } else {
             if self.output_list().is_none() {
                 self.refresh_speakers();
             }
             match self.output_list() {
-                None => caption(ui, "Reading playback devices…"),
-                Some(Err(message)) => caption(ui, message),
+                None => caption(ui, tr("Reading playback devices…")),
+                Some(Err(message)) => caption(ui, notice(message)),
                 Some(Ok(list)) => {
                     ui.add_enabled_ui(playing.is_none(), |ui| route_options(ui, list, &mut route));
                 }
             }
             ui.data_mut(|d| d.insert_temp(id, route));
-            if playing.is_none() && command(ui, "Refresh playback devices").clicked() {
+            if playing.is_none() && command(ui, tr("Refresh playback devices")).clicked() {
                 self.refresh_speakers();
             }
             if demo {
                 caption(
                     ui,
-                    "Play a quiet tone through front left, front right, rear left and rear right twice. Check your volume first.",
+                    tr(
+                        "Play a quiet tone through front left, front right, rear left and rear right twice. Check your volume first.",
+                    ),
                 );
             } else {
                 caption(
                     ui,
-                    "Start to mirror the selected playback locally. No audio is saved. Use a multichannel source for rear channels or Replicate Front Stereo to copy both front channels.",
+                    tr(
+                        "Start to mirror the selected playback locally. No audio is saved. Use a multichannel source for rear channels or Replicate Front Stereo to copy both front channels.",
+                    ),
                 );
                 if route.source.is_none() {
                     caption(
                         ui,
-                        "With the front speakers as source, only the rear output is processed.",
+                        tr("With the front speakers as source, only the rear output is processed."),
                     );
                 } else {
                     caption(
                         ui,
-                        "Both speaker pairs are processed. The original source remains audible on its own output.",
+                        tr(
+                            "Both speaker pairs are processed. The original source remains audible on its own output.",
+                        ),
                     );
                 }
             }
         }
         if self.processing_apps() {
-            caption(ui, "Stop app audio before starting speaker playback.");
+            caption(ui, tr("Stop app audio before starting speaker playback."));
             return;
         }
         if self.mixer.session.is_some() {
-            caption(ui, "Stop Stream Mixer before starting playback.");
+            caption(ui, tr("Stop Stream Mixer before starting playback."));
             return;
         }
         if let Some(s) = &self.surround {
@@ -295,8 +305,8 @@ impl App {
                 }
             };
             ui.horizontal_wrapped(|ui| {
-                ui.label(status);
-                if command(ui, "Stop playback").clicked() {
+                ui.label(tr(status));
+                if command(ui, tr("Stop playback")).clicked() {
                     s.stop();
                 }
             });
@@ -316,16 +326,18 @@ impl App {
             .is_some_and(|s| s.as_ref().is_ok_and(|list| route.ready(list)));
         let delay_ok = mode != Mode::Live || route.source.is_some() || current.delay >= 0;
         if current.mute {
-            caption(ui, "Enable the volume mixer to listen.");
+            caption(ui, tr("Enable the volume mixer to listen."));
         }
         if !delay_ok {
             caption(
                 ui,
-                "Select a separate playback source or set a nonnegative delay.",
+                tr("Select a separate playback source or set a nonnegative delay."),
             );
         }
         if ui
-            .add_enabled_ui(ready && !current.mute && delay_ok, |ui| command(ui, label))
+            .add_enabled_ui(ready && !current.mute && delay_ok, |ui| {
+                command(ui, tr(label))
+            })
             .inner
             .clicked()
         {

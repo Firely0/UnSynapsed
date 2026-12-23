@@ -20,10 +20,10 @@ impl App {
         if !live || !read || busy {
             ui.horizontal_wrapped(|ui| {
                 if busy {
-                    caption(ui, "Stop local playback before leaving Command mode.");
+                    caption(ui, tr("Stop local playback before leaving Command mode."));
                 } else if !live {
                     self.bluetooth_scan_button(ui);
-                } else if primary(ui, "Read Control Pod", self.pending.is_none()) {
+                } else if primary(ui, tr("Read Control Pod"), self.pending.is_none()) {
                     self.send(Job::Inspect(PID));
                 }
             });
@@ -34,26 +34,26 @@ impl App {
             for (i, a) in actions.into_iter().enumerate() {
                 let us = &mut slots[i % columns];
                 card(us, |ui| {
-                    heading(ui, a.title());
+                    heading(ui, tr(a.title()));
                     ui.label(match a {
-                        Destination::Pairing => "Pair the Pod with a computer or phone.",
-                        Destination::Audio => "Control linked speakers directly from the Pod.",
+                        Destination::Pairing => tr("Pair the Pod with a computer or phone."),
+                        Destination::Audio => tr("Control linked speakers directly from the Pod."),
                     });
                     ui.add_space(10.);
                     ui.horizontal_wrapped(|ui| {
                         let available = ready && (a == Destination::Pairing || speaker);
-                        if primary(ui, &a.action().to_uppercase(), available) {
+                        if primary(ui, &crate::i18n::uppercase(tr(a.action())), available) {
                             self.product.pod_confirm = Some(a);
                         }
-                        if ui.link("Guide").clicked() {
+                        if ui.link(tr("Guide")).clicked() {
                             self.open_tutorial(guides::Topic::Pod);
                         }
                     });
                     if a == Destination::Audio && !speaker {
-                        caption(ui, "Connect a supported speaker to switch here. Link the speaker to your Pod first.");
+                        caption(ui, tr("Connect a supported speaker to switch here. Link the speaker to your Pod first."));
                     }
                     ui.add_space(10.);
-                    caption(ui, a.hint());
+                    caption(ui, tr(a.hint()));
                 });
                 us.add_space(12.);
             }
@@ -67,19 +67,19 @@ impl App {
             .frame(Frame::popup(ui.style()).inner_margin(20))
             .show(ui.ctx(), |ui| {
                 ui.set_width((ui.ctx().content_rect().width() - 84.).clamp(246., 430.));
-                heading(ui, a.title());
-                ui.label("This leaves Command mode and can disconnect the Pod from this PC.");
+                heading(ui, tr(a.title()));
+                ui.label(tr("This leaves Command mode and can disconnect the Pod from this PC."));
                 ui.add_space(8.);
                 ui.label(match a {
                     Destination::Pairing => {
-                        "Connect the new device from its Bluetooth settings while the indicator flashes magenta. A solid magenta light confirms pairing."
+                        tr("Connect the new device from its Bluetooth settings while the indicator flashes magenta. A solid magenta light confirms pairing.")
                     }
-                    Destination::Audio => "Use the Pod with a linked speaker. Triple-press the Source button to return to Command mode.",
+                    Destination::Audio => tr("Use the Pod with a linked speaker. Triple-press the Source button to return to Command mode."),
                 });
                 ui.add_space(14.);
                 ui.horizontal_wrapped(|ui| {
                     send = primary(ui, a.action(), ready && (a == Destination::Pairing || speaker));
-                    close = command(ui, "Cancel").clicked();
+                    close = command(ui, tr("Cancel")).clicked();
                 });
             });
         if send || close || dialog.should_close() {

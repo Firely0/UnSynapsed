@@ -8,44 +8,45 @@ Use [Devices & Modules](guide.md#device-support) to choose a specific connection
 | Change one live setting | Click the control, release the slider or save the assignment. Wait for confirmation before editing again. |
 | Use a profile with the app closed | [Store a profile](guide.md#storing-profiles-on-the-device) on supported hardware. Confirm the destination slot and any new macro uploads. |
 | Use a desktop effect, software remap or mixer | Start the relevant session and keep UnSynapsed running. Closing a window to the tray can leave a session active. |
-| Compare saved and live values | Use the control’s **…** menu where available. **Load saved value** previews it. **Use device value** returns to the reading. **Save to profile** updates the local copy. |
+| Compare saved and live values | Open the control’s **…** menu or the card’s **?** menu for grouped controls. **Load saved value** previews it. **Use device value** returns to the reading. **Save to profile** updates the local copy. |
 
 ## Mouse scrolling
 
-On supported mice, open **Customize → Scroll Wheel**. Smart-Reel and Scroll
-Acceleration have separate switches. Where the hardware offers five speed
-steps, the slider shows LOW, MEDIUM and HIGH; the numeric badge still accepts
-1–5. The existing profile menus remain available for saved and live values.
-The HyperSpeed pairing card opens the existing receiver utility for supported
-wheel-equipped mice. Opening it does not scan or pair a device.
+Open **Customize > Scroll Wheel** on supported mice. Smart-Reel and Scroll
+Acceleration have separate switches. On five-step wheels you can enter 1–5
+in the number above the slider. Open the pairing utility to review compatible
+receivers. Scanning and pairing each require a separate action.
 
-## Mouse performance
+## Polling rates
 
-Use **Performance → Sensitivity** to edit the current DPI or supported stages.
-The per-control profile menu still compares saved and live settings. Polling
-rate choices follow the current USB or receiver connection. For the smart
-polling switcher, select a different full-screen rate, enable the switch and
-review the confirmation; the switch reflects the active session rather than
-an unconfirmed request. The software switcher is also available on any catalog connection with a
-registered, verified polling control offering at least two rates, even when
-its original software has no switcher. Keyboards and controllers use the
-same Polling Rate card (Customize or Performance, depending on the model).
-Profile-only fallback readings without a verified active rate do not arm a
-rule. The single confirmation includes the software compatibility notice
-only for software switching.
+Look for **Polling Rate** under **Performance** or **Customize**. Available
+rates depend on the device, connection and receiver firmware. The editor
+shows the configured rate. To measure reports reaching Windows, see
+[`--test-polling`](guide.md#diagnostics).
 
-Keep UnSynapsed running (the Windows tray is sufficient). The rule is
-session-only; choosing the full-screen rate saves that preference to the
-selected local profile, but does not automatically start switching. Desktop
-and full-screen rates remain editable while switching is active. Rapid rate
-clicks are combined for 300 ms before a verified live operation; only the
-last selection is sent. A changed connection or profile invalidates pending
-edits without discarding saved preferences. Software-based switching waits for two seconds of stable full-screen or
-desktop focus to avoid repeated writes and uses the normal verified rate
-change. Native switching keeps its original behavior, including the
-temporary high-speed selector where supported. Stop switching before disconnecting, switching
-profiles or exiting so the desktop rate can be restored. An unexpected
-disconnect, external edit or crash may prevent restoration.
+- **Desktop.** Choose a rate for regular use. UnSynapsed waits 300 ms after
+  the last click before applying a live edit. Changing devices or profiles
+  cancels a pending edit.
+- **Full-screen.** Pick a different rate, enable **Smart Polling Rate
+  Switcher** and review the confirmation. Selecting a rate alone saves a
+  preference. Switching requires a verified live rate and at least two
+  available speeds. Keep UnSynapsed running, including in the Windows tray.
+- **While switching.** You can edit either rate on the active profile. For
+  devices without a built-in Smart Polling option, UnSynapsed waits for
+  two seconds of stable focus before changing rates. Some devices store
+  ordinary polling changes. Supported high-speed overrides use a temporary
+  setting. Choosing the same rate for both pauses switching for the rest
+  of the session or until you pick two different rates.
+- **On profile changes.** An approved rule can switch to the rate for the
+  current foreground app as soon as the matching profile becomes active.
+  Previewing or importing a profile never starts a rule.
+- **On reconnect.** The confirmation tells you whether the rule is remembered
+  on this computer. A saved rule resumes only after checking the device and
+  profile. Session-only rules need to be enabled again.
+- **To stop.** Turn off the switch or use **Stop switching** under
+  **Devices & Modules**. Do this while the original profile is active so the
+  desktop rate can be restored. A disconnection, slot change or error can
+  leave the last rate on the device.
 
 ## Lighting and displays
 
@@ -109,5 +110,3 @@ Use **Stop mixer** before changing endpoints. If a route is rejected, check for 
 - **Displays.** Choose the intended panel, resolution and refresh rate. Check the new mode before selecting **Keep**. Choose **Revert** or allow the confirmation to expire if the mode is unusable. Check color profiles separately.
 
 See [device compatibility](catalog-audit.md) for transport limits and the [macro guide](guide.md#editing-and-recording-macros) for triggers, play modes and uploads.
-
-Existing Smart Polling devices retain their original switcher behavior. The expanded software-only support is opt-in and displays a compatibility notice; the foreground debounce applies only to the expanded support. Software switching uses the same verified polling control and connection-specific Hz limits as a manual rate change. For onboard profiles it checks the slot identity and receiver before and after a change without querying device mode. Native switching keeps its original mode checks.

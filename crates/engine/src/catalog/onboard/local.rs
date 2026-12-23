@@ -70,9 +70,21 @@ enum Trigger {
     Volume { up: bool, increment: bool },
     Stick(&'static str),
 }
+/// Keep the presentation separate from the compiled program. Only the
+/// program authorizes playback. A macro name can contain an arrow, a line
+/// break or the name of a built-in action in any language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Caption {
+    Assignment(Assignment),
+    Pad(crate::game_keys::pad::Destination),
+    Default(Option<u8>),
+    Bank(Vec<(u8, Caption)>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
-    pub label: String,
+    pub input: &'static str,
+    pub caption: Caption,
     trigger: Trigger,
     program: Program,
 }
@@ -93,7 +105,9 @@ fn compile(route: Route, a: &Assignment, macros: &[Sequence]) -> Result<Program>
         );
         return Ok(Program::Navigate(action));
     }
-    Program::compile(a, macros)
+    let program = Program::compile(a, macros)?;
+    program.check_trigger(route.pulse())?;
+    Ok(program)
 }
 
 pub fn validate(route: Route, a: &Assignment, macros: &[Sequence]) -> Result<()> {
@@ -116,8 +130,12 @@ fn profile_rules(
     };
     let (mut rules, mut warnings) = rules_for(p, set, &set.selected, &lib.macros, eight, auto);
     rules.retain(|r| {
-        if matches!(r.program, Program::Navigate(_)) {
-            warnings.push(format!("{} · Choose a local keymap bank first.", r.label));
+        if let Program::Navigate(action) = r.program {
+            warnings.push(format!(
+                "{} → {} · Choose a local keymap bank first.",
+                r.input,
+                action.label()
+            ));
             false
         } else {
             true
@@ -187,12 +205,8 @@ fn rules_for(
                 && m.validate(p.model).is_ok()
             {
                 push(Rule {
-                    label: format!(
-                        "{} → {} · {}",
-                        b.label,
-                        m.target.port().title(),
-                        m.target.name()
-                    ),
+                    input: &b.label,
+                    caption: Caption::Pad(m.target),
                     trigger,
                     program: Program::Direct(player::Key::Pad(m.target)),
                 });
@@ -208,7 +222,8 @@ fn rules_for(
             }
             match compile(route, a, macros) {
                 Ok(program) => push(Rule {
-                    label: format!("{} → {}", b.label, a.label()),
+                    input: &b.label,
+                    caption: Caption::Assignment(a.clone()),
                     trigger,
                     program,
                 }),
@@ -254,7 +269,8 @@ fn selected_rules(
             if let Some(key) = stick::navigation(&b.id) {
                 defaults |= 1u32.checked_shl(rules.len() as u32).unwrap_or_default();
                 rules.push(Rule {
-                    label: format!("{} → {} · Default", b.label, crate::bindings::key_name(key)),
+                    input: &b.label,
+                    caption: Caption::Default(Some(key)),
                     trigger: Trigger::Stick(&b.id),
                     program: Program::Chord(vec![key]),
                 });
@@ -279,7 +295,8 @@ fn selected_rules(
             if let Some((_, usage)) = g.media() {
                 defaults |= 1 << rules.len();
                 rules.push(Rule {
-                    label: format!("{} · Default", b.label),
+                    input: &b.label,
+                    caption: Caption::Default(None),
                     trigger: Trigger::Pod(g),
                     program: Program::Direct(player::Key::Media(usage)),
                 });

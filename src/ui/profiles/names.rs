@@ -12,9 +12,9 @@ pub(in crate::ui) enum Action {
 impl Action {
     fn label(self) -> &'static str {
         match self {
-            Self::New => "New",
-            Self::Duplicate => "Duplicate",
-            Self::Rename => "Rename",
+            Self::New => tr("New"),
+            Self::Duplicate => tr("Duplicate"),
+            Self::Rename => tr("Rename"),
         }
     }
 }
@@ -142,7 +142,7 @@ impl Group {
 impl Dialog {
     fn new(group: Group, old: &str, op: Action, lib: &Library) -> Self {
         let base = if op == Action::New {
-            "New profile"
+            tr("New profile")
         } else {
             old
         };
@@ -204,7 +204,11 @@ impl App {
         let mut close = false;
         let response = Modal::new(Id::new("local-profile-name")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 414.));
-            heading(ui, &format!("{} profile", d.op.label()));
+            heading(ui, match d.op {
+                Action::New => tr("New profile"),
+                Action::Duplicate => tr("Duplicate profile"),
+                Action::Rename => tr("Rename profile"),
+            });
             let edit = ui.add(TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY));
             if std::mem::take(&mut d.focus) {
                 edit.request_focus();
@@ -212,18 +216,18 @@ impl App {
             caption(
                 ui,
                 match d.op {
-                    Action::Rename => "Changes the local name. Linked slots and macros stay connected.",
+                    Action::Rename => tr("Changes the local name. Linked slots and macros stay connected."),
                     Action::Duplicate => {
-                        "Copies the settings and assignments locally. Both profiles use the same macro library."
+                        tr("Copies the settings and assignments locally. Both profiles use the same macro library.")
                     }
-                    Action::New => "Creates a local profile. Use Onboard profiles to store it on the device.",
+                    Action::New => tr("Creates a local profile. Use Onboard profiles to store it on the device."),
                 },
             );
             if !d.error.is_empty() {
-                ui.colored_label(Color32::LIGHT_RED, &d.error);
+                ui.colored_label(Color32::LIGHT_RED, notice(&d.error));
             }
             ui.horizontal_wrapped(|ui| {
-                close = command(ui, "Cancel").clicked();
+                close = command(ui, tr("Cancel")).clicked();
                 submit = self.pending.is_none()
                     && (primary(ui, d.op.label(), !d.name.trim().is_empty())
                         || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))));

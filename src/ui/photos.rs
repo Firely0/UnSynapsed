@@ -1,6 +1,8 @@
 //! Bundled photos and button outlines. Borrow compressed images directly from
 //! the executable, decoding only visible entries into a bounded texture cache.
+mod archive;
 use super::*;
+use archive::{Index, index};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Cursor,
@@ -14,17 +16,14 @@ pub(super) fn fit(bounds: Rect, native: Vec2) -> Rect {
     Rect::from_center_size(bounds.center(), size)
 }
 
-type Index<'a> = BTreeMap<u16, &'a [u8]>;
 type Hotspots = BTreeMap<u16, BTreeMap<String, Vec<[f32; 2]>>>;
-const MAX_IMAGE: usize = 2 * 1024 * 1024;
-const MAX_ENTRIES: usize = 1024;
-static SURFACES: &[u8] = include_bytes!("../../assets/devices/surfaces.art");
+static SURFACES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/surfaces.art"));
 
-static PRODUCTS: &[u8] = include_bytes!("../../assets/devices/products.art");
-static BOARDS: &[u8] = include_bytes!("../../assets/devices/boards.art");
-static TOP: &[u8] = include_bytes!("../../assets/devices/top.art");
-static GUIDES: &[u8] = include_bytes!("../../assets/devices/guides.art");
-static SIDES: &[u8] = include_bytes!("../../assets/devices/sides.art");
+static PRODUCTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/products.art"));
+static BOARDS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/boards.art"));
+static TOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/top.art"));
+static GUIDES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guides.art"));
+static SIDES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sides.art"));
 static PADDLES: LazyLock<Hotspots> = LazyLock::new(|| {
     serde_json::from_slice(include_bytes!("../../assets/devices/paddles.json"))
         .expect("embedded paddle contours")
@@ -37,25 +36,6 @@ static OUTLINES: LazyLock<Hotspots> = LazyLock::new(|| {
     }
     serde_json::from_slice(json).unwrap_or_default()
 });
-
-fn index(bytes: &[u8]) -> Option<Index<'_>> {
-    let mut rest = bytes.strip_prefix(b"ORART001")?;
-    let mut entries = Index::new();
-    while !rest.is_empty() {
-        let (h, data) = rest.split_at_checked(6)?;
-        let id = u16::from_le_bytes([h[0], h[1]]);
-        let n = u32::from_le_bytes(h[2..].try_into().ok()?) as usize;
-        if entries.len() >= MAX_ENTRIES || !(1..=MAX_IMAGE).contains(&n) {
-            return None;
-        }
-        let (image, tail) = data.split_at_checked(n)?;
-        if entries.insert(id, image).is_some() {
-            return None;
-        }
-        rest = tail;
-    }
-    Some(entries)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Encoding {
@@ -74,12 +54,7 @@ impl Photos {
         Self::png(GUIDES)
     }
     pub fn products() -> Self {
-        let mut photos = Self::png(PRODUCTS);
-        // Both Mouse Dock generations use the original Mouse Dock Pro artwork.
-        if let Some(&dock) = photos.entries.get(&crate::pairing::DOCK_PRO) {
-            photos.entries.insert(crate::model::DOCK, dock);
-        }
-        photos
+        Self::png(PRODUCTS)
     }
     fn png(bytes: &'static [u8]) -> Self {
         Self {
@@ -236,6 +211,17 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn each_dock_uses_its_own_product_art() {
+        let photos = Photos::products();
+        let original = index(PRODUCTS).unwrap();
+        let ids = [crate::pairing::DOCK_PRO, crate::model::DOCK];
+        assert_ne!(original[&ids[0]].as_ptr(), original[&ids[1]].as_ptr());
+        for id in ids {
+            assert_eq!(photos.entries[&id].as_ptr(), original[&id].as_ptr());
+        }
+    }
+
+    #[test]
     fn hardware_shortcut_diagrams_fit_the_offline_photo_cache() {
         let ctx = Context::default();
         let photos = Photos::guides();
@@ -268,6 +254,20 @@ mod tests {
         pack.extend_from_within(8..);
         assert!(index(&pack).is_none());
         pack[10..14].fill(255);
+        assert!(index(&pack).is_none());
+    }
+
+    #[test]
+    fn embedded_references_reuse_bytes_and_reject_invalid_ids() {
+        let mut pack = b"ORART002\x34\x12\x02\0\0\0ab\x42\0\0\0\0\0\x34\x12".to_vec();
+        let entries = index(&pack).unwrap();
+        assert!(std::ptr::eq(entries[&0x1234], entries[&0x42]));
+        pack[7] = b'1';
+        assert!(index(&pack).is_none());
+        pack[7] = b'2';
+        pack.pop();
+        assert!(index(&pack).is_none());
+        pack.push(0x99);
         assert!(index(&pack).is_none());
     }
 

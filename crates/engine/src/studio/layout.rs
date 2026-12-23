@@ -135,7 +135,11 @@ impl Layout {
 type Maps = BTreeMap<(u16, u8), Arc<Layout>>;
 static TABLE: LazyLock<Maps> = LazyLock::new(|| {
     let mut result = Maps::new();
-    for row in include_str!("../../../../devices/leds.tsv")
+    let bytes = snap::raw::Decoder::new()
+        .decompress_vec(include_bytes!(concat!(env!("OUT_DIR"), "/leds.tsv.snap")))
+        .expect("Invalid compressed LED table");
+    for row in std::str::from_utf8(&bytes)
+        .expect("Invalid LED table")
         .lines()
         .filter(|s| !s.is_empty() && !s.starts_with('#'))
     {

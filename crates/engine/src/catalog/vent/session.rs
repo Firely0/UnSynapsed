@@ -38,7 +38,7 @@ impl Request {
         }
         if expected
             .values()
-            .any(|v| matches!(v, Reading::PadUnknown(_)))
+            .any(|v| matches!(v, Reading::PadUnknown(_) | Reading::PadTargets { .. }))
         {
             lines.push("The pad did not report its previous fan setting. It cannot be restored if this change fails.".into());
         }

@@ -7,9 +7,9 @@ use std::time::Instant;
 
 pub(super) fn label(action: backlight::Action) -> &'static str {
     match action {
-        backlight::Action::Up => "Global brightness up",
-        backlight::Action::Down => "Global brightness down",
-        backlight::Action::Toggle => "Toggle global brightness",
+        backlight::Action::Up => tr("Global brightness up"),
+        backlight::Action::Down => tr("Global brightness down"),
+        backlight::Action::Toggle => tr("Toggle global brightness"),
     }
 }
 

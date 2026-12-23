@@ -146,15 +146,18 @@ fn chord(steps: &mut Vec<Step>, i: usize, key: u8, held: &[u8]) -> Result<usize>
 fn media_choice(ui: &mut Ui, selected: &Step) -> Option<Step> {
     let mut result = None;
     for &(v, name) in MEDIA {
-        if ui.selectable_label(*selected == Media(v), name).clicked() {
+        if ui
+            .selectable_label(*selected == Media(v), tr(name))
+            .clicked()
+        {
             result = Some(Media(v));
         }
     }
     ui.separator();
-    overline(ui, "UNSYNAPSED PLAYBACK");
+    overline(ui, tr("UNSYNAPSED PLAYBACK"));
     for a in crate::catalog::levels::MicAction::ALL {
         if ui
-            .selectable_label(*selected == Audio(a), a.name())
+            .selectable_label(*selected == Audio(a), tr(a.name()))
             .clicked()
         {
             result = Some(Audio(a));
@@ -323,7 +326,7 @@ impl App {
         let linkable = crate::model::reuse::linkable(&self.library.macros);
         let mut picked = None;
         if self.library.macros.is_empty() {
-            caption(ui, "Save a macro to insert its events here.");
+            caption(ui, tr("Save a macro to insert its events here."));
         }
         ScrollArea::vertical().max_height(320.).show(ui, |ui| {
             let mut names = self.library.macros.iter().collect::<Vec<_>>();
@@ -339,7 +342,7 @@ impl App {
                     Button::selectable(false, &m.name).min_size(vec2(210., 26.)),
                 );
                 if let Some(reason) = reason {
-                    response.on_disabled_hover_text(reason);
+                    response.on_disabled_hover_text(tr(reason));
                 } else if response.clicked() {
                     picked = Some(Macro(m.name.clone()));
                 }
@@ -408,15 +411,26 @@ impl App {
                         let launch = matches!(original, Launch { .. });
                         if launch {
                             ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.editor.launch_web, false, "Program");
-                                ui.selectable_value(&mut self.editor.launch_web, true, "Website");
+                                ui.selectable_value(
+                                    &mut self.editor.launch_web,
+                                    false,
+                                    tr("Program"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.editor.launch_web,
+                                    true,
+                                    tr("Website"),
+                                );
                             });
                             ui.add(
                                 TextEdit::singleline(&mut self.editor.input)
-                                    .hint_text("Program or Website")
+                                    .hint_text(tr("Program or Website"))
                                     .desired_width(240.),
                             );
-                            caption(ui, "Saved as data. Macro playback won’t open this target.");
+                            caption(
+                                ui,
+                                tr("Saved as data. Macro playback won’t open this target."),
+                            );
                         } else {
                             characters::field(
                                 ui,
@@ -426,7 +440,7 @@ impl App {
                             );
                         }
                         ui.horizontal(|ui| {
-                            if command(ui, "Cancel").clicked() {
+                            if command(ui, tr("Cancel")).clicked() {
                                 ui.close();
                             }
                             let v = &self.editor.input;
@@ -435,7 +449,7 @@ impl App {
                             } else {
                                 v.encode_utf16().count() <= 250
                             };
-                            if primary(ui, "Save", valid && !v.contains('\0')) {
+                            if primary(ui, tr("Save"), valid && !v.contains('\0')) {
                                 out = Some(if launch {
                                     Launch {
                                         website: self.editor.launch_web,
@@ -590,7 +604,7 @@ impl App {
                         &sub,
                         field.left_center() + vec2(6., 0.),
                         Align2::LEFT_CENTER,
-                        "Press a shortcut",
+                        tr("Press a shortcut"),
                         14.,
                         INK,
                     );
@@ -626,15 +640,15 @@ impl App {
             overline(
                 ui,
                 if is_loop {
-                    "LOOP SETTINGS"
+                    tr("LOOP SETTINGS")
                 } else if single.is_some() {
-                    "PROPERTIES"
+                    tr("PROPERTIES")
                 } else {
-                    "SELECTION"
+                    tr("SELECTION")
                 },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if small(ui, "Close").clicked() {
+                if small(ui, tr("Close")).clicked() {
                     self.editor.clear_selection();
                 }
             });
@@ -652,7 +666,7 @@ impl App {
                     if let Some(r) = pairs.block(i)
                         && let LoopStart(mut n) = self.seq.steps[r.start]
                     {
-                        ui.label("Repeat count");
+                        ui.label(tr("Repeat count"));
                         let old = n;
                         ui.horizontal(|ui| {
                             if ui
@@ -680,15 +694,17 @@ impl App {
                         }
                         caption(
                             ui,
-                            format!("{} enclosed rows · {n} total passes", r.len() - 2),
+                            trf!("{0} enclosed rows · {1} total passes", r.len() - 2, n),
                         );
                         if r.len() == 2 {
                             caption(
                                 ui,
-                                "Click Start Loop, then add an event, or drag one between the markers.",
+                                tr(
+                                    "Click Start Loop, then add an event, or drag one between the markers.",
+                                ),
                             );
                         }
-                        if command(ui, "Remove loop").clicked() {
+                        if command(ui, tr("Remove loop")).clicked() {
                             self.editor
                                 .row_action(&mut self.seq.steps, RowAction::Delete);
                             return;
@@ -696,20 +712,20 @@ impl App {
                     }
                 }
                 Up(k) | Down(k) => {
-                    ui.label("Keyboard Function");
+                    ui.label(tr("Keyboard Function"));
                     let mut key = k as u16;
                     key_menu(ui, &mut key);
                     if key != k as u16 {
                         edit = Some(Down(key as u8));
                     }
-                    if command(ui, "Capture key").clicked() {
+                    if command(ui, tr("Capture key")).clicked() {
                         self.begin_edit(i);
                     }
                     if pairs.other[i].is_some() {
-                        caption(ui, "Changes both the press and the release.");
+                        caption(ui, tr("Changes both the press and the release."));
                         if k != 0 {
                             let mut extra = None;
-                            ui.menu_button("Hold with…", |ui| {
+                            ui.menu_button(tr("Hold with…"), |ui| {
                                 ScrollArea::vertical().max_height(240.).show(ui, |ui| {
                                     for code in (224..=231)
                                         .chain(4..=115)
@@ -731,17 +747,17 @@ impl App {
                 }
                 Buttons(_) | DoubleClick(_) | UnassignedMouse(_) | MouseEdge(..) | Wheel(_)
                 | HorizontalWheel(_) => {
-                    ui.label("Mouse Function");
+                    ui.label(tr("Mouse Function"));
                     if let MouseEdge(bit, pressed) = step {
                         caption(
                             ui,
                             if pressed {
-                                "Missing release. Restore the pair or delete this row."
+                                tr("Missing release. Restore the pair or delete this row.")
                             } else {
-                                "Missing press. Restore the pair or delete this row."
+                                tr("Missing press. Restore the pair or delete this row.")
                             },
                         );
-                        if command(ui, "Restore pair").clicked() {
+                        if command(ui, tr("Restore pair")).clicked() {
                             edit = Some(Buttons(bit));
                         }
                     }
@@ -751,14 +767,14 @@ impl App {
                         let mut m = mask;
                         for (n, label) in BUTTON_NAMES.into_iter().enumerate() {
                             let mut selected = m & (1 << n) != 0;
-                            if ui.checkbox(&mut selected, label).changed() {
+                            if ui.checkbox(&mut selected, tr(label)).changed() {
                                 m ^= 1 << n;
                             }
                         }
                         if mask != m {
                             self.seq.steps[i] = Buttons(m);
                         }
-                        caption(ui, "This row stores the full set of held buttons.");
+                        caption(ui, tr("This row stores the full set of held buttons."));
                     } else {
                         let name = match step {
                             Buttons(_) | MouseEdge(..) => mouse_delta(&self.seq.steps, i)
@@ -771,11 +787,11 @@ impl App {
                             _ => "Select an action",
                         };
                         ComboBox::from_id_salt("mouse-action")
-                            .selected_text(name)
+                            .selected_text(tr(name))
                             .width(218.)
                             .show_ui(ui, |ui| {
                                 for (label, value) in mouse_options() {
-                                    if ui.selectable_label(name == label, label).clicked() {
+                                    if ui.selectable_label(name == label, tr(label)).clicked() {
                                         edit = Some(value);
                                     }
                                 }
@@ -784,7 +800,7 @@ impl App {
                 }
                 Delay(n) => {
                     let mut v = n as f64 / 1000.;
-                    ui.label("Delay");
+                    ui.label(tr("Delay"));
                     if ui
                         .add(
                             DragValue::new(&mut v)
@@ -797,12 +813,12 @@ impl App {
                     {
                         edit = Some(Delay((v * 1000.).round() as u32));
                     }
-                    if small(ui, "Randomized delay").clicked() {
+                    if small(ui, tr("Randomized delay")).clicked() {
                         edit = Some(RandomDelay(n.min(5000), n.min(5000)));
                     }
                 }
                 RandomDelay(mut lo, mut hi) => {
-                    ui.label("Randomized delay");
+                    ui.label(tr("Randomized delay"));
                     ui.horizontal(|ui| {
                         let mut changed = false;
                         for value in [&mut lo, &mut hi] {
@@ -814,25 +830,27 @@ impl App {
                             edit = Some(RandomDelay(lo.min(hi), hi.max(lo)));
                         }
                     });
-                    if command(ui, "Use fixed midpoint").clicked() {
+                    if command(ui, tr("Use fixed midpoint")).clicked() {
                         edit = Some(Delay(lo.midpoint(hi)));
                     }
                 }
                 Part(ref phase) => {
-                    ui.label(step.label());
+                    ui.label(notice(step.label()));
                     caption(
                         ui,
                         if *phase == MacroPart::Sequence {
-                            "One command per press. Each step ends at the next marker."
+                            tr("One command per press. Each step ends at the next marker.")
                         } else {
-                            "Press runs once. Hold repeats while pressed. Release runs when the button is released."
+                            tr(
+                                "Press runs once. Hold repeats while pressed. Release runs when the button is released.",
+                            )
                         },
                     );
                 }
                 Path(path) => {
                     edit = motion::properties(ui, &path);
                     if !matches!(parts::layout(&self.seq.steps), Ok(MacroLayout::Sequence))
-                        && small(ui, "Edit individual positions").clicked()
+                        && small(ui, tr("Edit individual positions")).clicked()
                     {
                         let n = path.events().count();
                         if self.seq.steps.len() - 1 + n <= 100_000 {
@@ -844,7 +862,7 @@ impl App {
                     }
                 }
                 Offset(mut x, mut y) => {
-                    ui.label("Start point (mouse cursor)");
+                    ui.label(tr("Start point (mouse cursor)"));
                     ui.horizontal_wrapped(|ui| {
                         let a = ui.add(DragValue::new(&mut x).prefix("X ")).changed();
                         let b = ui.add(DragValue::new(&mut y).prefix("Y ")).changed();
@@ -854,18 +872,18 @@ impl App {
                     });
                     caption(
                         ui,
-                        "Offset from the starting cursor in pixels. Requires local playback.",
+                        tr("Offset from the starting cursor in pixels. Requires local playback."),
                     );
-                    if command(ui, "Use absolute position").clicked() {
+                    if command(ui, tr("Use absolute position")).clicked() {
                         edit = Some(Cursor(0, 0));
                     }
                 }
                 Cursor(mut x, mut y) | Foreground(mut x, mut y) => {
                     let relative = matches!(step, Foreground(..));
                     ui.label(if relative {
-                        "Foreground position"
+                        tr("Foreground position")
                     } else {
-                        "Cursor position"
+                        tr("Cursor position")
                     });
                     ui.horizontal(|ui| {
                         let a = ui.add(DragValue::new(&mut x).prefix("X ")).changed();
@@ -881,17 +899,19 @@ impl App {
                     caption(
                         ui,
                         if relative {
-                            "Position within the active window from 0 to 65,535. Requires local playback."
+                            tr(
+                                "Position within the active window from 0 to 65,535. Requires local playback.",
+                            )
                         } else {
-                            "Absolute coordinates from 0 to 65,535."
+                            tr("Absolute coordinates from 0 to 65,535.")
                         },
                     );
                     if command(
                         ui,
                         if relative {
-                            "Use absolute position"
+                            tr("Use absolute position")
                         } else {
-                            "Use foreground position"
+                            tr("Use foreground position")
                         },
                     )
                     .clicked()
@@ -902,23 +922,23 @@ impl App {
                             Foreground(x, y)
                         });
                     }
-                    if command(ui, "Use start point").clicked() {
+                    if command(ui, tr("Use start point")).clicked() {
                         edit = Some(Offset(0, 0));
                     }
                 }
                 Switch(action) => {
                     let title = if action.lighting() {
-                        "SWITCH LIGHTING"
+                        tr("SWITCH LIGHTING")
                     } else {
-                        "SWITCH DEVICE PROFILE"
+                        tr("SWITCH DEVICE PROFILE")
                     };
                     overline(ui, title);
-                    caption(ui, "Runs locally while UnSynapsed is open.");
+                    caption(ui, tr("Runs locally while UnSynapsed is open."));
                     edit = self.macro_target(ui, &action);
                 }
                 Media(_) | Audio(_) => {
                     let selected = &self.seq.steps[pairs.other[i].map_or(i, |j| j.min(i))];
-                    let text = selected.label();
+                    let text = notice(selected.label());
                     ComboBox::from_id_salt("media")
                         .width(ui.available_width().min(242.))
                         .truncate()
@@ -931,16 +951,18 @@ impl App {
                     if matches!(selected, Audio(_)) {
                         caption(
                             ui,
-                            "Changes system sound during local playback. Toggle mute can unmute your microphone.",
+                            tr(
+                                "Changes system sound during local playback. Toggle mute can unmute your microphone.",
+                            ),
                         );
                     }
                 }
                 Text(_) | Launch { .. } | RunCommand(_) | Macro(_) | LegacyMacro(_) => {
                     let name = match step {
-                        Text(_) => "Edit text",
-                        Macro(_) | LegacyMacro(_) => "Select a Macro",
-                        RunCommand(_) => "Edit command",
-                        _ => "Program or Website",
+                        Text(_) => tr("Edit text"),
+                        Macro(_) | LegacyMacro(_) => tr("Select a Macro"),
+                        RunCommand(_) => tr("Edit command"),
+                        _ => tr("Program or Website"),
                     };
                     if command(ui, name).clicked() {
                         self.begin_edit(i);
@@ -948,25 +970,34 @@ impl App {
                     match step {
                         Launch { .. } | RunCommand(_) => caption(
                             ui,
-                            "Local draft only. This action cannot run or be written to the mouse.",
+                            tr(
+                                "Local draft only. This action cannot run or be written to the mouse.",
+                            ),
                         ),
                         LegacyMacro(_) => caption(
                             ui,
-                            "This old reference is inactive. Select a saved macro to confirm its target.",
+                            tr(
+                                "This old reference is inactive. Select a saved macro to confirm its target.",
+                            ),
                         ),
                         Macro(ref name) => {
                             caption(
                                 ui,
-                                "Linked macros follow the saved actions. An inserted copy can be edited separately.",
+                                tr(
+                                    "Linked macros follow the saved actions. An inserted copy can be edited separately.",
+                                ),
                             );
-                            if !name.is_empty() && command(ui, "Insert copy instead").clicked() {
+                            if !name.is_empty() && command(ui, tr("Insert copy instead")).clicked()
+                            {
                                 self.insert_macro_copy(i, name);
                                 return;
                             }
                         }
                         _ => caption(
                             ui,
-                            "Onboard text uses a US keyboard layout. For Unicode, choose Play in UnSynapsed.",
+                            tr(
+                                "Onboard text uses a US keyboard layout. For Unicode, choose Play in UnSynapsed.",
+                            ),
                         ),
                     }
                 }
@@ -977,9 +1008,14 @@ impl App {
             ui.add_space(10.);
             ui.separator();
         }
+        // The enclosing properties panel records one undo item for the
+        // entire edit, including insertion of the phase boundaries.
+        if self.hold_action(ui).is_some() {
+            return;
+        }
         if !is_loop
             && self.editor.selection(count).is_some()
-            && command(ui, "Wrap in loop").clicked()
+            && command(ui, tr("Wrap in loop")).clicked()
         {
             self.wrap_selection();
             return;

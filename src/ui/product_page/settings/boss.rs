@@ -21,7 +21,7 @@ impl App {
             [_] => "Hypershift + Mouse button 5",
             _ => "Hypershift + Mouse buttons 4 and 5",
         };
-        caption(ui, message);
+        caption(ui, notice(message));
         let editing = self.assignment_pending() || self.product.assigning();
         let online = p.pid == boss::MODEL
             && !self.catalog_preview(p.pid)
@@ -39,11 +39,11 @@ impl App {
         if !online && !keys.is_empty() {
             caption(
                 ui,
-                "Editing this profile locally. Store it on the mouse to use these shortcuts.",
+                tr("Editing this profile locally. Store it on the mouse to use these shortcuts."),
             );
         }
         if editing {
-            caption(ui, "Finish the open assignment to edit Boss Key.");
+            caption(ui, tr("Finish the open assignment to edit Boss Key."));
         }
         let draft = ui.id().with(("boss-url", p.pid, &set.selected));
         let mut url = ui.data_mut(|d| d.remove_temp::<String>(draft));
@@ -64,7 +64,7 @@ impl App {
                             } else {
                                 a == selected
                             },
-                            a.label(),
+                            tr(a.label()),
                         )
                         .clicked()
                     {
@@ -86,11 +86,11 @@ impl App {
                             );
                             let valid = Launch::approve(input.trim(), true).ok();
                             ui.horizontal_wrapped(|ui| {
-                                if primary(ui, "Save", valid.is_some()) {
+                                if primary(ui, tr("Save"), valid.is_some()) {
                                     site = valid;
                                     picked = Some(a);
                                 }
-                                if command(ui, "Cancel").clicked() {
+                                if command(ui, tr("Cancel")).clicked() {
                                     url = None;
                                 }
                             });
@@ -98,13 +98,13 @@ impl App {
                             if let Some(ref address) = previous {
                                 ui.label(address);
                             } else {
-                                caption(ui, "Choose a website to enable this action.");
+                                caption(ui, tr("Choose a website to enable this action."));
                             }
-                            if ui.link("Edit website").clicked() {
+                            if ui.link(tr("Edit website")).clicked() {
                                 url = Some(previous.clone().unwrap_or_default());
                             }
                         }
-                        caption(ui, "Opens in your browser while UnSynapsed is running.");
+                        caption(ui, tr("Opens in your browser while UnSynapsed is running."));
                     }
                 }
             },

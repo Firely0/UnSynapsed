@@ -547,7 +547,7 @@ impl App {
                 .values()
                 .any(|g| g.local_approval.is_some()))
             && ui
-                .checkbox(&mut paused, "Pause local profile switching")
+                .checkbox(&mut paused, tr("Pause local profile switching"))
                 .changed()
             && self.pause_linked_inputs(paused)
         {
@@ -569,17 +569,21 @@ impl App {
                             "{} · {} · {} · {}",
                             title,
                             s.profile,
-                            if saved { "Automatic" } else { "This session" },
-                            if paused {
-                                "Paused"
-                            } else if s.active() {
-                                "On"
+                            if saved {
+                                tr("Automatic")
                             } else {
-                                "Waiting for focus"
+                                tr("This session")
+                            },
+                            if paused {
+                                tr("Paused")
+                            } else if s.active() {
+                                tr("On")
+                            } else {
+                                tr("Waiting for focus")
                             }
                         ),
                     );
-                    if command(ui, if saved { "Disable" } else { "Stop" }).clicked() {
+                    if command(ui, if saved { tr("Disable") } else { tr("Stop") }).clicked() {
                         drop = Some(s.game.clone());
                     }
                 });
@@ -624,15 +628,15 @@ impl App {
             self.read_assignments();
         }
         let mut occupied = BTreeSet::new();
-        CollapsingHeader::new(format!("Local input profiles  ·  {}", waiting.len()))
+        CollapsingHeader::new(trf!("Local input profiles  ·  {0}", waiting.len()))
             .id_salt("review-inputs")
             .default_open(true)
             .show(ui, |ui| {
                 caption(
                     ui,
-                    "Mappings follow the focused program, including while UnSynapsed runs in the tray. Changed mappings and macros need a new review.",
+                    tr("Mappings follow the focused program, including while UnSynapsed runs in the tray. Changed mappings and macros need a new review."),
                 );
-                ui.checkbox(&mut self.game_keys.session_only, "This session only");
+                ui.checkbox(&mut self.game_keys.session_only, tr("This session only"));
                 let remember = !self.game_keys.session_only;
                 let mut ready = Vec::new();
                 let mut enable_one = None;
@@ -654,8 +658,8 @@ impl App {
                         let (pid, c) = match self.linked_plan(&game) {
                             Ok(v) => v,
                             Err(e) => {
-                                caption(ui, e.to_string());
-                                if game.local_approval.is_some() && small(ui, "Disable automatic switching").clicked() {
+                                caption(ui, notice(e.to_string()));
+                                if game.local_approval.is_some() && small(ui, tr("Disable automatic switching")).clicked() {
                                     self.disable_input_link(&id);
                                 }
                                 return;
@@ -666,61 +670,57 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 if current {
                                     if self.linked_inputs_paused() {
-                                        ui.colored_label(SOFT, "Automatic · Paused");
+                                        ui.colored_label(SOFT, tr("Automatic · Paused"));
                                     } else {
-                                        ui.colored_label(GREEN, "Automatic · Waiting for focus");
+                                        ui.colored_label(GREEN, tr("Automatic · Waiting for focus"));
                                     }
                                 } else {
-                                    ui.label("Mappings changed. Review before enabling again.");
+                                    ui.label(tr("Mappings changed. Review before enabling again."));
                                 }
-                                if small(ui, "Disable").clicked() {
+                                if small(ui, tr("Disable")).clicked() {
                                     self.disable_input_link(&id);
                                 }
                             });
                             if current { return; }
                         }
                         if c.needs_filter() {
-                            caption(ui, c.warning(game.mouse.is_some()));
+                            caption(ui, notice(c.warning(game.mouse.is_some())));
                             if c.legacy_macros().is_some() {
-                                caption(ui, LEGACY_MACRO_HINT);
+                                caption(ui, tr(LEGACY_MACRO_HINT));
                             }
                             if game.mouse.is_some() {
-                                caption(ui, "Use standard device outputs. A button that already runs an onboard macro may have no separate key to intercept.");
+                                caption(ui, tr("Use standard device outputs. A button that already runs an onboard macro may have no separate key to intercept."));
                             }
-                            caption(ui, "Games using raw input may ignore these mappings.");
+                            caption(ui, tr("Games using raw input may ignore these mappings."));
                         }
                         if let Some(buttons) = &c.live_buttons {
-                            ui.label(format!("Temporary side buttons   {}", buttons.key_count()));
-                            caption(ui, "These buttons change directly on the mouse while this program has focus. UnSynapsed restores them when you switch away.");
+                            ui.label(trf!("Temporary side buttons   {0}", buttons.key_count()));
+                            caption(ui, tr("These buttons change directly on the mouse while this program has focus. UnSynapsed restores them when you switch away."));
                         }
                         if let Some((_, [x,y])) = c.live_dpi {
-                            ui.label(format!("Temporary DPI   {x} × {y}"));
+                            ui.label(trf!("Temporary DPI   {0} × {1}", x, y));
                         }
                         for desc in c.assigned() {
-                            ui.label(desc);
+                            ui.label(labels::assignment(desc));
                         }
                         for pair in &c.pairs {
-                            ui.label(format!(
-                                "Snap Tap   {} + {}",
-                                crate::bindings::key_name(pair[0]),
-                                crate::bindings::key_name(pair[1])
-                            ));
+                            ui.label(trf!("Snap Tap   {0} + {1}", crate::bindings::key_name(pair[0]), crate::bindings::key_name(pair[1])));
                         }
                         #[cfg(windows)]
                         if let Some(desc) = c.blocked_labels() {
-                            ui.label(format!("Disabled    {desc}"));
+                            ui.label(trf!("Disabled    {0}", desc));
                         }
                         for (model, skip) in c.skipped_by_device() {
-                            caption(ui, format!("Skipped    {} · {skip}", device_name(model)));
+                            caption(ui, trf!("Skipped    {0} · {1}", device_name(model), labels::skipped(skip)));
                         }
-                        if command(ui, if remember { "Enable automatically" } else { "Enable for this session" }).clicked() {
+                        if command(ui, if remember { tr("Enable automatically") } else { tr("Enable for this session") }).clicked() {
                             enable_one = Some(ready.len());
                         }
                         ready.push((pid, profile_names(&game), id.clone(), path, c));
                     });
                 }
-                let mode = if remember { "automatically" } else { "for this session" };
-                let all = ready.len() > 1 && command(ui, format!("Enable all {} available links {mode}", ready.len())).clicked();
+                let mode = if remember { tr("automatically") } else { tr("for this session") };
+                let all = ready.len() > 1 && command(ui, trf!("Enable all {0} available links {1}", ready.len(), mode)).clicked();
                 let mut sessions = Vec::new();
                 for (i, (pid, name, id, path, c)) in ready.into_iter().enumerate() {
                     if all || enable_one == Some(i) {

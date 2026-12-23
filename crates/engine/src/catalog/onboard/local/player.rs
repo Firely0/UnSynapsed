@@ -1,6 +1,7 @@
 //! Cooperative playback of selected, validated controls. Never run a
 //! command, open a file, or start another program from a profile.
 pub mod desktop;
+mod hold;
 #[cfg(test)]
 mod tests;
 use super::{Result, Rule, ensure, output};
@@ -132,6 +133,17 @@ impl Program {
             }
             _ => bail!("Choose an action supported by local playback"),
         }
+    }
+    /// A phased macro uses the ordinary play-once binding. Check the
+    /// compiled rows too, otherwise a wheel pulse can be assigned a hold.
+    pub(super) fn check_trigger(&self, pulse: bool) -> Result<()> {
+        if pulse && let Self::Macro(_, _, steps) = self {
+            ensure!(
+                !matches!(steps.first(), Some(Step::Part(MacroPart::Press))),
+                "Choose a control that can be held for a phased macro."
+            );
+        }
+        Ok(())
     }
     fn absolute(&self) -> bool {
         matches!(self, Self::Macro(_, _, steps) if steps.iter().any(|s|matches!(s, Step::Cursor(..)|Step::Offset(..)|Step::Foreground(..))))
@@ -408,7 +420,30 @@ impl<S: Sink> Player<S> {
     fn start_part(&mut self, i: usize, steps: &[Step], first: MacroPart, down: bool) -> Result<()> {
         if !down {
             self.voices[i].physical = false;
-            if self.voices[i].phase == Some(MacroPart::Hold) {
+            let v = &mut self.voices[i];
+            if v.phase == Some(MacroPart::Press) && hold::is_chord(steps, v.phase_end) {
+                let remaining = &steps[v.index..v.phase_end];
+                let last_press = remaining
+                    .iter()
+                    .rposition(|s| matches!(s, Step::Down(_) | Step::Buttons(_)));
+                if let Some(last) = last_press {
+                    // A staggered chord must not press another key after
+                    // release. An immediate tap can still be waiting for
+                    // its first tick when both edges arrive together.
+                    if v.index > 1
+                        || remaining[..last]
+                            .iter()
+                            .any(|s| matches!(s, Step::Delay(1..) | Step::RandomDelay(_, 1..)))
+                    {
+                        return self.release(i);
+                    }
+                } else {
+                    // Only trailing waits remain. Keep the user's release order.
+                    v.index = v.phase_end;
+                    v.due = None;
+                }
+            }
+            if v.phase == Some(MacroPart::Hold) {
                 self.end_hold(i, steps.len())?;
             }
             return Ok(());
@@ -695,6 +730,15 @@ impl<S: Sink> Player<S> {
                         v.due = Some(Instant::now() + Duration::from_millis(100));
                     }
                     break;
+                }
+                Step::Delay(1..) | Step::RandomDelay(_, 1..)
+                    if !v.physical
+                        && v.phase == Some(MacroPart::Press)
+                        && hold::is_chord(steps, v.phase_end) =>
+                {
+                    // A quick chord tap made it to its trailing wait before
+                    // the next tick. The trigger is already up.
+                    v.index = v.phase_end;
                 }
                 Step::Delay(ms) => v.due = Some(now + Duration::from_millis(ms.into())),
                 Step::RandomDelay(min, max) => v.due = Some(now + random_delay(min, max)?),

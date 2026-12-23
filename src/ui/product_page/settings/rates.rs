@@ -46,7 +46,7 @@ impl App {
         }
         self.hardware.rates.0 = frame;
         let ready = self.pending.is_none() && self.confirmation.is_none() && ui.is_enabled();
-        ui.label(TITLE);
+        ui.label(tr(TITLE));
         let Some(result) = self.hardware.rates.1.as_ref() else {
             ui.spinner();
             if ready {
@@ -57,8 +57,8 @@ impl App {
         let device = match result {
             Ok(d) => d,
             Err(error) => {
-                caption(ui, error.clone());
-                if primary(ui, "Refresh sampling rate", ready) {
+                caption(ui, notice(error));
+                if primary(ui, tr("Refresh sampling rate"), ready) {
                     self.hardware.rates.1 = None;
                 }
                 return;
@@ -91,16 +91,16 @@ impl App {
         if let Some(h) = stored
             && h != device.hz
         {
-            line.push_str(&format!(" · Profile {}", label(h)));
+            line.push_str(&format!(" · {}", trf!("Profile {0}", label(h))));
         }
         caption(ui, line);
         if device.supported.is_empty() {
             caption(
                 ui,
                 if cfg!(target_os = "linux") {
-                    "Your audio server manages this device’s sampling rate."
+                    tr("Your audio server manages this device’s sampling rate.")
                 } else {
-                    "No alternate rates are available for the current device format."
+                    tr("No alternate rates are available for the current device format.")
                 },
             );
         }

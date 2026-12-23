@@ -128,7 +128,7 @@ impl Drawer<'_> {
                         INK,
                     );
                     close = hit(ui, rect(o, 258., 3., 30., 30.), "close")
-                        .on_hover_text("Cancel")
+                        .on_hover_text(tr("Cancel"))
                         .clicked();
                 }
                 let was_searching = app.desk.navigator.searching;
@@ -170,7 +170,10 @@ impl Drawer<'_> {
                             {
                                 next = Some(Pick::Set(binding, None));
                             } else {
-                                if footer.add_sized([205., 26.], Button::new("BACK")).clicked() {
+                                if footer
+                                    .add_sized([205., 26.], Button::new(tr("BACK")))
+                                    .clicked()
+                                {
                                     app.back_to_assignment();
                                 }
                                 return;
@@ -200,12 +203,12 @@ pub(super) fn mouse_output(
         b.kind.label()
     };
     ComboBox::from_id_salt("mouse")
-        .selected_text(name)
+        .selected_text(tr(name))
         .width(ui.available_width())
         .truncate()
         .show_ui(ui, |ui| {
             for &(v, t) in MICE {
-                if ui.selectable_label(basic && b.value == v, t).clicked() {
+                if ui.selectable_label(basic && b.value == v, tr(t)).clicked() {
                     if !basic {
                         *b = Binding::new(Mouse);
                     }
@@ -214,15 +217,17 @@ pub(super) fn mouse_output(
             }
             if can_trigger && crate::catalog::onboard::local::desktop::Session::supports_button6() {
                 button6 = ui
-                    .selectable_label(false, "Mouse Button 6 (local)")
-                    .on_hover_text(
+                    .selectable_label(false, tr("Mouse Button 6 (local)"))
+                    .on_hover_text(tr(
                         "Uses a free function key with all modifiers. Keep UnSynapsed running.",
-                    )
+                    ))
                     .clicked();
             }
             for kind in [DoubleClick, WheelMode] {
                 if kinds.contains(&kind)
-                    && ui.selectable_label(b.kind == kind, kind.label()).clicked()
+                    && ui
+                        .selectable_label(b.kind == kind, tr(kind.label()))
+                        .clicked()
                 {
                     *b = Binding::new(kind);
                 }
@@ -235,7 +240,7 @@ pub(super) fn mouse_output(
 }
 pub(super) fn toggle_turbo(ui: &mut Ui, b: &mut Binding, plain: ActionKind, repeat: ActionKind) {
     let mut turbo = b.kind == repeat;
-    if ui.checkbox(&mut turbo, "Enable Turbo").changed() {
+    if ui.checkbox(&mut turbo, tr("Enable Turbo")).changed() {
         b.kind = if turbo { repeat } else { plain };
         b.count = b.count.max(1);
     }

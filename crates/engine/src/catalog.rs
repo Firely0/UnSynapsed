@@ -16,6 +16,8 @@ pub mod ble;
 pub mod buttons;
 pub mod calibration;
 pub mod camera;
+#[cfg(test)]
+mod device_files;
 #[cfg(windows)]
 mod devnode;
 pub mod display;
@@ -2306,6 +2308,18 @@ fn regions(l: &mut Link, tx: u8) -> Result<Vec<Control>> {
     Ok(found)
 }
 fn effect_control(l: &mut Link, tx: u8, zone: u8) -> Result<Control> {
+    if quick_lighting::monochrome(l.pid) {
+        let c = Control::Brightness {
+            tx,
+            extended: true,
+            zone,
+        };
+        ensure!(
+            PRODUCTS[&l.pid].controls.contains(&c),
+            "Unknown lighting zone"
+        );
+        return quick_lighting::fixed_effect(l.pid, c).context("Unknown lighting zone");
+    }
     let ids = l.request(tx, 15, 0x81, 80, &[zone])?;
     ensure!(ids.len() >= 2 && ids[0] == zone, "Invalid effect list");
     let mask = ids[1..]
@@ -2468,6 +2482,9 @@ fn read_controls_with(
                 Err(e) => readings.push((c, Err(format!("{e:#}")))),
             }
         } else {
+            if let Some(effect) = quick_lighting::fixed_effect(p.pid, c) {
+                readings.push((effect, read(effect, link).map_err(|e| format!("{e:#}"))));
+            }
             let result = read(c, link);
             if result.is_err()
                 && let Some((control, value)) = polling::direct_fallback(link, c)
@@ -3647,6 +3664,100 @@ mod tests {
     }
 
     #[test]
+    fn fixed_led_effects_reuse_edition_colors_and_write_only_live_zones() {
+        use quick_lighting::Plan;
+        // Fixed endpoints per Synapse's non-Chroma mouse definitions and
+        // OpenRazer's extended logo/scroll breathing reports (#31).
+        for pid in [0x6e, 0x71, 0x98] {
+            assert!(!scenes::candidate(pid));
+            let mut sim = Simulated::default();
+            for (zone, rgb) in [(4, [250, 211, 228]), (1, [255; 3])] {
+                let mut data = vec![0, zone, 1, 0, 0, 1];
+                data.extend(rgb);
+                sim.values.insert((15, 2, 0, zone), data);
+            }
+            let writes = sim.writes.clone();
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let allowed: Vec<_> = read_controls(&PRODUCTS[&pid], &mut link)
+                .into_iter()
+                .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
+                .collect();
+            assert!(Plan::fixed(pid, &[], "Static").is_err());
+            let mut custom = allowed.clone();
+            for (c, value) in &mut custom {
+                if matches!(c, Control::Effect { zone: 4, .. }) {
+                    *value = Value::Effect(8, [0; 3]);
+                }
+            }
+            assert!(Plan::fixed(pid, &custom, "Breathing").is_err());
+            assert!(Plan::fixed(pid, &allowed, "Spectrum Cycling").is_err());
+            assert!(Plan::fixed(0xa7, &allowed, "Static").is_err());
+            assert!(Plan::fixed(pid, &[allowed.as_slice(), &allowed].concat(), "Static").is_err());
+            let plan = Plan::fixed(pid, &allowed, "Breathing").unwrap();
+            let first = plan.live_edits()[0];
+            assert!(
+                first
+                    .control
+                    .write_at(&mut link, 1, first.previous, first.next)
+                    .is_err()
+            );
+            assert!(
+                first
+                    .control
+                    .write_at(&mut link, 0, first.previous, Value::Effect(2, [0; 3]))
+                    .is_err()
+            );
+            let mut session = Session(Some((link, allowed)), None, None);
+            session.apply_quick_lighting(plan).unwrap();
+            let mut expected = vec![vec![0x3f, 15, 2, 0, 4, 2, 1, 0, 1, 250, 211, 228]];
+            if pid != 0x98 {
+                expected.push(vec![0x3f, 15, 2, 0, 1, 2, 1, 0, 1, 255, 255, 255]);
+            }
+            assert_eq!(*writes.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn fixed_led_edits_require_both_previous_effects_and_recheck_their_color() {
+        use quick_lighting::Plan;
+        let pid = 0x71;
+        for stale in [false, true] {
+            let mut sim = Simulated::default();
+            sim.values
+                .insert((15, 2, 0, 4), vec![0, 4, 2, 1, 0, 1, 255, 255, 255]);
+            sim.values.insert(
+                (15, 2, 0, 1),
+                vec![0, if stale { 1 } else { 4 }, 2, 1, 0, 1, 255, 255, 255],
+            );
+            let writes = sim.writes.clone();
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let mut allowed: Vec<_> = read_controls(&PRODUCTS[&pid], &mut link)
+                .into_iter()
+                .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
+                .collect();
+            if stale {
+                for (c, v) in &mut allowed {
+                    if matches!(c, Control::Effect { zone: 1, .. }) {
+                        *v = Value::Effect(2, [1; 3]);
+                    }
+                }
+                let plan = Plan::fixed(pid, &allowed, "Static").unwrap();
+                let mut session = Session(Some((link, allowed)), None, None);
+                assert!(session.apply_quick_lighting(plan).is_err());
+            } else {
+                assert!(Plan::fixed(pid, &allowed, "Static").is_err());
+            }
+            assert!(writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn quick_lighting_preflights_both_zones_and_writes_live_profile_only() {
         for stale in [true, false] {
             let mut sim = Simulated::default();
@@ -3707,72 +3818,79 @@ mod tests {
         sim
     }
     pub(super) fn fake(pid: u16) -> Link {
+        let mut sim = if pid == 0xf3c {
+            fans()
+        } else if pid == seiren::PID {
+            Simulated {
+                processor: Some(seiren::tests::simulated()),
+                ..Default::default()
+            }
+        } else if dsp::supported(pid) {
+            Simulated {
+                processor: Some(dsp::tests::microphone(pid)),
+                ..Default::default()
+            }
+        } else if audio::valkyrie(pid)
+            || audio::headset_power(pid)
+            || audio::earbuds(pid)
+            || matches!(pid, 0x548 | 0x54a | 0x55a | 0x55c | 0x55e | 0x5ab | 0x5ad)
+        {
+            let mut sim = headset();
+            if speakers::v2::supported(pid) {
+                let mut bands = vec![12; 11];
+                bands[0] = 0;
+                sim.values.insert((8, 4, 0, 0), bands);
+            }
+            if matches!(pid, 0x567 | 0x568) {
+                // Kraken V4 Pro uses preset 1 for Mic Boost, not BlackShark index 32.
+                sim.values.insert((24, 22, 0, 0), vec![1]);
+            }
+            sim
+        } else if pid == 0xf64 {
+            let mut sim = headset();
+            sim.values
+                .insert((7, 3, 0, 0), 1200_u16.to_be_bytes().to_vec());
+            sim
+        } else if power::clio(pid) || pid == 0xf66 {
+            speaker()
+        } else if let Some(s) = PRODUCTS
+            .get(&pid)
+            .and_then(|p| calibration::surfaces::spec(p.model))
+        {
+            // An unused surface register is empty. The generic proximity
+            // fixture contains an active Orca asymmetric configuration.
+            let class = u8::from(s.direct_lift());
+            let id = if s.laser() { 5 } else { 4 };
+            let mut sim = Simulated::default();
+            sim.values.insert((11, 0, 0, 0), vec![1, id]);
+            sim.values.insert((11, 3, 0, 0), vec![class, id, 0]);
+            sim.values
+                .insert((11, 5, 0, 0), vec![class, id, 0, 0, 0, 0, 0, 0, 0, 0]);
+            if pid == 0x62 {
+                sim.values.insert((7, 1, 0, 0), vec![13]);
+            }
+            if pid == 0x67 {
+                sim.values.insert(
+                    (15, 0, 0, 0),
+                    [1, 4, 17]
+                        .into_iter()
+                        .flat_map(|id| [id, 1, 1, 1, 1])
+                        .collect(),
+                );
+            }
+            sim
+        } else {
+            Simulated::default()
+        };
+        if quick_lighting::monochrome(pid) {
+            // The generic logo fixture is a custom RGB frame, which
+            // fixed-color editions cannot display or replace safely.
+            sim.values
+                .insert((15, 2, 0, 4), vec![0, 4, 1, 0, 0, 1, 0, 255, 0]);
+        }
         Link {
             pid,
-            io: Box::new(if pid == 0xf3c {
-                fans()
-            } else if pid == seiren::PID {
-                Simulated {
-                    processor: Some(seiren::tests::simulated()),
-                    ..Default::default()
-                }
-            } else if dsp::supported(pid) {
-                Simulated {
-                    processor: Some(dsp::tests::microphone(pid)),
-                    ..Default::default()
-                }
-            } else if audio::valkyrie(pid)
-                || audio::headset_power(pid)
-                || audio::earbuds(pid)
-                || matches!(pid, 0x548 | 0x54a | 0x55a | 0x55c | 0x55e | 0x5ab | 0x5ad)
-            {
-                let mut sim = headset();
-                if speakers::v2::supported(pid) {
-                    let mut bands = vec![12; 11];
-                    bands[0] = 0;
-                    sim.values.insert((8, 4, 0, 0), bands);
-                }
-                if matches!(pid, 0x567 | 0x568) {
-                    // Kraken V4 Pro uses preset 1 for Mic Boost, not BlackShark index 32.
-                    sim.values.insert((24, 22, 0, 0), vec![1]);
-                }
-                sim
-            } else if pid == 0xf64 {
-                let mut sim = headset();
-                sim.values
-                    .insert((7, 3, 0, 0), 1200_u16.to_be_bytes().to_vec());
-                sim
-            } else if power::clio(pid) || pid == 0xf66 {
-                speaker()
-            } else if let Some(s) = PRODUCTS
-                .get(&pid)
-                .and_then(|p| calibration::surfaces::spec(p.model))
-            {
-                // An unused surface register is empty. The generic proximity
-                // fixture contains an active Orca asymmetric configuration.
-                let class = u8::from(s.direct_lift());
-                let id = if s.laser() { 5 } else { 4 };
-                let mut sim = Simulated::default();
-                sim.values.insert((11, 0, 0, 0), vec![1, id]);
-                sim.values.insert((11, 3, 0, 0), vec![class, id, 0]);
-                sim.values
-                    .insert((11, 5, 0, 0), vec![class, id, 0, 0, 0, 0, 0, 0, 0, 0]);
-                if pid == 0x62 {
-                    sim.values.insert((7, 1, 0, 0), vec![13]);
-                }
-                if pid == 0x67 {
-                    sim.values.insert(
-                        (15, 0, 0, 0),
-                        [1, 4, 17]
-                            .into_iter()
-                            .flat_map(|id| [id, 1, 1, 1, 1])
-                            .collect(),
-                    );
-                }
-                sim
-            } else {
-                Simulated::default()
-            }),
+            io: Box::new(sim),
         }
     }
 

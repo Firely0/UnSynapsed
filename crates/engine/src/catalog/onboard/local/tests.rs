@@ -567,7 +567,8 @@ fn test_mode_requires_a_release_and_never_generates_output() -> Result<()> {
     let rules = [
         Rule {
             trigger: Trigger::Special(37),
-            label: "M6".into(),
+            input: "M6",
+            caption: Caption::Default(None),
             program: Program::Chord(vec![4]),
         },
         Rule {
@@ -575,7 +576,8 @@ fn test_mode_requires_a_release_and_never_generates_output() -> Result<()> {
                 up: true,
                 increment: true,
             },
-            label: "Volume".into(),
+            input: "Volume",
+            caption: Caption::Default(None),
             program: Program::Chord(vec![5]),
         },
     ];
@@ -742,7 +744,8 @@ fn manual_wheel_tests_never_fire_from_passive_copies() -> Result<()> {
 #[test]
 fn ambiguous_reports_refuse_replacement_and_additive_playback_needs_explicit_opt_in() {
     let mut s = wheel_session(vec![Rule {
-        label: "Turn".into(),
+        input: "Turn",
+        caption: Caption::Default(None),
         trigger: Trigger::Volume {
             up: true,
             increment: false,
@@ -882,12 +885,14 @@ fn manual_special_key_and_stick_tests_require_a_complete_vendor_cycle() -> Resul
 fn mute_and_wheel_share_one_mode_and_native_mute_can_never_arm_or_play() -> Result<()> {
     let mut s = wheel_session(vec![
         Rule {
-            label: "Mute".into(),
+            input: "Mute",
+            caption: Caption::Default(None),
             trigger: Trigger::Special(0x52),
             program: Program::Chord(vec![4]),
         },
         Rule {
-            label: "Up".into(),
+            input: "Up",
+            caption: Caption::Default(None),
             trigger: Trigger::Volume {
                 up: true,
                 increment: true,

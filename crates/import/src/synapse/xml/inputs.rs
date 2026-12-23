@@ -23,14 +23,23 @@ fn scan(code: i64, extended: bool) -> Result<u8> {
 }
 
 impl Format {
-    pub fn read(root: Node<'_, '_>, list: Node<'_, '_>, version: Option<&str>) -> Result<Self> {
+    pub fn read(
+        root: Node<'_, '_>,
+        list: Node<'_, '_>,
+        version: Option<&str>,
+        legacy_store: bool,
+    ) -> Result<Self> {
         let declared = child(root, "Type").and_then(|n| n.text()).map(str::trim);
         ensure!(
             !declared.is_some_and(|v| v.eq_ignore_ascii_case("phased")),
             "Phased XML needs separate Press, Hold and Release sections. Import the local database or JSON."
         );
         let sequence = declared.is_some_and(|v| v.eq_ignore_ascii_case("sequence"));
-        let mut migration = sequence;
+        // These two fields are mandatory on Synapse 3's Macro contract,
+        // including exports with just a single key and no delay markers.
+        let mut migration = sequence
+            || legacy_store
+            || (child(root, "IsFolder").is_some() && child(root, "FolderGuid").is_some());
         let mut current = false;
         let mut tap = false;
         let mut extended_release = false;
@@ -65,7 +74,8 @@ impl Format {
                 extended_release |= text(e, "State") == Some("3");
             }
         }
-        let legacy = version == Some("3") || version.is_none() && !current && migration;
+        let legacy =
+            matches!(version, Some("2" | "3")) || version.is_none() && !current && migration;
         // Missing key-up rows on old Sequence records mean one tap per
         // command. Version 4 uses bit 1 for extended keys instead.
         Ok(Self {

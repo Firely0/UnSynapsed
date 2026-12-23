@@ -13,10 +13,10 @@ pub(super) struct Editor {
 fn dropdown(ui: &mut Ui, id: &str, label: &str, n: &mut u8, choices: &BTreeMap<u8, &str>) {
     ComboBox::from_id_salt(id)
         .width(136.)
-        .selected_text(*choices.get(n).unwrap_or(&label))
+        .selected_text(tr(choices.get(n).copied().unwrap_or(label)))
         .show_ui(ui, |ui| {
             for (&code, &name) in choices {
-                ui.selectable_value(n, code, name);
+                ui.selectable_value(n, code, tr(name));
             }
         });
 }
@@ -38,7 +38,7 @@ fn row_ui(
     capture: &mut pairs::Capture,
 ) {
     let mut remove = None;
-    ui.checkbox(&mut rule.enabled, format!("Enable {}", kind.title()));
+    ui.checkbox(&mut rule.enabled, trf!("Enable {0}", tr(kind.title())));
     ui.add_space(5.);
     if kind == Feature::Tap {
         capture.show(
@@ -61,12 +61,12 @@ fn row_ui(
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{}", i + 1));
-                dropdown(ui, "first", "Choose key", &mut row.first, keys);
+                dropdown(ui, "first", tr("Choose key"), &mut row.first, keys);
                 if kind == Feature::Flex {
-                    ui.label("On release");
-                    dropdown(ui, "output", "Choose output", &mut row.second, &codes());
+                    ui.label(tr("On release"));
+                    dropdown(ui, "output", tr("Choose output"), &mut row.second, &codes());
                 }
-                if ui.small_button("Remove").clicked() {
+                if ui.small_button(tr("Remove")).clicked() {
                     remove = Some(i);
                 }
             })
@@ -78,7 +78,7 @@ fn row_ui(
             rule.enabled = false;
         }
     }
-    if rule.rows.len() < kind.limit(p.pid) && ui.button("+ Add key").clicked() {
+    if rule.rows.len() < kind.limit(p.pid) && ui.button(tr("+ Add key")).clicked() {
         let available: Vec<_> = keys
             .keys()
             .copied()
@@ -114,7 +114,7 @@ impl Editor {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in &kinds {
-                    ui.selectable_value(&mut kind, *tab, tab.title());
+                    ui.selectable_value(&mut kind, *tab, tr(tab.title()));
                 }
             });
             if self.tab != Some(kind) {
@@ -122,7 +122,10 @@ impl Editor {
             }
             self.tab = Some(kind);
             if let Some(error) = snapshot.and_then(|s| s.unavailable.get(&kind)) {
-                caption(ui, format!("{} couldn’t be read. {error}", kind.title()));
+                caption(
+                    ui,
+                    trf!("{0} couldn’t be read. {1}", tr(kind.title()), notice(error)),
+                );
                 return;
             }
             ui.add_space(10.);
@@ -130,15 +133,15 @@ impl Editor {
                 ui,
                 match kind {
                     Feature::Tap if kind.single(p.pid) => {
-                        "When both keys are held, the most recent press takes priority."
+                        tr("When both keys are held, the most recent press takes priority.")
                     }
-                    Feature::Tap => {
-                        "Choose how each pair behaves when both keys are held. Use each switch in one pair."
-                    }
-                    Feature::Flex => {
-                        "Choose a physical switch and the key to send when that switch is released."
-                    }
-                    Feature::Dual => "Choose up to four priority keys.",
+                    Feature::Tap => tr(
+                        "Choose how each pair behaves when both keys are held. Use each switch in one pair.",
+                    ),
+                    Feature::Flex => tr(
+                        "Choose a physical switch and the key to send when that switch is released.",
+                    ),
+                    Feature::Dual => tr("Choose up to four priority keys."),
                 },
             );
             ui.add_space(8.);
@@ -163,13 +166,13 @@ impl Editor {
                     row_ui(ui, p, kind, &keys, &mut rule, &mut self.capture);
                     let valid = rule.validate(kind, p.pid, &keys);
                     if let Err(e) = &valid {
-                        caption(ui, e.to_string());
+                        caption(ui, notice(e.to_string()));
                     }
                     ui.add_space(6.);
                     ui.horizontal_wrapped(|ui| {
                         if primary(
                             ui,
-                            "Save",
+                            tr("Save"),
                             rule != original && valid.is_ok() && !self.capture.active(),
                         ) {
                             edit = Some(Tuning {
@@ -178,7 +181,7 @@ impl Editor {
                             });
                         }
                         if ui
-                            .add_enabled(rule != original, Button::new("Cancel"))
+                            .add_enabled(rule != original, Button::new(tr("Cancel")))
                             .clicked()
                         {
                             self.capture.cancel();

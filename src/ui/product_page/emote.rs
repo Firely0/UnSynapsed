@@ -73,7 +73,7 @@ impl Editor {
     }
     fn editor(&mut self, ui: &mut Ui, push: &mut Push) {
         card(ui, |ui| {
-            heading(ui, "Emote editor");
+            heading(ui, tr("Emote editor"));
             self.pen.tools(ui);
             ui.add_space(12.);
             ui.vertical_centered(|ui| {
@@ -82,38 +82,38 @@ impl Editor {
             });
             ui.add_space(8.);
             ui.horizontal_wrapped(|ui| {
-                if Self::enabled(ui, "Undo", !self.undo.is_empty())
+                if Self::enabled(ui, tr("Undo"), !self.undo.is_empty())
                     && let Some(a) = self.undo.pop()
                 {
                     self.now = a;
                     *push = Push::Undo;
                 }
-                if Self::enabled(ui, "Redo", !self.redo.is_empty())
+                if Self::enabled(ui, tr("Redo"), !self.redo.is_empty())
                     && let Some(a) = self.redo.pop()
                 {
                     self.now = a;
                     *push = Push::Redo;
                 }
                 let p = &mut self.now.clip.frames[self.now.index].pixels;
-                if command(ui, "Flip")
-                    .on_hover_text("Mirror horizontally")
+                if command(ui, tr("Flip"))
+                    .on_hover_text(tr("Mirror horizontally"))
                     .clicked()
                 {
                     for r in p.iter_mut() {
                         r.reverse();
                     }
                 }
-                if command(ui, "Rotate")
-                    .on_hover_text("Turn clockwise")
+                if command(ui, tr("Rotate"))
+                    .on_hover_text(tr("Turn clockwise"))
                     .clicked()
                 {
                     *p = std::array::from_fn(|y| std::array::from_fn(|x| p[7 - x][y]));
                 }
-                if command(ui, "Clear").clicked() {
+                if command(ui, tr("Clear")).clicked() {
                     *p = [[[0; 3]; 8]; 8];
                 }
             });
-            caption(ui, "Drag to draw. Right-click to erase.");
+            caption(ui, tr("Drag to draw. Right-click to erase."));
         });
     }
     fn frames(&mut self, ui: &mut Ui) {
@@ -121,7 +121,7 @@ impl Editor {
             let slides = &mut self.now.clip.frames;
             let i = self.now.index;
             let n = slides.len();
-            heading(ui, &format!("Frame {} of {n}", i + 1));
+            heading(ui, &trf!("Frame {0} of {1}", i + 1, n));
             ScrollArea::vertical()
                 .id_salt("display-frames")
                 .max_height(126.)
@@ -145,7 +145,7 @@ impl Editor {
                                 StrokeKind::Inside,
                             );
                             if resp
-                                .on_hover_text(format!("Frame {} · {} ms", j + 1, s.ms))
+                                .on_hover_text(trf!("Frame {0} · {1} ms", j + 1, s.ms))
                                 .clicked()
                             {
                                 self.now.index = j;
@@ -156,34 +156,34 @@ impl Editor {
                 });
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
-                if Self::enabled(ui, "Add frame", n < MAX) {
+                if Self::enabled(ui, tr("Add frame"), n < MAX) {
                     slides.insert(i + 1, Slide::default());
                     self.now.index = i + 1;
                 }
-                if Self::enabled(ui, "Duplicate", n < MAX) {
+                if Self::enabled(ui, tr("Duplicate"), n < MAX) {
                     slides.insert(i + 1, slides[i].clone());
                     self.now.index = i + 1;
                 }
-                if Self::enabled(ui, "Earlier", i > 0) {
+                if Self::enabled(ui, tr("Earlier"), i > 0) {
                     slides.swap(i, i - 1);
                     self.now.index = i - 1;
                 }
-                if Self::enabled(ui, "Later", i + 1 < n) {
+                if Self::enabled(ui, tr("Later"), i + 1 < n) {
                     slides.swap(i, i + 1);
                     self.now.index = i + 1;
                 }
-                if Self::enabled(ui, "Remove", n > 1) {
+                if Self::enabled(ui, tr("Remove"), n > 1) {
                     slides.remove(i);
                     self.now.index = i.min(n - 2);
                 }
             });
             if slides.len() > 1 {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Duration");
+                    ui.label(tr("Duration"));
                     let ms = &mut slides[self.now.index].ms;
                     ui.add(DragValue::new(ms).range(50..=10000).speed(10).suffix(" ms"));
                     let duration = *ms;
-                    if small(ui, "Set all").clicked() {
+                    if small(ui, tr("Set all")).clicked() {
                         for slide in slides {
                             slide.ms = duration;
                         }
@@ -195,20 +195,20 @@ impl Editor {
 
     fn image_files(&mut self, ui: &mut Ui, push: &mut Push) {
         card(ui, |ui| {
-            heading(ui, "Emote files");
+            heading(ui, tr("Emote files"));
             ui.horizontal_wrapped(|ui| {
-                if command(ui, "Import PNG or GIF…").clicked() {
+                if command(ui, tr("Import PNG or GIF…")).clicked() {
                     self.files.toggle(Kind::Emote, None);
                 }
                 let export = if self.now.clip.frames.len() > 1 {
-                    "Export GIF…"
+                    tr("Export GIF…")
                 } else {
-                    "Export PNG…"
+                    tr("Export PNG…")
                 };
                 if command(ui, export).clicked() {
                     self.files.toggle(Kind::Folder, None);
                 }
-                if self.files.kind().is_some() && small(ui, "Cancel").clicked() {
+                if self.files.kind().is_some() && small(ui, tr("Cancel")).clicked() {
                     self.files.close();
                 }
             });
@@ -235,13 +235,13 @@ impl Editor {
                 }
             }
             if !self.notice.is_empty() {
-                caption(ui, &self.notice);
+                caption(ui, notice(&self.notice));
             }
         });
     }
     fn monitor(&mut self, ui: &mut Ui, ready: bool, running: bool, free: bool, push: &mut Push) {
         card(ui, |ui| {
-            heading(ui, "Microphone display");
+            heading(ui, tr("Microphone display"));
             let clip = &mut self.now.clip;
             let mut i = self.now.index;
             if let Some(t) = self.preview {
@@ -267,29 +267,29 @@ impl Editor {
                         if command(
                             ui,
                             if self.preview.is_none() {
-                                "Preview"
+                                tr("Preview")
                             } else {
-                                "End preview"
+                                tr("End preview")
                             },
                         )
                         .clicked()
                         {
                             self.preview = self.preview.is_none().then(Instant::now);
                         }
-                        if primary(ui, "Play on display", ready) {
+                        if primary(ui, tr("Play on display"), ready) {
                             *push = Push::Play;
                         }
                     }
-                    if running && Self::enabled(ui, "Stop playback", free) {
+                    if running && Self::enabled(ui, tr("Stop playback"), free) {
                         *push = Push::Pause;
                     }
-                    if primary(ui, "Show frame", ready) {
+                    if primary(ui, tr("Show frame"), ready) {
                         *push = Push::Show;
                     }
                 });
             });
             ui.add_space(6.);
-            ui.label("Brightness");
+            ui.label(tr("Brightness"));
             amount(
                 ui,
                 "display-level",
@@ -301,7 +301,9 @@ impl Editor {
             );
             caption(
                 ui,
-                "Edits save to this profile. Drawing sends one frame when you release. Keep UnSynapsed open for animation.",
+                tr(
+                    "Edits save to this profile. Drawing sends one frame when you release. Keep UnSynapsed open for animation.",
+                ),
             );
         });
     }
@@ -335,14 +337,14 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(width - 2. * margin);
                 let status = if !connected {
-                    "Local preview. Connect the microphone to send a frame."
+                    tr("Local preview. Connect the microphone to send a frame.")
                 } else if self.hardware.message.is_empty() {
-                    "Connected"
+                    tr("Connected")
                 } else {
                     &self.hardware.message
                 };
                 ui.add(Label::new(RichText::new(status).size(13.).color(SOFT)).truncate())
-                    .on_hover_text(status);
+                    .on_hover_text(notice(status));
                 if ui.available_width() >= 794. {
                     ui.columns(2, |cols| {
                         ed.editor(&mut cols[0], &mut push);
@@ -397,7 +399,7 @@ impl App {
                 self.product.emote.notice.clear();
                 if connected && !ready {
                     self.hardware.message =
-                        "Saved locally. Use Show frame when the device is ready.".into();
+                        tr("Saved locally. Use Show frame when the device is ready.").into();
                 }
             }
         } else {

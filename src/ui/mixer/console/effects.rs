@@ -69,10 +69,10 @@ impl App {
         let active = state.session.as_ref().is_some_and(|s| s.pid == PID);
         ui.add_space(14.);
         ui.horizontal_wrapped(|ui| {
-            if active && command(ui, "Stop mixer").clicked() {
+            if active && command(ui, tr("Stop mixer")).clicked() {
                 state.close_desk();
             }
-            let note = "Start the desktop mix on the Mixer tab. Device switches control the hardware separately.";
+            let note = tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately.");
             caption(ui, note);
         });
         ui.add_space(8.);
@@ -129,7 +129,7 @@ impl Adjust {
     fn device(ui: &mut Ui, app: &mut App, tab: &str, group: &str) {
         if app.hardware.connected.contains(&PID) && !app.catalog_preview(PID) {
             ui.separator();
-            overline(ui, "DEVICE");
+            overline(ui, tr("DEVICE"));
             app.product_controls(ui, PID, Some((tab, group)));
         }
     }
@@ -141,51 +141,55 @@ impl Adjust {
         c: &mut Console,
     ) {
         card(ui, |ui| {
-            heading(ui, "Mic Setup");
+            heading(ui, tr("Mic Setup"));
             if let Some(s) = status {
                 ui.label(if s.mic_jack {
-                    "Mic In connected"
+                    tr("Mic In connected")
                 } else {
-                    "Mic In unplugged"
+                    tr("Mic In unplugged")
                 });
                 ui.label(if s.phantom {
-                    "Phantom Power (48V) on"
+                    tr("Phantom Power (48V) on")
                 } else {
-                    "Phantom Power (48V) off"
+                    tr("Phantom Power (48V) off")
                 });
             }
             caption(
                 ui,
-                "Select the input on the Mixer tab. Set the physical input gain and phantom power on your audio equipment.",
+                tr(
+                    "Select the input on the Mixer tab. Set the physical input gain and phantom power on your audio equipment.",
+                ),
             );
             let pane = crate::launcher::properties::Pane::Sound;
-            if ui.link(pane.label()).clicked()
+            if ui.link(tr(pane.label())).clicked()
                 && let Err(e) = pane.open()
             {
                 app.info(e.to_string());
             }
-            self.slider(ui, "Mic level", &mut c.inputs[0].value, 0..=100, "%");
+            self.slider(ui, tr("Mic level"), &mut c.inputs[0].value, 0..=100, "%");
         });
         card(ui, |ui| {
-            heading(ui, "Mic Monitor");
-            field_switch(ui, &mut c.monitor.enabled, "Monitor in Playback Mix");
-            self.slider(ui, "Mic Monitor", &mut c.monitor.value, 0..=100, "%");
+            heading(ui, tr("Mic Monitor"));
+            field_switch(ui, &mut c.monitor.enabled, tr("Monitor in Playback Mix"));
+            self.slider(ui, tr("Mic Monitor"), &mut c.monitor.value, 0..=100, "%");
             caption(
                 ui,
-                "Route Mic to Playback Mix to hear your voice. This level affects that mix only.",
+                tr(
+                    "Route Mic to Playback Mix to hear your voice. This level affects that mix only.",
+                ),
             );
         });
         card(ui, |ui| {
-            heading(ui, "Mic Equalizer");
+            heading(ui, tr("Mic Equalizer"));
             let eq = &mut c.effects.eq;
             ui.horizontal_wrapped(|ui| {
                 for (name, curve) in EQ {
-                    if ui.selectable_label(*eq == curve, name).clicked() {
+                    if ui.selectable_label(*eq == curve, tr(name)).clicked() {
                         *eq = curve;
                     }
                 }
                 if !EQ.iter().any(|(_, v)| v == eq) {
-                    ui.label("Custom");
+                    ui.label(tr("Custom"));
                 }
             });
             for (value, hz) in eq.iter_mut().zip(HZ) {
@@ -195,73 +199,75 @@ impl Adjust {
     }
     fn speech(&mut self, ui: &mut Ui, app: &mut App, e: &mut Effects) {
         card(ui, |ui| {
-            heading(ui, "Noise Gate");
+            heading(ui, tr("Noise Gate"));
             let g = &mut e.gate;
-            field_switch(ui, &mut g.enabled, "Local noise gate");
-            self.slider(ui, "Threshold", &mut g.threshold, -60..=0, " dB");
-            self.slider(ui, "Target gain", &mut g.attenuation, -60..=0, " dB");
-            self.slider(ui, "Attack", &mut g.attack, 1..=128, " ms");
-            self.slider(ui, "Release", &mut g.release, 1..=128, " ms");
+            field_switch(ui, &mut g.enabled, tr("Local noise gate"));
+            self.slider(ui, tr("Threshold"), &mut g.threshold, -60..=0, " dB");
+            self.slider(ui, tr("Target gain"), &mut g.attenuation, -60..=0, " dB");
+            self.slider(ui, tr("Attack"), &mut g.attack, 1..=128, " ms");
+            self.slider(ui, tr("Release time"), &mut g.release, 1..=128, " ms");
             Self::device(ui, app, "Mic", "Noise Gate");
         });
         card(ui, |ui| {
-            heading(ui, "Compressor");
+            heading(ui, tr("Compressor"));
             let c = &mut e.compressor;
-            field_switch(ui, &mut c.enabled, "Local compressor");
-            self.slider(ui, "Threshold", &mut c.threshold, -38..=0, " dB");
-            self.slider(ui, "Soft knee", &mut c.knee, 0..=76, " dB");
-            self.slider(ui, "Ratio", &mut c.ratio, 1..=10, ":1");
-            self.slider(ui, "Makeup gain", &mut c.makeup, 0..=22, " dB");
-            self.slider(ui, "Attack", &mut c.attack, 1..=50, " ms");
-            self.slider(ui, "Release", &mut c.release, 1..=200, " ms");
+            field_switch(ui, &mut c.enabled, tr("Local compressor"));
+            self.slider(ui, tr("Threshold"), &mut c.threshold, -38..=0, " dB");
+            self.slider(ui, tr("Soft knee"), &mut c.knee, 0..=76, " dB");
+            self.slider(ui, tr("Ratio"), &mut c.ratio, 1..=10, ":1");
+            self.slider(ui, tr("Makeup gain"), &mut c.makeup, 0..=22, " dB");
+            self.slider(ui, tr("Attack"), &mut c.attack, 1..=50, " ms");
+            self.slider(ui, tr("Release time"), &mut c.release, 1..=200, " ms");
             Self::device(ui, app, "Mic", "Compressor");
         });
     }
     fn voice(&mut self, ui: &mut Ui, app: &mut App, e: &mut Effects) {
         card(ui, |ui| {
-            heading(ui, "Voice Changer");
-            field_switch(ui, &mut e.voice, "Local voice changer");
+            heading(ui, tr("Voice Changer"));
+            field_switch(ui, &mut e.voice, tr("Local voice changer"));
             ui.horizontal_wrapped(|ui| {
                 for (i, name) in VOICES.into_iter().enumerate() {
-                    ui.selectable_value(&mut e.preset, i as u8, name);
+                    ui.selectable_value(&mut e.preset, i as u8, tr(name));
                 }
             });
             Self::device(ui, app, "Effects", "Voice Changer");
         });
         card(ui, |ui| {
-            heading(ui, "Echo & Reverb");
-            field_switch(ui, &mut e.reverb, "Local echo and reverb");
+            heading(ui, tr("Echo & Reverb"));
+            field_switch(ui, &mut e.reverb, tr("Local echo and reverb"));
             let room = &mut e.room;
             ui.horizontal_wrapped(|ui| {
                 for (name, preset) in ROOMS {
-                    ui.selectable_value(room, preset, name);
+                    ui.selectable_value(room, preset, tr(name));
                 }
                 if !ROOMS.iter().any(|(_, v)| v == room) {
-                    ui.label("Custom");
+                    ui.label(tr("Custom"));
                 }
             });
-            self.slider(ui, "Room size", &mut room.size, 0..=100, "%");
+            self.slider(ui, tr("Room size"), &mut room.size, 0..=100, "%");
             let mut seconds = f32::from(room.decay) / 10.;
-            self.slider(ui, "Decay time", &mut seconds, 0.1..=5., " s");
+            self.slider(ui, tr("Decay time"), &mut seconds, 0.1..=5., " s");
             room.decay = (seconds * 10.).round() as u8;
-            self.slider(ui, "Gain", &mut room.gain, 0..=100, "%");
-            self.slider(ui, "Delay", &mut room.delay, 1..=500, " ms");
+            self.slider(ui, tr("Gain"), &mut room.gain, 0..=100, "%");
+            self.slider(ui, tr("Delay"), &mut room.delay, 1..=500, " ms");
             Self::device(ui, app, "Effects", "Echo & Reverb");
         });
     }
     fn line(&mut self, ui: &mut Ui, app: &mut App, e: &mut Effects) {
         card(ui, |ui| {
-            heading(ui, "Key Shifter");
-            field_switch(ui, &mut e.shift, "Shift pitch on Line In");
-            self.slider(ui, "Semitones", &mut e.semitones, -12..=12, "");
+            heading(ui, tr("Key Shifter"));
+            field_switch(ui, &mut e.shift, tr("Shift pitch on Line In"));
+            self.slider(ui, tr("Semitones"), &mut e.semitones, -12..=12, "");
         });
         card(ui, |ui| {
-            heading(ui, "Vocal Fading");
-            field_switch(ui, &mut e.fade, "Reduce centered vocals on Line In");
-            self.slider(ui, "Reduction", &mut e.reduction, 0..=100, "%");
+            heading(ui, tr("Vocal Fading"));
+            field_switch(ui, &mut e.fade, tr("Reduce centered vocals on Line In"));
+            self.slider(ui, tr("Reduction"), &mut e.reduction, 0..=100, "%");
             caption(
                 ui,
-                "Center reduction also affects other sounds shared by the left and right channels.",
+                tr(
+                    "Center reduction also affects other sounds shared by the left and right channels.",
+                ),
             );
             Self::device(ui, app, "Effects", "Vocal Fading");
         });

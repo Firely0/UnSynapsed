@@ -21,10 +21,11 @@ impl App {
                 device.push_str(&format!(" ({number})"));
             }
             if let Some((level, charging)) = charge {
-                device.push_str(&format!(
-                    " · {level}%{}",
-                    if charging { " · Charging" } else { "" }
-                ));
+                device.push_str(&format!(" · {level}%"));
+                if charging {
+                    device.push_str(" · ");
+                    device.push_str(tr("Charging"));
+                }
             }
             let connection = if mouse {
                 self.pid
@@ -36,7 +37,7 @@ impl App {
                 connection,
                 unit: self.devices.current.map(|(u, _)| u),
                 device,
-                title: "Open device".into(),
+                title: tr("Open device").into(),
                 checked: false,
                 action: Action::Open,
             };
@@ -60,7 +61,7 @@ impl App {
             }
             let mut local = |name: &String| {
                 items.push(Item {
-                    title: format!("{name} · Local"),
+                    title: trf!("{0} · Local", name),
                     action: Action::Local(name.clone()),
                     checked: live == Some(name),
                     ..row.clone()
@@ -128,7 +129,7 @@ impl App {
             return;
         }
         if self.pending.is_some()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.switching_busy()
             || self.assignment_pending()
             || self.confirmation.is_some()

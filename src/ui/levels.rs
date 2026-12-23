@@ -86,7 +86,7 @@ impl State {
             }
             ui.horizontal(|ui| {
                 ui.spinner();
-                caption(ui, "Checking system audio…");
+                caption(ui, tr("Checking system audio…"));
             });
             shown.level = true;
             shown.enabled = switch;
@@ -96,19 +96,22 @@ impl State {
             Ok(rows) => rows,
             Err(message) => {
                 if pid == crate::catalog::kraken::INLINE && flow == Flow::Playback {
-                    caption(ui, message);
+                    caption(ui, notice(message));
                 } else {
-                    caption(ui, format!("{message} Edits stay in the local profile."));
+                    caption(
+                        ui,
+                        trf!("{0} Edits stay in the local profile.", notice(message)),
+                    );
                 }
-                if primary(ui, "Refresh channels", ready) {
+                if primary(ui, tr("Refresh channels"), ready) {
                     shown.request = Some(request);
                 }
                 return None;
             }
         };
         ui.horizontal_wrapped(|ui| {
-            caption(ui, "System audio");
-            if small(ui, "Refresh levels").clicked() && ready {
+            caption(ui, tr("System audio"));
+            if small(ui, tr("Refresh levels")).clicked() && ready {
                 shown.request = Some(request.clone());
             }
         });
@@ -119,7 +122,7 @@ impl State {
             let label = channels
                 .iter()
                 .find(|c| Some(&c.id) == panel.selected.as_ref())
-                .map_or("Select a channel", |c| c.label.as_str());
+                .map_or(tr("Select a channel"), |c| c.label.as_str());
             ComboBox::from_id_salt(("audio-channel", pid, flow))
                 .selected_text(label)
                 .width(ui.available_width().min(320.))
@@ -143,7 +146,7 @@ impl State {
             .iter()
             .find(|c| Some(&c.id) == panel.selected.as_ref())
         else {
-            caption(ui, "Choose which channel to change.");
+            caption(ui, tr("Choose which channel to change."));
             shown.level = true;
             shown.enabled = switch;
             return None;
@@ -177,11 +180,11 @@ impl State {
                 shown.enabled = true;
                 let mut on = !muted;
                 let label = if b.level == "Headphone Volume" {
-                    "Headphones on"
+                    tr("Headphones on")
                 } else if b.flow == Flow::Playback {
-                    "Sound on"
+                    tr("Sound on")
                 } else {
-                    "Microphone on"
+                    tr("Microphone on")
                 };
                 if ui.checkbox(&mut on, label).changed() {
                     change = Some(Change::Mute(!on));
@@ -191,9 +194,9 @@ impl State {
                     && small(
                         ui,
                         if want {
-                            "Restore saved On"
+                            tr("Restore saved On")
                         } else {
-                            "Restore saved Off"
+                            tr("Restore saved Off")
                         },
                     )
                     .clicked()
@@ -208,7 +211,7 @@ impl State {
                     |ui| {
                         let level = percent.get_or_insert(current);
                         let before = *level;
-                        ui.label(b.level);
+                        ui.label(tr(b.level));
                         let id = ui.id().with(("host-volume", pid, b.flow, &active.id));
                         if b.gain() {
                             use crate::catalog::levels::{gain_db, gain_percent};
@@ -247,12 +250,13 @@ impl State {
                             && small(
                                 ui,
                                 if b.gain() {
-                                    format!(
-                                        "Use saved {} dB ({stored}%)",
-                                        crate::catalog::levels::gain_db(stored)
+                                    trf!(
+                                        "Use saved {0} dB ({1}%)",
+                                        crate::catalog::levels::gain_db(stored),
+                                        stored
                                     )
                                 } else {
-                                    format!("Use saved {stored}%")
+                                    trf!("Use saved {0}%", stored)
                                 },
                             )
                             .clicked()
@@ -262,7 +266,10 @@ impl State {
                     },
                 );
                 if b.gain() && automatic {
-                    caption(ui, "Turn off Automatic Gain Control to set gain manually.");
+                    caption(
+                        ui,
+                        tr("Turn off Automatic Gain Control to set gain manually."),
+                    );
                 }
             }
         });
@@ -308,22 +315,24 @@ impl MicSource {
             };
         }
         self.frame = frame;
-        ui.label("Use the microphone connected to this speaker as the system input.");
+        ui.label(tr(
+            "Use the microphone connected to this speaker as the system input.",
+        ));
         ui.add_space(6.);
         if !connected {
-            caption(ui, "Connect the speaker by USB to choose this input.");
+            caption(ui, tr("Connect the speaker by USB to choose this input."));
             return None;
         }
         let read = MicRequest { pid, select: None };
         let Some(result) = &self.state else {
-            caption(ui, "Checking the current input…");
+            caption(ui, tr("Checking the current input…"));
             return ready.then_some(read);
         };
         let microphone = match result {
             Ok(m) => m,
             Err(e) => {
-                caption(ui, e);
-                return (small(ui, "Refresh input").clicked() && ready).then_some(read);
+                caption(ui, notice(e));
+                return (small(ui, tr("Refresh input")).clicked() && ready).then_some(read);
             }
         };
         let list = &microphone.list;
@@ -341,10 +350,9 @@ impl MicSource {
         if matches.len() > 1 {
             ComboBox::from_id_salt(("default-mic", pid))
                 .width(ui.available_width().min(320.))
-                .selected_text(
-                    self.selected
-                        .map_or("Choose microphone", |key| list.label(key)),
-                )
+                .selected_text(self.selected.map_or(tr("Choose microphone"), |key| {
+                    list.label_or(key, tr("Unavailable"))
+                }))
                 .show_ui(ui, |ui| {
                     for endpoint in &matches {
                         ui.selectable_value(
@@ -357,18 +365,31 @@ impl MicSource {
         }
         let plugged = microphone.cable != Some(false);
         let target = self.selected.filter(|k| *k != list.active && plugged);
-        if primary(ui, "SET AS DEFAULT INPUT SOURCE", ready && target.is_some()) {
+        if primary(
+            ui,
+            tr("SET AS DEFAULT INPUT SOURCE"),
+            ready && target.is_some(),
+        ) {
             return target.map(|key| MicRequest {
                 pid,
                 select: Some((list.active, key)),
             });
         }
         if !plugged {
-            caption(ui, "No microphone detected. Plug one into the speaker.");
+            caption(ui, tr("No microphone detected. Plug one into the speaker."));
         } else if matches.is_empty() {
-            caption(ui, "No USB microphone input is available for this speaker.");
+            caption(
+                ui,
+                tr("No USB microphone input is available for this speaker."),
+            );
         } else {
-            caption(ui, format!("Default input · {}", list.label(list.active)));
+            caption(
+                ui,
+                trf!(
+                    "Default input · {0}",
+                    list.label_or(list.active, tr("Unavailable"))
+                ),
+            );
         }
         let interval = std::time::Duration::from_secs(5);
         ui.ctx().request_repaint_after(interval);

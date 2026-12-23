@@ -200,9 +200,16 @@ impl Guide {
         line(ui, pos(self.probe, 1.), p, INK);
         ui.painter().circle_filled(p, 4., INK);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{:.0} IPS   ·   {y:.2}×", self.probe)).color(GREEN));
-            caption(ui, "Preview only");
-            if custom && small(ui, "Reset curve").clicked() {
+            ui.label(
+                RichText::new(trf!(
+                    "{0} IPS   ·   {1}×",
+                    format_args!("{:.0}", self.probe),
+                    format_args!("{y:.2}")
+                ))
+                .color(GREEN),
+            );
+            caption(ui, tr("Preview only"));
+            if custom && small(ui, tr("Reset curve")).clicked() {
                 self.custom = Points::preset(0);
             }
         });
@@ -228,7 +235,7 @@ impl Guide {
                     paint.rect_stroke(b, 4, Stroke::new(1.5, GREEN), StrokeKind::Inside);
                 }
                 ui.add_space(8.);
-                heading(ui, title);
+                heading(ui, tr(title));
                 ScrollArea::vertical()
                     .max_height((screen.height() - 182.).max(120.))
                     .show(ui, |ui| {
@@ -236,11 +243,11 @@ impl Guide {
                             self.graph(ui);
                             ui.add_space(8.);
                         }
-                        ui.label(desc);
+                        ui.label(tr(desc));
                     });
                 ui.add_space(14.);
                 ui.horizontal(|ui| {
-                    if command(ui, "Skip").clicked() {
+                    if command(ui, tr("Skip")).clicked() {
                         done = true;
                     }
                     ui.add_space(14.);
@@ -257,14 +264,14 @@ impl Guide {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let last = self.step + 1 == steps.len();
-                        if primary(ui, if last { "Done" } else { "Next" }, true) {
+                        if primary(ui, if last { tr("Done") } else { tr("Next") }, true) {
                             if last {
                                 done = true;
                             } else {
                                 self.step += 1;
                             }
                         }
-                        if self.step > 0 && command(ui, "Back").clicked() {
+                        if self.step > 0 && command(ui, tr("Back")).clicked() {
                             self.step -= 1;
                         }
                     });

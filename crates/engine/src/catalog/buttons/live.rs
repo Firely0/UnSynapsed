@@ -7,7 +7,7 @@ use crate::{
     link::Link,
     model::{MOUSE, Slot},
     pairing::radio,
-    product::{Input, Layers, Profiles, defaults},
+    product::{AssignmentLabel, Input, Layers, Profiles, defaults},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
@@ -84,16 +84,27 @@ impl Plan {
         self.keys.len()
     }
     pub fn labels(&self) -> Vec<String> {
-        self.keys
-            .iter()
-            .map(|k| {
-                if k.shift {
-                    format!("Hypershift + {}", k.label)
-                } else {
-                    k.label.clone()
-                }
-            })
-            .collect()
+        self.review_labels().map(|l| l.text).collect()
+    }
+    pub fn review_labels(&self) -> impl Iterator<Item = AssignmentLabel> + '_ {
+        self.keys.iter().map(|k| {
+            let label = if k.shift {
+                format!("Hypershift + {}", k.label)
+            } else {
+                k.label.clone()
+            };
+            let literal = match &k.action {
+                Output::Macro { .. } => true,
+                Output::Encoded(report) => matches!(
+                    ActionKind::from_report(report),
+                    Some(ActionKind::Shortcut | ActionKind::TurboKey)
+                ),
+            };
+            AssignmentLabel {
+                text: label,
+                literal,
+            }
+        })
     }
     pub fn selection(&self) -> Option<&str> {
         self.manual.as_ref().map(|(s, _)| s.as_str())

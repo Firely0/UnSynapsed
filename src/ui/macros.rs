@@ -32,14 +32,14 @@ pub(super) fn button_label(model: &Model, key: u16) -> String {
     let number = key as u8;
     for &(base, n) in model.plates {
         if (base..base + n).contains(&number) {
-            return format!("{n}-button plate · {}", plates::label(base, n, number));
+            return trf!("{0}-button plate · {1}", n, plates::label(base, n, number));
         }
     }
     model
         .buttons
         .iter()
         .find(|p| p.0 == number)
-        .map_or_else(|| format!("Button {number}"), |p| p.1.to_owned())
+        .map_or_else(|| trf!("Button {0}", number), |p| tr(p.1).to_owned())
 }
 
 /// Editor preferences only. Restoring them cannot start or arm a recording.
@@ -132,7 +132,7 @@ pub(super) struct Editor {
     game_scroll: bool,
     pub(super) game_take: Option<crate::recorder::game::Take>,
     original: Sequence,
-    pub(super) playback_summary: Option<(Sequence, String)>,
+    pub(super) playback_summary: Option<(Sequence, String, bool)>,
     saved: Option<String>,
     pending: Option<Intent>,
     rename: Option<String>,
@@ -149,7 +149,8 @@ pub(super) struct Editor {
     pub(super) armed: Option<on_the_fly::Armed>,
     take_target: Option<on_the_fly::Target>,
     record_start: usize,
-    import_open: bool,
+    pub(super) import_open: bool,
+    libraries: imports::Libraries,
     files: file_browser::Browser,
     path: String,
     report: String,
@@ -293,6 +294,30 @@ impl App {
             self.ask(Intent::Load(i));
         }
     }
+    fn empty_macro() -> Sequence {
+        Sequence {
+            name: tr("New macro").to_owned(),
+            steps: Vec::new(),
+        }
+    }
+
+    /// The first empty editor can already be open when the user chooses a
+    /// language during setup. Leave saved names and in-progress edits alone.
+    pub(super) fn translate_empty_macro(&mut self, language: Language) {
+        if self.editor.saved.is_none()
+            && self.editor.onboard.is_none()
+            && self.editor.rename.is_none()
+            && self.editor.undo.is_empty()
+            && self.editor.redo.is_empty()
+            && self.recorder.is_none()
+            && !self.dirty()
+            && self.seq == Self::empty_macro()
+        {
+            self.seq.name = language.text("New macro").to_owned();
+            self.editor.original.name.clone_from(&self.seq.name);
+        }
+    }
+
     pub(super) fn first_macro(&mut self) {
         if let Some(first) = self
             .library
@@ -301,6 +326,8 @@ impl App {
             .min_by_key(|s| s.name.to_lowercase())
         {
             self.open_sequence(first.clone(), true);
+        } else if self.seq == Sequence::default() && self.editor.saved.is_none() && !self.dirty() {
+            self.open_sequence(Self::empty_macro(), false);
         }
     }
     pub(super) fn open_sequence(&mut self, seq: Sequence, saved: bool) {
@@ -482,7 +509,7 @@ impl App {
             })
             .cloned();
         let saved = target.is_some();
-        self.open_sequence(target.unwrap_or_default(), saved);
+        self.open_sequence(target.unwrap_or_else(Self::empty_macro), saved);
         self.editor.search.clear();
         self.editor.drag = None;
         Ok(())
@@ -543,7 +570,7 @@ impl App {
                 self.open_sequence(
                     Sequence {
                         name: (1..)
-                            .map(|i| format!("Macro {i}"))
+                            .map(|i| trf!("Macro {0}", i))
                             .find(|n| {
                                 self.seq.name != *n
                                     && !self.library.macros.iter().any(|m| m.name == *n)
@@ -628,34 +655,38 @@ impl App {
         if let Some(action) = self.editor.pending.as_ref() {
             let (title, message, accept) = match action {
                 Intent::AssignTake => (
-                    "Assign this recording?",
-                    "Save the macro locally and choose the device, profile and key. You can review the assignment in Customize.",
+                    tr("Assign this recording?"),
+                    tr(
+                        "Save the macro locally and choose the device, profile and key. You can review the assignment in Customize.",
+                    ),
                     "",
                 ),
                 Intent::Reload => (
-                    "Unsaved macro changes",
-                    "Save the macro locally before refreshing the library?",
-                    "Discard and refresh",
+                    tr("Unsaved macro changes"),
+                    tr("Save the macro locally before refreshing the library?"),
+                    tr("Discard and refresh"),
                 ),
                 Intent::Close => (
-                    "Unsaved macro changes",
-                    "Save the macro locally before closing UnSynapsed?",
-                    "Discard and close",
+                    tr("Unsaved macro changes"),
+                    tr("Save the macro locally before closing UnSynapsed?"),
+                    tr("Discard and close"),
                 ),
                 Intent::Clear => (
-                    "Clear all events?",
-                    "Save afterwards to update the local macro.",
-                    "Clear",
+                    tr("Clear all events?"),
+                    tr("Save afterwards to update the local macro."),
+                    tr("Clear"),
                 ),
                 Intent::Remove => (
-                    "Delete the saved macro?",
-                    "This removes the local copy and its unsaved edits. Your devices stay unchanged.",
-                    "Delete",
+                    tr("Delete the saved macro?"),
+                    tr(
+                        "This removes the local copy and its unsaved edits. Your devices stay unchanged.",
+                    ),
+                    tr("Delete"),
                 ),
                 _ => (
-                    "Unsaved macro changes",
-                    "Save the macro locally before switching?",
-                    "Discard",
+                    tr("Unsaved macro changes"),
+                    tr("Save the macro locally before switching?"),
+                    tr("Discard"),
                 ),
             };
             let mut answer = None;
@@ -672,22 +703,22 @@ impl App {
                 }
                 caption(
                     ui,
-                    format!("{} · {} events", self.seq.name, self.seq.steps.len()),
+                    trf!("{0} · {1} events", self.seq.name, self.seq.steps.len()),
                 );
                 if can_save && let Some(error) = &self.load_error {
-                    ui.colored_label(Color32::LIGHT_RED, error);
+                    ui.colored_label(Color32::LIGHT_RED, notice(error));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if command(ui, "Cancel").clicked() {
+                    if command(ui, tr("Cancel")).clicked() {
                         answer = Some(false)
                     }
                     if !accept.is_empty() && command(ui, accept).clicked() {
                         answer = Some(true)
                     }
                     let save_label = if matches!(action, Intent::AssignTake) {
-                        "Save and assign"
+                        tr("Save and assign")
                     } else {
-                        "Save locally"
+                        tr("Save locally")
                     };
                     if can_save && primary(ui, save_label, self.load_error.is_none()) {
                         save = true;
@@ -720,7 +751,7 @@ impl App {
         } else if let Some(name) = &mut self.editor.rename {
             let out = Modal::new(Id::new("rename")).show(ctx, |ui| {
                 ui.set_width(320.);
-                heading(ui, "Macro name");
+                heading(ui, tr("Macro name"));
                 let field = ui.add(TextEdit::singleline(name).desired_width(312.));
                 if !field.has_focus() {
                     field.request_focus();
@@ -731,22 +762,22 @@ impl App {
                     &self.library.macros,
                 );
                 if let Some(issue) = error {
-                    caption(ui, issue);
+                    caption(ui, notice(issue));
                 } else {
                     caption(
                         ui,
-                        format!(
-                            "{} of 99 bytes · Save to update local assignments.",
+                        trf!(
+                            "{0} of 99 bytes · Save to update local assignments.",
                             name.len()
                         ),
                     );
                 }
                 let mut done = None;
                 ui.horizontal(|ui| {
-                    if command(ui, "Cancel").clicked() {
+                    if command(ui, tr("Cancel")).clicked() {
                         done = Some(false);
                     }
-                    if primary(ui, "OK", error.is_none())
+                    if primary(ui, tr("OK"), error.is_none())
                         || (error.is_none() && ui.input(|i| i.key_pressed(Key::Enter)))
                     {
                         done = Some(true);
@@ -769,30 +800,31 @@ impl App {
             }
         } else if self.editor.import_open {
             let modal = Modal::new(Id::new("macro-files")).show(ctx, |ui| {
-                ui.set_width(495.);
-                heading(ui, "Import & export macros");
+                ui.set_width((ctx.content_rect().width() - 84.).clamp(270., 495.));
+                heading(ui, tr("Import & export macros"));
                 ScrollArea::vertical().max_height((ctx.content_rect().height() - 155.).max(145.)).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.label("Import macros into UnSynapsed from the local Razer version 4 database, or drop XML exports, an XML folder or a JSON backup here.");
-                    caption(ui, "Saved macros are kept. Different macros with the same name get a numbered suffix. Import leaves your devices unchanged.");
-                    if command(ui, "Import Razer macros").clicked() {
-                        match synapse::default_store() {
-                            Ok(path) => self.import_paths(&[path]),
-                            Err(e) => self.editor.report = e.to_string(),
-                        }
+                    ui.label(tr("Review an installed macro library"));
+                    if let Some(source) = self.editor.libraries.choose(ui, None) {
+                        self.editor.files.close();
+                        self.import_paths(&source.paths);
                     }
+                    ui.add_space(8.);
+                    ui.label(tr("Or choose a file or folder"));
+                    caption(ui, tr("UnSynapsed, Synapse 2–4, Logitech, Corsair, SteelSeries, ROCCAT, Swarm II and Glorious CORE"));
                     self.editor.files.import_row(ui, &mut self.editor.path);
-                    if command(ui, "Import").clicked() {
+                    if command(ui, tr("Review import")).clicked() {
                         let path = file_browser::input_path(&self.editor.path).to_owned();
                         self.import_paths(&[path]);
                     }
+                    caption(ui, tr("Saved macros are kept. Name conflicts get a numbered suffix. Import leaves your devices unchanged."));
                     ui.separator();
-                    caption(ui, format!("Current macro · {} · {} events, including unsaved edits", self.seq.name, self.seq.steps.len()));
+                    caption(ui, trf!("Current macro · {0} · {1} events, including unsaved edits", self.seq.name, self.seq.steps.len()));
                     ui.horizontal_wrapped(|ui| {
                         for (current, xml, label) in [
-                            (true, false, "Export current JSON"),
-                            (false, false, "Export saved library JSON"),
-                            (true, true, "Export current XML"),
-                            (false, true, "Export saved library XML"),
+                            (true, false, tr("Export current JSON")),
+                            (false, false, tr("Export saved library JSON")),
+                            (true, true, tr("Export current XML")),
+                            (false, true, tr("Export saved library XML")),
                         ] {
                             if ui.add_enabled(current || !self.library.macros.is_empty(), Raised(Button::new(label), false)).clicked() {
                                 self.editor.report = self.export_macros(current, xml).unwrap_or_else(|e| format!("Export failed · {e:#}"));
@@ -801,17 +833,17 @@ impl App {
                     });
                     caption(
                         ui,
-                        "JSON preserves folders and all editor actions. XML creates one file per macro, including nested macros, using this display’s scale. Some Synapse versions skip multimedia actions in XML.",
+                        tr("JSON preserves folders and all editor actions. XML creates one file per macro, including nested macros, using this display’s scale. Some Synapse versions skip multimedia actions in XML."),
                     );
-                    caption(ui, "Files can include keystrokes and commands. Keep them private and review actions before using another player.");
+                    caption(ui, tr("Files can include keystrokes and commands. Keep them private and review actions before using another player."));
                     if !self.editor.report.is_empty() {
-                        ui.label(&self.editor.report);
-                        if small(ui, "Copy report").clicked() {
+                        ui.label(notice(&self.editor.report));
+                        if small(ui, tr("Copy report")).clicked() {
                             ui.ctx().copy_text(self.editor.report.clone());
                         }
                     }
                 });
-                if command(ui, "Close").clicked() {
+                if command(ui, tr("Close")).clicked() {
                     self.editor.import_open = false;
                 }
             });
@@ -820,6 +852,7 @@ impl App {
             }
             if !self.editor.import_open {
                 self.editor.files.close();
+                self.editor.libraries = Default::default();
             }
         }
     }
@@ -870,13 +903,20 @@ impl App {
             .show(|ui| {
                 ui.set_width(170.);
                 ui.spacing_mut().item_spacing.y = 1.;
-                if ui.button("Add folder").clicked() {
+                if ui.button(tr("Add folder")).clicked() {
                     self.add_folder(vec![]);
                     ui.close();
                 }
-                for (i, t) in ["Add", "Import", "Rename", "Duplicate", "Export", "Delete"]
-                    .into_iter()
-                    .enumerate()
+                for (i, t) in [
+                    tr("Add"),
+                    tr("Import"),
+                    tr("Rename"),
+                    tr("Duplicate"),
+                    tr("Export"),
+                    tr("Delete"),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     if matches!(i, 2 | 5) {
                         ui.separator();
@@ -923,14 +963,21 @@ impl App {
                 }
             });
         line(ui, o + vec2(320., 91.), o + vec2(320., 111.), EDGE);
-        if link_at(ui, o + vec2(331., 101.), "New Macro") {
+        if link_at(ui, o + vec2(331., 101.), tr("New Macro")) {
             self.ask(Intent::New);
         }
         let center = ui.max_rect().center_top();
-        for (i, t) in ["MY MACROS", "KEY BINDS"].into_iter().enumerate() {
+        let names = [tr("MY MACROS"), tr("KEY BINDS")];
+        let width = names
+            .iter()
+            .map(|t| text_width(ui, t, 12.) + 20.)
+            .fold(90., f32::max);
+        // Keep the tab centres symmetric even when one translation is longer.
+        let x = (center.x - width - 8.).max(o.x + 345. + text_width(ui, tr("New Macro"), 14.));
+        for (i, t) in names.into_iter().enumerate() {
             if desktop::tab(
                 ui,
-                rect(center, -98. + i as f32 * 106., 86., 90., 30.),
+                rect(pos2(x, center.y), i as f32 * (width + 16.), 86., width, 30.),
                 t,
                 self.editor.view == i,
             ) && self.editor.view != i
@@ -946,7 +993,7 @@ impl App {
         self.artwork
             .symbol(ui, "book", right + vec2(-54.5, 101.), 20.);
         if hit(ui, rect(right, -71., 87., 32., 28.), "macro-guide")
-            .on_hover_text("Macro tutorial")
+            .on_hover_text(tr("Macro tutorial"))
             .clicked()
         {
             self.editor.view = 0;
@@ -962,14 +1009,14 @@ impl App {
         self.artwork
             .symbol(ui, "memory", right + vec2(-88., 101.), 18.);
         let book = hit(ui, rect(right, -104., 87., 32., 28.), "onboard-lib")
-            .on_hover_text("Onboard macros");
+            .on_hover_text(tr("Onboard macros"));
         Popup::from_toggle_button_response(&book)
             .align(RectAlign::BOTTOM_END)
             .show(|ui| {
                 ui.set_width(320.);
-                overline(ui, "ONBOARD MEMORY");
+                overline(ui, tr("ONBOARD MEMORY"));
                 if self.snap.ids.is_empty() {
-                    caption(ui, "No readable macros on the connected mouse.");
+                    caption(ui, tr("No readable macros on the connected mouse."));
                 }
                 let mut read = None;
                 let mut remove = None;
@@ -979,13 +1026,13 @@ impl App {
                             if ui
                                 .selectable_label(
                                     self.editor.onboard == Some(id),
-                                    self.snap.macro_label(id),
+                                    onboard_macro_name(&self.snap, id),
                                 )
                                 .clicked()
                             {
                                 read = Some(id);
                             }
-                            if small(ui, "Delete").clicked() {
+                            if small(ui, tr("Delete")).clicked() {
                                 remove = Some(id);
                             }
                         });
@@ -1031,24 +1078,32 @@ impl App {
                 );
                 ui.painter().rect_filled(b, 5, PANEL);
                 let a = b.min;
-                text(ui, a + vec2(10., 21.), Align2::LEFT_CENTER, "ADD", 15., INK);
+                text(
+                    ui,
+                    a + vec2(10., 21.),
+                    Align2::LEFT_CENTER,
+                    tr("ADD"),
+                    15.,
+                    INK,
+                );
                 for (i, (kind, label, icon)) in actions.into_iter().enumerate() {
+                    let label = tr(label);
                     let y = 60. + 40. * i as f32;
                     let row = rect(a, 4., y - 19., 242., 38.);
                     if let Some(why) = kind.unavailable(layout) {
                         let mut muted = child(ui, row, ("disabled", i));
                         muted.set_opacity(0.35);
                         self.event_symbol(&muted, icon, a + vec2(20., y));
-                        text(
+                        fit_label(
                             &muted,
-                            a + vec2(42., y),
-                            Align2::LEFT_CENTER,
+                            rect(a, 42., y - 18., 172., 36.),
+                            Align::LEFT,
                             label,
                             12.,
                             INK,
                         );
                         ui.interact(row, ui.id().with(("disabled-tool", i)), Sense::hover())
-                            .on_hover_text(why);
+                            .on_hover_text(tr(why));
                         continue;
                     }
                     let res = ui.interact(row, ui.id().with(("tool", i)), Sense::click_and_drag());
@@ -1062,7 +1117,14 @@ impl App {
                     if res.drag_started_by(PointerButton::Primary) {
                         self.editor.drag = Some(Drag::Tool(kind));
                     }
-                    text(ui, a + vec2(42., y), Align2::LEFT_CENTER, label, 12., INK);
+                    fit_label(
+                        ui,
+                        rect(a, 42., y - 18., 172., 36.),
+                        Align::LEFT,
+                        label,
+                        12.,
+                        INK,
+                    );
                     if res.clicked() {
                         self.add_tool(kind, self.editor.take_gap(&self.seq.steps));
                     }
@@ -1200,16 +1262,30 @@ impl App {
             || can_shortcut && ui.input(|i| i.events.contains(&Event::Copy));
         let paste = key(Key::V, true, false)
             || can_shortcut && ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))));
+        let record_text = if self.editor.game_name.is_some() {
+            tr("ARM")
+        } else {
+            tr("RECORD")
+        };
+        let record_width = (text_width(ui, record_text, 12.) + 31.).clamp(94., 136.);
+        let record_left = 334. - record_width;
         let (n, _) = self.editor.action_counts(&self.seq.steps);
         let mut trash = false;
         if n > 0 {
-            label_at(ui, o, 47., 27., format!("{n} selected"));
-            trash = timeline::trash(ui, o + vec2(210., 27.), "delete-checked");
+            fit_label(
+                ui,
+                rect(o, 47., 8., record_left - 91., 38.),
+                Align::LEFT,
+                &trf!("{0} selected", n),
+                14.,
+                INK,
+            );
+            trash = timeline::trash(ui, o + vec2(record_left - 30., 27.), "delete-checked");
         } else {
             self.artwork.symbol(ui, "delay", o + vec2(62., 27.), 21.);
             let summary = match self.seq.steps.first() {
-                Some(Step::Part(MacroPart::Sequence)) => "Sequence Macro".to_string(),
-                Some(Step::Part(_)) => "Phased Macro".to_string(),
+                Some(Step::Part(MacroPart::Sequence)) => tr("Sequence Macro").to_string(),
+                Some(Step::Part(_)) => tr("Phased Macro").to_string(),
                 _ => {
                     let (min, max) = self
                         .seq
@@ -1224,7 +1300,7 @@ impl App {
                     }
                 }
             };
-            let top = rect(o, 82., 10., 150., 34.);
+            let top = rect(o, 82., 10., record_left - 90., 34.);
             let mut title = child(ui, top, "duration");
             title.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(Label::new(RichText::new(&summary).size(14.).color(INK)).truncate())
@@ -1242,7 +1318,7 @@ impl App {
         } else if delete && !shortcut || trash {
             self.selection_command(SelectionCommand::Delete);
         }
-        let record = rect(o, 240., 14., 94., 26.);
+        let record = rect(o, record_left, 14., record_width, 26.);
         let arrow = rect(o, 334., 14., 28., 26.);
         let res = hit(ui, record, "record");
         let settings = hit(ui, arrow, "record-options");
@@ -1250,22 +1326,18 @@ impl App {
             ui.painter()
                 .rect_filled(r, 2, if hover { EDGE } else { Color32::from_gray(111) });
         }
-        let c = record.left_center() + vec2(22., 0.);
+        let c = record.left_center() + vec2(14., 0.);
         ui.painter().circle(
             c,
             5.,
             Color32::from_rgb(205, 50, 62),
             Stroke::new(2., Color32::WHITE),
         );
-        text(
+        fit_label(
             ui,
-            record.center() + vec2(8., 0.),
-            Align2::CENTER_CENTER,
-            if self.editor.game_name.is_some() {
-                "ARM"
-            } else {
-                "RECORD"
-            },
+            record.with_min_x(c.x + 11.).with_max_x(record.right() - 3.),
+            Align::Center,
+            record_text,
             12.,
             Color32::WHITE,
         );
@@ -1277,9 +1349,9 @@ impl App {
         ));
         if res
             .on_hover_text(if self.editor.game_name.is_some() {
-                "Arm a take in the selected game. Use the function key to start or stop."
+                tr("Arm a take in the selected game. Use the function key to start or stop.")
             } else {
-                "Record in this window. Escape or switching windows stops capture."
+                tr("Record in this window. Escape or switching windows stops capture.")
             })
             .clicked()
             || shortcut
@@ -1354,7 +1426,7 @@ impl App {
                     points,
                     Stroke::new(1.6, if r.hovered() { GREEN } else { INK }),
                 ));
-                if r.on_hover_text(if i == 0 { "Undo" } else { "Redo" })
+                if r.on_hover_text(if i == 0 { tr("Undo") } else { tr("Redo") })
                     .clicked()
                     || if i == 0 { undo } else { redo }
                 {
@@ -1368,9 +1440,16 @@ impl App {
         let save = rect(o, 480., 14., 100., 26.);
         ui.painter()
             .rect_filled(save, 2, if can_save { GREEN } else { SELECTED });
-        text(ui, save.center(), Align2::CENTER_CENTER, "SAVE", 12., BLACK);
+        fit_label(
+            ui,
+            save.shrink2(vec2(5., 0.)),
+            Align::Center,
+            tr("SAVE"),
+            12.,
+            BLACK,
+        );
         if (hit(ui, save, "save")
-            .on_hover_text("Save to the local library")
+            .on_hover_text(tr("Save to the local library"))
             .clicked()
             || save_key)
             && can_save
@@ -1384,18 +1463,21 @@ impl App {
     }
 
     fn bind_details(&mut self, ui: &mut Ui) {
-        overline(ui, "KEY BINDS");
+        overline(ui, tr("KEY BINDS"));
         if let Some(name) = &self.editor.saved {
-            caption(ui, format!("Saved profiles using “{name}”"));
+            caption(ui, trf!("Saved profiles using “{0}”", name));
         } else {
             caption(
                 ui,
-                "Save this macro locally to make it available in Customize.",
+                tr("Save this macro locally to make it available in Customize."),
             );
         }
         if self.online
             && ui
-                .add_enabled(self.ready(), Raised(Button::new("Read assignments"), false))
+                .add_enabled(
+                    self.ready(),
+                    Raised(Button::new(tr("Read assignments")), false),
+                )
                 .clicked()
         {
             self.read_assignments();
@@ -1420,7 +1502,11 @@ impl App {
                         ui,
                         format!(
                             "{}  ·  {label}  ·  {}",
-                            if key >= 256 { "Hypershift" } else { "Standard" },
+                            if key >= 256 {
+                                "Hypershift"
+                            } else {
+                                tr("Standard")
+                            },
                             editing::playback(binding)
                         ),
                     );
@@ -1441,13 +1527,20 @@ impl App {
                             continue;
                         }
                         local_count += 1;
-                        let layer_name = if index == 0 { "Standard" } else { "Hypershift" };
+                        let layer_name = if index == 0 {
+                            tr("Standard")
+                        } else {
+                            "Hypershift"
+                        };
                         let label = p
                             .layout()
                             .buttons
                             .iter()
                             .find(|b| &b.id == key)
-                            .map_or_else(|| key.clone(), |b| format!("{}  ·  {}", b.view, b.label));
+                            .map_or_else(
+                                || key.clone(),
+                                |b| format!("{}  ·  {}", tr(&b.view), input_caption(&b.label)),
+                            );
                         ui.label(format!("{profile}  ·  {}", p.name));
                         caption(
                             ui,
@@ -1461,13 +1554,13 @@ impl App {
             }
         }
         if saved.is_some() && local_count == 0 {
-            caption(ui, "No saved profile uses this name.");
+            caption(ui, tr("No saved profile uses this name."));
         }
         if !self.online {
             return;
         }
         ui.separator();
-        overline(ui, "ON MOUSE");
+        overline(ui, tr("ON MOUSE"));
         let expected = if self.editor.onboard.is_some() {
             self.editor.original.name.as_str()
         } else {
@@ -1488,48 +1581,55 @@ impl App {
             if !found && self.editor.onboard.is_none() {
                 caption(
                     ui,
-                    "Name matches only. Open an onboard slot to check its events.",
+                    tr("Name matches only. Open an onboard slot to check its events."),
                 );
             }
             found = true;
             if !self.snap.ids.contains(&id) {
                 caption(
                     ui,
-                    "Previous slot reference. Confirm playback before uninstalling the original Razer software.",
+                    tr(
+                        "Previous slot reference. Confirm playback before uninstalling the original Razer software.",
+                    ),
                 );
             }
             ui.label(button_label(model, key));
             caption(
                 ui,
-                format!(
-                    "Slot {id} · {} · {}",
-                    if key >= 256 { "HyperShift" } else { "Standard" },
+                trf!(
+                    "Slot {0} · {1} · {2}",
+                    id,
+                    if key >= 256 {
+                        "HyperShift"
+                    } else {
+                        tr("Standard")
+                    },
                     kind.label()
                 ),
             );
         }
         if !found {
-            caption(ui, "No matching bindings in the last read.");
+            caption(ui, tr("No matching bindings in the last read."));
         }
         ui.separator();
         self.upload_controls(ui);
-        if command(ui, "Open Customize").clicked() {
+        if command(ui, tr("Open Customize")).clicked() {
             self.go(Screen::Customize);
         }
     }
     fn upload_controls(&mut self, ui: &mut Ui) {
         caption(
             ui,
-            "Writing a copy stores the events only. Use Assign to device to bind a button.",
+            tr("Writing a copy stores the events only. Use Assign to device to bind a button."),
         );
         let valid = self
             .seq
             .resolved(&self.library.macros)
             .and_then(|s| Ok((s.encode()?.len(), s)));
         let on_mouse = self.snap.names.values().any(|name| name == &self.seq.name);
-        let upload = primary(ui, "Write new to mouse", self.ready() && valid.is_ok());
+        let upload = primary(ui, tr("Write new to mouse"), self.ready() && valid.is_ok());
         match valid {
-            Err(e) => caption(ui, e.to_string()),
+            Err(e) => caption(ui, notice(e.to_string())),
             Ok((len, seq)) => {
                 if upload {
                     self.confirmation = Some(Job::Upload(seq.into_owned(), None));
@@ -1537,13 +1637,15 @@ impl App {
                 if on_mouse {
                     caption(
                         ui,
-                        "A macro with this name is already on the mouse. Writing creates a separate copy.",
+                        tr(
+                            "A macro with this name is already on the mouse. Writing creates a separate copy.",
+                        ),
                     );
                 } else {
                     caption(
                         ui,
-                        format!(
-                            "{} bytes · Save locally to assign by name in Customize.",
+                        trf!(
+                            "{0} bytes · Save locally to assign by name in Customize.",
                             len
                         ),
                     );
@@ -1583,6 +1685,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_languages_only_renames_an_untouched_empty_editor() {
+        let mut app = App::workspace(&Context::default());
+        app.first_macro();
+        app.translate_empty_macro(Language::Japanese);
+        assert_eq!(app.seq.name, Language::Japanese.text("New macro"));
+        assert!(!app.dirty());
+
+        for saved in [true, false] {
+            app.open_sequence(App::empty_macro(), saved);
+            if !saved {
+                app.seq.steps.push(Step::Delay(10));
+            }
+            app.translate_empty_macro(Language::Japanese);
+            assert_eq!(app.seq.name, "New macro");
+        }
+    }
 
     #[test]
     fn record_settings_keep_choices_but_never_the_game_or_an_active_take() {

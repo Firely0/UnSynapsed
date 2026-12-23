@@ -24,10 +24,7 @@ mod platform {
         ffi::c_void,
         mem::offset_of,
         ptr::null_mut,
-        sync::{
-            Mutex,
-            atomic::{AtomicU32, Ordering},
-        },
+        sync::{Condvar, Mutex},
     };
     use windows_sys::Win32::{
         Foundation::POINT,
@@ -45,9 +42,41 @@ mod platform {
         },
     };
 
-    // The callback can run concurrently, including during registration. It
-    // accesses only an atomic with static lifetime, never the worker or UI.
-    static DISPLAY: AtomicU32 = AtomicU32::new(u32::MAX);
+    // Registration can return before Windows delivers the initial status.
+    // Never lock SUBSCRIPTION in the callback: Windows can also invoke it
+    // synchronously while registering or wait for it during cancellation.
+    #[derive(Default)]
+    struct Display {
+        value: Mutex<Option<u32>>,
+        ready: Condvar,
+    }
+    impl Display {
+        fn update(&self, value: Option<u32>) {
+            if let Ok(mut state) = self.value.lock() {
+                *state = value;
+                self.ready.notify_all();
+            }
+        }
+        fn off(&self, first: bool) -> Option<bool> {
+            let mut state = self.value.lock().ok()?;
+            if first && state.is_none() {
+                state = self
+                    .ready
+                    .wait_timeout_while(state, Duration::from_millis(150), |v| v.is_none())
+                    .ok()?
+                    .0;
+            }
+            match *state {
+                Some(0) => Some(true),
+                Some(1 | 2) => Some(false), // On or dimmed.
+                _ => None,
+            }
+        }
+    }
+    static DISPLAY: Display = Display {
+        value: Mutex::new(None),
+        ready: Condvar::new(),
+    };
     static SUBSCRIPTION: Mutex<Option<HPOWERNOTIFY>> = Mutex::new(None);
 
     unsafe extern "system" fn changed(_: *const c_void, event: u32, setting: *const c_void) -> u32 {
@@ -62,7 +91,7 @@ mod platform {
                         .byte_add(offset_of!(POWERBROADCAST_SETTING, Data))
                         .cast::<u32>()
                         .read_unaligned();
-                    DISPLAY.store(value, Ordering::Relaxed);
+                    DISPLAY.update(Some(value));
                 }
             }
         }
@@ -71,7 +100,8 @@ mod platform {
 
     fn display_off() -> Option<bool> {
         let mut subscription = SUBSCRIPTION.lock().ok()?;
-        subscription.get_or_insert_with(|| {
+        let first = subscription.is_none();
+        let handle = subscription.get_or_insert_with(|| {
             let mut params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
                 Callback: Some(changed),
                 Context: null_mut(),
@@ -96,11 +126,10 @@ mod platform {
                 0
             }
         });
-        match DISPLAY.load(Ordering::Relaxed) {
-            0 => Some(true),
-            1 | 2 => Some(false), // On or dimmed.
-            _ => None,
+        if *handle == 0 {
+            return None;
         }
+        DISPLAY.off(first)
     }
 
     pub(super) fn stop() {
@@ -114,7 +143,7 @@ mod platform {
                 return;
             }
             *subscription = None;
-            DISPLAY.store(u32::MAX, Ordering::Relaxed);
+            DISPLAY.update(None);
         }
     }
 
@@ -143,6 +172,25 @@ mod platform {
                 display_off: display_off(),
                 pointer: (GetCursorPos(&mut point) != 0).then_some((point.x, point.y)),
             }
+        }
+    }
+
+    #[test]
+    fn registration_accepts_delayed_display_state_and_forgets_it_after_stop() {
+        let display = Display::default();
+        assert_eq!(display.off(false), None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| display.update(Some(1)));
+            assert_eq!(display.off(true), Some(false));
+        });
+        for (state, expected) in [
+            (Some(0), Some(true)),
+            (Some(2), Some(false)),
+            (Some(3), None),
+            (None, None),
+        ] {
+            display.update(state);
+            assert_eq!(display.off(false), expected);
         }
     }
 

@@ -21,17 +21,26 @@ crc32c.workspace = true
 md5.workspace = true
 ring.workspace = true
 roxmltree.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_json_canonicalizer.workspace = true
 snap.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 unsynapsed-base.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-core-data.workspace = true
+objc2-foundation.workspace = true
 
 [dev-dependencies]
 unsynapsed-base.workspace = true

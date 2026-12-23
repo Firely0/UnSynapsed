@@ -161,12 +161,13 @@ impl App {
         if self.save_mixers(&bank) {
             self.mixer.dialog = None;
             let p = &bank.presets[&id];
+            let title = presets::preset_name(id, &p.name);
             self.msg = if self.mixer.change(p) {
-                format!("Stream Mixer · {}", p.name)
+                trf!("Stream Mixer · {0}", title)
             } else {
-                format!(
-                    "{} uses different audio devices. Start Stream Mixer to use them.",
-                    p.name
+                trf!(
+                    "{0} uses different audio devices. Start Stream Mixer to use them.",
+                    title
                 )
             };
         }
@@ -189,10 +190,10 @@ impl App {
             card(ui, |ui| {
                 let p = bank.presets.get_mut(&bank.current).unwrap();
                 ui.horizontal_wrapped(|ui| {
-                    heading(ui, "Stream Mixer");
+                    heading(ui, tr("Stream Mixer"));
                     if let Some(s) = &state.session {
-                        ui.label(if s.started() { "Live" } else { "Opening…" });
-                        if command(ui, "Stop mixer").clicked() {
+                        ui.label(if s.started() { tr("Live") } else { tr("Opening…") });
+                        if command(ui, tr("Stop mixer")).clicked() {
                             s.stop();
                         }
                     } else {
@@ -200,7 +201,7 @@ impl App {
                             && !self.routing_audio()
                             && state.scan.is_none()
                             && state.devices.as_ref().is_some_and(Result::is_ok);
-                        if primary(ui, "Start mixer", ready) {
+                        if primary(ui, tr("Start mixer"), ready) {
                             let devices = state.devices.as_ref().unwrap().as_ref().unwrap();
                             match p.check(pid, devices) {
                                 Ok(()) => state.dialog = Some(Dialog::Start),
@@ -211,7 +212,7 @@ impl App {
                     if ui
                         .add_enabled(
                             !active && state.scan.is_none(),
-                            Button::new("Refresh devices"),
+                            Button::new(tr("Refresh devices")),
                         )
                         .clicked()
                     {
@@ -219,30 +220,30 @@ impl App {
                     }
                 });
                 let pane = crate::launcher::properties::Pane::Mixer;
-                if ui.link(RichText::new(pane.label()).size(14.).color(INK).underline()).clicked()
+                if ui.link(RichText::new(tr(pane.label())).size(14.).color(INK).underline()).clicked()
                     && let Err(e)=pane.open(){
                     self.info(format!("Could not open sound settings. {e}"));
                 }
                 if !connected {
-                    caption(ui, "Connect the device to start mixing.");
+                    caption(ui, tr("Connect the device to start mixing."));
                 }
                 if self.routing_audio() {
                     caption(
                         ui,
-                        "Stop the current audio preview or routing session first.",
+                        tr("Stop the current audio preview or routing session first."),
                     );
                 }
                 if !same {
                     caption(
                         ui,
-                        "Another device has an active mixer. Stop it in the title bar.",
+                        tr("Another device has an active mixer. Stop it in the title bar."),
                     );
                 }
                 if state.scan.is_some() {
-                    caption(ui, "Reading local audio devices…");
+                    caption(ui, tr("Reading local audio devices…"));
                 }
                 if let Some(Err(e)) = &state.devices {
-                    caption(ui, e);
+                    caption(ui, notice(e));
                 }
                 if let Some(s) = &state.session {
                     state.meters(s.peaks());
@@ -252,7 +253,7 @@ impl App {
                     if devices.inputs.available.is_empty() {
                         caption(
                             ui,
-                            "No recording devices available. Check microphone access, then refresh to add inputs.",
+                            tr("No recording devices available. Check microphone access, then refresh to add inputs."),
                         );
                     }
                     if matches!(state.dialog, Some(Dialog::Start)) {
@@ -322,32 +323,38 @@ fn review_routes(
 ) -> Option<bool> {
     let mut decision = None;
     ui.separator();
-    overline(ui, "REVIEW AUDIO ROUTING");
+    overline(ui, tr("REVIEW AUDIO ROUTING"));
     for (name, f) in feeds {
         let kind = match f {
-            Feed::Input(_) => "Record input",
-            Feed::Output(_) => "Listen to output",
+            Feed::Input(_) => tr("Record input"),
+            Feed::Output(_) => tr("Listen to output"),
         };
         ui.label(format!(
             "{kind} · {} · {}",
-            name,
-            devices.source(f).label(f.key())
+            tr(name),
+            devices.source(f).label_or(f.key(), tr("Unavailable"))
         ));
     }
     for (name, k) in outputs {
         if let Some(id) = k {
-            ui.label(format!("{} → {}", name, devices.outputs.label(id)));
+            ui.label(format!(
+                "{} → {}",
+                tr(name),
+                devices.outputs.label_or(id, tr("Unavailable"))
+            ));
         }
     }
     caption(
         ui,
-        "These inputs stay open even when muted. Output capture hears every app playing there. Use headphones to avoid feedback and a separate virtual output for your streaming app. Audio stops when you hide UnSynapsed in the tray.",
+        tr(
+            "These inputs stay open even when muted. Output capture hears every app playing there. Use headphones to avoid feedback and a separate virtual output for your streaming app. Audio stops when you hide UnSynapsed in the tray.",
+        ),
     );
     ui.horizontal_wrapped(|ui| {
-        if command(ui, "Cancel").clicked() {
+        if command(ui, tr("Cancel")).clicked() {
             decision = Some(false);
         }
-        if primary(ui, "Start audio", ready) {
+        if primary(ui, tr("Start audio"), ready) {
             decision = Some(true);
         }
     });

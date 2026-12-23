@@ -39,7 +39,7 @@ impl Search {
                 Err(TryRecvError::Empty) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Looking for installed games…");
+                        ui.label(tr("Looking for installed games…"));
                     });
                     return Ok(None);
                 }
@@ -57,16 +57,18 @@ impl Search {
         if results.games.is_empty() {
             caption(
                 ui,
-                "No local installations found. Browse for a program or choose one that is running.",
+                tr(
+                    "No local installations found. Browse for a program or choose one that is running.",
+                ),
             );
         } else {
             ui.horizontal_wrapped(|ui| {
-                overline(ui, "INSTALLED GAMES");
+                overline(ui, tr("INSTALLED GAMES"));
                 ui.label(results.games.len().to_string());
             });
             ui.add(
                 TextEdit::singleline(&mut self.query)
-                    .hint_text("Filter installations")
+                    .hint_text(tr("Filter installations"))
                     .desired_width(f32::INFINITY),
             );
             let query = self.query.trim().to_lowercase();
@@ -86,7 +88,7 @@ impl Search {
                 })
                 .collect::<Vec<_>>();
             if rows.is_empty() {
-                caption(ui, "No games match this search.");
+                caption(ui, tr("No games match this search."));
             }
             ScrollArea::vertical()
                 .id_salt("game-scan")
@@ -115,12 +117,12 @@ impl Search {
             if results.truncated {
                 caption(
                     ui,
-                    "Showing the first 2,048 installations. Browse to choose another program.",
+                    tr("Showing the first 2,048 installations. Browse to choose another program."),
                 );
             }
             caption(
                 ui,
-                "Pick an installation to review the program and cover before saving.",
+                tr("Pick an installation to review the program and cover before saving."),
             );
         }
         ui.separator();

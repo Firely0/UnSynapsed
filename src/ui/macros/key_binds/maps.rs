@@ -31,7 +31,7 @@ impl App {
         products: &[&Product],
         mouse: bool,
     ) {
-        let mouse_label = self.profile_label(Target::Mouse).to_owned();
+        let mouse_label = self.profile_caption(Target::Mouse).to_owned();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(16., 16.);
             let mut device = |pid: Option<u16>, title: &str, profile: &str| {
@@ -79,7 +79,7 @@ impl App {
                     .library
                     .products
                     .get(&p.model)
-                    .map_or("Default", |s| s.selected.as_str());
+                    .map_or(tr("Default"), |s| s.selected.as_str());
                 device(Some(p.model), p.name, profile);
             }
         });

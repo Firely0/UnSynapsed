@@ -210,6 +210,90 @@ fn audio_valkyrie_uses_full_report_xor_and_zero_based_indicators() {
 }
 
 #[test]
+fn kraken_hub_interleaves_unsolicited_status_with_link_battery_and_display_replies() -> Result<()> {
+    // Hub capture described in Sebax95/Razer-Kraken-V4-Pro-Battery-Detector-Linux.
+    // Command 20 can also be an unsolicited status on the same endpoint.
+    let m = model(0x568).unwrap();
+    let mut status = [0; 64];
+    status[..15].copy_from_slice(&[2, 2, 96, 0, 0, 0, 6, 0, 128, 128, 32, 2, 2, 1, 0]);
+    status[62] = xor(&status[..62]);
+    assert!(dock_status(&status));
+    for (op, value) in [
+        (Connected, 1),
+        (Battery, 84),
+        (Charging, 0),
+        (Assign(Setting::Dial), 23),
+    ] {
+        let sent = m.frame(op, None, 1);
+        let mut good = sent;
+        good[1] = 2;
+        if sent[7] == 23 {
+            good[6] = 1;
+            good[9] = value;
+        } else {
+            good[6] = 5;
+            good[11..14].copy_from_slice(&[1, 1, value]);
+        }
+        good[62] = xor(&good[..62]);
+        let mut stale = good;
+        stale[2] ^= 1;
+        let mut other = good;
+        other[if sent[7] == 23 { 8 } else { 10 }] ^= 1;
+        let mut incoming = [status, stale, other, good].into_iter();
+        let reply = m.interrupt_reply(&sent, |wire, timeout| {
+            assert!((1..=400).contains(&timeout));
+            *wire = incoming.next().unwrap();
+            Ok(64)
+        })?;
+        assert_eq!(m.decode(op, &sent, &reply)?, u16::from(value));
+        assert!(incoming.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn unsolicited_headset_input_is_bounded_and_never_masks_a_bad_matching_reply() {
+    for pid in [0x567, 0x568, 0x56c, 0x565, 0x577, 0x588, 0x592] {
+        let m = model(pid).unwrap();
+        let sent = m.frame(Battery, None, 1);
+        let mut reads = 0;
+        let timeout = m.interrupt_reply(&sent, |buf, _| {
+            reads += 1;
+            *buf = sent;
+            if m.v4() {
+                buf[8] ^= 1;
+            } else {
+                buf[11] = 2;
+            }
+            Ok(64)
+        });
+        assert!(timeout.is_err());
+        assert!((1..=32).contains(&reads));
+        assert!(m.interrupt_reply(&sent, |_, _| Ok(0)).is_err());
+        assert!(
+            m.interrupt_reply(&sent, |buf, _| {
+                buf[0] = sent[0];
+                Ok(13)
+            })
+            .is_err()
+        );
+        reads = 0;
+        let bad = m
+            .interrupt_reply(&sent, |buf, _| {
+                reads += 1;
+                *buf = sent;
+                buf[1] = 2;
+                buf[11] = 1;
+                buf[62] ^= 127;
+                Ok(64)
+            })
+            .unwrap();
+        assert_eq!(reads, 1);
+        assert!(m.decode(Battery, &sent, &bad).is_err());
+    }
+}
+
+#[test]
 fn receiver_status_decodes_radio_independently_of_bluetooth() {
     for pid in [0x565, 0x568, 0x577, 0x592, 0xa61, 0xa81] {
         let m = model(pid).unwrap();

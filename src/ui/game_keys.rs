@@ -1,5 +1,6 @@
 //! Opt in to foreground-only game rules for one profile and executable.
 //! Linked Games can remember explicitly reviewed mappings. Device tests are temporary.
+pub(super) mod labels;
 mod linked;
 use super::*;
 use crate::{
@@ -145,19 +146,24 @@ impl App {
                 .get(&s.game)
                 .map_or(s.game.as_str(), |g| g.title(&s.game));
             let status = if testing.is_some() {
-                "Testing switches"
+                tr("Testing switches")
             } else if s.typing_mode() {
-                "Typing Mode"
+                tr("Typing Mode")
             } else if s.active() {
-                "On"
+                tr("On")
             } else {
-                "Waiting for focus"
+                tr("Waiting for focus")
             };
-            let desc = format!("Local key playback · {title} · {} · {status}", s.profile);
+            let desc = trf!(
+                "Local key playback · {0} · {1} · {2}",
+                title,
+                s.profile,
+                status
+            );
             let mut stop = false;
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(GREEN, desc);
-                if command(ui, "Stop").clicked() {
+                if command(ui, tr("Stop")).clicked() {
                     stop = true;
                 }
             });
@@ -168,13 +174,15 @@ impl App {
             if let Some(test) = testing {
                 caption(
                     ui,
-                    "Press and release each key below. Playback stays off until you enable it. The test ends after 90 seconds.",
+                    tr(
+                        "Press and release each key below. Playback stays off until you enable it. The test ends after 90 seconds.",
+                    ),
                 );
                 ui.horizontal_wrapped(|ui| {
                     for (name, verified, raw) in &test {
                         let mm = f32::from(crate::game_keys::pad::physical(s.pid, *raw)) / 10000.;
                         let text = if *verified {
-                            format!("{name}   Ready")
+                            trf!("{0}   Ready", name)
                         } else {
                             format!("{name}   {mm:.1} mm")
                         };
@@ -185,7 +193,7 @@ impl App {
                 if ui
                     .add_enabled(
                         test.iter().all(|(_, ok, _)| *ok),
-                        Button::new("Enable for this session"),
+                        Button::new(tr("Enable for this session")),
                     )
                     .clicked()
                     && let Some(s) = &mut self.game_keys.armed
@@ -207,7 +215,7 @@ impl App {
             Ok(c) if c.empty() && c.skipped().is_empty() => return,
             Ok(c) => c,
             Err(e) => {
-                caption(ui, format!("Local key playback · {e}"));
+                caption(ui, trf!("Local key playback · {0}", notice(e.to_string())));
                 return;
             }
         };
@@ -219,9 +227,9 @@ impl App {
             heading(
                 ui,
                 if mouse {
-                    "Local button playback"
+                    tr("Local button playback")
                 } else {
-                    "Local key playback"
+                    tr("Local key playback")
                 },
             );
             if !self.game_keys.linked.is_empty() {
@@ -234,20 +242,20 @@ impl App {
             }
             if !config.assigned().is_empty() {
                 let count = config.assigned().len();
-                CollapsingHeader::new(format!("Key assignments  ·  {count}"))
+                CollapsingHeader::new(trf!("Key assignments  ·  {0}", count))
                     .default_open(count <= 6)
                     .show(ui, |ui| {
                         for label in config.assigned() {
-                            ui.label(label);
+                            ui.label(labels::assignment(label));
                         }
                     });
             }
             if !config.skipped().is_empty() {
                 ui.collapsing(
-                    format!("Unavailable assignments  ·  {}", config.skipped().len()),
+                    trf!("Unavailable assignments  ·  {0}", config.skipped().len()),
                     |ui| {
                         for msg in config.skipped() {
-                            caption(ui, msg);
+                            caption(ui, labels::skipped(msg));
                         }
                     },
                 );
@@ -258,14 +266,15 @@ impl App {
             if let Some(label) = self.conflicting_shortcut(&config) {
                 caption(
                     ui,
-                    format!(
-                        "Change or disable the global shortcut {label} before using these keys."
+                    trf!(
+                        "Change or disable the global shortcut {0} before using these keys.",
+                        label
                     ),
                 );
                 return;
             }
             if self.playback.contains_key(&p.pid) {
-                caption(ui, "Stop the other local input session before testing.");
+                caption(ui, tr("Stop the other local input session before testing."));
                 return;
             }
             let summary = if config.pairs.is_empty() {
@@ -294,32 +303,38 @@ impl App {
                 if !ports.is_empty() {
                     caption(
                         ui,
-                        "Testing opens the selected virtual devices in neutral. Only the focused game receives movement after you enable playback.",
+                        tr(
+                            "Testing opens the selected virtual devices in neutral. Only the focused game receives movement after you enable playback.",
+                        ),
                     );
                     let mut hints = std::collections::BTreeSet::new();
                     for port in ports {
                         if hints.insert(port.backend()) {
-                            caption(ui, port.backend());
+                            caption(ui, tr(port.backend()));
                         }
                     }
                 }
-                let rows = plan.descriptions();
+                let rows = plan.rules().map(|(name, rule)| labels::travel(name, rule));
                 if rows.len() > 5 {
-                    CollapsingHeader::new(format!("{}  ·  {} switches", plan.label(), rows.len()))
-                        .id_salt(("local-travel", p.pid))
-                        .show(ui, |ui| {
-                            ScrollArea::vertical()
-                                .id_salt("switches")
-                                .max_height(240.)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    for line in rows {
-                                        ui.label(line);
-                                    }
-                                });
-                        });
+                    CollapsingHeader::new(trf!(
+                        "{0}  ·  {1} switches",
+                        tr(plan.label()),
+                        rows.len()
+                    ))
+                    .id_salt(("local-travel", p.pid))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("switches")
+                            .max_height(240.)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for line in rows {
+                                    ui.label(line);
+                                }
+                            });
+                    });
                 } else {
-                    ui.label(plan.label());
+                    ui.label(tr(plan.label()));
                     for line in rows {
                         ui.label(line);
                     }
@@ -327,9 +342,13 @@ impl App {
                 caption(
                     ui,
                     if p.pid == 0x244 {
-                        "Testing temporarily reads keypad travel. Stop to restore the standard input mode."
+                        tr(
+                            "Testing temporarily reads keypad travel. Stop to restore the standard input mode.",
+                        )
                     } else {
-                        "Testing temporarily reads switch travel. Stop to return to onboard mode. Saved keys stay on the keyboard."
+                        tr(
+                            "Testing temporarily reads switch travel. Stop to return to onboard mode. Saved keys stay on the keyboard.",
+                        )
                     },
                 );
                 let quiet = plan
@@ -337,31 +356,30 @@ impl App {
                     .map(crate::bindings::key_name)
                     .collect::<Vec<_>>();
                 if !quiet.is_empty() {
-                    ui.colored_label(Color32::from_rgb(243,185,76),"Keyboard Input Passthrough is off. This also mutes ordinary keys on other keyboards while the game has focus.");
-                    ui.collapsing(
-                        format!("Show {} additional muted keys", quiet.len()),
-                        |ui| {
-                            ui.label(quiet.join("   "));
-                        },
-                    );
+                    ui.colored_label(Color32::from_rgb(243,185,76),tr("Keyboard Input Passthrough is off. This also mutes ordinary keys on other keyboards while the game has focus."));
+                    ui.collapsing(trf!("Show {0} additional muted keys", quiet.len()), |ui| {
+                        ui.label(quiet.join("   "));
+                    });
                 }
             }
             #[cfg(windows)]
             if let Some(labels) = config.blocked_labels() {
-                ui.label(format!("Disabled    {labels}"));
+                ui.label(trf!("Disabled    {0}", labels));
             }
-            caption(ui, config.warning(mouse));
+            caption(ui, notice(config.warning(mouse)));
             if config.legacy_macros().is_some() {
-                caption(ui, LEGACY_MACRO_HINT);
+                caption(ui, tr(LEGACY_MACRO_HINT));
             }
             caption(
                 ui,
-                "Games using raw input may ignore these changes. Editing these rules, switching profiles or quitting stops playback.",
+                tr(
+                    "Games using raw input may ignore these changes. Editing these rules, switching profiles or quitting stops playback.",
+                ),
             );
             if !self.hardware.connected.contains(&p.pid) || self.catalog_preview(p.pid) {
                 caption(
                     ui,
-                    "Connect the device and select the active profile first.",
+                    tr("Connect the device and select the active profile first."),
                 );
                 return;
             }
@@ -376,7 +394,7 @@ impl App {
                 .collect::<Vec<_>>();
             games.sort_by_cached_key(|g| g.1.to_lowercase());
             if games.is_empty() {
-                if command(ui, "Add an executable in Linked Games").clicked() {
+                if command(ui, tr("Add an executable in Linked Games")).clicked() {
                     self.go(Screen::Games);
                 }
                 return;
@@ -388,7 +406,7 @@ impl App {
                 ComboBox::from_id_salt(("game-key-target", p.pid))
                     .width(248.)
                     .truncate()
-                    .selected_text(selection(current).map_or("Choose a game", |g| &g.1))
+                    .selected_text(selection(current).map_or(tr("Choose a game"), |g| &g.1))
                     .show_ui(ui, |ui| {
                         for (id, title, path) in &games {
                             ui.selectable_value(current, Some(id.clone()), title)
@@ -399,9 +417,9 @@ impl App {
                     .add_enabled(
                         selection(current).is_some(),
                         Button::new(if config.travel.is_some() {
-                            "Test switches"
+                            tr("Test switches")
                         } else {
-                            "Enable for this session"
+                            tr("Enable for this session")
                         }),
                     )
                     .clicked();
@@ -426,7 +444,7 @@ impl App {
                 }
             }
         };
-        if p.model == 0x02B3 {
+        if super::product_page::oled_keyboard(p) {
             content(ui);
         } else {
             card(ui, content);
@@ -505,28 +523,28 @@ impl App {
     pub(super) fn controller_test(&mut self, ui: &mut Ui, p: &Product) {
         use crate::game_keys::pad::Port;
         if self.game_keys.tester.is_some() {
-            if command(ui, "Stop test").clicked() {
+            if command(ui, tr("Stop test")).clicked() {
                 self.end_pad_test();
             }
             caption(
                 ui,
-                "Press the assigned keys. Leaving this view or switching apps ends the test.",
+                tr("Press the assigned keys. Leaving this view or switching apps ends the test."),
             );
             return;
         }
         let Some(set) = self.library.products.get(&p.model) else {
-            caption(ui, "Assign a controller action to a key to test it.");
+            caption(ui, tr("Assign a controller action to a key to test it."));
             return;
         };
         let plan = match Config::saved(p, Some(set)) {
             Ok(c) => c.travel,
             Err(e) => {
-                caption(ui, e.to_string());
+                caption(ui, notice(e.to_string()));
                 return;
             }
         };
         let Some(plan) = plan.filter(|v| v.ports().contains(&Port::Controller)) else {
-            caption(ui, "Assign a controller action to a key to test it.");
+            caption(ui, tr("Assign a controller action to a key to test it."));
             return;
         };
         if !self.hardware.connected.contains(&p.pid)
@@ -535,7 +553,7 @@ impl App {
         {
             caption(
                 ui,
-                "Connect the keyboard by USB and select the active profile to test it.",
+                tr("Connect the keyboard by USB and select the active profile to test it."),
             );
             return;
         }
@@ -545,17 +563,22 @@ impl App {
             || self.recorder.is_some()
             || self.editor.game_take.is_some()
         {
-            caption(ui, "Stop playback or recording before starting the test.");
+            caption(
+                ui,
+                tr("Stop playback or recording before starting the test."),
+            );
             return;
         }
         caption(
             ui,
-            "Read key travel for 90 seconds in temporary software mode. No virtual controller is opened. Stop restores onboard mode.",
+            tr(
+                "Read key travel for 90 seconds in temporary software mode. No virtual controller is opened. Stop restores onboard mode.",
+            ),
         );
         if ui
             .add_enabled(
                 self.pending.is_none() && !self.product.assigning(),
-                Button::new("Start test"),
+                Button::new(tr("Start test")),
             )
             .clicked()
         {

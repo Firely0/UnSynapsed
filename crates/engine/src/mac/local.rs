@@ -312,10 +312,7 @@ impl LocalInput {
         // Each read pumps only this listener's sources on the worker.
         let name = std::ffi::CString::new(format!("UnSynapsed.Local.{pid}.{mask}"))?;
         let mode = cf_string(&name)?;
-        ensure!(
-            unsafe { IOHIDDeviceOpen(d.0, options) } == 0,
-            "Cannot open device input. Check Input Monitoring"
-        );
+        check_open(unsafe { IOHIDDeviceOpen(d.0, options) })?;
         let device = Device(d, options);
         let state = Rc::new(State {
             sender: device.0.0,

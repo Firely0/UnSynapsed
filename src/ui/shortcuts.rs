@@ -284,7 +284,7 @@ pub(super) struct OptionRow {
 }
 fn preset(name: &str, mods: u8, usage: u16) -> OptionRow {
     OptionRow {
-        label: name.into(),
+        label: tr(name).into(),
         binding: Binding {
             value: usage,
             mods,
@@ -295,7 +295,7 @@ fn preset(name: &str, mods: u8, usage: u16) -> OptionRow {
 }
 fn media(name: &str, usage: u16) -> OptionRow {
     OptionRow {
-        label: name.into(),
+        label: tr(name).into(),
         binding: Binding {
             value: usage,
             kind: ActionKind::Media,
@@ -472,20 +472,30 @@ impl App {
                 for backward in [false, true] {
                     items.push((
                         Cycle { model, backward },
-                        format!("{name} · Cycle {}", if backward { "down" } else { "up" }),
+                        format!(
+                            "{name} · {}",
+                            if backward {
+                                tr("Cycle down")
+                            } else {
+                                tr("Cycle up")
+                            }
+                        ),
                     ));
                 }
             }
         }
         for action in sound::CYCLE {
-            items.push((Speakers(action), action.label().to_owned()));
+            items.push((Speakers(action), tr(action.label()).to_owned()));
         }
         for action in crate::catalog::levels::MicAction::ALL {
-            items.push((Mic(action), action.name().into()));
+            items.push((Mic(action), tr(action.name()).into()));
         }
         if !self.brightness_targets().is_empty() {
             for action in backlight::Action::ALL {
-                items.push((GlobalBrightness(action), brightness::label(action).into()));
+                items.push((
+                    GlobalBrightness(action),
+                    tr(brightness::label(action)).into(),
+                ));
             }
         }
         for &model in backlight::models() {
@@ -493,7 +503,7 @@ impl App {
                 for action in backlight::Action::ALL {
                     items.push((
                         Backlight { model, action },
-                        format!("{} · {}", games::device_name(model), action.name()),
+                        format!("{} · {}", games::device_name(model), tr(action.name())),
                     ));
                 }
             }
@@ -534,15 +544,15 @@ impl App {
                                 slot: key.clone(),
                                 action,
                             },
-                            format!("{} · Slot {slot} · {label}", p.name),
+                            trf!("{0} · Slot {1} · {2}", p.name, slot, label),
                         ));
                     };
                     for action in MapAction::STEPS {
-                        add(action, action.label());
+                        add(action, notice(action.label()));
                     }
                     for (&id, name) in maps {
                         for action in [MapAction::Select(id), MapAction::Hold(id)] {
-                            add(action, format!("{} · {name}", action.label()));
+                            add(action, format!("{} · {name}", notice(action.label())));
                         }
                     }
                 }
@@ -561,13 +571,13 @@ impl App {
             items.push((Room(all), label));
             for target in self.scene_outputs() {
                 if self.can_play_target(target) && self.scene_supported(&p, target) {
-                    let text = target.name();
+                    let text = studio::output_name(target);
                     items.push((
                         Lighting {
                             target,
                             name: name.clone(),
                         },
-                        format!("{text} lighting · {name}"),
+                        trf!("{0} lighting · {1}", text, name),
                     ));
                 }
             }
@@ -580,13 +590,13 @@ impl App {
                         revision,
                         method: Playback::Once,
                     },
-                    format!("Macro · {}", m.name),
+                    trf!("Macro · {0}", m.name),
                 ));
             }
         }
         if self.mixer_available() {
             for (&id, p) in &self.mixer_presets().presets {
-                items.push((Mixer(id), format!("Stream Mixer · {}", p.name)));
+                items.push((Mixer(id), trf!("Stream Mixer · {0}", p.name)));
             }
         }
         items
@@ -953,42 +963,42 @@ impl App {
                                 )
                                     .then_some(title.as_str())
                             })
-                            .unwrap_or("Profile unavailable");
-                        format!("{label} + {} · {name}", target.name())
+                            .unwrap_or(tr("Profile unavailable"));
+                        format!("{label} + {} · {name}", studio::output_name(*target))
                     }
                     Destination::Profile { model, slot, .. } => {
-                        format!("{} · Slot {} · Unavailable", games::device_name(*model), slot.id)
+                        trf!("{0} · Slot {1} · Unavailable", games::device_name(*model), slot.id)
                     }
                     Destination::Sensitivity { model, action } => sensitivity::label(*model, *action),
-                    Destination::Mic(action) => action.name().into(),
+                    Destination::Mic(action) => tr(action.name()).into(),
                     Destination::Mixer(id) => mixer.presets.get(id).map_or_else(
-                        || "Mixer preset unavailable".into(),
-                        |p| format!("Stream Mixer · {} · Unavailable", p.name),
+                        || tr("Mixer preset unavailable").into(),
+                        |p| trf!("Stream Mixer · {0} · Unavailable", p.name),
                     ),
-                    Destination::AudioEq(a) => a.choice.label(),
-                    Destination::Speakers(action) => action.label().to_owned(),
-                    Destination::Combined(c) => c.label(),
-                    Destination::MouseButton6 { model } => format!("{} · Mouse Button 6 · All modifiers", games::device_name(*model)),
-                    Destination::GlobalBrightness(action) => brightness::label(*action).into(),
+                    Destination::AudioEq(a) => notice(a.choice.label()),
+                    Destination::Speakers(action) => tr(action.label()).to_owned(),
+                    Destination::Combined(c) => combined::title(c),
+                    Destination::MouseButton6 { model } => trf!("{0} · Mouse Button 6 · All modifiers", games::device_name(*model)),
+                    Destination::GlobalBrightness(action) => tr(brightness::label(*action)).into(),
                     Destination::Backlight { model, action } => {
-                        format!("{} · {} · Unavailable", games::device_name(*model), action.name())
+                        trf!("{0} · {1} · Unavailable", games::device_name(*model), tr(action.name()))
                     }
                     Destination::Cycle { model, .. } => {
-                        format!("{} · Cycle · Unavailable", games::device_name(*model))
+                        trf!("{0} · Cycle · Unavailable", games::device_name(*model))
                     }
                     Destination::Room(choice) => choice.label(),
                     Destination::Lighting { name, .. } => {
-                        format!("Lighting · {name} · Unavailable")
+                        trf!("Lighting · {0} · Unavailable", name)
                     }
-                    Destination::Keymap { action, .. } => format!("{} · Unavailable", action.label()),
+                    Destination::Keymap { action, .. } => trf!("{0} · Unavailable", notice(action.label())),
                     Destination::Macro { name, revision, method } => {
                         if actions
                             .iter()
                             .any(|(a, _)| matches!(a,Destination::Macro{name:n,revision:r,..} if name==n && revision==r))
                         {
-                            format!("Macro · {name} · {}", method.detail())
+                            trf!("Macro · {0} · {1}", name, notice(method.detail()))
                         } else {
-                            format!("Macro · {name} · Review required")
+                            trf!("Macro · {0} · Review required", name)
                         }
                     }
                     Destination::Launch(a) => a.label(),
@@ -997,17 +1007,17 @@ impl App {
         };
         let mut remove = None;
         card(ui, |ui| {
-            heading(ui, "Global shortcuts");
+            heading(ui, tr("Global shortcuts"));
             #[cfg(target_os = "linux")]
             if portal {
-                caption(ui, crate::hotkeys::wayland::NOTICE);
+                caption(ui, tr(crate::hotkeys::wayland::NOTICE));
                 if self
                     .shortcuts
                     .registry
                     .errors
                     .values()
                     .any(|e| e != crate::hotkeys::wayland::PENDING)
-                    && small(ui, "Retry Wayland access").clicked()
+                    && small(ui, tr("Retry Wayland access")).clicked()
                 {
                     self.shortcuts
                         .registry
@@ -1017,7 +1027,9 @@ impl App {
             if !portal {
                 caption(
                     ui,
-                    "Use a keyboard shortcut or the same Hotkey on a Stream Deck. Keep UnSynapsed running, even in the tray.",
+                    tr(
+                        "Use a keyboard shortcut or the same Hotkey on a Stream Deck. Keep UnSynapsed running, even in the tray.",
+                    ),
                 );
             }
             for (i, l) in next.iter_mut().enumerate() {
@@ -1028,7 +1040,7 @@ impl App {
                         if let Destination::Launch(a) = &l.action {
                             label.on_hover_text(a.display());
                         }
-                        if !l.mouse6() && small(ui, "Edit").clicked() {
+                        if !l.mouse6() && small(ui, tr("Edit")).clicked() {
                             self.shortcuts.editing = Some(Draft {
                                 old: Some(l.chord),
                                 key: l.chord,
@@ -1036,20 +1048,20 @@ impl App {
                                 picker: None,
                             });
                         }
-                        if small(ui, "Remove").clicked() {
+                        if small(ui, tr("Remove")).clicked() {
                             remove = Some(i);
                         }
                     });
                     if l.mouse6() && !playback::Session::supports_button6() {
-                        caption(ui, "Mouse Button 6 needs macOS or a local X11 session.");
+                        caption(ui, tr("Mouse Button 6 needs macOS or a local X11 session."));
                     }
                     if let Some(e) = self.shortcuts.registry.errors.get(&l.chord) {
                         #[cfg(target_os = "linux")]
                         if e == crate::hotkeys::wayland::PENDING {
-                            caption(ui, e);
+                            caption(ui, notice(e));
                             return;
                         }
-                        ui.colored_label(Color32::LIGHT_RED, e);
+                        ui.colored_label(Color32::LIGHT_RED, notice(e));
                     }
                 });
             }
@@ -1091,10 +1103,10 @@ impl App {
                         .selected_text(
                             d.action
                                 .as_ref()
-                                .map_or_else(|| "Choose a device action".into(), &available),
+                                .map_or_else(|| tr("Choose a device action").into(), &available),
                         )
                         .show_ui(ui, |ui| {
-                            if !portal && ui.button("Text Function").clicked() {
+                            if !portal && ui.button(tr("Text Function")).clicked() {
                                 d.action = Some(Destination::Text(Default::default()));
                                 d.picker = None;
                                 ui.close();
@@ -1116,10 +1128,10 @@ impl App {
                 let text_ok = if let Some(Destination::Text(block)) = &mut d.action {
                     block.editor(ui);
                     if d.key.mods != 0 {
-                        caption(ui, "Choose a function key without modifiers.");
+                        caption(ui, tr("Choose a function key without modifiers."));
                     }
                     if next.iter().any(|l| l.enabled && l.chord == playback::PASTE) {
-                        caption(ui, "Remove the shortcut assigned to Paste first.");
+                        caption(ui, tr("Remove the shortcut assigned to Paste first."));
                     }
                     block.allowed(d.key, &next)
                 } else {
@@ -1179,7 +1191,7 @@ impl App {
                     triggers.push(d.key);
                     let check = playback::check(name, &self.library.macros, *revision, &triggers);
                     if let Err(e) = &check {
-                        caption(ui, e.to_string());
+                        caption(ui, notice(e.to_string()));
                     }
                     current && check.is_ok() && (!structured || *method == Playback::Once)
                 } else {
@@ -1190,14 +1202,18 @@ impl App {
                 if combined {
                     caption(
                         ui,
-                        "Choose a function key on its own. Edit the key and mouse commands in Customize.",
+                        tr(
+                            "Choose a function key on its own. Edit the key and mouse commands in Customize.",
+                        ),
                     );
                 }
                 let approved = if let Some(Destination::Keymap { action, .. }) = &d.action {
                     if matches!(action, MapAction::Hold(_)) {
                         caption(
                             ui,
-                            "Choose a function key without modifiers. Release it to switch back.",
+                            tr(
+                                "Choose a function key without modifiers. Release it to switch back.",
+                            ),
                         );
                     }
                     action.valid(d.key.mods)
@@ -1210,18 +1226,20 @@ impl App {
                     #[cfg(target_os = "linux")]
                     caption(
                         ui,
-                        "Unicode text rows replace the clipboard and paste with Ctrl+V.",
+                        tr("Unicode text rows replace the clipboard and paste with Ctrl+V."),
                     );
                     caption(
                         ui,
-                        "Use a function key on its own. Changing the active app stops playback and clears the queue. After an edit, reselect the macro to approve its new actions.",
+                        tr(
+                            "Use a function key on its own. Changing the active app stops playback and clears the queue. After an edit, reselect the macro to approve its new actions.",
+                        ),
                     );
                 }
                 if used {
-                    ui.label("This key combination already has an action.");
+                    ui.label(tr("This key combination already has an action."));
                 }
                 if !d.key.valid() {
-                    ui.label("Use Ctrl, Alt or Super with letters and numbers.");
+                    ui.label(tr("Use Ctrl, Alt or Super with letters and numbers."));
                 }
                 #[cfg(target_os = "linux")]
                 let approved = approved
@@ -1231,10 +1249,10 @@ impl App {
                             .and_then(Destination::portal_kind)
                             .is_some_and(|kind| kind.accepts(d.key)));
                 ui.horizontal_wrapped(|ui| {
-                    close = command(ui, "Cancel").clicked();
+                    close = command(ui, tr("Cancel")).clicked();
                     if primary(
                         ui,
-                        "Save",
+                        tr("Save"),
                         d.picker.is_none()
                             && valid_clutch
                             && text_ok
@@ -1263,7 +1281,7 @@ impl App {
                 if close {
                     self.shortcuts.editing = None;
                 }
-            } else if next.len() < 64 && command(ui, "Add shortcut").clicked() {
+            } else if next.len() < 64 && command(ui, tr("Add shortcut")).clicked() {
                 let key = (0..8)
                     .flat_map(|mods| (104..=115).map(move |usage| Chord { mods, usage }))
                     .find(|k| {

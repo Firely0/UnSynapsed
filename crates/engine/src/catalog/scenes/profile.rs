@@ -14,9 +14,30 @@ struct Fields {
 pub struct ProfileLighting {
     pid: u16,
     zones: BTreeMap<u8, Fields>,
+    pub(super) battery: Option<dock::Watch>,
 }
 
 impl Panel {
+    pub fn battery_level(&self, level: Option<u8>) -> Option<Program> {
+        let program = Program::Catalog(ProfileLighting {
+            pid: self.pid,
+            zones: self
+                .zones
+                .keys()
+                .map(|&id| {
+                    (
+                        id,
+                        Fields {
+                            level,
+                            effect: None,
+                        },
+                    )
+                })
+                .collect(),
+            battery: Some(dock::Watch::Starting),
+        });
+        self.supports(&program).then_some(program)
+    }
     pub fn profile(&self, set: &Profiles, name: &str) -> Option<Program> {
         set.entries.get(name)?;
         let p = PRODUCTS.get(&self.pid)?;
@@ -25,13 +46,20 @@ impl Panel {
             level: None,
             effect: None,
         };
+        let mut battery = None;
         if let Some(prefs) = set.preferences.get(name) {
             (common.level, common.effect) = onboard_settings::unified(p, prefs);
             if common.effect.is_none()
-                && prefs.contains_key(&preference_key("Lighting", "Effects", "Quick Effect"))
+                && let Some(choice) =
+                    prefs.get(&preference_key("Lighting", "Effects", "Quick Effect"))
                 && presets::together(p.model, false, |key| prefs.get(key))
             {
-                return None;
+                if !dock::supported(self.pid)
+                    || !matches!(choice, crate::product::Preference::Choice(name) if name == "Battery Level")
+                {
+                    return None;
+                }
+                battery = Some(dock::Watch::Starting);
             }
         }
         let mut zones = BTreeMap::new();
@@ -63,7 +91,7 @@ impl Panel {
                     fields.effect = Some(v);
                 }
             }
-            if fields.level.is_some() || fields.effect.is_some() {
+            if fields.level.is_some() || fields.effect.is_some() || battery.is_some() {
                 zones.insert(id, fields);
             }
         }
@@ -87,6 +115,7 @@ impl Panel {
             Program::Catalog(ProfileLighting {
                 pid: self.pid,
                 zones,
+                battery,
             })
         };
         self.supports(&program).then_some(program)
@@ -94,13 +123,21 @@ impl Panel {
 }
 
 impl ProfileLighting {
+    pub fn follows_battery(&self) -> bool {
+        self.battery.is_some()
+    }
     pub(super) fn supported(&self, panel: &Panel) -> bool {
         self.pid == panel.pid
             && self.pid != hanbo::PID
             && !nommo::supported(self.pid)
             && !self.zones.is_empty()
+            && (self.battery.is_none()
+                || dock::supported(panel.pid) && self.zones.len() == panel.zones.len())
             && self.zones.iter().all(|(id, fields)| {
                 panel.zones.get(id).is_some_and(|r| {
+                    if self.battery.is_some() {
+                        return fields.effect.is_none() && r.mask & 2 != 0;
+                    }
                     fields
                         .effect
                         .is_none_or(|v| presets::supported_on(self.pid, r.mask, v, None))
@@ -121,7 +158,10 @@ impl ProfileLighting {
         let fields = self.zones.get(&id).context("Lighting zone changed")?;
         Ok(Frame {
             level: fields.level.map_or(saved.level, Value::Brightness),
-            color: fields.effect.unwrap_or(saved.color),
+            color: match self.battery {
+                Some(watch) => watch.color()?,
+                None => fields.effect.unwrap_or(saved.color),
+            },
         })
     }
 }

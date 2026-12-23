@@ -45,9 +45,9 @@ impl Defaults {
             Ok(v) => v,
             Err(e) => {
                 ui.horizontal_wrapped(|ui| {
-                    caption(ui, e);
+                    caption(ui, notice(e));
                 });
-                return (refresh || small(ui, "Refresh audio devices").clicked() && ready)
+                return (refresh || small(ui, tr("Refresh audio devices")).clicked() && ready)
                     .then_some(read);
             }
         };
@@ -85,15 +85,17 @@ impl Defaults {
                     overline(
                         ui,
                         match flow {
-                            Flow::Playback => "DEFAULT OUTPUT DEVICE",
-                            Flow::Capture => "DEFAULT INPUT DEVICE",
+                            Flow::Playback => tr("DEFAULT OUTPUT DEVICE"),
+                            Flow::Capture => tr("DEFAULT INPUT DEVICE"),
                         },
                     );
                     if unique {
                         ui.label(&first.label);
                     } else {
                         ComboBox::from_id_salt(("audio-default", pid, flow))
-                            .selected_text(self.selected.map_or("Choose device", |k| list.label(k)))
+                            .selected_text(self.selected.map_or(tr("Choose device"), |k| {
+                                list.label_or(k, tr("Unavailable"))
+                            }))
                             .width(238.)
                             .show_ui(ui, |ui| {
                                 for e in list.available.iter().filter(|e| e.pid == Some(pid)) {
@@ -102,12 +104,18 @@ impl Defaults {
                             });
                     }
                     if self.selected == Some(list.active) {
-                        caption(ui, "System default");
+                        caption(ui, tr("System default"));
                     } else {
-                        send = primary(ui, "SET AS DEFAULT", ready && self.selected.is_some());
+                        send = primary(ui, tr("SET AS DEFAULT"), ready && self.selected.is_some());
                     }
                     if !unique && !at_default {
-                        caption(ui, format!("Current device · {}", list.label(list.active)));
+                        caption(
+                            ui,
+                            trf!(
+                                "Current device · {0}",
+                                list.label_or(list.active, tr("Unavailable"))
+                            ),
+                        );
                     }
                 });
             });
@@ -143,11 +151,11 @@ impl App {
         if r.select.is_some() {
             match &state {
                 Ok(list) => {
-                    self.hardware.message = format!(
-                        "Default {} · {}",
-                        r.flow.label().to_lowercase(),
-                        list.label(list.active)
-                    )
+                    let device = list.label_or(list.active, tr("Unavailable"));
+                    self.hardware.message = match r.flow {
+                        Flow::Playback => trf!("Default playback · {0}", device),
+                        Flow::Capture => trf!("Default microphone · {0}", device),
+                    }
                 }
                 Err(error) => self.info(error.clone()),
             }

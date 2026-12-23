@@ -7,7 +7,10 @@ use crate::{
     link::Transport,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 mod haptics;
 #[cfg(test)]
@@ -686,6 +689,57 @@ enum Device {
 #[cfg(not(target_os = "macos"))]
 type Device = hidapi::HidDevice;
 
+// The Kraken V4 Pro hub shares an endpoint with the OLED. Its unsolicited
+// RF status ("80 80 20 02 02" in the dock capture) can also arrive during
+// an OLED command or image transfer. It is never a command acknowledgement.
+pub(in crate::catalog) fn dock_status(frame: &[u8]) -> bool {
+    frame.len() == 64 && frame[0] == 2 && frame[8..13] == [0x80, 0x80, 0x20, 2, 2]
+}
+
+impl Model {
+    // Synapse product 1383, mw/6640, _getElectronTransferInResultGeneral:
+    // match the transaction and inner opcode/direction before interpreting
+    // the payload. A report can arrive between any OUT and its interrupt IN.
+    // Only repeat reads, never the command. Decode still validates the full
+    // matching reply, including negative status, length, target and checksum.
+    fn interrupt_reply(
+        self,
+        sent: &Frame,
+        mut read: impl FnMut(&mut Frame, i32) -> Result<usize>,
+    ) -> Result<Frame> {
+        let deadline = Instant::now() + Duration::from_millis(400);
+        for _ in 0..32 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut wire = [0; 64];
+            let n = read(&mut wire, left.as_millis().max(1) as i32)?;
+            if n == 0 {
+                break;
+            }
+            if wire[0] != sent[0] {
+                continue;
+            }
+            ensure!(n == wire.len(), "Incomplete audio report");
+            if wire[2] != sent[2] {
+                continue;
+            }
+            if self.v4() || sent[7] == 23 {
+                if wire[7..9] != sent[7..9] {
+                    continue;
+                }
+            } else if wire[10] != sent[10] || wire[11] == 2 {
+                // protocolAudio uses 0 for requests, 1 for responses and
+                // 2 for events, including events with the very same opcode.
+                continue;
+            }
+            return Ok(wire);
+        }
+        bail!("Unexpected headset input. Close other controllers and read again")
+    }
+}
+
 struct Headset {
     model: Model,
     device: Device,
@@ -741,7 +795,9 @@ impl Headset {
                 self.device.write(sent)? == sent.len(),
                 "Incomplete audio output"
             );
-            self.device.read_timeout(&mut wire, 400)?
+            return self
+                .model
+                .interrupt_reply(sent, |buf, ms| Ok(self.device.read_timeout(buf, ms)?));
         };
         #[cfg(target_os = "macos")]
         let n = match &self.device {
@@ -752,7 +808,9 @@ impl Headset {
             }
             Device::Interrupt(d) => {
                 ensure!(d.write(sent)? == sent.len(), "Incomplete audio output");
-                d.read_timeout(&mut wire, 400)?
+                return self
+                    .model
+                    .interrupt_reply(sent, |buf, ms| d.read_timeout(buf, ms));
             }
         };
         ensure!(n == wire.len(), "Incomplete audio report");

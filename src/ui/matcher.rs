@@ -3,6 +3,33 @@ use super::*;
 use crate::matching::Capture;
 use std::collections::BTreeMap;
 
+fn prompts() -> [&'static str; 2] {
+    [
+        tr("Create a new sensitivity matcher calibration from a different mouse."),
+        tr("Match the sensitivity of your mouse to a previously calibrated mouse."),
+    ]
+}
+
+// The dedicated performance page positions its cards explicitly. Let both
+// descriptions wrap before laying out the picker and the next card.
+pub(super) fn controls_height(ui: &Ui, width: f32) -> f32 {
+    let labels: f32 = prompts()
+        .iter()
+        .map(|text| {
+            ui.painter()
+                .layout(
+                    (*text).to_owned(),
+                    TextStyle::Body.resolve(ui.style()),
+                    INK,
+                    width,
+                )
+                .size()
+                .y
+        })
+        .sum();
+    (labels + 114.).ceil().max(155.)
+}
+
 /// The calibration bank is shared. The selected name belongs to one mouse,
 /// profile and stage, so equal DPI values don't imply the same calibration.
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq, Debug)]
@@ -80,12 +107,16 @@ impl Destination {
         [x, if self.split { self.axis[1] } else { x }]
     }
     fn hint(&self) -> String {
-        format!(
-            "{}   ·   {}   ·   Stage {}   ·   {}",
+        trf!(
+            "{0}   ·   {1}   ·   Stage {2}   ·   {3}",
             self.name,
             self.profile,
             self.stage + 1,
-            if self.split { "X only" } else { "X and Y" }
+            if self.split {
+                tr("X only")
+            } else {
+                tr("X and Y")
+            }
         )
     }
 }
@@ -123,9 +154,9 @@ impl Comparison {
         let base = d.base.filter(|v| (MIN_DPI..=ruler.max).contains(v));
         let old = self.method;
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.method, Method::Both, "Side by side");
-            ui.selectable_value(&mut self.method, Method::Known, "Known DPI");
-            ui.selectable_value(&mut self.method, Method::Manual, "Compare movement");
+            ui.selectable_value(&mut self.method, Method::Both, tr("Side by side"));
+            ui.selectable_value(&mut self.method, Method::Known, tr("Known DPI"));
+            ui.selectable_value(&mut self.method, Method::Manual, tr("Compare movement"));
         });
         if old != self.method {
             self.capture = None;
@@ -136,7 +167,7 @@ impl Comparison {
         ui.add_space(8.);
         if self.method == Method::Known {
             ui.horizontal(|ui| {
-                ui.label("Reference mouse");
+                ui.label(tr("Reference mouse"));
                 ui.add(
                     DragValue::new(&mut self.known)
                         .range(MIN_DPI..=d.max)
@@ -150,7 +181,9 @@ impl Comparison {
             self.capture = None;
             caption(
                 ui,
-                "Connect and read this mouse to compare movement. Known DPI also works offline.",
+                tr(
+                    "Connect and read this mouse to compare movement. Known DPI also works offline.",
+                ),
             );
             return None;
         };
@@ -192,7 +225,7 @@ impl Comparison {
             0
         };
         ui.horizontal(|ui| {
-            for (i, s) in ["Position", "Calibrate", "Complete"]
+            for (i, s) in [tr("Position"), tr("Calibrate"), tr("Complete")]
                 .into_iter()
                 .enumerate()
             {
@@ -215,10 +248,13 @@ impl Comparison {
             if snap != x {
                 caption(
                     ui,
-                    format!("Measured {x} DPI. This is the nearest supported stage value."),
+                    trf!(
+                        "Measured {0} DPI. This is the nearest supported stage value.",
+                        x
+                    ),
                 );
             }
-            if command(ui, "Try again").clicked() {
+            if command(ui, tr("Try again")).clicked() {
                 self.result = None;
                 return None;
             }
@@ -226,9 +262,9 @@ impl Comparison {
         }
         if self.capture.is_some() {
             ui.label(if progress.percent == 100 {
-                "Stop both mice together to finish."
+                tr("Stop both mice together to finish.")
             } else {
-                "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop."
+                tr("Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.")
             });
             ui.add(
                 ProgressBar::new(f32::from(progress.percent) / 100.)
@@ -238,25 +274,27 @@ impl Comparison {
             ui.horizontal_wrapped(|ui| {
                 for (s, moved) in [
                     (d.name, progress.target),
-                    ("Reference mouse", progress.reference),
+                    (tr("Reference mouse"), progress.reference),
                 ] {
-                    let status = if moved { "Moving" } else { "Waiting" };
+                    let status = if moved { tr("Moving") } else { tr("Waiting") };
                     ui.colored_label(
                         if moved { GREEN } else { SOFT },
                         format!("{s}   ·   {status}"),
                     );
                 }
             });
-            if command(ui, "Stop calibration").clicked() {
+            if command(ui, tr("Stop calibration")).clicked() {
                 self.capture = None;
             }
         } else {
-            ui.label("Place both mice side by side. Start calibration, then slide them horizontally together.");
+            ui.label(tr("Place both mice side by side. Start calibration, then slide them horizontally together."));
             caption(
                 ui,
-                "Only relative movement counts are compared. Stops after 20 seconds or if this window loses focus.",
+                tr(
+                    "Only relative movement counts are compared. Stops after 20 seconds or if this window loses focus.",
+                ),
             );
-            if primary(ui, "Start calibration", true) {
+            if primary(ui, tr("Start calibration"), true) {
                 issue.clear();
                 match Capture::start(d.physical, base) {
                     Ok(session) => self.capture = Some(session),
@@ -323,7 +361,7 @@ impl Survey {
         }
         if !focused {
             if self.origin.take().is_some() {
-                self.error = "Window lost focus. Repeat this pass.";
+                self.error = tr("Window lost focus. Repeat this pass.");
             }
             return;
         }
@@ -340,10 +378,12 @@ impl Survey {
                 }
                 Event::PointerMoved(pos) if self.origin.is_some() && !track.contains(pos) => {
                     self.origin = None;
-                    self.error = "Pointer left the track. Start farther left or use a shorter distance for both mice.";
+                    self.error = tr(
+                        "Pointer left the track. Start farther left or use a shorter distance for both mice.",
+                    );
                 }
                 Event::PointerGone if self.origin.take().is_some() => {
-                    self.error = "Pointer left the window. Repeat this pass.";
+                    self.error = tr("Pointer left the window. Repeat this pass.");
                 }
                 Event::PointerButton {
                     pos,
@@ -356,10 +396,11 @@ impl Survey {
                     };
                     let delta = pos - start;
                     if !track.contains(pos) || !delta.is_finite() || delta.x < MIN_TRAVEL {
-                        self.error = "Drag right at least 32 points and release inside the track.";
+                        self.error =
+                            tr("Drag right at least 32 points and release inside the track.");
                     } else if delta.y.abs() > delta.x * 0.15 {
                         self.error =
-                            "Too much vertical movement. Repeat this pass in a straight line.";
+                            tr("Too much vertical movement. Repeat this pass in a straight line.");
                     } else if self.reference.is_none() {
                         self.reference = Some(delta.x);
                     } else {
@@ -376,11 +417,11 @@ impl Survey {
         let current = (base, ui.ctx().pixels_per_point());
         if self.baseline.is_some_and(|v| v != current) {
             self.clear();
-            self.error = "DPI or display scale changed. Repeat both passes.";
+            self.error = tr("DPI or display scale changed. Repeat both passes.");
         }
         self.baseline = Some(current);
         ui.horizontal(|ui| {
-            ui.label("Distance marked on your desk");
+            ui.label(tr("Distance marked on your desk"));
             if ui
                 .add(
                     DragValue::new(&mut self.distance_mm)
@@ -391,21 +432,23 @@ impl Survey {
             {
                 self.clear();
             }
-            if command(ui, "Start over").clicked() {
+            if command(ui, tr("Start over")).clicked() {
                 self.clear();
             }
         });
-        ui.label("On the same monitor, drag from the left of the track to the right. Move each mouse the marked distance at the same speed. Release inside the track. Use a shorter distance if you hit the edge.");
+        ui.label(tr("On the same monitor, drag from the left of the track to the right. Move each mouse the marked distance at the same speed. Release inside the track. Use a shorter distance if you hit the edge."));
         caption(
             ui,
-            "Use one mouse per pass. Pointer acceleration can affect this estimate. Disable it for best results.",
+            tr(
+                "Use one mouse per pass. Pointer acceleration can affect this estimate. Disable it for best results.",
+            ),
         );
         if self.reference.is_none() {
-            overline(ui, "1  •  Reference mouse");
+            overline(ui, tr("1  •  Reference mouse"));
         } else if self.mouse.is_none() {
             overline(ui, &format!("2  •  {name}"));
         } else {
-            overline(ui, "Match complete");
+            overline(ui, tr("Match complete"));
         }
         let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 94.), Sense::drag());
         ui.input(|i| self.record(track.shrink(3.), &i.events, i.focused));
@@ -436,28 +479,33 @@ impl Survey {
                 ui,
                 left - vec2(0., 25.),
                 Align2::LEFT_CENTER,
-                format!("Drag {} mm  →", self.distance_mm),
+                trf!("Drag {0} mm  →", self.distance_mm),
                 14.,
                 GREEN,
             );
         }
         let travel =
             |points: Option<f32>| points.map_or_else(|| "—".to_owned(), |v| format!("{v:.1} pt"));
-        ui.label(format!(
-            "Reference   {}          {name}   {}          Last device read   {base} DPI (X)",
+        ui.label(trf!(
+            "Reference   {0}          {1}   {2}          Last device read   {3} DPI (X)",
             travel(self.reference),
-            travel(self.mouse)
+            name,
+            travel(self.mouse),
+            base
         ));
         if !self.error.is_empty() {
-            ui.label(self.error);
+            ui.label(notice(self.error));
         }
         let (dpi, limited) = estimate(base, self.reference?, self.mouse?, max)?;
-        let limit = if limited {
-            " · limited to the sensor range"
+        let result = if limited {
+            trf!(
+                "Estimated match   {0} DPI · limited to the sensor range",
+                dpi
+            )
         } else {
-            ""
+            trf!("Estimated match   {0} DPI", dpi)
         };
-        overline(ui, &format!("Estimated match   {dpi} DPI{limit}"));
+        overline(ui, &result);
         Some(dpi)
     }
 }
@@ -495,7 +543,7 @@ impl App {
 
     fn new_match(&mut self, dest: Destination) {
         let name = (1..)
-            .map(|i| format!("Mouse {i}"))
+            .map(|i| trf!("Mouse {0}", i))
             .find(|s| self.calibrations().available(s, None))
             .unwrap();
         let action = Action::Calibrate(Comparison {
@@ -550,22 +598,25 @@ impl App {
         let Some(dest) = self.destination(pid) else {
             caption(
                 ui,
-                "Read this mouse or select a saved DPI stage to calibrate sensitivity.",
+                tr("Read this mouse or select a saved DPI stage to calibrate sensitivity."),
             );
             return;
         };
         if pid.is_some() && dest.preview && dest.base.is_none() {
             caption(
                 ui,
-                "Local profile only. Use a supported USB or wireless receiver connection to set device DPI.",
+                tr(
+                    "Local profile only. Use a supported USB or wireless receiver connection to set device DPI.",
+                ),
             );
         }
         let idle = self.pending.is_none() && self.confirmation.is_none();
-        ui.label("Create a new sensitivity matcher calibration from a different mouse.");
+        let [create, reuse] = prompts();
+        ui.label(create);
         if ui
             .add_enabled(
                 idle,
-                Button::new(RichText::new("CALIBRATE").size(12.).color(BLACK))
+                Button::new(RichText::new(tr("CALIBRATE")).size(12.).color(BLACK))
                     .fill(GREEN)
                     .min_size(vec2(104., 28.)),
             )
@@ -574,7 +625,7 @@ impl App {
             self.new_match(dest.clone());
         }
         ui.add_space(10.);
-        ui.label("Match the sensitivity of your mouse to a previously calibrated mouse.");
+        ui.label(reuse);
         let book = self.calibrations();
         let current = book.current(&dest);
         let mut apply = None;
@@ -585,7 +636,7 @@ impl App {
                 let picker = ComboBox::from_id_salt("matcher-list")
                     .width((ui.available_width() - 58.).clamp(90., 244.))
                     .truncate()
-                    .selected_text(current.unwrap_or("None"))
+                    .selected_text(current.unwrap_or(tr("None")))
                     .show_ui(ui, |ui| {
                         for (n, &x) in &book.rows {
                             let valid = dest.ruler().snap(x.into()) == x;
@@ -598,7 +649,7 @@ impl App {
                             r.on_hover_text(if valid {
                                 format!("{n}  ·  {x} DPI")
                             } else {
-                                format!("{x} DPI is unavailable for this sensor.")
+                                trf!("{0} DPI is unavailable for this sensor.", x)
                             });
                         }
                     });
@@ -607,11 +658,11 @@ impl App {
                 }
                 ui.menu_button("•••", |ui| {
                     let mut item = |ui: &mut Ui, n: &str| {
-                        if ui.button("Rename").clicked() {
+                        if ui.button(tr("Rename")).clicked() {
                             action = Some((n.into(), Action::Rename(n.into())));
                             ui.close();
                         }
-                        if ui.button("Delete").clicked() {
+                        if ui.button(tr("Delete")).clicked() {
                             action = Some((n.into(), Action::Delete(Some(n.into()))));
                             ui.close();
                         }
@@ -620,14 +671,14 @@ impl App {
                         item(ui, n);
                         ui.separator();
                     }
-                    ui.menu_button("Manage calibrations", |ui| {
+                    ui.menu_button(tr("Manage calibrations"), |ui| {
                         ScrollArea::vertical().max_height(320.).show(ui, |ui| {
                             for (n, &dpi) in &book.rows {
                                 ui.menu_button(format!("{n}   ·   {dpi} DPI"), |ui| item(ui, n));
                             }
                         });
                     });
-                    if ui.button("Delete all").clicked() {
+                    if ui.button(tr("Delete all")).clicked() {
                         action = Some((String::new(), Action::Delete(None)));
                         ui.close();
                     }
@@ -660,7 +711,7 @@ impl App {
         let mut close = false;
         let modal = Modal::new(Id::new("matcher")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 80.).clamp(280., 690.));
-            heading(ui, "Sensitivity matcher");
+            heading(ui, tr("Sensitivity matcher"));
             caption(ui, d.hint());
             ui.separator();
             let mut book = self.calibrations().clone();
@@ -668,7 +719,7 @@ impl App {
             let name = &mut dialog.name;
             let mut edit = |ui: &mut Ui, old: Option<&str>| {
                 ui.horizontal(|ui| {
-                    ui.label("Calibration name");
+                    ui.label(tr("Calibration name"));
                     ui.add(
                         TextEdit::singleline(name)
                             .char_limit(64)
@@ -677,7 +728,7 @@ impl App {
                 });
                 let valid = book.available(name, old);
                 if !valid {
-                    caption(ui, "Enter a unique name. “None” is reserved.");
+                    caption(ui, tr("Enter a unique name. “None” is reserved."));
                 }
                 valid
             };
@@ -685,7 +736,7 @@ impl App {
                 Action::Calibrate(settings) => {
                     let choice = settings.show(ui, d, &mut dialog.issue);
                     if !dialog.issue.is_empty() {
-                        ui.label(&dialog.issue);
+                        ui.label(notice(&dialog.issue));
                     }
                     let valid = if let Some(x) = choice {
                         ui.add_space(10.);
@@ -693,12 +744,14 @@ impl App {
                         caption(
                             ui,
                             if d.split {
-                                format!(
-                                    "Stage {}   ·   X {x} DPI   ·   Y {y} DPI unchanged",
-                                    d.stage + 1
+                                trf!(
+                                    "Stage {0}   ·   X {1} DPI   ·   Y {2} DPI unchanged",
+                                    d.stage + 1,
+                                    x,
+                                    y
                                 )
                             } else {
-                                format!("Stage {}   ·   {x} DPI", d.stage + 1)
+                                trf!("Stage {0}   ·   {1} DPI", d.stage + 1, x)
                             },
                         );
                         edit(ui, None)
@@ -707,13 +760,13 @@ impl App {
                     };
                     ui.separator();
                     if d.preview || d.base.is_none() {
-                        caption(ui, "This changes the local preview only.");
+                        caption(ui, tr("This changes the local preview only."));
                     }
                     ui.horizontal(|ui| {
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, tr("Cancel")).clicked() {
                             close = true;
                         }
-                        if primary(ui, "APPLY", ready && valid)
+                        if primary(ui, tr("APPLY"), ready && valid)
                             && let Some(x) = choice
                         {
                             let key = dialog.name.trim();
@@ -726,10 +779,11 @@ impl App {
                 Action::Rename(old) => {
                     let valid = edit(ui, Some(old));
                     ui.horizontal(|ui| {
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, tr("Cancel")).clicked() {
                             close = true;
                         }
-                        if primary(ui, "Rename", valid) && book.rename(old, dialog.name.trim()) {
+                        if primary(ui, tr("Rename"), valid) && book.rename(old, dialog.name.trim())
+                        {
                             self.save_calibrations(book);
                             close = true;
                         }
@@ -737,15 +791,15 @@ impl App {
                 }
                 Action::Delete(key) => {
                     ui.label(key.as_ref().map_or_else(
-                        || format!("Delete all {} sensitivity calibrations?", book.rows.len()),
-                        |n| format!("Delete “{n}”?"),
+                        || trf!("Delete all {0} sensitivity calibrations?", book.rows.len()),
+                        |n| trf!("Delete “{0}”?", n),
                     ));
-                    caption(ui, "DPI stages keep their current values.");
+                    caption(ui, tr("DPI stages keep their current values."));
                     ui.horizontal(|ui| {
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, tr("Cancel")).clicked() {
                             close = true;
                         }
-                        if primary(ui, "Delete", true) {
+                        if primary(ui, tr("Delete"), true) {
                             if let Some(n) = key {
                                 book.remove(n);
                             } else {

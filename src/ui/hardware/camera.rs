@@ -45,20 +45,20 @@ pub(super) fn label(p: Property, d: Dial) -> String {
         Property::Flicker => match d.value {
             1 => "50 Hz",
             2 => "60 Hz",
-            _ => "Off",
+            _ => tr("Off"),
         }
         .to_owned(),
-        Property::Isp(f) => f.display(d),
-        Property::LowLight => if d.value == 0 { "Off" } else { "On" }.to_owned(),
+        Property::Isp(f) => notice(f.display(d)),
+        Property::LowLight => if d.value == 0 { tr("Off") } else { tr("On") }.to_owned(),
         Property::Balance if d.auto != Some(true) => format!("{} K", d.value),
-        _ => d.label(),
+        _ => notice(d.label()),
     }
 }
 
 pub(super) fn picture_label(pid: u16, p: Picture) -> String {
     format!(
         "{} · {} / {} / {} · {}",
-        STYLES[p.index(pid)],
+        tr(STYLES[p.index(pid)]),
         p.levels[0],
         p.levels[1],
         p.levels[2],
@@ -78,7 +78,7 @@ fn quality(ui: &mut Ui, d: &mut Dial) {
         _ => {}
     }
     let old = auto;
-    field_switch(ui, &mut auto, "Auto");
+    field_switch(ui, &mut auto, tr("Auto"));
     if old != auto {
         d.value = if auto { last_mode } else { fixed };
     }
@@ -88,14 +88,14 @@ fn quality(ui: &mut Ui, d: &mut Dial) {
                 ui.selectable_value(
                     &mut d.value,
                     v,
-                    Feature::Compression.display(Dial { value: v, ..*d }),
+                    notice(Feature::Compression.display(Dial { value: v, ..*d })),
                 );
             }
         });
         if d.value == -1 {
             caption(
                 ui,
-                "The camera reports Auto without specifying Performance or Quality.",
+                tr("The camera reports Auto without specifying Performance or Quality."),
             );
         }
     } else {
@@ -125,7 +125,7 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial) {
                     .show_value(false),
             );
             f.normalize(d);
-            ui.label(f.display(*d));
+            ui.label(notice(f.display(*d)));
         });
         return;
     }
@@ -135,26 +135,26 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial) {
         if f == Feature::ViewAngle && f.coarse(*d) {
             caption(
                 ui,
-                "The camera reports a cropped view. Check the preview for Medium or Narrow.",
+                tr("The camera reports a cropped view. Check the preview for Medium or Narrow."),
             );
         }
         let values = f.options(*d);
         ui.horizontal_wrapped(|ui| {
             for &v in &values {
                 let name = f.display(Dial { value: v, ..*d });
-                ui.selectable_value(&mut d.value, v, name);
+                ui.selectable_value(&mut d.value, v, notice(name));
             }
         });
         return;
     }
     if matches!(p, Property::LowLight | Property::Isp(_)) {
         let mut on = d.value == 1;
-        field_switch(ui, &mut on, p.label());
+        field_switch(ui, &mut on, tr(p.label()));
         d.value = i32::from(on);
         return;
     }
     if let Some(auto) = d.auto.as_mut() {
-        field_switch(ui, auto, &format!("Auto {}", p.label()));
+        field_switch(ui, auto, &trf!("Auto {0}", tr(p.label())));
         if *auto && matches!(p, Property::Exposure | Property::Focus) {
             return;
         }
@@ -186,24 +186,26 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
     let selected = views.selected(*v);
     let destination = views.destination(*v);
     ui.horizontal_wrapped(|ui| {
-        ui.label("Preset");
+        ui.label(tr("Preset"));
         for i in 1..=5 {
             let candidate = views.recall(*v, i);
             let button = Button::selectable(i == selected, i.to_string()).min_size(vec2(38., 28.));
             let pick = ui.add_enabled(candidate.is_some(), button);
             if let Some(view) = candidate {
-                if pick.on_hover_text(view.label()).clicked() {
+                if pick.on_hover_text(notice(view.label())).clicked() {
                     *v = view;
                 }
             } else {
-                pick.on_disabled_hover_text("This saved view is outside the current camera range.");
+                pick.on_disabled_hover_text(tr(
+                    "This saved view is outside the current camera range.",
+                ));
             }
         }
     });
     let z = &mut v.axes[0];
     if z.min == 100 {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Zoom");
+            ui.label(tr("Zoom"));
             ui.add(
                 Slider::new(&mut z.value, z.min..=z.max)
                     .step_by(f64::from(z.step))
@@ -258,9 +260,9 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             );
             paint.circle_filled(center, 2.7, GREEN);
             ui.vertical(|ui| {
-                caption(ui, format!("Pan  {}", x.label()));
-                caption(ui, format!("Tilt  {}", y.label()));
-                if small(ui, "Center").clicked() {
+                caption(ui, trf!("Pan  {0}", notice(x.label())));
+                caption(ui, trf!("Tilt  {0}", notice(y.label())));
+                if small(ui, tr("Center")).clicked() {
                     v.center();
                 }
             });
@@ -284,18 +286,18 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, pic: &mut Picture) {
             .filter(|v| v.same_range(*pic) && v.valid(pid))
     });
     ComboBox::from_id_salt("image-preset")
-        .selected_text(STYLES[cur])
+        .selected_text(tr(STYLES[cur]))
         .width(ui.available_width().min(230.))
         .show_ui(ui, |ui| {
             for (n, text) in STYLES.iter().enumerate() {
                 let choice = if n == 4 { custom } else { pic.preset(pid, n) };
                 ui.add_enabled_ui(choice.is_some(), |ui| {
                     if ui
-                        .selectable_label(n == cur, *text)
+                        .selectable_label(n == cur, tr(text))
                         .on_disabled_hover_text(if n == 4 {
-                            "Adjust a slider to make a custom preset."
+                            tr("Adjust a slider to make a custom preset.")
                         } else {
-                            "This white balance is outside the available range."
+                            tr("This white balance is outside the available range.")
                         })
                         .clicked()
                         && let Some(v) = choice
@@ -305,13 +307,13 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, pic: &mut Picture) {
                 });
             }
         });
-    for (label, n) in ["Brightness", "Contrast", "Saturation"]
+    for (label, n) in [tr("Brightness"), tr("Contrast"), tr("Saturation")]
         .into_iter()
         .zip(pic.levels.iter_mut())
         .chain(
             [
-                ("Sharpness", pic.sharpness.as_mut()),
-                ("Gain", pic.gain.as_mut()),
+                (tr("Sharpness"), pic.sharpness.as_mut()),
+                (tr("Gain"), pic.gain.as_mut()),
             ]
             .into_iter()
             .filter_map(|(l, v)| v.map(|v| (l, v))),

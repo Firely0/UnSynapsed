@@ -62,17 +62,18 @@ fn preview(ui: &Ui, pid: u16, rect: Rect, n: u8, kind: Option<Kind>) {
         }
     } else {
         let text = match n {
-            2 => "For Gamers. By Gamers.",
-            3 if pid == oled::RECEIVER => "OLED Control Hub",
-            3 => "Keyboard",
-            6 => "CPU   ·   Memory",
+            2 => tr("For Gamers. By Gamers."),
+            3 if pid == oled::RECEIVER => tr("OLED Control Hub"),
+            3 => tr("Keyboard"),
+            6 => tr("CPU   ·   Memory"),
             _ => "—",
         };
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
+        fit_label(
+            ui,
+            rect,
+            Align::Center,
             text,
-            FontId::proportional((rect.width() / 12.0).clamp(9., 16.)),
+            (rect.width() / 12.0).clamp(9., 16.),
             Color32::LIGHT_GRAY,
         );
     }
@@ -84,9 +85,9 @@ fn artwork(n: u8) -> Option<Kind> {
 }
 fn label(pid: u16, n: u8) -> String {
     match n {
-        3 if pid != oled::RECEIVER => "Keyboard Info".into(),
-        5 => "Audio Meter".into(),
-        _ => oled::Setting::Active.describe(n),
+        3 if pid != oled::RECEIVER => tr("Keyboard Info").into(),
+        5 => tr("Audio Meter").into(),
+        _ => notice(oled::Setting::Active.describe(n)),
     }
 }
 fn cell_width(ui: &Ui, ideal: f32, max: usize) -> f32 {
@@ -98,11 +99,14 @@ impl Editor {
     pub(in crate::ui) fn select(&mut self, ui: &mut Ui, pid: u16, current: &mut u8) {
         self.device(pid);
         let mut enabled = *current != 7;
-        let last_id = Id::new(("oled-last-enabled", pid));
+        let last_id = ui.id().with(("oled-last-enabled", pid));
         if enabled {
             ui.data_mut(|d| d.insert_temp(last_id, *current));
         }
-        if ui.checkbox(&mut enabled, "Home screen enabled").changed() {
+        if ui
+            .checkbox(&mut enabled, tr("Home screen enabled"))
+            .changed()
+        {
             *current = if enabled {
                 ui.data(|d| d.get_temp::<u8>(last_id))
                     .filter(|n| *n < 7)
@@ -113,7 +117,7 @@ impl Editor {
         }
         caption(
             ui,
-            "Customize the Home screen display that appears after a period of inactivity.",
+            tr("Choose the home screen shown after a period of inactivity."),
         );
         let w = cell_width(ui, 161., 4);
         ui.horizontal_wrapped(|ui| {
@@ -123,16 +127,20 @@ impl Editor {
                 let edit = kind.is_some() || matches!(n, 5 | 6);
                 let selected = *current == n;
                 let height = w * HEIGHT as f32 / WIDTH as f32;
-                let (rect, _) = ui.allocate_exact_size(vec2(w, height + 20.), Sense::hover());
-                let art = Rect::from_min_max(rect.min + vec2(0., 20.), rect.max);
-                preview(ui, pid, art, n, kind);
-                ui.painter().text(
-                    rect.min + vec2(0., 8.),
-                    Align2::LEFT_CENTER,
-                    label(pid, n).to_uppercase(),
+                // The caption can wrap independently of the artwork. A second
+                // row must not spill onto the display or the adjacent tile.
+                let ink = if selected { GREEN } else { INK };
+                let title = ui.painter().layout(
+                    crate::i18n::uppercase(&label(pid, n)),
                     FontId::proportional(13.),
-                    if selected { GREEN } else { INK },
+                    ink,
+                    w,
                 );
+                let header = (title.size().y + 4.).max(20.);
+                let (rect, _) = ui.allocate_exact_size(vec2(w, height + header), Sense::hover());
+                let art = Rect::from_min_max(rect.min + vec2(0., header), rect.max);
+                preview(ui, pid, art, n, kind);
+                ui.painter().galley(rect.min, title, ink);
                 ui.painter().rect_stroke(
                     art,
                     0,
@@ -152,17 +160,31 @@ impl Editor {
                 }
                 // Keep independent hit regions; hovering never opens an editor.
                 let center = art.center();
-                let actions = if edit {
-                    vec![(true, center.x - w * 0.25), (false, center.x + w * 0.25)]
-                } else {
-                    vec![(false, center.x)]
-                };
-                for (is_edit, x) in actions {
+                // Keep each hit region inside its own half at narrow widths.
+                for is_edit in [true, false] {
+                    if is_edit && !edit {
+                        continue;
+                    }
+                    let hit = match (edit, is_edit) {
+                        (true, true) => art.with_max_x(center.x),
+                        (true, false) => art.with_min_x(center.x),
+                        _ => art,
+                    };
+                    let x = hit.center().x;
                     let id = ui
                         .id()
                         .with((if is_edit { "oled-edit" } else { "oled-apply" }, n));
-                    let hit = Rect::from_center_size(pos2(x, center.y), vec2(64., height.min(46.)));
+                    let action = if is_edit {
+                        tr("Edit")
+                    } else if selected {
+                        tr("Active")
+                    } else {
+                        tr("APPLY")
+                    };
                     let r = ui.interact(hit, id, Sense::click());
+                    r.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), action)
+                    });
                     if ui.rect_contains_pointer(art) || r.hovered() || r.has_focus() || focused {
                         let color = if r.hovered() || (!is_edit && selected) {
                             GREEN
@@ -186,19 +208,8 @@ impl Editor {
                                 Stroke::new(2., color),
                             );
                         }
-                        ui.painter().text(
-                            pos2(x, center.y + 13.),
-                            Align2::CENTER_CENTER,
-                            if is_edit {
-                                "EDIT"
-                            } else if selected {
-                                "ACTIVE"
-                            } else {
-                                "APPLY"
-                            },
-                            FontId::proportional(11.),
-                            color,
-                        );
+                        let label_rect = hit.shrink2(vec2(3., 1.)).with_min_y(center.y + 3.);
+                        fit_label(ui, label_rect, Align::Center, action, 11., color);
                     }
                     if r.clicked() {
                         if is_edit {
@@ -239,10 +250,10 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.search)
-                        .hint_text("Search emotes")
+                        .hint_text(tr("Search emotes"))
                         .desired_width(210.),
                 );
-                if !self.search.is_empty() && small(ui, "Clear").clicked() {
+                if !self.search.is_empty() && small(ui, tr("Clear")).clicked() {
                     self.search.clear();
                 }
             });
@@ -304,7 +315,7 @@ impl Editor {
                     }
                 });
                 if !any {
-                    caption(ui, "No matching emotes.");
+                    caption(ui, tr("No matching emotes."));
                 }
             });
         if let Some(preset) = chosen {
@@ -312,5 +323,79 @@ impl Editor {
             self.preset = Some(preset.name);
             self.load(move |pid, k| preset.load(pid, k));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_tiles_keep_edit_and_apply_separate_in_every_language() {
+        let ctx = Context::default();
+        let mut editor = Editor::default();
+        let mut current = 3;
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for (pid, width) in [(0x2b3, 240.), (0x2b4, 390.), (oled::RECEIVER, 520.)] {
+                let mut frame = |events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1600.))),
+                            ..Default::default()
+                        },
+                        |ui| editor.select(ui, pid, &mut current),
+                    )
+                };
+                let shown = frame(vec![]);
+                let tiles = shown
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.fill == Color32::BLACK && r.rect.width() > 100. => {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(tiles.len(), 7);
+                for (i, tile) in tiles.iter().enumerate() {
+                    assert!(tile.right() <= width + 1.);
+                    assert!(
+                        tiles
+                            .iter()
+                            .skip(i + 1)
+                            .all(|other| !other.intersects(*tile))
+                    );
+                }
+                let tile = tiles[0];
+                let hovered = frame(vec![Event::PointerMoved(tile.center())]);
+                for (action, area) in [
+                    (tr("Edit"), tile.with_max_x(tile.center().x)),
+                    (tr("APPLY"), tile.with_min_x(tile.center().x)),
+                ] {
+                    let bounds = hovered
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.text() == action => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{language:?} {action}"));
+                    assert!(
+                        area.expand(1.).contains_rect(bounds),
+                        "{language:?} {action} {bounds:?} {area:?}"
+                    );
+                }
+                assert!(editor.editing.is_none());
+                assert_eq!(current, 3);
+            }
+        }
+        Language::English.activate();
     }
 }

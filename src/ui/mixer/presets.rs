@@ -1,23 +1,31 @@
 use super::*;
+pub(super) fn preset_name(id: u32, name: &str) -> &str {
+    if id == 1 && name == "Default Preset" {
+        tr("Default Preset")
+    } else {
+        name
+    }
+}
+
 impl State {
     pub(super) fn presets(&mut self, app: &mut App, ui: &mut Ui, bank: &mut Bank) {
         ui.horizontal_wrapped(|ui| {
-            overline(ui, "PRESET");
+            overline(ui, tr("PRESET"));
             let before = bank.current;
             ComboBox::from_id_salt("stream-mix-preset")
-                .selected_text(&bank.presets[&bank.current].name)
+                .selected_text(preset_name(bank.current, &bank.presets[&bank.current].name))
                 .width(220.)
                 .truncate()
                 .show_ui(ui, |ui| {
                     for (&id, p) in &bank.presets {
-                        ui.selectable_value(&mut bank.current, id, &p.name);
+                        ui.selectable_value(&mut bank.current, id, preset_name(id, &p.name));
                     }
                 });
             if bank.current != before {
                 self.dialog = None;
             }
             ui.menu_button("•••", |ui| {
-                for (text, copy) in [("Add", false), ("Duplicate", true)] {
+                for (text, copy) in [(tr("Add"), false), (tr("Duplicate"), true)] {
                     if ui.button(text).clicked() {
                         if let Err(e) = bank.add(copy) {
                             app.info(e.to_string());
@@ -28,16 +36,16 @@ impl State {
                         ui.close();
                     }
                 }
-                if ui.button("Rename").clicked() {
+                if ui.button(tr("Rename")).clicked() {
                     self.dialog = Some(Dialog::Rename(bank.presets[&bank.current].name.clone()));
                     ui.close();
                 }
-                if ui.button("Reset").clicked() {
+                if ui.button(tr("Reset")).clicked() {
                     self.dialog = Some(Dialog::Reset);
                     ui.close();
                 }
                 if ui
-                    .add_enabled(bank.presets.len() > 1, Button::new("Delete"))
+                    .add_enabled(bank.presets.len() > 1, Button::new(tr("Delete")))
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Remove);
@@ -45,7 +53,7 @@ impl State {
                 }
             });
             ui.add_space(12.);
-            overline(ui, "PRESET SHORTCUT");
+            overline(ui, tr("PRESET SHORTCUT"));
             ui.push_id(bank.current, |ui| {
                 ui.add_enabled_ui(
                     app.mixer_presets().presets.contains_key(&bank.current),
@@ -76,9 +84,9 @@ impl State {
                                 && p.name.trim().to_lowercase() == name.trim().to_lowercase()
                         });
                     if !valid {
-                        caption(ui, "Use a unique name up to 100 bytes.");
+                        caption(ui, tr("Use a unique name up to 100 bytes."));
                     }
-                    if primary(ui, "Save", valid)
+                    if primary(ui, tr("Save"), valid)
                         || valid && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                     {
                         bank.presets.get_mut(&current).unwrap().name = name.trim().into();
@@ -86,8 +94,10 @@ impl State {
                     }
                 }
                 Some(Dialog::Reset) => {
-                    ui.label("Reset levels and clear the audio devices in this preset?");
-                    if command(ui, "Reset preset").clicked() {
+                    ui.label(tr(
+                        "Reset levels and clear the audio devices in this preset?",
+                    ));
+                    if command(ui, tr("Reset preset")).clicked() {
                         let p = bank.presets.get_mut(&current).unwrap();
                         *p = Preset {
                             name: std::mem::take(&mut p.name),
@@ -97,11 +107,11 @@ impl State {
                     }
                 }
                 Some(Dialog::Remove) => {
-                    ui.label(format!(
-                        "Delete {} and its preset shortcuts?",
+                    ui.label(trf!(
+                        "Delete {0} and its preset shortcuts?",
                         bank.presets[&current].name
                     ));
-                    if command(ui, "Delete preset").clicked() {
+                    if command(ui, tr("Delete preset")).clicked() {
                         if let Err(e) = bank.remove() {
                             app.info(e.to_string());
                         }
@@ -110,7 +120,7 @@ impl State {
                 }
                 _ => {}
             }
-            close |= command(ui, "Cancel").clicked();
+            close |= command(ui, tr("Cancel")).clicked();
         });
         if close {
             self.dialog = None;

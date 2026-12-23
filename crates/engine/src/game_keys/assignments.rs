@@ -181,9 +181,10 @@ pub fn check_source(wheel: bool, kind: ActionKind) -> Result<()> {
     Ok(())
 }
 pub fn validate(p: &Product, b: &Input, a: &Assignment, library: &[Sequence]) -> Result<()> {
-    check_source(momentary(p, b), a.binding.kind)?;
+    let pulse = momentary(p, b);
+    check_source(pulse, a.binding.kind)?;
     if a.binding.kind == ActionKind::HyperShift {
         return Ok(());
     }
-    Actions::default().insert(a, library).map(drop)
+    Actions::default().insert(a, library, pulse).map(drop)
 }

@@ -24,11 +24,15 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 }
 
 pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    swatches(ui, current, "Static")
+}
+
+pub(super) fn swatches(ui: &mut Ui, current: Option<[u8; 3]>, label: &str) -> Option<[u8; 3]> {
     let id = ui.id().with("solid-hex");
     let mut choice = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.;
-        ui.label("Static");
+        ui.label(label);
         for (name, rgb @ [r, g, b]) in SWATCHES {
             let (rect, response) = ui.allocate_exact_size(vec2(22., 22.), Sense::click());
             let selected = current == Some(rgb);
@@ -42,7 +46,7 @@ pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Opti
             }
             if response
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(format!("Static {name} · #{r:02X}{g:02X}{b:02X}"))
+                .on_hover_text(format!("{label} {name} · #{r:02X}{g:02X}{b:02X}"))
                 .clicked()
             {
                 choice = Some(rgb);
@@ -76,7 +80,10 @@ pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Opti
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let parsed = parse_hex(&text);
         let set = ui
-            .add_enabled(parsed.is_some() && parsed != current, Button::new("Set"))
+            .add_enabled(
+                parsed.is_some() && parsed != current,
+                Button::new(tr("Set")),
+            )
             .clicked();
         if !escaped && (set || enter) && parsed.is_some() {
             choice = parsed;
@@ -108,7 +115,7 @@ mod tests {
         }
     }
     #[test]
-    fn explicit_hex_commit_returns_static_color() {
+    fn spectrum_hex_only_switches_to_static_on_explicit_commit() {
         let ctx = Context::default();
         let mut value = Value::Effect(3, [0; 3]);
         let mut changes = vec![];
@@ -125,9 +132,7 @@ mod tests {
                         ui.memory_mut(|m| m.request_focus(ui.id().with("solid-hex").with("input")));
                     }
                     let old = value;
-                    if let Some(rgb) = static_color(ui, None) {
-                        value = Value::Effect(1, rgb);
-                    }
+                    super::super::zone(ui, 0xa7, 0x10f, &mut value);
                     if crate::ui::hardware::finished_edit(
                         ui,
                         ui.id().with("zone"),

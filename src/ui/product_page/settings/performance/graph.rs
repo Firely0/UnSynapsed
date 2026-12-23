@@ -56,7 +56,7 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
         }
     }
     let mut both = curve.source == Sensor::Both;
-    if check_option(ui, &mut both, "Use both temperatures").changed() {
+    if check_option(ui, &mut both, tr("Use both temperatures")).changed() {
         curve.source = if both {
             Sensor::Both
         } else if state.gpu {
@@ -75,7 +75,7 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
         chart(ui, &mut state, points, offset, range, None)
     });
     ui.horizontal_wrapped(|ui| {
-        if small(ui, "Reset curve").clicked()
+        if small(ui, tr("Reset curve")).clicked()
             && let Some(base) = profile::factory(pid, code)
         {
             points.clone_from(if state.gpu { &base.gpu } else { &base.cpu });
@@ -84,7 +84,7 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
         if points.len() > 2
             && let Some(idx) = state.selected
             && idx < points.len()
-            && small(ui, "Delete point").clicked()
+            && small(ui, tr("Delete point")).clicked()
         {
             points.remove(idx);
             state.selected = None;
@@ -92,20 +92,20 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
     });
     caption(
         ui,
-        "Click to add a point. Drag to adjust it or right-click to remove it.",
+        tr("Click to add a point. Drag to adjust it or right-click to remove it."),
     );
     caption(
         ui,
-        format!(
-            "Using {} temperature. Speeds stay within the controller’s live range.",
-            curve.source.name()
+        trf!(
+            "Using {0} temperature. Speeds stay within the controller’s live range.",
+            tr(curve.source.name())
         ),
     );
     if let Some(bounds) = range {
         caption(
             ui,
-            format!(
-                "Available   {}–{} RPM",
+            trf!(
+                "Available   {0}–{1} RPM",
                 u16::from(bounds.min) * 100,
                 u16::from(bounds.max) * 100
             ),
@@ -319,15 +319,15 @@ fn chart(
                 }
             ));
         } else {
-            ui.label(format!(
-                "{}    CPU  {} RPM    GPU  {} RPM",
+            ui.label(trf!(
+                "{0}    CPU  {1} RPM    GPU  {2} RPM",
                 temperature(p.c, state.fahrenheit),
                 p.cpu,
                 p.gpu
             ));
         }
     } else {
-        caption(ui, format!("{} / {cap} points", points.len()));
+        caption(ui, trf!("{0} / {1} points", points.len(), cap));
     }
 }
 
@@ -354,7 +354,7 @@ pub(in crate::ui::product_page::settings) fn external(
         if ui.selectable_label(state.fahrenheit, "°F").clicked() {
             state.fahrenheit = true
         }
-        if small(ui, "Reset curve").clicked() {
+        if small(ui, tr("Reset curve")).clicked() {
             points = vent::factory(pid, p.source, p.index_for(pid))
                 .iter()
                 .map(|&(c, n)| Point { c, cpu: n, gpu: n })
@@ -363,7 +363,7 @@ pub(in crate::ui::product_page::settings) fn external(
         }
         if let Some(i) = state.selected.filter(|&i| i < points.len())
             && points.len() > 2
-            && small(ui, "Delete point").clicked()
+            && small(ui, tr("Delete point")).clicked()
         {
             points.remove(i);
             state.selected = None;
@@ -375,7 +375,7 @@ pub(in crate::ui::product_page::settings) fn external(
     }
     caption(
         ui,
-        "Click to add a point. Drag to adjust it or right-click to remove it.",
+        tr("Click to add a point. Drag to adjust it or right-click to remove it."),
     );
     ui.data_mut(|d| d.insert_temp(id, state));
 }

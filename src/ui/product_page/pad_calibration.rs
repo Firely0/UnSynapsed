@@ -1,5 +1,6 @@
 use super::{App, Job, PRODUCTS, Product, Screen};
 use crate::catalog::gamepad::calibration::{Action, Part, Spec, State, bumper};
+use crate::i18n::{tr, trf};
 use crate::ui::style::*;
 use eframe::egui::*;
 use std::time::{Duration, Instant};
@@ -73,23 +74,23 @@ impl App {
                 ui.set_max_width(600.);
                 card(ui, |ui| {
                     if spec.triggers() {
-                        heading(ui, "Calibration");
-                        ui.label("Select a control to calibrate. Follow the steps with the controller connected by USB.");
+                        heading(ui, tr("Calibration"));
+                        ui.label(tr("Select a control to calibrate. Follow the steps with the controller connected by USB."));
                         let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), 240.), Sense::hover());
                         ui.painter().rect_filled(bounds, 2., BG);
                         self.photos.draw(ui, p.model, bounds.shrink(8.));
                     } else {
-                        heading(ui, "Test the performance of your thumbstick");
+                        heading(ui, tr("Test the performance of your thumbstick"));
                         ui.columns(2, |cols| {
                             for (i, col) in cols.iter_mut().enumerate() {
                                 col.vertical_centered(|ui| {
                                     stick(ui, e.state.map(|s| s.sticks[i]), None);
-                                    caption(ui, Part::STICKS[i].name());
+                                    caption(ui, tr(Part::STICKS[i].name()));
                                 });
                             }
                         });
                         ui.add_space(22.);
-                        ui.label("Would you like to recalibrate your thumbsticks?");
+                        ui.label(tr("Would you like to recalibrate your thumbsticks?"));
                     }
                     ui.add_space(10.);
                     let can_start = ready
@@ -104,7 +105,7 @@ impl App {
                         ui.columns(2, |cols| {
                             for (col, part) in cols.iter_mut().zip(parts) {
                                 col.vertical_centered(|ui| {
-                                    if primary(ui, &part.name().to_uppercase(), can_start) {
+                                    if primary(ui, &crate::i18n::uppercase(tr(part.name())), can_start) {
                                         e.queued = Some(Action::Begin(part));
                                     }
                                 });
@@ -112,13 +113,13 @@ impl App {
                         });
                     }
                     if !e.message.is_empty() {
-                        ui.label(&e.message);
-                        if command(ui, "Try again").clicked() {
+                        ui.label(crate::i18n::notice(&e.message));
+                        if command(ui, tr("Try again")).clicked() {
                             reset = true;
                             self.hardware.queue_read(p.pid);
                         }
                     } else if !ready {
-                        caption(ui, "Connect the controller by USB and open its live settings to calibrate.");
+                        caption(ui, tr("Connect the controller by USB and open its live settings to calibrate."));
                     }
                 });
             });
@@ -171,7 +172,7 @@ impl Editor {
         let modal = Modal::new(Id::new("controller-calibration")).show(ctx, |ui| {
             ui.set_width(620.);
             ui.vertical_centered(|ui| {
-                heading(ui, &format!("{} calibration", part.name()));
+                heading(ui, &trf!("{0} calibration", tr(part.name())));
                 ui.separator();
                 let trigger = part.trigger();
                 let last = if trigger { 2 } else { 5 };
@@ -189,38 +190,41 @@ impl Editor {
                     text(ui, pos, Align2::CENTER_CENTER, i + 1, 13., BG);
                 }
                 if s.saved {
-                    ui.label("Calibration saved and verified on your controller.");
+                    ui.label(tr("Calibration saved and verified on your controller."));
                     ui.add_space(15.);
-                    close = primary(ui, "DONE", true);
+                    close = primary(ui, tr("DONE"), true);
                     return;
                 }
                 if trigger {
                     trigger_meter(ui, s);
                     ui.label(match s.step {
-                        0 => "Unlock both trigger stops. Press the trigger fully and hold for 2 seconds.",
-                        1 => "Release the trigger and leave it at rest for 3 seconds.",
-                        _ => "Both positions recorded. Save to calibrate this trigger.",
+                        0 => tr("Unlock both trigger stops. Press the trigger fully and hold for 2 seconds."),
+                        1 => tr("Release the trigger and leave it at rest for 3 seconds."),
+                        _ => tr("Both positions recorded. Save to calibrate this trigger."),
                     });
                 } else {
                     let i = usize::from(part == Part::Right);
                     stick(ui, Some(s.sticks[i]), Some(s.step));
                     if s.step < 4 {
-                        let dir = ["right", "down", "left", "up"][s.step];
-                        ui.label(format!(
-                            "Move the thumbstick all the way {dir}, then slowly return it to center."
-                        ));
+                        let instruction = [
+                            tr("Move the thumbstick all the way right, then slowly return it to center."),
+                            tr("Move the thumbstick all the way down, then slowly return it to center."),
+                            tr("Move the thumbstick all the way left, then slowly return it to center."),
+                            tr("Move the thumbstick all the way up, then slowly return it to center."),
+                        ][s.step];
+                        ui.label(instruction);
                         caption(
                             ui,
-                            "Press and release the left bumper or select Next to record the center point.",
+                            tr("Press and release the left bumper or select Next to record the center point."),
                         );
                     } else {
-                        ui.label("Rotate the stick slowly around its full outer edge, then return to center.");
+                        ui.label(tr("Rotate the stick slowly around its full outer edge, then return to center."));
                         caption(
                             ui,
                             if complete {
-                                "Full travel recorded. Finish to save the calibration."
+                                tr("Full travel recorded. Finish to save the calibration.")
                             } else {
-                                "Reach the outer edge in all four directions."
+                                tr("Reach the outer edge in all four directions.")
                             },
                         );
                     }
@@ -228,14 +232,14 @@ impl Editor {
                 ui.add_space(18.);
                 let lb = self.bumper.as_ref().is_some_and(|v| v.released());
                 ui.horizontal(|ui| {
-                    if primary(ui, "CANCEL", !saving) {
+                    if primary(ui, tr("CANCEL"), !saving) {
                         close = true;
                     }
                     if trigger || s.step == 4 {
-                        if primary(ui, if saving { "SAVING…" } else { "FINISH" }, complete && !saving) {
+                        if primary(ui, if saving { tr("SAVING…") } else { tr("FINISH") }, complete && !saving) {
                             self.queued = Some(Action::Save(s.token));
                         }
-                    } else if (primary(ui, "NEXT", s.ready) || lb) && s.ready && !matches!(self.waiting, Some(Action::Next(_)))
+                    } else if (primary(ui, tr("NEXT"), s.ready) || lb) && s.ready && !matches!(self.waiting, Some(Action::Next(_)))
                     {
                         self.queued = Some(Action::Next(s.token));
                     }

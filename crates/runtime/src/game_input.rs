@@ -17,7 +17,7 @@ mod pointer;
 pub mod quick;
 mod stream;
 pub mod typing;
-pub use stream::Tester;
+pub use stream::{Rule as TravelRule, Tester};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

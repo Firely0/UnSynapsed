@@ -13,8 +13,10 @@ pub(in crate::ui) fn picker(ui: &mut Ui, value: &mut Value) {
     let mut game = *value == Value::GameOnly;
     let changed = layout::switch_title(ui, TITLE, &mut on).changed();
     ui.add_enabled_ui(on, |ui| {
-        let toggled = check_option(ui, &mut game, "Apply in-game only")
-            .on_hover_text("Enable Gaming Mode when a title in Linked Games is running.")
+        let toggled = check_option(ui, &mut game, tr("Apply in-game only"))
+            .on_hover_text(tr(
+                "Enable Gaming Mode when a title in Linked Games is running.",
+            ))
             .changed();
         if changed || toggled {
             *value = if on && game {
@@ -128,7 +130,7 @@ fn options(ui: &mut Ui, form: &mut Form, g: &Group, mode: Value, model: u16) -> 
                 _ => label,
             };
             if ui
-                .push_id((model, label), |ui| check_option(ui, &mut on, title))
+                .push_id((model, label), |ui| check_option(ui, &mut on, tr(title)))
                 .inner
                 .changed()
             {
@@ -211,7 +213,7 @@ impl App {
                     .any(|(c, r, edit)| Some(*c) == control && r.is_ok() && edit.is_some())
             };
             if !available {
-                heading(ui, TITLE);
+                heading(ui, tr(TITLE));
             }
             self.product_controls(ui, pid, Some(("Customize", group)));
         }
@@ -246,14 +248,14 @@ impl App {
             }
             if !g.fields.is_empty() {
                 ui.add_space(10.);
-                caption(ui, "When Gaming Mode is on");
+                caption(ui, tr("When Gaming Mode is on"));
             }
             keys = options(ui, f, g, mode, p.model);
         });
         if crate::catalog::onboard::actuation::gaming::available(pid) {
             caption(
                 ui,
-                "Use Gaming Mode Shortcuts for the combinations stored on this keyboard.",
+                tr("Use Gaming Mode Shortcuts for the combinations stored on this keyboard."),
             );
         }
         if let Some(s) = self.game_keys.blocks.as_ref().filter(|s| s.pid == pid)
@@ -266,34 +268,40 @@ impl App {
         }
         if let Some(s) = self.game_keys.blocks.as_ref().filter(|s| s.pid == pid) {
             let state = if s.active() {
-                "Blocking"
+                tr("Blocking")
             } else {
-                "Waiting for a linked game"
+                tr("Waiting for a linked game")
             };
-            caption(ui, format!("{state} · {}", s.keys.description()));
-            if command(ui, "Stop shortcut blocking").clicked() {
+            caption(
+                ui,
+                format!(
+                    "{state} · {}",
+                    crate::ui::game_keys::labels::blocked(s.keys)
+                ),
+            );
+            if command(ui, tr("Stop shortcut blocking")).clicked() {
                 self.game_keys.blocks = None;
             }
         } else if keys != Keys::default() && mode != CHOICES[0] {
             if self.game_keys.blocks.is_some() {
                 caption(
                     ui,
-                    "Stop shortcut blocking in the title bar before starting it here.",
+                    tr("Stop shortcut blocking in the title bar before starting it here."),
                 );
                 return;
             }
             caption(
                 ui,
-                format!(
-                    "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {}.",
-                    keys.description()
+                trf!(
+                    "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {0}.",
+                    crate::ui::game_keys::labels::blocked(keys)
                 ),
             );
             if connected
                 && !self.catalog_inactive(pid, false)
                 && (control.is_none() || observed.is_some())
             {
-                if command(ui, "Start on all keyboards").clicked() {
+                if command(ui, tr("Start on all keyboards")).clicked() {
                     match Session::arm(pid, profile, keys, mode == Value::GameOnly) {
                         Ok(s) => {
                             if !current(p, self.library.products.get(&p.model), &s) {
@@ -309,7 +317,9 @@ impl App {
             } else {
                 caption(
                     ui,
-                    "Connect the device and read the active profile to start shortcut blocking.",
+                    tr(
+                        "Connect the device and read the active profile to start shortcut blocking.",
+                    ),
                 );
             }
         }

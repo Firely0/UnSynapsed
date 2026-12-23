@@ -105,7 +105,7 @@ impl App {
     }
 
     pub(super) fn review_removal(&mut self, ui: &mut Ui, old: &Removal) -> bool {
-        heading(ui, "Remove Key Bind");
+        heading(ui, tr("Remove Key Bind"));
         ui.label(old.title(self));
         let Some(name) = self.editor.saved.clone() else {
             return true;
@@ -113,38 +113,42 @@ impl App {
         if let Some(key) = old.binding() {
             let desktop = self.desktop_macro_name(key);
             if !key.kind.is_macro() && desktop != Some(name.as_str()) {
-                ui.label("The shortcut changed. Reopen Key Binds to review it.");
-                return ui.button("Close").clicked();
+                ui.label(tr("The shortcut changed. Reopen Key Binds to review it."));
+                return ui.button(tr("Close")).clicked();
             }
             caption(
                 ui,
-                format!(
-                    "Remove “{name}” from this local profile? The macro stays in your library. Onboard buttons keep their current actions until you update the device."
+                trf!(
+                    "Remove “{0}” from this local profile? The macro stays in your library. Onboard buttons keep their current actions until you update the device.",
+                    name
                 ),
             );
             if desktop.is_some() {
                 caption(
                     ui,
-                    "The keyboard shortcut is shared. You can remove it separately in App Shortcuts.",
+                    tr(
+                        "The keyboard shortcut is shared. You can remove it separately in App Shortcuts.",
+                    ),
                 );
             }
         } else {
             caption(
                 ui,
-                format!(
-                    "Remove “{name}” from this stand event? Your other events and the macro stay intact."
+                trf!(
+                    "Remove “{0}” from this stand event? Your other events and the macro stay intact.",
+                    name
                 ),
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.button(tr("Cancel")).clicked() {
                 return true;
             }
             if self.dirty() {
-                caption(ui, "Save or discard your macro changes first.");
+                caption(ui, tr("Save or discard your macro changes first."));
             } else if self.pending.is_some() {
-                caption(ui, "Wait for the current device operation to finish.");
-            } else if ui.button("Clear local assignment").clicked() {
+                caption(ui, tr("Wait for the current device operation to finish."));
+            } else if ui.button(tr("Clear local assignment")).clicked() {
                 return self.unlink_assignment(old, &name);
             }
             false

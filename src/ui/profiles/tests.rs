@@ -1,6 +1,26 @@
 use super::*;
 use crate::worker::KeyRead;
 
+#[test]
+fn only_the_live_profile_caption_follows_the_language() {
+    use crate::i18n::Language;
+    let mut app = connected();
+    app.set_editor(app.live_profile(Target::Mouse));
+    app.set_editor(app.live_profile(Target::Dock));
+    Language::Japanese.activate();
+    assert_eq!(app.profile_caption(Target::Mouse), tr("On mouse"));
+    assert_eq!(app.profile_caption(Target::Dock), tr("On dock"));
+    for name in ["On mouse", "On dock", "Save", "ゲーム {0}"] {
+        app.library.profiles.push(Profile {
+            name: name.into(),
+            ..Profile::default()
+        });
+        app.library.selected.insert(Target::Mouse, name.into());
+        assert_eq!(app.profile_caption(Target::Mouse), name);
+    }
+    Language::English.activate();
+}
+
 fn connected() -> App {
     let ctx = Context::default();
     let mut a = App::workspace(&ctx);

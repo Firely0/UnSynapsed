@@ -19,6 +19,12 @@ pub enum Reading {
         mode: u8,
         step: u8,
     },
+    // Some firmware can report two targets. Neither is a tachometer or
+    // an indication of which controller owns the fan at this instant.
+    PadTargets {
+        firmware: [u8; 2],
+        software: [u8; 2],
+    },
     // A successful 0D/90 can contain no restorable setpoint. Keep the
     // exact reply for the pre-write comparison, never as a command.
     PadUnknown([u8; 3]),
@@ -42,7 +48,22 @@ impl Reading {
                     "Power on · fan setting unavailable (0D/90 {owner:02X} {mode:02X} {step:02X})"
                 )
             }
-            Self::Pad { mode: 6, .. } => "Fan off".into(),
+            Self::PadTargets {
+                firmware: [mode, level],
+                software: [_, step],
+            } => {
+                let preset = Self::Pad {
+                    software: false,
+                    mode,
+                    step: level,
+                }
+                .title();
+                format!(
+                    "Firmware setting {preset} · Software target {} RPM",
+                    u16::from(step) * 50
+                )
+            }
+            Self::Pad { mode: 6, .. } => "Off preset".into(),
             Self::Pad { mode, step, .. } => {
                 let name = ["Low", "Medium", "High", "Quiet", "Balanced", "Performance"]
                     .get(usize::from(mode))
@@ -72,6 +93,13 @@ impl Reading {
     pub fn initial(self, pid: u16) -> Program {
         let mut plan = Program::default_for(pid);
         match self {
+            Self::PadTargets {
+                software: [mode, step],
+                ..
+            } => {
+                plan.fixed = mode.min(2);
+                plan.levels[usize::from(plan.fixed)] = u16::from(step) * 50;
+            }
             Self::Pad { mode: 6, .. } => plan.mode = Mode::Off,
             Self::Pad {
                 mode: mode @ 0..=2,
@@ -138,9 +166,45 @@ impl Reading {
             _ => self == other,
         }
     }
+    // Check the destination of the command. When the two selectors
+    // disagree, an unrelated change to the other target invalidates it.
+    fn confirms(self, target: Self, before: Self) -> bool {
+        let (
+            Self::PadTargets { firmware, software },
+            Self::Pad {
+                software: manual,
+                mode,
+                step,
+            },
+        ) = (self, target)
+        else {
+            return target.same(self);
+        };
+        let (changed, other) = if manual {
+            (software, firmware)
+        } else {
+            (firmware, software)
+        };
+        changed == [mode, step]
+            && match before {
+                Self::PadTargets {
+                    firmware: f,
+                    software: s,
+                } => other == if manual { f } else { s },
+                Self::Pad {
+                    software: owner,
+                    mode,
+                    step,
+                } if owner != manual => other == [mode, step],
+                _ => true,
+            }
+    }
+
     pub fn allows(self, mode: Mode) -> bool {
         match self {
-            Self::PadUnknown(_) => matches!(mode, Mode::Auto | Mode::Fixed | Mode::Off),
+            Self::PadUnknown(_) | Self::PadTargets { .. } => {
+                matches!(mode, Mode::Auto | Mode::Fixed | Mode::Off)
+            }
             Self::Pad {
                 mode: 0..=2, step, ..
             } => (10..=54).contains(&step),
@@ -156,7 +220,7 @@ impl Reading {
     }
     pub fn target(self, p: &Program, speed: Option<u16>) -> Result<Self> {
         Ok(match self {
-            Self::Pad { .. } | Self::PadUnknown(_) => match p.mode {
+            Self::Pad { .. } | Self::PadUnknown(_) | Self::PadTargets { .. } => match p.mode {
                 Mode::Off => Self::Pad {
                     software: false,
                     mode: 6,
@@ -266,9 +330,50 @@ fn pad_power(l: &mut Link, bound: Option<u8>) -> Result<u8> {
 
 fn pad_read(l: &mut Link, bound: Option<u8>) -> Result<(u8, Reading)> {
     let tx = pad_power(l, bound)?;
-    let reply = l.request(tx, CLASS, 0x90, 3, &[])?;
-    let &[owner, mode, step] = reply.as_slice() else {
-        bail!("Invalid cooling pad response (0D/90 {reply:02X?})")
+    // rzDevice25 getThermalFanCoolingMode writes the owner into byte 0.
+    // UI fixed/curve speeds are sent to selector 1. Firmware presets and
+    // Off use 0. Some revisions return one shared setting for both GETs.
+    let first = pad_setting(l, tx, 0)?;
+    if let Reading::Pad {
+        software: false,
+        mode,
+        step,
+    } = first
+        && let Ok(Reading::Pad {
+            software: true,
+            mode: fixed @ 0..=2,
+            step: speed,
+        }) = pad_setting(l, tx, 1)
+    {
+        // A delayed transition on a single bank can look like two banks.
+        // Only keep both when a second primary read agrees with the first.
+        let current = pad_setting(l, tx, 0)?;
+        if first != current {
+            return Ok((tx, current));
+        }
+        return Ok((
+            tx,
+            Reading::PadTargets {
+                firmware: [mode, step],
+                software: [fixed, speed],
+            },
+        ));
+    }
+    Ok((tx, first))
+}
+
+fn pad_setting(l: &mut Link, tx: u8, owner: u8) -> Result<Reading> {
+    // The default query is zero-filled, but its reply can indicate
+    // either owner. A second GET specifically requests the software target.
+    let args: &[u8] = if owner == 0 { &[] } else { &[1] };
+    let reply = l.request(tx, CLASS, 0x90, 3, args)?;
+    // The 0F43 can report just [00, 06] when switched off. Synapse's
+    // setThermalFanCoolingMode sends no speed target for presets or Off.
+    // A short fixed-speed reply cannot confirm or restore a requested RPM.
+    let [owner, mode, step] = match *reply.as_slice() {
+        [owner @ 0..=1, mode @ 3..=6] => [owner, mode, 0],
+        [owner, mode, step] => [owner, mode, step],
+        _ => bail!("Invalid cooling pad response (0D/90 {reply:02X?})"),
     };
     let reading = if owner > 1 || mode > 6 || (mode < 3 && !(10..=54).contains(&step)) {
         Reading::PadUnknown([owner, mode, step])
@@ -280,7 +385,7 @@ fn pad_read(l: &mut Link, bound: Option<u8>) -> Result<(u8, Reading)> {
             step: if mode < 3 { step } else { 0 },
         }
     };
-    Ok((tx, reading))
+    Ok(reading)
 }
 
 pub(in crate::catalog) fn read(l: &mut Link, port: u8) -> Result<Reading> {
@@ -385,22 +490,38 @@ impl Driver {
     // Some controllers acknowledge a command before the new setting
     // becomes visible. Retry only the read, and only for the old state.
     fn after_write(&mut self, l: &mut Link) -> Result<Reading> {
-        let observed = self.observe(l)?;
-        if self.pending.is_some() && self.current.same(observed) {
-            if !crate::TEST_SUPPORT {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut observed = self.observe(l)?;
+        let delays: &[u64] = if l.pid == PAD {
+            &[200, 400, 600]
+        } else {
+            &[200]
+        };
+        for &delay in delays {
+            if self
+                .pending
+                .is_none_or(|target| observed.confirms(target, self.current))
+                || !self.current.same(observed)
+            {
+                break;
             }
-            return self.observe(l);
+            if !crate::TEST_SUPPORT {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            observed = self.observe(l)?;
         }
         Ok(observed)
     }
     fn write(&mut self, l: &mut Link, target: Reading) -> Result<()> {
-        if self.current.same(target) {
+        // A controller can expose the Off preset even while a software
+        // target is running. Honor an explicit Off request once. Curves
+        // cannot issue Off and the verification path never replays a SET.
+        let explicit_off = l.pid == PAD && matches!(target, Reading::Pad { mode: 6, .. });
+        if !explicit_off && self.current.same(target) {
             return Ok(());
         }
         match (self.current, target) {
             (
-                Reading::Pad { .. } | Reading::PadUnknown(_),
+                Reading::Pad { .. } | Reading::PadUnknown(_) | Reading::PadTargets { .. },
                 Reading::Pad {
                     software,
                     mode,
@@ -412,7 +533,7 @@ impl Driver {
                 pad_power(l, Some(tx))?;
                 let payload = [software as u8, mode, if mode < 3 { step } else { 0 }];
                 self.pending = Some(target);
-                self.changed = !matches!(self.start, Reading::PadUnknown(_));
+                self.changed = matches!(self.start, Reading::Pad { .. });
                 if let Err(error) = l.request(tx, CLASS, 0x10, 3, &payload) {
                     if self.changed {
                         // The session will read back before restoring a known setting.
@@ -520,7 +641,7 @@ impl Driver {
         }
         let observed = self.after_write(l)?;
         ensure!(
-            target.same(observed),
+            observed.confirms(target, self.current),
             "Fan {} did not confirm {}. Device reported {}.",
             self.port,
             target.title(),
@@ -538,7 +659,9 @@ impl Driver {
         if !self.start.same(observed) {
             ensure!(
                 self.current.same(observed)
-                    || self.pending.is_some_and(|pending| pending.same(observed)),
+                    || self
+                        .pending
+                        .is_some_and(|pending| observed.confirms(pending, self.current)),
                 "Fan {} changed externally. Check its current mode.",
                 self.port
             );

@@ -422,6 +422,10 @@ impl Setting {
         }
     }
 
+    pub(super) fn is_polling(self) -> bool {
+        self.field == Field::Polling
+    }
+
     pub fn group(self) -> &'static str {
         match self.field {
             Field::Polling => "Polling Rate",

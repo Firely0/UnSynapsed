@@ -32,7 +32,7 @@ struct Action {
     rule: Rule,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Rule {
+pub enum Rule {
     Mapping(depth::Action),
     Switch(Key),
 }
@@ -47,23 +47,6 @@ impl Rule {
         match self {
             Self::Mapping(m) => m.keys(),
             Self::Switch(_) => None,
-        }
-    }
-    fn detail(&self) -> String {
-        match self {
-            Self::Mapping(m) => format!("{}   ·   {}", m.title(), m.summary()),
-            Self::Switch(k) => {
-                let point = f32::from(k.point.unwrap_or(15)) / 10.;
-                if let Some(r) = k.rapid.filter(|r| r.enabled) {
-                    format!(
-                        "Rapid Trigger   ·   {point:.1} mm   ·   ↑ {:.1}   ↓ {:.1} mm",
-                        f32::from(r.up) / 10.,
-                        f32::from(r.down) / 10.
-                    )
-                } else {
-                    format!("Actuation   ·   {point:.1} mm")
-                }
-            }
         }
     }
     fn output(&self, original: u8, row: usize) -> Result<Vec<u8>> {
@@ -100,11 +83,10 @@ impl Plan {
             "Analogue assignments"
         }
     }
-    pub fn descriptions(&self) -> impl ExactSizeIterator<Item = String> + '_ {
+    pub fn rules(&self) -> impl ExactSizeIterator<Item = (&str, &Rule)> + '_ {
         let mut rows = self.rows.iter().collect::<Vec<_>>();
         rows.sort_by_key(|a| a.scan);
-        rows.into_iter()
-            .map(|a| format!("{}   →   {}", a.name, a.rule.detail()))
+        rows.into_iter().map(|a| (a.name.as_str(), &a.rule))
     }
     pub fn triggers(&self, usage: u8) -> bool {
         self.quiet.contains(&usage)

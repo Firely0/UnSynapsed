@@ -18,7 +18,7 @@ const PROFILE: u8 = 1;
 // and display dimming. Only bit 1 is the fan switch on these controllers.
 const MAX_FAN: u8 = 1 << 1;
 
-fn supports_max_fan(pid: u16) -> bool {
+pub(in crate::catalog) fn supports_max_fan(pid: u16) -> bool {
     matches!(pid, 0x029d..=0x02a0 | 0x02b6..=0x02b8)
 }
 

@@ -35,12 +35,12 @@ impl Kind {
     ];
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Playback => "Playback device",
-            Self::Mic => "Microphone",
+            Self::Playback => tr("Playback device"),
+            Self::Mic => tr("Microphone"),
             Self::Chroma => "Chroma",
-            Self::Game => "Launch Linked Games",
-            Self::Macro => "Macro",
-            Self::Shortcut => "Global Shortcut",
+            Self::Game => tr("Launch Linked Games"),
+            Self::Macro => tr("Macro"),
+            Self::Shortcut => tr("Global Shortcut"),
         }
     }
     pub(super) fn flow(self) -> Option<Flow> {
@@ -95,19 +95,19 @@ impl Action {
     }
     pub(super) fn title(&self) -> String {
         match self {
-            Self::Quick { light: l, .. } => effect_name(l.effect).into(),
+            Self::Quick { light: l, .. } => tr(effect_name(l.effect)).into(),
             Self::Scene(name) => name.to_string(),
             Self::Endpoint(_, name) => name.clone(),
-            Self::Restore => "Restore previous settings".into(),
+            Self::Restore => tr("Restore previous settings").into(),
             Self::Macro(s, _) => s.clone(),
             Self::Shortcut(chord, _) => chord.label(),
             Self::Game(_, program) => program.label(),
-            Self::Pause => "Pause game (Esc)".into(),
+            Self::Pause => tr("Pause game (Esc)").into(),
         }
     }
 }
 pub(super) fn effect_name(index: u8) -> &'static str {
-    FX.get(index as usize).copied().unwrap_or("Unsupported")
+    FX.get(index as usize).copied().unwrap_or(tr("Unsupported"))
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Item {

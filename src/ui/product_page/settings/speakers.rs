@@ -29,11 +29,11 @@ fn picker(ui: &mut Ui, list: &List, pid: u16, form: &mut Form, profile: &str) {
         (0, "USB speaker", &mut first),
         (1, "Switch playback to", &mut second),
     ] {
-        ui.label(title);
+        ui.label(tr(title));
         egui::ComboBox::from_id_salt(("sound-route", pid, i))
             .width(ui.available_width().min(360.))
             .truncate()
-            .selected_text(out.map_or("Select device", |k| list.label(k)))
+            .selected_text(out.map_or(tr("Select device"), |k| list.label_or(k, tr("Unavailable"))))
             .show_ui(ui, |ui| {
                 for item in &list.available {
                     if (item.pid == Some(pid)) == (i == 0) {
@@ -58,17 +58,25 @@ impl App {
     pub(super) fn speaker_card(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         caption(
             ui,
-            "Switch between these playback devices using the speaker button while UnSynapsed is running.",
+            tr(
+                "Switch between these playback devices using the speaker button while UnSynapsed is running.",
+            ),
         );
         if self.output_list().is_none() {
             self.refresh_speakers();
         }
         let mut usable = false;
         match self.output_list() {
-            None => caption(ui, "Reading playback devices…"),
-            Some(Err(e)) => caption(ui, e),
+            None => caption(ui, tr("Reading playback devices…")),
+            Some(Err(e)) => caption(ui, notice(e)),
             Some(Ok(list)) => {
-                caption(ui, format!("Playing through {}", list.label(list.active)));
+                caption(
+                    ui,
+                    trf!(
+                        "Playing through {0}",
+                        list.label_or(list.active, tr("Unavailable"))
+                    ),
+                );
                 let list = list.clone();
                 let profile = self
                     .library
@@ -81,11 +89,14 @@ impl App {
                 });
                 usable = matches!(form.saved.get(ROUTE),Some(Preference::SpeakerPair(pair)) if pair.pid==p.pid && pair.active(&list));
                 if !list.available.iter().any(|o| o.pid == Some(p.pid)) {
-                    caption(ui, "Connect the USB speaker and refresh playback devices.");
+                    caption(
+                        ui,
+                        tr("Connect the USB speaker and refresh playback devices."),
+                    );
                 } else if !usable {
                     caption(
                         ui,
-                        "Choose a different connected device as the second output.",
+                        tr("Choose a different connected device as the second output."),
                     );
                 }
             }
@@ -99,7 +110,7 @@ impl App {
         if ui
             .add_enabled(
                 armed || can_switch,
-                egui::Checkbox::new(&mut armed, "Use speaker button on this computer"),
+                egui::Checkbox::new(&mut armed, tr("Use speaker button on this computer")),
             )
             .changed()
         {
@@ -107,25 +118,25 @@ impl App {
         }
         if !armed
             && self.authorized_speakers().iter().any(|k| k.pid == p.pid)
-            && command(ui, "Disable all saved pairs for this speaker").clicked()
+            && command(ui, tr("Disable all saved pairs for this speaker")).clicked()
         {
             self.speaker_consent(p.pid, None);
         }
         if let Some(k) = pair
             && let Some(error) = self.speaker_listener_error(k)
         {
-            caption(ui, error);
-            if command(ui, "Retry speaker button").clicked() {
+            caption(ui, notice(error));
+            if command(ui, tr("Retry speaker button")).clicked() {
                 self.retry_speaker(p.pid);
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Switch now", can_switch && self.pending.is_none())
+            if primary(ui, tr("Switch now"), can_switch && self.pending.is_none())
                 && let Some(k) = pair
             {
                 self.send(Job::Speakers(Some(Action::Speaker(k))));
             }
-            if command(ui, "Refresh devices").clicked() {
+            if command(ui, tr("Refresh devices")).clicked() {
                 self.refresh_speakers();
                 self.retry_speaker(p.pid);
             }

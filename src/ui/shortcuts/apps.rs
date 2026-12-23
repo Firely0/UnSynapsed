@@ -51,7 +51,7 @@ pub(super) struct Picker {
 }
 pub(super) fn choices(keyboard: bool) -> impl Iterator<Item = OptionRow> {
     Picker::commands(keyboard).map(|c| OptionRow {
-        label: format!("{} · {} · {}", c.label, c.name, c.keys.label()),
+        label: format!("{} · {} · {}", c.label, tr(c.name), c.keys.label()),
         binding: c.keys.binding(),
     })
 }
@@ -87,27 +87,27 @@ impl Picker {
                         programs
                             .iter()
                             .find(|p| Some(p.0) == self.app)
-                            .map_or("All applications", |p| p.1),
+                            .map_or(tr("All applications"), |p| p.1),
                     )
                     .width(ui.available_width().min(192.))
                     .truncate()
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.app, Some(""), "All applications");
+                        ui.selectable_value(&mut self.app, Some(""), tr("All applications"));
                         for &(id, label) in &programs {
                             ui.selectable_value(&mut self.app, Some(id), label);
                         }
                     });
-                if small(ui, "Clear").clicked() {
+                if small(ui, tr("Clear")).clicked() {
                     self.query.clear();
                     self.app = Some("");
                 }
             });
             ui.add(
                 TextEdit::singleline(&mut self.query)
-                    .hint_text("Find an action or shortcut")
+                    .hint_text(tr("Find an action or shortcut"))
                     .desired_width(f32::INFINITY),
             );
-            let q = self.query.trim().to_ascii_lowercase();
+            let q = self.query.trim().to_lowercase();
             let filter = self.app.unwrap_or("");
             ScrollArea::vertical()
                 .id_salt(("program-keys", filter, &q))
@@ -116,7 +116,7 @@ impl Picker {
                     let mut previous = "";
                     for c in Self::commands(keyboard).filter(|c| filter.is_empty() || filter == c.app) {
                         let key = c.keys.label();
-                        if !q.is_empty() && ![c.name, c.label, &key].iter().any(|v| v.to_ascii_lowercase().contains(&q)) {
+                        if !q.is_empty() && ![c.name, tr(c.name), c.label, &key].iter().any(|v| v.to_lowercase().contains(&q)) {
                             continue;
                         }
                         if previous != c.app && filter.is_empty() {
@@ -125,19 +125,19 @@ impl Picker {
                         previous = c.app;
                         let binding = c.keys.binding();
                         if ui
-                            .selectable_label(*current == binding, format!("{}   ·   {key}", c.name))
+                            .selectable_label(*current == binding, format!("{}   ·   {key}", tr(c.name)))
                             .clicked()
                         {
                             selected = Some(binding);
                         }
                     }
                     if previous.is_empty() {
-                        caption(ui, "No matching commands");
+                        caption(ui, tr("No matching commands"));
                     }
                 });
             caption(
                 ui,
-                "Sends the shortcut to the focused app. Link the profile in Linked Games for automatic switching.",
+                tr("Sends the shortcut to the focused app. Link the profile in Linked Games for automatic switching."),
             );
         });
         selected

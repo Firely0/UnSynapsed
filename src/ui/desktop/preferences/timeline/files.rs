@@ -93,7 +93,9 @@ impl Transfer {
             Kind::Lighting
         };
         if let Some(picks) = &mut self.exports {
-            ui.label("Choose the saved timelines to include in the local lighting backup.");
+            ui.label(tr(
+                "Choose the saved timelines to include in the local lighting backup.",
+            ));
             ScrollArea::vertical().max_height(140.).show(ui, |ui| {
                 for name in p.timelines.keys() {
                     let mut on = picks.contains(name);
@@ -107,16 +109,18 @@ impl Transfer {
                 }
             });
         } else {
-            ui.label("Choose a .ChromaEffects file or .unsynapsed-lighting backup.");
+            ui.label(tr(
+                "Choose a .ChromaEffects file or .unsynapsed-lighting backup.",
+            ));
         }
         let hint = if mode == Kind::Folder {
-            "Destination folder"
+            tr("Destination folder")
         } else {
-            "Lighting file"
+            tr("Lighting file")
         };
         self.browser.path_row(ui, &mut self.path, mode, hint);
         if let Some(error) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(Color32::LIGHT_RED, notice(error));
         }
     }
     fn poll(&mut self, ctx: &Context) {
@@ -139,12 +143,12 @@ impl Transfer {
 }
 impl Editor {
     pub(super) fn transfer_buttons(&mut self, ui: &mut Ui, p: &Preferences) {
-        if small(ui, "Import").clicked() {
+        if small(ui, tr("Import")).clicked() {
             self.files = Some(Transfer::picker(None));
         }
         if ui
-            .add_enabled(!p.timelines.is_empty(), Button::new("Export"))
-            .on_hover_text("Export saved timelines")
+            .add_enabled(!p.timelines.is_empty(), Button::new(tr("Export")))
+            .on_hover_text(tr("Export saved timelines"))
             .clicked()
         {
             let selected = self.loaded.clone().into_iter().collect();
@@ -186,13 +190,13 @@ impl App {
         let exporting = x.exports.is_some();
         let m = Modal::new(Id::new("studio-transfer")).show(ctx, |ui| {
             ui.set_width(520.);
-            heading(ui, if exporting { "Export lighting" } else { "Import lighting" });
+            heading(ui, if exporting { tr("Export lighting") } else { tr("Import lighting") });
             match &mut x.phase {
                 Phase::Choose => {
                     x.choose(ui, p);
                     ui.horizontal(|ui| {
                         let valid = !x.path.trim().is_empty() && x.exports.as_ref().is_none_or(|s| !s.is_empty());
-                        if primary(ui, if exporting { "Export" } else { "Review" }, valid) {
+                        if primary(ui, if exporting { tr("Export") } else { tr("Review") }, valid) {
                             let path = file_browser::input_path(&x.path).to_owned();
                             if let Some(names) = &x.exports {
                                 let data = names.iter().filter_map(|n| p.timelines.get(n).map(|t| (n.clone(), t.clone()))).collect();
@@ -205,25 +209,25 @@ impl App {
                                 x.read(path);
                             }
                         }
-                        close = command(ui, "Cancel").clicked();
+                        close = command(ui, tr("Cancel")).clicked();
                     });
                 }
                 Phase::Reading(_) => {
                     ui.spinner();
-                    ui.label("Reading lighting file…");
-                    close = command(ui, "Cancel").clicked();
+                    ui.label(tr("Reading lighting file…"));
+                    close = command(ui, tr("Cancel")).clicked();
                 }
                 Phase::Writing(_) => {
                     ui.spinner();
-                    ui.label("Saving lighting backup…");
+                    ui.label(tr("Saving lighting backup…"));
                 }
                 Phase::Done(text) => {
-                    ui.label(text.as_str());
-                    close = command(ui, "Close").clicked();
+                    ui.label(notice(text));
+                    close = command(ui, tr("Close")).clicked();
                 }
                 Phase::Review(entries) => {
-                    ui.label("Import into Studio. Identical copies are skipped. Different effects with the same name get a new name.");
-                    caption(ui, "This saves locally. It won't start playback or change the devices.");
+                    ui.label(tr("Import into Studio. Identical copies are skipped. Different effects with the same name get a new name."));
+                    caption(ui, tr("This saves locally. It won't start playback or change the devices."));
                     ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 270.).clamp(110., 420.))
                         .show(ui, |ui| {
@@ -233,22 +237,22 @@ impl App {
                                     let title = title_of(&e.title);
                                     ui.add_enabled(e.data.is_some(), Checkbox::new(&mut e.selected, title));
                                     if let Some(t) = &e.data {
-                                        caption(ui, format!("{} layers · {:.2} s", t.layers.len(), t.length as f32 / 1000.));
+                                        caption(ui, trf!("{0} layers · {1} s", t.layers.len(), format_args!("{:.2}", t.length as f32 / 1000.)));
                                     }
                                     for note in e.notes.iter().take(8) {
                                         ui.colored_label(Color32::from_rgb(243, 185, 101), note);
                                     }
                                     if e.notes.len() > 8 {
-                                        ui.label(format!("And {} more issues", e.notes.len() - 8));
+                                        ui.label(trf!("And {0} more issues", e.notes.len() - 8));
                                     }
                                 });
                             }
                         });
                     ui.horizontal(|ui| {
-                        if primary(ui, "Import selected", entries.iter().any(|e| e.selected && e.data.is_some())) {
+                        if primary(ui, tr("Import selected"), entries.iter().any(|e| e.selected && e.data.is_some())) {
                             apply = Some(merge(p, entries));
                         }
-                        close = command(ui, "Cancel").clicked();
+                        close = command(ui, tr("Cancel")).clicked();
                     });
                 }
             }

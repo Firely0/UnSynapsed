@@ -175,7 +175,11 @@ fn enhance(ui: &mut Ui, g: &Group, form: &mut Form, section: &str) {
             if field_switch(
                 ui,
                 &mut enabled,
-                if g.name == COMBO { name } else { "Enabled" },
+                if g.name == COMBO {
+                    tr(name)
+                } else {
+                    tr("Enabled")
+                },
             )
             .changed()
             {
@@ -203,9 +207,9 @@ fn enhance(ui: &mut Ui, g: &Group, form: &mut Form, section: &str) {
         caption(
             ui,
             if cfg!(target_os = "linux") {
-                "Use UnSynapsed Audio in your app or listen in Demo."
+                tr("Use UnSynapsed Audio in your app or listen in Demo.")
             } else {
-                "Use Demo to listen with these settings or start local playback."
+                tr("Use Demo to listen with these settings or start local playback.")
             },
         );
     }
@@ -230,7 +234,7 @@ struct Focus {
 }
 fn switch(ui: &mut Ui, form: &mut Form, key: &str, title: &str, default: bool) {
     let mut on = yes(form, key, default);
-    if field_switch(ui, &mut on, title).changed() {
+    if field_switch(ui, &mut on, tr(title)).changed() {
         form.set(key.into(), Preference::Toggle(on));
     }
 }
@@ -322,7 +326,7 @@ fn diagram(ui: &mut Ui, form: &mut Form, adjust: bool, focus: &mut Focus, playin
             FontId::proportional(12.),
             if active { BLACK } else { col },
         );
-        r.on_hover_text(format!("{} · {a}°", pos.name));
+        r.on_hover_text(format!("{} · {a}°", tr(pos.name)));
     }
 }
 fn panel(
@@ -335,19 +339,23 @@ fn panel(
 ) {
     switch(ui, form, &spatial::field(SPATIAL), "Spatial Audio", true);
     if height {
-        if let Some(i) = option_strip(ui, &["Surround", "Overhead"], usize::from(focus.upper)) {
+        if let Some(i) = option_strip(
+            ui,
+            &[tr("Surround"), tr("Overhead")],
+            usize::from(focus.upper),
+        ) {
             focus.upper = i == 1;
             focus.selected = if focus.upper { 7 } else { 0 };
         }
         caption(
             ui,
-            "Drag a speaker to adjust its angle. Front is at the top.",
+            tr("Drag a speaker to adjust its angle. Front is at the top."),
         );
     }
     diagram(ui, form, height, focus, playing);
     let i = focus.selected;
     let position = POINTS[i];
-    ui.label(position.name);
+    ui.label(tr(position.name));
     if height {
         let mut a = angle(form, i);
         if amount(
@@ -373,11 +381,11 @@ fn panel(
             }
             let k = spatial::field("Speaker Distance");
             let mut distance = num(form, &k, 50).clamp(1, 100);
-            ui.label("Speaker Distance");
+            ui.label(tr("Speaker Distance"));
             if amount(ui, "distance", &mut distance, 1..=100, 1, "", true) {
                 form.set(k, Preference::Number(distance));
             }
-            if command(ui, "Reset calibration").clicked() {
+            if command(ui, tr("Reset calibration")).clicked() {
                 for pos in POINTS {
                     form.set(
                         spatial::field(pos.code),
@@ -414,18 +422,18 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
         ),
         (1, "Playback source", &mut r.source),
     ] {
-        ui.label(title);
+        ui.label(tr(title));
         egui::ComboBox::from_id_salt(("headphone-route", n))
             .width(ui.available_width().min(410.))
             .truncate()
             .selected_text(slot.map_or(
                 if n == 0 {
-                    "Choose output"
+                    tr("Choose output")
                 } else {
                     if software {
-                        "Choose source"
+                        tr("Choose source")
                     } else {
-                        "Test sounds only"
+                        tr("Test sounds only")
                     }
                 },
                 |id| list.label(id),
@@ -436,9 +444,9 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
                         slot,
                         None,
                         if software {
-                            "Choose source"
+                            tr("Choose source")
                         } else {
-                            "Test sounds only"
+                            tr("Test sounds only")
                         },
                     );
                 }
@@ -454,7 +462,7 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
             });
     }
     if !list.available.iter().any(|o| target.render_product(o.pid)) {
-        caption(ui, "Connect this device to select a playback output.");
+        caption(ui, tr("Connect this device to select a playback output."));
     }
 }
 impl App {
@@ -493,7 +501,7 @@ impl App {
         if self.processing_apps() {
             caption(
                 ui,
-                "Stop app processing before starting a separate monitor.",
+                tr("Stop app processing before starting a separate monitor."),
             );
             return;
         }
@@ -513,14 +521,14 @@ impl App {
             caption(
                 ui,
                 if active {
-                    "Processing the selected playback source."
+                    tr("Processing the selected playback source.")
                 } else {
-                    "Start local monitoring to hear software presets and effects."
+                    tr("Start local monitoring to hear software presets and effects.")
                 },
             );
         }
         if active {
-            if command(ui, "Stop local monitoring").clicked()
+            if command(ui, tr("Stop local monitoring")).clicked()
                 && let Some(s) = &self.surround
             {
                 s.stop();
@@ -528,14 +536,14 @@ impl App {
             return;
         }
         ui.push_id("linked-monitor", |ui| {
-            ui.collapsing("Local audio processing", |ui| {
+            ui.collapsing(tr("Local audio processing"), |ui| {
                 if self.surround.is_some() || self.mixer.session.is_some() {
-                    caption(ui, "Stop the other playback or mic preview first.");
+                    caption(ui, tr("Stop the other playback or mic preview first."));
                     return;
                 }
                 caption(
                     ui,
-                    "Monitor a separate playback output. The source stays audible. The latest linked program sets the mix for this output. Audio stays in memory.",
+                    tr("Monitor a separate playback output. The source stays audible. The latest linked program sets the mix for this output. Audio stays in memory."),
                 );
                 let profile = self.library.products.get(&p.model).map_or("Default", |v| v.selected.as_str()).to_owned();
                 let id = egui::Id::new(("spatial-demo", p.pid, &profile));
@@ -552,20 +560,20 @@ impl App {
                         route.source.is_some() && route.ready(list)
                     }
                     Some(Err(e)) => {
-                        caption(ui, e);
+                        caption(ui, notice(e));
                         false
                     }
                     None => {
-                        caption(ui, "Reading playback devices…");
+                        caption(ui, tr("Reading playback devices…"));
                         false
                     }
                 };
                 ui.data_mut(|d| d.insert_temp(id, route));
                 ui.horizontal_wrapped(|ui| {
-                    if small(ui, "Refresh devices").clicked() {
+                    if small(ui, tr("Refresh devices")).clicked() {
                         self.refresh_speakers();
                     }
-                    if primary(ui, "Start local monitoring", ready) {
+                    if primary(ui, tr("Start local monitoring"), ready) {
                         match Session::start(route, profile, self.tuned(p, form, Mode::Live), Mode::Live) {
                             Ok(s) => self.surround = Some(s),
                             Err(e) => self.info(format!("{e:#}")),
@@ -604,7 +612,7 @@ impl App {
             if g.name == FOCUS {
                 let k = key(SOUND, FOCUS, "Enabled");
                 let mut enabled = yes(form, &k, false);
-                if field_switch(ui, &mut enabled, "Enabled").changed() {
+                if field_switch(ui, &mut enabled, tr("Enabled")).changed() {
                     form.set(k, Preference::Toggle(enabled));
                 }
             } else {
@@ -613,7 +621,7 @@ impl App {
         });
         caption(
             ui,
-            "Applies to the monitored audio. Start local audio processing under Game Profiles.",
+            tr("Applies to the monitored audio. Start local audio processing under Game Profiles."),
         );
     }
     pub(super) fn headphone_card(&mut self, ui: &mut Ui, p: &Product, form: &mut Form, g: &Group) {
@@ -646,23 +654,23 @@ impl App {
         if self.processing_apps() {
             caption(
                 ui,
-                "Stop app processing before playing a demo or starting a separate monitor.",
+                tr("Stop app processing before playing a demo or starting a separate monitor."),
             );
             return;
         }
         if self.mixer.session.is_some() {
-            caption(ui, "Stop Stream Mixer before starting playback.");
+            caption(ui, tr("Stop Stream Mixer before starting playback."));
             return;
         }
         if let Some(s) = &self.surround {
             if let Some(pos) = playing.map(|n| POINTS[n as usize]) {
-                ui.label(pos.name);
+                ui.label(tr(pos.name));
             } else if s.opened() {
-                ui.label("Playback active");
+                ui.label(tr("Playback active"));
             } else {
-                ui.label("Opening playback device…");
+                ui.label(tr("Opening playback device…"));
             }
-            if command(ui, "Stop playback").clicked() {
+            if command(ui, tr("Stop playback")).clicked() {
                 s.stop();
             }
             return;
@@ -676,42 +684,46 @@ impl App {
                 route.ready(list)
             }
             Some(Err(e)) => {
-                caption(ui, e);
+                caption(ui, notice(e));
                 false
             }
             None => {
-                caption(ui, "Reading playback devices…");
+                caption(ui, tr("Reading playback devices…"));
                 false
             }
         };
         ui.data_mut(|d| d.insert_temp(id, route));
-        if command(ui, "Refresh playback devices").clicked() {
+        if command(ui, tr("Refresh playback devices")).clicked() {
             self.refresh_speakers();
         }
         let mut start = None;
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (label, channel) in [
-                    ("Play selected", Some(focus.selected as u8)),
-                    ("Play all", None),
+                    (tr("Play selected"), Some(focus.selected as u8)),
+                    (tr("Play all"), None),
                 ] {
                     if command(ui, label).clicked() {
                         start = Some(Mode::Audition { height, channel });
                     }
                 }
             });
-            if route.source.is_some() && command(ui, "Start local monitoring").clicked() {
+            if route.source.is_some() && command(ui, tr("Start local monitoring")).clicked() {
                 start = Some(Mode::Live);
             }
         });
         if g.name == HEADPHONES {
             caption(
                 ui,
-                "Local headphone rendering uses MIT KEMAR measurements. Check your volume before playing test sounds.",
+                tr(
+                    "Local headphone rendering uses MIT KEMAR measurements. Check your volume before playing test sounds.",
+                ),
             );
             caption(
                 ui,
-                "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.",
+                tr(
+                    "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.",
+                ),
             );
         }
         if let Some(mode) = start {

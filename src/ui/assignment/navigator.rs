@@ -241,17 +241,25 @@ impl Drawer<'_> {
         let q = query.trim().to_lowercase();
         let mut results = vec![];
         for group in self.tabs() {
-            let group_match = group.label().to_lowercase().contains(&q)
+            let group_match = tr(group.label()).to_lowercase().contains(&q)
+                || group.label().to_lowercase().contains(&q)
                 || group
                     .category()
                     .to_lowercase()
                     .replace('_', " ")
                     .contains(&q);
             let mut add = |label: String, choice: Pick| {
-                if group_match || label.to_lowercase().contains(&q) {
+                let translated = match &choice {
+                    Pick::Set(_, Some(_)) => label.as_str(),
+                    _ => tr(&label),
+                };
+                if group_match
+                    || label.to_lowercase().contains(&q)
+                    || translated.to_lowercase().contains(&q)
+                {
                     results.push(ResultRow {
                         group,
-                        label,
+                        label: translated.to_owned(),
                         choice,
                     });
                 }
@@ -369,7 +377,7 @@ impl Drawer<'_> {
                 nav.expanded = true;
             }
             let lens = rect(o, 1., 1., 36., 34.);
-            let find = hit(ui, lens, "find").on_hover_text("Search functions and commands");
+            let find = hit(ui, lens, "find").on_hover_text(tr("Search functions and commands"));
             let c = lens.center() - vec2(2., 2.);
             let stroke = Stroke::new(1.6, if find.hovered() { GREEN } else { INK });
             ui.painter().circle_stroke(c, 5.2, stroke);
@@ -479,7 +487,7 @@ impl Drawer<'_> {
                     if nav.expanded {
                         let name = input_line(
                             ui,
-                            &tab.label().to_uppercase(),
+                            &crate::i18n::uppercase(tr(tab.label())),
                             12.,
                             r.width() - 51.,
                             color,
@@ -528,7 +536,7 @@ impl Navigator {
         let clear = rect(o, 256., 2., 32., 32.);
         text(ui, back.center(), Align2::CENTER_CENTER, "←", 19., INK);
         if hit(ui, back, "back")
-            .on_hover_text("Back to assignment")
+            .on_hover_text(tr("Back to assignment"))
             .clicked()
         {
             self.escape();
@@ -540,7 +548,7 @@ impl Navigator {
         let field = ui.put(
             rect(o, 37., 4., 216., 27.),
             TextEdit::singleline(&mut self.query)
-                .hint_text("Search functions")
+                .hint_text(tr("Search functions"))
                 .char_limit(150)
                 .id_salt("find-function")
                 .desired_width(f32::INFINITY),
@@ -554,7 +562,7 @@ impl Navigator {
         if !self.query.is_empty() {
             text(ui, clear.center(), Align2::CENTER_CENTER, "×", 22., INK);
             if hit(ui, clear, "clear")
-                .on_hover_text("Clear search")
+                .on_hover_text(tr("Clear search"))
                 .clicked()
             {
                 self.query.clear();
@@ -568,7 +576,7 @@ impl Navigator {
                 ui,
                 o + vec2(146., 64.),
                 Align2::CENTER_CENTER,
-                "No matching commands",
+                tr("No matching commands"),
                 13.,
                 SOFT,
             );
@@ -602,7 +610,7 @@ impl Navigator {
                             ui,
                             r.left_center() + vec2(12., 0.),
                             Align2::LEFT_CENTER,
-                            row.group.label().to_uppercase(),
+                            crate::i18n::uppercase(tr(row.group.label())),
                             11.,
                             SOFT,
                         );
@@ -629,7 +637,7 @@ impl Navigator {
                     let color = if selected { GREEN } else { INK };
                     let offset = if header { 12. } else { 24. };
                     let title = if header {
-                        row.group.label().to_uppercase()
+                        crate::i18n::uppercase(tr(row.group.label()))
                     } else {
                         row.label.clone()
                     };

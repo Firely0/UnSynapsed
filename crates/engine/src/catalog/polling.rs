@@ -89,6 +89,19 @@ impl Control {
         }
     }
 
+    /// Update an existing dual reading only after confirmation of a desktop
+    /// edit. A focus change never changes the saved selector.
+    pub fn confirmed_desktop(mut self, hz: u16) -> Self {
+        if let Self::FastPolling {
+            query: Query::Both { saved, .. },
+            ..
+        } = &mut self
+        {
+            *saved = hz;
+        }
+        self
+    }
+
     pub(super) fn observe_polling(self, link: &mut Link) -> Result<Self> {
         let Self::FastPolling {
             tx,
@@ -727,16 +740,11 @@ impl Control {
         matches!(
             self,
             Self::Polling(_) | Self::ProfilePolling(_) | Self::FastPolling { .. }
-        ) || matches!(self, Self::Gamepad(s) if s.group() == "Polling Rate")
+        ) || matches!(self, Self::Gamepad(s) if s.is_polling())
     }
 
     pub fn editor_rate(self, rule: Rule, live: u16) -> u16 {
-        if PRODUCTS
-            .get(&rule.pid)
-            .is_some_and(|p| p.native_switching())
-            && matches!(self, Self::FastPolling { .. })
-            && profile_keyboard(rule.pid)
-        {
+        if matches!(self, Self::FastPolling { .. }) && profile_keyboard(rule.pid) {
             rule.desktop
         } else {
             live
@@ -747,6 +755,103 @@ impl Control {
         self.polling_control()
             && self.profile_polling_slot().is_none()
             && self.rates_for(pid).len() >= 2
+    }
+}
+
+/// Distinguish a possibly applied SET from a read-only preflight failure.
+/// The former must retire the previous automatic desktop restore.
+#[derive(Debug)]
+pub struct UnconfirmedRate;
+impl std::fmt::Display for UnconfirmedRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The polling rate or onboard profile changed or could not be verified.")
+    }
+}
+
+struct ManualTransport {
+    inner: Box<dyn crate::link::Transport>,
+    written: std::rc::Rc<std::cell::Cell<bool>>,
+}
+impl crate::link::Transport for ManualTransport {
+    fn paired_receiver(&self) -> Option<(u16, bool)> {
+        self.inner.paired_receiver()
+    }
+    fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+        self.inner.send_observed(data, &self.written)
+    }
+    fn recv(&mut self) -> Result<[u8; 90]> {
+        self.inner.recv()
+    }
+}
+
+impl Session {
+    /// The polling editor can outlive the profile it displayed. A slot
+    /// number and a matching divisor do not identify a replacement bank.
+    fn check_polling_profile(
+        &mut self,
+        pid: u16,
+        reviewed: Option<&crate::model::Slot>,
+    ) -> Result<()> {
+        let (link, _) = self.0.as_mut().context("Read controls first")?;
+        ensure!(
+            link.pid == pid
+                && super::restore::multi_slot(pid) == reviewed.is_some()
+                && self.2 == reviewed.map(|key| key.id),
+            "Polling profile changed. Read controls again"
+        );
+        if let Some(key) = reviewed {
+            ensure!(
+                onboard::polling_key(link, key.id)? == *key,
+                "The profile in this slot has changed"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn apply_manual_rate(
+        &mut self,
+        change: super::Change,
+        reviewed: Option<&crate::model::Slot>,
+    ) -> Result<()> {
+        ensure!(
+            change.control.polling_control()
+                && matches!(change.previous, Value::Polling(_))
+                && matches!(change.next, Value::Polling(_)),
+            "Invalid device polling request"
+        );
+        self.check_polling_profile(change.pid, reviewed)?;
+        // apply consumes this one-shot authorization. Observe actual SETs,
+        // including partial live/stored changes, without resending any report.
+        let (mut link, allowed) = self.0.take().context("Read controls first")?;
+        let written = std::rc::Rc::new(std::cell::Cell::new(false));
+        link.io = Box::new(ManualTransport {
+            inner: link.io,
+            written: written.clone(),
+        });
+        self.0 = Some((link, allowed));
+        let result = self.apply(change);
+        if written.get() {
+            result.context(UnconfirmedRate)
+        } else {
+            result
+        }
+    }
+
+    pub fn confirm_manual_rate(
+        &mut self,
+        change: super::Change,
+        reviewed: Option<&crate::model::Slot>,
+    ) -> Result<()> {
+        self.check_polling_profile(change.pid, reviewed)?;
+        let Value::Polling(hz) = change.next else {
+            bail!("Invalid device polling request")
+        };
+        let (_, rows) = self.0.as_ref().context("Read controls first")?;
+        ensure!(
+            rows.contains(&(change.control.confirmed_desktop(hz), change.next)),
+            "The polling rate or onboard profile changed or could not be verified."
+        );
+        Ok(())
     }
 }
 
@@ -801,6 +906,29 @@ pub struct Rule {
     pub fullscreen: u16,
 }
 
+impl Rule {
+    /// A temporary switch must not grant permission to overwrite a different
+    /// desktop value in a saved profile. Missing values use the live reading.
+    pub fn matches_desktop(self, profiles: &crate::product::Profiles) -> bool {
+        let Some(p) = PRODUCTS.get(&self.pid) else {
+            return false;
+        };
+        let Some(settings) = profiles
+            .settings
+            .get(&profiles.selected)
+            .and_then(|v| v.get(&self.pid))
+        else {
+            return true;
+        };
+        p.controls.iter().all(|c| {
+            c.rates_for(self.pid).is_empty()
+                || settings
+                    .get(&super::saved::setting_key(*c))
+                    .is_none_or(|v| *v == Value::Polling(self.desktop))
+        })
+    }
+}
+
 pub struct Switcher {
     pub rule: Rule,
     control: Control,
@@ -821,17 +949,30 @@ impl Switcher {
     fn live(&self, link: &mut Link) -> Result<Value> {
         // On a keyboard the editor reads a stored selector. Smart Polling
         // only overrides selector zero, including when a slot resumes.
-        let value = if PRODUCTS
-            .get(&self.rule.pid)
-            .is_some_and(|p| p.native_switching())
-            && matches!(self.control, Control::FastPolling { .. })
-        {
+        let value = if matches!(self.control, Control::FastPolling { .. }) {
             self.control.read_at(link, 0)?
         } else {
             self.control.read(link)?
         };
         self.check_link(link)?;
         Ok(value)
+    }
+
+    fn check_saved(&self, link: &mut Link) -> Result<()> {
+        if let Some((slot, saved)) = self.control.saved_polling() {
+            ensure!(
+                self.control.edit_slot(link)? == slot
+                    && self.control.read_at(link, slot)? == Value::Polling(saved),
+                "The polling rate or onboard profile changed or could not be verified."
+            );
+        } else if matches!(self.control, Control::FastPolling { .. }) && profile_keyboard(link.pid)
+        {
+            ensure!(
+                self.control.read(link)? == Value::Polling(self.rule.desktop),
+                "Saved polling rate changed. Read controls again"
+            );
+        }
+        Ok(())
     }
 
     pub fn start(session: &mut Session, rule: Rule) -> Result<Self> {
@@ -858,18 +999,7 @@ impl Switcher {
         let (control, observed) = candidates
             .next()
             .context("Read this device's polling rate first")?;
-        ensure!(
-            !activation || candidates.next().is_none(),
-            "Ambiguous polling control"
-        );
-        ensure!(
-            if model.native_switching() {
-                control.profile_polling_slot().is_none()
-            } else {
-                control.switchable_polling(rule.pid)
-            },
-            "Switching requires a verified live polling rate"
-        );
+        ensure!(candidates.next().is_none(), "Ambiguous polling control");
         // Direct discovery can verify a two-byte GET in place of the
         // catalog's one-byte GET. Compare the catalog form only here.
         // All live checks and transitions must keep the verified length.
@@ -890,7 +1020,7 @@ impl Switcher {
                     // Discovery binds controller polling to the active slot and peer.
                     // Keep that live binding; read() below verifies it before arming.
                     || matches!((expected, control), (Control::Gamepad(a), Control::Gamepad(b))
-                        if a.group() == "Polling Rate" && b.group() == "Polling Rate")
+                        if a.is_polling() && b.is_polling())
                     || matches!((expected, control),
                         (Control::ProfilePolling(a), Control::ProfilePolling(b))
                         if a.tx == b.tx && a.fixed == b.fixed)
@@ -903,16 +1033,13 @@ impl Switcher {
                 && fits_link(link, rule.desktop)
                 && control.rates_for(rule.pid).contains(&rule.desktop)
                 && (activation || rule.fullscreen != rule.desktop),
-            "Choose supported polling rates"
+            "Unsupported polling rate on this connection"
         );
         ensure!(
             control.read(link)? == observed,
             "Rate changed. Read controls again"
         );
-        let live = if model.native_switching()
-            && matches!(control, Control::FastPolling { .. })
-            && profile_keyboard(link.pid)
-        {
+        let live = if matches!(control, Control::FastPolling { .. }) && profile_keyboard(link.pid) {
             control.read_at(link, 0)?
         } else {
             observed
@@ -926,7 +1053,7 @@ impl Switcher {
         };
         ensure!(
             control.rates_for(rule.pid).contains(&current),
-            "Invalid live polling rate"
+            "Invalid polling rate"
         );
         onboard::guard(link, session.2)?;
         Ok(Self {
@@ -961,8 +1088,10 @@ impl Switcher {
         let software = PRODUCTS
             .get(&self.rule.pid)
             .is_some_and(|p| p.software_switching());
-        if !software && matches!(self.control, Control::FastPolling { .. }) {
-            // Use only the live selector for HyperPolling.
+        if matches!(self.control, Control::FastPolling { .. }) {
+            // Smart Polling availability in Synapse doesn't determine the
+            // wire protocol. All confirmed high-speed overrides use zero.
+            self.check_saved(link)?;
             let previous = Value::Polling(self.current);
             ensure!(
                 self.live(link)? == previous,
@@ -985,7 +1114,7 @@ impl Switcher {
             self.check_link(link)?;
             ensure!(
                 self.control.rates_for(link.pid).contains(&target) && fits_link(link, target),
-                "This connection cannot use the requested polling rate"
+                "Unsupported polling rate on this connection"
             );
             // Ordinary/profile polling can persist to the device. Use the
             // existing verified change path, and never retry a failed SET.
@@ -999,10 +1128,10 @@ impl Switcher {
                         .and_then(|_| onboard::guard(link, self.slot))
                         .and_then(|_| self.live(link))
                     {
-                        Ok(Value::Polling(actual)) => format!(
-                            "Polling change unconfirmed. The current rate reads {actual} Hz"
-                        ),
-                        _ => "Polling change unconfirmed. Could not read the current rate".into(),
+                        Ok(Value::Polling(actual)) => {
+                            format!("Polling change unconfirmed. The rate now reads {actual} Hz")
+                        }
+                        _ => "Polling change unconfirmed. Could not read the live rate".into(),
                     },
                 ));
             }
@@ -1011,7 +1140,7 @@ impl Switcher {
         self.check_link(link)?;
         self.current = target;
         // Keep the editor's read authorization aligned with the verified rate.
-        // Native keyboards expose the saved selector in their normal editor.
+        // Profile keyboards expose the saved selector in the editor.
         let editor = self.control.editor_rate(self.rule, self.current);
         if let Some((_, rows)) = session.0.as_mut() {
             for (control, value) in rows {
@@ -1063,6 +1192,20 @@ pub struct Guarded {
     fullscreen: bool,
 }
 impl Guarded {
+    /// Verify the full key read at arm time, including replacement of the
+    /// profile at the same slot number since review. Start itself only reads.
+    pub fn start_reviewed(
+        session: &mut Session,
+        rule: Rule,
+        expected: Option<&crate::model::Slot>,
+    ) -> Result<Self> {
+        let guarded = Self::start(session, rule)?;
+        ensure!(
+            guarded.key.as_ref().map(|(key, _)| key) == expected,
+            "Active polling profile changed. Read controls again"
+        );
+        Ok(guarded)
+    }
     pub fn start(session: &mut Session, rule: Rule) -> Result<Self> {
         let policy = Switcher::start(session, rule)?;
         Self::guard(session, policy)
@@ -1085,45 +1228,48 @@ impl Guarded {
         session: &mut Session,
         rule: Rule,
         full: bool,
+        restore_saved: bool,
         expected: Option<&crate::model::Slot>,
     ) -> Result<Self> {
         let policy = Switcher::prepare(session, rule, true)?;
         let mut guarded = Self::guard(session, policy)?;
         ensure!(
             guarded.key.as_ref().map(|(slot, _)| slot) == expected,
-            "Profile changed before activating polling"
+            "Active polling profile changed. Read controls again"
         );
-        // Native high-speed devices have separate saved and live selectors.
-        // Update only the stored selector here, never set live to desktop as
-        // an intermediate step. Ordinary/software polling uses update().
+        // A fullscreen rule cannot authorize a new saved rate. Only restore
+        // a stored selector when a separate desktop edit was confirmed for
+        // this unit and bank. A handover never bounces through live desktop.
         let p = &mut guarded.policy;
-        if PRODUCTS[&rule.pid].native_switching()
+        let prior_control = p.control;
+        if restore_saved
             && let Control::FastPolling { store_tx, .. } = p.control
             && (store_tx.is_some() || profile_keyboard(rule.pid))
         {
             let (link, _) = session.0.as_mut().context("Device no longer open")?;
-            let c = p.control;
+            let c = p.control.observe_polling(link)?;
             let slot = c.edit_slot(link)?;
             let saved = c.read_at(link, slot)?;
             if let Some((id, hz)) = c.saved_polling() {
                 ensure!(
                     slot == id && saved == Value::Polling(hz),
-                    "Saved polling rate changed"
+                    "Saved polling rate changed. Read controls again"
                 );
             }
             let desired = Value::Polling(rule.desktop);
             ensure!(
                 p.live(link)? == Value::Polling(p.current),
-                "Live polling rate changed"
+                "Rate changed. Read controls again"
             );
             if saved != desired {
+                ensure!(slot != 0, "The stored polling selector is unavailable");
                 onboard::guard(link, p.slot)?;
                 ensure!(c.edit_slot(link)? == slot, "Polling profile changed");
                 p.check_link(link)?;
                 c.set_fast(link, slot, rule.desktop)?;
                 ensure!(
                     settled_value(saved, || c.read_at(link, slot))? == desired,
-                    "Saved polling rate was not confirmed"
+                    "Cannot verify the saved polling rate"
                 );
                 onboard::guard(link, p.slot)?;
                 let Value::Polling(actual) = p.live(link)? else {
@@ -1131,29 +1277,21 @@ impl Guarded {
                 };
                 ensure!(
                     actual == p.current || actual == rule.desktop,
-                    "Unexpected live rate"
+                    "The device reported a different polling rate"
                 );
                 p.current = actual;
             }
+            p.control = c.confirmed_desktop(rule.desktop);
         }
         ensure!(
             Self::identity(session, guarded.policy.slot, rule.pid)? == guarded.key,
-            "The profile changed during polling activation"
+            "Active polling profile changed. Read controls again"
         );
         guarded.step(session, Some(full))?;
         // step skips a write when already at target; verify ownership even
         // in that case, without manufacturing a new device read baseline.
         guarded.verify_handover(session)?;
         let p = &mut guarded.policy;
-        let prior_control = p.control;
-        if let Control::FastPolling {
-            query: Query::Both { saved, .. },
-            ..
-        } = &mut p.control
-            && PRODUCTS[&rule.pid].native_switching()
-        {
-            *saved = rule.desktop;
-        }
         if let Some((_, rows)) = session.0.as_mut() {
             for (c, value) in rows {
                 if *c == prior_control {
@@ -1177,16 +1315,7 @@ impl Guarded {
         let (link, _) = session.0.as_mut().context("Device no longer open")?;
         onboard::guard(link, p.slot)?;
         let actual = p.live(link)?;
-        if PRODUCTS[&p.rule.pid].native_switching()
-            && let Control::FastPolling { store_tx, .. } = p.control
-            && (store_tx.is_some() || profile_keyboard(p.rule.pid))
-        {
-            let slot = p.control.edit_slot(link)?;
-            ensure!(
-                p.control.read_at(link, slot)? == Value::Polling(p.rule.desktop),
-                "Another controller changed the saved polling rate"
-            );
-        }
+        p.check_saved(link)?;
         ensure!(
             actual == Value::Polling(p.current)
                 || self.paused && actual == Value::Polling(p.rule.desktop),
@@ -1217,6 +1346,45 @@ impl Guarded {
             slot: self.policy.slot.unwrap_or(0),
             rate: (!self.paused).then_some(self.policy.current),
         }
+    }
+
+    /// Check only the snapshot just obtained by Inspect. Never probe or restore
+    /// the device here, even if its rate now disagrees with our last write.
+    pub fn check_inspection(
+        &self,
+        session: &Session,
+        key: Option<&crate::model::Slot>,
+    ) -> Result<()> {
+        if session.2 == self.policy.slot {
+            ensure!(
+                self.key.as_ref().map(|(slot, _)| slot) == key,
+                "The active profile changed or could not be verified"
+            );
+        }
+        self.check_readings(session)
+    }
+
+    /// Ordinary panel refreshes already have fresh values. Checking them
+    /// must not require additional mode or bank identity requests.
+    pub fn check_readings(&self, session: &Session) -> Result<()> {
+        let p = &self.policy;
+        if session.2 != p.slot {
+            return Ok(());
+        }
+        let (link, rows) = session.0.as_ref().context("Device no longer open")?;
+        p.check_link(link)?;
+        // Match the complete verified selector. A saved-only reply cannot
+        // confirm a live override, even when the numerical rate is identical.
+        let (_, rate) = rows
+            .iter()
+            .find(|(control, _)| *control == p.control)
+            .context("The polling control changed or could not be read")?;
+        ensure!(
+            *rate == Value::Polling(p.control.editor_rate(p.rule, p.current))
+                || (self.paused && *rate == Value::Polling(p.rule.desktop)),
+            "The device reported a different polling rate"
+        );
+        Ok(())
     }
     // Only automatic foreground ticks are delayed. Explicit stop, shutdown
     // and profile changes keep the immediate restore path.
@@ -1289,7 +1457,7 @@ impl Guarded {
             if changed.is_some() {
                 ensure!(
                     Self::identity(session, policy.slot, policy.rule.pid)? == self.key,
-                    "The profile changed during polling update. Read controls again"
+                    "Polling profile changed. Read controls again"
                 );
                 let (link, _) = session.0.as_mut().context("Device no longer open")?;
                 policy.check_link(link)?;
@@ -1299,10 +1467,32 @@ impl Guarded {
         Ok(before != self.status())
     }
     /// Keep the same verified rule and change only the relevant target.
-    /// Native FastPolling retains its separate stored and live selectors;
-    /// software switching always uses the normal manual control path.
+    /// High-speed controls retain their separate stored and live selectors.
+    /// Only a deliberate desktop edit can write their saved rate.
     pub fn revise(&mut self, session: &mut Session, rule: Rule, full: bool) -> Result<()> {
-        ensure!(rule.pid == self.policy.rule.pid, "Polling device changed");
+        let mut saved_at = None;
+        let result = self.revise_checked(session, rule, full, &mut saved_at);
+        if let Some(slot) = saved_at {
+            result.with_context(|| format!(
+                "Confirmed {} Hz in slot {slot}, but live switching could not be verified. Read controls again",
+                rule.desktop
+            ))
+        } else {
+            result
+        }
+    }
+
+    fn revise_checked(
+        &mut self,
+        session: &mut Session,
+        rule: Rule,
+        full: bool,
+        saved_at: &mut Option<u8>,
+    ) -> Result<()> {
+        ensure!(
+            rule.pid == self.policy.rule.pid,
+            "Polling connection changed. Read controls again"
+        );
         ensure!(
             !self.paused && session.2 == self.policy.slot,
             "Polling profile changed"
@@ -1328,50 +1518,47 @@ impl Guarded {
             "Another controller changed the polling rate"
         );
 
-        // Only a desktop edit may change native profile storage. The
-        // full-screen override alone must never persist to that selector.
-        if rule.desktop != policy.rule.desktop
-            && PRODUCTS[&rule.pid].native_switching()
-            && let Control::FastPolling { store_tx, .. } = policy.control
+        let prior = policy.control;
+        if (rule.desktop != policy.rule.desktop
+            || (rule == policy.rule
+                && prior
+                    .saved_polling()
+                    .is_some_and(|(_, saved)| saved != rule.desktop)))
+            && let Control::FastPolling { store_tx, .. } = prior
+            && (store_tx.is_some() || profile_keyboard(rule.pid))
         {
-            let c = policy.control;
-            let slot = c.edit_slot(link)?;
-            let old_desktop = Value::Polling(policy.rule.desktop);
-            let new_desktop = Value::Polling(rule.desktop);
-            if store_tx.is_some() {
+            // During a full-screen override the active rate, last desktop
+            // choice and stored slot can all be different. Verify the exact
+            // slot that was read, and leave selector zero to step_now.
+            let slot = prior.edit_slot(link)?;
+            let (expected_slot, saved) =
+                prior.saved_polling().unwrap_or((slot, policy.rule.desktop));
+            let old = Value::Polling(saved);
+            ensure!(
+                slot == expected_slot && prior.read_at(link, slot)? == old,
+                "Another controller changed the saved polling rate"
+            );
+            if saved != rule.desktop {
+                ensure!(prior.edit_slot(link)? == slot, "Polling profile changed");
+                policy.check_link(link)?;
+                prior.set_fast(link, slot, rule.desktop)?;
                 ensure!(
-                    c.read_at(link, slot)? == old_desktop,
-                    "Another controller changed the saved polling rate"
+                    settled_value(old, || prior.read_at(link, slot))?
+                        == Value::Polling(rule.desktop),
+                    "Cannot verify the saved polling rate"
                 );
-                let old_live = Value::Polling(policy.current);
-                if old_live == new_desktop {
-                    ensure!(c.edit_slot(link)? == slot, "Polling profile changed");
-                    policy.check_link(link)?;
-                    // The live override already equals the requested base;
-                    // only storage needs a write, with the same readback guard.
-                    c.set_fast(link, slot, rule.desktop)?;
-                    ensure!(
-                        settled_value(old_desktop, || c.read_at(link, slot))? == new_desktop,
-                        "Saved polling rate was not confirmed"
-                    );
-                } else {
-                    c.change(link, old_live, new_desktop)?;
-                }
-            } else if profile_keyboard(rule.pid) {
-                ensure!(
-                    c.read(link)? == old_desktop,
-                    "Another controller changed the saved polling rate"
-                );
-                c.change(link, old_desktop, new_desktop)?;
+                *saved_at = Some(slot);
             }
+            ensure!(prior.edit_slot(link)? == slot, "Polling profile changed");
             let Value::Polling(actual) = policy.live(link)? else {
                 bail!("Polling rate not reported")
             };
             ensure!(
                 actual == policy.current || actual == rule.desktop,
-                "Unexpected live polling rate after desktop edit"
+                "The device reported a different polling rate"
             );
             policy.current = actual;
+            policy.control = prior.confirmed_desktop(rule.desktop);
             onboard::guard(link, policy.slot)?;
             policy.check_link(link)?;
         }
@@ -1384,24 +1571,15 @@ impl Guarded {
         self.step_now(session, Some(full))?;
         ensure!(
             Self::identity(session, self.policy.slot, rule.pid)? == self.key,
-            "The profile changed during polling edit"
+            "Polling profile changed. Read controls again"
         );
         if let Some((link, _)) = session.0.as_mut() {
             self.policy.check_link(link)?;
         }
-        let prior_control = self.policy.control;
-        if let Control::FastPolling {
-            query: Query::Both { saved, .. },
-            ..
-        } = &mut self.policy.control
-            && PRODUCTS[&rule.pid].native_switching()
-        {
-            *saved = rule.desktop;
-        }
         if let Some((_, rows)) = session.0.as_mut() {
             let editor = self.policy.control.editor_rate(rule, self.policy.current);
             for (c, value) in rows {
-                if *c == prior_control {
+                if *c == prior {
                     *c = self.policy.control;
                     *value = Value::Polling(editor);
                 }
@@ -1411,29 +1589,40 @@ impl Guarded {
     }
     pub fn finish(mut self, session: &mut Session) -> Result<()> {
         self.step(session, Some(false))?;
+        if self.paused {
+            // In-app switching restores the old slot before moving on.
+            // An external switch can instead have left a temporary override.
+            // Never query or change the replacement bank for either case.
+            ensure!(
+                self.policy.current == self.policy.rule.desktop,
+                "That slot is inactive. Check its rate when you return to it."
+            );
+            return Ok(());
+        }
         let (link, _) = session.0.as_mut().context("Device no longer open")?;
         ensure!(
-            !self.paused
-                && session.2 == self.policy.slot
+            session.2 == self.policy.slot
                 && self.policy.live(link)? == Value::Polling(self.policy.rule.desktop),
             "Desktop rate could not be verified"
-        );
-        ensure!(
-            self.policy.current == self.policy.rule.desktop,
-            "That slot is inactive. Check its rate when you return to it."
         );
         Ok(())
     }
 }
 
 impl Status {
+    pub fn idle(&self) -> bool {
+        self.rate.is_some() && self.rule.desktop == self.rule.fullscreen
+    }
+
     pub fn label(&self) -> String {
         let slot = if self.slot == 0 {
             String::new()
         } else {
             format!("Slot {} · ", self.slot)
         };
-        let state = if let Some(rate) = self.rate {
+        let state = if self.idle() {
+            "Idle · select two different rates to resume switching".into()
+        } else if let Some(rate) = self.rate {
             format!("{rate} Hz now")
         } else {
             "Paused".into()
@@ -1749,6 +1938,33 @@ mod tests {
     }
 
     #[test]
+    fn inspection_checks_only_the_active_bank_and_does_no_io() -> Result<()> {
+        let (mut session, policy, device) = ordinary_switcher()?;
+        // The mock transport needs a mutable borrow for every GET or SET.
+        let _no_io = device.borrow();
+        policy.check_inspection(&session, None)?;
+        policy.check_readings(&session)?;
+        session.0.as_mut().unwrap().1[0].1 = Value::Polling(500);
+        assert!(policy.check_readings(&session).is_err());
+        assert!(policy.check_inspection(&session, None).is_err());
+        assert_eq!(session.0.as_ref().unwrap().1[0].1, Value::Polling(500));
+        session.0.as_mut().unwrap().1.clear();
+        assert!(policy.check_inspection(&session, None).is_err());
+
+        let (mut session, policy, device) = setup()?;
+        let mut key = session.observed_key().unwrap();
+        let _no_io = device.borrow();
+        policy.check_inspection(&session, Some(&key))?;
+        policy.check_readings(&session)?;
+        key.identity = Some([7; 16]);
+        assert!(policy.check_inspection(&session, Some(&key)).is_err());
+        assert!(policy.check_inspection(&session, None).is_err());
+        session.2 = Some(3);
+        policy.check_inspection(&session, None)?;
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_polling_live_edit_keeps_rule_and_only_writes_current_target() -> Result<()> {
         let (mut session, mut policy, device) = ordinary_switcher()?;
         let original = policy.status().rule;
@@ -1757,6 +1973,7 @@ mod tests {
             ..original
         };
         policy.revise(&mut session, revised, false)?;
+        assert!(policy.status().label().contains("Idle"));
         assert!(device.borrow().standard_writes.is_empty());
         let revised = Rule {
             desktop: 500,
@@ -1772,6 +1989,42 @@ mod tests {
             device.borrow().standard_writes,
             [(0xff, 2), (0xff, 1), (0xff, 2)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_an_inactive_rule_never_touches_the_new_bank() -> Result<()> {
+        for restored in [false, true] {
+            let (mut session, mut policy, device) = setup()?;
+            assert!(policy.step(&mut session, Some(true))?);
+            if restored {
+                assert!(policy.step(&mut session, Some(false))?);
+            }
+            let writes = device.borrow().writes.clone();
+            session.2 = Some(3);
+            device.borrow_mut().slot = 3;
+            let result = policy.finish(&mut session);
+            if restored {
+                result?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("inactive"));
+            }
+            assert_eq!(device.borrow().writes, writes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preparing_a_profile_switch_publishes_the_desktop_rate_once() -> Result<()> {
+        let (mut session, mut policy, device) = setup()?;
+        let before = policy.status();
+        assert!(policy.step(&mut session, Some(true))?);
+        assert_ne!(policy.status().rate, before.rate);
+        assert!(policy.step(&mut session, Some(false))?);
+        assert_eq!(policy.status(), before);
+        assert!(!policy.step(&mut session, Some(false))?);
+        policy.finish(&mut session)?;
+        assert_eq!(device.borrow().writes.len(), 2);
         Ok(())
     }
 
@@ -1819,6 +2072,37 @@ mod tests {
         policy.finish(&mut session)?;
         assert_eq!(device.borrow().writes, [(0, 2), (1, 2), (0, 4), (0, 2)]);
         assert_eq!(device.borrow().fast[..2], [2, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_revision_reports_the_confirmed_bank_without_retrying_the_live_write() -> Result<()> {
+        let pid = 0xc1;
+        let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
+        let reading = read_mouse(&mut link).unwrap();
+        let mut session = Session(Some((link, vec![reading])), None, None);
+        let rule = Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let mut policy = Guarded::start(&mut session, rule)?;
+        device.borrow_mut().missing_ack = Some(0);
+        let err = policy
+            .revise(
+                &mut session,
+                Rule {
+                    desktop: 2000,
+                    ..rule
+                },
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Confirmed 2000 Hz in slot 1"),
+            "{err:#}"
+        );
+        assert_eq!(device.borrow().writes, [(1, 4), (0, 4)]);
         Ok(())
     }
 
@@ -2276,25 +2560,103 @@ mod tests {
             assert!(switcher.step(&mut session, Some(true))?);
             switcher.finish(&mut session)?;
             let d = device.borrow();
-            if PRODUCTS[&pid].native_switching() {
-                assert!(d.queries[1..].iter().all(|&q| q == (2, 0)));
-                assert_eq!(d.writes, [(0, 2), (0, 8)]);
-            } else {
-                // Software automation must match the ordinary manual path.
-                let (mut manual, reference) = fixture(
-                    pid,
-                    Device {
-                        long_live_only: true,
-                        ..bundle(firmware, tx)
-                    },
-                );
-                let (control, old) = read_mouse(&mut manual).unwrap();
-                control.change(&mut manual, old, Value::Polling(4000))?;
-                control.change(&mut manual, Value::Polling(4000), old)?;
-                assert_eq!(d.writes, reference.borrow().writes);
-                assert_eq!(d.mode_queries, 0);
-            }
+            // A software gate changes the timing, never the destination.
+            assert!(d.queries[1..].iter().all(|&q| q == (2, 0)));
+            assert_eq!(d.writes, [(0, 2), (0, 8)]);
+            assert_eq!(d.mode_queries, 0);
             assert_eq!(d.fast, [8; 6]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_rejects_profile_only_fallback_even_at_the_expected_rate() -> Result<()> {
+        for (pid, firmware, tx) in BUNDLES {
+            let (mut link, device) = fixture(pid, bundle(firmware, tx));
+            let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+            let mut session = Session(Some((link, vec![(fast, Value::Polling(1000))])), None, None);
+            let policy = Guarded::start(
+                &mut session,
+                Rule {
+                    pid,
+                    desktop: 1000,
+                    fullscreen: 4000,
+                },
+            )?;
+            policy.check_inspection(&session, None)?;
+            let (link, rows) = session.0.as_mut().unwrap();
+            device.borrow_mut().fast[0] = 0;
+            rows[0] = read_mouse(link).unwrap();
+            assert_eq!(rows[0].0.profile_polling_slot(), Some(1));
+            assert_eq!(rows[0].1, Value::Polling(1000));
+            let no_io = device.borrow();
+            assert!(policy.check_inspection(&session, None).is_err());
+            assert!(no_io.writes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_rule_edits_track_the_saved_slot_without_flipping_the_override() -> Result<()> {
+        for (pid, required, tx) in BUNDLES {
+            let (mut link, device) = fixture(pid, bundle(required, tx));
+            // The verified desktop and installed profile can differ on reconnect.
+            device.borrow_mut().fast[1] = 16;
+            let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+            let mut session = Session(Some((link, vec![(fast, Value::Polling(1000))])), None, None);
+            let mut rule = Rule {
+                pid,
+                desktop: 1000,
+                fullscreen: 4000,
+            };
+            let mut policy = Guarded::start(&mut session, rule)?;
+            policy.step(&mut session, Some(true))?;
+            for desktop in [2000, 500, 500] {
+                rule.desktop = desktop;
+                policy.revise(&mut session, rule, true)?;
+                let (row, value) = session.0.as_ref().unwrap().1[0];
+                assert_eq!(row.saved_polling(), Some((1, desktop)));
+                assert_eq!(value, Value::Polling(4000));
+                assert_eq!(device.borrow().fast[0], 2);
+            }
+            assert_eq!(device.borrow().writes, [(0, 2), (1, 4), (1, 16)]);
+            policy.finish(&mut session)?;
+            assert_eq!(device.borrow().writes, [(0, 2), (1, 4), (1, 16), (0, 16)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edited_slot_never_overwrites_replaced_or_unconfirmed_saved_rate() -> Result<()> {
+        for scenario in 0..3 {
+            let pid = 0xc1;
+            let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
+            let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+            let mut session = Session(Some((link, vec![(fast, Value::Polling(1000))])), None, None);
+            let rule = Rule {
+                pid,
+                desktop: 1000,
+                fullscreen: 4000,
+            };
+            let mut policy = Guarded::start(&mut session, rule)?;
+            match scenario {
+                0 => device.borrow_mut().fast[1] = 16,
+                1 => device.borrow_mut().ignore_slot_write = true,
+                _ => device.borrow_mut().missing_ack = Some(1),
+            }
+            let revised = Rule {
+                desktop: 2000,
+                ..rule
+            };
+            assert!(policy.revise(&mut session, revised, false).is_err());
+            assert_eq!(
+                device.borrow().writes,
+                [(1, 4)][..usize::from(scenario != 0)]
+            );
+            assert_eq!(
+                session.0.as_ref().unwrap().1[0].0.saved_polling(),
+                Some((1, 1000))
+            );
         }
         Ok(())
     }
@@ -2710,6 +3072,109 @@ mod tests {
     }
 
     #[test]
+    fn manual_rate_rejects_a_replaced_bank_at_the_same_index_and_rate() -> Result<()> {
+        let pid = 0x02b3;
+        let (mut session, device) = profile_fixture(pid, true)?;
+        let key = session.observed_key().context("No reviewable slot")?;
+        let change = super::super::Change {
+            pid,
+            control: session.0.as_ref().unwrap().1[0].0,
+            previous: Value::Polling(1000),
+            next: Value::Polling(500),
+        };
+        assert!(session.apply_manual_rate(change, None).is_err());
+        device.borrow_mut().identity = 2;
+        let stale = session.apply_manual_rate(change, Some(&key)).unwrap_err();
+        assert!(!stale.is::<UnconfirmedRate>());
+        assert!(device.borrow().writes.is_empty());
+        let replacement = session.observed_key().context("No replacement slot")?;
+        assert_ne!(replacement, key);
+        // A matching new value on another bank cannot confirm the old edit.
+        let already_set = super::super::Change {
+            next: change.previous,
+            ..change
+        };
+        assert!(
+            session
+                .confirm_manual_rate(already_set, Some(&key))
+                .is_err()
+        );
+        assert!(
+            session
+                .confirm_manual_rate(change, Some(&replacement))
+                .is_err()
+        );
+        session.confirm_manual_rate(already_set, Some(&replacement))?;
+        session.apply_manual_rate(change, Some(&replacement))?;
+        assert_eq!(device.borrow().writes, [(2, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_rate_distinguishes_a_lost_ack_from_an_external_change() -> Result<()> {
+        for lost in [false, true] {
+            let (mut session, device) = profile_fixture(0x02b3, true)?;
+            let key = session.observed_key().unwrap();
+            let change = super::super::Change {
+                pid: 0x02b3,
+                control: session.0.as_ref().unwrap().1[0].0,
+                previous: Value::Polling(1000),
+                next: Value::Polling(500),
+            };
+            if lost {
+                device.borrow_mut().missing_ack = Some(key.id);
+            } else {
+                device.borrow_mut().divisor = 2;
+            }
+            let error = session.apply_manual_rate(change, Some(&key)).unwrap_err();
+            assert_eq!(error.is::<UnconfirmedRate>(), lost);
+            assert_eq!(device.borrow().writes.len(), usize::from(lost));
+            assert_eq!(device.borrow().divisor, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manual_rate_on_an_unbanked_mouse_keeps_the_ordinary_write() -> Result<()> {
+        let (mut session, policy, device) = ordinary_switcher()?;
+        let pid = policy.status().rule.pid;
+        policy.finish(&mut session)?;
+        let change = super::super::Change {
+            pid,
+            control: control(pid),
+            previous: Value::Polling(1000),
+            next: Value::Polling(500),
+        };
+        let unrelated = crate::model::Slot::named(1, "Other");
+        assert!(session.apply_manual_rate(change, Some(&unrelated)).is_err());
+        assert!(device.borrow().writes.is_empty());
+        session.apply_manual_rate(change, None)?;
+        assert_eq!(device.borrow().standard_writes, [(0xff, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn smart_polling_rejects_a_replaced_bank_even_at_the_same_index_and_rate() -> Result<()> {
+        let pid = 0x2b3;
+        let (mut session, device) = profile_fixture(pid, true)?;
+        let rule = Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 500,
+        };
+        // Inspect delivers this exact key to the UI on a CatalogSlot event.
+        let original = session.observed_key().context("No reviewable slot")?;
+        assert_eq!(device.borrow().mode_queries, 1);
+        Guarded::start_reviewed(&mut session, rule, Some(&original))?;
+        device.borrow_mut().identity = 2;
+        assert!(Guarded::start_reviewed(&mut session, rule, Some(&original)).is_err());
+        assert!(Guarded::start_reviewed(&mut session, rule, None).is_err());
+        assert!(device.borrow().writes.is_empty());
+        assert_eq!(device.borrow().mode_queries, 1);
+        Ok(())
+    }
+
+    #[test]
     fn software_profile_polling_uses_normal_control_without_mode_query() -> Result<()> {
         let pid = 0x02b3; // BlackWidow V4 Pro 75%, wired
         assert!(PRODUCTS[&pid].software_switching());
@@ -2747,7 +3212,7 @@ mod tests {
     }
 
     #[test]
-    fn wireless_blackwidow_uses_manual_polling_without_mode_query() -> Result<()> {
+    fn wireless_blackwidow_overrides_only_the_verified_live_rate() -> Result<()> {
         let pid = 0x02b4;
         assert!(PRODUCTS[&pid].software_switching());
         let c = control(pid);
@@ -2791,7 +3256,8 @@ mod tests {
             } else {
                 assert!(policy.step(&mut session, Some(true))?);
                 policy.finish(&mut session)?;
-                assert_eq!(device.borrow().writes, [(2, 2), (2, 8)]);
+                assert_eq!(device.borrow().writes, [(0, 2), (0, 8)]);
+                assert_eq!(device.borrow().fast[2], 8);
             }
             assert_eq!(device.borrow().mode_queries, 0);
         }
@@ -2799,7 +3265,43 @@ mod tests {
     }
 
     #[test]
-    fn wireless_blackwidow_active_desktop_edit_uses_ordinary_path() -> Result<()> {
+    fn inspection_of_a_keyboard_override_expects_the_stored_desktop_rate() -> Result<()> {
+        let pid = 0x2b4;
+        let (link, device) = fixture(
+            pid,
+            Device {
+                slot: 2,
+                identity: 1,
+                fast: [8; 6],
+                ..Default::default()
+            },
+        );
+        let mut session = Session(
+            Some((link, vec![(control(pid), Value::Polling(1000))])),
+            None,
+            Some(2),
+        );
+        let mut policy = Guarded::start(
+            &mut session,
+            Rule {
+                pid,
+                desktop: 1000,
+                fullscreen: 4000,
+            },
+        )?;
+        policy.step(&mut session, Some(true))?;
+        let key = session.observed_key().unwrap();
+        let no_io = device.borrow();
+        assert_eq!(policy.status().rate, Some(4000));
+        policy.check_inspection(&session, Some(&key))?;
+        session.0.as_mut().unwrap().1[0].1 = Value::Polling(4000);
+        assert!(policy.check_inspection(&session, Some(&key)).is_err());
+        assert_eq!(no_io.writes, [(0, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn wireless_blackwidow_desktop_edit_only_stores_the_explicit_choice() -> Result<()> {
         let pid = 0x2b4;
         let c = control(pid);
         let (link, device) = fixture(
@@ -2826,9 +3328,9 @@ mod tests {
         };
         policy.revise(&mut session, changed, true)?;
         assert_eq!(policy.status().rate, Some(4000));
-        assert_eq!(device.borrow().writes, [(2, 2)]);
+        assert_eq!(device.borrow().writes, [(0, 2), (2, 4)]);
         policy.finish(&mut session)?;
-        assert_eq!(device.borrow().writes, [(2, 2), (2, 4)]);
+        assert_eq!(device.borrow().writes, [(0, 2), (2, 4), (0, 4)]);
         assert_eq!(device.borrow().mode_queries, 0);
         assert_eq!(session.0.as_ref().unwrap().1[0].1, Value::Polling(2000));
         Ok(())
@@ -2852,7 +3354,7 @@ mod tests {
             None,
             Some(2),
         );
-        let key = session.observed_key().context("Missing profile identity")?;
+        let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
         let mut old = Guarded::start(
             &mut session,
             Rule {
@@ -2868,13 +3370,16 @@ mod tests {
             desktop: 500,
             fullscreen: 2000,
         };
-        let policy = Guarded::activate(&mut session, next, true, Some(&key))?;
+        // The rule by itself does not approve a different saved selector.
+        assert!(Guarded::activate(&mut session, next, true, false, Some(&key)).is_err());
+        assert_eq!(device.borrow().writes, [(0, 2)]);
+        let policy = Guarded::activate(&mut session, next, true, true, Some(&key))?;
         assert_eq!(policy.status().rate, Some(2000));
-        assert_eq!(device.borrow().writes, [(2, 2), (2, 4)]);
+        assert_eq!(device.borrow().writes, [(0, 2), (2, 16), (0, 4)]);
         policy.verify_handover(&mut session)?;
-        let same = Guarded::activate(&mut session, next, true, Some(&key))?;
+        let same = Guarded::activate(&mut session, next, true, true, Some(&key))?;
         assert_eq!(same.status().rate, Some(2000));
-        assert_eq!(device.borrow().writes, [(2, 2), (2, 4)]);
+        assert_eq!(device.borrow().writes, [(0, 2), (2, 16), (0, 4)]);
         // Turning off Smart Polling via the next profile applies its
         // approved ordinary rate even while the game is foreground.
         let off = Rule {
@@ -2882,8 +3387,11 @@ mod tests {
             desktop: 1000,
             fullscreen: 1000,
         };
-        Guarded::activate(&mut session, off, true, Some(&key))?;
-        assert_eq!(device.borrow().writes, [(2, 2), (2, 4), (2, 8)]);
+        Guarded::activate(&mut session, off, true, true, Some(&key))?;
+        assert_eq!(
+            device.borrow().writes,
+            [(0, 2), (2, 16), (0, 4), (2, 8), (0, 8)]
+        );
         assert_eq!(device.borrow().mode_queries, 0);
         Ok(())
     }
@@ -2908,11 +3416,11 @@ mod tests {
             desktop: 4000,
             fullscreen: 2000,
         };
-        let policy = Guarded::activate(&mut session, next, true, None)?;
+        let policy = Guarded::activate(&mut session, next, true, true, None)?;
         assert_eq!(policy.status().rate, Some(2000));
         assert_eq!(device.borrow().writes, [(0, 2), (1, 2), (0, 4)]);
         assert_eq!(device.borrow().fast[..2], [4, 2]);
-        let same = Guarded::activate(&mut session, next, true, None)?;
+        let same = Guarded::activate(&mut session, next, true, true, None)?;
         assert_eq!(same.status().rate, Some(2000));
         assert_eq!(device.borrow().writes, [(0, 2), (1, 2), (0, 4)]);
         device.borrow_mut().fast[1] = 8; // External saved-rate edit.
@@ -2939,7 +3447,7 @@ mod tests {
             None,
             Some(2),
         );
-        let key = session.observed_key().context("Missing profile identity")?;
+        let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
         device.borrow_mut().identity = 2;
         assert!(
             Guarded::activate(
@@ -2949,6 +3457,7 @@ mod tests {
                     desktop: 1000,
                     fullscreen: 4000,
                 },
+                true,
                 true,
                 Some(&key)
             )
@@ -3017,7 +3526,7 @@ mod tests {
     }
 
     #[test]
-    fn software_keyboard_resume_checks_active_profile_rate() -> Result<()> {
+    fn keyboard_resume_checks_live_rate_even_if_the_profile_reads_desktop() -> Result<()> {
         let pid = 0x26b;
         assert!(PRODUCTS[&pid].software_switching());
         let (link, d) = fixture(
@@ -3043,19 +3552,19 @@ mod tests {
             },
         )?;
         rule.step(&mut session, Some(true))?;
-        assert_eq!(d.borrow().fast[..3], [8, 1, 8]);
-        assert_eq!(d.borrow().writes, [(1, 1)]);
+        assert_eq!(d.borrow().fast[..3], [1, 8, 8]);
+        assert_eq!(d.borrow().writes, [(0, 1)]);
         d.borrow_mut().slot = 2;
         assert_eq!(session.physical_switch(), Some((pid, 2)));
         rule.step(&mut session, Some(false))?;
         assert_eq!(rule.status().rate, None);
-        assert_eq!(d.borrow().writes, [(1, 1)]);
-        assert_eq!(d.borrow().fast[..3], [8, 1, 8]);
+        assert_eq!(d.borrow().writes, [(0, 1)]);
+        assert_eq!(d.borrow().fast[..3], [1, 8, 8]);
         d.borrow_mut().slot = 1;
         assert_eq!(session.physical_switch(), Some((pid, 1)));
         rule.step(&mut session, Some(false))?;
         assert_eq!(rule.status().rate, Some(1000));
-        assert_eq!(d.borrow().writes, [(1, 1), (1, 8)]);
+        assert_eq!(d.borrow().writes, [(0, 1), (0, 8)]);
         assert_eq!(d.borrow().fast[..3], [8, 8, 8]);
         assert_eq!(d.borrow().mode_queries, 0);
         Ok(())

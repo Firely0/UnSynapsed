@@ -88,7 +88,7 @@ pub(super) fn settings(ui: &mut Ui, form: &mut Form, g: &Group) {
                 return;
             }
             let mut on = enabled(form, g.name, name);
-            if field_switch(ui, &mut on, name).changed() {
+            if field_switch(ui, &mut on, tr(name)).changed() {
                 if name == GATE && matches!(form.get(&k), Some(Preference::Choice(_))) {
                     let old = read(form, g.name, LEVEL, 2);
                     form.set(key(MIC, g.name, LEVEL), Preference::Number(old));
@@ -116,9 +116,13 @@ pub(super) fn settings(ui: &mut Ui, form: &mut Form, g: &Group) {
     caption(
         ui,
         if cfg!(target_os = "linux") {
-            "Listen in Mic Preview or choose UnSynapsed Mic in your voice app when processing is active."
+            tr(
+                "Listen in Mic Preview or choose UnSynapsed Mic in your voice app when processing is active.",
+            )
         } else {
-            "Listen to these effects in Mic Preview. They do not change the microphone feed in other apps."
+            tr(
+                "Listen to these effects in Mic Preview. They do not change the microphone feed in other apps.",
+            )
         },
     );
 }
@@ -185,9 +189,9 @@ impl App {
     pub(super) fn mic_preview(&mut self, ui: &mut Ui, p: &Product, form: &Form) {
         let pid = p.pid;
         ui.add_space(10.);
-        ui.label("Mic Preview");
+        ui.label(tr("Mic Preview"));
         if self.mixer.session.is_some() {
-            caption(ui, "Stop Stream Mixer before listening to this mic.");
+            caption(ui, tr("Stop Stream Mixer before listening to this mic."));
             return;
         }
         if crate::catalog::levels::binding(p, crate::catalog::levels::Flow::Capture).is_none() {
@@ -198,7 +202,7 @@ impl App {
         }
         let mic = self.hardware.mixer.preview_channel(pid);
         if self.processing_apps() {
-            caption(ui, "Stop app processing to use Mic Preview.");
+            caption(ui, tr("Stop app processing to use Mic Preview."));
             return;
         }
         if let Some(s) = &self.surround {
@@ -225,22 +229,22 @@ impl App {
                         .desired_height(6.),
                 );
                 if !s.opened() {
-                    caption(ui, "Opening microphone…");
+                    caption(ui, tr("Opening microphone…"));
                 }
-                if command(ui, "Stop mic preview").clicked() {
+                if command(ui, tr("Stop mic preview")).clicked() {
                     s.stop();
                 }
-            } else if command(ui, "Stop playback").clicked() {
+            } else if command(ui, tr("Stop playback")).clicked() {
                 s.stop();
             }
             return;
         }
         let Some(input) = mic.cloned() else {
-            caption(ui, "Select a connected headset microphone to listen.");
+            caption(ui, tr("Select a connected headset microphone to listen."));
             return;
         };
         if input.muted == Some(true) {
-            caption(ui, "Unmute the microphone to listen.");
+            caption(ui, tr("Unmute the microphone to listen."));
             return;
         }
         if self.output_list().is_none() {
@@ -260,7 +264,9 @@ impl App {
                         ComboBox::from_id_salt(id)
                             .width(ui.available_width().min(380.))
                             .truncate()
-                            .selected_text(output.map_or("Choose headphones", |k| list.label(k)))
+                            .selected_text(
+                                output.map_or(tr("Choose headphones"), |k| list.label(k)),
+                            )
                             .show_ui(ui, |ui| {
                                 for o in list.available.iter().filter(|o| o.pid == Some(pid)) {
                                     ui.selectable_value(&mut output, Some(o.key), &o.label);
@@ -268,12 +274,12 @@ impl App {
                             });
                     }
                 } else {
-                    caption(ui, "Connect the headset output to listen.");
+                    caption(ui, tr("Connect the headset output to listen."));
                 }
             }
-            Some(Err(e)) => caption(ui, e),
+            Some(Err(e)) => caption(ui, notice(e)),
             None => {
-                caption(ui, "Reading playback devices…");
+                caption(ui, tr("Reading playback devices…"));
                 return;
             }
         }
@@ -281,9 +287,11 @@ impl App {
             ui.data_mut(|d| d.insert_temp(id, out));
             caption(
                 ui,
-                "Hear this mic in your headset for up to 60 seconds. Leaving Mic stops the preview.",
+                tr(
+                    "Hear this mic in your headset for up to 60 seconds. Leaving Mic stops the preview.",
+                ),
             );
-            if command(ui, "Start mic preview").clicked() {
+            if command(ui, tr("Start mic preview")).clicked() {
                 let profile = self
                     .library
                     .products
@@ -300,7 +308,7 @@ impl App {
                     Err(e) => self.info(e.to_string()),
                 }
             }
-        } else if command(ui, "Refresh playback devices").clicked() {
+        } else if command(ui, tr("Refresh playback devices")).clicked() {
             self.refresh_speakers();
         }
     }

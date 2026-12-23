@@ -83,6 +83,7 @@ struct State {
     active: u8,
     serial: u8,
     wrong_offset: bool,
+    reject_name: Option<(u8, u8, u8)>,
     wrong_count: bool,
     fixed_echo: Option<u8>,
     clobber_live: bool,
@@ -215,7 +216,14 @@ impl Transport for Device {
             _ => panic!("Unexpected command {class}/{op}"),
         };
         self.reply = [0; 90];
-        self.reply[0] = 2;
+        self.reply[0] = match s.reject_name {
+            Some((id, offset, status))
+                if (class, op) == (5, 0x88) && a[0] == id && a[2] == offset =>
+            {
+                status
+            }
+            _ => 2,
+        };
         self.reply[1] = req[1];
         self.reply[5] = data.len() as u8;
         self.reply[6..8].copy_from_slice(&[class, op]);
@@ -238,6 +246,7 @@ fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
         clobber_live: false,
         export_reads: false,
         wrong_offset: false,
+        reject_name: None,
         driver: !s.controller(),
         function_row: match pid {
             0x2c2 | 0x2da => Some((0x9f, false)),
@@ -379,6 +388,73 @@ fn blackwidow_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Resul
         assert!(!inspect(&mut link)?.driver);
         assert_eq!(state.borrow().writes, [(0, 4)]);
     }
+    Ok(())
+}
+
+#[test]
+fn keyboard_factory_name_rejection_keeps_review_and_f15_trigger_verification() -> Result<()> {
+    for input in ["DKM_M_01", "KEY_F12"] {
+        let (mut link, state) = device(0x028d);
+        let mut local = sample(link.pid);
+        local.settings.clear();
+        let mut binding = Binding::new(ActionKind::Shortcut);
+        binding.value = 0x6a;
+        local.layers[0].insert(
+            input.into(),
+            Assignment {
+                binding,
+                name: None,
+            },
+        );
+        let named = inspect(&mut link)?;
+        state.borrow_mut().reject_name = Some((1, 0, 3));
+        let plan = Review::read(&mut link, local, 1)?;
+        assert_eq!(plan.key_count(), 1);
+        assert_eq!(
+            plan.inventory.key(1)?,
+            crate::model::Slot::named(1, "Default")
+        );
+        assert!(named.recheck(&mut link).is_err());
+        state.borrow_mut().reject_name = None;
+        assert!(plan.store(&mut link).is_err());
+        assert!(state.borrow().writes.is_empty());
+        state.borrow_mut().reject_name = Some((1, 0, 3));
+        plan.store(&mut link)?;
+        let s = state.borrow();
+        assert_eq!(s.writes, [(2, 13), (0, 4)]);
+        assert!(
+            s.keys
+                .iter()
+                .any(|(k, v)| k[0] == 1 && k[2] == 0 && v[..4] == [2, 2, 0, 0x6a])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_rejected_first_page_of_the_fixed_keyboard_slot_is_optional() -> Result<()> {
+    for (pid, slot, offset, status) in [
+        (0x28d, 1, 64, 3),
+        (0x28d, 1, 0, 4),
+        (0x28d, 1, 0, 5),
+        (0x28d, 2, 0, 3),
+        (0x2a7, 1, 0, 3),
+        (0x00a7, 2, 0, 3),
+    ] {
+        let (mut link, state) = device(pid);
+        state
+            .borrow_mut()
+            .slots
+            .insert(2, onboard_meta::new_header("Two")?.to_vec());
+        state.borrow_mut().reject_name = Some((slot, offset, status));
+        assert!(inspect(&mut link).is_err(), "{pid:04X} {slot}/{offset}");
+        assert!(state.borrow().writes.is_empty());
+    }
+    let (mut link, state) = device(0x28d);
+    state.borrow_mut().wrong_offset = true;
+    state.borrow_mut().reject_name = Some((1, 0, 3));
+    assert!(inspect(&mut link).is_err());
+    assert!(state.borrow().writes.is_empty());
     Ok(())
 }
 

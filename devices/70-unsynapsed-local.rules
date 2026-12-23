@@ -1,10 +1,13 @@
-# Optional. Permit a logged-in local user to access supported devices.
+# Optional examples for a logged-in desktop user. Some interfaces also carry
+# input. For a single USB ID use Settings > General > Linux device permissions.
 ACTION!="add|change", GOTO="unsynapsed_local_end"
 SUBSYSTEM!="hidraw", GOTO="unsynapsed_local_end"
 # The USB interface and the vendor/product IDs belong to different parents.
-SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="?*", ENV{.UNSYNAPSED_IFACE}="$attr{bInterfaceNumber}"
+SUBSYSTEMS=="usb", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceNumber}=="?*", ENV{.UNSYNAPSED_IFACE}="$attr{bInterfaceNumber}"
 ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00f1", ENV{.UNSYNAPSED_IFACE}=="03", TAG+="uaccess"
 ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00a7|00a8", ENV{.UNSYNAPSED_IFACE}=="00", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00be|00bf", ENV{.UNSYNAPSED_IFACE}=="00", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00ef|00f0", ENV{.UNSYNAPSED_IFACE}=="03", TAG+="uaccess"
 ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e7", ENV{.UNSYNAPSED_IFACE}=="03", TAG+="uaccess"
 ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e8", ENV{.UNSYNAPSED_IFACE}=="03", TAG+="uaccess"
 ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0520", ENV{.UNSYNAPSED_IFACE}=="05", TAG+="uaccess"

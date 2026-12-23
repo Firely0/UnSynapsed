@@ -78,12 +78,13 @@ impl Editor {
     fn good(&self) -> usize {
         self.marks.values().filter(|&&m| m == Mark::Good).count()
     }
-    fn selected_label<'a>(&self, p: &'a Product) -> &'a str {
+    fn selected_label(&self, p: &Product) -> String {
         p.layout()
             .buttons
             .iter()
             .find(|b| sensor::address(p, b).is_some_and(|v| self.selected.contains(&v)))
-            .map_or("", |v| &v.label)
+            .map(|v| input_caption(&v.label))
+            .unwrap_or_default()
     }
     fn read_selected(&mut self, ctx: &Context, p: &Product) {
         let key = ctx.input(|input| {
@@ -134,20 +135,20 @@ impl Editor {
         if !single {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(allowed, Button::new("Select All Keys"))
+                    .add_enabled(allowed, Button::new(tr("Select All Keys")))
                     .clicked()
                 {
                     self.selected = keys().map(|(_, id)| id).collect();
                 }
                 if ui
-                    .add_enabled(allowed, Button::new("Deselect All Keys"))
+                    .add_enabled(allowed, Button::new(tr("Deselect All Keys")))
                     .clicked()
                 {
                     self.selected.clear();
                 }
                 caption(
                     ui,
-                    format!("{} of {} selected", self.selected.len(), eligible.len()),
+                    trf!("{0} of {1} selected", self.selected.len(), eligible.len()),
                 );
             });
         }
@@ -177,26 +178,33 @@ impl Editor {
             };
             let tip = format!(
                 "{} · {}",
-                b.label,
+                input_caption(&b.label),
                 match self.marks.get(&id) {
-                    Some(Mark::Good) => "Measured",
-                    Some(Mark::Down) => "Measuring",
-                    Some(Mark::Failed) => "Try again",
-                    None if done => "Calibrated",
-                    _ => "Factory",
+                    Some(Mark::Good) => tr("Measured"),
+                    Some(Mark::Down) => tr("Measuring"),
+                    Some(Mark::Failed) => tr("Try again"),
+                    None if done => tr("Calibrated"),
+                    _ => tr("Factory"),
                 }
             );
             let stype = self.table.as_ref().and_then(|t| t.types.get(&id));
             let tip = match stype {
-                Some(Switch::Razer) => format!("{tip} · Razer · 4.0 mm"),
+                Some(Switch::Razer) => trf!("{0} · Razer · 4.0 mm", tip),
                 Some(Switch::Generic(v)) => {
-                    format!("{tip} · Generic · {:.1} mm", f32::from(*v) / 10.)
+                    trf!(
+                        "{0} · Generic · {1} mm",
+                        tip,
+                        format_args!("{:.1}", f32::from(*v) / 10.)
+                    )
                 }
                 None => tip,
             };
             if !board.contains(index) {
                 if ui
-                    .add_enabled(allowed, Button::selectable(checked, &b.label))
+                    .add_enabled(
+                        allowed,
+                        Button::selectable(checked, input_caption(&b.label)),
+                    )
                     .on_hover_text(tip)
                     .clicked()
                 {
@@ -219,9 +227,9 @@ impl Editor {
             if board.labels() {
                 let label = keycap_line(
                     ui,
-                    &b.label,
+                    &input_caption(&b.label),
                     shape.width(),
-                    true,
+                    Some(&b.label),
                     if hover || checked { GREEN } else { INK },
                 );
                 ui.painter()
@@ -276,7 +284,7 @@ impl Editor {
         let modal = Modal::new(Id::new("single-switch")).show(ctx, |ui| {
             ui.set_width(770.);
             ui.vertical_centered(|ui| {
-                heading(ui, "Keyboard Switch Calibration");
+                heading(ui, tr("Keyboard Switch Calibration"));
                 ui.separator();
                 let step = if selecting {
                     1
@@ -294,38 +302,38 @@ impl Editor {
                     text(ui, pt, Align2::CENTER_CENTER, n, 14., BG);
                 }
                 if completed {
-                    ui.heading("Calibration successful");
-                    ui.label(format!("{} is calibrated.", self.selected_label(p)));
-                    close = primary(ui, "DONE", true);
+                    ui.heading(tr("Calibration successful"));
+                    ui.label(trf!("{0} is calibrated.", self.selected_label(p)));
+                    close = primary(ui, tr("DONE"), true);
                     return;
                 }
-                heading(ui, "Switch Calibration Mode");
+                heading(ui, tr("Switch Calibration Mode"));
                 if selecting {
                     self.monitor(ui, p, images, true, true);
                 }
                 let name = self.selected_label(p);
-                ui.label(RichText::new(if name.is_empty() { "—" } else { name }).color(GREEN).size(28.));
+                ui.label(RichText::new(if name.is_empty() { "—" } else { &name }).color(GREEN).size(28.));
                 ui.label(if selecting {
-                    "Press the key you want to calibrate or click it on the keyboard. Then select Next."
+                    tr("Press the key you want to calibrate or click it on the keyboard. Then select Next.")
                 } else if self.stopping {
-                    "Restoring keyboard operation…"
+                    tr("Restoring keyboard operation…")
                 } else {
                     match self.phase {
-                        Some(Update::Bottom) => "Hold the selected key all the way down and click Next. Keep holding it until asked to release.",
-                        Some(Update::Top) => "Fully release the selected key, then click Next. Leave the key untouched.",
-                        _ => "Calibrating…",
+                        Some(Update::Bottom) => tr("Hold the selected key all the way down and click Next. Keep holding it until asked to release."),
+                        Some(Update::Top) => tr("Fully release the selected key, then click Next. Leave the key untouched."),
+                        _ => tr("Calibrating…"),
                     }
                 });
                 if self.running() && self.time > 0 {
-                    caption(ui, format!("Calibration cancels after {} s of inactivity.", self.time));
+                    caption(ui, trf!("Calibration cancels after {0} s of inactivity.", self.time));
                 }
                 ui.add_space(12.);
                 ui.horizontal(|ui| {
-                    if command(ui, "CANCEL").clicked() {
+                    if command(ui, tr("CANCEL")).clicked() {
                         close = true;
                     }
                     let can_next = if selecting { self.selected.len() == 1 } else { self.phase.is_some() };
-                    if primary(ui, "NEXT", can_next && !self.stopping) {
+                    if primary(ui, tr("NEXT"), can_next && !self.stopping) {
                         if selecting {
                             request = self.session(p.pid, None)
                         } else if self.phase == Some(Update::Bottom) {
@@ -363,34 +371,35 @@ impl Editor {
         let count = self.table.as_ref().map_or(0, |t| t.calibrated.len());
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                heading(ui, "Calibration Status");
+                heading(ui, tr("Calibration Status"));
                 if self.running() {
-                    ui.label(format!(
-                        "{} of {} measured",
+                    ui.label(trf!(
+                        "{0} of {1} measured",
                         self.good(),
                         self.selected.len()
                     ));
                 } else if self.table.is_some() {
                     ui.label(if count == 0 {
-                        "Factory Calibrated".into()
+                        tr("Factory Calibrated").into()
                     } else {
-                        format!("{count} of {total} calibrated")
+                        trf!("{0} of {1} calibrated", count, total)
                     });
                 }
                 if self.pending && !self.stopping && self.time > 0 {
                     let left = self.time;
                     ui.colored_label(
                         if left <= 15 { Color32::YELLOW } else { SOFT },
-                        format!("Session cancels after {left} s of inactivity"),
+                        trf!("Session cancels after {0} s of inactivity", left),
                     );
                 }
             });
             self.monitor(ui, p, images, false, !self.pending);
         });
         card(ui, |ui| {
-            heading(ui, "Keyboard Switch");
+            heading(ui, tr("Keyboard Switch"));
             if !self.pending
-                && let Some(tab) = option_strip(ui, &["Calibrate Keys", "Switch Type"], self.types)
+                && let Some(tab) =
+                    option_strip(ui, &[tr("Calibrate Keys"), tr("Switch Type")], self.types)
             {
                 self.types = tab;
             }
@@ -398,12 +407,12 @@ impl Editor {
                 if self.stopping || self.phase.is_none() {
                     ui.spinner();
                     ui.label(if self.stopping {
-                        "Checking the keyboard…"
+                        tr("Checking the keyboard…")
                     } else {
-                        "Starting calibration…"
+                        tr("Starting calibration…")
                     });
                 } else {
-                    ui.label("Hold each selected key down for half a second, then let go. Stop to save your measurements.");
+                    ui.label(tr("Hold each selected key down for half a second, then let go. Stop to save your measurements."));
                     let down = self.marks.values().any(|m| *m == Mark::Down);
                     if let Some((id, _)) = self.marks.iter().find(|(_, v)| **v == Mark::Failed) {
                         let name = p
@@ -411,19 +420,22 @@ impl Editor {
                             .buttons
                             .iter()
                             .find(|b| sensor::address(p, b) == Some(*id))
-                            .map_or("the highlighted key", |b| b.label.as_str());
+                            .map_or_else(
+                                || tr("the highlighted key").to_owned(),
+                                |b| input_caption(&b.label),
+                            );
                         ui.colored_label(
                             Color32::LIGHT_RED,
-                            format!("Try {name} again. Press fully before releasing."),
+                            trf!("Try {0} again. Press fully before releasing.", name),
                         );
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if command(ui, "CANCEL").clicked() {
+                        if command(ui, tr("CANCEL")).clicked() {
                             self.command(Step::Cancel);
                         }
                         if primary(
                             ui,
-                            "STOP CALIBRATION",
+                            tr("STOP CALIBRATION"),
                             !down
                                 && self.good() > 0
                                 && (!self.changing_switch || self.good() == self.selected.len()),
@@ -436,9 +448,9 @@ impl Editor {
             }
             let selected = !self.selected.is_empty() && unlocked;
             if self.types == 0 {
-                ui.label("Select the keys you want to calibrate.");
+                ui.label(tr("Select the keys you want to calibrate."));
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, "START CALIBRATION", unlocked) {
+                    if primary(ui, tr("START CALIBRATION"), unlocked) {
                         if self.selected.is_empty() {
                             self.selected = p
                                 .layout()
@@ -450,7 +462,7 @@ impl Editor {
                         self.prompt = Dialog::Start;
                     }
                     if ui
-                        .add_enabled(unlocked && count > 0, Button::new("RESET ALL"))
+                        .add_enabled(unlocked && count > 0, Button::new(tr("RESET ALL")))
                         .clicked()
                     {
                         self.prompt = Dialog::Reset;
@@ -458,10 +470,14 @@ impl Editor {
                 });
                 caption(
                     ui,
-                    "Hold each selected key for half a second and release it. Changes are saved when you stop.",
+                    tr(
+                        "Hold each selected key for half a second and release it. Changes are saved when you stop.",
+                    ),
                 );
             } else {
-                ui.label("Select the switches you replaced, then choose the type.");
+                ui.label(tr(
+                    "Select the switches you replaced, then choose the type.",
+                ));
                 let current = self.table.as_ref().and_then(|t| {
                     let first = *t.types.get(self.selected.first()?)?;
                     self.selected
@@ -491,8 +507,13 @@ impl Editor {
                         .radio(
                             mm.is_some(),
                             mm.map_or_else(
-                                || "Generic".to_string(),
-                                |n| format!("Generic   ·   {:.1} mm", f32::from(n) / 10.),
+                                || tr("Generic").to_string(),
+                                |n| {
+                                    trf!(
+                                        "Generic   ·   {0} mm",
+                                        format_args!("{:.1}", f32::from(n) / 10.)
+                                    )
+                                },
                             ),
                         )
                         .clicked()
@@ -506,7 +527,7 @@ impl Editor {
                     .as_ref()
                     .is_some_and(|t| t.types.values().any(|&v| v != Switch::Razer));
                 if ui
-                    .add_enabled(any && unlocked, Button::new("RESET ALL SWITCH TYPES"))
+                    .add_enabled(any && unlocked, Button::new(tr("RESET ALL SWITCH TYPES")))
                     .clicked()
                 {
                     self.prompt = Dialog::SwitchReset;
@@ -526,36 +547,34 @@ impl Editor {
             let n = self.selected.len();
             let confirm = match prompt {
                 Dialog::Generic => {
-                    heading(ui, "Generic Switch");
-                    ui.label("Set the full travel for the replacement switches.");
+                    heading(ui, tr("Generic Switch"));
+                    ui.label(tr("Set the full travel for the replacement switches."));
                     let mut mm = f32::from(self.travel) / 10.;
                     ui.add(Slider::new(&mut mm, 2.0..=4.0).step_by(0.1).suffix(" mm"));
                     self.travel = (mm * 10.).round() as u8;
-                    ui.label(format!("Calibrate all {n} selected switches. Cancel restores the previous switch types."));
-                    "CALIBRATE"
+                    ui.label(trf!("Calibrate all {0} selected switches. Cancel restores the previous switch types.", n));
+                    tr("CALIBRATE")
                 }
                 Dialog::Start => {
-                    heading(ui, "Keyboard Switch Calibration");
-                    ui.label(format!(
-                        "Measure {n} switches. Normal typing pauses during calibration. Use the mouse to stop and save, or cancel to discard."
-                    ));
-                    "START"
+                    heading(ui, tr("Keyboard Switch Calibration"));
+                    ui.label(trf!("Measure {0} switches. Normal typing pauses during calibration. Use the mouse to stop and save, or cancel to discard.", n));
+                    tr("START")
                 }
                 Dialog::Reset => {
-                    heading(ui, "Reset All");
-                    ui.label("Remove all saved calibration measurements on this keyboard? This restores factory calibration.");
-                    "RESET ALL"
+                    heading(ui, tr("Reset All"));
+                    ui.label(tr("Remove all saved calibration measurements on this keyboard? This restores factory calibration."));
+                    tr("RESET ALL")
                 }
                 Dialog::SwitchReset => {
-                    heading(ui, "Reset All Switch Types");
-                    ui.label("Set all switches back to Razer with 4.0 mm of travel?");
-                    "RESET"
+                    heading(ui, tr("Reset All Switch Types"));
+                    ui.label(tr("Set all switches back to Razer with 4.0 mm of travel?"));
+                    tr("RESET")
                 }
                 _ => return,
             };
             ui.add_space(12.);
             ui.horizontal(|ui| {
-                if command(ui, "CANCEL").clicked() {
+                if command(ui, tr("CANCEL")).clicked() {
                     close = true;
                 }
                 if primary(ui, confirm, unlocked) {
@@ -657,29 +676,29 @@ impl App {
                 ui.set_max_width(1050.);
                 if kind == Kind::Single {
                     card(ui, |ui| {
-                        heading(ui, "Keyboard Switch Calibration");
-                        ui.label("Select an individual analog key and measure its full travel.");
+                        heading(ui, tr("Keyboard Switch Calibration"));
+                        ui.label(tr("Select an individual analog key and measure its full travel."));
                         state.monitor(ui, p, &mut self.boards, true, free && state.prompt == Dialog::Closed);
                         ui.horizontal_wrapped(|ui| {
-                            if primary(ui, "CALIBRATE", free && state.table.is_some()) {
+                            if primary(ui, tr("CALIBRATE"), free && state.table.is_some()) {
                                 state.prompt = Dialog::Select;
                             }
                             if let Some(t) = &state.table {
-                                caption(ui, format!("{} calibrated on this keyboard in UnSynapsed", t.calibrated.len()));
+                                caption(ui, trf!("{0} calibrated on this keyboard in UnSynapsed", t.calibrated.len()));
                             }
                         });
-                        caption(ui, "Normal typing pauses while the switch is measured. Use the mouse to continue or cancel.");
+                        caption(ui, tr("Normal typing pauses while the switch is measured. Use the mouse to continue or cancel."));
                     });
                     action = state.single(ui.ctx(), p, &mut self.boards);
                 } else {
                     action = state.group(ui, p, &mut self.boards, free);
                 }
                 if !live {
-                    caption(ui, "Connect the keyboard and open its live settings to calibrate.");
+                    caption(ui, tr("Connect the keyboard and open its live settings to calibrate."));
                 }
                 if state.failed {
-                    ui.label(&state.message);
-                    if primary(ui, "READ AGAIN", free) {
+                    ui.label(notice(&state.message));
+                    if primary(ui, tr("READ AGAIN"), free) {
                         state.failed = false;
                         self.hardware.queue_read(p.pid);
                     }

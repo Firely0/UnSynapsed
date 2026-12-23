@@ -301,6 +301,7 @@ fn two_pcs_can_restore_different_brightness_without_overwriting_color_or_other_z
         let mut after = before.clone();
         after.lights.get_mut(&DOCK_ZONE).unwrap().level = level;
         let edit = Edit {
+            rate_due: None,
             pid: DOCK,
             target: app.edit_target(Target::Dock),
             area: Section::Lights,
@@ -322,6 +323,7 @@ fn two_pcs_can_restore_different_brightness_without_overwriting_color_or_other_z
     color.effect = 1;
     color.rgb = [0, 20, 255];
     let edit = Edit {
+        rate_due: None,
         pid: DOCK,
         target: app.edit_target(Target::Dock),
         area: Section::Lights,

@@ -351,6 +351,20 @@ fn merge_buttons(
     batch.warnings.extend(warnings);
     merge_catalog(p, &records, macros, batch)
 }
+
+// The profile picker and the importer must agree on the active assignment.
+// Never collapse an unsupported two-action analog key into its first action.
+fn catalog_action(row: &Value) -> Option<&Value> {
+    if row["inputType"] != "AnalogInput" || row.get("mapping").is_none() {
+        return Some(row);
+    }
+    match row["mapping"].as_array()?.as_slice() {
+        [first] => Some(first),
+        [first, second] if second["outputType"] == "defaultGroup" => Some(first),
+        _ => None,
+    }
+}
+
 fn merge_catalog(
     p: &Product,
     records: &[records::Record],
@@ -424,19 +438,7 @@ fn merge_catalog(
                     // device-specific settings once below.
                     continue;
                 }
-                let action_row =
-                    if row["inputType"] == "AnalogInput" && row.get("mapping").is_some() {
-                        let rows = row["mapping"].as_array();
-                        match rows.map(Vec::as_slice) {
-                            Some([first]) => Some(first),
-                            Some([first, second]) if second["outputType"] == "defaultGroup" => {
-                                Some(first)
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        Some(row)
-                    };
+                let action_row = catalog_action(row);
                 if action_row.is_some_and(|a| {
                     row["inputType"] == "AnalogInput"
                         && (a["outputType"] == "defaultGroup"
@@ -541,12 +543,14 @@ fn merge_catalog(
                     && !layers[layer].contains_key(key)
                     && let Ok(action) = assignment(
                         action_row,
+                        |binding| {
+                            crate::product::defaults::allows_extra(p, key, layer == 1, binding)
+                        },
                         macros,
                         &mut batch.names,
                         out,
                         &mut batch.session,
                     )
-                    && crate::product::defaults::allows_extra(p, key, layer == 1, &action.binding)
                 {
                     layers[layer].insert(key.into(), action);
                     mapped |= from_map;
@@ -657,7 +661,9 @@ fn merge_target(
             for value in p.macro_names.values_mut() {
                 *value = match batch.names.get(value) {
                     Some(name) => name.clone(),
-                    None => resolve_macro(value, macros, &mut resolved, out, &mut batch.session)?,
+                    None => {
+                        resolve_macro(value, None, macros, &mut resolved, out, &mut batch.session)?
+                    }
                 };
             }
             for row in record.data["mappings"]
@@ -674,10 +680,11 @@ fn merge_target(
                 )
             {
                 if row["outputType"] == "macroGroup"
+                    && let Some(expected) = actions::playback_layout(&row["macroGroup"])
                     && let Some(guid) = row["macroGroup"]["guid"].as_str()
                     && let Some(name) = resolved.get(guid).or_else(|| batch.names.get(guid))
                 {
-                    actions::check_playback(&row["macroGroup"], name, out)?;
+                    actions::check_playback(expected, name, out)?;
                 }
             }
             p.validate(route(DOCK))?;
@@ -1169,18 +1176,71 @@ mod tests {
         Ok(())
     }
 
+    fn envelope(name: &str, data: Value) -> Result<Value> {
+        use base64::prelude::*;
+        let body = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?);
+        let hash = format!(
+            "{:x}",
+            md5::compute(serde_json_canonicalizer::to_vec(&data)?)
+        );
+        Ok(json!({"name":name,"payload":body,"hash":hash}))
+    }
+
+    #[test]
+    fn package_omissions_cover_nested_and_flat_actions_without_losing_key_tuning() -> Result<()> {
+        use crate::{catalog::onboard::actuation::Tuning, profile_file::Options};
+        let action = |id| json!({"outputType":"macroGroup","macroGroup":{"guid":id,"macroPlaybackOption":"Once"}});
+        let mut tuned = action("a");
+        tuned["actuationPoint"] = json!({"0":19656,"1":256});
+        tuned["rapidTrigger"] = json!({"continuous":true,"makeSensitivity":2,"breakSensitivity":4});
+        let mut flat = action("a");
+        flat["inputID"] = json!("KEY_D");
+        let data = json!({"guid":"test","mappings":[
+            {"inputID":"KEY_A","inputType":"AnalogInput","mapping":[tuned,{"outputType":"defaultGroup"}]},
+            {"inputID":"KEY_C","inputType":"AnalogInput","mapping":[action("b")]},
+            {"inputID":"KEY_S","inputType":"AnalogInput","mapping":[action("x"),action("y")]},
+            flat
+        ]});
+        let doc = json!({"productId":719,"profiles":[envelope("Keys", data)?],"macros":[
+            envelope("Call", json!({"guid":"a","macroEvents":[{"Type":7,"guid":"child"}]}))?,
+            envelope("Nested", json!({"guid":"child","macroEvents":[{"Type":0,"Number":12}]}))?,
+            envelope("Other", json!({"guid":"b","macroEvents":[{"Type":0,"Number":37}]}))?
+        ]});
+        let mut options = Options::default();
+        let package = package::Package::open(&serde_json::to_vec(&doc)?, &mut options)?;
+        let choice = &options.rows[0];
+        assert!(choice.missing.is_empty());
+        assert_eq!(choice.assignments.len(), 2);
+        assert_eq!(choice.assignments[0].name, "Call");
+        assert_eq!(choice.assignments[1].name, "Other");
+        let load = |options: &Options| {
+            package
+                .clone()
+                .merge(options, &Library::default(), &Default::default())
+        };
+        let (all, _) = load(&options)?;
+        assert_eq!(all.macros.len(), 3);
+        let keys = &all.products[&719].entries["Keys"][0];
+        assert_eq!(keys["KEY_A"].name.as_deref(), Some("Call"));
+        assert_eq!(keys["KEY_D"].name.as_deref(), Some("Call"));
+        assert!(!keys.contains_key("KEY_S"));
+        options.rows[0].assignments[0].enabled = false;
+        let (some, _) = load(&options)?;
+        assert_eq!(some.macros.len(), 1);
+        assert_eq!(some.macros[0].name, "Other");
+        let profile = &some.products[&719];
+        let keys = &profile.entries["Keys"][0];
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys["KEY_C"].name.as_deref(), Some("Other"));
+        let tuning = Tuning::get(&profile.preferences["Keys"]).unwrap();
+        assert_eq!(tuning.keys["KEY_A"].point, Some(12));
+        assert_eq!(tuning.keys["KEY_A"].rapid.unwrap().down, 2);
+        Ok(())
+    }
+
     #[test]
     fn profile_file_preserves_shared_calibration_and_checks_each_envelope() -> Result<()> {
         use crate::profile_file::File;
-        use base64::prelude::*;
-        fn envelope(name: &str, data: Value) -> Result<Value> {
-            let body = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?);
-            let hash = format!(
-                "{:x}",
-                md5::compute(serde_json_canonicalizer::to_vec(&data)?)
-            );
-            Ok(json!({"name":name,"payload":body,"hash":hash}))
-        }
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("selection.synapse4");
         let mut doc = json!({"productId":WIRED,"profiles":[envelope("First",example())?],"macros":[
@@ -1194,6 +1254,19 @@ mod tests {
         };
         let mut file = load(&doc)?;
         assert!(file.options.wheel);
+        // Opening the same share file in Macro is independent of the device
+        // catalog and never requires importing its profiles.
+        let mut macro_doc = doc.clone();
+        macro_doc["productId"] = json!(65535);
+        macro_doc["profiles"] = json!([]);
+        std::fs::write(&path, serde_json::to_vec(&macro_doc)?)?;
+        let just_macros = crate::synapse::read_group(std::slice::from_ref(&path))?;
+        assert_eq!(just_macros.drafts.len(), 1);
+        assert_eq!(just_macros.drafts[0].name, "Jump");
+        assert!(just_macros.warnings.iter().any(|s| s.contains("wheel")));
+        macro_doc["macros"][0]["hash"] = json!("invalid");
+        std::fs::write(&path, serde_json::to_vec(&macro_doc)?)?;
+        assert!(crate::synapse::read_group(std::slice::from_ref(&path)).is_err());
         file.options.legacy = true;
         let model = route(DOCK).model;
         let (mut lib, _) = file.merge(&Library::default(), model)?;
@@ -1451,6 +1524,69 @@ mod tests {
             convert_buttons(receiver, &again, &docs, &ms).unwrap().0
         );
         assert!(again.profiles.is_empty());
+    }
+
+    #[test]
+    fn catalog_rejects_incompatible_playback_before_staging_macros_or_dependencies() -> Result<()> {
+        use crate::bindings::{Sequence, Step};
+        let mut before = Library::default();
+        before.merge_one(Sequence {
+            name: "Child".into(),
+            steps: vec![Step::Delay(24)],
+        });
+        before.folders.set_delay_mode("Child", 2);
+        let macros = [
+            json!({"name":"Shared","guid":"bad","delaySetting":3,"appEngine":{"events":[
+                {"type":"macro","flag":0,"guid":"child"}
+            ]}}),
+            json!({"name":"Child","guid":"child","delaySetting":1,"appEngine":{"events":[{"type":"delay","ms":12}]}}),
+            json!({"name":"Shared","guid":"ok","delaySetting":2,"appEngine":{"events":[{"type":"delay","ms":8}]}}),
+        ];
+        let rows = [records::Record {
+            active: false,
+            data: json!({"guid":"test","name":"Keys","mappings":[
+                {"inputID":"KEY_A","outputType":"macroGroup","macroGroup":{"guid":"bad","macroPlaybackOption":"Phased"}},
+                {"inputID":"KEY_B","outputType":"macroGroup","macroGroup":{"guid":"ok","macroPlaybackOption":"Once"}},
+                {"inputID":"KEY_C","outputType":"macroGroup","macroGroup":{"guid":"ok","macroPlaybackOption":"Sequence"}}
+            ]}),
+        }];
+        let p = &crate::catalog::PRODUCTS[&0x257];
+        let mut batch = Batch::new(&before, &Default::default());
+        let totals = merge_catalog(p, &rows, &macros, &mut batch)?;
+        assert_eq!((totals.imported, totals.skipped), (1, 2));
+        assert_eq!(
+            batch.names,
+            BTreeMap::from([("ok".into(), "Shared".into())])
+        );
+        let out = batch.out;
+        assert_eq!(out.macros.len(), 2);
+        assert_eq!(out.macros[0], before.macros[0]);
+        assert_eq!(out.macros[1].steps, [Step::Delay(8)]);
+        assert_eq!(
+            out.products[&p.model].entries["Keys"][0]["KEY_B"]
+                .name
+                .as_deref(),
+            Some("Shared")
+        );
+        assert_eq!(out.folders.delay_mode("Child"), 2);
+        assert_eq!(out.folders.delay_mode("Shared"), 2);
+        out.folders.validate(&out.macros)?;
+
+        // Replaying a reuse choice must only touch the accepted assignment.
+        before.merge_one(Sequence {
+            name: "Saved".into(),
+            steps: vec![Step::Delay(8)],
+        });
+        let choices = reuse::Choices([("Shared".into(), "Saved".into())].into());
+        let mut replay = Batch::new(&before, &choices);
+        merge_catalog(p, &rows, &macros, &mut replay)?;
+        replay.session.verify()?;
+        assert_eq!(replay.out.macros, before.macros);
+        assert_eq!(replay.out.folders, before.folders);
+        let keys = &replay.out.products[&p.model].entries["Keys"][0];
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys["KEY_B"].name.as_deref(), Some("Saved"));
+        Ok(())
     }
 
     #[test]

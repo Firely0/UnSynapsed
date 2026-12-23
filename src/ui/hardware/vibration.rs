@@ -9,16 +9,19 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, p: &mut Profile) {
         .unwrap_or(Profile::Balanced);
     ui.horizontal_wrapped(|ui| {
         for preset in Profile::PRESETS {
-            if ui.selectable_label(*p == preset, preset.name()).clicked() {
+            if ui
+                .selectable_label(*p == preset, tr(preset.name()))
+                .clicked()
+            {
                 *p = preset;
             }
         }
         if pid == 0x59f {
-            ui.selectable_value(p, Profile::StoredCustom, "Custom");
+            ui.selectable_value(p, Profile::StoredCustom, tr("Custom"));
             return;
         }
         let custom = matches!(p, Profile::Custom { .. });
-        if ui.selectable_label(custom, "Custom").clicked() && !custom {
+        if ui.selectable_label(custom, tr("Custom")).clicked() && !custom {
             base = *p;
             *p = base.customize();
         }
@@ -27,13 +30,13 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, p: &mut Profile) {
         return;
     };
     ui.horizontal_wrapped(|ui| {
-        ui.label("Customize from");
+        ui.label(tr("Customize from"));
         egui::ComboBox::from_id_salt("base")
-            .selected_text(base.name())
+            .selected_text(tr(base.name()))
             .show_ui(ui, |ui| {
                 for option in Profile::PRESETS {
                     if ui
-                        .selectable_value(&mut base, option, option.name())
+                        .selectable_value(&mut base, option, tr(option.name()))
                         .changed()
                     {
                         let Profile::Custom { upper: v, gain: g } = option.customize() else {
@@ -43,7 +46,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, p: &mut Profile) {
                     }
                 }
             });
-        if command(ui, "Reset").clicked()
+        if command(ui, tr("Reset")).clicked()
             && let Profile::Custom { upper: v, gain: g } = base.customize()
         {
             (*upper, *gain) = (v, g);
@@ -78,8 +81,8 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, p: &mut Profile) {
     painter.line_segment([at, egui::pos2(at.x, b.bottom())], (2., green));
     painter.circle_filled(at, 5., green);
     ui.add_space(8.);
-    ui.label("Upper frequency");
+    ui.label(tr("Upper frequency"));
     amount(ui, "upper", upper, 20..=200, 1, " Hz", true);
-    ui.label("Gain");
+    ui.label(tr("Gain"));
     amount(ui, "band gain", gain, 0..=100, 1, "%", true);
 }

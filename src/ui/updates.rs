@@ -79,26 +79,28 @@ impl State {
     pub(super) fn card(&mut self, left: &mut Ui) -> Option<&'static str> {
         let mut open = None;
         card(left, |ui| {
-            heading(ui, "Updates");
+            heading(ui, tr("Updates"));
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("UnSynapsed {}", update::CURRENT));
                 ui.add_space(8.);
                 let busy = self.incoming.is_some();
-                if primary(ui, "Check for updates", update::enabled() && !busy) {
+                if primary(ui, tr("Check for updates"), update::enabled() && !busy) {
                     self.run(ui.ctx(), |_| update::check().map(Event::Checked));
                 }
                 if let Some(url) = update::repository_url()
-                    && command(ui, "View repository").on_hover_text(url).clicked()
+                    && command(ui, tr("View repository"))
+                        .on_hover_text(url)
+                        .clicked()
                 {
                     open = Some(url);
                 }
                 if busy && !self.modal() {
                     ui.spinner();
-                    caption(ui, "Checking GitHub…");
+                    caption(ui, tr("Checking GitHub…"));
                 }
             });
             if !self.status.is_empty() {
-                caption(ui, &self.status);
+                caption(ui, notice(&self.status));
             }
         });
         open
@@ -119,7 +121,7 @@ impl App {
             || self.import_modal()
             || self.confirmation.is_some()
             || self.pending.is_some()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.studio_writing()
             || self.pair.busy()
             || self.wifi.busy()
@@ -165,35 +167,40 @@ impl App {
         let modal = Modal::new(Id::new("install-release")).show(ctx, |ui| {
             ui.set_width(410.);
             if downloading {
-                heading(ui, "Downloading update");
+                heading(ui, tr("Downloading update"));
                 let fraction = self.updates.received as f32 / offer.size as f32;
                 ui.add(ProgressBar::new(fraction).show_percentage().fill(GREEN));
-                caption(ui, "UnSynapsed will restart after verifying the download.");
-                cancel = command(ui, "Cancel").clicked();
+                caption(
+                    ui,
+                    tr("UnSynapsed will restart after verifying the download."),
+                );
+                cancel = command(ui, tr("Cancel")).clicked();
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else {
-                heading(ui, "Update available");
-                ui.label(format!(
-                    "Download and install UnSynapsed {} now?",
+                heading(ui, tr("Update available"));
+                ui.label(trf!(
+                    "Download and install UnSynapsed {0} now?",
                     offer.version
                 ));
                 caption(
                     ui,
-                    format!(
-                        "Installed version {}  ·  {:.1} MB download",
+                    trf!(
+                        "Installed version {0}  ·  {1} MB download",
                         update::CURRENT,
-                        offer.size as f64 / 1_000_000.
+                        format_args!("{:.1}", offer.size as f64 / 1_000_000.)
                     ),
                 );
                 ui.add_space(6.);
-                ui.label("UnSynapsed will restart. Unsaved device edits will be lost.");
+                ui.label(tr(
+                    "UnSynapsed will restart. Unsaved device edits will be lost.",
+                ));
                 if let Some(reason) = blocker {
-                    caption(ui, reason);
+                    caption(ui, notice(reason));
                 }
                 ui.add_space(10.);
                 ui.horizontal(|ui| {
-                    cancel = command(ui, "Not now").clicked();
-                    yes = primary(ui, "Yes, install and restart", blocker.is_none());
+                    cancel = command(ui, tr("Not now")).clicked();
+                    yes = primary(ui, tr("Yes, install and restart"), blocker.is_none());
                 });
             }
         });

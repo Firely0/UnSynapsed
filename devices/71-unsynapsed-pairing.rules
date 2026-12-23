@@ -3,8 +3,8 @@
 # with other inputs. Restrict these rules to the receiver(s) you actually use.
 ACTION!="add|change", GOTO="unsynapsed_pairing_end"
 SUBSYSTEM!="hidraw", GOTO="unsynapsed_pairing_end"
-ATTRS{idVendor}!="1532", GOTO="unsynapsed_pairing_end"
-IMPORT{builtin}="usb_id"
-ATTRS{idProduct}=="00f1", ENV{ID_USB_INTERFACE_NUM}=="01|03", TAG+="uaccess"
-ATTRS{idProduct}=="00a4|00b3|00cf", ENV{ID_USB_INTERFACE_NUM}=="00|01", TAG+="uaccess"
+# Match the USB interface and the vendor/product IDs on their own parents.
+SUBSYSTEMS=="usb", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceNumber}=="?*", ENV{.UNSYNAPSED_PAIR_IFACE}="$attr{bInterfaceNumber}"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00f1", ENV{.UNSYNAPSED_PAIR_IFACE}=="01|03", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00a4|00b3|00cf", ENV{.UNSYNAPSED_PAIR_IFACE}=="00|01", TAG+="uaccess"
 LABEL="unsynapsed_pairing_end"

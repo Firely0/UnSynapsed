@@ -167,9 +167,9 @@ impl App {
         }
         if let Some((time, event)) = next {
             let label = if event == StandEvent::Lift {
-                "Headset lifted"
+                tr("Headset lifted")
             } else {
-                "Headset placed back"
+                tr("Headset placed back")
             };
             let window = crate::foreground::target();
             let mut queue = self
@@ -261,9 +261,9 @@ impl App {
                                 original: id.clone(),
                                 side: i,
                                 label: if i == 0 {
-                                    "Lifting a headset"
+                                    tr("Lifting a headset")
                                 } else {
-                                    "Placing a headset back"
+                                    tr("Placing a headset back")
                                 },
                             });
                         }

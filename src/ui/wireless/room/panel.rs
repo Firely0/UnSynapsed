@@ -27,15 +27,15 @@ impl Editor<'_> {
                 heading(
                     ui,
                     if pid == 0x30c {
-                        "Panel light"
+                        tr("Panel light")
                     } else if pid == crate::catalog::room_lights::STRIP || pid == 0x317 {
-                        "Power"
+                        tr("Power")
                     } else {
-                        "White light"
+                        tr("White light")
                     },
                 );
                 if let Some(old) = c.power {
-                    field_switch(ui, &mut on, "Power");
+                    field_switch(ui, &mut on, tr("Power"));
                     if on != old {
                         *self.preview = Some(Setting::Power(on));
                     }
@@ -44,7 +44,7 @@ impl Editor<'_> {
                 ui.add_enabled_ui(on, |ui| {
                     if choice {
                         if let Some(i) =
-                            option_strip(ui, &["White light", "Chroma"], usize::from(chroma))
+                            option_strip(ui, &[tr("White light"), "Chroma"], usize::from(chroma))
                         {
                             *self.preview = Some(Setting::ColorMode(i as u8));
                             chroma = i == 1;
@@ -54,9 +54,9 @@ impl Editor<'_> {
                     if let (Some(k), Some(range)) = (c.temperature, wifi::kelvin(pid)) {
                         ui.add_enabled_ui(!choice || !chroma, |ui| {
                             ui.label(if pid == 0x30c {
-                                "WARMTH"
+                                tr("WARMTH")
                             } else {
-                                "COLOR TEMPERATURE"
+                                tr("COLOR TEMPERATURE")
                             });
                             let mut v = match self.preview {
                                 Some(Setting::Temperature(k)) => *k,
@@ -66,9 +66,9 @@ impl Editor<'_> {
                                 *self.preview = Some(Setting::Temperature(v));
                             }
                             ui.horizontal(|ui| {
-                                caption(ui, "Warm");
+                                caption(ui, tr("Warm"));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    caption(ui, "Cool")
+                                    caption(ui, tr("Cool"))
                                 });
                             });
                         });
@@ -79,7 +79,7 @@ impl Editor<'_> {
                     if (pid == crate::catalog::room_lights::STRIP || pid == 0x317)
                         && let Some(n) = c.strip
                     {
-                        caption(ui, format!("{n} LEDs detected"));
+                        caption(ui, trf!("{0} LEDs detected", n));
                     }
                 });
             });
@@ -91,9 +91,9 @@ impl Editor<'_> {
                     heading(
                         ui,
                         if pid == 0x30c {
-                            "Chroma brightness"
+                            tr("Chroma brightness")
                         } else {
-                            "Brightness"
+                            tr("Brightness")
                         },
                     );
                     ui.add_enabled_ui(on, |ui| {
@@ -108,7 +108,7 @@ impl Editor<'_> {
             }
             if c.effects.is_some() || pid != 0x30c {
                 card(right, |ui| {
-                    heading(ui, "Effects");
+                    heading(ui, tr("Effects"));
                     ui.add_enabled_ui(on && chroma, |ui| self.effects(ui, saved));
                 });
             }
@@ -131,7 +131,7 @@ impl Editor<'_> {
         };
         let limit = c.limits[usize::from(!white)];
         let id = if white { "White light" } else { "Chroma" };
-        ui.label(id);
+        ui.label(tr(id));
         if amount(ui, id, &mut v, 0..=limit, 1, "%", limit > 0) {
             *self.preview = Some(if white {
                 Setting::White(v)
@@ -140,7 +140,7 @@ impl Editor<'_> {
             });
         }
         if limit < 100 {
-            caption(ui, format!("Maximum {limit}% on this power source."));
+            caption(ui, trf!("Maximum {0}% on this power source.", limit));
         }
     }
     fn effects(&mut self, ui: &mut Ui, saved: &BTreeMap<String, Timeline>) {
@@ -152,7 +152,7 @@ impl Editor<'_> {
         if self.light.pid != 0x30c {
             if let Some(choice) = option_strip(
                 ui,
-                &["Quick Effects", "Advanced Effects"],
+                &[tr("Quick Effects"), tr("Advanced Effects")],
                 usize::from(room.advanced),
             ) {
                 room.advanced = choice == 1;
@@ -164,7 +164,10 @@ impl Editor<'_> {
         }
         if room.advanced {
             if !self.advanced {
-                caption(ui, "Turn on UnSynapsed override to stream a Studio effect.");
+                caption(
+                    ui,
+                    tr("Turn on UnSynapsed override to stream a Studio effect."),
+                );
             }
             let mut usable = 0;
             ui.add_enabled_ui(self.advanced, |ui| {
@@ -177,14 +180,14 @@ impl Editor<'_> {
                         *self.job = Some(Action::Play(name.clone(), t.clone()));
                     }
                 }
-                if current.is_some() && command(ui, "Stop effect").clicked() {
+                if current.is_some() && command(ui, tr("Stop effect")).clicked() {
                     *self.job = Some(Action::Quick);
                 }
             });
             if usable == 0 {
                 caption(
                     ui,
-                    "In Gamer Room, save a Studio effect with layers set to all devices.",
+                    tr("In Gamer Room, save a Studio effect with layers set to all devices."),
                 );
             }
         } else if let Some(effects) = self.controls.effects {
@@ -200,16 +203,16 @@ impl Editor<'_> {
                 *self.preview = Some(Setting::Effect(effects, next));
             }
         } else {
-            caption(ui, "No quick effects reported by this light.");
+            caption(ui, tr("No quick effects reported by this light."));
         }
     }
     fn policy(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            heading(ui, "Switch off lighting");
+            heading(ui, tr("Switch off lighting"));
             let mut opts = self.room.rules_preview.unwrap_or(*self.options);
             let old = opts;
-            check_option(ui, &mut opts.display, "When display is turned off");
-            check_option(ui, &mut opts.idle, "When idle for (minutes)");
+            check_option(ui, &mut opts.display, tr("When display is turned off"));
+            check_option(ui, &mut opts.idle, tr("When idle for (minutes)"));
             let mut n = opts.minutes.clamp(1, 15);
             if amount(ui, "room-idle", &mut n, 1..=15, 1, " min", opts.idle) {
                 opts.minutes = n;
@@ -224,7 +227,7 @@ impl Editor<'_> {
             }
             caption(
                 ui,
-                "These rules run while override is on and your system reports activity.",
+                tr("These rules run while override is on and your system reports activity."),
             );
         });
     }
@@ -239,12 +242,14 @@ pub(super) fn bends(
     lighting_tab: &mut bool,
 ) {
     card(ui, |ui| {
-        heading(ui, "Device layout");
-        ui.label("Set bends on the LED strip and how many LEDs are assigned to each section.");
+        heading(ui, tr("Device layout"));
+        ui.label(tr(
+            "Set bends on the LED strip and how many LEDs are assigned to each section.",
+        ));
         let Some(n) = c.strip else {
             caption(
                 ui,
-                "No LED count reported. Check the strip connection and read settings.",
+                tr("No LED count reported. Check the strip connection and read settings."),
             );
             return;
         };
@@ -278,7 +283,11 @@ pub(super) fn bends(
                     ui,
                     r.center_bottom() - vec2(0., 5.),
                     Align2::CENTER_BOTTOM,
-                    format!("{count} bend{}", if count == 1 { "" } else { "s" }),
+                    if count == 1 {
+                        tr("1 bend").into()
+                    } else {
+                        trf!("{0} bends", count)
+                    },
                     12.,
                     col,
                 );
@@ -290,19 +299,19 @@ pub(super) fn bends(
                 let max = layout.max_length(idx, n).unwrap_or(1).max(1);
                 let mut len = layout.lengths()[idx];
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Section {}", idx + 1));
+                    ui.label(trf!("Section {0}", idx + 1));
                     let response = ui.add(
                         DragValue::new(&mut len)
                             .range(1..=max)
-                            .suffix(" LEDs")
+                            .suffix(format!(" {}", tr("LEDs")))
                             .update_while_editing(false),
                     );
                     if response.changed() {
                         layout.set(idx, n, len);
                     }
                     if ui
-                        .add_enabled(owns && c.power == Some(true), Button::new("Identify"))
-                        .on_hover_text("Flash this section white three times")
+                        .add_enabled(owns && c.power == Some(true), Button::new(tr("Identify")))
+                        .on_hover_text(tr("Flash this section white three times"))
                         .clicked()
                     {
                         *job = Some(Action::Flash {
@@ -314,9 +323,10 @@ pub(super) fn bends(
             });
         }
         ui.add_space(15.);
-        ui.label(format!(
-            "{} LEDs configured     ·     {n} LEDs detected",
-            layout.configured()
+        ui.label(trf!(
+            "{0} LEDs configured     ·     {1} LEDs detected",
+            layout.configured(),
+            n
         ));
         if before != layout {
             opts.bends = layout;
@@ -325,9 +335,9 @@ pub(super) fn bends(
             ui.horizontal_wrapped(|ui| {
                 caption(
                     ui,
-                    "Turn on the light and UnSynapsed override to identify a section.",
+                    tr("Turn on the light and UnSynapsed override to identify a section."),
                 );
-                if ui.link("Lighting").clicked() {
+                if ui.link(tr("Lighting")).clicked() {
                     *lighting_tab = true;
                 }
             });

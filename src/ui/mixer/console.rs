@@ -96,22 +96,26 @@ impl App {
         ui.add_space(14.);
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                heading(ui, "Audio Mixer");
+                heading(ui, tr("Audio Mixer"));
                 if state.desk.waiting() {
-                    ui.label("Connecting controls…");
-                    if command(ui, "Cancel").clicked() {
+                    ui.label(tr("Connecting controls…"));
+                    if command(ui, tr("Cancel")).clicked() {
                         state.close_desk();
                     }
                 } else if let Some(s) = &state.session {
                     if same {
-                        ui.label(if s.started() { "Live" } else { "Opening…" });
+                        ui.label(if s.started() {
+                            tr("Live")
+                        } else {
+                            tr("Opening…")
+                        });
                     }
-                    if command(ui, "Stop mixer").clicked() {
+                    if command(ui, tr("Stop mixer")).clicked() {
                         s.stop();
                     }
                 } else if primary(
                     ui,
-                    "Start mixer",
+                    tr("Start mixer"),
                     ready && state.devices.as_ref().is_some_and(Result::is_ok),
                 ) {
                     let devices = state.devices.as_ref().unwrap().as_ref().unwrap();
@@ -121,7 +125,7 @@ impl App {
                     }
                 }
                 let pane = crate::launcher::properties::Pane::Mixer;
-                if ui.link(pane.label()).clicked()
+                if ui.link(tr(pane.label())).clicked()
                     && let Err(e) = pane.open()
                 {
                     self.info(format!("Could not open audio settings. {e}"));
@@ -130,29 +134,31 @@ impl App {
                 ui.selectable_value(&mut state.desk.db, true, "dB");
             });
             ui.add_enabled_ui(!active && state.desk.review.is_none(), |ui| {
-                ui.checkbox(&mut c.surface, "Follow physical faders and buttons");
+                ui.checkbox(&mut c.surface, tr("Follow physical faders and buttons"));
             });
             if !same {
-                caption(ui, "Another device has an active mixer.");
+                caption(ui, tr("Another device has an active mixer."));
             } else if !connected {
-                caption(ui, "Connect the Audio Mixer to start mixing.");
+                caption(ui, tr("Connect the Audio Mixer to start mixing."));
             } else if self.routing_audio() {
-                caption(ui, "Stop the other audio session first.");
+                caption(ui, tr("Stop the other audio session first."));
             } else {
                 caption(
                     ui,
-                    "Local mixing runs while UnSynapsed is open. Choose the devices your apps play to as inputs and a separate destination for each mix.",
+                    tr(
+                        "Local mixing runs while UnSynapsed is open. Choose the devices your apps play to as inputs and a separate destination for each mix.",
+                    ),
                 );
             }
             if let Some(current) = state.desk.surface.as_ref().and_then(|s| s.previous) {
                 ui.horizontal_wrapped(|ui| {
                     for (i, pos) in current.faders.into_iter().enumerate() {
-                        ui.label(format!("Fader {}   {pos}%", i + 1));
+                        ui.label(trf!("Fader {0}   {1}%", i + 1, pos));
                     }
                     for (attached, text) in [
-                        (current.mic_jack, "Mic connected"),
-                        (current.line_in, "Line In connected"),
-                        (current.phantom, "48 V on"),
+                        (current.mic_jack, tr("Mic connected")),
+                        (current.line_in, tr("Line In connected")),
+                        (current.phantom, tr("48 V on")),
                     ] {
                         if attached {
                             ui.label(text);
@@ -164,12 +170,12 @@ impl App {
                 caption(ui, e);
             }
             if state.scan.is_some() {
-                caption(ui, "Reading local audio devices…");
+                caption(ui, tr("Reading local audio devices…"));
             }
             if ui
                 .add_enabled(
                     !active && state.scan.is_none(),
-                    Button::new("Refresh devices"),
+                    Button::new(tr("Refresh devices")),
                 )
                 .clicked()
             {
@@ -299,25 +305,26 @@ struct View<'a> {
 impl View<'_> {
     fn inputs(&mut self, ui: &mut Ui, c: &mut Console) {
         card(ui, |ui| {
-            heading(ui, "Output Mixer");
+            heading(ui, tr("Output Mixer"));
             for (i, label) in INPUTS.into_iter().enumerate() {
                 ui.push_id(("input", i), |ui| {
                     ui.add_space(6.);
-                    ui.label(label);
+                    ui.label(tr(label));
                     let choice = &mut c.sources[i];
-                    let label =
-                        choice.map_or("Choose source", |f| self.devices.source(f).label(f.key()));
+                    let label = choice.map_or(tr("Choose source"), |f| {
+                        self.devices.source(f).label_or(f.key(), tr("Unavailable"))
+                    });
                     ui.add_enabled_ui(!self.active, |ui| {
                         ComboBox::from_id_salt("source")
                             .selected_text(label)
                             .truncate()
                             .width(ui.available_width())
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(choice, None, "No input");
+                                ui.selectable_value(choice, None, tr("No input"));
                                 let mut found = false;
                                 for (name, map) in [
-                                    ("Playback devices", Feed::Output as fn(_) -> _),
-                                    ("Recording devices", Feed::Input as fn(_) -> _),
+                                    (tr("Playback devices"), Feed::Output as fn(_) -> _),
+                                    (tr("Recording devices"), Feed::Input as fn(_) -> _),
                                 ] {
                                     let f = map([0; 32]);
                                     if Console::allows(i, f) {
@@ -335,7 +342,7 @@ impl View<'_> {
                                     }
                                 }
                                 if !found {
-                                    caption(ui, "No matching devices");
+                                    caption(ui, tr("No matching devices"));
                                 }
                             })
                             .response
@@ -353,17 +360,18 @@ impl View<'_> {
         for (bus, title) in BUSES.into_iter().enumerate() {
             ui.push_id(("output", bus), |ui| {
                 card(ui, |ui| {
-                    heading(ui, title);
+                    heading(ui, tr(title));
                     let dest = &mut c.destinations[bus];
                     let list = &self.devices.outputs;
-                    let label = dest.map_or("Choose output", |k| list.label(k));
+                    let label =
+                        dest.map_or(tr("Choose output"), |k| list.label_or(k, tr("Unavailable")));
                     ui.add_enabled_ui(!self.active, |ui| {
                         ComboBox::from_id_salt("destination")
                             .selected_text(label)
                             .truncate()
                             .width(ui.available_width())
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(dest, None, "No output");
+                                ui.selectable_value(dest, None, tr("No output"));
                                 for device in &list.available {
                                     ui.selectable_value(dest, Some(device.key), &device.label);
                                 }
@@ -373,16 +381,16 @@ impl View<'_> {
                     });
                     self.level(ui, &mut c.outputs[bus], N + bus);
                     ui.add_space(6.);
-                    overline(ui, "ROUTING");
+                    overline(ui, tr("ROUTING"));
                     ui.horizontal_wrapped(|ui| {
                         for (i, name) in INPUTS.into_iter().enumerate() {
                             if allowed(bus, i) {
-                                if ui.checkbox(&mut c.routing[bus][i], name).changed() {
+                                if ui.checkbox(&mut c.routing[bus][i], tr(name)).changed() {
                                     c.muted[bus][i] = false;
                                 }
                                 if c.routing[bus][i]
                                     && c.muted[bus][i]
-                                    && command(ui, format!("Unmute {name}")).clicked()
+                                    && command(ui, trf!("Unmute {0}", tr(name))).clicked()
                                 {
                                     c.muted[bus][i] = false;
                                 }
@@ -409,7 +417,7 @@ impl View<'_> {
             };
             ui.add_sized([76., 24.], Label::new(text));
             if ui
-                .selectable_label(!l.enabled, if l.enabled { "Mute" } else { "Muted" })
+                .selectable_label(!l.enabled, if l.enabled { tr("Mute") } else { tr("Muted") })
                 .clicked()
             {
                 l.enabled = !l.enabled;

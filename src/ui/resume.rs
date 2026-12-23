@@ -348,7 +348,7 @@ impl App {
             || self.recorder.is_some()
             || self.onboard.is_some()
             || self.assignment_pending()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.product.memory_busy()
             || ctx.input(|i| i.pointer.primary_down())
         {

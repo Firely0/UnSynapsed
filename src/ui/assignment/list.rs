@@ -24,7 +24,8 @@ impl Row {
             && (search.is_empty()
                 || [&self.input, &self.output, &self.category, &self.view]
                     .iter()
-                    .any(|s| s.to_lowercase().contains(search)))
+                    .any(|s| s.to_lowercase().contains(search))
+                || tr(&self.category).to_lowercase().contains(search))
     }
 }
 pub(super) const WIDTH: f32 = 230.;
@@ -72,9 +73,9 @@ impl List {
         );
         if response
             .on_hover_text(if self.open(pid) {
-                "Hide button list"
+                tr("Hide button list")
             } else {
-                "Show all buttons or only customized assignments"
+                tr("Show all buttons or only customized assignments")
             })
             .clicked()
         {
@@ -110,9 +111,9 @@ impl List {
         let mut reload = false;
         let h = (ctx.content_rect().height() - 126.).max(270.);
         let search = if self.custom {
-            "Customized"
+            tr("Customized")
         } else {
-            "All Buttons"
+            tr("All Buttons")
         };
         Area::new(Id::new(("customize-list", pid)))
             .order(Order::Middle)
@@ -127,18 +128,18 @@ impl List {
                     .width(WIDTH - 50.)
                     .selected_text(search)
                     .show_ui(&mut header, |ui| {
-                        ui.selectable_value(&mut self.custom, false, "All Buttons");
-                        ui.selectable_value(&mut self.custom, true, "Customized");
+                        ui.selectable_value(&mut self.custom, false, tr("All Buttons"));
+                        ui.selectable_value(&mut self.custom, true, tr("Customized"));
                     });
                 let cross = rect(o, WIDTH - 34., 7., 30., 32.);
                 text(ui, cross.center(), Align2::CENTER_CENTER, "×", 23., INK);
                 close |= hit(ui, cross, "close-list")
-                    .on_hover_text("Close")
+                    .on_hover_text(tr("Close"))
                     .clicked();
                 ui.put(
                     rect(o, 10., 44., WIDTH - 20., 25.),
                     TextEdit::singleline(&mut self.query)
-                        .hint_text("Search buttons or assignments")
+                        .hint_text(tr("Search buttons or assignments"))
                         .char_limit(128),
                 );
                 let q = self.query.trim().to_lowercase();
@@ -192,7 +193,7 @@ impl List {
                             let tag = input_line(ui, &row.input, 12., w - 13., INK);
                             let description = input_line(
                                 ui,
-                                &row.category.to_uppercase(),
+                                &crate::i18n::uppercase(tr(&row.category)),
                                 10.,
                                 b.width() - w - 8.,
                                 SOFT,
@@ -214,7 +215,9 @@ impl List {
                             );
                             if r.on_hover_text(format!(
                                 "{} · {}\n{}",
-                                row.input, row.category, row.output
+                                row.input,
+                                tr(&row.category),
+                                row.output
                             ))
                             .clicked()
                             {
@@ -227,11 +230,11 @@ impl List {
                                 caption(
                                     ui,
                                     if !q.is_empty() {
-                                        "No matching buttons"
+                                        tr("No matching buttons")
                                     } else if self.custom {
-                                        "No customized buttons"
+                                        tr("No customized buttons")
                                     } else {
-                                        "No editable buttons in this layer"
+                                        tr("No editable buttons in this layer")
                                     },
                                 );
                             });
@@ -241,8 +244,8 @@ impl List {
                     let mut footer =
                         child(ui, rect(o, 10., h - 39., WIDTH - 20., 35.), "list-read");
                     reload = footer
-                        .add_enabled(enabled, Button::new("Read assignments"))
-                        .on_hover_text("Read both layers from the mouse")
+                        .add_enabled(enabled, Button::new(tr("Read assignments")))
+                        .on_hover_text(tr("Read both layers from the mouse"))
                         .clicked();
                 }
             });

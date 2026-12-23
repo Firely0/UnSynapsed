@@ -17,9 +17,9 @@ impl Scene {
     }
     fn label(&self) -> &str {
         match self {
-            Self::Effect(kind) => kind.label(),
+            Self::Effect(kind) => tr(kind.label()),
             Self::Studio(name) => name,
-            Self::Unavailable => "Choose an effect",
+            Self::Unavailable => tr("Choose an effect"),
         }
     }
     fn timeline(
@@ -160,7 +160,7 @@ impl Preset {
     ) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Effect");
+            ui.label(tr("Effect"));
             ComboBox::from_id_salt("hue-effect")
                 .width(212.)
                 .truncate()
@@ -171,12 +171,12 @@ impl Preset {
                             continue;
                         }
                         changed |= ui
-                            .selectable_value(&mut self.scene, Scene::Effect(kind), kind.label())
+                            .selectable_value(&mut self.scene, Scene::Effect(kind), tr(kind.label()))
                             .clicked();
                     }
                     if !saved.is_empty() {
                         ui.separator();
-                        caption(ui, "Studio");
+                        caption(ui, tr("Studio"));
                         for (name, t) in saved {
                             let option = Scene::Studio(name.clone());
                             ui.add_enabled_ui(Area::supports(t), |ui| {
@@ -184,7 +184,7 @@ impl Preset {
                             })
                             .response
                             .on_disabled_hover_text(
-                                "Use layers without device, key or zone selections, battery effects or unavailable audio.",
+                                tr("Use layers without device, key or zone selections, battery effects or unavailable audio."),
                             );
                         }
                     }
@@ -203,11 +203,11 @@ impl Preset {
             {
                 Ok(()) => {}
                 Err(e) => {
-                    ui.label(e.to_string());
+                    ui.label(notice(e.to_string()));
                 }
             }
         }
-        ui.label("Global brightness");
+        ui.label(tr("Global brightness"));
         if amount(ui, "stream-level", &mut self.level, 0..=100, 1, "%", true)
             && let Some(s) = session
         {
@@ -222,7 +222,7 @@ impl Preset {
         if !valid {
             caption(
                 ui,
-                "That scene is no longer available for this area. Choose another effect.",
+                tr("That scene is no longer available for this area. Choose another effect."),
             );
         }
         valid
@@ -240,13 +240,17 @@ impl Entertainment {
         if !bridge.can_stream() {
             caption(
                 ui,
-                "Disconnect and pair again with the bridge link button to enable Entertainment.",
+                tr(
+                    "Disconnect and pair again with the bridge link button to enable Entertainment.",
+                ),
             );
             return Ok(());
         }
         if self.areas.is_empty() {
             if self.loaded {
-                ui.label("Create an Entertainment area in the Philips Hue app, then refresh.");
+                ui.label(tr(
+                    "Create an Entertainment area in the Philips Hue app, then refresh.",
+                ));
             }
             return Ok(());
         }
@@ -255,7 +259,7 @@ impl Entertainment {
             .areas
             .iter()
             .find(|a| Some(&a.id) == self.selected.as_ref())
-            .map_or("Select an area", |a| a.name.as_str());
+            .map_or(tr("Select an area"), |a| a.name.as_str());
         ui.add_enabled_ui(self.session.is_none(), |ui| {
             ComboBox::from_id_salt("hue-area")
                 .width(300.)
@@ -263,11 +267,20 @@ impl Entertainment {
                 .selected_text(name)
                 .show_ui(ui, |ui| {
                     for area in &self.areas {
-                        let state = if area.busy { "  ·  In use" } else { "" };
+                        let state = if area.busy {
+                            format!("  ·  {}", tr("In use"))
+                        } else {
+                            String::new()
+                        };
                         ui.selectable_value(
                             &mut self.selected,
                             Some(area.id.clone()),
-                            format!("{}  ·  {} channels{state}", area.name, area.points.len()),
+                            trf!(
+                                "{0}  ·  {1} channels{2}",
+                                area.name,
+                                area.points.len(),
+                                state
+                            ),
                         );
                     }
                 });
@@ -286,14 +299,16 @@ impl Entertainment {
         if area.busy {
             caption(
                 ui,
-                "Another app is using this area. Stop its stream and refresh to try again.",
+                tr("Another app is using this area. Stop its stream and refresh to try again."),
             );
             return Ok(());
         }
         if area.points.is_empty() {
             caption(
                 ui,
-                "Add color lights to this Entertainment area in the Philips Hue app, then refresh.",
+                tr(
+                    "Add color lights to this Entertainment area in the Philips Hue app, then refresh.",
+                ),
             );
             return Ok(());
         }
@@ -312,31 +327,32 @@ impl Entertainment {
         ui.add_space(6.);
         if let Some(s) = &self.session {
             if stopping {
-                ui.label("Stopping the area…");
+                ui.label(tr("Stopping the area…"));
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, "Stop", true) {
+                    if primary(ui, tr("Stop"), true) {
                         s.stop();
                     }
                     ui.label(if s.active() {
-                        "Streaming"
+                        tr("Streaming")
                     } else {
-                        "Connecting…"
+                        tr("Connecting…")
                     });
                 });
             }
             caption(
                 ui,
-                "Closing this panel keeps the effect running. Stop it here or exit UnSynapsed.",
+                tr("Closing this panel keeps the effect running. Stop it here or exit UnSynapsed."),
             );
         } else {
             caption(
                 ui,
-                format!(
-                    "Start takes control of {size} channels in this area until you stop streaming. Studio scenes use the saved layers and the bridge’s light positions."
+                trf!(
+                    "Start takes control of {0} channels in this area until you stop streaming. Studio scenes use the saved layers and the bridge’s light positions.",
+                    size
                 ),
             );
-            if primary(ui, "Start streaming", valid) {
+            if primary(ui, tr("Start streaming"), valid) {
                 let Some(area) = self
                     .areas
                     .iter()

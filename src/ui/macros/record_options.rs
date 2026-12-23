@@ -37,28 +37,36 @@ impl App {
         for (y, title, tip) in [
             (
                 28.,
-                "START DELAY",
-                "Wait this many seconds before recording input.",
+                tr("START DELAY"),
+                tr("Wait this many seconds before recording input."),
             ),
             (
                 81.,
-                "SHORTCUT KEY",
-                "Choose a key or a shortcut with modifiers. Use a free function key when arming a linked game. Delete or Backspace clears the shortcut. Escape cancels.",
+                tr("SHORTCUT KEY"),
+                tr(
+                    "Choose a key or a shortcut with modifiers. Use a free function key when arming a linked game. Delete or Backspace clears the shortcut. Escape cancels.",
+                ),
             ),
             (
                 162.,
-                "MACRO TYPE",
-                "Standard plays the timeline. Sequence plays one command per press. Phased uses Press, Hold and Release. Choose the type before adding actions. Sequence and Phased need local playback.",
+                tr("MACRO TYPE"),
+                tr(
+                    "Standard plays the timeline. Sequence plays one command per press. Phased uses Press, Hold and Release. Choose the type before adding actions. Sequence and Phased need local playback.",
+                ),
             ),
             (
                 330.,
-                "DELAY SETTINGS",
-                "Record the time between events, use a fixed delay, choose a random delay for each gap, or skip delays. Randomized delays vary on every playback in UnSynapsed.",
+                tr("DELAY SETTINGS"),
+                tr(
+                    "Record the time between events, use a fixed delay, choose a random delay for each gap, or skip delays. Randomized delays vary on every playback in UnSynapsed.",
+                ),
             ),
             (
                 565.,
-                "MOUSE MOVEMENT TRACKING",
-                "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.",
+                tr("MOUSE MOVEMENT TRACKING"),
+                tr(
+                    "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.",
+                ),
             ),
         ] {
             if !standard && y > 306. {
@@ -85,9 +93,9 @@ impl App {
             .iter()
             .all(|step| matches!(step, Step::Part(_)));
         for (y, label, kind) in [
-            (191., "Standard Macro", MacroLayout::Standard),
-            (231., "Sequence Macro", MacroLayout::Sequence),
-            (271., "Phased Macro", MacroLayout::Phased),
+            (191., tr("Standard Macro"), MacroLayout::Standard),
+            (231., tr("Sequence Macro"), MacroLayout::Sequence),
+            (271., tr("Phased Macro"), MacroLayout::Phased),
         ] {
             if editable {
                 if radio(ui, o, y, label, current == kind) && current != kind {
@@ -108,16 +116,16 @@ impl App {
                     ui.id().with(("macro-mode", y as i32)),
                     Sense::hover(),
                 )
-                .on_hover_text("Choose the macro type before adding actions.");
+                .on_hover_text(tr("Choose the macro type before adding actions."));
             }
         }
 
         if standard {
             for (i, (y, label)) in [
-                (359., "Record delay"),
+                (359., tr("Record delay")),
                 (399., ""),
-                (439., "Randomized delay"),
-                (506., "No delay"),
+                (439., tr("Randomized delay")),
+                (506., tr("No delay")),
             ]
             .into_iter()
             .enumerate()
@@ -126,9 +134,9 @@ impl App {
                     ed.record.timing = i;
                 }
             }
-            label_at(ui, o, 125., 399., "sec delay");
+            label_at(ui, o, 125., 399., tr("sec delay"));
             label_at(ui, o, 124., 472., "–");
-            label_at(ui, o, 211., 472., "secs");
+            label_at(ui, o, 211., 472., tr("secs"));
             for (i, (x, y)) in [(50., 399.), (50., 472.), (134., 472.)]
                 .into_iter()
                 .enumerate()
@@ -155,30 +163,36 @@ impl App {
             }
 
             for (y, mode, label) in [
-                (594., Movement::Off, "None"),
-                (634., Movement::Screen, "Screen (absolute position)"),
-                (674., Movement::Foreground, "Foreground (relative position)"),
-                (714., Movement::StartPoint, "Start Point (mouse cursor)"),
-                (754., Movement::Window, "Scale window to screen"),
+                (594., Movement::Off, tr("None")),
+                (634., Movement::Screen, tr("Screen (absolute position)")),
+                (
+                    674.,
+                    Movement::Foreground,
+                    tr("Foreground (relative position)"),
+                ),
+                (714., Movement::StartPoint, tr("Start Point (mouse cursor)")),
+                (754., Movement::Window, tr("Scale window to screen")),
             ] {
                 if radio(ui, o, y, label, ed.record.tracking == mode) {
                     ed.record.tracking = mode;
                 }
             }
             let hint = match ed.record.tracking {
-                Movement::Off => "Records clicks and wheel input.\nPointer movement is ignored.",
-                Movement::Screen if !ui.input(|i| Movement::Screen.available(i)) => {
-                    "Screen position unavailable.\nSelect Scale window to screen."
+                Movement::Off => {
+                    tr("Records clicks and wheel input.\nPointer movement is ignored.")
                 }
-                Movement::Screen => "Records absolute screen positions\ninside this window.",
+                Movement::Screen if !ui.input(|i| Movement::Screen.available(i)) => {
+                    tr("Screen position unavailable.\nSelect Scale window to screen.")
+                }
+                Movement::Screen => tr("Records absolute screen positions\ninside this window."),
                 Movement::Foreground => {
-                    "Scales to the active window.\nRequires UnSynapsed for playback."
+                    tr("Scales to the active window.\nRequires UnSynapsed for playback.")
                 }
                 Movement::StartPoint => {
-                    "Offsets from the starting cursor.\nRequires UnSynapsed for playback."
+                    tr("Offsets from the starting cursor.\nRequires UnSynapsed for playback.")
                 }
                 Movement::Window => {
-                    "This window maps to the full screen.\nPlayback uses absolute positions."
+                    tr("This window maps to the full screen.\nPlayback uses absolute positions.")
                 }
             };
             text(
@@ -199,10 +213,10 @@ impl App {
         let ui = &mut pane;
         ui.checkbox(
             &mut ed.record.bind_after_record,
-            "Choose a key after recording",
+            tr("Choose a key after recording"),
         );
         ui.add_space(8.);
-        overline(ui, "RECORD IN");
+        overline(ui, tr("RECORD IN"));
         ComboBox::from_id_salt("record-window")
             .width(218.)
             .truncate()
@@ -212,15 +226,15 @@ impl App {
                     .find(|(key, _, _)| ed.game_name.as_ref() == Some(key))
                     .map_or(
                         if ed.game_name.is_some() {
-                            "Game unavailable"
+                            tr("Game unavailable")
                         } else {
-                            "This window"
+                            tr("This window")
                         },
                         |(_, title, _)| title.as_str(),
                     ),
             )
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut ed.game_name, None, "This window");
+                ui.selectable_value(&mut ed.game_name, None, tr("This window"));
                 for (key, title, path) in &games {
                     if ui
                         .selectable_value(&mut ed.game_name, Some(key.clone()), title)
@@ -236,15 +250,17 @@ impl App {
         if ed.game_name.is_some() {
             caption(
                 ui,
-                "Click Arm, focus the game, then press the chosen function key to start or stop. Changing windows ends the take.",
+                tr(
+                    "Click Arm, focus the game, then press the chosen function key to start or stop. Changing windows ends the take.",
+                ),
             );
             ui.separator();
-            overline(ui, "GAME CONTROLS");
-            caption(ui, "Mouse buttons and up to 16 chosen keys.");
-            ui.checkbox(&mut ed.game_scroll,"Record wheel in game").on_hover_text("Include vertical and horizontal wheel steps while the selected game has focus. The game still receives them.");
+            overline(ui, tr("GAME CONTROLS"));
+            caption(ui, tr("Mouse buttons and up to 16 chosen keys."));
+            ui.checkbox(&mut ed.game_scroll,tr("Record wheel in game")).on_hover_text(tr("Include vertical and horizontal wheel steps while the selected game has focus. The game still receives them."));
             ComboBox::from_id_salt("game-controls")
                 .width(218.)
-                .selected_text(format!("{} keys selected", ed.game_keys.len()))
+                .selected_text(trf!("{0} keys selected", ed.game_keys.len()))
                 .show_ui(ui, |ui| {
                     for key in (224..=231).chain(4..=115) {
                         if key == 41
@@ -271,7 +287,7 @@ impl App {
                     }
                 });
         } else if games.is_empty() {
-            caption(ui, "Add a game in Linked Games to record there.");
+            caption(ui, tr("Add a game in Linked Games to record there."));
         }
         if ed.game_name.is_none() && !keyboards.is_empty() {
             self.record_arms(ui, &keyboards);
@@ -315,7 +331,7 @@ fn shortcut(ui: &mut Ui, key: Rect, ed: &mut Editor) {
         ed.listening = false;
     }
     if show_clear {
-        let remove = hit(ui, clear, "clear_shortcut").on_hover_text("Clear shortcut");
+        let remove = hit(ui, clear, "clear_shortcut").on_hover_text(tr("Clear shortcut"));
         let color = if remove.hovered() { GREEN } else { SOFT };
         let c = clear.center();
         ui.painter().circle_stroke(c, 7., Stroke::new(1., color));
@@ -346,7 +362,7 @@ fn shortcut(ui: &mut Ui, key: Rect, ed: &mut Editor) {
             ui,
             key.left_bottom() + vec2(0., 7.),
             Align2::LEFT_CENTER,
-            "Reserved key. Choose another.",
+            tr("Reserved key. Choose another."),
             10.,
             Color32::LIGHT_RED,
         );
@@ -366,11 +382,11 @@ fn shortcut(ui: &mut Ui, key: Rect, ed: &mut Editor) {
         key.left_center() + vec2(6., 0.),
         Align2::LEFT_CENTER,
         if ed.listening {
-            "Press shortcut…".to_owned()
+            tr("Press shortcut…").to_owned()
         } else {
             ed.record
                 .shortcut
-                .map_or_else(|| "Enter Shortcut Key".into(), |k| k.label())
+                .map_or_else(|| tr("Enter Shortcut Key").into(), |k| k.label())
         },
         13.5,
         if ed.record.shortcut.is_some() || ed.listening {

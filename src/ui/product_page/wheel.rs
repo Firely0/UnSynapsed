@@ -141,18 +141,22 @@ impl Page {
                 e
             }
             Ok(s) => {
-                let mut msg = if write {
-                    "Applied and verified".to_string()
+                let status = if write {
+                    tr("Applied and verified")
                 } else {
-                    "Wheel read".to_string()
+                    tr("Wheel read")
                 };
-                msg.push_str(&format!(" · {} is active on device.", s.wheel.name()));
+                let active = trf!("· {0} is active on device.", tr(s.wheel.name()));
+                let mut parts = vec![status, &active];
                 if !s.custom {
-                    msg.push_str(" Custom curve unavailable. Disable Custom to apply presets.");
+                    parts.push(tr(
+                        "Custom curve unavailable. Disable Custom to apply presets.",
+                    ));
                 }
                 if s.browser {
-                    msg.push_str(" Browser detection is running.");
+                    parts.push(tr("Browser detection is running."));
                 }
+                let msg = parts.join(" ");
                 self.wheels.live = Some(s);
                 msg
             }
@@ -194,24 +198,24 @@ impl App {
                 ui.set_width(full);
                 ui.horizontal_wrapped(|ui| {
                     if self.wheel_monitor.is_some()
-                        && command(ui, "Stop browser detection").clicked()
+                        && command(ui, tr("Stop browser detection")).clicked()
                         && self.worker.submit(Job::StopBrowser).is_err()
                     {
                         self.hardware.message = "Device worker stopped.".into();
                     }
-                    if primary(ui, "Read wheel", online && self.pending.is_none()) {
+                    if primary(ui, tr("Read wheel"), online && self.pending.is_none()) {
                         self.product.wheels.live = None;
                         self.product.wheels.prefer_saved = false;
                         self.send(Job::Wheel(p.pid, None));
                     }
                     if let Some(s) = &self.product.wheels.live {
-                        if command(ui, "Use device values").clicked() {
+                        if command(ui, tr("Use device values")).clicked() {
                             self.product.wheels.prefer_saved = false;
                             draft = original.clone();
                             draft.use_device(s);
                             baseline = draft.clone();
                         }
-                        if has_wheel && command(ui, "Load saved wheel").clicked() {
+                        if has_wheel && command(ui, tr("Load saved wheel")).clicked() {
                             self.product.wheels.prefer_saved = true;
                             draft = original.clone();
                             baseline = original.clone();
@@ -222,7 +226,7 @@ impl App {
                             && (s.accel.is_some() || !draft.accel);
                         if valid
                             && draft.differs_from(s)
-                            && primary(ui, "Apply to mouse", self.pending.is_none())
+                            && primary(ui, tr("Apply to mouse"), self.pending.is_none())
                         {
                             self.confirmation =
                                 Some(Job::Wheel(p.pid, Some(Box::new(draft.change(s)))));
@@ -231,13 +235,13 @@ impl App {
                         caption(
                             ui,
                             if online {
-                                "Read the wheel before applying this profile."
+                                tr("Read the wheel before applying this profile.")
                             } else {
-                                "Use USB or the receiver to apply."
+                                tr("Use USB or the receiver to apply.")
                             },
                         );
                     }
-                    if primary(ui, "Save to profile", draft != original || !has_wheel) {
+                    if primary(ui, tr("Save to profile"), draft != original || !has_wheel) {
                         let mut next = self.library.clone();
                         draft.save(
                             next.products
@@ -254,12 +258,12 @@ impl App {
                                 "Wheel saved to this profile. Device unchanged.".into();
                         }
                     }
-                    if draft != baseline && command(ui, "Discard edits").clicked() {
+                    if draft != baseline && command(ui, tr("Discard edits")).clicked() {
                         draft = baseline.clone();
                     }
                 });
                 if !self.hardware.message.is_empty() {
-                    ui.label(&self.hardware.message);
+                    ui.label(notice(&self.hardware.message));
                 }
                 ui.add_space(10.);
                 let editor = &mut self.product.wheels;
@@ -283,10 +287,10 @@ impl App {
 }
 fn stages(ui: &mut Ui, w: &mut Wheel) {
     card(ui, |ui| {
-        heading(ui, "Scroll Wheel Stages");
+        heading(ui, tr("Scroll Wheel Stages"));
         caption(
             ui,
-            "Check stages to include them in the wheel cycle. Select a name to make it active.",
+            tr("Check stages to include them in the wheel cycle. Select a name to make it active."),
         );
         ui.add_space(8.);
         for (row, id) in w.order.into_iter().enumerate() {
@@ -297,13 +301,14 @@ fn stages(ui: &mut Ui, w: &mut Wheel) {
                     let only = on && w.enabled.iter().filter(|&&v| v).count() == 1;
                     if ui
                         .add_enabled(!only, Checkbox::without_text(&mut on))
-                        .on_hover_text("Include in cycle")
+                        .on_hover_text(tr("Include in cycle"))
                         .changed()
                     {
                         w.set_enabled(id, on);
                     }
                     let selected = w.active == id;
-                    let label = RichText::new(NAMES[i]).color(if selected { GREEN } else { INK });
+                    let label =
+                        RichText::new(tr(NAMES[i])).color(if selected { GREEN } else { INK });
                     if ui
                         .add_enabled(
                             w.enabled[i],
@@ -316,19 +321,19 @@ fn stages(ui: &mut Ui, w: &mut Wheel) {
                     if let Some(&(t, s)) = PRESETS.get(i) {
                         caption(ui, format!("{t} / {s}"));
                     } else {
-                        caption(ui, if w.linked { "Linked" } else { "Split" });
+                        caption(ui, if w.linked { tr("Linked") } else { tr("Split") });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_enabled(row < 5, Button::new("↓"))
-                            .on_hover_text("Move down")
+                            .on_hover_text(tr("Move down"))
                             .clicked()
                         {
                             w.order.swap(row, row + 1);
                         }
                         if ui
                             .add_enabled(row > 0, Button::new("↑"))
-                            .on_hover_text("Move up")
+                            .on_hover_text(tr("Move up"))
                             .clicked()
                         {
                             w.order.swap(row, row - 1);
@@ -338,40 +343,49 @@ fn stages(ui: &mut Ui, w: &mut Wheel) {
             });
         }
         ui.add_space(6.);
-        caption(ui, "Preset values show tension / steps per revolution.");
+        caption(ui, tr("Preset values show tension / steps per revolution."));
     });
 }
 fn options(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) {
     card(ui, |ui| {
-        heading(ui, "Scroll Options");
+        heading(ui, tr("Scroll Options"));
         ui.add_enabled(
             draft.wheel.active == 4,
-            Checkbox::new(&mut draft.accel, ACCEL),
+            Checkbox::new(&mut draft.accel, tr(ACCEL)),
         );
-        caption(ui, "Select Smooth Scroll to adjust acceleration.");
+        caption(ui, tr("Select Smooth Scroll to adjust acceleration."));
         if editor.live.as_ref().is_some_and(|s| s.accel.is_none()) {
             caption(
                 ui,
-                "This mouse did not return acceleration. Disable it in the draft to leave the device value unchanged.",
+                tr(
+                    "This mouse did not return acceleration. Disable it in the draft to leave the device value unchanged.",
+                ),
             );
         }
-        field_switch(ui, &mut draft.browser, BROWSER);
+        field_switch(ui, &mut draft.browser, tr(BROWSER));
         if draft.browser {
             if draft.wheel.high_resolution_preference {
                 caption(
                     ui,
-                    "This profile requested high-resolution scrolling. The Windows override requires separate confirmation each time.",
+                    tr(
+                        "This profile requested high-resolution scrolling. The Windows override requires separate confirmation each time.",
+                    ),
                 );
             }
             caption(
                 ui,
-                "Enable smooth scrolling while a listed application is in the foreground. Apply to start detection for this session.",
+                tr(
+                    "Enable smooth scrolling while a listed application is in the foreground. Apply to start detection for this session.",
+                ),
             );
             let names = &mut draft.wheel.apps;
             let mut remove = None;
             for (i, name) in names.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if small(ui, "×").on_hover_text("Remove application").clicked() {
+                    if small(ui, "×")
+                        .on_hover_text(tr("Remove application"))
+                        .clicked()
+                    {
                         remove = Some(i);
                     }
                     ui.label(name);
@@ -384,7 +398,7 @@ fn options(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) {
                 ui.add(
                     TextEdit::singleline(&mut editor.app_name)
                         .char_limit(100)
-                        .hint_text("Application filename")
+                        .hint_text(tr("Application filename"))
                         .desired_width(190.),
                 );
                 let name = editor.app_name.trim();
@@ -394,7 +408,7 @@ fn options(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) {
                             && names.len() < 256
                             && !name.contains(['\\', '/'])
                             && !names.iter().any(|s| s.eq_ignore_ascii_case(name)),
-                        Button::new("Add application"),
+                        Button::new(tr("Add application")),
                     )
                     .clicked()
                 {
@@ -403,27 +417,27 @@ fn options(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) {
                 }
             });
             if names.is_empty() {
-                caption(ui, "Add an application before applying.");
+                caption(ui, tr("Add an application before applying."));
             }
         }
     });
 }
 fn haptics(ui: &mut Ui, w: &mut Wheel, dir: &mut usize) {
     card(ui, |ui| {
-        heading(ui, "Active Scroll Wheel Haptics");
+        heading(ui, tr("Active Scroll Wheel Haptics"));
         let custom = w.active == CUSTOM;
         if custom {
             ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut w.linked, "Link curves").changed() && w.linked {
+                if ui.checkbox(&mut w.linked, tr("Link curves")).changed() && w.linked {
                     w.curves[1 - *dir] = w.curves[*dir].reflected();
                 }
-                ui.selectable_value(dir, 0, "Scroll up");
-                ui.selectable_value(dir, 1, "Scroll down");
+                ui.selectable_value(dir, 0, tr("Scroll up"));
+                ui.selectable_value(dir, 1, tr("Scroll down"));
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.label(w.name());
-                if command(ui, "Edit Custom").clicked() {
+                ui.label(tr(w.name()));
+                if command(ui, tr("Edit Custom")).clicked() {
                     w.active = CUSTOM;
                     w.enabled[CUSTOM as usize] = true;
                 }
@@ -442,18 +456,18 @@ fn haptics(ui: &mut Ui, w: &mut Wheel, dir: &mut usize) {
         }
         ui.vertical(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 70.).max(100.);
-            ui.label("Scroll Tension");
+            ui.label(tr("Scroll Tension"));
             amount(ui, "tension", &mut c.tension, 0..=100, 1, "", true);
-            ui.label("Scroll Steps");
+            ui.label(tr("Scroll Steps"));
             amount(ui, "steps", &mut c.steps, 8..=96, 1, "", true);
         });
         ui.add_space(12.);
         graph(ui, &mut c);
         ui.horizontal_wrapped(|ui| {
-            if command(ui, "Reset curve").clicked() {
+            if command(ui, tr("Reset curve")).clicked() {
                 c = Curve::default();
             }
-            caption(ui, "Drag the three green control points.");
+            caption(ui, tr("Drag the three green control points."));
         });
         if w.linked && w.curves[*dir] != c {
             w.curves[1 - *dir] = c.reflected();
@@ -538,7 +552,7 @@ fn preset(ui: &mut Ui, id: u8, c: Curve) {
         );
     }
     ui.vertical_centered(|ui| {
-        caption(ui, "Degree of rotation");
+        caption(ui, tr("Degree of rotation"));
     });
     ui.add_space(10.);
     ui.columns(2, |cols| {
@@ -553,7 +567,7 @@ fn preset(ui: &mut Ui, id: u8, c: Curve) {
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(v.to_string()).size(25.).color(INK));
-                        ui.label(label);
+                        ui.label(tr(label));
                     });
                 });
         }

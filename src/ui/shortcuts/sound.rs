@@ -37,7 +37,11 @@ impl Picker {
         ui: &mut Ui,
         list: Option<&Result<std::sync::Arc<List>, String>>,
     ) -> Option<Action> {
-        let labels = ["Cycle up", "Cycle down", "Toggle playback devices"];
+        let labels = [
+            tr("Cycle up"),
+            tr("Cycle down"),
+            tr("Toggle playback devices"),
+        ];
         let before = (self.selected, self.pair);
         ComboBox::from_id_salt("sound-action")
             .width(ui.available_width().min(220.))
@@ -51,11 +55,18 @@ impl Picker {
         let mut action = CYCLE.get(self.selected).copied();
         match list {
             Some(Ok(list)) => {
-                caption(ui, format!("Playing through {}", list.label(list.active)));
+                caption(
+                    ui,
+                    trf!(
+                        "Playing through {0}",
+                        list.label_or(list.active, tr("Unavailable"))
+                    ),
+                );
                 if self.selected == 2 {
-                    for (i, name) in ["First device", "Second device"].iter().enumerate() {
+                    for (i, name) in [tr("First device"), tr("Second device")].iter().enumerate() {
                         ui.label(*name);
-                        let display = self.pair[i].map_or("Select device", |k| list.label(k));
+                        let display = self.pair[i]
+                            .map_or(tr("Select device"), |k| list.label_or(k, tr("Unavailable")));
                         ComboBox::from_id_salt(("speaker", i))
                             .width(ui.available_width().min(220.))
                             .truncate()
@@ -79,16 +90,19 @@ impl Picker {
                     {
                         action = Some(Action::Toggle(a, b));
                     } else {
-                        caption(ui, "Choose two different connected outputs.");
+                        caption(ui, tr("Choose two different connected outputs."));
                     }
                 } else if list.available.len() < 2 {
-                    caption(ui, "Connect a second output before using this shortcut.");
+                    caption(
+                        ui,
+                        tr("Connect a second output before using this shortcut."),
+                    );
                 }
             }
-            Some(Err(e)) => caption(ui, e),
-            None => caption(ui, "Reading playback devices…"),
+            Some(Err(e)) => caption(ui, notice(e)),
+            None => caption(ui, tr("Reading playback devices…")),
         }
-        if primary(ui, "Use audio function", action.is_some()) {
+        if primary(ui, tr("Use audio function"), action.is_some()) {
             action
         } else {
             None
@@ -103,9 +117,13 @@ impl App {
         if let Action::Toggle(left, right) = a
             && let Some(Ok(list)) = &self.shortcuts.speakers
         {
-            return format!("{} ↔ {}", list.label(left), list.label(right));
+            return format!(
+                "{} ↔ {}",
+                list.label_or(left, tr("Unavailable")),
+                list.label_or(right, tr("Unavailable"))
+            );
         }
-        a.label().into()
+        tr(a.label()).into()
     }
     pub(in crate::ui) fn refresh_speakers(&mut self) {
         if self.pending.is_none() {
@@ -116,7 +134,10 @@ impl App {
     pub(in crate::ui) fn speakers_received(&mut self, write: bool, result: Result<List, String>) {
         if write {
             self.msg = match &result {
-                Ok(list) => format!("Playback device · {}", list.label(list.active)),
+                Ok(list) => trf!(
+                    "Playback device · {0}",
+                    list.label_or(list.active, tr("Unavailable"))
+                ),
                 Err(e) => e.clone(),
             }
         }
@@ -146,8 +167,8 @@ impl App {
         }
         picker.select(action);
         let before = picker.eq;
-        let playback = "Switch playback device";
-        let audio = "Switch audio EQ";
+        let playback = tr("Switch playback device");
+        let audio = tr("Switch audio EQ");
         ComboBox::from_id_salt("audio-function")
             .width(ui.available_width().min(220.))
             .selected_text(if picker.eq { audio } else { playback })
@@ -165,14 +186,14 @@ impl App {
         } else {
             caption(
                 ui,
-                "Changes the default audio output when the button is pressed.",
+                tr("Changes the default audio output when the button is pressed."),
             );
             picker
                 .show(ui, state.speakers.as_ref())
                 .map(Destination::Speakers)
         };
         if ui
-            .add_enabled(self.pending.is_none(), Button::new("Refresh devices"))
+            .add_enabled(self.pending.is_none(), Button::new(tr("Refresh devices")))
             .clicked()
         {
             self.refresh_speakers()

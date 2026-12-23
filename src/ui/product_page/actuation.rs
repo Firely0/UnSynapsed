@@ -180,7 +180,7 @@ fn distance(ui: &mut Ui, label: &str, n: u8, min: u8, limit: u8, mixed: bool) ->
         preview = min + (f * f32::from(limit - min)).round() as u8;
     }
     let display = if mixed && !held && prior.is_none() {
-        "Mixed".into()
+        tr("Mixed").into()
     } else {
         mm(preview)
     };
@@ -232,21 +232,21 @@ impl Switches {
             })
             .collect::<Vec<_>>();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Select All Keys").clicked() {
+            if ui.button(tr("Select All Keys")).clicked() {
                 self.selected = eligible.iter().map(|(_, b)| b.id.clone()).collect();
             }
-            if ui.button("Deselect All Keys").clicked() {
+            if ui.button(tr("Deselect All Keys")).clicked() {
                 self.selected.clear();
             }
             caption(
                 ui,
-                format!("{} of {} selected", self.selected.len(), eligible.len()),
-            );
-            caption(
-                ui,
-                "Drag across switches to select a group. Hold Ctrl or ⌘ to toggle individual keys.",
+                trf!("{0} of {1} selected", self.selected.len(), eligible.len()),
             );
         });
+        caption(
+            ui,
+            tr("Drag across switches to select a group. Hold Ctrl or ⌘ to toggle individual keys."),
+        );
         ui.add_space(12.);
         let width = ui.available_width();
         let height = if p.family == "Keypad" {
@@ -268,10 +268,11 @@ impl Switches {
         for (i, b) in eligible {
             let on = self.selected.contains(&b.id);
             let (travel, rapid) = key_at(values, p.model, &b.id);
-            let mut tip = format!("{} · {}", b.label, mm(travel));
+            let mut tip = format!("{} · {}", input_caption(&b.label), mm(travel));
             if rapid.enabled {
-                tip.push_str(&format!(
-                    " · Rapid Trigger ↑ {} ↓ {}",
+                tip.push(' ');
+                tip.push_str(&trf!(
+                    "· Rapid Trigger ↑ {0} ↓ {1}",
                     mm(rapid.up),
                     mm(rapid.down)
                 ));
@@ -288,13 +289,13 @@ impl Switches {
             let label = if self.depth {
                 format!("{:.1}", f32::from(travel) / 10.)
             } else {
-                b.label.clone()
+                input_caption(&b.label)
             };
             let line = keycap_line(
                 ui,
                 &label,
                 shape.width(),
-                true,
+                (!self.depth).then_some(b.label.as_str()),
                 if hot || on { GREEN } else { INK },
             );
             let clip = ui
@@ -316,7 +317,7 @@ impl Switches {
             ui.horizontal_wrapped(|ui| {
                 for (key, tip, selected) in missing {
                     if ui
-                        .selectable_label(selected, &key.label)
+                        .selectable_label(selected, input_caption(&key.label))
                         .on_hover_text(tip)
                         .clicked()
                     {
@@ -335,9 +336,9 @@ impl Switches {
         }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.depth, "Show actuation points");
+            ui.checkbox(&mut self.depth, tr("Show actuation points"));
             if table::rapid(p.pid) || response::supported(p.pid) {
-                caption(ui, "Green dot = Rapid Trigger");
+                caption(ui, tr("Green dot = Rapid Trigger"));
             }
         });
     }
@@ -382,23 +383,19 @@ impl Switches {
         ui.push_id((&self.selected, p.pid, self.live.as_ref().map(|s| s.slot.id)), |ui| {
             ui.columns(2, |cols| {
                 card(&mut cols[0], |ui| {
-                    heading(ui, "Actuation");
+                    heading(ui, tr("Actuation"));
                     if sample.is_empty() {
-                        caption(ui, "Select keys above to adjust the press distance.");
+                        caption(ui, tr("Select keys above to adjust the press distance."));
                     }
                     ui.add_enabled_ui(allowed, |ui| {
-                        if let Some(next) = distance(ui, "Actuation Point", travel, if legacy { 15 } else { 1 }, table::maximum(p.model), mixed_travel) {
+                        if let Some(next) = distance(ui, tr("Actuation Point"), travel, if legacy { 15 } else { 1 }, table::maximum(p.model), mixed_travel) {
                             edit = Some(Edit::Point(next));
                         }
                         ui.add_space(10.);
-                        ui.menu_button("Reset actuation", |ui| {
+                        ui.menu_button(tr("Reset actuation"), |ui| {
                             ui.set_max_width(255.);
-                            ui.label(format!(
-                                "Restore {} and turn Rapid Trigger off for {} selected keys?",
-                                mm(table::standard(p.model)),
-                                sample.len()
-                            ));
-                            if command(ui, "Reset selected keys").clicked() {
+                            ui.label(trf!("Restore {0} and turn Rapid Trigger off for {1} selected keys?", mm(table::standard(p.model)), sample.len()));
+                            if command(ui, tr("Reset selected keys")).clicked() {
                                 edit = Some(Edit::Reset);
                                 ui.close();
                             }
@@ -406,39 +403,35 @@ impl Switches {
                     });
                 });
                 card(&mut cols[1], |ui| {
-                    heading(ui, "Rapid Trigger");
+                    heading(ui, tr("Rapid Trigger"));
                     if legacy {
-                        caption(ui, "Choose Test switches below to use Rapid Trigger in a linked game.");
+                        caption(ui, tr("Choose Test switches below to use Rapid Trigger in a linked game."));
                         if switches.len() != sample.len() {
                             caption(
                                 ui,
-                                format!(
-                                    "Applies to {} of {} selected keys. Modifier, lock and reserved keys keep their standard behavior.",
-                                    switches.len(),
-                                    sample.len()
-                                ),
+                                trf!("Applies to {0} of {1} selected keys. Modifier, lock and reserved keys keep their standard behavior.", switches.len(), sample.len()),
                             );
                         }
                     }
                     ui.add_enabled_ui(allowed && !switches.is_empty(), |ui| {
-                        if ui.add(Checkbox::new(&mut trigger, "Enable Rapid Trigger").indeterminate(mixed_trigger)).changed() {
+                        if ui.add(Checkbox::new(&mut trigger, tr("Enable Rapid Trigger")).indeterminate(mixed_trigger)).changed() {
                             edit = Some(Edit::Trigger(trigger));
                         }
                         ui.add_enabled_ui(trigger && !mixed_trigger, |ui| {
-                            if ui.checkbox(&mut separate, "Separate up/downstroke sensitivity").changed() {
+                            if ui.checkbox(&mut separate, tr("Separate up/downstroke sensitivity")).changed() {
                                 self.separate = separate;
                                 if !separate && split {
                                     edit = Some(Edit::Link);
                                 }
                             }
                             if separate {
-                                if let Some(n) = distance(ui, "Upstroke", first.up, 1, 10, mixed(|v| v.1.up)) {
+                                if let Some(n) = distance(ui, tr("Upstroke"), first.up, 1, 10, mixed(|v| v.1.up)) {
                                     edit = Some(Edit::Up(n));
                                 }
-                                if let Some(n) = distance(ui, "Downstroke", first.down, 1, 10, mixed(|v| v.1.down)) {
+                                if let Some(n) = distance(ui, tr("Downstroke"), first.down, 1, 10, mixed(|v| v.1.down)) {
                                     edit = Some(Edit::Down(n));
                                 }
-                            } else if let Some(n) = distance(ui, "Sensitivity", first.up, 1, 10, mixed(|v| v.1.up)) {
+                            } else if let Some(n) = distance(ui, tr("Sensitivity"), first.up, 1, 10, mixed(|v| v.1.up)) {
                                 edit = Some(Edit::Both(n));
                             }
                         });
@@ -448,10 +441,10 @@ impl Switches {
                     }
                     ui.separator();
                     let mut enabled = values.continuous.unwrap_or(false);
-                    if ui.add_enabled(ready, Checkbox::new(&mut enabled, "Continuous Rapid Trigger")).changed() {
+                    if ui.add_enabled(ready, Checkbox::new(&mut enabled, tr("Continuous Rapid Trigger"))).changed() {
                         edit = Some(Edit::Continuous(enabled));
                     }
-                    caption(ui, "Applies across this profile for all switches with Rapid Trigger enabled.");
+                    caption(ui, tr("Applies across this profile for all switches with Rapid Trigger enabled."));
                 });
             })
         });
@@ -523,7 +516,7 @@ impl App {
                         && ui
                             .add_enabled(
                                 free && state.waiting.is_none(),
-                                Button::new("Read switches"),
+                                Button::new(tr("Read switches")),
                             )
                             .clicked()
                     {
@@ -532,22 +525,22 @@ impl App {
                     if !live {
                         caption(
                             ui,
-                            if p.pid==0x244 {"Local profile · Test switches before playing. Stop playback to restore standard keys."} else if table::fixed(p.pid) {
-                                "Local profile · connect the keyboard to edit its switch rules."
+                            if p.pid==0x244 {tr("Local profile · Test switches before playing. Stop playback to restore standard keys.")} else if table::fixed(p.pid) {
+                                tr("Local profile · connect the keyboard to edit its switch rules.")
                             } else {
-                                "Local profile · review an onboard save to store these settings."
+                                tr("Local profile · review an onboard save to store these settings.")
                             },
                         );
                     } else if state.waiting.is_some() {
-                        caption(ui, "Checking switch settings…");
+                        caption(ui, tr("Checking switch settings…"));
                     } else if !state.error.is_empty() {
-                        caption(ui, format!("Showing the local profile. {}", state.error));
+                        caption(ui, trf!("Showing the local profile. {0}", notice(&state.error)));
                     } else if table::fixed(p.pid) && state.live.is_some() {
-                        caption(ui, "Changes are verified on the keyboard.");
+                        caption(ui, tr("Changes are verified on the keyboard."));
                     } else if let Some(s) = state.live.as_ref() {
-                        caption(ui, format!("Onboard profile {} · Changes are verified on the device.", s.slot.id));
+                        caption(ui, trf!("Onboard profile {0} · Changes are verified on the device.", s.slot.id));
                     } else {
-                        caption(ui, "Waiting for the device…");
+                        caption(ui, tr("Waiting for the device…"));
                     }
                 });
                 ui.add_space(8.);
@@ -563,8 +556,8 @@ impl App {
                         let error = state.live.as_ref().and_then(|s| s.modtap_error.as_ref());
                         let mut on = data.modtap.unwrap_or(true);
                         card(ui, |ui| {
-                            heading(ui, "DUAL-PURPOSE MODIFIER KEYS");
-                            caption(ui, "Tap for the arrow key. Hold to use the key’s regular function.");
+                            heading(ui, tr("DUAL-PURPOSE MODIFIER KEYS"));
+                            caption(ui, tr("Tap for the arrow key. Hold to use the key’s regular function."));
                             let down = if state.live.as_ref().is_some_and(|s| s.japanese_modtap()) { "Fn" } else { "Menu" };
                             ui.horizontal_wrapped(|ui| {
                                 for (name, arrow) in [("Right Alt", "←"), (down, "↓"), ("Right Ctrl", "→"), ("Right Shift", "↑")] {
@@ -579,8 +572,8 @@ impl App {
                             }
                             let key_held = ui.input(|i| !i.keys_down.is_empty() || i.modifiers.any());
                             if ui
-                                .add_enabled(ready && error.is_none() && !key_held, Checkbox::new(&mut on, "Enable tap for arrows"))
-                                .on_disabled_hover_text("Release held keys and read the keyboard before changing this setting.")
+                                .add_enabled(ready && error.is_none() && !key_held, Checkbox::new(&mut on, tr("Enable tap for arrows")))
+                                .on_disabled_hover_text(tr("Release held keys and read the keyboard before changing this setting."))
                                 .changed()
                             {
                                 next = Some(Tuning {

@@ -845,6 +845,111 @@ fn record_then_assign_requires_a_real_take_and_explicit_save() {
 }
 
 #[test]
+fn hold_until_release_in_properties_is_one_undoable_edit() {
+    for rows in [
+        vec![Down(225), Down(4)],
+        vec![Buttons(1), Buttons(3), Buttons(2), Buttons(0)],
+    ] {
+        let mut h = Harness::new(rows.clone());
+        h.app.editor.focus_event(0);
+        h.click_text("Hold until release");
+        assert_eq!(
+            parts::layout(&h.app.seq.steps).unwrap(),
+            MacroLayout::Phased
+        );
+        assert_eq!(h.app.editor.undo.len(), 1);
+        h.app.editor.undo_redo(&mut h.app.seq, false);
+        assert_eq!(h.app.seq.steps, rows);
+        assert!(h.app.editor.undo.is_empty());
+    }
+}
+
+#[test]
+fn viper_key_binds_explains_unpaired_clicks_and_can_prepare_a_reviewed_hold() {
+    let mut h = Harness::new(vec![
+        Buttons(1),
+        Buttons(0),
+        Delay(20),
+        Buttons(2),
+        Buttons(0),
+    ]);
+    for i in [4, 1] {
+        h.app.editor.focus_event(i);
+        h.app
+            .editor
+            .row_action(&mut h.app.seq.steps, RowAction::Delete);
+    }
+    assert_eq!(
+        h.app.seq.steps,
+        [MouseEdge(1, true), Delay(20), MouseEdge(2, true)]
+    );
+    let p = &crate::catalog::PRODUCTS[&0xc0];
+    h.app.hardware.discovered(Ok(vec![p.pid]));
+    h.app.seq.name = "Left and right".into();
+    let original = h.app.seq.clone();
+    h.app.library.macros.push(original.clone());
+    h.app.open_sequence(original.clone(), true);
+    let button = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.input == "Button4")
+        .unwrap();
+    let select = |h: &mut Harness| {
+        h.app.editor.view = 1;
+        h.click_text("ADD KEY BIND");
+        h.click_text("Choose a control");
+        h.click_text(&format!("{} · {}", button.view, button.label));
+    };
+    select(&mut h);
+    h.text_center("Restore or delete the incomplete mouse click on row 1");
+    h.click_text("Hold until release");
+    assert_eq!(h.app.editor.view, 0);
+    assert!(h.app.dirty());
+    assert_eq!(h.app.library.macros[0], original);
+    assert!(h.app.global_links().is_empty());
+    assert!(h.app.pending.is_none());
+    let held = h.app.seq.clone();
+    assert_eq!(
+        held.steps,
+        [
+            Part(MacroPart::Press),
+            Buttons(1),
+            Delay(20),
+            Buttons(3),
+            Part(MacroPart::Hold),
+            Part(MacroPart::Release),
+            Buttons(1),
+            Buttons(0)
+        ]
+    );
+    h.app.editor.undo_redo(&mut h.app.seq, false);
+    assert_eq!(h.app.seq, original);
+    h.app.editor.undo_redo(&mut h.app.seq, true);
+    assert_eq!(h.app.seq, held);
+
+    // Simulate saving the reviewed timeline without writing a real library.
+    h.app.library.macros[0] = held.clone();
+    h.app.macro_library_changed();
+    h.app.open_sequence(held, true);
+    select(&mut h);
+    h.text_center("Press, hold and release");
+    h.text_center("Play in UnSynapsed");
+    h.click_text("ASSIGN IN CUSTOMIZE");
+    assert_eq!(
+        h.app.shortcuts.panel(),
+        Some(assignment::Extra::DesktopMacro)
+    );
+    h.app.hardware.connected.clear();
+    h.show_product = true;
+    h.text_center("Press, hold and release");
+    h.click_text("Use macro");
+    assert!(h.app.shortcuts.proposed());
+    assert!(h.app.global_links().is_empty());
+    assert!(h.app.pending.is_none());
+}
+
+#[test]
 fn viper_key_binds_routes_even_simple_macros_to_desktop_review() {
     for pid in [0xc0, 0xc1, 0xde, 0xdf] {
         viper_review(pid);

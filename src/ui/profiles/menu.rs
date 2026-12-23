@@ -226,7 +226,7 @@ impl App {
             Rect::from_center_size(c, Vec2::splat(28.)),
             ("profile-menu", pid),
         )
-        .on_hover_text("Profile options");
+        .on_hover_text(tr("Profile options"));
         for x in [-6., 0., 6.] {
             ui.painter().circle_filled(
                 c + vec2(x, 0.),
@@ -265,31 +265,31 @@ impl App {
                 }
                 r
             };
-            button(ui, Item::Add, "Add", true);
-            button(ui, Item::Import, "Import", true);
+            button(ui, Item::Add, tr("Add"), true);
+            button(ui, Item::Import, tr("Import"), true);
             ui.separator();
             let title = if count == 0 {
-                "Link Games".into()
+                tr("Link Games").into()
             } else {
-                format!("Linked Games ({count})")
+                trf!("Linked Games ({0})", count)
             };
             button(ui, Item::Games, &title, true);
             ui.separator();
-            button(ui, Item::Rename, "Rename", saved || implicit);
-            button(ui, Item::Duplicate, "Duplicate", saved || implicit);
+            button(ui, Item::Rename, tr("Rename"), saved || implicit);
+            button(ui, Item::Duplicate, tr("Duplicate"), saved || implicit);
             button(
                 ui,
                 Item::Export,
-                "Export",
+                tr("Export"),
                 saved && self.can_export_profile(pid, &owner.name),
             );
             ui.separator();
             if group.resettable() {
-                button(ui, Item::Reset, "Reset", saved);
+                button(ui, Item::Reset, tr("Reset"), saved);
             }
-            let delete = button(ui, Item::Delete, "Delete", saved && reason.is_none());
+            let delete = button(ui, Item::Delete, tr("Delete"), saved && reason.is_none());
             if let Some(why) = reason {
-                delete.on_disabled_hover_text(why);
+                delete.on_disabled_hover_text(notice(why));
             }
             ui.separator();
             if matches!(group, Group::Dedicated(_))
@@ -300,7 +300,7 @@ impl App {
                 button(
                     ui,
                     Item::Razer,
-                    "Import Razer profiles…",
+                    tr("Import Razer profiles…"),
                     self.load_error.is_none(),
                 );
             }
@@ -308,9 +308,9 @@ impl App {
                 ui,
                 Item::More,
                 if matches!(group, Group::Catalog(_)) {
-                    "Manage profiles…"
+                    tr("Manage profiles…")
                 } else {
-                    "Device options…"
+                    tr("Device options…")
                 },
                 true,
             );

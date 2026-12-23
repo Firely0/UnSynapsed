@@ -1,11 +1,12 @@
 use super::*;
+mod dock;
 
 fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: bool) -> bool {
     let mut row = child(ui, rect(o, 0., 0., 520., 32.), ("polling-rates", smart));
     if let Some(hz) = hardware::rate_choices(&mut row, supported, u16::MAX, Some(*selected)) {
-        let reselected = *selected == hz;
+        let same = *selected == hz;
         *selected = hz;
-        return reselected;
+        return same;
     }
     false
 }
@@ -16,16 +17,17 @@ fn surface(ui: &mut Ui, height: f32) -> Pos2 {
 impl App {
     pub(super) fn reported_rate(&self) -> String {
         let rate = |value: Option<u16>| {
-            value.map_or_else(|| "unknown".to_string(), |hz| format!("{hz} Hz"))
+            value.map_or_else(|| tr("unknown").to_string(), |hz| format!("{hz} Hz"))
         };
-        let mut status = format!("Device reports {}", rate(self.snap.hz));
+        let mut status = trf!("Device reports {0}", rate(self.snap.hz));
         if route(self.pid)
             .via(self.hardware.radios.get(&self.pid).copied())
             .receiver_polling()
             && self.snap.slot != 0
         {
-            status.push_str(&format!(
-                "   •   Slot {} saved rate {}",
+            status.push_str("   •   ");
+            status.push_str(&trf!(
+                "Slot {0} saved rate {1}",
                 self.snap.slot,
                 rate(self.snap.stored_hz)
             ));
@@ -37,15 +39,18 @@ impl App {
         let route = route(self.pid);
         let supported = self.hardware.mouse_rates(self.pid);
         let h = sensitivity::height(&self.p);
-        let o = surface(ui, 770_f32.max(h + 40.));
+        let matcher_height = matcher::controls_height(ui, 520.);
+        let o = surface(ui, (615. + matcher_height).max(h + 40.));
         let ruler = sensitivity::Ruler::for_route(route);
         sensitivity::panel(ui, o, &mut self.p, ruler);
         let a = o + vec2(620., 0.);
         panel_at(
             ui,
             rect(a, 0., 0., 600., 301.),
-            "POLLING RATE",
-            "Smart polling runs while UnSynapsed is open. Use Linked Games for the application filter and … for all rates.",
+            tr("POLLING RATE"),
+            tr(
+                "Smart polling runs while UnSynapsed is open. Use Linked Games for the application filter and … for all rates.",
+            ),
         );
         label_at(
             ui,
@@ -53,9 +58,9 @@ impl App {
             40.,
             80.,
             if self.hardware.rate_limit(self.pid) == 1000 {
-                "Two devices share this dock. The limit is 1,000 Hz."
+                tr("Two devices share this dock. The limit is 1,000 Hz.")
             } else {
-                "The frequency (Hz) of data updates in a second."
+                tr("The frequency (Hz) of data updates in a second.")
             },
         );
         if rates(
@@ -68,24 +73,37 @@ impl App {
             self.reselect_rate();
         }
         if self.online {
-            label_at(ui, a, 40., 146., self.reported_rate());
+            fit_label(
+                ui,
+                rect(a, 40., 134., 520., 32.),
+                Align::LEFT,
+                &self.reported_rate(),
+                14.,
+                INK,
+            );
         }
         let a = a + vec2(0., 36.);
-        text(
+        let smart = text(
             ui,
             a + vec2(40., 159.),
             Align2::LEFT_CENTER,
-            "SMART POLLING RATE SWITCHER",
+            tr("SMART POLLING RATE SWITCHER"),
             13.,
             INK,
         );
-        toggle(ui, a + vec2(255., 149.), "smart", &mut self.p.smart);
-        label_at(
+        toggle(
             ui,
-            a,
-            40.,
-            188.,
-            "Change the polling rate when running games in full screen mode.",
+            pos2((smart.right() + 14.).max(a.x + 255.), a.y + 149.),
+            "smart",
+            &mut self.p.smart,
+        );
+        fit_label(
+            ui,
+            rect(a, 40., 169., 520., 39.),
+            Align::LEFT,
+            tr("Change the polling rate when running games in full screen mode."),
+            14.,
+            INK,
         );
         if self.p.smart {
             rates(
@@ -99,22 +117,22 @@ impl App {
         let a = a + vec2(0., 285.);
         panel_at(
             ui,
-            rect(a, 0., 0., 600., 235.),
-            "SENSITIVITY MATCHER",
-            "Enter a known DPI or compare two mouse movements over the same marked distance.",
+            rect(a, 0., 0., 600., 80. + matcher_height),
+            tr("SENSITIVITY MATCHER"),
+            tr("Enter a known DPI or compare two mouse movements over the same marked distance."),
         );
-        let mut sub = child(ui, rect(a, 40., 68., 520., 155.), "matcher-card");
+        let mut sub = child(ui, rect(a, 40., 68., 520., matcher_height), "matcher-card");
         self.matcher_controls(&mut sub, None);
-        let a = a + vec2(0., 255.);
+        let a = a + vec2(0., 100. + matcher_height);
         panel_at(
             ui,
             rect(a, 0., 0., 600., 146.),
-            "MOUSE PROPERTIES",
-            "Open the operating system’s mouse preferences.",
+            tr("MOUSE PROPERTIES"),
+            tr("Open the operating system’s mouse preferences."),
         );
         self.properties_icon(ui, a + vec2(62., 94.));
         let pane = crate::launcher::properties::Pane::Mouse;
-        if link_at(ui, a + vec2(104., 94.), pane.label())
+        if link_at(ui, a + vec2(104., 94.), tr(pane.label()))
             && let Err(e) = pane.open()
         {
             self.info(format!("Could not open mouse settings. {e}"))
@@ -136,10 +154,16 @@ impl App {
         panel_at(
             ui,
             rect(o, 0., 0., 600., 193.),
-            "WIRELESS POWER SAVING",
-            "The sleep delay is stored on the mouse in seconds.",
+            tr("WIRELESS POWER SAVING"),
+            tr("The sleep delay is stored on the mouse in seconds."),
         );
-        label_at(ui, o, 40., 80., "Enter sleep mode if idle for (minutes)");
+        label_at(
+            ui,
+            o,
+            40.,
+            80.,
+            tr("Enter sleep mode if idle for (minutes)"),
+        );
         let mut minutes = (self.p.sleep / 60) as u8;
         slider(
             ui,
@@ -157,15 +181,16 @@ impl App {
         panel_at(
             ui,
             rect(a, 0., 0., 600., 193.),
-            "LOW POWER MODE",
-            "Set the stored battery threshold in 5% increments.",
+            tr("LOW POWER MODE"),
+            tr("Set the stored battery threshold in 5% increments."),
         );
-        label_at(
+        fit_label(
             ui,
-            a,
-            40.,
-            80.,
-            "When wireless, enter Low Power Mode if the battery level is below (%)",
+            rect(a, 40., 59., 520., 40.),
+            Align::LEFT,
+            tr("When wireless, enter Low Power Mode if the battery level is below (%)"),
+            14.,
+            INK,
         );
         slider(
             ui,
@@ -177,15 +202,27 @@ impl App {
             true,
         );
         let cap = a + vec2(0., 213.);
-        panel_at(
+        let title = panel_at(
             ui,
             rect(cap, 0., 0., 600., 158.),
-            "POLLING CAP",
-            "Reduce polling on battery while UnSynapsed is running. Charging suspends the cap.",
+            tr("POLLING CAP"),
+            tr("Reduce polling on battery while UnSynapsed is running. Charging suspends the cap."),
         );
-        toggle(ui, cap + vec2(153., 33.), "eco", &mut self.p.eco);
-        let info = "Reduce polling at the low battery threshold while on battery.";
-        label_at(ui, cap, 40., 80., info);
+        toggle(
+            ui,
+            pos2((title.right() + 14.).max(cap.x + 153.), cap.y + 33.),
+            "eco",
+            &mut self.p.eco,
+        );
+        let info = tr("Reduce polling at the low battery threshold while on battery.");
+        fit_label(
+            ui,
+            rect(cap, 40., 58., 520., 44.),
+            Align::LEFT,
+            info,
+            14.,
+            INK,
+        );
         if self.p.eco {
             rates(
                 ui,
@@ -199,203 +236,18 @@ impl App {
     pub(super) fn lighting_paused(&mut self, ui: &mut Ui) {
         ui.add_space(18.);
         card(ui, |ui| {
-            heading(ui, "Device lighting");
+            heading(ui, tr("Device lighting"));
             caption(
                 ui,
-                "UnSynapsed is leaving device lighting to other apps. Enable Manage device lighting to use these controls.",
+                tr(
+                    "UnSynapsed is leaving device lighting to other apps. Enable Manage device lighting to use these controls.",
+                ),
             );
-            if command(ui, "Open device lighting settings").clicked() {
+            if command(ui, tr("Open device lighting settings")).clicked() {
                 self.go(Screen::Settings);
             }
         });
     }
-    // Legacy dock profiles use Light rather than catalog Preferences. Keep that
-    // storage and transport intact while sharing the current card widgets.
-    fn dock_lighting_cards(&mut self, ui: &mut Ui) {
-        let zone = DOCK_ZONE;
-        let connected = self.online && route(self.pid).paired().is_some();
-        let saved = self.p.lights.get(&zone).copied();
-        let read = saved.or_else(|| {
-            if connected {
-                self.snap.profile.lights.get(&zone).copied()
-            } else {
-                None
-            }
-        });
-        if connected && read.is_none() {
-            ui.vertical_centered(|ui| {
-                ui.allocate_ui_with_layout(vec2(ui.available_width().min(600.), 0.), Layout::top_down(Align::Min), |ui| {
-                    card(ui, |ui| {
-                        heading(ui, "BRIGHTNESS");
-                        caption(ui, "This zone could not be read. Refresh to retry or create a replacement.");
-                        if command(ui, "Add unread zone").clicked() { self.p.lights.insert(zone, Light::for_zone(zone)); }
-                    });
-                });
-            });
-            return;
-        }
-        let mut light = read.unwrap_or_else(|| Light::for_zone(zone));
-        let before = light;
-        let mut add = false;
-        let mut studio = false;
-        let mut copy = false;
-        let shared = route(self.pid).paired().is_some() && self.has_profile_target(Target::Mouse);
-        let width = ui.available_width().min(1220.);
-        ui.vertical_centered(|ui| {
-            ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(width);
-                let left = |ui: &mut Ui, light: &mut Light, p: &mut crate::model::LightOptions| {
-                    card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("BRIGHTNESS").size(15.).color(GREEN));
-                            let mut on = !light.disabled;
-                            field_switch(ui, &mut on, "");
-                            light.disabled = !on;
-                        });
-                        amount(
-                            ui,
-                            "dock-brightness",
-                            &mut light.level,
-                            0..=100,
-                            1,
-                            "%",
-                            !light.disabled,
-                        );
-                    });
-                    card(ui, |ui| {
-                        heading(ui, "SWITCH OFF LIGHTING");
-                        check_option(ui, &mut p.display, "When display is turned off");
-                        check_option(ui, &mut p.idle, "When idle for (minutes)");
-                        let mut minutes = p.minutes.max(1);
-                        if amount(ui, "dock-idle", &mut minutes, 1..=15, 1, " min", p.idle)
-                            || (p.idle && p.minutes == 0)
-                        {
-                            p.minutes = minutes;
-                        }
-                        caption(ui, "Lighting rules run while UnSynapsed is open.");
-                    });
-                };
-                // Render sequentially so both columns can edit the same Light.
-                let mut right = |ui: &mut Ui, light: &mut Light| {
-                    card(ui, |ui| {
-                        heading(ui, "EFFECTS");
-                        let mut advanced = usize::from(self.desk.advanced);
-                        let (r, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width().min(272.), 36.),
-                            Sense::hover(),
-                        );
-                        segments(
-                            ui,
-                            r,
-                            "dock-fx-mode",
-                            &["Quick Effects", "Advanced Effects"],
-                            &mut advanced,
-                        );
-                        self.desk.advanced = advanced == 1;
-                        if self.desk.advanced {
-                            caption(
-                                ui,
-                                "Create custom lighting effects using UnSynapsed Studio.",
-                            );
-                            studio = command(ui, "Open Studio").clicked();
-                        } else {
-                            caption(ui, "Quick Effects update the dock.");
-                            ComboBox::from_id_salt("dock-effect")
-                                .width(ui.available_width().min(150.))
-                                .selected_text(if !Light::available(light.effect, true) {
-                                    "Select…"
-                                } else if light.effect == 3 {
-                                    "Spectrum Cycling"
-                                } else {
-                                    FX.get(light.effect as usize).copied().unwrap_or("Select…")
-                                })
-                                .show_ui(ui, |ui| {
-                                    for (i, name) in FX.iter().enumerate() {
-                                        if Light::available(i as u8, true) {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut light.effect,
-                                                    i as u8,
-                                                    if i == 3 { "Spectrum Cycling" } else { *name },
-                                                )
-                                                .changed()
-                                            {
-                                                light.random = false;
-                                            }
-                                        }
-                                    }
-                                });
-                            if Light::available(light.effect, true) {
-                                if light.effect == 2 {
-                                    check_option(ui, &mut light.random, "Random colors");
-                                }
-                                if matches!(light.effect, 1 | 6 | 9 | 10)
-                                    || (light.effect == 2 && !light.random)
-                                {
-                                    preset::dock_color(ui, "Color", &mut light.rgb);
-                                }
-                                if matches!(light.effect, 6 | 9 | 10) {
-                                    preset::dock_color(ui, "Color 2", &mut light.alt);
-                                }
-                                if light.effect == 4 {
-                                    ui.label("Direction");
-                                    let mut direction = usize::from(light.reverse);
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(116., 36.), Sense::hover());
-                                    segments(
-                                        ui,
-                                        r,
-                                        "dock-wave-direction",
-                                        &["←", "→"],
-                                        &mut direction,
-                                    );
-                                    light.reverse = direction == 1;
-                                    ui.collapsing("Additional effect settings", |ui| {
-                                        ui.add(Slider::new(&mut light.speed, 1..=3).text("Speed"));
-                                    });
-                                }
-                                if light.live() {
-                                    caption(ui, "Live effect · app must stay open");
-                                }
-                                if shared && Light::available(light.effect, false) {
-                                    copy = ui.link("Copy to mouse and dock zones").clicked();
-                                }
-                            }
-                        }
-                    });
-                };
-                if width >= 760. {
-                    ui.columns(2, |cols| {
-                        left(&mut cols[0], &mut light, &mut self.p.options);
-                        right(&mut cols[1], &mut light);
-                    });
-                } else {
-                    left(ui, &mut light, &mut self.p.options);
-                    right(ui, &mut light);
-                }
-                if saved.is_none() {
-                    card(ui, |ui| {
-                        heading(ui, "DEVICE CONTROLS");
-                        add = command(ui, "Add zone to profile").clicked();
-                    });
-                }
-            });
-        });
-        if add || light != before {
-            self.p.lights.insert(zone, light);
-        }
-        if copy {
-            for &(id, _) in route(self.pid).model.zones {
-                self.desk.dock.lights.insert(id, light);
-            }
-            self.p.lights.insert(DOCK_ZONE, light);
-            self.msg = "Effect copied to mouse and dock zones.".into();
-        }
-        if studio {
-            self.open_studio(crate::studio::Output::Dock);
-        }
-    }
-
     pub(super) fn lights(&mut self, ui: &mut Ui) {
         if self.hardware.lighting_disabled {
             self.lighting_paused(ui);
@@ -406,13 +258,11 @@ impl App {
             return;
         }
         let o = surface(ui, 616.);
-        let dock = self.page == Screen::DockLighting;
-        let zone = if dock { DOCK_ZONE } else { self.zone };
-        let connected = self.online && (!dock || route(self.pid).paired().is_some());
+        let zone = self.zone;
+        let connected = self.online;
         // An offline editor can have a default dock route without any paired
         // hardware or saved profile on the other end.
-        let shared = route(self.pid).paired().is_some()
-            && self.has_profile_target(if dock { Target::Mouse } else { Target::Dock });
+        let shared = route(self.pid).paired().is_some() && self.has_profile_target(Target::Dock);
         let mut l = self.p.lights.get(&zone).copied();
         if connected && l.is_none() {
             l = self.snap.profile.lights.get(&zone).copied();
@@ -420,18 +270,16 @@ impl App {
                 panel_at(
                     ui,
                     rect(o, 0., 0., 600., 167.),
-                    "BRIGHTNESS",
-                    "This zone could not be read. Refresh to retry or create a replacement.",
+                    tr("BRIGHTNESS"),
+                    tr("This zone could not be read. Refresh to retry or create a replacement."),
                 );
                 let mut sub = child(ui, rect(o, 40., 67., 526., 90.), "unread-zone");
-                if !dock {
-                    sub.horizontal_wrapped(|ui| {
-                        for &(k, name) in route(self.pid).model.zones {
-                            ui.selectable_value(&mut self.zone, k, name);
-                        }
-                    });
-                }
-                if command(&mut sub, "Add unread zone").clicked() {
+                sub.horizontal_wrapped(|ui| {
+                    for &(k, name) in route(self.pid).model.zones {
+                        ui.selectable_value(&mut self.zone, k, name);
+                    }
+                });
+                if command(&mut sub, tr("Add unread zone")).clicked() {
                     self.p.lights.insert(zone, Light::for_zone(zone));
                 }
                 return;
@@ -440,17 +288,18 @@ impl App {
         let mut l = l.unwrap_or_else(|| Light::for_zone(zone));
         let before = l;
         let mut on = !l.disabled;
-        panel_at(
+        let title = panel_at(
             ui,
             rect(o, 0., 0., 600., 167.),
-            "BRIGHTNESS",
-            if dock {
-                "Adjust the brightness of the dock."
-            } else {
-                "Choose a mouse zone under … or Advanced Effects."
-            },
+            tr("BRIGHTNESS"),
+            tr("Choose a mouse zone under … or Advanced Effects."),
         );
-        toggle(ui, o + vec2(140., 33.), "brightness", &mut on);
+        toggle(
+            ui,
+            pos2((title.right() + 14.).max(o.x + 140.), o.y + 33.),
+            "brightness",
+            &mut on,
+        );
         l.disabled = !on;
         slider(
             ui,
@@ -465,20 +314,20 @@ impl App {
         panel_at(
             ui,
             rect(a, 0., 0., 600., 224.),
-            "SWITCH OFF LIGHTING",
-            "Display and idle detection run while UnSynapsed is open.",
+            tr("SWITCH OFF LIGHTING"),
+            tr("Display and idle detection run while UnSynapsed is open."),
         );
         let p = &mut self.p.options;
         check(
             ui,
             a + vec2(40., 72.),
-            "When display is turned Off",
+            tr("When display is turned Off"),
             &mut p.display,
         );
         check(
             ui,
             a + vec2(40., 102.),
-            "When idle for (minutes)",
+            tr("When idle for (minutes)"),
             &mut p.idle,
         );
         let mut minutes = p.minutes.max(1);
@@ -500,26 +349,22 @@ impl App {
                 a,
                 40.,
                 207.,
-                "Automatic brightness runs while UnSynapsed is open.",
+                tr("Automatic brightness runs while UnSynapsed is open."),
             );
         }
         let a = o + vec2(620., 0.);
         panel_at(
             ui,
             rect(a, 0., 0., 600., 350.),
-            "EFFECTS",
-            if dock {
-                "Choose a lighting effect for the dock."
-            } else {
-                "Effects are stored per zone. Use Advanced Effects to choose a zone."
-            },
+            tr("EFFECTS"),
+            tr("Effects are stored per zone. Use Advanced Effects to choose a zone."),
         );
         let mut advanced = usize::from(self.desk.advanced);
         segments(
             ui,
             rect(a, 40., 72., 272., 36.),
             "fx-mode",
-            &["Quick Effects", "Advanced Effects"],
+            &[tr("Quick Effects"), tr("Advanced Effects")],
             &mut advanced,
         );
         self.desk.advanced = advanced == 1;
@@ -527,13 +372,9 @@ impl App {
         if self.desk.advanced {
             let mut sub = child(ui, rect(a, 40., 118., 516., 68.), "zones");
             sub.horizontal_wrapped(|ui| {
-                open_studio = command(ui, "Open Studio").clicked();
-                if dock {
-                    ui.label(route(DOCK).name);
-                } else {
-                    for &(k, name) in route(self.pid).model.zones {
-                        ui.selectable_value(&mut self.zone, k, name);
-                    }
+                open_studio = command(ui, tr("Open Studio")).clicked();
+                for &(k, name) in route(self.pid).model.zones {
+                    ui.selectable_value(&mut self.zone, k, name);
                 }
             });
         } else {
@@ -542,11 +383,7 @@ impl App {
                 a,
                 40.,
                 136.,
-                if dock {
-                    "Quick Effects update the dock."
-                } else {
-                    "Quick Effects update all mouse zones. Use Advanced for one zone."
-                },
+                tr("Quick Effects update all mouse zones. Use Advanced for one zone."),
             );
             if shared {
                 label_at(
@@ -554,20 +391,20 @@ impl App {
                     a,
                     40.,
                     153.,
-                    "Copy a lighting effect to update the mouse and dock together.",
+                    tr("Copy a lighting effect to update the mouse and dock together."),
                 );
             }
         }
         let mut sub = child(ui, rect(a, 40., 182., 150., 31.), "effects");
         ComboBox::from_id_salt("effect")
             .width(150.)
-            .selected_text(FX[l.effect as usize])
+            .selected_text(tr(FX[l.effect as usize]))
             .show_ui(&mut sub, |ui| {
                 for (i, s) in FX.iter().enumerate() {
-                    if !Light::available(i as u8, dock) {
+                    if !Light::available(i as u8, false) {
                         continue;
                     }
-                    if ui.selectable_value(&mut l.effect, i as u8, *s).changed() {
+                    if ui.selectable_value(&mut l.effect, i as u8, tr(s)).changed() {
                         l.random = false;
                     }
                 }
@@ -582,31 +419,21 @@ impl App {
                 Color32::from(ecolor::Hsva::new(i as f32 / 30., 1., 1., 1.)),
             );
         }
-        let both = shared && Light::available(l.effect, !dock);
-        if (!dock || both)
-            && link_at(
-                ui,
-                a + vec2(246., 196.),
-                if both {
-                    "Copy to mouse and dock zones"
-                } else {
-                    "Copy to mouse zones"
-                },
-            )
-        {
+        let both = shared && Light::available(l.effect, true);
+        if link_at(
+            ui,
+            a + vec2(246., 196.),
+            if both {
+                tr("Copy to mouse and dock zones")
+            } else {
+                tr("Copy to mouse zones")
+            },
+        ) {
             for &(id, _) in route(self.pid).model.zones {
-                if dock {
-                    self.desk.dock.lights.insert(id, l);
-                } else {
-                    self.p.lights.insert(id, l);
-                }
+                self.p.lights.insert(id, l);
             }
             if both {
-                if dock {
-                    self.p.lights.insert(DOCK_ZONE, l);
-                } else {
-                    self.desk.dock.lights.insert(DOCK_ZONE, l);
-                }
+                self.desk.dock.lights.insert(DOCK_ZONE, l);
             }
             self.msg = if both {
                 "Effect copied to mouse and dock zones."
@@ -627,7 +454,7 @@ impl App {
                 self.desk.advanced,
             ),
         );
-        let quick_mouse = !dock && !self.desk.advanced;
+        let quick_mouse = !self.desk.advanced;
         // The last advanced zone can already have the requested color,
         // while other zones still need it. Only mark a shared color active
         // when all the target zones agree.
@@ -644,38 +471,45 @@ impl App {
             l.random = false;
         }
         if matches!(l.effect, 2 | 5 | 6 | 9 | 10) {
-            label_at(ui, a, 40., 276., "Color");
+            label_at(ui, a, 40., 276., tr("Color"));
         } else if l.disabled || l.level == 0 {
-            label_at(ui, a, 40., 287., "Turn up brightness to see this color.");
+            label_at(
+                ui,
+                a,
+                40.,
+                287.,
+                tr("Turn up brightness to see this color."),
+            );
         }
         let mut sub = child(ui, rect(a, 40., 292., 535., 42.), "colors");
         sub.horizontal(|ui| {
             if matches!(l.effect, 2 | 5 | 6 | 9 | 10) {
                 if l.effect == 2 {
-                    ui.checkbox(&mut l.random, "Random colors");
+                    ui.checkbox(&mut l.random, tr("Random colors"));
                 }
                 if l.effect != 2 || !l.random {
                     ui.color_edit_button_srgb(&mut l.rgb);
                 }
             }
             if matches!(l.effect, 6 | 9 | 10) {
-                ui.label("Second color");
+                ui.label(tr("Second color"));
                 ui.color_edit_button_srgb(&mut l.alt);
             }
             if matches!(l.effect, 4 | 5) {
-                ui.add(Slider::new(&mut l.speed, 1..=3).text("Speed"));
+                ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
                 if l.effect == 4 {
-                    ui.checkbox(&mut l.reverse, "Reverse");
+                    ui.checkbox(&mut l.reverse, tr("Reverse"));
                 }
             }
             if l.live() {
                 ui.label(if l.effect == 10 {
-                    "Local playback level · app must stay open"
+                    tr("Local playback level · app must stay open")
                 } else {
-                    "Live effect · app must stay open"
+                    tr("Live effect · app must stay open")
                 });
             }
-            if !self.p.lights.contains_key(&zone) && ui.button("Add zone to profile").clicked() {
+            if !self.p.lights.contains_key(&zone) && ui.button(tr("Add zone to profile")).clicked()
+            {
                 self.p.lights.insert(zone, l);
             }
         });
@@ -715,29 +549,33 @@ impl App {
             }
             self.p.lights.insert(zone, l);
         }
-        if !dock {
+        {
             let a = a + vec2(0., 370.);
-            panel_at(
+            let title = panel_at(
                 ui,
                 rect(a, 0., 0., 600., 207.),
-                "SMART DIMMING",
-                "Applies a temporary brightness reduction on wireless connections during pointer movement.",
+                tr("SMART DIMMING"),
+                tr(
+                    "Applies a temporary brightness reduction on wireless connections during pointer movement.",
+                ),
             );
+            let x = (title.right() + 14.).max(a.x + 169.);
             if on {
-                toggle(ui, a + vec2(169., 33.), "dimming", &mut p.dim);
+                toggle(ui, pos2(x, a.y + 33.), "dimming", &mut p.dim);
             } else {
-                label_at(ui, a, 182., 34., "Brightness off");
+                label_at(ui, a, x - a.x, 42., tr("Brightness off"));
             }
-            label_at(
+            fit_label(
                 ui,
-                a,
-                40.,
-                80.,
+                rect(a, 40., 55., 520., 51.),
+                Align::LEFT,
                 if self.snap.native_dim.is_some() {
-                    "Dim the mouse during wireless use with its onboard sensor."
+                    tr("Dim the mouse during wireless use with its onboard sensor.")
                 } else {
-                    "Local fallback uses pointer movement while UnSynapsed is running."
+                    tr("Local fallback uses pointer movement while UnSynapsed is running.")
                 },
+                14.,
+                INK,
             );
             selectable_segments(
                 ui,
@@ -752,20 +590,18 @@ impl App {
                 a + vec2(40., 169.),
                 Align2::LEFT_CENTER,
                 if p.dim {
-                    "Normal brightness returns after 3 seconds without pointer movement."
+                    tr("Normal brightness returns after 3 seconds without pointer movement.")
                 } else {
-                    "The lighting will revert to normal brightness after 3 seconds of inactivity."
+                    tr(
+                        "The lighting will revert to normal brightness after 3 seconds of inactivity.",
+                    )
                 },
                 14.,
                 SOFT,
             );
         }
         if open_studio {
-            self.open_studio(if dock {
-                crate::studio::Output::Dock
-            } else {
-                crate::studio::Output::Mouse
-            });
+            self.open_studio(crate::studio::Output::Mouse);
         }
     }
 
@@ -778,29 +614,22 @@ impl App {
                 ui,
                 r.center_top() + vec2(0., 36.),
                 Align2::CENTER_CENTER,
-                "MOUSE MAT SURFACE CALIBRATION",
+                tr("MOUSE MAT SURFACE CALIBRATION"),
                 25.,
                 GREEN,
             );
-            for (y, t) in [
-                (
-                    68.,
-                    "Your Razer gaming mouse delivers immensely accurate tracking straight out of the box. To experience another level of precision, set a tracking distance and use Asymmetric Cut-Off to",
+            fit_label(
+                ui,
+                r.shrink2(vec2(26., 0.))
+                    .with_min_y(r.top() + 52.)
+                    .with_max_y(r.bottom() - 8.),
+                Align::Center,
+                tr(
+                    "Your Razer gaming mouse delivers immensely accurate tracking straight out of the box. To experience another level of precision, set a tracking distance and use Asymmetric Cut-Off to dynamically adjust its lift-off and landing distance across every surface.",
                 ),
-                (
-                    85.,
-                    "dynamically adjust its lift-off and landing distance across every surface.",
-                ),
-            ] {
-                text(
-                    ui,
-                    r.center_top() + vec2(0., y),
-                    Align2::CENTER_CENTER,
-                    t,
-                    14.,
-                    INK,
-                );
-            }
+                14.,
+                INK,
+            );
             let c = r.right_top() + vec2(-19., 19.);
             text(ui, c, Align2::CENTER_CENTER, "×", 26., INK);
             if hit(ui, Rect::from_center_size(c, Vec2::splat(30.)), "dismiss").clicked() {
@@ -811,22 +640,26 @@ impl App {
         panel_at(
             ui,
             rect(a, 0., 0., 600., 361.),
-            "SMART TRACKING",
-            "Choose a tracking distance and save the calibration. The sensor is checked again after writing.",
+            tr("SMART TRACKING"),
+            tr(
+                "Choose a tracking distance and save the calibration. The sensor is checked again after writing.",
+            ),
         );
-        label_at(
+        fit_label(
             ui,
-            a,
-            40.,
-            80.,
-            "Set a single cut off point to your preferred distance regardless of the surface it is",
+            rect(a, 40., 63., 520., 51.),
+            Align::LEFT,
+            tr(
+                "Set a single cut off point to your preferred distance regardless of the surface it is placed on.",
+            ),
+            14.,
+            INK,
         );
-        label_at(ui, a, 40., 97., "placed on.");
         let mut asymmetric = self.p.tracking.asymmetric;
         check(
             ui,
             a + vec2(40., 125.),
-            "Enable Asymmetric Cut-off",
+            tr("Enable Asymmetric Cut-off"),
             &mut asymmetric,
         );
         self.p.switch_tracking(asymmetric);
@@ -835,7 +668,7 @@ impl App {
         *v = v.canonical();
         if v.asymmetric {
             let [mut lift, mut land] = v.rails();
-            label_at(ui, a, 40., 160., "LIFT-OFF DISTANCE");
+            label_at(ui, a, 40., 160., tr("LIFT-OFF DISTANCE"));
             slider(
                 ui,
                 a + vec2(40., 172.),
@@ -847,7 +680,7 @@ impl App {
             );
             v.set_rails(lift, land);
             land = v.rails()[1];
-            label_at(ui, a, 40., 246., "LANDING DISTANCE");
+            label_at(ui, a, 40., 246., tr("LANDING DISTANCE"));
             slider(
                 ui,
                 a + vec2(40., 257.),
@@ -860,7 +693,7 @@ impl App {
             v.set_rails(lift, land);
         } else {
             let mut lift = f32::from(v.lift) / 100.;
-            label_at(ui, a, 40., 186., "TRACKING DISTANCE");
+            label_at(ui, a, 40., 186., tr("TRACKING DISTANCE"));
             if rail(
                 ui,
                 rect(a, 40., 203., 520., 20.),
@@ -871,10 +704,10 @@ impl App {
             ) {
                 v.lift = (lift * 2.).round() as u8 * 50;
             }
-            for (x, t) in [(54., "LOW"), (300., "MEDIUM"), (543., "HIGH")] {
+            for (x, t) in [(54., tr("LOW")), (300., tr("MEDIUM")), (543., tr("HIGH"))] {
                 text(ui, a + vec2(x, 235.), Align2::CENTER_CENTER, t, 14., INK);
             }
-            if link_at(ui, a + vec2(40., 271.), "RESET") {
+            if link_at(ui, a + vec2(40., 271.), tr("RESET")) {
                 *v = Tracking::default();
             }
         }
@@ -883,20 +716,23 @@ impl App {
         let staged = v.canonical();
         let old = self.snap.tracking.as_ref();
         let message = match old {
-            Some(now) if self.online => format!(
-                "On mouse  ·  {}     /     Selected  ·  {}",
-                now.label(),
-                staged.label()
+            Some(now) if self.online => trf!(
+                "On mouse  ·  {0}     /     Selected  ·  {1}",
+                notice(now.label()),
+                notice(staged.label())
             ),
-            _ => format!("{}  ·  Read the sensor to save calibration", staged.label()),
+            _ => trf!(
+                "{0}  ·  Read the sensor to save calibration",
+                notice(staged.label())
+            ),
         };
         label_at(ui, a, 40., 339., &message);
         if let Some(before) = old.filter(|_| self.online) {
-            if self.ready() && link_at(ui, a + vec2(393., 42.), "Read sensor") {
+            if self.ready() && link_at(ui, a + vec2(393., 42.), tr("Read sensor")) {
                 self.send(Job::ReadTracking);
                 return;
             }
-            if *before != staged && self.ready() && link_at(ui, a + vec2(493., 42.), "SAVE") {
+            if *before != staged && self.ready() && link_at(ui, a + vec2(493., 42.), tr("SAVE")) {
                 if self.mouse_preview() && !self.live_mouse() {
                     if self.save_profile_tracking() {
                         self.msg = "Saved calibration to the local preview.".into();
@@ -905,7 +741,7 @@ impl App {
                     self.confirmation = Some(Job::Tracking(self.pid, before.clone(), staged));
                 }
             }
-        } else if self.pending.is_none() && link_at(ui, a + vec2(423., 42.), "Read sensor") {
+        } else if self.pending.is_none() && link_at(ui, a + vec2(423., 42.), tr("Read sensor")) {
             self.send(if self.online {
                 Job::ReadTracking
             } else {
@@ -918,11 +754,11 @@ impl App {
         if self.desk.more {
             let m = Modal::new(Id::new("device-options")).show(ctx, |ui| {
                 ui.set_width(410.);
-                heading(ui, "Device options");
+                heading(ui, tr("Device options"));
                 if self.page == Screen::Performance {
                     sensitivity::options(ui, &mut self.p);
                     let supported = self.hardware.mouse_rates(self.pid);
-                    for (label, game) in [("Base", false), ("Game", true)] {
+                    for (label, game) in [(tr("Base"), false), (tr("Game"), true)] {
                         ui.label(label);
                         let selected = self.p.edit_rate(self.pid, game);
                         ui.push_id(label, |ui| {
@@ -933,19 +769,19 @@ impl App {
                     }
                 }
                 if self.page == Screen::Power {
-                    ui.checkbox(&mut self.p.eco, "Cap polling at the low battery threshold");
+                    ui.checkbox(&mut self.p.eco, tr("Cap polling at the low battery threshold"));
                     hz_menu(ui, "cap", &mut self.p.eco_hz, self.hardware.mouse_rates(self.pid));
                 }
                 if !self.hardware.lighting_disabled && self.page == Screen::Lighting {
                     ui.horizontal(|ui| {
                         for &(k, name) in route(self.pid).model.zones {
-                            ui.selectable_value(&mut self.zone, k, name);
+                            ui.selectable_value(&mut self.zone, k, tr(name));
                         }
                     });
                 }
                 if self.page == Screen::Customize
                     && ui
-                        .add_enabled(self.ready(), Button::new("Read assignments"))
+                        .add_enabled(self.ready(), Button::new(tr("Read assignments")))
                         .clicked()
                 {
                     self.read_assignments();
@@ -970,13 +806,13 @@ impl App {
                             Target::Mouse
                         },
                     );
-                    if command(ui, "Save local profile").clicked() {
+                    if command(ui, tr("Save local profile")).clicked() {
                         self.desk.more = false;
                         self.save_profile();
                     }
                     if !matches!(self.page, Screen::DockLighting | Screen::Pairing)
                         && self.supports_onboard()
-                        && command(ui, "Onboard profiles…").clicked()
+                        && command(ui, tr("Onboard profiles…")).clicked()
                     {
                         self.open_onboard();
                     }
@@ -984,7 +820,7 @@ impl App {
                         && self.page == Screen::Lighting
                         && !self.mouse_preview()
                         && self.needs_apply(Section::Lights)
-                        && command(ui, "Replace mouse lighting…").clicked()
+                        && command(ui, tr("Replace mouse lighting…")).clicked()
                     {
                         self.desk.more = false;
                         self.confirmation = Some(Job::Apply(
@@ -994,11 +830,11 @@ impl App {
                         ));
                     }
                     if self.hardware.lighting_disabled {
-                        caption(ui, "Full profile writes include lighting. Enable Manage device lighting in Settings to use them.");
+                        caption(ui, tr("Full profile writes include lighting. Enable Manage device lighting in Settings to use them."));
                     } else if matches!(self.page, Screen::DockLighting | Screen::Pairing) {
                         if primary(
                             ui,
-                            "Write dock lighting…",
+                            tr("Write dock lighting…"),
                             self.complete(Section::Lights)
                                 && route(self.pid).paired().is_some()
                                 && !self.desk.dock.lights.is_empty(),
@@ -1011,23 +847,23 @@ impl App {
                             ));
                         }
                     } else if !self.mouse_preview() && self.needs_apply(Section::All)
-                        && primary(ui, "Write all settings…", self.complete(Section::All))
+                        && primary(ui, tr("Write all settings…"), self.complete(Section::All))
                     {
                         self.desk.more = false;
                         self.apply(Section::All);
                     }
                 }
 
-                if command(ui, "Manage profiles").clicked() {
+                if command(ui, tr("Manage profiles")).clicked() {
                     self.go(Screen::Profiles);
                 }
                 if !matches!(self.page, Screen::DockLighting | Screen::Pairing)
                     && route(self.pid).model.wheel
-                    && command(ui, "Scrolling & Smart-Reel").clicked()
+                    && command(ui, tr("Scrolling & Smart-Reel")).clicked()
                 {
                     self.go(Screen::Scrolling);
                 }
-                if command(ui, "Close").clicked() {
+                if command(ui, tr("Close")).clicked() {
                     self.desk.more = false;
                 }
             });

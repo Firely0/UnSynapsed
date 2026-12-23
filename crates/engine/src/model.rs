@@ -708,11 +708,11 @@ impl Library {
         session: &mut reuse::Session,
     ) -> Result<BTreeMap<&'a str, String>> {
         let mut names = BTreeMap::new();
-        let mut originals = BTreeMap::new();
+        let mut resolver = reuse::Resolver::default();
         let start = self.macros.len();
         let checkpoint = session.checkpoint();
         for source in crate::bindings::Sequence::dependency_order(drafts, drafts)? {
-            let index = match session.merge(self, source, &names, &mut originals) {
+            let index = match session.merge(self, source, &names, &mut resolver) {
                 Ok(index) => index,
                 Err(e) => {
                     self.macros.truncate(start);
@@ -724,12 +724,8 @@ impl Library {
         }
         Ok(names)
     }
-    pub fn merge_one(&mut self, mut seq: crate::bindings::Sequence) -> usize {
-        if let Some(index) = reuse::resolve_name(self.macros.iter(), &mut seq) {
-            return index;
-        }
-        self.macros.push(seq);
-        self.macros.len() - 1
+    pub fn merge_one(&mut self, seq: crate::bindings::Sequence) -> usize {
+        reuse::Resolver::default().insert(self, seq)
     }
 }
 impl Library {

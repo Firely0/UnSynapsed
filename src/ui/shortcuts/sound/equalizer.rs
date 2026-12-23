@@ -16,11 +16,11 @@ pub(in crate::ui::shortcuts) fn select_device(
     let list = match list {
         Some(Ok(list)) => list,
         Some(Err(e)) => {
-            caption(ui, e);
+            caption(ui, notice(e));
             return false;
         }
         None => {
-            caption(ui, "Reading playback devices…");
+            caption(ui, tr("Reading playback devices…"));
             return false;
         }
     };
@@ -33,17 +33,19 @@ pub(in crate::ui::shortcuts) fn select_device(
         })
         .collect::<Vec<_>>();
     if devices.is_empty() {
-        caption(ui, "Connect a USB speaker with onboard EQ presets.");
+        caption(ui, tr("Connect a USB speaker with onboard EQ presets."));
         return false;
     }
     if devices.len() == 1 && selected.is_none() {
         *selected = Some(devices[0].0);
     }
-    ui.label("Playback device");
+    ui.label(tr("Playback device"));
     ComboBox::from_id_salt("eq-speaker")
         .width(ui.available_width().min(211.))
         .truncate()
-        .selected_text(selected.map_or("Select device", |s| list.label(s.key)))
+        .selected_text(selected.map_or(tr("Select device"), |s| {
+            list.label_or(s.key, tr("Unavailable"))
+        }))
         .show_ui(ui, |ui| {
             for (item, label) in devices {
                 ui.selectable_value(selected, Some(item), label);
@@ -52,7 +54,7 @@ pub(in crate::ui::shortcuts) fn select_device(
     if selected.is_some_and(|s| s.resolve(list)) {
         true
     } else {
-        caption(ui, "Select a connected USB speaker.");
+        caption(ui, tr("Select a connected USB speaker."));
         false
     }
 }
@@ -81,7 +83,7 @@ impl Picker {
         let Some(target) = self.target.filter(|_| ready) else {
             return (None, changed);
         };
-        let labels = ["Cycle up", "Cycle down", "Specific EQ"];
+        let labels = [tr("Cycle up"), tr("Cycle down"), tr("Specific EQ")];
         let before = self.direction;
         ComboBox::from_id_salt("eq-mode")
             .width(ui.available_width().min(211.))
@@ -103,10 +105,10 @@ impl Picker {
                 let before = self.specific;
                 ComboBox::from_id_salt("eq-specific")
                     .width(ui.available_width().min(211.))
-                    .selected_text(self.specific.map_or("Choose preset", Bank::label))
+                    .selected_text(tr(self.specific.map_or("Choose preset", Bank::label)))
                     .show_ui(ui, |ui| {
                         for &b in options {
-                            ui.selectable_value(&mut self.specific, Some(b), b.label());
+                            ui.selectable_value(&mut self.specific, Some(b), tr(b.label()));
                         }
                     });
                 changed |= self.specific != before;
@@ -118,7 +120,7 @@ impl Picker {
         };
         let action = presets::Action { target, choice };
         (
-            primary(ui, "Use audio function", action.valid()).then_some(action),
+            primary(ui, tr("Use audio function"), action.valid()).then_some(action),
             changed,
         )
     }
@@ -131,7 +133,11 @@ impl App {
     ) {
         use crate::catalog::Control;
         self.msg = match &result {
-            Ok(v) => format!("{} · {}", games::device_name(pid), v.display()),
+            Ok(v) => format!(
+                "{} · {}",
+                games::device_name(pid),
+                hardware::control_value(*v)
+            ),
             Err(e) => e.clone(),
         };
         if self.hardware.selected == Some(pid)

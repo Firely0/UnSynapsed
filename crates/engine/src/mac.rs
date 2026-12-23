@@ -239,6 +239,22 @@ pub fn open_interface(
     Ok(Box::new(open_device(pid, interface, fallback)?))
 }
 
+// IOKit/IOReturn.h. An IOHID open can fail for reasons unrelated to
+// permission. Keep the actual IOReturn for people reporting other failures.
+fn check_open(status: i32) -> Result<()> {
+    let code = status as u32;
+    let message = match code {
+        0 => return Ok(()),
+        0xe000_02c1 | 0xe000_02e2 => {
+            "macOS denied device access. Run without sudo, check Input Monitoring and reopen the app."
+        }
+        0xe000_02c5 | 0xe000_02d5 => "Device is busy. Close other device controllers and retry.",
+        0xe000_02c0 | 0xe000_02d7 | 0xe000_02ed => "Device unavailable. Reconnect it and refresh.",
+        _ => "Cannot open HID device",
+    };
+    bail!("{message}: IOHID 0x{code:08X}")
+}
+
 fn open_device(pid: u16, interface: i32, fallback: Option<(u16, u16)>) -> Result<Device> {
     let mut choices: Vec<_> = devices()?
         .into_iter()
@@ -269,10 +285,7 @@ fn open_device(pid: u16, interface: i32, fallback: Option<(u16, u16)>) -> Result
         )
     }
     let d = choices.remove(0);
-    ensure!(
-        unsafe { IOHIDDeviceOpen(d.0, 0) } == 0,
-        "Cannot open IOHID device. Check Input Monitoring"
-    );
+    check_open(unsafe { IOHIDDeviceOpen(d.0, 0) })?;
     Ok(Device(d, 0))
 }
 impl Transport for Device {
@@ -904,6 +917,25 @@ impl Drop for Hanbo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hid_open_retains_the_status_and_only_suggests_permissions_on_access_errors() {
+        check_open(0).unwrap();
+        for (status, hint) in [
+            (0xe000_02c1u32, "Input Monitoring"),
+            (0xe000_02e2, "Input Monitoring"),
+            (0xe000_02c5, "busy"),
+            (0xe000_02d7, "Reconnect"),
+            (0xe000_02bc, "Cannot open HID"),
+        ] {
+            let message = check_open(status as i32).unwrap_err().to_string();
+            assert!(message.contains(hint) && message.contains(&format!("0x{status:08X}")));
+            assert_eq!(
+                message.contains("Input Monitoring"),
+                hint == "Input Monitoring"
+            );
+        }
+    }
 
     #[test]
     fn hanbo_only_accepts_the_pending_unnumbered_reply() {

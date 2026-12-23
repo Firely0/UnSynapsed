@@ -51,7 +51,7 @@ impl Editor {
                 Ok(Ok(action)) => self.item.events[0] = Some(action),
                 Ok(Err(e)) => self.error = e,
                 Err(mpsc::TryRecvError::Empty) => {
-                    ui.label("Checking application…");
+                    ui.label(tr("Checking application…"));
                     ui.ctx().request_repaint_after(Duration::from_millis(60));
                     return;
                 }
@@ -72,7 +72,7 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         if games.is_empty() {
-            caption(ui, "Add an application file in Linked Games first.");
+            caption(ui, tr("Add an application file in Linked Games first."));
             return;
         }
         let current = self.item.events[0].as_ref().and_then(|a| {
@@ -84,7 +84,7 @@ impl Editor {
         });
         let mut target = None;
         ComboBox::from_id_salt("stand-game")
-            .selected_text(current.as_deref().unwrap_or("Launch a Game"))
+            .selected_text(current.as_deref().unwrap_or(tr("Launch a Game")))
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for (id, title, file) in games {
@@ -125,27 +125,27 @@ impl Editor {
             let size = ui.ctx().content_rect().size();
             ui.set_width((size.x - 76.).clamp(360., 820.));
             if self.remove {
-                heading(ui, "Delete Action");
-                ui.label(format!(
-                    "Remove {} from this profile?",
+                heading(ui, tr("Delete Action"));
+                ui.label(trf!(
+                    "Remove {0} from this profile?",
                     self.item.kind.title()
                 ));
                 ui.horizontal(|ui| {
-                    close = command(ui, "CANCEL").clicked();
-                    save = primary(ui, "DELETE", true);
+                    close = command(ui, tr("CANCEL")).clicked();
+                    save = primary(ui, tr("DELETE"), true);
                 });
                 return;
             }
             heading(
                 ui,
                 if self.old.is_some() {
-                    "Edit Automation"
+                    tr("Edit Automation")
                 } else {
-                    "Add Automation"
+                    tr("Add Automation")
                 },
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label("ACTION");
+                ui.label(tr("ACTION"));
                 let mut next = self.item.kind;
                 ComboBox::from_id_salt("stand-actions")
                     .width(256.)
@@ -183,18 +183,18 @@ impl Editor {
                     }
                 });
             if !self.error.is_empty() {
-                ui.colored_label(Color32::LIGHT_RED, &self.error);
+                ui.colored_label(Color32::LIGHT_RED, notice(&self.error));
             }
             ui.separator();
             caption(
                 ui,
-                "Enabled actions run locally while UnSynapsed is open, including in the tray.",
+                tr("Enabled actions run locally while UnSynapsed is open, including in the tray."),
             );
             ui.horizontal(|ui| {
-                close = command(ui, "CANCEL").clicked();
+                close = command(ui, tr("CANCEL")).clicked();
                 let valid =
                     self.checking.is_none() && self.saved().is_some_and(|x| app.stand_ready(&x));
-                save = primary(ui, "SAVE", valid);
+                save = primary(ui, tr("SAVE"), valid);
             });
         });
         if save {
@@ -221,7 +221,7 @@ impl Editor {
         let kind = self.item.kind;
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
-            ui.checkbox(&mut self.active[i], SIDES[i]);
+            ui.checkbox(&mut self.active[i], tr(SIDES[i]));
             ui.add_space(6.);
             ui.add_enabled_ui(self.active[i], |ui| {
                 if kind == Kind::Game && i == 0 {
@@ -233,11 +233,11 @@ impl Editor {
                     Kind::Chroma => chroma(app, ui, v),
                     Kind::Game => {
                         *v = Some(Action::Pause);
-                        ui.label("Pause game (Esc key command)");
-                        caption(ui, "Only while the selected game is in front.");
+                        ui.label(tr("Pause game (Esc key command)"));
+                        caption(ui, tr("Only while the selected game is in front."));
                     }
                     Kind::Macro => {
-                        ui.label("Play once");
+                        ui.label(tr("Play once"));
                         let items = app
                             .library
                             .macros
@@ -251,8 +251,8 @@ impl Editor {
                             ui,
                             v,
                             items,
-                            "Select a macro",
-                            "Add a desktop-compatible macro first.",
+                            tr("Select a macro"),
+                            tr("Add a desktop-compatible macro first."),
                         );
                     }
                     Kind::Shortcut => {
@@ -275,8 +275,8 @@ impl Editor {
                             ui,
                             v,
                             items,
-                            "Select a global shortcut",
-                            "Enable a single-press global shortcut first.",
+                            tr("Select a global shortcut"),
+                            tr("Enable a single-press global shortcut first."),
                         );
                     }
                     Kind::Mic | Kind::Playback => audio(
@@ -305,7 +305,7 @@ fn pick(
             || {
                 v.as_ref().map_or_else(
                     || prompt.into(),
-                    |a| format!("{} · Check selection", a.title()),
+                    |a| trf!("{0} · Check selection", a.title()),
                 )
             },
             |(_, t)| t.clone(),
@@ -337,13 +337,13 @@ fn audio(
     }
     let mut choices = vec![];
     if side == 1 {
-        choices.push((Action::Restore, "Restore previous settings".into()));
+        choices.push((Action::Restore, tr("Restore previous settings").into()));
     }
     match service.lists.get(&flow) {
         None => {
-            ui.label("Reading devices…");
+            ui.label(tr("Reading devices…"));
         }
-        Some(Err(e)) => caption(ui, e),
+        Some(Err(e)) => caption(ui, notice(e)),
         Some(Ok(list)) => {
             for o in &list.available {
                 let item = Action::Endpoint(o.key, o.label.clone());
@@ -358,10 +358,13 @@ fn audio(
         ui,
         v,
         choices,
-        "Select a device",
-        "No active audio devices.",
+        tr("Select a device"),
+        tr("No active audio devices."),
     );
-    if ui.add_enabled(!waiting, Button::new("Refresh")).clicked() {
+    if ui
+        .add_enabled(!waiting, Button::new(tr("Refresh")))
+        .clicked()
+    {
         service.start(ui.ctx(), flow, Command::Read);
     }
 }
@@ -383,8 +386,11 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
         Some(Action::Quick { light, .. }) if light.effect == 0 => 2,
         _ => 0,
     };
-    if let Some(next) = option_strip(ui, &["Quick Effects", "Advanced Effects", "Off"], mode)
-        && mode != next
+    if let Some(next) = option_strip(
+        ui,
+        &[tr("Quick Effects"), tr("Advanced Effects"), tr("Off")],
+        mode,
+    ) && mode != next
     {
         *v = Some(match next {
             1 => Action::Scene(String::new()),
@@ -410,30 +416,30 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
                 ui,
                 v,
                 choices,
-                "Chroma Profile",
-                "Save an effect in Studio first.",
+                tr("Chroma Profile"),
+                tr("Save an effect in Studio first."),
             );
         }
         Some(Action::Quick { light: l, sync }) => {
             if l.effect != 0 {
                 ComboBox::from_id_salt("quick")
                     .width(ui.available_width())
-                    .selected_text(effect_name(l.effect))
+                    .selected_text(tr(effect_name(l.effect)))
                     .show_ui(ui, |ui| {
                         for e in [4, 3, 10, 2, 6, 11, 1, 8] {
                             if e != 10 || crate::meter::AVAILABLE {
-                                ui.selectable_value(&mut l.effect, e, effect_name(e));
+                                ui.selectable_value(&mut l.effect, e, tr(effect_name(e)));
                             }
                         }
                     });
                 if l.effect == 2 {
-                    ui.checkbox(&mut l.random, "Random color");
+                    ui.checkbox(&mut l.random, tr("Random color"));
                 } else {
                     l.random = false;
                 }
                 if matches!(l.effect, 1 | 2 | 6 | 11) && !l.random {
                     ui.horizontal(|ui| {
-                        ui.label("Color");
+                        ui.label(tr("Color"));
                         ui.color_edit_button_srgb(&mut l.rgb);
                         if matches!(l.effect, 6 | 11) {
                             ui.color_edit_button_srgb(&mut l.alt);
@@ -441,16 +447,18 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
                     });
                 }
                 if l.effect == 4 {
-                    ui.label("Direction");
-                    if let Some(n) = option_strip(ui, &["Up", "Down"], usize::from(l.reverse)) {
+                    ui.label(tr("Direction"));
+                    if let Some(n) =
+                        option_strip(ui, &[tr("Up"), tr("Down")], usize::from(l.reverse))
+                    {
                         l.reverse = n == 1;
                     }
                 }
                 if matches!(l.effect, 4 | 8 | 11) {
-                    ui.label("Speed");
+                    ui.label(tr("Speed"));
                     if let Some(n) = option_strip(
                         ui,
-                        &["Slow", "Medium", "Fast"],
+                        &[tr("Slow"), tr("Medium"), tr("Fast")],
                         l.speed.saturating_sub(1) as usize,
                     ) {
                         l.speed = n as u8 + 1;
@@ -458,7 +466,7 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
                 }
                 ui.add(Slider::new(&mut l.level, 1..=100).suffix("%"));
             }
-            ui.checkbox(sync, "Apply to other Chroma-enabled devices");
+            ui.checkbox(sync, tr("Apply to other Chroma-enabled devices"));
         }
         _ => {}
     }
@@ -513,27 +521,27 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.set_max_width(1080.);
                 card(ui, |ui| {
-                    heading(ui, "Automations");
-                    ui.label("Customize actions when lifting or placing a headset on the stand.");
+                    heading(ui, tr("Automations"));
+                    ui.label(tr("Customize actions when lifting or placing a headset on the stand."));
                     if self.stand_key().is_some() && rules.0.is_empty() {
                         caption(
                             ui,
-                            "Set up actions on this computer before using this profile.",
+                            tr("Set up actions on this computer before using this profile."),
                         );
                     }
                     let state = &mut self.shortcuts.stand;
                     let mut retry = false;
                     if let Some(w) = &state.watcher {
                         if let Some(e) = &w.error {
-                            ui.colored_label(Color32::LIGHT_RED, e);
-                            retry = command(ui, "Retry").clicked();
+                            ui.colored_label(Color32::LIGHT_RED, notice(e));
+                            retry = command(ui, tr("Retry")).clicked();
                         } else {
                             caption(
                                 ui,
                                 if !w.ready {
-                                    "Connecting to sensor…"
+                                    tr("Connecting to sensor…")
                                 } else if state.message.is_empty() {
-                                    "Listening to headset stand"
+                                    tr("Listening to headset stand")
                                 } else {
                                     &state.message
                                 },
@@ -542,11 +550,11 @@ impl App {
                     } else if !self.hardware.connected.contains(&PID) {
                         caption(
                             ui,
-                            "Actions start when the stand reconnects and UnSynapsed is running.",
+                            tr("Actions start when the stand reconnects and UnSynapsed is running."),
                         );
                     }
                     if let Some(e) = &state.audio.error {
-                        ui.colored_label(Color32::LIGHT_RED, e);
+                        ui.colored_label(Color32::LIGHT_RED, notice(e));
                     }
                     if retry {
                         state.stop();
@@ -568,21 +576,21 @@ impl App {
                                         changed = Some(next);
                                     }
                                 }
-                                if command(ui, "Edit").clicked() {
+                                if command(ui, tr("Edit")).clicked() {
                                     edit = Some(Editor::open(profile.clone(), item.clone(), true))
                                 }
-                                if command(ui, "Delete").clicked() {
+                                if command(ui, tr("Delete")).clicked() {
                                     let mut e = Editor::open(profile.clone(), item.clone(), true);
                                     e.remove = true;
                                     edit = Some(e);
                                 }
                                 if !ready {
-                                    caption(ui, "Review changed or unavailable actions.")
+                                    caption(ui, tr("Review changed or unavailable actions."))
                                 }
                             });
                             ui.columns(2, |cols| {
                                 for (index, col) in cols.iter_mut().enumerate() {
-                                    caption(col, SIDES[index]);
+                                    caption(col, tr(SIDES[index]));
                                     col.add(
                                         Label::new(
                                             item.events[index]
@@ -601,7 +609,7 @@ impl App {
                         .find(|k| !rules.0.iter().any(|i| i.kind == *k))
                     {
                         ui.separator();
-                        if primary(ui, "ADD AUTOMATION", true) {
+                        if primary(ui, tr("ADD AUTOMATION"), true) {
                             edit = Some(Editor::open(profile.clone(), Item::empty(kind), false));
                         }
                     }

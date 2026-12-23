@@ -43,43 +43,49 @@ impl Dialog {
     }
 
     fn choices(&mut self, ui: &mut Ui, app: &App) {
-        overline(ui, "ONBOARD SLOT");
+        overline(ui, tr("ONBOARD SLOT"));
         ui.horizontal_wrapped(|ui| {
             for n in 1..=5 {
-                ui.selectable_value(&mut self.slot, n, format!("Slot {n}"));
+                ui.selectable_value(&mut self.slot, n, trf!("Slot {0}", n));
             }
         });
         if let Some(name) = app.library.onboard.get(&self.slot) {
-            caption(ui, format!("Last saved here by UnSynapsed · {name}"));
+            caption(ui, trf!("Last saved here by UnSynapsed · {0}", name));
         }
         if self.slot == 1 {
             caption(
                 ui,
-                "Slot 1 is the mouse’s default profile. Its onboard name stays “Default”.",
+                tr("Slot 1 is the mouse’s default profile. Its onboard name stays “Default”."),
             );
         }
         if app.online && (1..=5).contains(&app.snap.slot) {
-            caption(ui, format!("Active on the mouse · Slot {}", app.snap.slot));
+            caption(ui, trf!("Active on the mouse · Slot {0}", app.snap.slot));
         }
         caption(
             ui,
-            "Export reads the selected slot and its macros without changing the mouse. Power, calibration, live effects and app rules are outside the slot.",
+            tr(
+                "Export reads the selected slot and its macros without changing the mouse. Power, calibration, live effects and app rules are outside the slot.",
+            ),
         );
         if !app.online {
-            ui.label("Connect and refresh the mouse to read its profiles.");
+            ui.label(tr("Connect and refresh the mouse to read its profiles."));
         }
         ui.separator();
         if self.name.is_empty() {
             caption(
                 ui,
-                "To write a new profile to the mouse, choose … > Device options > Save local profile first.",
+                tr(
+                    "To write a new profile to the mouse, choose … > Device options > Save local profile first.",
+                ),
             );
             return;
         }
-        overline(ui, "LOCAL MOUSE PROFILE");
+        overline(ui, tr("LOCAL MOUSE PROFILE"));
         caption(
             ui,
-            "Save each profile to a different slot. Assign a cycle button in each one so you can switch back.",
+            tr(
+                "Save each profile to a different slot. Assign a cycle button in each one so you can switch back.",
+            ),
         );
         ComboBox::from_id_salt("onboard-source")
             .width(ui.available_width())
@@ -101,17 +107,19 @@ impl Dialog {
         ui.add_space(6.);
         ui.checkbox(
             &mut self.cycle,
-            "Set the rear top and underside buttons to Profile Cycle up",
+            tr("Set the rear top and underside buttons to Profile Cycle up"),
         );
         ui.separator();
         caption(
             ui,
-            "Saves DPI stages, wheel settings, assigned buttons, macros and supported mouse lighting. Slots exclude live effects, power settings, calibration, dock polling and smart switching rules.",
+            tr(
+                "Saves DPI stages, wheel settings, assigned buttons, macros and supported mouse lighting. Slots exclude live effects, power settings, calibration, dock polling and smart switching rules.",
+            ),
         );
         if self.source(&app.library).is_none() {
-            ui.label("Choose a uniquely named mouse profile.");
+            ui.label(tr("Choose a uniquely named mouse profile."));
         } else {
-            caption(ui, "Review reads the mouse without changing it.");
+            caption(ui, tr("Review reads the mouse without changing it."));
         }
     }
 }
@@ -128,59 +136,66 @@ fn preview(ui: &mut Ui, review: &OnboardReview, library: &Library) -> bool {
             .as_ref()
             .zip(review.key.as_ref())
             .is_some_and(|(want, actual)| want.matches(actual));
-    ui.label(format!("“{name}” → Slot {slot}"));
+    ui.label(trf!("“{0}” → Slot {1}", name, slot));
     if let Some([x, y]) = request.profile.stages.get(request.profile.active) {
-        caption(ui, format!("Active sensitivity · {x} × {y} DPI"));
+        caption(ui, trf!("Active sensitivity · {0} × {1} DPI", x, y));
     }
     ui.separator();
     for n in 1..=5 {
-        let label = review.slots.get(&n).map_or("Empty", String::as_str);
-        let active = if n == review.active {
-            "  •  Active"
-        } else {
-            ""
-        };
-        let text = format!("Slot {n}    {label}{active}");
+        let label = review.slots.get(&n).map_or(tr("Empty"), String::as_str);
+        let mut text = trf!("Slot {0}    {1}", n, label);
+        if n == review.active {
+            text.push_str("  •  ");
+            text.push_str(tr("Active"));
+        }
         ui.colored_label(if slot == n { GREEN } else { INK }, text);
     }
     if !allowed {
-        ui.label("A different profile owns this slot. Go back and choose an empty slot or one with the same name.");
+        ui.label(tr("A different profile owns this slot. Go back and choose an empty slot or one with the same name."));
         return false;
     }
     if slot == 1 {
         if let Some(previous) = library.onboard.get(&1) {
             caption(
                 ui,
-                format!("Last saved to Default by UnSynapsed · {previous}"),
+                trf!("Last saved to Default by UnSynapsed · {0}", previous),
             );
         }
-        ui.label("This updates the default profile. Its onboard name stays “Default”.");
+        ui.label(tr(
+            "This updates the default profile. Its onboard name stays “Default”.",
+        ));
     } else if occupant.is_some() {
-        ui.label(format!("This updates the copy of “{name}” in slot {slot}."));
+        ui.label(trf!(
+            "This updates the copy of “{0}” in slot {1}.",
+            name,
+            slot
+        ));
     } else {
-        ui.label(format!("This creates “{name}” in slot {slot}."));
+        ui.label(trf!("This creates “{0}” in slot {1}.", name, slot));
     }
     if review.mode == 3 {
-        ui.label("The mouse will switch from driver mode to standalone mode.");
+        ui.label(tr(
+            "The mouse will switch from driver mode to standalone mode.",
+        ));
     }
     if request.cycle {
-        ui.label("Both the rear top and underside buttons will cycle up in this slot and in the local profile.");
+        ui.label(tr("Both the rear top and underside buttons will cycle up in this slot and in the local profile."));
     }
     if review.slots.len() == 1 && occupant.is_some() {
-        caption(ui, "Save a second slot before using Profile Cycle.");
+        caption(ui, tr("Save a second slot before using Profile Cycle."));
     }
     ui.separator();
     if review.missing.is_empty() {
-        ui.label("No new macro uploads needed.");
+        ui.label(tr("No new macro uploads needed."));
     } else {
-        overline(ui, "NEW ONBOARD MACROS");
+        overline(ui, tr("NEW ONBOARD MACROS"));
         for item in &review.missing {
             ui.label(format!("• {}", item.sequence.name));
             if !item.keep.is_empty() {
                 caption(
                     ui,
-                    format!(
-                        "Save as a new version. Keep earlier macro IDs {} for other assignments.",
+                    trf!(
+                        "Save as a new version. Keep earlier macro IDs {0} for other assignments.",
                         item.keep
                             .iter()
                             .map(u16::to_string)
@@ -190,11 +205,11 @@ fn preview(ui: &mut Ui, review: &OnboardReview, library: &Library) -> bool {
                 );
             }
         }
-        caption(ui, "Existing macros will be kept.");
+        caption(ui, tr("Existing macros will be kept."));
     }
     caption(
         ui,
-        "Keep the mouse connected. An interrupted transfer may leave partial changes.",
+        tr("Keep the mouse connected. An interrupted transfer may leave partial changes."),
     );
     true
 }
@@ -317,7 +332,7 @@ impl App {
         let mut export = false;
         let dialog = Modal::new(Id::new("onboard-profiles")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 488.));
-            heading(ui, "Onboard profiles");
+            heading(ui, tr("Onboard profiles"));
             let mut allowed = false;
             ScrollArea::vertical()
                 .id_salt(("onboard-step", std::mem::discriminant(&d.step)))
@@ -326,23 +341,23 @@ impl App {
                     Step::Choose => {
                         d.choices(ui, self);
                         if self.hardware.lighting_disabled {
-                            caption(ui, "Saving a mouse profile includes lighting. Enable Manage device lighting in Settings to save it.");
+                            caption(ui, tr("Saving a mouse profile includes lighting. Enable Manage device lighting in Settings to save it."));
                         }
                         allowed = !self.hardware.lighting_disabled && d.source(&self.library).is_some();
                     }
                     Step::Reading | Step::Exporting => {
                         ui.spinner();
-                        ui.label("Checking slots and macros on the mouse…");
+                        ui.label(tr("Checking slots and macros on the mouse…"));
                     }
                     Step::Review(review) => allowed = preview(ui, review, &self.library),
                 });
             ui.add_space(10.);
             ui.horizontal_wrapped(|ui| {
-                close = command(ui, "Cancel").clicked();
+                close = command(ui, tr("Cancel")).clicked();
                 let label = match &d.step {
                     Step::Reading | Step::Exporting => return,
                     Step::Choose => {
-                        let text = format!("Export slot {}…", d.slot);
+                        let text = trf!("Export slot {0}…", d.slot);
                         if d.name.is_empty() {
                             export = primary(ui, &text, self.ready());
                             return;
@@ -355,15 +370,15 @@ impl App {
                                 && self.library.onboard.get(&d.slot) == Some(&p.name)
                         }) && self.mouse_selection(i).is_some()
                             && self.ready()
-                            && command(ui, format!("Switch to slot {}", d.slot)).clicked()
+                            && command(ui, trf!("Switch to slot {0}", d.slot)).clicked()
                         {
                             activate = Some(i);
                         }
-                        "Review"
+                        tr("Review")
                     }
                     Step::Review(_) => {
-                        back = command(ui, "Back").clicked();
-                        "Save to mouse"
+                        back = command(ui, tr("Back")).clicked();
+                        tr("Save to mouse")
                     }
                 };
                 proceed = primary(ui, label, allowed && self.ready());

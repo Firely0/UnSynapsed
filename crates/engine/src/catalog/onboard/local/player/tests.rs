@@ -3,7 +3,7 @@ use crate::{
     bindings::Binding,
     catalog::onboard::{
         inputs::Route,
-        local::{Trigger, compile},
+        local::{Caption, Trigger, compile},
     },
 };
 use Key::{Keyboard, Media, Mouse};
@@ -171,7 +171,8 @@ fn desktop_button6_and_a_playing_macro_release_independently() -> Result<()> {
 fn disabling_is_silent_and_needs_no_virtual_output() -> Result<()> {
     let program = compile(Route::Special, &assignment(ActionKind::Disabled, 0), &[])?;
     let rules = [Rule {
-        label: String::new(),
+        input: "",
+        caption: Caption::Default(None),
         trigger: Trigger::Special(0x20),
         program,
     }];
@@ -451,6 +452,181 @@ fn sequence_advances_on_distinct_presses_and_wraps() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn held_chord_repairs_only_explicit_single_chords_and_keeps_release_order() -> Result<()> {
+    use MacroPart::{Hold, Press, Release};
+    use Step::*;
+    let draft = sequence(vec![MouseEdge(1, true), Delay(22), MouseEdge(2, true)]);
+    assert!(desktop::revision("test", std::slice::from_ref(&draft)).is_err());
+    let held = desktop::held_chord(&draft).unwrap();
+    assert_eq!(
+        held.steps,
+        [
+            Part(Press),
+            Buttons(1),
+            Delay(22),
+            Buttons(3),
+            Part(Hold),
+            Part(Release),
+            Buttons(1),
+            Buttons(0)
+        ]
+    );
+    assert!(held.encode().is_err());
+    desktop::revision("test", std::slice::from_ref(&held))?;
+    let once = assignment(ActionKind::MacroRepeat, 0);
+    assert!(compile(Route::Volume(true), &once, std::slice::from_ref(&held)).is_err());
+    compile(Route::Special, &once, std::slice::from_ref(&held))?;
+    assert!(desktop::held_chord(&held).is_none());
+    let recorded = sequence(vec![Down(225), Buttons(3), Up(225), Buttons(0)]);
+    assert_eq!(
+        desktop::held_chord(&recorded).unwrap().steps,
+        [
+            Part(Press),
+            Down(225),
+            Buttons(3),
+            Part(Hold),
+            Part(Release),
+            Up(225),
+            Buttons(0)
+        ]
+    );
+    for events in [
+        vec![Buttons(1), Buttons(0), Buttons(2), Buttons(0)],
+        vec![Buttons(1), Buttons(2)],
+        vec![Buttons(3), Buttons(2)],
+        vec![MouseEdge(1, false)],
+        vec![MouseEdge(3, true)],
+        vec![MouseEdge(1, true), MouseEdge(1, true)],
+        vec![Buttons(32)],
+        vec![Down(0)],
+        vec![Down(4), Up(5)],
+        vec![Down(4), Down(4)],
+        vec![Down(4), Down(5), Up(4)],
+        vec![Down(4), Text("typing".into())],
+        vec![Down(4), LoopStart(2), Down(5), LoopEnd],
+        vec![Down(4), Delay(60_001), Down(5)],
+        vec![Down(4), Delay(60_000), Delay(60_000), Down(5)],
+    ] {
+        let draft = sequence(events);
+        assert!(desktop::held_chord(&draft).is_none(), "{:?}", draft.steps);
+    }
+    assert!(desktop::held_chord(&sequence(vec![Down(4), Delay(60_000), Down(5)])).is_some());
+    Ok(())
+}
+
+#[test]
+fn held_chord_releases_successful_presses_on_early_release_or_cancel() -> Result<()> {
+    use Step::*;
+    let draft = sequence(vec![
+        Down(225),
+        MouseEdge(1, true),
+        Delay(100),
+        MouseEdge(2, true),
+    ]);
+    let held = desktop::held_chord(&draft).unwrap();
+    let program = Program::compile(&assignment(ActionKind::MacroRepeat, 0), &[held])?;
+    for early in [true, false] {
+        for cancel in [true, false] {
+            let trace = Trace::default();
+            let mut player = Player::new(&trace, 1);
+            let now = Instant::now();
+            player.event(0, &program, true)?;
+            player.tick(0, &program, now)?;
+            let mut expected = vec![(Keyboard(225), true), (Mouse(1), true)];
+            assert_eq!(*trace.0.borrow(), expected);
+            if !early {
+                player.tick(0, &program, now + Duration::from_secs(1))?;
+                expected.push((Mouse(2), true));
+                assert_eq!(*trace.0.borrow(), expected);
+                expected.push((Mouse(2), false));
+            }
+            expected.extend([(Mouse(1), false), (Keyboard(225), false)]);
+            if !cancel {
+                player.event(0, &program, false)?;
+                player.tick(0, &program, now)?;
+                assert_eq!(*trace.0.borrow(), expected);
+                player.tick(0, &program, now + Duration::from_secs(2))?;
+                assert!(player.voices[0].held.is_empty());
+            }
+            drop(player);
+            assert_eq!(*trace.0.borrow(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn quick_chord_tap_skips_the_trailing_wait_and_keeps_release_order() -> Result<()> {
+    use Step::*;
+    let now = Instant::now();
+    for tick_before_release in [true, false] {
+        for wait in [Delay(2_000), RandomDelay(1_000, 3_000)] {
+            let mut held = desktop::held_chord(&sequence(vec![
+                Down(4),
+                Buttons(1),
+                Delay(1),
+                Up(4),
+                Buttons(0),
+            ]))
+            .unwrap();
+            held.steps[3] = wait;
+            let program = Program::compile(&assignment(ActionKind::MacroRepeat, 0), &[held])?;
+            let trace = Trace::default();
+            let mut player = Player::new(&trace, 1);
+            player.event(0, &program, true)?;
+            if tick_before_release {
+                player.tick(0, &program, now)?;
+            }
+            player.event(0, &program, false)?;
+            player.tick(0, &program, now)?;
+            assert_eq!(
+                *trace.0.borrow(),
+                [
+                    (Keyboard(4), true),
+                    (Mouse(1), true),
+                    (Keyboard(4), false),
+                    (Mouse(1), false)
+                ]
+            );
+            assert!(!player.voices[0].running && player.voices[0].held.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_chord_does_not_start_delayed_keys_after_a_short_tap() -> Result<()> {
+    use Step::*;
+    let now = Instant::now();
+    for delay in [Delay(0), Delay(50), RandomDelay(50, 80)] {
+        let mut held = desktop::held_chord(&sequence(vec![Down(4), Delay(50), Down(5)])).unwrap();
+        held.steps[2] = delay.clone();
+        let program = Program::compile(&assignment(ActionKind::MacroRepeat, 0), &[held])?;
+        let trace = Trace::default();
+        let mut player = Player::new(&trace, 1);
+        player.event(0, &program, true)?;
+        player.event(0, &program, false)?;
+        player.tick(0, &program, now)?;
+        player.tick(0, &program, now + Duration::from_secs(1))?;
+        if delay == Delay(0) {
+            assert_eq!(
+                *trace.0.borrow(),
+                [
+                    (Keyboard(4), true),
+                    (Keyboard(5), true),
+                    (Keyboard(5), false),
+                    (Keyboard(4), false)
+                ]
+            );
+        } else {
+            assert!(trace.0.borrow().is_empty());
+        }
+        assert!(player.voices[0].held.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn phase_release_interrupts_a_wait_and_releases_only_hold_inputs() -> Result<()> {
     use MacroPart::{Hold, Press, Release};

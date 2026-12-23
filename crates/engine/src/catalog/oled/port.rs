@@ -46,22 +46,57 @@ impl Screen {
         } else {
             Device::open_oled(pid, interface)?
         };
-        let mut old = [0u8; 65];
-        ensure!(
-            storage.read_timeout(&mut old, 0)? == 0,
-            "Display is busy. Close other device controllers and retry."
-        );
+        drain_display(pid == RECEIVER, |old| {
+            let n = storage.read_timeout(old, 0)?;
+            Ok(n)
+        })?;
         Ok(Self { keyboard, storage })
     }
     fn receive(&self, limit: Duration) -> Result<[u8; 64]> {
-        let mut result = [0u8; 65];
-        let size = self
-            .storage
-            .read_timeout(&mut result, limit.as_millis().min(10_000) as i32)?;
-        ensure!(size == 64, "Expected a 64-byte display reply (got {size})");
-        Ok(result[..64].try_into()?)
+        read_display(self.keyboard.is_none(), limit, |buf, ms| {
+            let n = self.storage.read_timeout(buf, ms)?;
+            Ok(n)
+        })
     }
 }
+// Ignore only the hub's periodic radio notification. Queued replies to
+// another controller still make the port busy, even on the hub.
+fn drain_display(receiver: bool, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
+    let mut old = [0u8; 65];
+    for _ in 0..8 {
+        let size = read(&mut old)?;
+        if size == 0 {
+            return Ok(());
+        }
+        if !receiver || size != 64 || !crate::catalog::audio::dock_status(&old[..64]) {
+            break;
+        }
+    }
+    bail!("Display is busy. Close other device controllers and retry.")
+}
+
+fn read_display(
+    receiver: bool,
+    limit: Duration,
+    mut read: impl FnMut(&mut [u8], i32) -> Result<usize>,
+) -> Result<[u8; 64]> {
+    let end = Instant::now() + limit;
+    for _ in 0..8 {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut result = [0u8; 65];
+        let size = read(&mut result, left.as_millis().clamp(1, 10_000) as i32)?;
+        ensure!(size == 64, "Expected a 64-byte display reply (got {size})");
+        let reply: [u8; 64] = result[..64].try_into()?;
+        if !receiver || !crate::catalog::audio::dock_status(&reply) {
+            return Ok(reply);
+        }
+    }
+    bail!("Display is still busy")
+}
+
 fn receiver_request(op: u8, args: &[u8]) -> Result<[u8; 64]> {
     ensure!(
         args.len() <= 19 || op == 9 && args.len() == 40,
@@ -170,6 +205,49 @@ impl Port for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_hubs_known_status_event_can_be_skipped() -> Result<()> {
+        let mut status = [0; 64];
+        status[0] = 2;
+        status[8..13].copy_from_slice(&[128, 128, 32, 2, 2]);
+        let mut reply = status;
+        reply[11] = 1;
+        for (hub, frame, ok) in [
+            (true, status, true),
+            (false, status, false),
+            (true, reply, false),
+        ] {
+            let mut queued = Some(frame);
+            assert_eq!(
+                drain_display(hub, |buf| {
+                    if let Some(f) = queued.take() {
+                        buf[..64].copy_from_slice(&f);
+                        Ok(64)
+                    } else {
+                        Ok(0)
+                    }
+                })
+                .is_ok(),
+                ok
+            );
+        }
+        let mut queued = [status, reply].into_iter();
+        let result = read_display(true, Duration::from_millis(750), |buf, ms| {
+            assert!((1..=750).contains(&ms));
+            buf[..64].copy_from_slice(&queued.next().unwrap());
+            Ok(64)
+        })?;
+        assert_eq!(result, reply);
+        assert!(
+            drain_display(true, |buf| {
+                buf[..64].copy_from_slice(&status);
+                Ok(64)
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn reports_from_other_endpoints_do_not_confirm_display_changes() -> Result<()> {
         let request = receiver_request(143, &[9, 2])?;

@@ -5,7 +5,7 @@ type Maps = BTreeMap<u8, String>;
 
 pub(in crate::ui) fn editor(ui: &mut Ui, action: &mut MapAction, names: &Maps, hold: bool) {
     for step in MapAction::STEPS {
-        ui.radio_value(action, step, step.label());
+        ui.radio_value(action, step, notice(step.label()));
     }
     let target = match *action {
         MapAction::Select(id) | MapAction::Hold(id) => Some(id),
@@ -14,7 +14,7 @@ pub(in crate::ui) fn editor(ui: &mut Ui, action: &mut MapAction, names: &Maps, h
     if ui
         .add_enabled(
             !names.is_empty(),
-            eframe::egui::RadioButton::new(target.is_some(), "Specific keymap"),
+            eframe::egui::RadioButton::new(target.is_some(), tr("Specific keymap")),
         )
         .clicked()
         && target.is_none()
@@ -26,7 +26,7 @@ pub(in crate::ui) fn editor(ui: &mut Ui, action: &mut MapAction, names: &Maps, h
         let mut temporary = matches!(action, MapAction::Hold(_));
         let label = |id: &u8| {
             names.get(id).map_or_else(
-                || format!("Keymap {id} · Missing"),
+                || trf!("Keymap {0} · Missing", id),
                 |s| format!("{id} · {s}"),
             )
         };
@@ -39,7 +39,7 @@ pub(in crate::ui) fn editor(ui: &mut Ui, action: &mut MapAction, names: &Maps, h
                 }
             });
         if hold {
-            ui.checkbox(&mut temporary, "Switch back on release");
+            ui.checkbox(&mut temporary, tr("Switch back on release"));
         }
         *action = if temporary && hold {
             MapAction::Hold(id)
@@ -68,7 +68,7 @@ impl Picker {
         let Some(profiles) =
             profiles.filter(|p| p.keymaps.keys().any(|id| p.stored_slots.contains_key(id)))
         else {
-            caption(ui, "Save a keypad map in Onboard profiles first.");
+            caption(ui, tr("Save a keypad map in Onboard profiles first."));
             return None;
         };
         let keys = profiles
@@ -93,7 +93,7 @@ impl Picker {
             .iter()
             .position(|(s, _)| Some(s.id) == self.slot)
             .unwrap_or(0);
-        let title = |i: usize| format!("Slot {} · {}", keys[i].0.id, keys[i].0.label);
+        let title = |i: usize| trf!("Slot {0} · {1}", keys[i].0.id, keys[i].0.label);
         if keys.len() > 1 {
             ComboBox::from_id_salt("map-profile")
                 .width(ui.available_width())
@@ -118,13 +118,13 @@ impl Picker {
         ui.separator();
         caption(
             ui,
-            "UnSynapsed switches maps in the active standalone profile.",
+            tr("UnSynapsed switches maps in the active standalone profile."),
         );
         let valid = match action {
             MapAction::Select(id) | MapAction::Hold(id) => names.contains_key(&id),
             _ => true,
         };
-        primary(ui, "Use keymap", valid).then(|| Destination::Keymap {
+        primary(ui, tr("Use keymap"), valid).then(|| Destination::Keymap {
             pid,
             slot: slot.clone(),
             action,

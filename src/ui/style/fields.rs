@@ -1,6 +1,7 @@
 //! Shared device-card controls. Keep keyboard access, click-to-type, and
 //! pointer dragging on the same scale, including stepped and negative ranges.
 use super::*;
+use crate::i18n::trf;
 
 fn option(ui: &mut Ui, value: &mut bool, label: &str, switch: bool) -> Response {
     let w = if switch { 32. } else { 20. };
@@ -111,35 +112,33 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
 
 /// Five discrete wheel steps, with keyboard and pointer access.
 pub(in crate::ui) fn wheel_amount(ui: &mut Ui, level: &mut u8) -> bool {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.), 42.), Sense::hover());
-    let mut fraction = ((*level).clamp(1, 5) as f32 - 1.) / 4.;
-    let active = ui.is_enabled();
-    let changed = rail(
+    labeled_level(
         ui,
-        Rect::from_min_size(r.min, vec2(r.width(), 20.)),
         "wheel-force",
-        &mut fraction,
-        4.,
-        active,
-    );
-    for (x, align, label) in [
-        (r.left(), Align2::LEFT_CENTER, "LOW"),
-        (r.center().x, Align2::CENTER_CENTER, "MEDIUM"),
-        (r.right(), Align2::RIGHT_CENTER, "HIGH"),
-    ] {
-        text(
-            ui,
-            pos2(x, r.top() + 31.),
-            align,
-            label,
-            12.,
-            if active { INK } else { EDGE },
-        );
-    }
-    if changed {
-        *level = (fraction * 4.).round() as u8 + 1;
-    }
-    changed
+        level,
+        5,
+        [tr("LOW"), tr("MEDIUM"), tr("HIGH")],
+    )
+}
+
+pub(in crate::ui) fn labeled_level(
+    ui: &mut Ui,
+    name: &str,
+    level: &mut u8,
+    max: u8,
+    labels: [&str; 3],
+) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.), 70.), Sense::hover());
+    // The end labels must clear the middle caption in every language.
+    // When the words cannot fit, the rail still shows its numeric endpoints.
+    let [lo, mid, hi] = labels.map(|label| {
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::proportional(12.), INK)
+            .size()
+            .x
+    });
+    let labels = (r.width() >= 2. * lo.max(hi) + mid + 12.).then_some(labels);
+    placed_labels(ui, r, name, level, 1..=max, 1, ("", labels), true)
 }
 
 #[expect(
@@ -210,7 +209,11 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
                 ui,
                 pos2(x, r.top() + 57.),
                 a,
-                format!("{n}{unit}"),
+                if unit == " min" {
+                    trf!("{0} min", n)
+                } else {
+                    format!("{n}{unit}")
+                },
                 14.,
                 ink,
             );

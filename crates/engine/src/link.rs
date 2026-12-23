@@ -19,6 +19,14 @@ pub trait Transport {
         None
     }
     fn send(&mut self, data: &[u8; 90]) -> Result<()>;
+    /// Forward an observed transfer. A receiver must first validate the
+    /// child and its limits before reporting a possible hardware write.
+    fn send_observed(&mut self, data: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        if data[7] < 128 {
+            written.set(true);
+        }
+        self.send(data)
+    }
     fn recv(&mut self) -> Result<[u8; 90]>;
 }
 pub struct ReadOnly(pub Box<dyn Transport>);
@@ -37,6 +45,9 @@ impl Transport for ReadOnly {
     fn send(&mut self, data: &[u8; 90]) -> Result<()> {
         ensure!(data[7] & 0x80 != 0, "Diagnostic refused a write");
         self.0.send(data)
+    }
+    fn send_observed(&mut self, data: &[u8; 90], _: &std::cell::Cell<bool>) -> Result<()> {
+        self.send(data)
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.0.recv()
@@ -105,7 +116,15 @@ pub fn open_interface(
     });
     #[cfg(not(target_os = "linux"))]
     let mut found = found;
-    let d = found.next().with_context(|| {
+    let first = found.next();
+    #[cfg(target_os = "linux")]
+    if first.is_none()
+        && fallback.is_none()
+        && let Some(control) = crate::catalog::units::feature::open(pid, interface)?
+    {
+        return Ok(control);
+    }
+    let d = first.with_context(|| {
         format!("No matching USB control interface {interface} on 1532:{pid:04X}. Check --inventory after reconnecting the device.")
     })?;
     ensure!(
@@ -144,6 +163,17 @@ pub struct Link {
     pub pid: u16,
     pub io: Box<dyn Transport>,
 }
+
+/// A matching negative reply to the first page of the factory slot's
+/// name. Callers must distinguish it from a timeout or a truncated read.
+#[derive(Debug)]
+pub(crate) struct DefaultNameRejected;
+impl std::fmt::Display for DefaultNameRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("05/88 device status 3")
+    }
+}
+impl std::error::Error for DefaultNameRejected {}
 impl Link {
     pub fn connect(pid: u16) -> Result<Self> {
         let r = ROUTES
@@ -354,6 +384,16 @@ impl Link {
                             {
                                 reply.len() >= 12
                             }
+                            // The pad can answer either selector with its shared
+                            // setting. Only a software-owned reply can attest a
+                            // separate manual target (checked by vent::pad_read).
+                            (13, 0x90)
+                                if self.pid == crate::catalog::vent::PAD
+                                    && len == 3
+                                    && args == [1] =>
+                            {
+                                matches!(reply, [0..=1, _, _] | [0..=1, 3..=6])
+                            }
                             (15, 0x82) => reply.get(1) == args.get(1),
                             _ => reply.starts_with(args),
                         };
@@ -361,6 +401,13 @@ impl Link {
                             break;
                         }
                         return Ok(reply.to_vec());
+                    }
+                    3 if (class, op) == (5, 0x88) && args == [1, 0, 0] => {
+                        let data = &b[8..8 + usize::from(b[5])];
+                        if data.starts_with(args) || data.iter().all(|v| *v == 0) {
+                            return Err(DefaultNameRejected.into());
+                        }
+                        bail!("05/88 device status 3")
                     }
                     5 => bail!("{class:02X}/{op:02X} unsupported"),
                     s => bail!("{class:02X}/{op:02X} device status {s}"),

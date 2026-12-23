@@ -22,7 +22,7 @@ pub enum Owner {
     Windows,
 }
 
-fn address(pid: u16) -> Option<u8> {
+pub(super) fn address(pid: u16) -> Option<u8> {
     let p = PRODUCTS.get(&pid)?;
     if !matches!(p.variant, "Main" | "Receiver")
         || p.dedicated()

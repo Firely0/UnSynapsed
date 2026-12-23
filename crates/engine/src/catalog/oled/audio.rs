@@ -120,11 +120,11 @@ impl Program {
     pub fn confirmation(&self) -> String {
         let mut text = "Show Audio Meter on this display?".to_owned();
         if self.media.is_some() {
-            text.push_str(" Until stopped, UnSynapsed will replace the shared track image in flash when the song changes. The last title and artist may remain visible after you exit.");
+            text.push_str("\nUntil stopped, UnSynapsed will replace the shared track image in flash when the song changes. The last title and artist may remain visible after you exit.");
         }
         if self.uses_meter() {
             text.push_str(
-                " The visualizer follows the default playback device while UnSynapsed is running.",
+                "\nThe visualizer follows the default playback device while UnSynapsed is running.",
             );
         }
         text

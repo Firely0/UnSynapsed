@@ -8,7 +8,7 @@ use crate::{
         assignments::{Sources, check_source, linkable, supported},
         pointer,
     },
-    product::{Assignment, defaults, function_row::Row as FunctionRow},
+    product::{Assignment, AssignmentLabel, defaults, function_row::Row as FunctionRow},
 };
 use anyhow::Context;
 
@@ -24,7 +24,7 @@ pub(super) struct Table {
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_macros: Option<(u16, u8)>,
     routing: BTreeMap<u8, [Option<Output>; 2]>,
-    labels: Vec<String>,
+    labels: Vec<AssignmentLabel>,
     skipped: Vec<String>,
     // Presentation only. Keep the bytes of previously reviewed links intact.
     #[serde(skip)]
@@ -39,7 +39,8 @@ impl Table {
         a: &Assignment,
         library: &[Sequence],
     ) -> Result<()> {
-        check_source(pointer::Button::pulse(key), a.binding.kind)?;
+        let pulse = pointer::Button::pulse(key);
+        check_source(pulse, a.binding.kind)?;
         let layer = usize::from(shift);
         ensure!(
             self.routing.get(&key).is_none_or(|r| r[layer].is_none()),
@@ -49,15 +50,19 @@ impl Table {
             ensure!(!shift, "Use Standard for the Hypershift key");
             Output::Shift
         } else {
-            Output::Program(self.actions.insert(a, library)?)
+            Output::Program(self.actions.insert(a, library, pulse)?)
         };
         self.routing.entry(key).or_default()[layer] = Some(out);
-        self.labels.push(format!(
-            "{}{}   →   {}",
-            if shift { "Hypershift + " } else { "" },
-            label,
-            a.label()
-        ));
+        self.labels.push(AssignmentLabel {
+            text: format!(
+                "{}{}   →   {}",
+                if shift { "Hypershift + " } else { "" },
+                label,
+                a.label()
+            ),
+            literal: a.name.is_some()
+                || matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::TurboKey),
+        });
         Ok(())
     }
     pub(super) fn sources(&self) -> impl Iterator<Item = &u8> {
@@ -222,10 +227,12 @@ impl Config {
                 }
             }
             table.routing.retain(|_, r| r[0].is_some());
-            table.labels.retain(|s| !s.starts_with("Hypershift + "));
+            table
+                .labels
+                .retain(|s| !s.text.starts_with("Hypershift + "));
         }
         if let Some(buttons) = &config.live_buttons {
-            table.labels.extend(buttons.labels());
+            table.labels.extend(buttons.review_labels());
         }
         // Record ownership before combining profiles. A mouse emitting an
         // F-key must never cause a keyboard mode change.
@@ -300,7 +307,7 @@ impl Config {
             "These rules apply to every keyboard while the program is focused."
         }
     }
-    pub fn assigned(&self) -> &[String] {
+    pub fn assigned(&self) -> &[AssignmentLabel] {
         &self.assignments.labels
     }
     pub fn skipped(&self) -> &[String] {
@@ -838,7 +845,12 @@ mod tests {
         assert!(cfg.uses(4));
         assert!(!cfg.uses(5) && !cfg.uses(7));
         assert_ne!(cfg, Config::reviewed(p, Some(&set), &[seq(7)])?);
-        assert!(cfg.assigned()[0].ends_with("Custom"));
+        let entry = &cfg.assigned()[0];
+        assert!(entry.literal && entry.text.ends_with("Custom"));
+        assert_eq!(
+            serde_json::to_vec(cfg.assigned())?,
+            serde_json::to_vec(&[&entry.text])?
+        );
         Ok(())
     }
     #[test]
@@ -871,13 +883,13 @@ mod tests {
             second
                 .assigned()
                 .iter()
-                .any(|label| label.starts_with("Hypershift + F2"))
+                .any(|label| label.text.starts_with("Hypershift + F2"))
         );
         assert!(
             second
                 .assigned()
                 .iter()
-                .any(|label| label.starts_with("F2"))
+                .any(|label| label.text.starts_with("F2"))
         );
         Ok(())
     }
@@ -898,6 +910,15 @@ mod wheels {
             name: None,
         };
         let p = &PRODUCTS[&0x50];
+        let held = crate::catalog::onboard::local::desktop::held_chord(&Sequence {
+            name: "Hold".into(),
+            steps: vec![crate::bindings::Step::Buttons(3)],
+        })
+        .unwrap();
+        let macro_action = Assignment {
+            binding: Binding::new(ActionKind::MacroRepeat),
+            name: Some(held.name.clone()),
+        };
         for (id, valid) in [
             ("RightClick", true),
             ("ScrollButton", true),
@@ -906,7 +927,18 @@ mod wheels {
         ] {
             let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
             assert_eq!(validate(p, b, &a, &[]).is_ok(), valid);
+            assert_eq!(
+                validate(p, b, &macro_action, std::slice::from_ref(&held)).is_ok(),
+                valid
+            );
         }
+        let mut table = Table::default();
+        assert!(
+            table
+                .add(Button::Up as u8, false, "Up", &macro_action, &[held])
+                .is_err()
+        );
+        assert!(table.is_empty() && table.actions.is_empty());
         let mut s = State::default();
         s.routing
             .outputs

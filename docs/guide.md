@@ -4,7 +4,7 @@
 
 - **Setup** · [Build and permissions](#building) · [First launch](#first-launch) · [System tray](#opening-the-app-and-using-the-tray)
 - **Devices** · [Support](#device-support) · [Pairing](#pairing-a-mouse-or-keyboard) · [Wi-Fi](#add-wifi-device) · [Catalog controls](#editing-a-catalog-device) · [Dedicated controls](#dedicated-mouse-and-dock-controls)
-- **Profiles and macros** · [Linked Games](#linked-games) · [Import profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#moving-macros-from-synapse) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
+- **Profiles and macros** · [Linked Games](#linked-games) · [Import profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
 - **App** · [Privacy and storage](#privacy-and-files) · [Verify a download](#verify-a-download) · [Firmware](#device-firmware) · [Updates](#manual-updates) · [Diagnostics](#diagnostics)
 - **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [References](#references)
 
@@ -94,7 +94,7 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
 - **Power adapter** warnings show the connected and recommended wattage when the laptop reports both. If a mode or manual speed is unavailable, reconnect the recommended adapter and refresh. Compare the requested speed with the measured RPM after the fans settle.
 - **Battery Health Optimizer** supports limits from 50% to 80% in 5% steps on compatible laptops. Where available, the one-time full charge lets you charge to 100% without changing the saved limit.
 - **Max fan** overrides normal fan speeds on some laptops. If it’s active, plug in the laptop and review **Turn off Max fan** in Custom mode. If the override status is unavailable, refresh before changing modes or fan speeds.
-- **Laptop Cooling Pad** needs external power and its physical power button on. **Off** stops the fan. Choose a preset or fixed speed to restart it. If the pad doesn’t report a usable setting, confirm a single change first. Curves require a verified setting to restore.
+- **Laptop Cooling Pad** needs external power and its physical power button on. After a successful read, select a preset, choose **Off** or release the speed slider to apply a change. The pad reports settings in RPM, not measured fan speed. Some pads report both a firmware preset and a software target. An **Off preset** alone cannot tell you whether the fan is spinning. If the pad doesn’t report a usable setting, review and confirm the first change. Curves need a single verified setting to restore.
 - **Other cooling controls** vary by connection. The PWM PC Fan Controller reports speeds and runs fan programs on selected ports. Core X V2 supports automatic control and temperature curves. Supported Hanbo coolers report temperature and pump RPM. Check the temperature source and fan connections before starting a session.
 - **Bluetooth** uses devices already connected through your operating system. Pair the device in system settings first. Choose **Devices & Modules → Scan paired Bluetooth**, then **Read controls**. Select Kitty headsets support brightness and sleep timers. The Head Cushion supports brightness when all its zones agree. Use **Read Control Pod** for battery and mode information. Pairing and switching the Pod to Audio mode require an explicit action.
 - **USB headsets and receivers** expose different subsets of brightness, sleep timers, indicator lights, sidetone and Do Not Disturb. On supported Kitty headsets, **Cosplay Mode** has its own stored effect. It stays separate from the lighting used with the computer. Some receivers briefly enter remote control mode to read sidetone. The app attempts to restore the original mode even after a failed read. Close other controllers first.
@@ -150,9 +150,11 @@ A failed read after submission can still mean a change took effect. Check the de
 
 ## First launch
 
+UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. Use the flag in setup or beside the nine-dot menu to change it. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
+
 Choose **Device profiles**, **Macros**, both, or **Skip for now**. You can reopen setup under **Settings → UnSynapsed → Open setup**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
 
-On Windows, setup looks for a local Synapse 4 database. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For XML or JSON macro exports or a folder of XML files, select **Macros** only.
+On Windows, setup looks for a local Synapse 4 database. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
 
 Choose **Review import**. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
@@ -341,17 +343,35 @@ The **V3 Pro** importer keeps separate wired and wireless polling rates, smart p
 
 In the V3 editor, local macro bindings follow the saved name. When you save a button, UnSynapsed checks the event sequence against the mouse. It reuses exact matches and asks before uploading a missing macro into a free slot. Cancelling leaves the local assignment in place. A conflicting same-name sequence stops the operation. Earlier writes can remain if an upload or another step fails. Keep a backup of the whole local library before removing Synapse.
 
-## Moving macros from Synapse
+## Importing macros
 
-1. Keep the original database and exports until you’ve checked names, timing and playback. Exit Synapse before importing so the database stays consistent.
-2. Choose **Macro → … → Import**. On Windows, **Import Razer macros** reads the local Synapse 4 database. You can also drop an XML export, an XML folder or an UnSynapsed JSON library onto the Macro page. For device profiles and their macros together, use [setup](#first-launch).
-3. Check the import report. The dedicated importer stops on unsupported or inconsistent records. Setup can skip individual database records. Importing is offline and leaves your devices and the original files untouched.
-4. Search the macro selector by name. Case and Unicode are preserved. Use the local database, a profile package or a native JSON backup for Phased and Sequence macros. Use JSON when exporting to keep section boundaries. Identical imports are skipped. Different macros with the same name get a numbered suffix. Import callers and their targets together so renamed links follow the correct copy.
-5. Use **… → Export → Export saved library JSON** to back up saved macros and folders. **Export current JSON** includes unsaved edits and the saved macros the selection calls. The app reopens the JSON before finishing the export. For compatible events, you can also export XML. Some Synapse versions skip multimedia rows in XML, so keep the JSON backup and check the imported timeline. Files go to the local `exports` directory.
+1. Close the source app so it can finish saving. Keep the originals until you’ve checked playback.
+2. Choose **Macro → … → Import** and select an installed library. No export is needed. If you just moved a library into place, choose **Scan again**. You can also browse to a file or folder and choose **Review import**. For Synapse 4 device profiles and their macros together, use [setup](#first-launch).
+3. Search the preview and select the macros you want. A selected macro brings along any macros it calls. Check warnings about skipped macros, inactive actions and key codes, then choose **Import**. This saves a local copy. It never runs actions, changes the source files or writes to your device.
+4. Check the timeline and set the playback option when you [assign the macro](#editing-and-recording-macros). A source app can store repeat and toggle behavior on the button instead of in the macro. Those button assignments don’t come with a macro library.
+
+### Supported macro sources
+
+| Source | Installed library | Files you can open |
+| --- | --- | --- |
+| Synapse 4 | Windows AppEngine database | Copied database folder containing `CURRENT`, `.synapse4` packages with macros, XML or JSON |
+| Synapse 2 and 3 | Windows account macro folders, Synapse 3 migration backups, Synapse 2 for Mac with the verified v1.87 storage models | XML, `.RazerSynapse`, `.synapse3`, or a ZIP with `Macros/*.xml` |
+| Logitech G HUB and Gaming Software | G HUB settings, Gaming Software profiles and onboard backups | `settings.db`, `settings.json`, macro card JSON, profile XML, `.lgp`, supported `.dat` backups |
+| Corsair CUE and iCUE | Saved profiles and action libraries | `.cueprofile`, `.cueprofiledata`, `.cuelibrary`, older `.act` and `.prf` files |
+| SteelSeries GG and Engine | GG, Engine 3 and Engine 2 databases | `database.db`, `SS.db` or Engine macro JSON |
+| ROCCAT and Turtle Beach | Swarm and Swarm II macro libraries | Swarm `.dat` or older ROCCAT INI records |
+| Glorious CORE | Current macro library and legacy data stores | `Macros.json`, CORE JSON exports or `MacroDB.db` |
+| UnSynapsed | Your current library stays in place | Saved library or current macro JSON, XML |
+
+Discovery checks known locations on this computer. Moving from another OS? Copy the library with the source app closed. Keep database sidecars beside the main file. For Swarm, keep `custom_macro_list.dat` beside `macro_list.dat` when present. The importer uses that index to leave out unchanged factory groups. Folder import checks the selected directory, without searching subfolders. Select individual files for exports with custom names.
+
+Supported events keep their order, timing and loop structure where the source records them. A macro with an unsupported action may be skipped, and inconsistent files can stop the import. Launch and command rows remain inactive. Identical reimports are skipped. Different macros with the same name get a numbered suffix. Import callers and targets together so renamed links follow the right copy.
 
 When the preview finds **Macros with matching actions** under different names, it keeps both by default. Choose **Reuse** to point incoming assignments and calls at an existing macro. Review the updated preview before saving. Reuse leaves existing macros and assignments alone.
 
 Older XML files may use keyboard scan codes and different mouse button numbers. Keep the original version tag. Check the key names, scroll directions and movement mode in the timeline before assigning an imported macro. Mixed movement modes cannot share a single XML macro. Use JSON to preserve the complete timeline.
+
+Use **… → Export → Export saved library JSON** to back up saved macros, sections and folders. **Export current JSON** includes unsaved edits and saved macros the selection calls. UnSynapsed reopens the JSON to verify it before finishing. You can also export compatible events as XML. Some Synapse versions skip multimedia rows in XML. Files go to the local `exports` directory.
 
 ### Editing and recording macros
 
@@ -364,6 +384,8 @@ Open **Macro → New Macro**. Choose the macro type in **Record ▾** before add
 | Phased | Runs **Press**, repeats **Hold** while pressed and runs **Release** when you let go. Select a section to add, record or clear its actions. |
 
 Sequence and Phased use **Play in UnSynapsed**. Keep the app running for these and other desktop actions.
+
+If a macro contains only a press or a chord with no release, **Hold until release** in **My Macros** or **Key Binds** can turn it into a Phased macro. Check the generated Press and Release rows, save, then assign it. For an ordinary click, add the missing release instead. The editor explains which row blocks playback.
 
 **Record a take**
 
@@ -436,6 +458,8 @@ UnSynapsed checks device replies after writes. In the dedicated mouse editor, ed
 Automatic polling requires UnSynapsed to keep running. On Windows it continues in the tray. Low battery takes priority over Smart Polling. On normal exit the app attempts to restore the base rate only if the connection, polling selector and last rate still match. On receivers with separate live and stored rates, a temporary override leaves the stored rate alone.
 
 ### Lighting and calibration
+
+On supported BlackWidow Chroma and Blade keyboards, choose **Lighting** and read controls first. If the keyboard can confirm a preset command but cannot report the previous effect, UnSynapsed asks before replacing it. Check the keyboard after sending. Use one RGB controller at a time. If you prefer OpenRGB, turn off **Settings → UnSynapsed → Device lighting → Manage device lighting**.
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
@@ -526,15 +550,15 @@ To recover macro drafts, drop a saved library JSON file onto the macro editor. M
 
 Run these commands from the repository root.
 
-Use the Rust version pinned in [CI](../.github/workflows/ci.yml). These commands keep build files outside the source checkout. Give each worktree its own target directory to avoid reusing a test binary from another branch.
+Use the Rust version pinned in [CI](../.github/workflows/ci.yml). Cargo creates the ignored `target/` directory in the checkout by default.
 
 ```sh
-cargo build --locked --release --target-dir ../UnSynapsed-work/target
-cargo test --locked --target-dir ../UnSynapsed-work/target
-cargo clippy --locked --all-targets --target-dir ../UnSynapsed-work/target -- -D warnings
+cargo build --locked --release
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The `unsynapsed` package builds `UnSynapsed.exe` on Windows and `UnSynapsed` on Linux and macOS. Look under `../UnSynapsed-work/target/release/`. Once all dependencies for your platform are cached, add `--offline` to Cargo commands.
+The `unsynapsed` package builds `UnSynapsed.exe` on Windows and `UnSynapsed` on Linux and macOS. Look under `target/release/`. Once all dependencies for your platform are cached, add `--offline` to Cargo commands.
 
 The app uses five internal crates. The engine depends on the base crate. The importer, Wi-Fi and runtime crates share those two layers and can be tested independently.
 
@@ -547,7 +571,7 @@ The app uses five internal crates. The engine depends on the base crate. The imp
 | [`runtime`](../crates/runtime/src/lib.rs) | Device worker and live game key handling |
 | [`unsynapsed`](../src/main.rs) | Interface, tray, updates and command line |
 
-For example, run `cargo test --locked -p unsynapsed-wifi --target-dir ../UnSynapsed-work/target` while editing Wi-Fi support. Cargo may build dependencies on the first run. Changes to shared code can still rebuild all the crates that use it. Run the full checks before opening a pull request.
+For example, run `cargo test --locked -p unsynapsed-wifi` while editing Wi-Fi support. Cargo may build dependencies on the first run. Changes to shared code can still rebuild all the crates that use it. Run the full checks before opening a pull request.
 
 Use a normal `cargo build` or `cargo run` to launch the app. Building every target together can enable the test simulator. A build with simulated hardware refuses to start.
 
@@ -555,9 +579,25 @@ Use a normal `cargo build` or `cargo run` to launch the app. Building every targ
 - **macOS** uses the native IOKit HID interface. Build with Xcode Command Line Tools on the Mac. Device permissions may be required. The optional fullscreen detector reads the frontmost app and window through macOS Accessibility. Grant UnSynapsed access under **System Settings → Privacy & Security → Accessibility** to use it. Without that permission the detector reports that it is unavailable.
 - **Linux** uses hidraw and a desktop with OpenGL. Install a C compiler and standard system development tools. The app runs on X11 and Wayland. Automatic fullscreen detection is limited to local X11 sessions.
 
+### macOS device access
+
+Start UnSynapsed as your normal user, without `sudo`. If macOS denies access, check **System Settings → Privacy & Security → Input Monitoring**. [Apple explains what this permission allows](https://support.apple.com/guide/mac-help/control-access-to-input-monitoring-on-mac-mchl4cedafb6/mac). Only grant it to a trusted app. If macOS lists Terminal, the permission extends to other commands run there. Quit UnSynapsed completely and reopen it after changing access.
+
+If the device is busy, close other device controllers and reconnect it. Check the USB, receiver and Bluetooth entries separately in **Devices & Modules**. If the problem persists, include the connection ID, macOS version and the `IOHID` error code in your report.
+
 ### Linux device permissions
 
-If the app reports `Permission denied`, check whether your USB ID appears in the [optional access rules](../devices/70-unsynapsed-local.rules). Keep the rules you need and install them from the extracted archive or repository root. The Kraken Tournament Edition uses HID interface 5. For Switchblade, use the [separate Switchblade rules](switchblade.md#check-access).
+If the app reports `Permission denied`, open **Settings → General → Linux device permissions**. When a USB control interface is known, the app offers a rule for that model.
+
+1. Find the affected USB device or receiver, choose **Review command**, then **Copy setup command**. Copying alone doesn’t install the rule.
+2. Open a terminal on the host desktop. On Bazzite, use Desktop Mode outside Distrobox or other containers. Paste the command, press Enter and enter your password if asked. It writes a rule under `/etc/udev/rules.d/` and reloads udev. Repeat for each affected device.
+3. Exit UnSynapsed, unplug and reconnect each USB cable or receiver, then open the app as your normal desktop user. If access still fails, run `./UnSynapsed --inventory` from the extracted folder and report the USB IDs, interface numbers and exact error.
+
+The rule gives apps in the active desktop session access to that model’s control interface. It can also carry input events. Only grant access on a trusted computer. Leave the GUI running as your regular user.
+
+Some keyboards, including the Huntsman V3 Pro family, have no Linux `hidraw` node for interface 3. If the app shows the **entire USB device** warning, its command grants desktop apps USB access to that model, including keyboard input. Review the command before granting access. UnSynapsed checks the USB layout and the 90-byte feature report, and leaves the input drivers attached. To revoke this access, remove the matching `70-unsynapsed-xxxx-usb.rules` file, reload udev and reconnect the keyboard.
+
+If the per-device command is missing, check your USB ID in the [optional access rules](../devices/70-unsynapsed-local.rules) or the [audio rules](#usb-audio-permissions). Keep the rules you need and install them from the extracted archive or repository root. The Kraken Tournament Edition uses HID interface 5. For Switchblade, use the [separate Switchblade rules](switchblade.md#check-access).
 
 ```sh
 sudo install -m 644 devices/70-unsynapsed-local.rules /etc/udev/rules.d/
@@ -566,7 +606,9 @@ sudo udevadm control --reload
 
 Unplug and reconnect the USB device, then start UnSynapsed as your normal user. The Naga V3 Pro stock receiver (`1532:00E8`) uses interface 3 for settings. The v0.1.0 executable and its bundled rule both select interface 0. That receiver needs both the corrected build and the updated rule.
 
-Other models may need access to their specific hidraw interface, video device or USB serial port. Grant access only to the device in use. The [optional pairing rules](../devices/71-unsynapsed-pairing.rules) cover receiver notifications during pairing. They can expose mouse input or keypad keystrokes to processes running as the active desktop user. Install them only when needed on a trusted computer and restrict them to your receiver.
+If **Check receiver** works but scanning fails with a permission error, expand **Pairing permissions** under that receiver and repeat the steps with its separate command. Discovery uses interface 1, which can also carry keystrokes and mouse input. Only allow this on a trusted computer. After pairing you can remove just the extra `70-unsynapsed-XXXX-pairing.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect. Ordinary settings use the original rule. The [optional pairing rules](../devices/71-unsynapsed-pairing.rules) show both interfaces for each supported receiver.
+
+Other models may need access to their specific hidraw interface, video device or USB serial port. Grant access only to the device in use.
 
 #### USB audio permissions
 
@@ -677,7 +719,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --import-buttons PID [DB]` | Merges supported assignments, named macros and settings for one catalog model into the local library. |
 | `UnSynapsed --check-profiles [DB]` | Checks the local Synapse 4 device records or a copied IndexedDB directory. No device or file changes. |
 | `UnSynapsed --import-profiles [DB]` | Imports supported profiles and referenced macros into the local library and checks the result. |
-| `UnSynapsed --check-macros [PATH...]` | Checks saved names and hardware encoding without modifying files or opening the mouse. With no paths, reads the local Synapse 4 store on Windows. |
+| `UnSynapsed --check-macros [PATH...]` | Checks the [selected sources](#supported-macro-sources) and onboard encoding without changing files or opening a device. A local-only macro can import successfully and still fail this stricter check. With no paths, reads the local Synapse 4 store on Windows. |
 | `UnSynapsed --import-macros [PATH...]` | Merges the same sources into the shared local library and verifies the saved copy. |
 
 ## Validation and limits

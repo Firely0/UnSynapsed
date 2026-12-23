@@ -140,10 +140,14 @@ pub(super) fn stage_selected(
         "No profiles or macros could be imported. Check the selected Synapse 4 database and categories. Nothing was saved.{notes}"
     );
     if macros || references {
-        summary.push(format!(
-            "{} new macros",
-            batch.out.macros.len() - lib.macros.len()
-        ));
+        let added = batch.out.macros.len() - lib.macros.len();
+        if profiles {
+            summary.push(format!("{added} new macros"));
+        } else {
+            // Keep macro-only counts on one line. The selection preview
+            // replaces this summary and keeps the notes that follow.
+            summary[0].push_str(&format!(" · {added} new macros"));
+        }
     }
     if !batch.renamed.is_empty() {
         summary.push(
@@ -177,6 +181,7 @@ fn named_macros(batch: &mut Batch, records: &[Value]) -> usize {
         let imported = match record["guid"].as_str() {
             Some(id) if !id.is_empty() && counts[id] == 1 => resolve_macro(
                 id,
+                None,
                 records,
                 &mut batch.names,
                 &mut batch.out,
@@ -184,6 +189,7 @@ fn named_macros(batch: &mut Batch, records: &[Value]) -> usize {
             ),
             _ => actions::import_macro(
                 record,
+                None,
                 records,
                 &mut batch.names,
                 &mut batch.out,
@@ -555,7 +561,17 @@ mod tests {
                 {"type":"macro","flag":0,"guid":"a"}
             ]}}),
         ];
-        assert!(resolve_macro("a", &rows, &mut names, &mut out, &mut Default::default()).is_err());
+        assert!(
+            resolve_macro(
+                "a",
+                None,
+                &rows,
+                &mut names,
+                &mut out,
+                &mut Default::default()
+            )
+            .is_err()
+        );
         assert!(out.macros.is_empty());
         assert!(names.is_empty());
     }

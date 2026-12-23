@@ -151,22 +151,26 @@ impl View {
     }
 }
 
-type Bundle = Vec<(&'static str, OnceLock<Art>)>;
+type Bundle = Vec<(&'static [u8], OnceLock<Art>)>;
 static SETS: LazyLock<Bundle> = LazyLock::new(|| {
-    include_str!("../../../../../devices/light-shapes.tsv")
-        .lines()
-        .filter(|s| !s.starts_with('#') && !s.is_empty())
-        .enumerate()
-        .map(|(i, line)| {
-            let (index, parts) = line.split_once('\t').unwrap();
-            assert_eq!(index.parse::<usize>().unwrap(), i);
-            (parts, OnceLock::new())
-        })
-        .collect()
+    let mut data = include_bytes!(concat!(env!("OUT_DIR"), "/contours.bin")).as_slice();
+    let mut shapes = Vec::new();
+    while !data.is_empty() {
+        let (length, rest) = data.split_at(4);
+        let (shape, tail) = rest.split_at(u32::from_le_bytes(length.try_into().unwrap()) as usize);
+        shapes.push((shape, OnceLock::new()));
+        data = tail;
+    }
+    shapes
 });
 pub(super) fn get(set: usize) -> &'static Art {
     let (raw, value) = &SETS[set];
-    value.get_or_init(|| Art::parse(raw))
+    value.get_or_init(|| {
+        let data = snap::raw::Decoder::new()
+            .decompress_vec(raw)
+            .expect("Invalid compressed lighting contour");
+        Art::parse(std::str::from_utf8(&data).expect("Invalid lighting contour"))
+    })
 }
 #[cfg(test)]
 mod tests {

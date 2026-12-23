@@ -17,10 +17,10 @@ fn choose(
     ComboBox::from_id_salt(id)
         .width(ui.available_width().clamp(103., 260.))
         .truncate()
-        .selected_text(current.label())
+        .selected_text(tr(current.label()))
         .show_ui(ui, |ui| {
             for choice in options {
-                ui.selectable_value(&mut pick, choice.clone(), choice.label());
+                ui.selectable_value(&mut pick, choice.clone(), tr(choice.label()));
             }
         });
     (pick != *current).then_some(pick)
@@ -30,7 +30,7 @@ pub(super) fn linked(ui: &mut Ui, g: &mut Game) {
         return;
     }
     ui.separator();
-    overline(ui, "GAME AUDIO");
+    overline(ui, tr("GAME AUDIO"));
     for (&model, set) in &mut g.audio {
         let Some(p) = PRODUCTS.get(&model) else {
             continue;
@@ -38,7 +38,7 @@ pub(super) fn linked(ui: &mut Ui, g: &mut Game) {
         for field in Field::ALL {
             if set.get(field).is_some() {
                 let choices = field.choices(p);
-                ui.label(format!("{} · {}", p.name, field.column()));
+                ui.label(format!("{} · {}", p.name, tr(field.column())));
                 ui.horizontal_wrapped(|ui| {
                     if let Some(pick) = choose(
                         ui,
@@ -48,7 +48,7 @@ pub(super) fn linked(ui: &mut Ui, g: &mut Game) {
                     ) {
                         set.set(field, Some(pick));
                     }
-                    if small(ui, "Remove link").clicked() {
+                    if small(ui, tr("Remove link")).clicked() {
                         set.set(field, None);
                     }
                 });
@@ -103,7 +103,7 @@ impl App {
         }
     }
     pub(in crate::ui) fn game_profile_card(&mut self, ui: &mut Ui, p: &Product, field: Field) {
-        heading(ui, field.title());
+        heading(ui, tr(field.title()));
         let options = field.choices(p);
         let mut edit = None;
         let mut add = false;
@@ -130,11 +130,11 @@ impl App {
         let wide = ui.available_width() >= 333.;
         if wide {
             ui.columns(2, |cols| {
-                overline(&mut cols[0], "Games & Programs");
-                overline(&mut cols[1], field.column());
+                overline(&mut cols[0], tr("Games & Programs"));
+                overline(&mut cols[1], tr(field.column()));
             });
         } else {
-            caption(ui, field.column());
+            caption(ui, tr(field.column()));
         }
         if !linked.is_empty() {
             ScrollArea::vertical()
@@ -166,7 +166,10 @@ impl App {
                                             }
                                         },
                                     );
-                                    if small(ui, "×").on_hover_text("Remove this link").clicked() {
+                                    if small(ui, "×")
+                                        .on_hover_text(tr("Remove this link"))
+                                        .clicked()
+                                    {
                                         edit = Some((name.clone(), None));
                                     }
                                 });
@@ -187,9 +190,9 @@ impl App {
         if command(
             ui,
             if picker.is_some() {
-                "Close list"
+                tr("Close list")
             } else {
-                "Add Games & Programs"
+                tr("Add Games & Programs")
             },
         )
         .clicked()
@@ -203,7 +206,7 @@ impl App {
         if let Some(query) = &mut picker {
             ui.add(
                 TextEdit::singleline(query)
-                    .hint_text("Search Linked Games")
+                    .hint_text(tr("Search Linked Games"))
                     .desired_width(ui.available_width()),
             );
             let find = query.to_lowercase();
@@ -227,8 +230,8 @@ impl App {
                     }
                 });
             ui.horizontal_wrapped(|ui| {
-                add = command(ui, "Browse…").clicked();
-                browse = command(ui, "Running programs").clicked();
+                add = command(ui, tr("Browse…")).clicked();
+                browse = command(ui, tr("Running programs")).clicked();
             });
         }
         if let Some((name, value)) = edit {
@@ -266,14 +269,18 @@ impl App {
         if field.native(p) {
             caption(
                 ui,
-                "A linked program can recall a device preset. Closing it restores the previous preset unless you changed it.",
+                tr(
+                    "A linked program can recall a device preset. Closing it restores the previous preset unless you changed it.",
+                ),
             );
         } else if field == audio::Output
             && p.controls.contains(&crate::catalog::Control::PlaybackEq)
         {
             caption(
                 ui,
-                "Linked EQ runs in the local audio monitor. It leaves the speaker’s saved curve untouched.",
+                tr(
+                    "Linked EQ runs in the local audio monitor. It leaves the speaker’s saved curve untouched.",
+                ),
             );
         }
     }

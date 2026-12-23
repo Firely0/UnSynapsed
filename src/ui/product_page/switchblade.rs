@@ -92,6 +92,10 @@ impl Editor {
         let width = ui.available_width();
         let side = ((width - 4. * gap) / 5.).clamp(1., 115.);
         let label = if bindings.is_some() { 26. } else { 0. };
+        // Keep the number visible on all ten default captions, even when
+        // only the last one would be truncated. Custom bindings stay intact.
+        let compact =
+            bindings.is_some() && text_width(ui, &trf!("Dynamic key {0}", 10), 13.) > side;
         let (area, _) =
             ui.allocate_exact_size(vec2(width, (side + label) * 2. + gap), Sense::hover());
         let origin = area.left_top() + vec2((width - side * 5. - 4. * gap) / 2., 0.);
@@ -106,14 +110,22 @@ impl Editor {
             let square = Rect::from_min_size(pos, Vec2::splat(side));
             let rect = Rect::from_min_size(pos, vec2(side, side + label));
             let button = hit(ui, rect, ("switchblade-key", i));
-            let mut tip = target.label();
+            let mut tip = notice(target.label());
             let mut ink = INK;
             if let Some((binding, assigned)) = bindings.map(|b| &b[i]) {
                 if *assigned {
                     ink = GREEN;
                     tip = format!("{tip} · {binding}");
                 }
-                let galley = input_line(ui, binding, 13., side, ink);
+                let galley =
+                    if compact && !*assigned && *binding == trf!("Dynamic key {0}", target.index())
+                    {
+                        let short = input_line(ui, &tip, 13., side, ink);
+                        tip = binding.clone();
+                        short
+                    } else {
+                        input_line(ui, binding, 13., side, ink)
+                    };
                 let start = pos2(
                     square.center().x - galley.size().x / 2.,
                     square.bottom() + 4.,
@@ -161,7 +173,7 @@ impl Editor {
             if button
                 .clone()
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Trackpad LCD")
+                .on_hover_text(tr("Trackpad LCD"))
                 .clicked()
             {
                 self.selected = Target::PANEL;
@@ -177,7 +189,7 @@ impl Editor {
                     ui,
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    "Trackpad LCD",
+                    tr("Trackpad LCD"),
                     18.,
                     SOFT,
                 );
@@ -198,16 +210,20 @@ impl Editor {
     fn tools(&mut self, ui: &mut Ui, screens: &Screens, ready: bool, connected: bool) -> Action {
         let target = self.selected;
         let [width, height] = target.size();
-        heading(ui, &target.label());
+        heading(ui, &notice(target.label()));
         caption(
             ui,
-            format!("{width} × {height} pixels  ·  PNG, JPEG or BMP up to 4 MiB"),
+            trf!(
+                "{0} × {1} pixels  ·  PNG, JPEG or BMP up to 4 MiB",
+                width,
+                height
+            ),
         );
         if let Some(rx) = &self.pending {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Empty) => {
-                    caption(ui, "Preparing preview…");
+                    caption(ui, tr("Preparing preview…"));
                     return Action::None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -223,14 +239,14 @@ impl Editor {
         let mut action = Action::None;
         let has_image = screens.get(target).is_some();
         ui.horizontal_wrapped(|ui| {
-            if command(ui, "Choose image…").clicked() {
+            if command(ui, tr("Choose image…")).clicked() {
                 self.files.toggle(Kind::Display, None);
             }
             if self.files.kind().is_some() {
-                if command(ui, "Cancel").clicked() {
+                if command(ui, tr("Cancel")).clicked() {
                     self.files.close();
                 }
-            } else if has_image && command(ui, "Remove image").clicked() {
+            } else if has_image && command(ui, tr("Remove image")).clicked() {
                 action = Action::Save(None);
             }
         });
@@ -248,49 +264,53 @@ impl Editor {
         }
         caption(
             ui,
-            "Choose an image up to 1,024 pixels per side. Changes stay in this profile until you send them to the device.",
+            tr(
+                "Choose an image up to 1,024 pixels per side. Changes stay in this profile until you send them to the device.",
+            ),
         );
         ui.add_space(12.);
-        heading(ui, "Send to device");
+        heading(ui, tr("Send to device"));
         let count = screens.iter().count();
         if !connected {
             caption(
                 ui,
-                "Connect this device and open its live profile to send images.",
+                tr("Connect this device and open its live profile to send images."),
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Show image", ready && has_image) {
+            if primary(ui, tr("Show image"), ready && has_image) {
                 action = Action::Send(screens.only(target));
             }
             if count > 1
                 && ui
-                    .add_enabled(ready, Button::new(format!("Show all ({count})")))
+                    .add_enabled(ready, Button::new(trf!("Show all ({0})", count)))
                     .clicked()
             {
                 action = Action::Send(screens.clone());
             }
             if ui
-                .add_enabled(ready, Button::new("Blank this screen"))
-                .on_hover_text("Temporarily show black here. Keep the saved image.")
+                .add_enabled(ready, Button::new(tr("Blank this screen")))
+                .on_hover_text(tr("Temporarily show black here. Keep the saved image."))
                 .clicked()
             {
                 action = Action::Send(Screens::blank(target));
             }
         });
         if count > 1 {
-            caption(ui, "Show all skips screens without a saved image.");
+            caption(ui, tr("Show all skips screens without a saved image."));
         }
-        caption(ui, "The trackpad keeps its normal pointer controls.");
+        caption(ui, tr("The trackpad keeps its normal pointer controls."));
         if cfg!(windows) {
             caption(
                 ui,
-                "The display needs WinUSB on interface 03. Leave the keyboard and pointer drivers unchanged.",
+                tr(
+                    "The display needs WinUSB on interface 03. Leave the keyboard and pointer drivers unchanged.",
+                ),
             );
         }
         if !self.notice.is_empty() {
             ui.add_space(6.);
-            ui.label(&self.notice);
+            ui.label(notice(&self.notice));
         }
         action
     }
@@ -313,13 +333,13 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.set_max_width(720.);
             card(ui, |ui| {
-                heading(ui, "Switchblade keys");
-                caption(ui, "Choose a key to assign an action. Local assignments run while UnSynapsed is open.");
+                heading(ui, tr("Switchblade keys"));
+                caption(ui, tr("Choose a key to assign an action. Local assignments run while UnSynapsed is open."));
                 ui.add_space(10.);
                 if let Some(key) = self.product.switchblade.grid(ui, &screens, Some(&bindings)) {
                     self.edit_product_button(key.index() - 1);
                 }
-                if ui.link("Edit key icons and trackpad image").clicked()
+                if ui.link(tr("Edit key icons and trackpad image")).clicked()
                     && let Some(page) = p.tabs().iter().position(|tab| *tab == "Display") {
                     self.open_section(page);
                 }
@@ -354,10 +374,13 @@ impl App {
                 card(ui, |ui| {
                     action = editor.tools(ui, &screens, ready, connected);
                     if connected && unit.is_none() {
-                        caption(ui, "Refresh to identify the display before sending images.");
+                        caption(
+                            ui,
+                            tr("Refresh to identify the display before sending images."),
+                        );
                     }
                     if !self.hardware.message.is_empty() {
-                        ui.label(&self.hardware.message);
+                        ui.label(notice(&self.hardware.message));
                     }
                 });
             });
