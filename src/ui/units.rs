@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+type InventoryEntry = (u16, usize, Option<Unit>, Option<(u8, bool)>);
+
 const API_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 fn api_retry_wait(retry_at: Option<Instant>, now: Instant) -> Duration {
@@ -347,7 +349,7 @@ impl Window {
         });
     }
     // Cached readings only; never open a device for the API.
-    fn cached_inventory(&self) -> Vec<(u16, usize, Option<Unit>, Option<(u8, bool)>)> {
+    fn cached_inventory(&self) -> Vec<InventoryEntry> {
         let mut rows = Vec::new();
         for pid in desktop::device_pids(&self.main.hardware) {
             let charge = match Screen::dedicated(pid) {

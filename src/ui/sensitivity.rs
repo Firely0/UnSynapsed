@@ -400,9 +400,7 @@ pub(super) fn panel(ui: &mut Ui, o: Pos2, p: &mut Profile, ruler: Ruler) {
         area,
         p,
         ruler,
-        true,
-        true,
-        false,
+        (true, true, false),
         false,
         None,
     );
@@ -413,9 +411,7 @@ fn rows(
     area: Rect,
     p: &mut Profile,
     ruler: Ruler,
-    stages: bool,
-    resizable: bool,
-    two_way: bool,
+    (stages, resizable, two_way): (bool, bool, bool),
     local: bool,
     local_pid: Option<u16>,
 ) {
@@ -733,9 +729,7 @@ pub(super) fn catalog(
             area,
             &mut p,
             Ruler::new(pid, limit),
-            stages,
-            resizable,
-            two_way.is_some(),
+            (stages, resizable, two_way.is_some()),
             local,
             Some(pid),
         );

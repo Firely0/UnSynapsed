@@ -1065,11 +1065,12 @@ impl App {
                 }
             });
             if changed {
-                if config.enabled && !config.valid_token() {
-                    if let Err(e) = config.regenerate() {
-                        self.info(e.to_string());
-                        return;
-                    }
+                if config.enabled
+                    && !config.valid_token()
+                    && let Err(e) = config.regenerate()
+                {
+                    self.info(e.to_string());
+                    return;
                 }
                 let mut next = self.desk.prefs.data.clone();
                 next.local_api = Some(config);

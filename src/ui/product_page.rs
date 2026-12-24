@@ -1800,7 +1800,7 @@ impl App {
             );
             let (mut hover, mut plate_click) = if let Some(keys) = board.as_mut().filter(|_| shaped)
             {
-                keys.draw_key_status(ui, *i, enabled, changed, tooltip, highlighted, blocked)
+                keys.draw_key_status(ui, *i, enabled, changed, tooltip, (highlighted, blocked))
             } else {
                 let response = if enabled {
                     hit(ui, r, ("key", i))
@@ -2469,8 +2469,7 @@ impl App {
                 &mut self.product.draft,
                 &self.library.macros,
                 route,
-                kinds,
-                software,
+                (kinds, software),
             );
             match pick {
                 BindingPick::SoftwareClutch => self.pick_software_clutch(p),
@@ -2518,8 +2517,7 @@ impl App {
             &mut shown,
             &self.library.macros,
             route,
-            kinds,
-            software,
+            (kinds, software),
         ) {
             BindingPick::SoftwareClutch => self.pick_software_clutch(p),
             BindingPick::KeepClutch | BindingPick::KeepFly => {}
@@ -2565,8 +2563,7 @@ impl App {
         draft: &mut Assignment,
         macros: &[Sequence],
         route: Option<inputs::Route>,
-        kinds: &[ActionKind],
-        software: SoftwareSensitivity,
+        (kinds, software): (&[ActionKind], SoftwareSensitivity),
     ) -> BindingPick {
         use ActionKind::*;
         let mut button6 = false;
@@ -3665,13 +3662,15 @@ mod tests {
                 &mut draft,
                 &library,
                 Some(route),
-                &kinds,
-                SoftwareSensitivity {
-                    clutch: false,
-                    current_clutch: false,
-                    fly: false,
-                    current_fly: false,
-                },
+                (
+                    &kinds,
+                    SoftwareSensitivity {
+                        clutch: false,
+                        current_clutch: false,
+                        fly: false,
+                        current_fly: false,
+                    },
+                ),
             );
         });
         assert_eq!(draft.binding.kind, ActionKind::MacroRepeat);

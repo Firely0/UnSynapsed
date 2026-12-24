@@ -340,7 +340,7 @@ impl Board {
         tooltip: String,
         highlight: bool,
     ) -> (bool, bool) {
-        self.draw_key_status(ui, i, enabled, custom, tooltip, highlight, false)
+        self.draw_key_status(ui, i, enabled, custom, tooltip, (highlight, false))
     }
     pub fn draw_key_status(
         &mut self,
@@ -349,8 +349,7 @@ impl Board {
         enabled: bool,
         custom: bool,
         tooltip: String,
-        highlight: bool,
-        blocked: bool,
+        (highlight, blocked): (bool, bool),
     ) -> (bool, bool) {
         let hover = self.over == Some(i) && enabled;
         let clicked = hover

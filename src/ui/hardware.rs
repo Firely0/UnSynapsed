@@ -1233,7 +1233,7 @@ impl App {
                         if wheel_card && matches!(c, Control::SmartReel) {
                             ui.separator();
                         }
-                        let choice = profile_menu(ui, pid, *c, *draft, stored, None, show_name, false);
+                        let choice = profile_menu(ui, pid, *c, *draft, stored, None, (show_name, false));
                         if choice == Choice::Load
                             && let Some(value) = stored
                         {
@@ -1457,7 +1457,7 @@ impl App {
                     ui.add_enabled_ui(available, |ui| {
                         if menu {
                             let value = Value::Polling(loaded.unwrap_or(selected));
-                            match profile_menu(ui, pid, *c, value, stored, Some(Value::Polling(desktop)), show_name, false) {
+                            match profile_menu(ui, pid, *c, value, stored, Some(Value::Polling(desktop)), (show_name, false)) {
                                 Choice::Load => if let Some(Value::Polling(hz)) = stored { loaded = Some(hz); },
                                 Choice::Device => loaded = None,
                                 Choice::Save if available => save = Some((key, value, StageOptions::default())),
@@ -1539,7 +1539,7 @@ impl App {
                     live.custom = saved.custom;
                 }
                 let choice = if menu {
-                    profile_menu(ui, pid, *c, *edit, stored, Some(*old), show_name, independent_dpi && matches!(c, Control::Stages { .. }))
+                    profile_menu(ui, pid, *c, *edit, stored, Some(*old), (show_name, independent_dpi && matches!(c, Control::Stages { .. })))
                 } else {
                     Choice::Keep
                 };
@@ -2300,8 +2300,7 @@ fn profile_menu(
     value: Value,
     stored: Option<Value>,
     live: Option<Value>,
-    show_name: bool,
-    omit_performance_description: bool,
+    (show_name, omit_performance_description): (bool, bool),
 ) -> Choice {
     let mut action = Choice::Keep;
     // Switches already have a label. Anchor the menu beside the switch,

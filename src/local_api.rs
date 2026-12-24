@@ -14,8 +14,10 @@ use std::{
 
 const MAX_CLIENTS: usize = 4;
 
+type Snapshot = (Instant, Arc<Value>, u64, Instant);
+
 pub(crate) struct Server {
-    snapshot: Arc<Mutex<(Instant, Arc<Value>, u64, Instant)>>,
+    snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     active_streams: Arc<Mutex<[Option<TcpStream>; MAX_CLIENTS]>>,

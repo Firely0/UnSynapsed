@@ -475,11 +475,9 @@ impl App {
                                 .and_then(|s| s.local_table(p.pid)).and_then(|(_, rows)| rows.first().copied())
                         }).or_else(|| self.hardware.readings.iter().find_map(|(c, result, _)| {
                             if self.hardware.selected == Some(p.pid) && !self.catalog_preview(p.pid)
-                                && matches!(c, crate::catalog::Control::Stages { .. }) {
-                                if let Ok(crate::catalog::Value::Stages { count, dpi, .. }) = result {
-                                    if (1..=5).contains(count) { return Some(dpi[0]); }
-                                }
-                            }
+                                && matches!(c, crate::catalog::Control::Stages { .. })
+                                && let Ok(crate::catalog::Value::Stages { count, dpi, .. }) = result
+                                && (1..=5).contains(count) { return Some(dpi[0]); }
                             None
                         })).or(previous_normal).or_else(|| self.library.products.get(&p.model).and_then(|group| {
                             crate::catalog::sensitivity::profile_dpi(group, &group.selected, p.pid)
@@ -586,10 +584,10 @@ impl App {
             return None;
         }
         self.hardware.readings.iter().find_map(|(c, result, _)| {
-            if matches!(c, crate::catalog::Control::Dpi { .. }) {
-                if let Ok(crate::catalog::Value::Dpi(x, y)) = result {
-                    return Some([*x, *y]);
-                }
+            if matches!(c, crate::catalog::Control::Dpi { .. })
+                && let Ok(crate::catalog::Value::Dpi(x, y)) = result
+            {
+                return Some([*x, *y]);
             }
             None
         })

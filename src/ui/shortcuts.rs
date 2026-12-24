@@ -381,10 +381,10 @@ impl App {
     }
     #[cfg(windows)]
     pub(super) fn stop_fly(&mut self) {
-        if let Some(gesture) = self.shortcuts.fly.take() {
-            if self.hardware.selected == Some(gesture.pid()) {
-                self.hardware.queue_read(gesture.pid());
-            }
+        if let Some(gesture) = self.shortcuts.fly.take()
+            && self.hardware.selected == Some(gesture.pid())
+        {
+            self.hardware.queue_read(gesture.pid());
         }
     }
     pub(super) fn fly_controls_pid(&self, pid: u16) -> bool {

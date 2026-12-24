@@ -794,14 +794,14 @@ impl Devices {
             // the last verified rule until a fresh observation is available.
             if fullscreen && let Some(active) = full {
                 for (pid, mut rule) in std::mem::take(&mut self.gaming) {
-                    if rule.fullscreen() && rule.needs_transition(active) {
-                        if let Err(e) = rule.transition(self.get(pid), active) {
-                            let message =
-                                format!("Gaming Mode stopped. Read controls again. {e:#}");
-                            send(Reply::Controls(pid, Err(message.clone())));
-                            send(Reply::Error(message));
-                            continue;
-                        }
+                    if rule.fullscreen()
+                        && rule.needs_transition(active)
+                        && let Err(e) = rule.transition(self.get(pid), active)
+                    {
+                        let message = format!("Gaming Mode stopped. Read controls again. {e:#}");
+                        send(Reply::Controls(pid, Err(message.clone())));
+                        send(Reply::Error(message));
+                        continue;
                     }
                     self.gaming.insert(pid, rule);
                 }

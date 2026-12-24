@@ -443,26 +443,26 @@ impl<'a> Columns<'a> {
         }
         // Keep the optional live DPI card immediately before Mouse Properties,
         // in the same column, for every device that exposes both cards.
-        if let Some(fly) = groups.iter().find(|g| g.name == "On-the-fly Sensitivity") {
-            if groups.iter().any(|g| g.name == "Mouse Properties") {
-                for column in [
-                    &mut result.left,
-                    &mut result.right,
-                    &mut result.wide,
-                    &mut result.center,
-                ] {
-                    column.retain(|g| g.name != fly.name);
-                }
-                for column in [
-                    &mut result.left,
-                    &mut result.right,
-                    &mut result.wide,
-                    &mut result.center,
-                ] {
-                    if let Some(index) = column.iter().position(|g| g.name == "Mouse Properties") {
-                        column.insert(index, fly);
-                        break;
-                    }
+        if let Some(fly) = groups.iter().find(|g| g.name == "On-the-fly Sensitivity")
+            && groups.iter().any(|g| g.name == "Mouse Properties")
+        {
+            for column in [
+                &mut result.left,
+                &mut result.right,
+                &mut result.wide,
+                &mut result.center,
+            ] {
+                column.retain(|g| g.name != fly.name);
+            }
+            for column in [
+                &mut result.left,
+                &mut result.right,
+                &mut result.wide,
+                &mut result.center,
+            ] {
+                if let Some(index) = column.iter().position(|g| g.name == "Mouse Properties") {
+                    column.insert(index, fly);
+                    break;
                 }
             }
         }

@@ -476,10 +476,10 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
     if section == "Lighting" && p.controls.contains(&crate::catalog::Control::SmartDimming) {
         include(crate::catalog::Control::SmartDimming);
     }
-    if section == "Customize" {
-        if let Some(c) = crate::catalog::gaming::control(p) {
-            include(c);
-        }
+    if section == "Customize"
+        && let Some(c) = crate::catalog::gaming::control(p)
+    {
+        include(c);
     }
     let fast = p.switching();
     if section == "Demo"
@@ -1800,6 +1800,11 @@ impl App {
     }
 }
 
+/// First-run discovery uses the same eligibility as the Performance card.
+pub(in crate::ui) fn welcome_matcher(p: &Product) -> bool {
+    layout::unofficial_matcher(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2552,9 +2557,4 @@ mod tests {
         }
         assert!(!PRODUCTS[&680].matches_setting("brightness"));
     }
-}
-
-/// First-run discovery uses the same eligibility as the Performance card.
-pub(in crate::ui) fn welcome_matcher(p: &Product) -> bool {
-    layout::unofficial_matcher(p)
 }

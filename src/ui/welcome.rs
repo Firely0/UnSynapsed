@@ -557,19 +557,21 @@ fn feature_description(feature: &str, native: bool) -> Option<&'static str> {
     })
 }
 
-fn experimental(app: &App) -> Vec<(u16, &'static str, Vec<(&'static str, bool, bool)>)> {
+type ExperimentalFeature = (&'static str, bool, bool);
+type ExperimentalDevice = (u16, &'static str, Vec<ExperimentalFeature>);
+
+fn experimental(app: &App) -> Vec<ExperimentalDevice> {
     let mut rows =
-        std::collections::BTreeMap::<u16, (&'static str, Vec<(&'static str, bool, bool)>)>::new();
+        std::collections::BTreeMap::<u16, (&'static str, Vec<ExperimentalFeature>)>::new();
     for pid in app.hardware.connected_models() {
         // A dock-synthesized wired endpoint is not proof of other live capabilities.
         if !app.hardware.connected.contains(&pid) {
             if crate::catalog::smart_dimming::unofficial_native(pid)
                 && app.hardware.dock_route(pid).is_some()
+                && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
             {
-                if let Some(p) = crate::catalog::PRODUCTS.get(&pid) {
-                    rows.entry(p.model)
-                        .or_insert((p.name, vec![("Smart Dimming", true, false)]));
-                }
+                rows.entry(p.model)
+                    .or_insert((p.name, vec![("Smart Dimming", true, false)]));
             }
             continue;
         }
