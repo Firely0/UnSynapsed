@@ -23,6 +23,20 @@ pub(in crate::ui) struct Switches {
     behavior: behavior::Editor,
     gaming: gaming::Editor,
 }
+impl Switches {
+    pub(super) fn gaming_map_filter(
+        &self,
+        pid: u16,
+        slot: Option<u8>,
+    ) -> Option<&table::gaming::Filter> {
+        let live = self.live.as_ref()?;
+        (live.pid == pid
+            && slot.is_none_or(|id| id == live.slot.id)
+            && self.waiting.is_none()
+            && live.gaming_error.is_none())
+        .then_some(&live.values.gaming)
+    }
+}
 impl boards::Board {
     pub(super) fn drag_selection<T: Clone + Ord>(
         &self,
@@ -82,6 +96,16 @@ impl boards::Board {
 impl Switches {
     pub(super) fn invalidate(&mut self) {
         *self = Self::default();
+    }
+    pub(in crate::ui) fn gate_stopped(&mut self, pid: u16) {
+        if self.waiting.is_none()
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|s| s.pid == pid && s.snap_tap_gated)
+        {
+            self.invalidate();
+        }
     }
     pub(in crate::ui) fn received(&mut self, pid: u16, result: Result<Box<SwitchState>, String>) {
         if self.waiting != Some(pid) {
@@ -452,10 +476,143 @@ impl Switches {
     }
 }
 impl App {
+    // Use the same verified onboard transaction as the full switch editor.
+    pub(in crate::ui) fn native_gaming_shortcuts(&mut self, ui: &mut Ui, p: &Product) {
+        let pid = p.pid;
+        if !table::configurable(pid) {
+            caption(ui, tr("Onboard combinations: Gaming Mode Shortcuts."));
+            return;
+        }
+        let live = self.hardware.connected.contains(&pid)
+            && !self.catalog_preview(pid)
+            && !self.product.preview;
+        let active = self.active_catalog_slot(pid);
+        let free = self.pending.is_none() && !self.stopped;
+        let state = &mut self.product.switches;
+        if state
+            .live
+            .as_ref()
+            .is_some_and(|s| !live || s.pid != pid || active.is_some_and(|a| a != s.slot.id))
+        {
+            state.invalidate();
+        }
+        if !live {
+            return;
+        }
+        if free && state.waiting.is_none() && state.live.is_none() && state.error.is_empty() {
+            self.switch_request(pid, None);
+        }
+        let state = &self.product.switches;
+        let Some(before) = state.live.clone().filter(|s| s.pid == pid) else {
+            if !state.error.is_empty() {
+                caption(ui, notice(state.error.clone()));
+                if ui
+                    .add_enabled(free, Button::new(tr("Read switches")))
+                    .clicked()
+                {
+                    self.switch_request(pid, None);
+                }
+            } else {
+                caption(ui, tr("Checking switch settings…"));
+            }
+            return;
+        };
+        if let Some(error) = &before.gaming_error {
+            caption(ui, notice(error.clone()));
+            if ui
+                .add_enabled(
+                    free && state.waiting.is_none(),
+                    Button::new(tr("Read switches")),
+                )
+                .clicked()
+            {
+                self.switch_request(pid, None);
+            }
+            return;
+        }
+        let (Some(mut tab), Some(mut f4)) = (before.values.gaming.tab, before.values.gaming.f4)
+        else {
+            if ui
+                .add_enabled(
+                    free && state.waiting.is_none(),
+                    Button::new(tr("Read switches")),
+                )
+                .clicked()
+            {
+                self.switch_request(pid, None);
+            }
+            return;
+        };
+        let mut changed = false;
+        ui.add_enabled_ui(free && state.waiting.is_none(), |ui| {
+            changed |= ui.checkbox(&mut tab, tr("Disable Alt + Tab")).changed();
+            changed |= ui.checkbox(&mut f4, tr("Disable Alt + F4")).changed();
+        });
+        if !changed {
+            return;
+        }
+        let delta = Tuning {
+            gaming: table::gaming::Filter {
+                tab: Some(tab),
+                f4: Some(f4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut library = self.library.clone();
+        let set = library.products.entry(p.model).or_default();
+        let prefs = set.preferences.entry(set.selected.clone()).or_default();
+        let mut desired = Tuning::local(p, prefs);
+        desired.patch(&delta);
+        if let Err(e) = desired.validate(p) {
+            self.info(format!("{e:#}"));
+            return;
+        }
+        desired.save(prefs);
+        if library == self.library || self.update_library(library) {
+            self.switch_request(pid, Some((before, delta)));
+        }
+    }
     fn switch_request(&mut self, pid: u16, edit: Option<(Box<SwitchState>, Tuning)>) {
-        self.send(Job::Actuation(Request { pid, edit }));
+        self.send(Job::Actuation(Request {
+            pid,
+            edit,
+            gate: None,
+        }));
         if self.pending.is_some() {
             self.product.switches.waiting = Some(pid);
+        }
+    }
+    fn switch_gaming_gate(&mut self, p: &Product, before: Box<SwitchState>, enabled: bool) {
+        let pid = p.pid;
+        let lease = if enabled {
+            let Some(unit) = self.hardware.arrival(pid) else {
+                self.info("Reconnect the keyboard and read switches first.");
+                return;
+            };
+            let profile = self
+                .library
+                .products
+                .get(&p.model)
+                .map_or("Default", |set| set.selected.as_str())
+                .to_owned();
+            let lease = std::sync::Arc::new(());
+            self.game_keys
+                .native_tap
+                .insert(pid, (profile, unit, lease.clone()));
+            Some(std::sync::Arc::downgrade(&lease))
+        } else {
+            None
+        };
+        self.send(Job::Actuation(Request {
+            pid,
+            edit: None,
+            gate: Some((before, lease)),
+        }));
+        if self.pending.is_some() {
+            self.product.switches.waiting = Some(pid);
+        } else if enabled {
+            self.game_keys.native_tap.remove(&pid);
         }
     }
     pub(super) fn switch_panel(&mut self, ui: &mut Ui, p: &Product, customize: bool) {
@@ -469,7 +626,7 @@ impl App {
         if state
             .live
             .as_ref()
-            .is_some_and(|s| !live || active.is_some_and(|a| a != s.slot.id))
+            .is_some_and(|s| !live || s.pid != p.pid || active.is_some_and(|a| a != s.slot.id))
         {
             state.invalidate();
         }
@@ -484,6 +641,13 @@ impl App {
             .and_then(|set| set.preferences.get(&set.selected))
             .map(|prefs| Tuning::local(p, prefs))
             .unwrap_or_default();
+        let initial_gaming_only = self
+            .product
+            .switches
+            .live
+            .as_ref()
+            .is_some_and(|s| s.snap_tap_gated);
+        let mut gaming_only = initial_gaming_only;
         let mut host = self
             .library
             .products
@@ -534,7 +698,7 @@ impl App {
                     } else if state.waiting.is_some() {
                         caption(ui, tr("Checking switch settings…"));
                     } else if !state.error.is_empty() {
-                        caption(ui, trf!("Showing the local profile. {0}", notice(&state.error)));
+                        caption(ui, trf!("Showing the local profile. {0}", notice(state.error.clone())));
                     } else if table::fixed(p.pid) && state.live.is_some() {
                         caption(ui, tr("Changes are verified on the keyboard."));
                     } else if let Some(s) = state.live.as_ref() {
@@ -585,7 +749,7 @@ impl App {
                         ui.add_space(12.);
                     }
                     if table::priority_on_customize(p.pid) {
-                        next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready));
+                        next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gaming_only));
                         ui.add_space(12.);
                     }
                     if !(table::behavior::zones(p.pid) || table::behavior::interrupts(p.pid)) {
@@ -596,10 +760,19 @@ impl App {
                 }
                 state.keyboard(ui, p, &data, &mut self.boards);
                 let switches = state.controls(ui, p, &data, ready).map(|edit| change(&state.selected, p.model, &data, edit));
-                let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready);
+                let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gaming_only);
                 next = switches.or(priority);
             });
         });
+        if gaming_only != initial_gaming_only {
+            if live
+                && ready
+                && let Some(before) = self.product.switches.live.clone()
+            {
+                self.switch_gaming_gate(p, before, gaming_only);
+            }
+            return;
+        }
         if refresh {
             self.switch_request(p.pid, None);
             return;

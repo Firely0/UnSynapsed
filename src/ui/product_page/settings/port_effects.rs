@@ -16,7 +16,7 @@ use crate::{
 // Paint the monitor and its sampled area instead of relying on font glyphs.
 fn screen_region_icon(ui: &mut Ui, selected: bool, label: &str, region: [i32; 4]) -> bool {
     let (bounds, response) = ui.allocate_exact_size(vec2(42., 34.), Sense::click());
-    let response = response.on_hover_text(label);
+    let response = response.on_hover_text(tr(label));
     let painter = ui.painter();
     let fg = if selected {
         GREEN
@@ -95,7 +95,7 @@ fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
                     ("Bottom half", [0, 50, 100, 100]),
                     ("Center", [25, 25, 75, 75]),
                 ] {
-                    if screen_region_icon(ui, rect == region, tr(label), region) {
+                    if screen_region_icon(ui, rect == region, label, region) {
                         rect = region;
                     }
                 }

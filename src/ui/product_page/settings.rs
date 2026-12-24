@@ -186,6 +186,10 @@ pub(crate) fn group_name(title: &str) -> &str {
     }
 }
 fn custom_panel(p: &Product, name: &str) -> bool {
+    // Native Smart Dimming owns both fields; never add local duplicates.
+    if name == "Smart Dimming" && p.controls.contains(&crate::catalog::Control::SmartDimming) {
+        return true;
+    }
     // Receiver LEDs have a single hardware control. Do not expose a
     // separate local choice on the cable where the LED is absent.
     if name == "Bass Boost" && p.controls.contains(&crate::catalog::Control::BassBoost) {
@@ -468,6 +472,15 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
             include(*c);
         }
     }
+    // Keep the native card registered even before its first successful read.
+    if section == "Lighting" && p.controls.contains(&crate::catalog::Control::SmartDimming) {
+        include(crate::catalog::Control::SmartDimming);
+    }
+    if section == "Customize" {
+        if let Some(c) = crate::catalog::gaming::control(p) {
+            include(c);
+        }
+    }
     let fast = p.switching();
     if section == "Demo"
         && let Some(name) = crate::catalog::levels::surround::demo(p.pid)
@@ -559,9 +572,50 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
             model_fields: vec![],
         });
     }
+    if section == "Customize" && crate::catalog::gaming::software(p) {
+        groups.retain(|g| !g.name.eq_ignore_ascii_case(game_mode::TITLE));
+        groups.push(Group {
+            name: game_mode::TITLE,
+            hardware: None,
+            fields: game_mode::software_fields().iter().collect(),
+            model_fields: vec![],
+        });
+    }
+    if crate::game_keys::section(p) == Some(section) && !groups.iter().any(|g| g.name == "Snap Tap")
+    {
+        groups.push(Group {
+            name: "Snap Tap",
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+    }
     layout::supplement(p, section, &mut groups);
+    adaptive::supplement(p, section, &mut groups);
     // Hide only a redundant charge readout. A panel with editable fields,
     // saved values or a different control must survive even on the same card.
+    if section == "Customize"
+        && App::software_clutch_card_available(p)
+        && !groups.iter().any(|g| g.name == "Sensitivity Clutch")
+    {
+        groups.push(Group {
+            name: "Sensitivity Clutch",
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+    }
+    if section == "Performance"
+        && App::software_fly_card_available(p)
+        && !groups.iter().any(|g| g.name == "On-the-fly Sensitivity")
+    {
+        groups.push(Group {
+            name: "On-the-fly Sensitivity",
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+    }
     if section == "Power"
         && !app.stopped
         && !crate::catalog::room_lights::supported(p.pid)
@@ -661,6 +715,35 @@ impl Form {
     }
 }
 impl App {
+    fn brightness_zones_ready(&self, pid: u16) -> bool {
+        self.hardware.selected == Some(pid)
+            && self.hardware.connected.contains(&pid)
+            && self.hardware.reading != Some(pid)
+            && !self.catalog_preview(pid)
+            && self.hardware.readings.iter().any(|(c, result, _)| {
+                matches!(c, crate::catalog::Control::Zone { .. }) && result.is_ok()
+            })
+            && !self.hardware.readings.iter().any(|(c, result, _)| {
+                matches!(
+                    c,
+                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
+                ) && result.is_err()
+            })
+    }
+
+    fn brightness_zone_controls(&mut self, ui: &mut Ui, p: &Product, section: &str, group: &str) {
+        let ready = self.brightness_zones_ready(p.pid);
+        ui.add_enabled_ui(ready, |ui| {
+            eframe::egui::CollapsingHeader::new(tr("Individual zone controls"))
+                .open(if ready { None } else { Some(false) })
+                .show(ui, |ui| {
+                    if ready {
+                        self.product_controls(ui, p.pid, Some((section, group)));
+                    }
+                });
+        });
+    }
+
     // Move only this gesture's fields into the selected profile. An open
     // local settings form may also contain unrelated edits awaiting Save.
     fn save_completed_preferences(
@@ -773,17 +856,20 @@ impl App {
         let shown = active.filter(|_| !preview).map(|s| self.shown_rule(s));
         ui.add_space(10.);
         let mut requested = running;
-        ui.add_enabled_ui(
-            ready && !editing && (running || start_rule.is_some()),
-            |ui| {
-                field_switch(ui, &mut requested, tr("SMART POLLING RATE SWITCHER")).on_hover_text(
-                    tr("Select different desktop and full-screen rates to start or stop switching."),
-                )
-            },
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(
+                ready && !editing && (running || start_rule.is_some()),
+                |ui| {
+                    field_switch(ui, &mut requested, tr("SMART POLLING RATE SWITCHER")).on_hover_text(
+                        tr("Select different desktop and full-screen rates to start or stop switching."),
+                    );
+                },
+            );
+            crate::ui::style::FeatureDisclosure::polling(p).show(ui);
+        });
         caption(
             ui,
-            tr("Change the polling rate when running games in full screen mode."),
+            tr("Use a separate polling rate for full-screen apps while UnSynapsed is running."),
         );
         if let Some(hz) = saved_rate.filter(|&hz| !supported(hz)) {
             caption(
@@ -854,33 +940,61 @@ impl App {
     }
     fn local_pairs(&mut self, ui: &mut Ui, p: &Product, section: &str, form: &mut Form) {
         use crate::game_keys::{self, Pairs};
-        let field = game_keys::field(section);
-        let enabled = key(section, "Snap Tap", "Enabled");
-        let mut rule = Pairs::from_fields(form.get(&field), form.get(&enabled));
-        let before = rule.clone();
-        ui.add_enabled_ui(!rule.rows.is_empty(), |ui| {
-            layout::switch_title(ui, "Snap Tap", &mut rule.enabled)
-        });
-        caption(
-            ui,
-            tr(
-                "Hold two paired keys to give the most recent press priority. Release it to restore the first key.",
-            ),
-        );
-        self.product
-            .pairs
-            .show(ui, &mut rule, &game_keys::names(), &["Last Input"], 4, Some);
-        if rule != before {
-            form.set(field.clone(), Preference::KeyPairs(Pairs::from_rule(&rule)));
-            form.set(enabled.clone(), Preference::Toggle(rule.enabled));
-            self.save_completed_preferences(p, form, &[field, enabled]);
-        }
-        if rule.enabled {
-            caption(
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            let field = game_keys::field(section);
+            let enabled = key(section, "Snap Tap", "Enabled");
+            let mut rule = Pairs::from_fields(form.get(&field), form.get(&enabled));
+            let before = rule.clone();
+            let editable = !rule.rows.is_empty();
+            super::actuation::pairs::card_header_disclosed(
                 ui,
-                tr("Choose a game in Local key playback to use these pairs."),
+                "Snap Tap",
+                &mut rule.enabled,
+                editable,
+                crate::ui::style::FeatureDisclosure::software_with_origin(
+                    game_keys::official_snap_tap(p),
+                    true,
+                ),
             );
-        }
+            caption(ui, tr("Prioritize the most recently pressed key."));
+            ui.add_space(3.);
+            let gaming_field = game_keys::gaming_only_field();
+            let mut gaming_only = matches!(form.get(&gaming_field), Some(Preference::Toggle(true)));
+            ui.add_enabled_ui(rule.enabled, |ui| {
+                if super::actuation::pairs::gaming_only_option(ui, &mut gaming_only) {
+                    form.set(gaming_field.clone(), Preference::Toggle(gaming_only));
+                    self.save_completed_preferences(p, form, &[gaming_field]);
+                }
+            });
+            // An empty table must remain editable so the first pair can be added.
+            ui.add_enabled_ui(rule.enabled || rule.rows.is_empty(), |ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                self.product.pairs.show(
+                    ui,
+                    &mut rule,
+                    &game_keys::names(),
+                    &["Last Input"],
+                    4,
+                    Some,
+                );
+            });
+            if rule != before {
+                form.set(field.clone(), Preference::KeyPairs(Pairs::from_rule(&rule)));
+                form.set(enabled.clone(), Preference::Toggle(rule.enabled));
+                self.save_completed_preferences(p, form, &[field, enabled]);
+            }
+            if rule.enabled {
+                caption(
+                    ui,
+                    if gaming_only {
+                        tr("Requires local playback and active Gaming Mode.")
+                    } else {
+                        tr("Set up Local key playback for a game.")
+                    },
+                );
+            }
+        });
     }
     fn volume_controls(
         &mut self,
@@ -1019,6 +1133,24 @@ impl App {
             (_, "Screen Saver") if section == "OLED" => "Screen Timeout Options",
             _ => g.name,
         };
+        if section == "Customize"
+            && g.name == "Sensitivity Clutch"
+            && Self::software_clutch_card_available(p)
+        {
+            ui.add_enabled_ui(!self.product.assigning(), |ui| {
+                self.software_clutch_card(ui, p);
+            });
+            return;
+        }
+        if section == "Performance"
+            && g.name == "On-the-fly Sensitivity"
+            && Self::software_fly_card_available(p)
+        {
+            ui.add_enabled_ui(!self.product.assigning(), |ui| {
+                self.software_fly_card(ui, p);
+            });
+            return;
+        }
         if g.name == layout::PAIRING {
             heading(ui, tr(g.name));
             ui.horizontal(|ui| {
@@ -1059,15 +1191,17 @@ impl App {
             return;
         }
         if section == "Performance" && g.name == "Sensitivity Matcher" {
-            heading(ui, tr(g.name));
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, tr(g.name));
+                if layout::unofficial_matcher(p) {
+                    crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show(ui);
+                }
+            });
             ui.add_space(4.);
             self.matcher_controls(ui, Some(p.pid));
             return;
         }
-        if g.name == "Snap Tap"
-            && crate::game_keys::section(p) == Some(section)
-            && layout::plan(p.model, section).is_some_and(|l| layout::with_switch(l, g.name))
-        {
+        if g.name == "Snap Tap" && crate::game_keys::section(p) == Some(section) {
             self.local_pairs(ui, p, section, form);
             return;
         }
@@ -1075,16 +1209,23 @@ impl App {
             self.gaming_card(ui, p, g, form);
             return;
         }
-        let has_zones = self.live_lighting_zones(p.pid);
+        let has_zones = self.live_lighting_zones(p.pid)
+            || p.controls.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
+                )
+            });
         let special_brightness = crate::studio::quick::handles(p.pid)
             && (p.pid == crate::catalog::hanbo::PID
                 || crate::catalog::speakers::v2::lighting(p.pid));
         let inline_lighting_heading = section == "Lighting"
             && ((g.name == "Smart Dimming"
-                && adaptive::panel(p.pid, g.name)
-                && g.fields
-                    .iter()
-                    .any(|f| f.label == "Enabled" && f.kind == "toggle"))
+                && (crate::catalog::smart_dimming::model(p.pid)
+                    || (adaptive::panel(p.pid, g.name)
+                        && g.fields
+                            .iter()
+                            .any(|f| f.label == "Enabled" && f.kind == "toggle"))))
                 || (g.name == "Brightness"
                     && crate::catalog::scenes::candidate(p.pid)
                     && !power_sources::panel(p.pid, g.name)
@@ -1247,9 +1388,7 @@ impl App {
             }
             if let Some(group) = g.hardware.filter(|_| g.name != "Effects") {
                 ui.separator();
-                ui.collapsing(tr("Individual zone controls"), |ui| {
-                    self.product_controls(ui, p.pid, Some((section, group)));
-                });
+                self.brightness_zone_controls(ui, p, section, group);
             }
             return;
         }
@@ -1435,7 +1574,13 @@ impl App {
             self.offer_tutorial(guides::Topic::Dynamic, ui);
         }
         let mut groups = groups(self, p, section);
-        let has_zones = self.live_lighting_zones(p.pid);
+        let has_zones = self.live_lighting_zones(p.pid)
+            || p.controls.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
+                )
+            });
         let studio_in_card = section == "Lighting"
             && crate::catalog::scenes::candidate(p.pid)
             && !crate::studio::quick::handles(p.pid)
@@ -1658,6 +1803,65 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_clutch_card_stays_in_customize_online_and_offline() {
+        let mut app = App::workspace(&Context::default());
+        for pid in [0x67, 0x91] {
+            let p = &PRODUCTS[&pid];
+            for online in [false, true] {
+                if online {
+                    app.hardware.connected.push(pid);
+                } else {
+                    app.hardware.connected.retain(|&connected| connected != pid);
+                }
+                assert_eq!(
+                    groups(&app, p, "Customize")
+                        .iter()
+                        .filter(|g| g.name == "Sensitivity Clutch")
+                        .count(),
+                    1,
+                );
+                assert!(
+                    !groups(&app, p, "Performance")
+                        .iter()
+                        .any(|g| g.name == "Sensitivity Clutch")
+                );
+            }
+        }
+        for pid in [0x62, 0x2b3] {
+            assert!(
+                !groups(&app, &PRODUCTS[&pid], "Customize")
+                    .iter()
+                    .any(|g| g.name == "Sensitivity Clutch")
+            );
+        }
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn software_fly_card_is_performance_only() {
+        let mut app = App::workspace(&Context::default());
+        let p = &PRODUCTS[&0x67];
+        for online in [false, true] {
+            if online {
+                app.hardware.connected.push(p.pid);
+            }
+            assert_eq!(
+                groups(&app, p, "Performance")
+                    .iter()
+                    .filter(|g| g.name == "On-the-fly Sensitivity")
+                    .count(),
+                cfg!(windows) as usize,
+            );
+            assert!(
+                !groups(&app, p, "Customize")
+                    .iter()
+                    .any(|g| g.name == "On-the-fly Sensitivity")
+            );
+        }
+        assert!(app.pending.is_none());
+    }
 
     #[test]
     fn smart_polling_uses_the_existing_card_on_new_connections() {
@@ -2104,6 +2308,14 @@ mod tests {
                     assert!(
                         card.hardware.is_some()
                             || !card.fields.is_empty()
+                            || (section == "Customize"
+                                && card.name == "Sensitivity Clutch"
+                                && App::software_clutch_card_available(p))
+                            || (section == "Performance"
+                                && card.name == "On-the-fly Sensitivity"
+                                && App::software_fly_card_available(p))
+                            || (card.name == crate::game_keys::PANEL
+                                && crate::game_keys::section(p) == Some(section))
                             || matrix_editor(p.pid, section, card.name)
                             || layout::has_pane(p.model, section, card.name)
                             || (card.name == layout::PAIRING && layout::pairing_card(p, section))
@@ -2340,4 +2552,9 @@ mod tests {
         }
         assert!(!PRODUCTS[&680].matches_setting("brightness"));
     }
+}
+
+/// First-run discovery uses the same eligibility as the Performance card.
+pub(in crate::ui) fn welcome_matcher(p: &Product) -> bool {
+    layout::unofficial_matcher(p)
 }

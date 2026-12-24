@@ -52,6 +52,7 @@ pub enum Action {
     Increase,
     Decrease,
     Clutch([u16; 2]),
+    OnTheFly,
 }
 impl Action {
     pub fn label(self) -> String {
@@ -63,6 +64,7 @@ impl Action {
             Self::Increase => "DPI up".into(),
             Self::Decrease => "DPI down".into(),
             Self::Clutch([x, y]) => format!("Sensitivity clutch · {x} × {y}"),
+            Self::OnTheFly => "On-the-fly Sensitivity (software)".into(),
         }
     }
     fn stage(self) -> bool {
@@ -186,6 +188,7 @@ impl Sensor {
         );
         match action {
             Action::Clutch(pair) => Ok(pair),
+            Action::OnTheFly => bail!("A held wheel gesture is required"),
             Action::Increase | Action::Decrease => {
                 let f = panels::sensitivity(self.model).context("Missing DPI range")?;
                 let step = if action == Action::Increase {
@@ -214,6 +217,16 @@ impl Sensor {
         }
     }
     fn set(self, l: &mut Link, slot: u8, old: [u16; 2], new: [u16; 2]) -> Result<()> {
+        self.set_if(l, slot, old, new, || Ok(true))
+    }
+    fn set_if(
+        self,
+        l: &mut Link,
+        slot: u8,
+        old: [u16; 2],
+        new: [u16; 2],
+        valid: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
         let Control::Dpi { tx, max } = self.dpi else {
             bail!("Sensor unavailable")
         };
@@ -225,6 +238,7 @@ impl Sensor {
             self.slot(l)? == slot && self.read(l)? == old,
             "Profile or DPI changed outside the shortcut"
         );
+        ensure!(valid()?, "The sensitivity gesture ended.");
         if old == new {
             return Ok(());
         }
@@ -237,6 +251,22 @@ impl Sensor {
         }
         Ok(())
     }
+}
+
+/// Interactive software stages use the same guarded live path as shortcuts.
+pub(super) fn change_software_dpi(
+    link: &mut Link,
+    slot: u8,
+    before: [u16; 2],
+    target: [u16; 2],
+) -> Result<()> {
+    let sensor = Sensor::new(link.pid).context("No live sensitivity control")?;
+    ensure!(
+        super::software_only_stages(link.pid),
+        "Not a software-only sensor"
+    );
+    ensure!(sensor.accepts(Action::Clutch(target)), "Unsupported DPI");
+    sensor.set(link, slot, before, target)
 }
 
 /// A manual local profile changes selector zero only. If an assignment
@@ -298,12 +328,18 @@ impl LiveDpi {
 /// Dropping the session invalidates even a request still in the worker queue.
 pub enum Trigger {
     Key(u8),
+    Manual([u16; 2], [u16; 2]),
+    Wheel(u8, std::sync::Weak<()>, i32, i32),
     Focus(crate::foreground::Target, std::sync::Weak<()>),
 }
 impl Trigger {
     fn pressed(&self) -> Result<bool> {
         match self {
+            Self::Manual(..) => Ok(true),
             Self::Key(key) => crate::controls::pressed(*key),
+            Self::Wheel(key, owner, _, _) => {
+                Ok(owner.upgrade().is_some() && crate::controls::pressed(*key)?)
+            }
             Self::Focus(target, lease) => Ok(lease.upgrade().is_some() && target.focused()),
         }
     }
@@ -373,6 +409,32 @@ impl Clutch {
         })
     }
 }
+// A detent changes live X/Y by the selected increment. Snap to the actual supported input grid, including at the limits.
+fn wheel_target(sensor: Sensor, current: [u16; 2], ticks: i32, step: i32) -> Result<[u16; 2]> {
+    ensure!(
+        (-16..=16).contains(&ticks) && ticks != 0,
+        "Invalid wheel delta"
+    );
+    let f = panels::sensitivity(sensor.model).context("Missing DPI range")?;
+    let grid = f.input_step.map(i32::from).unwrap_or(f.step);
+    ensure!(
+        grid > 0 && f.step > 0 && f.max >= f.min,
+        "Invalid DPI range"
+    );
+    ensure!(step > 0 && step <= f.max - f.min, "Invalid DPI increment");
+    let step = ((step + grid - 1) / grid) * grid;
+    let max = f.min + (f.max - f.min) / grid * grid;
+    let mut target = current.map(|v| {
+        let n = (i32::from(v) + ticks * step).clamp(f.min, max);
+        (f.min + (n - f.min) / grid * grid) as u16
+    });
+    if f.xy == Some(false) {
+        target[1] = target[0];
+    }
+    stages::check_pair(if sensor.dedicated { WIRED } else { sensor.pid }, target)?;
+    Ok(target)
+}
+
 impl Request {
     pub fn apply(self, routes: &radio::Routes) -> Result<(Change, Option<Clutch>)> {
         let Self {
@@ -381,6 +443,15 @@ impl Request {
             trigger,
             expected,
         } = self;
+        if action == Action::OnTheFly {
+            ensure!(sensor.accepts(action), "Unsupported DPI control");
+            ensure!(
+                matches!(&trigger, Trigger::Wheel(..) | Trigger::Manual(..))
+                    && expected.is_some()
+                    && trigger.pressed()?,
+                "The sensitivity gesture ended."
+            );
+        }
         let mut link = if sensor.dedicated {
             radio::dedicated(sensor.pid, routes)?
         } else {
@@ -392,6 +463,34 @@ impl Request {
             "The active profile changed. Try again."
         );
         let before = sensor.read(&mut link)?;
+        if action == Action::OnTheFly {
+            ensure!(
+                expected.is_some() && trigger.pressed()?,
+                "The sensitivity gesture ended."
+            );
+            let target = match &trigger {
+                Trigger::Wheel(_, _, ticks, step) => wheel_target(sensor, before, *ticks, *step)?,
+                Trigger::Manual(old, target) => {
+                    ensure!(*old == before, "Live DPI changed. Refresh and try again.");
+                    ensure!(sensor.accepts(Action::Clutch(*target)), "Unsupported DPI");
+                    *target
+                }
+                _ => bail!("Invalid live DPI request"),
+            };
+            sensor.set_if(&mut link, slot, before, target, || trigger.pressed())?;
+            return Ok((
+                Change {
+                    pid: sensor.pid,
+                    slot,
+                    dpi: target,
+                },
+                None,
+            ));
+        }
+        ensure!(
+            !matches!(&trigger, Trigger::Wheel(..) | Trigger::Manual(..)),
+            "Invalid wheel action"
+        );
         let target = sensor.target(&mut link, slot, before, action)?;
         let clutch = matches!(action, Action::Clutch(_)) && target != before;
         if clutch && !trigger.pressed()? {
@@ -515,7 +614,7 @@ mod tests {
         for pid in PRODUCTS
             .keys()
             .copied()
-            .filter(|p| super::super::local_stages(*p))
+            .filter(|p| super::super::legacy_local_stages(*p))
         {
             let m = Rc::new(RefCell::new(Mouse {
                 slot: 1,
@@ -536,6 +635,56 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_software_stages_never_register_a_hardware_table() {
+        for p in PRODUCTS
+            .values()
+            .filter(|p| super::super::software_only_stages(p.pid))
+        {
+            let sensor = Sensor::new(p.pid).unwrap();
+            assert!(sensor.stages && sensor.table.is_none());
+            assert!(sensor.accepts(Action::Next));
+        }
+    }
+
+    #[test]
+    fn a_released_wheel_lease_cannot_execute_queued_dpi_work() -> Result<()> {
+        let lease = std::sync::Arc::new(());
+        let trigger = Trigger::Wheel(104, std::sync::Arc::downgrade(&lease), 1, 100);
+        drop(lease);
+        assert!(!trigger.pressed()?);
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_adjustment_clamps_and_preserves_the_live_selector() -> Result<()> {
+        let pid = 0xa8;
+        let sensor = Sensor::new(pid).unwrap();
+        let f = panels::sensitivity(sensor.model).unwrap();
+        let low = [f.min as u16; 2];
+        assert_eq!(wheel_target(sensor, low, -1, 100)?, low);
+        let next = wheel_target(sensor, low, 1, 100)?;
+        assert_eq!(next[0], low[0] + 100);
+        assert_eq!(wheel_target(sensor, low, 1, 400)?[0], low[0] + 400);
+        assert!(wheel_target(sensor, low, 0, 100).is_err());
+        let m = Rc::new(RefCell::new(Mouse {
+            slot: 2,
+            value: low,
+            ..Default::default()
+        }));
+        let mut l = Link {
+            pid,
+            io: Box::new(Mock(m.clone(), [0; 90])),
+        };
+        assert!(sensor.set_if(&mut l, 2, low, next, || Ok(false)).is_err());
+        assert!(m.borrow().writes.is_empty());
+        sensor.set_if(&mut l, 2, low, next, || Ok(true))?;
+        assert_eq!(m.borrow().writes.len(), 1);
+        assert_eq!(m.borrow().writes[0][0], 0);
+        assert_eq!(m.borrow().value, next);
         Ok(())
     }
 

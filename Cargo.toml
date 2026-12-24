@@ -186,7 +186,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["blocking-ap
 
 [package]
 name = "unsynapsed"
-version = "0.3.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 description = "Offline control panel for Razer devices"

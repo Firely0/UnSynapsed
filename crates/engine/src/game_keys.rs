@@ -18,7 +18,7 @@ pub mod pointer;
 pub mod response;
 
 pub const PANEL: &str = "Snap Tap";
-pub fn section(p: &Product) -> Option<&'static str> {
+fn official_section(p: &Product) -> Option<&'static str> {
     if Feature::Tap.available(p.pid) {
         return None;
     }
@@ -28,8 +28,37 @@ pub fn section(p: &Product) -> Option<&'static str> {
             .any(|f| f.title == PANEL)
     })
 }
+/// Official model feature metadata is not proof of native protocol support.
+pub fn official_snap_tap(p: &Product) -> bool {
+    Feature::Tap.available(p.pid) || official_section(p).is_some()
+}
+/// Host input tools are available independently of model panel metadata.
+pub fn software_keyboard(p: &Product) -> bool {
+    matches!(p.family, "Keyboard" | "Laptop" | "Keypad")
+}
+/// Legacy fallback predicate: describes backend availability, not feature origin.
+/// Native capability always wins, including when a native read fails.
+pub fn unofficial(p: &Product) -> bool {
+    software_keyboard(p) && !Feature::Tap.available(p.pid)
+}
+pub fn section(p: &Product) -> Option<&'static str> {
+    if Feature::Tap.available(p.pid) {
+        return None;
+    }
+    official_section(p).or_else(|| unofficial(p).then_some("Customize"))
+}
 pub fn field(section: &str) -> String {
     preference_key(section, PANEL, "Key pairs")
+}
+/// Shared host-side preference, independent of the native pair table.
+pub fn gaming_only_field() -> String {
+    preference_key("Customize", PANEL, "Apply only when Gaming Mode is active")
+}
+pub fn gaming_only(prefs: &crate::product::Preferences) -> bool {
+    matches!(
+        prefs.get(&gaming_only_field()),
+        Some(Preference::Toggle(true))
+    )
 }
 pub fn pair_key(id: u8) -> bool {
     // Physical letters, the number row, Space, punctuation, arrows and
@@ -81,6 +110,20 @@ impl Pairs {
             pairs.rule(matches!(enabled, Some(Preference::Toggle(true))))
         } else {
             Self(vec![[4, 7]]).rule(matches!(enabled, Some(Preference::Toggle(true))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod feature_origin_tests {
+    use super::*;
+
+    #[test]
+    fn official_snap_tap_is_independent_of_native_backend() {
+        for pid in [0x02b3, 0x02b4] {
+            let p = &crate::catalog::PRODUCTS[&pid];
+            assert!(official_snap_tap(p));
+            assert!(unofficial(p));
         }
     }
 }

@@ -23,6 +23,8 @@ pub(super) struct State {
     tester: Option<PadTest>,
     check: Option<Instant>,
     pub(super) blocks: Option<crate::game_input::blocking::Session>,
+    pub(super) native_tap:
+        std::collections::BTreeMap<u16, (String, crate::catalog::units::Unit, std::sync::Arc<()>)>,
 }
 impl App {
     pub(in crate::ui) fn foreground_inputs(&self, pid: u16) -> bool {
@@ -76,7 +78,74 @@ impl App {
             && Config::reviewed(product, set, &self.library.macros)
                 .is_ok_and(|c| c == session.config)
     }
+    /// A software-only selector follows the same policy as Gaming Mode.
+    /// Where there is a native indicator, require a fresh worker read for
+    /// the current physical device and slot instead of trusting the draft.
+    fn snap_tap_gaming_active(&self, config: &Config) -> bool {
+        use crate::catalog::{Value, gaming, onboard};
+        let Some(pid) = config.gaming_only else {
+            return true;
+        };
+        let Some(p) = PRODUCTS.get(&pid) else {
+            return false;
+        };
+        if !self.hardware.connected.contains(&pid)
+            || self.catalog_inactive(pid, false)
+            || self.switching_busy()
+        {
+            return false;
+        }
+        if gaming::control(p).is_some() {
+            let Some(unit) = self.hardware.arrival(pid) else {
+                return false;
+            };
+            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
+                let Some(slot) = self.active_catalog_slot(pid) else {
+                    return false;
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            return self.worker.gaming_active(pid, unit, slot);
+        }
+        let Some(mode) = self
+            .library
+            .products
+            .get(&p.model)
+            .and_then(|set| set.preferences.get(&set.selected))
+            .and_then(gaming::local)
+        else {
+            return false;
+        };
+        let game = match mode {
+            Value::FullscreenOnly => {
+                crate::foreground::polling_active().is_some_and(|(full, _)| full)
+            }
+            Value::GameOnly => self.games.game_open(),
+            _ => false,
+        };
+        gaming::desired(mode, game) == Some(true)
+    }
     pub(super) fn poll_game_keys(&mut self, ctx: &Context) {
+        let mut native = std::mem::take(&mut self.game_keys.native_tap);
+        native.retain(|&pid, (profile, unit, _)| {
+            !self.closing
+                && !self.stopped
+                && self.hardware.arrival(pid) == Some(*unit)
+                && self.hardware.connected.contains(&pid)
+                && !self.catalog_inactive(pid, false)
+                && PRODUCTS
+                    .get(&pid)
+                    .and_then(|p| self.library.products.get(&p.model))
+                    .map_or(profile.as_str() == "Default", |set| {
+                        set.selected.as_str() == profile.as_str()
+                    })
+        });
+        self.game_keys.native_tap = native;
+        if !self.game_keys.native_tap.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         self.poll_keyboard_blocks(ctx);
         self.poll_pad_test(ctx);
         self.poll_linked_keys(ctx);
@@ -131,8 +200,13 @@ impl App {
             return;
         }
         self.game_keys.check = Some(Instant::now());
+        let gaming = self
+            .game_keys
+            .armed
+            .as_ref()
+            .is_some_and(|session| self.snap_tap_gaming_active(&session.config));
         if let Some(session) = self.game_keys.armed.as_mut()
-            && let Err(e) = session.poll()
+            && let Err(e) = session.poll(gaming)
         {
             self.game_keys.armed = None;
             self.info(format!("Local key playback stopped. {e:#}"));
@@ -149,6 +223,8 @@ impl App {
                 tr("Testing switches")
             } else if s.typing_mode() {
                 tr("Typing Mode")
+            } else if s.active() && s.waiting_gaming() {
+                tr("Snap Tap waiting for Gaming Mode")
             } else if s.active() {
                 tr("On")
             } else {

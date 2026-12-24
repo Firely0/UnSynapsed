@@ -403,6 +403,8 @@ pub(super) fn panel(ui: &mut Ui, o: Pos2, p: &mut Profile, ruler: Ruler) {
         true,
         true,
         false,
+        false,
+        None,
     );
 }
 
@@ -414,6 +416,8 @@ fn rows(
     stages: bool,
     resizable: bool,
     two_way: bool,
+    local: bool,
+    local_pid: Option<u16>,
 ) {
     let o = area.min;
     let width = area.width();
@@ -428,8 +432,18 @@ fn rows(
             let inset = if compact { 0. } else { 20. };
             label_at(ui, o, inset, 16., tr("Sensitivity Stages"));
             let mut next = multi;
-            let x = (inset + 12. + text_width(ui, tr("Sensitivity Stages"), 14.)).max(inset + 120.);
-            toggle(ui, o + vec2(x, 7.), "stages", &mut next);
+            let toggle_x = inset + (12. + text_width(ui, tr("Sensitivity Stages"), 14.)).max(120.);
+            toggle(ui, o + vec2(toggle_x, 7.), "stages", &mut next);
+            if local {
+                let at = o + vec2(toggle_x + 40., 16.);
+                // Reserve the native counter and Add stage button positions.
+                let right = if next { width - 174. } else { width - 20. };
+                let room = o.x + right - at.x;
+                local_pid
+                    .map(crate::ui::style::FeatureDisclosure::stages)
+                    .unwrap_or(crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA)
+                    .show_compact(ui, at, room, "software-stages-note");
+            }
             if next != multi {
                 toggle_stages(p);
             }
@@ -722,6 +736,8 @@ pub(super) fn catalog(
             stages,
             resizable,
             two_way.is_some(),
+            local,
+            Some(pid),
         );
     }
     if stages {
@@ -732,10 +748,6 @@ pub(super) fn catalog(
             options.split.pop();
         }
         if local {
-            caption(
-                ui,
-                tr("Stages are saved in this profile. Only the selected DPI is sent to the mouse."),
-            );
             let [x, y] = p.stages[p.active];
             *edit = Value::Dpi(x, y);
             if p.stages.len() > 1 {

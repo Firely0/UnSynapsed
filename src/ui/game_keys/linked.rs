@@ -497,7 +497,8 @@ impl App {
                     continue;
                 }
             }
-            if focused && let Err(e) = s.poll() {
+            let gaming = focused && self.snap_tap_gaming_active(&s.config);
+            if focused && let Err(e) = s.poll(gaming) {
                 self.game_keys.failed_link = Some(s.game.clone());
                 self.info(format!("Local key playback stopped. {e:#}"))
             } else {
@@ -576,6 +577,8 @@ impl App {
                             },
                             if paused {
                                 tr("Paused")
+                            } else if s.active() && s.waiting_gaming() {
+                                tr("Snap Tap waiting for Gaming Mode")
                             } else if s.active() {
                                 tr("On")
                             } else {

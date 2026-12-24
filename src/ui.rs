@@ -395,6 +395,10 @@ impl App {
         self.worker.submit_on(job, arrival)
     }
     fn send(&mut self, job: Job) {
+        // A new UI operation invalidates a held wheel gesture. Its own
+        // request temporarily takes the gesture out of Shortcuts.
+        #[cfg(windows)]
+        self.stop_fly();
         // Auto-detect on an already open route is a read. Reopening it
         // tears down local settings and would also synthesize an arrival.
         if let Job::Open(pid) = &job
@@ -925,7 +929,16 @@ impl App {
                 Reply::Switched(result) => self.switched(result),
                 Reply::ObservedDpi(change) => self.notify_dpi(change.pid, change.slot, change.dpi),
                 Reply::CalibrateKeys(pid, result) => self.switch_calibration_reply(pid, result),
-                Reply::Actuation(pid, result) => self.product.switches.received(pid, result),
+                Reply::Actuation(pid, result) => {
+                    if result.as_ref().map_or(true, |s| !s.snap_tap_gated) {
+                        self.game_keys.native_tap.remove(&pid);
+                    }
+                    self.product.switches.received(pid, result);
+                }
+                Reply::SnapTapGateStopped(pid) => {
+                    self.game_keys.native_tap.remove(&pid);
+                    self.product.switches.gate_stopped(pid);
+                }
                 Reply::GlobalBrightness(report) => {
                     self.brightness_received();
                     self.msg = report.message();
@@ -973,10 +986,33 @@ impl App {
                         if self.online && self.pid == change.pid && self.snap.slot == change.slot {
                             self.snap.dpi = change.dpi;
                         } else if self.hardware.selected == Some(change.pid) {
-                            self.hardware.queue_read(change.pid);
+                            if self.fly_controls_pid(change.pid) {
+                                // Show confirmed live DPI without touching the stored stage table.
+                                for (control, reading, edit) in &mut self.hardware.readings {
+                                    if matches!(control, crate::catalog::Control::Dpi { .. }) {
+                                        let value = crate::catalog::Value::Dpi(
+                                            change.dpi[0],
+                                            change.dpi[1],
+                                        );
+                                        if edit
+                                            .as_ref()
+                                            .is_some_and(|v| reading.as_ref().ok() == Some(v))
+                                        {
+                                            *edit = Some(value);
+                                        }
+                                        *reading = Ok(value);
+                                    }
+                                }
+                            } else {
+                                self.hardware.queue_read(change.pid);
+                            }
                         }
                     }
-                    Err(e) => self.msg = e,
+                    Err(e) => {
+                        #[cfg(windows)]
+                        self.stop_fly();
+                        self.msg = e;
+                    }
                 },
                 Reply::SlotChanged(snapshot) => {
                     let changed = self.current_mouse_slot().is_some()
@@ -1556,6 +1592,7 @@ impl App {
             id: Id::new(("mouse-assignment", key)),
             title: &title,
             current: self.action.clone(),
+            display_kind: self.action.kind,
             types: &types,
             pid: self.pid,
             model: WIRED,
@@ -1620,7 +1657,7 @@ impl App {
         };
         heading(ui, tr(name));
         ui.spacing_mut().combo_width = 204.;
-        if let Some(next) = self.assignment_actions(ui, false, WIRED, &self.action.clone()) {
+        if let Some(next) = self.assignment_actions(ui, false, WIRED, &self.action.clone(), false) {
             self.action = next;
             self.local_macro = None;
         }
@@ -2600,6 +2637,7 @@ impl eframe::App for App {
                             ui.label(tr("Switch polling rates while UnSynapsed is running."));
                             if crate::catalog::PRODUCTS[&rule.pid].software_switching() {
                                 caption(ui, tr("UnSynapsed handles switching in software. Support varies by device and connection."));
+                                caption(ui, tr(BETA_TOOLTIP));
                             }
                             caption(ui, message);
                             caption(ui, tr("Stop switching on the original profile to restore the desktop rate before disconnecting or changing slots."));

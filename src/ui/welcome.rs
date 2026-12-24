@@ -14,9 +14,23 @@ enum Action {
     Back,
     Save,
     Done,
+    Start,
+    Finish,
+    Previous,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Devices,
+    Import,
+    Features,
 }
 
 pub(super) struct Welcome {
+    step: Step,
+    scan_started: bool,
+    scan_since: Option<std::time::Instant>,
+    device_order: Vec<u16>,
     detected: Option<PathBuf>,
     libraries: imports::Libraries,
     selected: Option<synapse::sources::Library>,
@@ -25,7 +39,7 @@ pub(super) struct Welcome {
     browser: file_browser::Browser,
     profiles: bool,
     macros: bool,
-    pending: Option<Pending<Review>>,
+    pending: Option<Pending<(Review, Option<String>)>>,
     review: Option<Review>,
     error: Option<String>,
 }
@@ -68,6 +82,10 @@ impl Welcome {
             .ok()
             .filter(|p| p.join("CURRENT").is_file());
         Self {
+            step: Step::Devices,
+            scan_started: false,
+            scan_since: None,
+            device_order: Vec::new(),
             manual: detected.is_none(),
             detected,
             libraries: Default::default(),
@@ -110,7 +128,7 @@ impl Welcome {
         let (profiles, macros) = (self.profiles, self.macros);
         self.error = None;
         match Pending::spawn(move || {
-            if let Some(paths) = installed {
+            let review = if let Some(paths) = installed {
                 Review::read(
                     before,
                     model,
@@ -121,7 +139,8 @@ impl Welcome {
                 stage(&source, before, model, profiles, macros)
             } else {
                 anyhow::bail!("Select a source to import")
-            }
+            }?;
+            Ok((review, None))
         }) {
             Ok(task) => self.pending = Some(task),
             Err(e) => self.error = Some(format!("Could not start import. {e}")),
@@ -134,14 +153,43 @@ impl Welcome {
         };
         self.pending = None;
         match result {
-            Ok(review) => self.review = Some(review),
+            Ok((review, error)) => {
+                self.review = Some(review);
+                self.error = error;
+            }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
 
     fn show(&mut self, ctx: &Context, app: &mut App) -> Action {
+        if self.step == Step::Devices && !self.scan_started {
+            self.scan_started = true;
+            self.scan_since = Some(std::time::Instant::now());
+            app.discover();
+        }
+        let scanning = app.scan.is_some();
+        let can_continue = !scanning
+            || self
+                .scan_since
+                .is_some_and(|start| start.elapsed() >= Duration::from_secs(15));
+        if scanning {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        // Preserve discovery order, deduplicating connection variants by model.
+        let mut names = std::collections::BTreeMap::new();
+        for pid in app.hardware.connected_models() {
+            if let Some(p) = crate::catalog::PRODUCTS.get(&pid) {
+                names.entry(p.model).or_insert(p);
+                if !self.device_order.contains(&p.model) {
+                    self.device_order.push(p.model);
+                }
+            }
+        }
+        if !scanning {
+            self.device_order.retain(|model| names.contains_key(model));
+        }
         self.poll(ctx);
-        if self.pending.is_none() && self.review.is_none() {
+        if self.step == Step::Import && self.pending.is_none() && self.review.is_none() {
             ctx.input(|i| match i.raw.dropped_files.as_slice() {
                 [one] => self.drop_file(one.path()),
                 [] => {}
@@ -163,7 +211,7 @@ impl Welcome {
             )
             .backdrop_color(Color32::from_black_alpha(172))
             .show(ctx, |ui| {
-                ui.set_width((available.width() - 86.).clamp(270., 514.));
+                ui.set_width((available.width() - 86.).clamp(270., 700.));
                 // The modal blocks the toolbar. Let users correct the detected
                 // language before deciding whether to import anything.
                 let (header, _) =
@@ -179,20 +227,123 @@ impl Welcome {
                 let galley = input_line(ui, &title, size, available_width, INK);
                 ui.painter()
                     .galley(start - vec2(0., galley.size().y / 2.), galley, INK);
-                let load_error = app.load_error.as_deref();
+                let load_error = app.load_error.clone();
                 ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+                    for (index, (step, label)) in [(Step::Devices, "Connected hardware"), (Step::Import, "Import"), (Step::Features, "Experimental features")].into_iter().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.set_width(width);
+                            let (bar, _) = ui.allocate_exact_size(vec2(width, 3.), Sense::hover());
+                            let current = self.step as usize;
+                            ui.painter().rect_filled(bar, 1., if index <= current { GREEN } else { EDGE });
+                            ui.label(RichText::new(tr(label)).size(12.).color(if self.step == step { GREEN } else { INK }));
+                        });
+                    }
+                });
+                ui.separator();
                 let mut allow = false;
                 ScrollArea::vertical()
-                    .id_salt(("setup-body", self.review.is_some()))
-                    .max_height((available.height() - 210.).max(130.))
+                    .id_salt(("setup-body", self.step as usize, self.review.is_some()))
+                    .max_height((available.height() - 250.).clamp(100., 520.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        allow = self.body(ui, load_error);
+                        match self.step {
+                            Step::Devices => {
+                                ui.horizontal(|ui| {
+                                    heading(ui, tr("Connected hardware"));
+                                    ui.label(RichText::new(format!("({})", names.len())).color(Color32::GRAY));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !scanning && command(ui, tr("Rescan USB")).clicked() {
+                                            self.scan_since = Some(std::time::Instant::now());
+                                            app.discover();
+                                        }
+                                    });
+                                });
+                                let columns = if ui.available_width() >= 560. { 3 } else { 2 };
+                                let width = (ui.available_width() - (columns - 1) as f32 * 8.) / columns as f32;
+                                let mut products: Vec<_> = self.device_order.iter()
+                                    .filter_map(|model| names.get(model).copied().map(Some))
+                                    .collect();
+                                if scanning { products.push(None); }
+                                for chunk in products.chunks(columns) {
+                                    ui.horizontal(|ui| {
+                                        for p in chunk {
+                                            Frame::new().fill(BG).corner_radius(5).inner_margin(8).show(ui, |ui| {
+                                                ui.set_width((width - 16.).max(40.));
+                                                ui.vertical_centered(|ui| {
+                                                    if let Some(p) = p {
+                                                    let (image, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.), Sense::hover());
+                                                    if !app.photos.draw(ui, p.model, image) {
+                                                        app.artwork.device_symbol(ui, p.family, image.center(), 44.);
+                                                    }
+                                                    ui.label(RichText::new(p.name).size(13.).color(INK));
+                                                    } else {
+                                                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 80.), Layout::centered_and_justified(eframe::egui::Direction::TopDown), |ui| { ui.spinner(); });
+                                                        ui.label(tr("Checking USB devices…"));
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
+                                    ui.add_space(5.);
+                                }
+                                if names.is_empty() && app.scan.is_none() {
+                                    caption(ui, tr("No devices detected. Browse offline or reconnect a device."));
+                                }
+                            }
+                            Step::Import => allow = self.body(ui, load_error.as_deref()),
+                            Step::Features => {
+                                heading(ui, tr("Experimental features"));
+                                caption(ui, tr("Available experimental features for your connected devices."));
+                                for (model, name, features) in experimental(app) {
+                                    ui.add_space(8.);
+                                    Frame::new().fill(BG).inner_margin(12).corner_radius(4).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (image, _) = ui.allocate_exact_size(vec2(82., 64.), Sense::hover());
+                                            app.photos.draw(ui, model, image);
+                                            ui.label(RichText::new(name).strong().color(GREEN));
+                                        });
+                                        for (feature, native, official) in features {
+                                            ui.separator();
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new(tr(feature)).color(INK).strong());
+                                                let disclosure = match (feature, native) {
+                                                    ("On-the-fly Sensitivity", false) => crate::ui::style::FeatureDisclosure::fly(),
+                                                    ("Smart Dimming", false) => crate::ui::style::FeatureDisclosure::software_dimming(model),
+                                                    (_, true) => crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA,
+                                                    _ => crate::ui::style::FeatureDisclosure::software_with_origin(official, true),
+                                                };
+                                                disclosure.show(ui);
+                                            });
+                                            if let Some(description) = feature_description(feature, native) {
+                                                caption(ui, tr(description));
+                                            }
+                                        }
+                                    });
+                                }
+                                caption(ui, tr("No experimental features are enabled by this setup."));
+                            }
+                        }
                     });
                 ui.add_space(14.);
                 ui.separator();
                 ui.add_space(8.);
-                action = self.buttons(ui, allow, load_error.is_none());
+                action = match self.step {
+                    Step::Import => self.buttons(ui, allow, load_error.is_none()),
+                    step => {
+                        let mut next = Action::None;
+                        ui.horizontal(|ui| {
+                            if step == Step::Features && command(ui, tr("Back")).clicked() { next = Action::Previous; }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if step == Step::Devices && primary(ui, tr("Get Started"), can_continue) { next = Action::Start; }
+                                if step == Step::Features && primary(ui, tr("Continue to Dashboard"), true) { next = Action::Finish; }
+                            });
+                        });
+                        next
+                    }
+                };
             });
         action
     }
@@ -298,17 +449,18 @@ impl Welcome {
                 {
                     action = Action::Back;
                 }
-            } else if command(ui, tr("Skip for now")).clicked() {
-                action = Action::Skip;
+            } else {
+                if command(ui, tr("Back")).clicked() {
+                    action = Action::Previous;
+                }
+                if command(ui, tr("Skip for now")).clicked() {
+                    action = Action::Skip;
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(review) = &self.review {
                     if review.pending() {
-                        if primary(
-                            ui,
-                            tr("Update preview"),
-                            can_save && self.error.is_none() && review.can_refresh(),
-                        ) {
+                        if primary(ui, tr("Update preview"), can_save && review.can_refresh()) {
                             action = Action::Refresh;
                         }
                     } else if review.before == review.after {
@@ -383,22 +535,150 @@ fn option(ui: &mut Ui, value: &mut bool, label: &str, detail: &str) {
         });
 }
 
+// Reuse the existing localized descriptions from the device cards.
+fn feature_description(feature: &str, native: bool) -> Option<&'static str> {
+    Some(match feature {
+        "Smart Polling Rate Switcher" => {
+            "Use a separate polling rate for full-screen apps while UnSynapsed is running."
+        }
+        "On-the-fly Sensitivity" => "Hold a button and scroll to adjust DPI.",
+        "Sensitivity Stages" => {
+            "Stages are saved in this profile. Only the selected DPI is sent to the mouse."
+        }
+        "Sensitivity Matcher" => {
+            "Match the sensitivity of your mouse to a previously calibrated mouse."
+        }
+        "Smart Dimming" if native => "Dim the mouse during wireless use with its onboard sensor.",
+        "Smart Dimming" => "Dim lighting during wireless use to save power.",
+        "Snap Tap" => {
+            "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap."
+        }
+        _ => return None,
+    })
+}
+
+fn experimental(app: &App) -> Vec<(u16, &'static str, Vec<(&'static str, bool, bool)>)> {
+    let mut rows =
+        std::collections::BTreeMap::<u16, (&'static str, Vec<(&'static str, bool, bool)>)>::new();
+    for pid in app.hardware.connected_models() {
+        // A dock-synthesized wired endpoint is not proof of other live capabilities.
+        if !app.hardware.connected.contains(&pid) {
+            if crate::catalog::smart_dimming::unofficial_native(pid)
+                && app.hardware.dock_route(pid).is_some()
+            {
+                if let Some(p) = crate::catalog::PRODUCTS.get(&pid) {
+                    rows.entry(p.model)
+                        .or_insert((p.name, vec![("Smart Dimming", true, false)]));
+                }
+            }
+            continue;
+        }
+        let Some(p) = crate::catalog::PRODUCTS.get(&pid) else {
+            continue;
+        };
+        let mut features = Vec::new();
+        if p.software_switching() {
+            features.push((
+                "Smart Polling Rate Switcher",
+                false,
+                crate::ui::style::official_polling(p.model),
+            ));
+        }
+        if App::software_fly_card_available(p) {
+            features.push(("On-the-fly Sensitivity", false, false));
+        }
+        if App::software_clutch_card_available(p) {
+            features.push(("Sensitivity Clutch", false, false));
+        }
+        if crate::catalog::local_stages(pid) {
+            features.push((
+                "Sensitivity Stages",
+                false,
+                crate::ui::style::official_stages(p.model),
+            ));
+        }
+        if crate::game_keys::unofficial(p) {
+            features.push(("Snap Tap", false, crate::game_keys::official_snap_tap(p)));
+        }
+        if crate::catalog::scenes::adaptive::unofficial_dimming(pid) {
+            features.push((
+                "Smart Dimming",
+                false,
+                crate::catalog::smart_dimming::official_model(p.model),
+            ));
+        }
+        if crate::catalog::smart_dimming::unofficial_native(pid)
+            && app.hardware.dock_route(pid).is_some()
+        {
+            features.retain(|(name, _, _)| *name != "Smart Dimming");
+            features.push(("Smart Dimming", true, false));
+        }
+        if product_page::settings::welcome_matcher(p) {
+            features.push(("Sensitivity Matcher", false, false));
+        }
+        if !features.is_empty() {
+            let row = rows.entry(p.model).or_insert((p.name, Vec::new()));
+            for feature in features {
+                if !row.1.contains(&feature) {
+                    row.1.push(feature);
+                }
+            }
+        }
+    }
+    rows.into_iter()
+        .map(|(model, (name, features))| (model, name, features))
+        .collect()
+}
+
 impl App {
+    fn advance_welcome(&mut self, dialog: &mut Welcome) -> bool {
+        if experimental(self).is_empty() {
+            if self.finish_welcome() {
+                self.go(Screen::Dashboard);
+                return true;
+            }
+        } else {
+            dialog.step = Step::Features;
+        }
+        false
+    }
+
     pub(super) fn welcome_screen(&mut self, ctx: &Context) {
         let Some(mut dialog) = self.welcome.take() else {
             return;
         };
         match dialog.show(ctx, self) {
             Action::None => {}
+            Action::Start => dialog.step = Step::Import,
+            Action::Previous => {
+                dialog.step = if dialog.step == Step::Features {
+                    Step::Import
+                } else {
+                    Step::Devices
+                }
+            }
+            Action::Finish => {
+                if self.finish_welcome() {
+                    self.go(Screen::Dashboard);
+                    return;
+                }
+            }
             Action::Read => {
                 dialog.read(&self.library, route(self.pid).model);
                 ctx.request_repaint();
             }
             Action::Refresh => {
-                let review = dialog.review.take().unwrap();
-                match Pending::spawn(move || review.refresh()) {
-                    Ok(task) => dialog.pending = Some(task),
-                    Err(e) => dialog.error = Some(format!("Could not update preview. {e}")),
+                if let Some(review) = dialog.review.take() {
+                    dialog.error = None;
+                    match Pending::spawn_with_input(review, |review| {
+                        Ok(review.refresh_recoverable())
+                    }) {
+                        Ok(task) => dialog.pending = Some(task),
+                        Err((review, e)) => {
+                            dialog.review = Some(review);
+                            dialog.error = Some(format!("Could not update preview. {e}"));
+                        }
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -408,12 +688,14 @@ impl App {
                 dialog.error = None;
             }
             Action::Done | Action::Skip => {
-                self.finish_welcome();
-                return;
+                if self.advance_welcome(&mut dialog) {
+                    return;
+                }
             }
             Action::Save => {
                 let review = dialog.review.as_mut().unwrap();
-                if review.pending()
+                if dialog.error.is_some()
+                    || review.pending()
                     || review.before != self.library
                     || route(self.pid).model.key != review.model.key
                 {
@@ -432,10 +714,11 @@ impl App {
                     {
                         self.first_macro();
                     }
-                    if self.finish_welcome() {
-                        self.info("Import complete. Your selections were saved locally. Device settings are unchanged.");
+                    dialog.review = None;
+                    self.info("Import complete. Your selections were saved locally. Device settings are unchanged.");
+                    if self.advance_welcome(&mut dialog) {
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -457,6 +740,10 @@ mod tests {
         ]}"#;
         std::fs::write(&source, bytes)?;
         let mut setup = Welcome {
+            step: Step::Import,
+            scan_started: true,
+            scan_since: None,
+            device_order: Vec::new(),
             detected: None,
             libraries: Default::default(),
             selected: Some(synapse::sources::Library {
@@ -563,6 +850,10 @@ mod tests {
         );
         assert_eq!(preview.after.macros.len(), 2);
         let mut welcome = Welcome {
+            step: Step::Import,
+            scan_started: true,
+            scan_since: None,
+            device_order: Vec::new(),
             detected: None,
             libraries: Default::default(),
             selected: None,
@@ -589,7 +880,12 @@ mod tests {
                 |ui| action = welcome.show(ui.ctx(), &mut app),
             );
             assert!(action == Action::None);
-            output
+            let import_count = output
+                .shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Import"))
+                .count();
+            let names = output
                 .shapes
                 .into_iter()
                 .filter_map(|s| match s.shape {
@@ -599,13 +895,14 @@ mod tests {
                     )),
                     _ => None,
                 })
-                .collect::<std::collections::BTreeMap<_, _>>()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            (names, import_count)
         };
         for _ in 0..3 {
             frame(vec![]);
         }
-        let names = frame(vec![]);
-        assert!(names.contains_key("Keep “Second”") && names.contains_key("Import"));
+        let (names, import_count) = frame(vec![]);
+        assert!(names.contains_key("Keep “Second”") && import_count == 2);
         let pos = names["Reuse “First”"];
         frame(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
@@ -616,8 +913,8 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
         }
-        let names = frame(vec![]);
-        assert!(names.contains_key("Update preview") && !names.contains_key("Import"));
+        let (names, import_count) = frame(vec![]);
+        assert!(names.contains_key("Update preview") && import_count == 1);
         let review = welcome.review.take().unwrap().refresh()?;
         assert_eq!(review.after.macros.len(), 1);
         assert_eq!(review.after.macros[0].name, "First");

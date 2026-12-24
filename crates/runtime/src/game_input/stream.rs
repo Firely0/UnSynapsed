@@ -380,6 +380,7 @@ struct Shared {
     target: Option<Target>,
     watch: Instant,
     enabled: bool,
+    pair_priority: bool,
 }
 type Status = Arc<Mutex<Shared>>;
 pub(super) struct Stream {
@@ -399,6 +400,7 @@ impl Stream {
             target: None,
             watch: Instant::now(),
             enabled: false,
+            pair_priority: true,
         }));
         let copy = status.clone();
         let thread = thread::Builder::new()
@@ -443,6 +445,9 @@ impl Stream {
         if s.connected && s.results.iter().all(|r| r.ready()) {
             s.enabled = true;
         }
+    }
+    pub(super) fn pair_priority(&self, allowed: bool) {
+        self.state().pair_priority = allowed;
     }
     pub fn poll(&mut self, target: Option<&Target>, update: bool) -> Result<()> {
         if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
@@ -548,6 +553,7 @@ struct Clock {
     positions: Vec<Travel>,
     motion: Vec<response::Motion>,
     winners: Vec<Option<usize>>,
+    pair_outputs: Vec<[bool; 2]>,
     due: Vec<Option<Instant>>,
 }
 impl Clock {
@@ -556,10 +562,17 @@ impl Clock {
             positions: vec![Travel::default(); plan.rows.len()],
             motion: vec![response::Motion::default(); plan.rows.len()],
             winners: vec![None; plan.priority.len()],
+            pair_outputs: vec![[false; 2]; plan.priority.len()],
             due: vec![None; plan.rows.len() * 4],
         }
     }
-    fn update(&mut self, plan: &Plan, frame: &[u16; 256], mut emit: impl FnMut(usize, Edge)) {
+    fn update(
+        &mut self,
+        plan: &Plan,
+        frame: &[u16; 256],
+        priority: bool,
+        mut emit: impl FnMut(usize, Edge),
+    ) {
         let mut rising = [None; 4];
         for (index, (pos, action)) in self.positions.iter_mut().zip(&plan.rows).enumerate() {
             if let Rule::Switch(settings) = action.rule {
@@ -582,28 +595,33 @@ impl Clock {
                 emit(index * 4 + row, e)
             });
         }
-        for (([a, b], winner), pressed) in plan
-            .priority
-            .iter()
-            .copied()
-            .zip(&mut self.winners)
-            .zip(rising)
-        {
-            let next = match (self.motion[a].held(), self.motion[b].held()) {
-                (false, false) => None,
-                (true, false) => Some(a),
-                (false, true) => Some(b),
-                (true, true) => pressed.or(*winner),
+        for (i, [a, b]) in plan.priority.iter().copied().enumerate() {
+            let held = [self.motion[a].held(), self.motion[b].held()];
+            let next = match held {
+                [false, false] => None,
+                [true, false] => Some(a),
+                [false, true] => Some(b),
+                [true, true] => rising[i].or(self.winners[i]),
             };
-            if next != *winner {
-                if let Some(i) = *winner {
-                    emit(i * 4, Edge::Release);
+            self.winners[i] = next;
+            let desired = if priority {
+                [next == Some(a), next == Some(b)]
+            } else {
+                held
+            };
+            // Release all losing outputs before making any new ones.
+            let previous = self.pair_outputs[i];
+            for (j, row) in [a, b].into_iter().enumerate() {
+                if previous[j] && !desired[j] {
+                    emit(row * 4, Edge::Release);
                 }
-                if let Some(i) = next {
-                    emit(i * 4, Edge::Press);
-                }
-                *winner = next;
             }
+            for (j, row) in [a, b].into_iter().enumerate() {
+                if !previous[j] && desired[j] {
+                    emit(row * 4, Edge::Press);
+                }
+            }
+            self.pair_outputs[i] = desired;
         }
     }
     fn event(&mut self, index: usize, edge: Edge, now: Instant) {
@@ -639,7 +657,7 @@ fn read(
     let mut last = Instant::now();
     let mut chord = super::typing::Chord::default();
     loop {
-        let (target, paused) = {
+        let (target, paused, pair_priority) = {
             let s = status.lock().unwrap();
             if s.stop {
                 return Ok(());
@@ -652,7 +670,7 @@ fn read(
                 s.enabled || start.elapsed() < Duration::from_secs(90),
                 "Depth test timed out. Press and release each selected switch."
             );
-            (s.target.clone(), s.typing || s.toggle)
+            (s.target.clone(), s.typing || s.toggle, s.pair_priority)
         };
         mode.check()?;
         let focused = target.filter(|t| path.is_some() && t.focused());
@@ -719,7 +737,7 @@ fn read(
                     continue;
                 };
                 events.clear();
-                clock.update(plan, &latest, |i, e| events.push((i, e)));
+                clock.update(plan, &latest, pair_priority, |i, e| events.push((i, e)));
                 for &(i, edge) in &events {
                     if edge == Edge::Release {
                         output(i, &[])?;
@@ -815,7 +833,9 @@ mod tests {
                 let mut frame = [0; 256];
                 frame[usize::from(duel.rows[w].scan)] = u;
                 frame[usize::from(duel.rows[a].scan)] = v;
-                motion.update(&duel, &frame, |row, edge| changes.push((row / 4, edge)));
+                motion.update(&duel, &frame, true, |row, edge| {
+                    changes.push((row / 4, edge))
+                });
             }
             assert_eq!(
                 changes,
@@ -828,6 +848,23 @@ mod tests {
                     (w, Edge::Release)
                 ]
             );
+            let mut clock = Clock::new(&duel);
+            let mut frame = [0; 256];
+            let mut edges = Vec::new();
+            frame[usize::from(duel.rows[w].scan)] = 65535;
+            clock.update(&duel, &frame, false, |r, e| edges.push((r / 4, e)));
+            frame[usize::from(duel.rows[a].scan)] = 65535;
+            clock.update(&duel, &frame, false, |r, e| edges.push((r / 4, e)));
+            assert_eq!(edges, [(w, Edge::Press), (a, Edge::Press)]);
+            edges.clear();
+            clock.update(&duel, &frame, true, |r, e| edges.push((r / 4, e)));
+            assert_eq!(edges, [(w, Edge::Release)]);
+            edges.clear();
+            clock.update(&duel, &frame, false, |r, e| edges.push((r / 4, e)));
+            assert_eq!(edges, [(w, Edge::Press)]);
+            edges.clear();
+            clock.update(&duel, &[0; 256], false, |r, e| edges.push((r / 4, e)));
+            assert_eq!(edges, [(w, Edge::Release), (a, Edge::Release)]);
             let plan = Config::saved(p, Some(&set))?.travel.unwrap();
             assert_eq!(plan.sources().copied().collect::<Vec<_>>(), vec![26]);
             let scan = plan.rows[0].scan;
@@ -851,7 +888,7 @@ mod tests {
                     pos.iter().filter(|&&n| n > 0).count(),
                     usize::from(level > 0)
                 );
-                timer.update(&plan, &pos, |id, e| events.push((id, e)));
+                timer.update(&plan, &pos, true, |id, e| events.push((id, e)));
             }
             assert_eq!(
                 events,
@@ -1033,7 +1070,7 @@ mod tests {
         let mut clock = Clock::new(&plan);
         let mut actions = Vec::new();
         let now = Instant::now();
-        clock.update(&plan, &frame, |i, e| actions.push((i, e)));
+        clock.update(&plan, &frame, true, |i, e| actions.push((i, e)));
         assert_eq!(actions, [(0, Edge::Press), (1, Edge::Tap)]);
         for (i, edge) in actions {
             clock.event(i, edge, now);
@@ -1047,7 +1084,9 @@ mod tests {
         assert_eq!(releases, [1]);
         clock.expire(now + Duration::from_secs(1), |_| panic!())?;
         frame[31] = 0;
-        clock.update(&plan, &frame, |i, e| assert_eq!((i, e), (0, Edge::Release)));
+        clock.update(&plan, &frame, true, |i, e| {
+            assert_eq!((i, e), (0, Edge::Release))
+        });
         Ok(())
     }
     #[test]

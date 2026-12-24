@@ -1,0 +1,546 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "UnSynapsed Local API",
+    "version": "1",
+    "description": "Read-only cached dashboard data. Values may be stale; null means unknown. Device identifiers are session-local."
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/api/v1/status": {
+      "get": {
+        "operationId": "getStatus",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices": {
+      "get": {
+        "operationId": "listDevices",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inventory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Snapshot unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{pid}/{instance}": {
+      "get": {
+        "operationId": "getDevice",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Device not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Ambiguous device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Snapshot unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-Fa-f]{4}$"
+            }
+          },
+          {
+            "name": "instance",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "getOpenApi",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Device": {
+        "type": "object",
+        "properties": {
+          "pid": {
+            "type": "string",
+            "pattern": "^[0-9A-Fa-f]{4}$"
+          },
+          "instance": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "family": {
+            "type": "string"
+          },
+          "variant": {
+            "type": "string"
+          },
+          "battery_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "charging": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "polling_hz": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "dpi": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "required": [
+          "pid",
+          "instance",
+          "name",
+          "family",
+          "variant",
+          "battery_percent",
+          "charging",
+          "polling_hz",
+          "dpi"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "api_version": {
+            "const": 1
+          },
+          "read_only": {
+            "const": true
+          },
+          "snapshot_available": {
+            "type": "boolean"
+          },
+          "snapshot_age_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "snapshot_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Session-local revision; changes when published inventory differs."
+          },
+          "device_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "snapshot_state": {
+            "enum": [
+              "pending",
+              "ready"
+            ]
+          },
+          "session_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "Random API server session identifier; changes on restart."
+          },
+          "snapshot_change_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Milliseconds since published inventory content last changed; null before first publication. Not hardware freshness."
+          }
+        },
+        "required": [
+          "api_version",
+          "read_only",
+          "snapshot_available",
+          "snapshot_age_ms",
+          "snapshot_revision",
+          "device_count",
+          "snapshot_state",
+          "session_id",
+          "snapshot_change_age_ms"
+        ]
+      },
+      "Inventory": {
+        "type": "object",
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Device"
+            }
+          },
+          "snapshot_age_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "const": "cached_dashboard"
+          },
+          "snapshot_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Session-local revision; changes when published inventory differs."
+          },
+          "session_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "Random API server session identifier; changes on restart."
+          },
+          "snapshot_change_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Milliseconds since published inventory content last changed; null before first publication. Not hardware freshness."
+          }
+        },
+        "required": [
+          "devices",
+          "snapshot_age_ms",
+          "source",
+          "snapshot_revision",
+          "session_id",
+          "snapshot_change_age_ms"
+        ]
+      },
+      "DeviceResult": {
+        "type": "object",
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/Device"
+          },
+          "snapshot_age_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "const": "cached_dashboard"
+          },
+          "snapshot_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Session-local revision; changes when published inventory differs."
+          },
+          "session_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "Random API server session identifier; changes on restart."
+          },
+          "snapshot_change_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Milliseconds since published inventory content last changed; null before first publication. Not hardware freshness."
+          }
+        },
+        "required": [
+          "device",
+          "snapshot_age_ms",
+          "source",
+          "snapshot_revision",
+          "session_id",
+          "snapshot_change_age_ms"
+        ]
+      },
+      "Capabilities": {
+        "type": "object",
+        "properties": {
+          "api_version": {
+            "const": 1
+          },
+          "read_only": {
+            "const": true
+          },
+          "authentication": {
+            "const": "bearer"
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "device_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          },
+          "events": {
+            "type": "boolean"
+          },
+          "snapshot_revision": {
+            "const": true
+          },
+          "session_id": {
+            "const": true
+          },
+          "snapshot_change_age_ms": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "api_version",
+          "read_only",
+          "authentication",
+          "endpoints",
+          "device_fields",
+          "source",
+          "events",
+          "snapshot_revision",
+          "session_id",
+          "snapshot_change_age_ms"
+        ]
+      }
+    }
+  }
+}

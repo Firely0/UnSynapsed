@@ -696,6 +696,7 @@ mod tests {
             game: "Game".into(),
             profile: "Playing".into(),
             path: std::env::temp_dir().join(path),
+            pairs_allowed: config.pairs_allowed(false),
             config,
             stream: None,
             typing: false,

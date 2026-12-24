@@ -243,6 +243,7 @@ pub enum Reply {
     Activated(Box<profiles::Local>, Box<Snapshot>, KeyRead),
     CalibrateKeys(u16, Result<actuation::magnetic::Reply, String>),
     Actuation(u16, Result<Box<actuation::Snapshot>, String>),
+    SnapTapGateStopped(u16),
     GlobalBrightness(crate::brightness::Report),
     Backlight(u16, Result<u8, String>),
     Scene(Result<(), String>),
@@ -375,6 +376,7 @@ impl Job {
             Self::RestoreKeys(pid, ..) => Some(*pid),
             Self::Change(c) | Self::ManualRate(c, _) => Some(c.pid),
             Self::Fans(r) => Some(r.pid),
+            Self::Actuation(r) => Some(r.pid),
             Self::QuickLighting(p) => Some(p.pid),
             Self::LightingRule(r) => Some(r.pid),
             Self::Polling(r, _) | Self::ReviseRate(_, r) => Some(r.pid),
@@ -400,12 +402,46 @@ impl Delivery {
     }
 }
 
+// Only explicitly armed, gated input sessions request these read-only
+// samples. The exact connection arrival and active slot are part of the key.
+type GamingKey = (u16, crate::catalog::units::Unit, Option<u8>);
+type GamingWatch =
+    std::sync::Arc<std::sync::Mutex<BTreeMap<GamingKey, (Instant, Option<(Instant, bool)>)>>>;
+
+fn sample_gaming(state: &Session, watches: &GamingWatch) {
+    let now = Instant::now();
+    let keys = {
+        let mut watch = watches.lock().unwrap_or_else(|e| e.into_inner());
+        watch.retain(|_, (requested, _)| now.duration_since(*requested) < Duration::from_secs(2));
+        watch.keys().copied().collect::<Vec<_>>()
+    };
+    for key @ (pid, unit, slot) in keys {
+        let sample = (state.arrival(pid) == Some(unit))
+            .then(|| {
+                on_unit(Some(unit), || {
+                    crate::catalog::gaming::active_via(pid, &state.radios, slot)
+                })
+                .ok()
+            })
+            .flatten()
+            .map(|active| (Instant::now(), active));
+        if let Some((_, previous)) = watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&key)
+        {
+            *previous = sample;
+        }
+    }
+}
+
 pub struct Worker {
     pub chroma: std::sync::Arc<std::sync::OnceLock<crate::chroma::Feed>>,
     // A wake without a request lets a system power event interrupt
     // recv_timeout without a fake device job or a UI completion.
     tx: Sender<Option<Request>>,
     monitor_dpi: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gaming_watch: GamingWatch,
     lighting_disabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub rx: Receiver<Delivery>,
     last_id: u64,
@@ -433,6 +469,21 @@ const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(20);
 
 impl Worker {
+    pub fn gaming_active(
+        &self,
+        pid: u16,
+        unit: crate::catalog::units::Unit,
+        slot: Option<u8>,
+    ) -> bool {
+        let mut watch = self.gaming_watch.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = watch
+            .entry((pid, unit, slot))
+            .or_insert((Instant::now(), None));
+        entry.0 = Instant::now();
+        entry
+            .1
+            .is_some_and(|(at, active)| active && at.elapsed() < Duration::from_secs(2))
+    }
     pub fn manage_lighting(&self, enabled: bool) {
         self.lighting_disabled
             .store(!enabled, std::sync::atomic::Ordering::Release);
@@ -476,6 +527,8 @@ impl Worker {
         let (res, rx) = channel();
         let monitor_dpi = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let enabled = monitor_dpi.clone();
+        let gaming_watch = GamingWatch::default();
+        let watched_gaming = gaming_watch.clone();
         let lighting_disabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let blocked = lighting_disabled.clone();
         let chroma = std::sync::Arc::new(std::sync::OnceLock::<crate::chroma::Feed>::new());
@@ -736,8 +789,16 @@ impl Worker {
                         send(Reply::Error(format!("Could not resume lighting. {e:#}")));
                     }
                 }
-                if received.is_ok() {
+                if let Ok(req) = &received {
                     state.live.invalidate();
+                    if let Some(pid) = req.job.profile_pid() {
+                        let mut watch = watched_gaming.lock().unwrap_or_else(|e| e.into_inner());
+                        for ((id, _, _), (_, sample)) in watch.iter_mut() {
+                            if *id == pid {
+                                *sample = None;
+                            }
+                        }
+                    }
                 }
                 match received {
                     Ok(Request {
@@ -745,6 +806,10 @@ impl Worker {
                         ..
                     }) => {
                         state.extra.audio_games(game, &send);
+                        state
+                            .extra
+                            .tick_snap_tap(&state.arrivals, &state.radios, &send);
+                        sample_gaming(&state, &watched_gaming);
                     }
                     Ok(Request {
                         job: Job::Turns(rules),
@@ -979,7 +1044,16 @@ impl Worker {
                                 | Job::Delete(..)
                         );
                         let inspecting = matches!(job, Job::Inspect(_));
-                        match on_unit(arrival, || state.dispatch(job)) {
+                        let gaming_changed = matches!(&job, Job::Change(c)
+                            if matches!(c.control, crate::catalog::Control::GameMode { .. } | crate::catalog::Control::BladeGame));
+                        let result = on_unit(arrival, || state.dispatch(job));
+                        if gaming_changed {
+                            state
+                                .extra
+                                .tick_snap_tap(&state.arrivals, &state.radios, &send);
+                            sample_gaming(&state, &watched_gaming);
+                        }
+                        match result {
                             Ok(reply @ Reply::Controls(pid, _)) => {
                                 // The OS enumerates panel modes independently of access
                                 // to the keyboard's or monitor stand's USB controls.
@@ -1096,6 +1170,10 @@ impl Worker {
                             send(Reply::Products(scan.map_err(|e| e.to_string()), false));
                         }
                         state.extra.tick(&send);
+                        state
+                            .extra
+                            .tick_snap_tap(&state.arrivals, &state.radios, &send);
+                        sample_gaming(&state, &watched_gaming);
                         if let Some(monitor) = &mut state.browser
                             && let Err(e) = monitor.tick()
                         {
@@ -1148,6 +1226,7 @@ impl Worker {
             chroma,
             last_id: 0,
             monitor_dpi,
+            gaming_watch,
             lighting_disabled,
             handle: Some(handle),
         }
@@ -1284,6 +1363,7 @@ impl Session {
         }
         // A foreground link must never fall back to selecting by PID.
         match &request.job {
+            Job::Actuation(r) => r.gate.is_none(),
             Job::LiveButtons(r) => r.focus.is_none(),
             Job::Fans(r) if r.start.is_some() => self.arrival(r.pid).is_none(),
             Job::Sensitivity(r) => !matches!(r.trigger, sensitivity::Trigger::Focus(..)),
@@ -1552,7 +1632,12 @@ impl Session {
             Job::Actuation(r) => {
                 let pid = r.pid;
                 let result = if self.usb.contains(&pid) || self.radios.contains_key(&pid) {
-                    r.run(&self.radios).map_err(|e| format!("{e:#}"))
+                    let unit = self.arrival(pid);
+                    // New native automation always needs the same verified
+                    // physical arrival used by the UI request.
+                    self.extra
+                        .actuation(r, unit, &self.radios)
+                        .map_err(|e| format!("{e:#}"))
                 } else {
                     Err("Keyboard disconnected.".into())
                 };
@@ -2631,6 +2716,7 @@ mod delivery_tests {
             rx: channel().1,
             chroma: Default::default(),
             monitor_dpi: Default::default(),
+            gaming_watch: Default::default(),
             lighting_disabled: Default::default(),
             last_id: u64::MAX,
             handle: None,

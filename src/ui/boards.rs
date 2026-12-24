@@ -340,13 +340,32 @@ impl Board {
         tooltip: String,
         highlight: bool,
     ) -> (bool, bool) {
+        self.draw_key_status(ui, i, enabled, custom, tooltip, highlight, false)
+    }
+    pub fn draw_key_status(
+        &mut self,
+        ui: &Ui,
+        i: usize,
+        enabled: bool,
+        custom: bool,
+        tooltip: String,
+        highlight: bool,
+        blocked: bool,
+    ) -> (bool, bool) {
         let hover = self.over == Some(i) && enabled;
         let clicked = hover
             && self.surface.feedback(tooltip)
             && (self.surface.pressed.is_none() || self.pressed == Some(i));
         let hover = hover || highlight && enabled;
         let key = self.keys.get_mut(&i).unwrap();
-        if let Some(canvas) = self.canvas {
+        if blocked {
+            regions::paint(
+                ui,
+                std::mem::take(&mut key.path),
+                Color32::from_rgba_unmultiplied(220, 35, 35, 100),
+                Stroke::new(if hover { 2.5 } else { 1.5 }, Color32::LIGHT_RED),
+            );
+        } else if let Some(canvas) = self.canvas {
             if custom || hover || canvas.outline {
                 let (fill, mut stroke) = customize::keycap_overlay(custom, hover);
                 if canvas.outline && !hover {

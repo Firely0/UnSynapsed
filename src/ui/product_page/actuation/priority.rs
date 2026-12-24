@@ -38,25 +38,27 @@ fn row_ui(
     capture: &mut pairs::Capture,
 ) {
     let mut remove = None;
-    ui.checkbox(&mut rule.enabled, trf!("Enable {0}", tr(kind.title())));
-    ui.add_space(5.);
     if kind == Feature::Tap {
-        capture.show(
-            ui,
-            rule,
-            keys,
-            kind.modes(p.pid),
-            kind.limit(p.pid),
-            |usage| {
-                p.layout().buttons.iter().find_map(|b| {
-                    (crate::bindings::keycodes::keyboard_usage(&b.input).ok() == Some(usage))
-                        .then(|| table::address(p, b))
-                        .flatten()
-                })
-            },
-        );
+        ui.add_enabled_ui(rule.enabled || rule.rows.is_empty(), |ui| {
+            capture.show(
+                ui,
+                rule,
+                keys,
+                kind.modes(p.pid),
+                kind.limit(p.pid),
+                |usage| {
+                    p.layout().buttons.iter().find_map(|b| {
+                        (crate::bindings::keycodes::keyboard_usage(&b.input).ok() == Some(usage))
+                            .then(|| table::address(p, b))
+                            .flatten()
+                    })
+                },
+            );
+        });
         return;
     }
+    ui.checkbox(&mut rule.enabled, trf!("Enable {0}", tr(kind.title())));
+    ui.add_space(5.);
     for (i, row) in rule.rows.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -101,6 +103,7 @@ impl Editor {
         values: &Tuning,
         snapshot: Option<&SwitchState>,
         ready: bool,
+        gaming_only: &mut bool,
     ) -> Option<Tuning> {
         let kinds = FEATURES
             .into_iter()
@@ -111,12 +114,20 @@ impl Editor {
             .filter(|k| kinds.contains(k))
             .or_else(|| kinds.first().copied())?;
         let mut edit = None;
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for tab in &kinds {
-                    ui.selectable_value(&mut kind, *tab, tr(tab.title()));
-                }
-            });
+        let rendered = Frame::new()
+            .fill(PANEL)
+            .corner_radius(5)
+            .inner_margin(24)
+            .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if kinds.len() > 1 || kind != Feature::Tap {
+                ui.horizontal_wrapped(|ui| {
+                    for tab in &kinds {
+                        ui.selectable_value(&mut kind, *tab, tr(tab.title()));
+                    }
+                });
+                ui.add_space(4.);
+            }
             if self.tab != Some(kind) {
                 self.capture.cancel();
             }
@@ -128,23 +139,6 @@ impl Editor {
                 );
                 return;
             }
-            ui.add_space(10.);
-            caption(
-                ui,
-                match kind {
-                    Feature::Tap if kind.single(p.pid) => {
-                        tr("When both keys are held, the most recent press takes priority.")
-                    }
-                    Feature::Tap => tr(
-                        "Choose how each pair behaves when both keys are held. Use each switch in one pair.",
-                    ),
-                    Feature::Flex => tr(
-                        "Choose a physical switch and the key to send when that switch is released.",
-                    ),
-                    Feature::Dual => tr("Choose up to four priority keys."),
-                },
-            );
-            ui.add_space(8.);
             let keys: BTreeMap<_, _> = p
                 .layout()
                 .buttons
@@ -156,13 +150,51 @@ impl Editor {
                 .get(&kind)
                 .cloned()
                 .unwrap_or_else(|| kind.default_rule(&keys));
+            let gated = kind == Feature::Tap && snapshot.is_some_and(|s| s.snap_tap_gated);
             let mut rule = self
                 .drafts
                 .remove(&kind)
                 .unwrap_or_else(|| original.clone());
+
+            if kind == Feature::Tap {
+                ui.spacing_mut().item_spacing.y = 4.;
+                pairs::card_header(
+                    ui, kind.title(), &mut rule.enabled,
+                    ready && !gated && !*gaming_only,
+                );
+                caption(ui, if kind.single(p.pid) {
+                    "Prioritize the most recently pressed key."
+                } else {
+                    "Choose a priority for each key pair."
+                });
+                ui.add_space(3.);
+                if table::priority::GamingGate::supported(p.pid) {
+                    let can_change = ready && snapshot.is_some()
+                        && (gated || original.enabled && rule.enabled);
+                    ui.add_enabled_ui(can_change, |ui| {
+                        if pairs::gaming_only_option(ui, gaming_only) {
+                            self.capture.cancel();
+                            // Switching the gate discards unsaved table edits,
+                            // just as the previous gate control did.
+                            rule = original.clone();
+                        }
+                    });
+                    caption(ui, "Session only · Restores the native table when stopped.");
+                }
+            } else {
+                caption(ui, match kind {
+                    Feature::Flex => tr("Choose a physical switch and the key to send when that switch is released."),
+                    Feature::Dual => tr("Choose up to four priority keys."),
+                    Feature::Tap => unreachable!(),
+                });
+                ui.add_space(8.);
+            }
             let mut cancelled = false;
             ui.push_id(kind, |ui| {
-                ui.add_enabled_ui(ready, |ui| {
+                ui.add_enabled_ui(ready && !gated && !(kind == Feature::Tap && *gaming_only), |ui| {
+                    if kind == Feature::Tap {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                    }
                     row_ui(ui, p, kind, &keys, &mut rule, &mut self.capture);
                     let valid = rule.validate(kind, p.pid, &keys);
                     if let Err(e) = &valid {
@@ -194,6 +226,14 @@ impl Editor {
                 self.drafts.insert(kind, rule);
             }
         });
+        if kind == Feature::Tap {
+            help(
+                ui,
+                rendered.response.rect.right_top() + vec2(-17., 17.),
+                "Choose how paired keys behave when both are held. Use each switch in one pair. Enable and save Snap Tap before activating the Gaming Mode condition.",
+            );
+        }
+        ui.add_space(12.);
         edit
     }
 }

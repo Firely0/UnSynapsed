@@ -36,6 +36,8 @@ pub struct Config {
     pub live_dpi: Option<(u16, [u16; 2])>,
     pub live_buttons: Option<crate::catalog::buttons::live::Plan>,
     pub pairs: Vec<[u8; 2]>,
+    /// Connection whose Gaming Mode gates only the reviewed Snap Tap pairs.
+    pub gaming_only: Option<u16>,
     pub travel: Option<stream::Plan>,
     assignments: assignments::Table,
     #[cfg(windows)]
@@ -74,6 +76,11 @@ impl Config {
             Some(plan) => serde_json::to_vec(&("linked-buttons-v1", reviewed, plan))?,
             None => serde_json::to_vec(&reviewed)?,
         };
+        let bytes = if let Some(pid) = self.gaming_only {
+            serde_json::to_vec(&("linked-snap-tap-gaming-v1", pid, bytes))?
+        } else {
+            bytes
+        };
         Ok(digest(&SHA256, &bytes).as_ref().try_into()?)
     }
     pub fn saved(p: &Product, store: Option<&Profiles>) -> Result<Self> {
@@ -93,6 +100,9 @@ impl Config {
                 let pairs = Pairs::from_rule(&rule);
                 pairs.validate()?;
                 result.pairs = pairs.0;
+                if !result.pairs.is_empty() && crate::game_keys::gaming_only(prefs) {
+                    result.gaming_only = Some(p.pid);
+                }
             }
         }
         #[cfg(windows)]
@@ -108,7 +118,15 @@ impl Config {
                         .get("Gaming mode")
                         .or_else(|| values.get("Gaming Mode"))
                 });
-            result.block = windows::Block::saved(prefs, enabled);
+            result.block = if crate::catalog::gaming::software(p) {
+                // The shared shortcut session owns fallback suppression,
+                // including fullscreen activation and explicit authorization.
+                windows::Block::default()
+            } else if result.gaming_only.is_some() {
+                windows::Block::configured(prefs)
+            } else {
+                windows::Block::saved(prefs, enabled)
+            };
         }
         let mut travel = stream::Plan::configure(p, prefs, &result.pairs)?;
         if let Some(plan) = &mut travel {
@@ -116,6 +134,20 @@ impl Config {
         }
         result.travel = travel;
         Ok(result)
+    }
+    fn pairs_allowed(&self, gaming_active: bool) -> bool {
+        self.gaming_only.is_none() || gaming_active
+    }
+    fn without_pairs(&self) -> Self {
+        let mut config = self.clone();
+        config.pairs.clear();
+        // For Gaming Mode-gated input sessions, review the mask once and
+        // apply it only while the verified Gaming Mode condition is true.
+        #[cfg(windows)]
+        if config.gaming_only.is_some() {
+            config.block = windows::Block::default();
+        }
+        config
     }
     fn sources(&self) -> impl Iterator<Item = &u8> {
         self.pairs
@@ -248,6 +280,7 @@ pub struct Session {
     pub config: Config,
     stream: Option<stream::Stream>,
     typing: bool,
+    pairs_allowed: bool,
     active: Option<(Target, Option<platform::Guard>)>,
     legacy_host: Option<input_mode::Host>,
     legacy: Option<input_mode::legacy::Guard>,
@@ -282,6 +315,7 @@ impl Session {
         Ok(Self {
             stream,
             typing: false,
+            pairs_allowed: config.pairs_allowed(false),
             pid,
             profile,
             game,
@@ -296,6 +330,9 @@ impl Session {
     }
     pub fn active(&self) -> bool {
         self.active.is_some() && !self.typing
+    }
+    pub fn waiting_gaming(&self) -> bool {
+        self.config.gaming_only.is_some() && !self.pairs_allowed
     }
     pub fn typing_mode(&self) -> bool {
         self.typing
@@ -339,9 +376,19 @@ impl Session {
         }
         selected
     }
-    pub fn release_focus(&mut self) {
+    fn release_live_leases(&mut self) {
         self.dpi_lease = None;
         self.button_lease = None;
+    }
+    fn reconcile_live_focus(&mut self, previous: Option<&Target>, next: Option<&Target>) {
+        // Only an unchanged, concrete foreground target may retain live
+        // mouse settings when the keyboard filter is rebuilt.
+        if next.is_none() || previous != next {
+            self.release_live_leases();
+        }
+    }
+    pub fn release_focus(&mut self) {
+        self.release_live_leases();
         self.active = None;
         self.legacy = None;
     }
@@ -357,6 +404,11 @@ impl Session {
         expected: Option<u8>,
     ) -> Option<crate::catalog::sensitivity::Request> {
         use crate::catalog::sensitivity::{Action, Request, Sensor, Trigger};
+        // Typing mode may retain a foreground target for OS shortcuts,
+        // but must not reacquire a live DPI lease.
+        if self.typing {
+            return None;
+        }
         let (pid, pair) = self.config.live_dpi?;
         let (target, _) = self.active.as_ref()?;
         if self.dpi_lease.is_some() {
@@ -388,10 +440,43 @@ impl Session {
         self.button_lease = Some(lease);
         Some(crate::catalog::buttons::live::Request { plan, focus })
     }
-    pub fn poll(&mut self) -> Result<()> {
+    pub fn poll(&mut self, gaming_active: bool) -> Result<()> {
+        let result = self.poll_inner(gaming_active);
+        if result.is_err() {
+            // A failed filter or stream transition must not retain live
+            // mouse leases or an old keyboard guard until the next poll.
+            self.release_focus();
+        }
+        result
+    }
+    fn poll_inner(&mut self, gaming_active: bool) -> Result<()> {
+        let allowed = self.config.pairs_allowed(gaming_active);
+        let gate_changed = self.pairs_allowed != allowed;
+        let previous_target = if gate_changed {
+            // Drop the old filter first so its synthetic keys are released.
+            // Remember the target until the new focus has been verified:
+            // a simultaneous focus loss must not strand a live mouse lease.
+            let previous = self
+                .active
+                .take()
+                .map(|(target, _)| target)
+                .filter(|target| target.focused() && target.matches_program(&self.path));
+            if previous.is_none() {
+                self.release_live_leases();
+            }
+            self.legacy = None;
+            self.pairs_allowed = allowed;
+            previous
+        } else {
+            None
+        };
         if let Some(stream) = &mut self.stream {
+            stream.pair_priority(allowed);
             stream.poll(None, false)?;
             if stream.testing().is_some() {
+                // Testing bypasses the normal foreground reconciliation below.
+                // Do not retain an old filter or live mouse leases in this mode.
+                self.release_focus();
                 return Ok(());
             }
         }
@@ -415,15 +500,24 @@ impl Session {
         }
         let Some(target) = crate::foreground::target().filter(|t| t.matches_program(&self.path))
         else {
+            self.release_focus();
+            if let Some(stream) = &mut self.stream {
+                stream.poll(None, true)?;
+            }
             return Ok(());
         };
-        // Gaming-mode OS shortcut blocks stay active in Typing Mode.
+        if gate_changed {
+            self.reconcile_live_focus(previous_target.as_ref(), Some(&target));
+        }
+        let ungated = (!allowed).then(|| self.config.without_pairs());
+        let effective = ungated.as_ref().unwrap_or(&self.config);
+        // Typing Mode retains the effective Gaming Mode OS shortcut mask.
         let plain = Config {
             #[cfg(windows)]
-            block: self.config.block,
+            block: effective.block,
             ..Config::default()
         };
-        let keys = if self.typing { &plain } else { &self.config };
+        let keys = if self.typing { &plain } else { effective };
         let guard = keys
             .needs_filter()
             .then(|| platform::Guard::start(&target, keys))
@@ -453,6 +547,78 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::{Change::*, *};
+    #[test]
+    fn gaming_gate_removes_only_pairs_and_preserves_legacy_default() {
+        let mut config = Config {
+            pairs: vec![[4, 7]],
+            live_dpi: Some((0x00ab, [800, 800])),
+            ..Default::default()
+        };
+        assert!(config.pairs_allowed(false));
+        config.gaming_only = Some(0x0203);
+        assert!(!config.pairs_allowed(false));
+        assert!(config.pairs_allowed(true));
+        let off = config.without_pairs();
+        assert!(off.pairs.is_empty());
+        assert_eq!(off.live_dpi, config.live_dpi);
+        assert_eq!(off.assignments, config.assignments);
+        assert_eq!(State::new(&off).change(4, true), Pass);
+        assert_eq!(config.pairs, vec![[4, 7]]);
+    }
+    #[test]
+    fn rebuilding_gated_filter_keeps_leases_only_for_the_same_focus() {
+        let target = Target {
+            app: "Example".into(),
+            window: 1,
+        };
+        let other = Target {
+            app: "Example".into(),
+            window: 2,
+        };
+        let mut session = Session {
+            pid: 0x0203,
+            profile: "Default".into(),
+            game: "Example".into(),
+            path: Default::default(),
+            config: Config::default(),
+            stream: None,
+            typing: false,
+            pairs_allowed: true,
+            active: None,
+            legacy_host: None,
+            legacy: None,
+            dpi_lease: Some(std::sync::Arc::new(())),
+            button_lease: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+        };
+        // Typing mode can have an active foreground target without a filter.
+        // Neither live mouse feature may reacquire a lease in that state.
+        session.release_live_leases();
+        session.config.live_dpi = Some((0x00ab, [800, 800]));
+        session.active = Some((target.clone(), None));
+        session.typing = true;
+        assert!(session.local_sensitivity(None).is_none());
+        assert!(session.dpi_lease.is_none());
+        session.typing = false;
+        session.active = None;
+        session.dpi_lease = Some(std::sync::Arc::new(()));
+        session.button_lease = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        let dpi = std::sync::Arc::downgrade(session.dpi_lease.as_ref().unwrap());
+        let buttons = std::sync::Arc::downgrade(session.button_lease.as_ref().unwrap());
+        session.reconcile_live_focus(Some(&target), Some(&target));
+        assert!(dpi.upgrade().is_some() && buttons.upgrade().is_some());
+        session.reconcile_live_focus(Some(&target), Some(&other));
+        assert!(dpi.upgrade().is_none() && buttons.upgrade().is_none());
+        session.dpi_lease = Some(std::sync::Arc::new(()));
+        session.button_lease = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        session.reconcile_live_focus(Some(&target), None);
+        assert!(session.dpi_lease.is_none() && session.button_lease.is_none());
+    }
     #[test]
     fn repeats_do_not_revive_a_held_opposite_key() {
         let mut s = State::new(&Config {

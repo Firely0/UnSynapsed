@@ -16,6 +16,14 @@ pub(super) struct Devices {
     turns: Vec<crate::catalog::turn::Switch>,
     latency: BTreeMap<u16, Latency>,
     gaming: BTreeMap<u16, crate::catalog::gaming::Rule>,
+    snap_tap: BTreeMap<
+        u16,
+        (
+            crate::catalog::units::Unit,
+            actuation::priority::GamingGate,
+            std::sync::Weak<()>,
+        ),
+    >,
     power: BTreeMap<u16, follow::Rule>,
     cooling: BTreeMap<u16, system::cooling::session::Rule>,
     fans: BTreeMap<u16, crate::catalog::vent::session::Rule>,
@@ -51,6 +59,110 @@ impl Devices {
             self.linked.entry(pid).or_default()
         } else {
             &mut self.other
+        }
+    }
+    pub fn actuation(
+        &mut self,
+        mut request: actuation::Request,
+        unit: Option<crate::catalog::units::Unit>,
+        radios: &crate::pairing::radio::Routes,
+    ) -> Result<Box<actuation::Snapshot>> {
+        use actuation::priority::{Feature, GamingGate};
+        let pid = request.pid;
+        if let Some((before, lease)) = request.gate.take() {
+            anyhow::ensure!(
+                request.edit.is_none() && before.pid == pid,
+                "Invalid Snap Tap request"
+            );
+            let unit = unit.context("Reconnect the keyboard and read switches")?;
+            if let Some(lease) = lease {
+                anyhow::ensure!(lease.strong_count() > 0, "Snap Tap profile changed");
+                anyhow::ensure!(
+                    !self.snap_tap.contains_key(&pid),
+                    "Snap Tap session already active"
+                );
+                let gate = GamingGate::start(*before, radios)?;
+                let snapshot = gate.view();
+                self.snap_tap.insert(pid, (unit, gate, lease));
+                return Ok(Box::new(snapshot));
+            }
+            let (owner, gate, _) = self.snap_tap.get(&pid).context("Snap Tap session ended")?;
+            anyhow::ensure!(
+                *owner == unit && gate.matches(&before),
+                "Snap Tap profile changed"
+            );
+            let (_, gate, _) = self.snap_tap.remove(&pid).unwrap();
+            gate.finish()?;
+            return request.run(radios);
+        }
+        if let Some((owner, _, _)) = self.snap_tap.get(&pid) {
+            anyhow::ensure!(Some(*owner) == unit, "Snap Tap connection changed");
+            anyhow::ensure!(
+                request
+                    .edit
+                    .as_ref()
+                    .is_none_or(|(_, delta)| !delta.priority.contains_key(&Feature::Tap)),
+                "Turn off the Gaming Mode condition before editing native Snap Tap"
+            );
+        }
+        let mut snapshot = request.run(radios)?;
+        if let Some((_, gate, _)) = self.snap_tap.get(&pid)
+            && let Err(e) = gate.overlay(&mut snapshot)
+        {
+            self.snap_tap.remove(&pid);
+            return Err(e);
+        }
+        Ok(snapshot)
+    }
+    fn snap_tap_stopped(&mut self, pid: u16, restore: bool, send: &impl Fn(Reply)) -> Result<()> {
+        if let Some((_, gate, _)) = self.snap_tap.remove(&pid) {
+            let result = if restore {
+                gate.finish().map(|_| ())
+            } else {
+                Ok(())
+            };
+            send(Reply::SnapTapGateStopped(pid));
+            result?;
+        }
+        Ok(())
+    }
+    pub fn tick_snap_tap(
+        &mut self,
+        arrivals: &BTreeMap<u16, crate::catalog::units::Unit>,
+        radios: &crate::pairing::radio::Routes,
+        send: &impl Fn(Reply),
+    ) {
+        for (pid, (unit, mut gate, lease)) in std::mem::take(&mut self.snap_tap) {
+            let result = if arrivals.get(radios.get(&pid).unwrap_or(&pid)) != Some(&unit) {
+                Err(anyhow::anyhow!("Keyboard connection changed"))
+            } else if lease.strong_count() == 0 {
+                gate.finish().map(|_| ())
+            } else {
+                match gate.tick_running() {
+                    Ok(()) => {
+                        self.snap_tap.insert(pid, (unit, gate, lease));
+                        continue;
+                    }
+                    Err(e) => {
+                        // The connection still matches. Try to restore the original
+                        // table before discarding the gate. finish() revalidates
+                        // the profile, device and last verified raw table; it must
+                        // refuse restoration if any of those have changed.
+                        match gate.finish() {
+                            Ok(_) => Err(e.context("Original Snap Tap table restored")),
+                            Err(restore) => Err(e.context(format!(
+                                "Could not safely restore native Snap Tap: {restore:#}"
+                            ))),
+                        }
+                    }
+                }
+            };
+            send(Reply::SnapTapGateStopped(pid));
+            if let Err(e) = result {
+                send(Reply::Error(format!(
+                    "Native Snap Tap automation stopped. Read switches again. {e:#}"
+                )));
+            }
         }
     }
     pub fn game_presets(
@@ -165,7 +277,6 @@ impl Devices {
         }
         // Capture the foreground before choosing a rate. No focus debounce
         // or intermediate desktop restore on an approved profile switch.
-        let previous = self.policies.remove(&key);
         let full = if rules.polling.is_some() {
             foreground::polling_active()
                 .context("Full-screen detection unavailable")?
@@ -173,6 +284,8 @@ impl Devices {
         } else {
             false
         };
+        // Keep the existing rule if foreground detection is unavailable.
+        let previous = self.policies.remove(&key);
         let policy =
             crate::catalog::units::Scope::Device(master).run(|| -> Result<Option<Guarded>> {
                 let editor = self.get(pid);
@@ -219,8 +332,16 @@ impl Devices {
             crate::catalog::Control::GameMode { .. } | crate::catalog::Control::BladeGame
         ) {
             let pid = change.pid;
+            let game = if change.next == crate::catalog::Value::FullscreenOnly {
+                // Do not replace an existing rule or write a guessed state
+                // when the foreground query fails.
+                foreground::polling_active()
+                    .map(|(full, _)| full)
+                    .context("Could not read fullscreen state. Try again.")?
+            } else {
+                self.game
+            };
             let prior = self.gaming.remove(&pid);
-            let game = self.game;
             if let Some(rule) =
                 crate::catalog::gaming::Rule::select(self.get(pid), prior, change, game)?
             {
@@ -257,6 +378,10 @@ impl Devices {
         }
         self.game = game;
         for (pid, mut rule) in std::mem::take(&mut self.gaming) {
+            if rule.fullscreen() {
+                self.gaming.insert(pid, rule);
+                continue;
+            }
             match rule.transition(self.get(pid), game) {
                 Ok(()) => {
                     self.gaming.insert(pid, rule);
@@ -298,6 +423,7 @@ impl Devices {
         self.local.retain(|pid, _| connected.contains(pid));
         self.linked.retain(|pid, _| connected.contains(pid));
         self.gaming.retain(|pid, _| connected.contains(pid));
+        self.snap_tap.retain(|pid, _| connected.contains(pid));
         self.latency.retain(|pid, _| connected.contains(pid));
         self.power.retain(|pid, _| connected.contains(pid));
         self.cooling.retain(|pid, _| connected.contains(pid));
@@ -430,6 +556,12 @@ impl Devices {
                 result = Err(e);
             }
         }
+        while let Some((pid, (_, gate, _))) = take_rule(&mut self.snap_tap, only) {
+            send(Reply::SnapTapGateStopped(pid));
+            if let Err(e) = gate.finish() {
+                result = Err(e.context("Could not restore native Snap Tap"));
+            }
+        }
         while let Some((pid, rule)) = take_rule(&mut self.gaming, only) {
             if let Err(e) = rule.finish(self.get(pid)) {
                 result = Err(e.context("Could not restore Gaming Mode"));
@@ -464,6 +596,20 @@ impl Devices {
                 !self.cooling.contains_key(&c.pid),
                 "Stop the current fan rule before changing the performance mode."
             );
+        }
+        // A local or onboard profile handover retires a native table
+        // override before the old bank is left. A physical switch has
+        // already left it: never try to restore into the incoming bank.
+        let tap_change = match job {
+            Job::Switch(t) if !t.mouse => Some((t.pid, !t.resume_only)),
+            Job::Memory(R::Activate(inv, ..)) => Some((inv.pid, true)),
+            Job::Memory(R::Store(plan)) => Some((plan.source.pid, true)),
+            Job::SelectMap(pid, ..) => Some((*pid, true)),
+            Job::CalibrateKeys(r) if !r.reads_only() => Some((r.pid, true)),
+            _ => None,
+        };
+        if let Some((pid, restore)) = tap_change {
+            self.snap_tap_stopped(pid, restore, send)?;
         }
         let changed = match job {
             Job::Switch(t) if !t.mouse => Some(t.pid),
@@ -632,11 +778,34 @@ impl Devices {
             if let Some((pid, slot)) = session.physical_switch() {
                 self.local.remove(&pid);
                 self.gaming.remove(&pid);
+                if self.snap_tap.remove(&pid).is_some() {
+                    send(Reply::SnapTapGateStopped(pid));
+                }
                 send(Reply::CatalogSlot(pid, slot, session.observed_key()));
             }
         }
-        if !self.policies.is_empty() {
-            self.rates(foreground::polling_active().map(|(full, _)| full), send);
+        let fullscreen = self.gaming.values().any(|rule| rule.fullscreen());
+        if fullscreen || !self.policies.is_empty() {
+            let full = foreground::polling_active().map(|(full, _)| full);
+            if !self.policies.is_empty() {
+                self.rates(full, send);
+            }
+            // Unknown foreground state is not a desktop transition. Keep
+            // the last verified rule until a fresh observation is available.
+            if fullscreen && let Some(active) = full {
+                for (pid, mut rule) in std::mem::take(&mut self.gaming) {
+                    if rule.fullscreen() && rule.needs_transition(active) {
+                        if let Err(e) = rule.transition(self.get(pid), active) {
+                            let message =
+                                format!("Gaming Mode stopped. Read controls again. {e:#}");
+                            send(Reply::Controls(pid, Err(message.clone())));
+                            send(Reply::Error(message));
+                            continue;
+                        }
+                    }
+                    self.gaming.insert(pid, rule);
+                }
+            }
         }
     }
     fn rates(&mut self, full: Option<bool>, send: &impl Fn(Reply)) {

@@ -222,7 +222,8 @@ impl Product {
                 tabs.push(t.as_str());
             }
         }
-        if can_assign && !tabs.contains(&"Customize") {
+        if (can_assign || crate::game_keys::software_keyboard(self)) && !tabs.contains(&"Customize")
+        {
             tabs.insert(0, "Customize")
         }
         if crate::catalog::switchblade::supported(self.pid) {

@@ -217,6 +217,7 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         System(_) | Laptop(_) | PerformanceMode | SystemFans | MicMute | StreamFirmware
         | StreamBrightness | PodBattery | MicrophoneMute | MicrophoneVolume | Pump | Ports
         | Radiator | Cooler(_) | Fan(_) | Vent(_) | DischargeCurve | Battery(_) => false,
+        SmartDimming => catalog::smart_dimming::model(pid),
     }
 }
 

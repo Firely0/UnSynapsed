@@ -4,6 +4,10 @@ use super::{Change, Control, Product, Readings, Session, Value, onboard};
 use crate::product::{Preference, Preferences, preference_key};
 use anyhow::{Context, Result, bail, ensure};
 pub const CHOICES: [Value; 3] = [Value::Toggle(false), Value::Toggle(true), Value::GameOnly];
+pub const FULLSCREEN: &str = "Fullscreen Applications";
+pub fn automatic(value: Value) -> bool {
+    matches!(value, Value::GameOnly | Value::FullscreenOnly)
+}
 pub const ONLY: &str = "Apply In-Game Only";
 pub const TITLE: &str = "Gaming Mode";
 pub fn control(p: &Product) -> Option<Control> {
@@ -12,10 +16,37 @@ pub fn control(p: &Product) -> Option<Control> {
         .copied()
         .find(|c| matches!(c, Control::BladeGame | Control::GameMode { .. }))
 }
+/// A missing native capability, not a failed read, permits host fallback.
+pub fn software(p: &Product) -> bool {
+    crate::game_keys::software_keyboard(p)
+        && control(p).is_none()
+        && !onboard::actuation::gaming::available(p.pid)
+}
+/// Read the actual device indicator, not the saved automatic-mode choice.
+pub fn active_on(link: &mut crate::link::Link) -> Result<bool> {
+    let product = super::PRODUCTS.get(&link.pid).context("Unknown keyboard")?;
+    let c = control(product).context("No hardware Gaming Mode on this connection")?;
+    match c.read(link)? {
+        Value::Toggle(on) => Ok(on),
+        _ => bail!("Unexpected Gaming Mode state"),
+    }
+}
+/// Read-only verification for a scoped foreground input session.
+pub fn active_via(
+    pid: u16,
+    routes: &crate::pairing::radio::Routes,
+    slot: Option<u8>,
+) -> Result<bool> {
+    let mut link = crate::pairing::radio::controls(pid, routes)?;
+    onboard::guard(&mut link, slot)?;
+    let active = active_on(&mut link)?;
+    onboard::guard(&mut link, slot)?;
+    Ok(active)
+}
 pub fn desired(value: Value, game: bool) -> Option<bool> {
     match value {
         Value::Toggle(on) => Some(on),
-        Value::GameOnly => Some(game),
+        Value::GameOnly | Value::FullscreenOnly => Some(game),
         _ => None,
     }
 }
@@ -29,6 +60,7 @@ pub fn local(prefs: &Preferences) -> Option<Value> {
         })
     };
     Some(match (flag("Enabled")?, flag(ONLY)) {
+        (true, Some(true)) if flag(FULLSCREEN) == Some(true) => Value::FullscreenOnly,
         (true, Some(true)) => Value::GameOnly,
         (on, _) => Value::Toggle(on),
     })
@@ -38,6 +70,7 @@ pub struct Rule {
     pub pid: u16,
     control: Control,
     slot: Option<u8>,
+    mode: Value,
     initial: bool,
     current: bool,
 }
@@ -63,11 +96,16 @@ impl Rule {
             );
         }
         let mut r = match (change.previous, prior) {
-            (Value::GameOnly, Some(rule)) if rule.pid == pid && rule.control == c => rule,
+            (mode, Some(rule))
+                if automatic(mode) && rule.mode == mode && rule.pid == pid && rule.control == c =>
+            {
+                rule
+            }
             (Value::Toggle(initial), None) => Self {
                 pid,
                 control: c,
                 slot: s.2,
+                mode: change.next,
                 initial,
                 current: initial,
             },
@@ -75,7 +113,8 @@ impl Rule {
         };
         let target = desired(change.next, game).context("Choose a Gaming Mode")?;
         r.set(s, target)?;
-        Ok((change.next == Value::GameOnly).then_some(r))
+        r.mode = change.next;
+        Ok(automatic(change.next).then_some(r))
     }
     fn set(&mut self, s: &mut Session, on: bool) -> Result<()> {
         let (link, allowed) = s.0.as_mut().context("Read Gaming Mode again")?;
@@ -111,6 +150,12 @@ impl Rule {
         }
         Ok(())
     }
+    pub fn fullscreen(&self) -> bool {
+        self.mode == Value::FullscreenOnly
+    }
+    pub fn needs_transition(&self, active: bool) -> bool {
+        self.current != active
+    }
     pub fn transition(&mut self, s: &mut Session, game: bool) -> Result<()> {
         self.set(s, game)
     }
@@ -119,7 +164,7 @@ impl Rule {
             && let Some((_, Ok(v))) = rows.iter_mut().find(|(c, _)| *c == self.control)
             && *v == Value::Toggle(self.current)
         {
-            *v = Value::GameOnly;
+            *v = self.mode;
             return true;
         }
         false
@@ -171,6 +216,8 @@ mod tests {
     fn only_a_running_game_enables_an_in_game_rule() {
         assert_eq!(desired(Value::GameOnly, false), Some(false));
         assert_eq!(desired(Value::GameOnly, true), Some(true));
+        assert_eq!(desired(Value::FullscreenOnly, false), Some(false));
+        assert_eq!(desired(Value::FullscreenOnly, true), Some(true));
         for game in [false, true] {
             for on in [false, true] {
                 assert_eq!(desired(Value::Toggle(on), game), Some(on));
@@ -185,6 +232,7 @@ mod tests {
             pid: 721,
             control,
             slot: None,
+            mode: Value::GameOnly,
             initial: false,
             current: true,
         };

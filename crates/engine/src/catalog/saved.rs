@@ -39,6 +39,7 @@ pub fn starting_value(pid: u16, c: Control) -> Option<Value> {
             level: 4,
         },
         Control::Gamepad(s) if !s.switches_usb() => s.starting_value_for(pid),
+        Control::SmartDimming => Value::SmartDimming(false, 25),
         Control::Scroll(s) => s.initial(),
         Control::Valkyrie(s) => s.base(),
         Control::Cancellation | Control::Sound(super::sound::Setting::Cancellation) => {
@@ -117,8 +118,8 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
     match (saved, base, c) {
         (v, _, Control::Sound(super::sound::Setting::Cosplay)) => super::sound::cosplay::valid(v),
         (
-            Value::GameOnly | Value::Toggle(_),
-            Value::GameOnly | Value::Toggle(_),
+            Value::GameOnly | Value::FullscreenOnly | Value::Toggle(_),
+            Value::GameOnly | Value::FullscreenOnly | Value::Toggle(_),
             Control::BladeGame | Control::GameMode { .. },
         ) => true,
         (Value::CoolingLights(a, b), Value::CoolingLights(..), Control::CoolingLights) => {
@@ -162,6 +163,9 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
         }
         (Value::Subwoofer(1..=7), Value::Subwoofer(_), Control::Subwoofer) => {
             super::speakers::controls(pid) == Some(c)
+        }
+        (Value::SmartDimming(_, 0 | 25 | 50), _, Control::SmartDimming) => {
+            super::smart_dimming::model(pid)
         }
         (v, _, Control::Scroll(s)) => s.accepts(v),
         (Value::Dpi(x, y), Value::Dpi(..), Control::Dpi { max, .. }) => {

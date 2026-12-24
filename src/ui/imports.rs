@@ -26,6 +26,28 @@ impl<T: Send + 'static> Pending<T> {
             })?;
         Ok(Self(rx))
     }
+    // Keep ownership with the caller until the worker has started.
+    pub(super) fn spawn_with_input<I: Send + 'static>(
+        input: I,
+        run: impl FnOnce(I) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<Self, (I, anyhow::Error)> {
+        let (input_tx, input_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        if let Err(error) = std::thread::Builder::new()
+            .name("local-import".into())
+            .spawn(move || {
+                if let Ok(input) = input_rx.recv() {
+                    let _ = tx.send(run(input));
+                }
+            })
+        {
+            return Err((input, error.into()));
+        }
+        input_tx
+            .send(input)
+            .map_err(|error| (error.0, anyhow!("The import stopped. Try again.")))?;
+        Ok(Self(rx))
+    }
     pub(super) fn poll(&self, ctx: &Context) -> Option<Result<T>> {
         match self.0.try_recv() {
             Ok(result) => Some(result),
@@ -411,7 +433,38 @@ impl App {
         }
     }
 
+    // Modal content blocks the ordinary header. Preserve only native window
+    // operations in the title strip, never navigation or device actions.
+    fn import_window_controls(&mut self, ctx: &Context) {
+        let Some(pos) = ctx.input(|i| {
+            i.pointer
+                .primary_pressed()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        }) else {
+            return;
+        };
+        let r = ctx.content_rect();
+        if pos.y < r.top() || pos.y >= r.top() + 40. || !r.contains(pos) {
+            return;
+        }
+        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let right = r.right() - pos.x;
+        if right <= 48. {
+            if !self.writing_import() {
+                self.close_window(ctx);
+            }
+        } else if right <= 96. {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
+        } else if right <= 144. {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
     pub(super) fn import_screen(&mut self, ctx: &Context) {
+        self.import_window_controls(ctx);
         let Some(mut dialog) = self.imports.dialog.take() else {
             if let Some(error) = &self.load_error
                 && !self.imports.deferred

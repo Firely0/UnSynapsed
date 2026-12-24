@@ -547,6 +547,40 @@ fn games() -> Tuning {
 }
 
 #[test]
+fn gaming_mode_legacy_partial_policy_clears_unselected_shortcut() {
+    let p = &PRODUCTS[&721];
+    let mut prefs = Preferences::new();
+    assert!(gaming::Filter::local(p, &prefs).empty());
+    for (label, expected) in [
+        ("Disable Alt + Tab", (Some(true), Some(false))),
+        ("Disable Alt + F4", (Some(false), Some(true))),
+    ] {
+        prefs.clear();
+        prefs.insert(
+            crate::product::preference_key("Customize", "Gaming Mode", label),
+            Preference::Toggle(true),
+        );
+        let filter = gaming::Filter::local(p, &prefs);
+        assert_eq!((filter.tab, filter.f4), expected);
+    }
+}
+
+#[test]
+fn gaming_mode_explicit_shortcuts_clear_previous_blocks() -> Result<()> {
+    let (mut link, _) = board(721);
+    let mut snapshot = Snapshot::load(&mut link)?;
+    for (tab, f4) in [(true, true), (false, false), (true, false), (false, true)] {
+        let mut edit = Tuning::default();
+        edit.gaming.tab = Some(tab);
+        edit.gaming.f4 = Some(f4);
+        snapshot = snapshot.update(&mut link, edit)?;
+        assert_eq!(snapshot.values.gaming.tab, Some(tab));
+        assert_eq!(snapshot.values.gaming.f4, Some(f4));
+    }
+    Ok(())
+}
+
+#[test]
 fn gaming_mode_windows_edits_preserve_mac_and_custom_bits() -> Result<()> {
     for pid in [721, 728, 739, 740, 741, 746, 756] {
         let (mut l, state) = board(pid);
@@ -717,5 +751,50 @@ fn arrow_layer_checks_slot_and_physical_down_key_then_changes_enabled_flags_only
             assert_eq!(s.writes.borrow().len(), 1);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn native_snap_tap_gaming_gate_preserves_rows_and_rejects_stale_slots() -> Result<()> {
+    use priority::GamingGate;
+    let (mut link, state) = board(724);
+    let on = vec![1, 1, 1, 31, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut off = on.clone();
+    off[2] = 0;
+    state.data.borrow_mut().insert((0x27, 0), on.clone());
+    let before = Snapshot::load(&mut link)?;
+    let mut gate = GamingGate::from_link(before, link)?;
+    assert!(state.writes.borrow().is_empty());
+    gate.step_to(false)?;
+    assert_eq!(state.data.borrow()[&(0x27, 0)], off);
+    assert!(gate.view().snap_tap_gated);
+    assert!(gate.view().values.priority[&priority::Feature::Tap].enabled);
+    gate.step_to(false)?;
+    assert_eq!(state.writes.borrow().len(), 1);
+    gate.step_to(true)?;
+    assert_eq!(state.data.borrow()[&(0x27, 0)], on);
+    let count = state.writes.borrow().len();
+    state.slot.set(2);
+    assert!(gate.step_to(false).is_err());
+    assert_eq!(state.writes.borrow().len(), count);
+    Ok(())
+}
+
+#[test]
+fn native_snap_tap_gaming_gate_does_not_overwrite_external_edit() -> Result<()> {
+    use priority::GamingGate;
+    let (mut link, state) = board(724);
+    let mut table = vec![1, 1, 1, 31, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    state.data.borrow_mut().insert((0x27, 0), table.clone());
+    let before = Snapshot::load(&mut link)?;
+    let mut gate = GamingGate::from_link(before, link)?;
+    gate.step_to(false)?;
+    table[5] = 1; // external priority change
+    table[2] = 0;
+    state.data.borrow_mut().insert((0x27, 0), table.clone());
+    let count = state.writes.borrow().len();
+    assert!(gate.finish().is_err());
+    assert_eq!(state.writes.borrow().len(), count);
+    assert_eq!(state.data.borrow()[&(0x27, 0)], table);
     Ok(())
 }

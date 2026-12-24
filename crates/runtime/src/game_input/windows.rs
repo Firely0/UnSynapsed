@@ -27,22 +27,28 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Block(u8);
 impl Block {
+    fn field(prefs: &Preferences, name: &str) -> Option<bool> {
+        ["Gaming Mode", "Gaming mode"]
+            .into_iter()
+            .find_map(
+                |title| match prefs.get(&preference_key("Customize", title, name)) {
+                    Some(Preference::Toggle(b)) => Some(*b),
+                    _ => None,
+                },
+            )
+    }
     pub(super) fn saved(prefs: &Preferences, enabled: Option<&crate::catalog::Value>) -> Self {
-        let field = |name| {
-            ["Gaming Mode", "Gaming mode"]
-                .into_iter()
-                .find_map(
-                    |title| match prefs.get(&preference_key("Customize", title, name)) {
-                        Some(Preference::Toggle(b)) => Some(*b),
-                        _ => None,
-                    },
-                )
-        };
         if matches!(enabled, Some(crate::catalog::Value::Toggle(false)))
-            || enabled.is_none() && field("Enabled") == Some(false)
+            || enabled.is_none() && Self::field(prefs, "Enabled") == Some(false)
         {
             return Self::default();
         }
+        Self::configured(prefs)
+    }
+    /// Review the configured shortcuts independently of the live Gaming
+    /// Mode switch. Gated sessions apply this mask only while Gaming Mode
+    /// is verified active; editing the mask still changes the approval.
+    pub(super) fn configured(prefs: &Preferences) -> Self {
         let mut mask = 0;
         for (label, bits) in [
             ("Disable Windows Key", 3),
@@ -51,7 +57,7 @@ impl Block {
             ("Disable Alt + F4", 16),
             ("Disable Alt + Space", 32),
         ] {
-            if field(label) == Some(true) {
+            if Self::field(prefs, label) == Some(true) {
                 mask |= bits;
             }
         }
@@ -411,6 +417,55 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn gaming_gate_reviews_shortcut_choices_not_the_live_switch() -> Result<()> {
+        use crate::catalog::PRODUCTS;
+        use crate::games::{Game, LocalKeys};
+        let p = &PRODUCTS[&0x0203];
+        let tab = section(p).expect("Local Snap Tap support");
+        let mut set = Profiles::default();
+        let name = set.selected.clone();
+        let enabled = preference_key("Customize", "Gaming Mode", "Enabled");
+        let shortcut = preference_key("Customize", "Gaming Mode", "Disable Alt + Tab");
+        let prefs = set.preferences.entry(name.clone()).or_default();
+        prefs.insert(field(tab), Preference::KeyPairs(Pairs(vec![[4, 7]])));
+        prefs.insert(
+            preference_key(tab, PANEL, "Enabled"),
+            Preference::Toggle(true),
+        );
+        prefs.insert(
+            crate::game_keys::gaming_only_field(),
+            Preference::Toggle(true),
+        );
+        prefs.insert(shortcut.clone(), Preference::Toggle(true));
+        prefs.insert(enabled.clone(), Preference::Toggle(false));
+        let game = Game {
+            program: Some(std::env::temp_dir().join("example")),
+            keyboard: Some(LocalKeys {
+                model: p.model,
+                profile: name.clone(),
+            }),
+            ..Default::default()
+        };
+        let off = Config::saved(p, Some(&set))?;
+        assert_eq!(off.gaming_only, Some(p.pid));
+        assert_eq!(off.block, Block(8));
+        assert_eq!(off.without_pairs().block, Block::default());
+        set.preferences
+            .get_mut(&name)
+            .unwrap()
+            .insert(enabled, Preference::Toggle(true));
+        let on = Config::saved(p, Some(&set))?;
+        assert_eq!(off, on);
+        assert_eq!(off.approval(&game)?, on.approval(&game)?);
+        set.preferences
+            .get_mut(&name)
+            .unwrap()
+            .insert(shortcut, Preference::Toggle(false));
+        let changed = Config::saved(p, Some(&set))?;
+        assert_ne!(on.approval(&game)?, changed.approval(&game)?);
+        Ok(())
+    }
     #[test]
     fn chroma_never_consumes_strategy_game_modifier_clicks() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{

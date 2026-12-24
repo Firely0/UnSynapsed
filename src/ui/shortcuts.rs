@@ -15,6 +15,8 @@ pub(super) mod dials;
 mod launch;
 mod play;
 use crate::bindings::playback::Playback;
+#[cfg(windows)]
+mod on_the_fly;
 mod presets;
 mod sensitivity;
 mod sound;
@@ -200,6 +202,8 @@ pub(super) struct State {
     // Mouse Button 6 has its own down/up lifetime. Macro cancellation,
     // sequencing and queue advancement must never release this button.
     button6: Option<playback::Session>,
+    #[cfg(windows)]
+    fly: Option<on_the_fly::Gesture>,
     device_step: Option<(RequestId, playback::controls::Request)>,
     queue: play::Queue,
     waiting: VecDeque<Waiting>,
@@ -224,6 +228,10 @@ impl State {
         self.revoke_launches();
         self.cancel_playback();
         self.button6 = None;
+        #[cfg(windows)]
+        {
+            self.fly = None;
+        }
         self.waiting.clear();
         self.levels.clear();
         self.stand.suspend();
@@ -371,6 +379,25 @@ impl App {
                 .collect()
         })
     }
+    #[cfg(windows)]
+    pub(super) fn stop_fly(&mut self) {
+        if let Some(gesture) = self.shortcuts.fly.take() {
+            if self.hardware.selected == Some(gesture.pid()) {
+                self.hardware.queue_read(gesture.pid());
+            }
+        }
+    }
+    pub(super) fn fly_controls_pid(&self, pid: u16) -> bool {
+        #[cfg(windows)]
+        {
+            self.shortcuts.fly.as_ref().is_some_and(|g| g.pid() == pid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            false
+        }
+    }
     fn button6_available(&self, model: u16) -> bool {
         playback::Session::supports_button6()
             && ((model == WIRED && self.online)
@@ -393,9 +420,12 @@ impl App {
                             self.mixer_available() && self.mixer_presets().presets.contains_key(id)
                         }
                         Destination::AudioEq(a) => self.hardware.connected.contains(&a.target.pid),
-                        Destination::Sensitivity { model, action } => self
-                            .shortcut_sensor(*model)
-                            .is_some_and(|s| s.accepts(*action)),
+                        Destination::Sensitivity { model, action } => {
+                            self.shortcut_sensor(*model).is_some_and(|s| {
+                                s.accepts(*action)
+                                    && (cfg!(windows) || *action != Adjustment::OnTheFly)
+                            })
+                        }
                         Destination::Backlight { model, .. } => {
                             self.backlight_pid(*model).is_some()
                         }
@@ -518,8 +548,9 @@ impl App {
                 Increase,
                 Decrease,
                 Clutch([800; 2]),
+                OnTheFly,
             ] {
-                if s.accepts(action) {
+                if s.accepts(action) && (cfg!(windows) || action != OnTheFly) {
                     items.push((
                         Sensitivity {
                             model: s.model,
@@ -671,6 +702,11 @@ impl App {
                 return;
             }
             Sensitivity { model, action } => {
+                if action == Adjustment::OnTheFly {
+                    #[cfg(windows)]
+                    self.start_fly(key, model);
+                    return;
+                }
                 if let Some(sensor) = self.shortcut_sensor(model) {
                     let expected = if model == WIRED {
                         Some(self.snap.slot)
@@ -754,6 +790,10 @@ impl App {
     }
     pub(super) fn poll_shortcuts(&mut self, ctx: &Context) {
         if self.closing || self.stopped {
+            #[cfg(windows)]
+            {
+                self.shortcuts.fly = None;
+            }
             return;
         }
         if self.exit_after_io {
@@ -783,6 +823,10 @@ impl App {
         self.poll_button6(ctx);
         self.poll_shortcut_playback(ctx);
         if let Some(take) = &mut self.editor.game_take {
+            #[cfg(windows)]
+            {
+                self.shortcuts.fly = None;
+            }
             self.shortcuts.revoke_launches();
             self.shortcuts.waiting.clear();
             self.shortcuts
@@ -849,6 +893,8 @@ impl App {
         self.poll_speakers(ctx, blocked || own_window);
         self.poll_stand(ctx, blocked || own_window);
         if blocked {
+            #[cfg(windows)]
+            self.stop_fly();
             self.shortcuts.waiting.clear();
             self.shortcuts.levels.clear();
             while self.shortcuts.registry.poll().is_some() {}
@@ -924,6 +970,8 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(15));
         }
         self.flush_brightness();
+        #[cfg(windows)]
+        self.poll_fly(ctx);
     }
     pub(super) fn global_shortcuts(&mut self, ui: &mut Ui) {
         let mut next = self.global_links().to_vec();

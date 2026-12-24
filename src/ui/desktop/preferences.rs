@@ -78,6 +78,8 @@ const CMD: &str = if cfg!(target_os = "macos") {
 struct Preferences {
     // Compatible additions survive round trips through this version.
     schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_api: Option<crate::local_api::Config>,
     #[serde(flatten)]
     extensions: BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +137,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            local_api: None,
             extensions: Default::default(),
             language: None,
             welcome_complete: false,
@@ -1013,6 +1016,72 @@ impl App {
         }
     }
 
+    pub(in crate::ui) fn api_config(&self) -> crate::local_api::Config {
+        self.desk
+            .prefs
+            .data
+            .local_api
+            .clone()
+            .unwrap_or_else(crate::local_api::Config::from_env)
+    }
+
+    fn local_api_settings(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            heading(ui, tr("Local API"));
+            caption(
+                ui,
+                tr("Read-only access to cached device information on this computer."),
+            );
+            if self.devices.current.is_some() {
+                caption(ui, tr("Manage the local API from the main workspace."));
+                return;
+            }
+            let mut config = self.api_config();
+            let mut changed = ui
+                .checkbox(&mut config.enabled, tr("Enable Local API"))
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("127.0.0.1:");
+                changed |= ui
+                    .add(
+                        DragValue::new(&mut config.port)
+                            .range(1..=65535)
+                            .update_while_editing(false),
+                    )
+                    .changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(config.valid_token(), Button::new(tr("Copy API token")))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(config.token.clone());
+                }
+                if command(ui, tr("Regenerate API token")).clicked() {
+                    match config.regenerate() {
+                        Ok(()) => changed = true,
+                        Err(e) => self.info(e.to_string()),
+                    }
+                }
+            });
+            if changed {
+                if config.enabled && !config.valid_token() {
+                    if let Err(e) = config.regenerate() {
+                        self.info(e.to_string());
+                        return;
+                    }
+                }
+                let mut next = self.desk.prefs.data.clone();
+                next.local_api = Some(config);
+                self.store_preferences(next);
+                ui.ctx().request_repaint();
+            }
+            if !self.devices.api_status.is_empty() {
+                caption(ui, tr(self.devices.api_status));
+            }
+        });
+    }
+
     pub(in crate::ui) fn preferences(&mut self, ui: &mut Ui) {
         ui.add_space(20.);
         Frame::NONE
@@ -1021,6 +1090,7 @@ impl App {
                 ui.columns(2, |columns| {
                     self.launch_and_device_settings(&mut columns[0]);
                     self.shortcut_and_file_settings(&mut columns[1]);
+                    self.local_api_settings(&mut columns[0]);
                 });
             });
     }

@@ -66,6 +66,7 @@ pub(super) struct Drawer<'a> {
     pub id: Id,
     pub title: &'a str,
     pub current: Binding,
+    pub display_kind: ActionKind,
     pub types: &'a [ActionKind],
     pub model: u16,
     pub pid: u16,
@@ -154,7 +155,7 @@ impl Drawer<'_> {
                 ScrollArea::vertical()
                     .id_salt((
                         "binding-options",
-                        u8::from(self.current.kind),
+                        u8::from(self.display_kind),
                         app.shortcuts.panel(),
                         app.product.pad.as_ref().map(|e| e.port.title()),
                     ))
@@ -165,9 +166,13 @@ impl Drawer<'_> {
                         ui.spacing_mut().slider_width = (width - 86.).max(64.);
                         ui.spacing_mut().text_edit_width = width;
                         if app.shortcuts.panel().is_some() {
-                            if let Some(binding) =
-                                app.assignment_actions(ui, self.local, self.model, &self.current)
-                            {
+                            if let Some(binding) = app.assignment_actions(
+                                ui,
+                                self.local,
+                                self.model,
+                                &self.current,
+                                false,
+                            ) {
                                 next = Some(Pick::Set(binding, None));
                             } else {
                                 if footer

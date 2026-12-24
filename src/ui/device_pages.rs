@@ -40,7 +40,13 @@ impl App {
         let supported = self.hardware.mouse_rates(self.pid);
         let h = sensitivity::height(&self.p);
         let matcher_height = matcher::controls_height(ui, 520.);
-        let o = surface(ui, (615. + matcher_height).max(h + 40.));
+        let status_rows = mouse_status_rows(ui);
+        let extra = if status_rows.is_empty() {
+            0.
+        } else {
+            44. + 24. * status_rows.len() as f32
+        };
+        let o = surface(ui, (615. + matcher_height + extra).max(h + 40.));
         let ruler = sensitivity::Ruler::for_route(route);
         sensitivity::panel(ui, o, &mut self.p, ruler);
         let a = o + vec2(620., 0.);
@@ -126,7 +132,7 @@ impl App {
         let a = a + vec2(0., 100. + matcher_height);
         panel_at(
             ui,
-            rect(a, 0., 0., 600., 146.),
+            rect(a, 0., 0., 600., 146. + extra),
             tr("MOUSE PROPERTIES"),
             tr("Open the operating system’s mouse preferences."),
         );
@@ -137,6 +143,18 @@ impl App {
         {
             self.info(format!("Could not open mouse settings. {e}"))
         }
+        if !status_rows.is_empty() {
+            let mut sub = child(
+                ui,
+                rect(a, 40., 130., 520., 60. + 24. * status_rows.len() as f32),
+                "mouse-os-status",
+            );
+            draw_mouse_status(&mut sub, status_rows);
+        }
+    }
+    pub(super) fn mouse_status_rows(&self, ui: &mut Ui) {
+        let rows = mouse_status_rows(ui);
+        draw_mouse_status(ui, rows);
     }
     pub(super) fn properties_icon(&mut self, ui: &Ui, center: Pos2) {
         if cfg!(windows) {
@@ -943,4 +961,90 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
         }
     }
     Language::English.activate();
+}
+
+fn mouse_status_rows(ui: &Ui) -> Vec<(&'static str, String, bool)> {
+    use crate::launcher::properties::mouse_status::{self, MouseStatus};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    #[derive(Default)]
+    struct Cache {
+        value: MouseStatus,
+        last: Option<Instant>,
+        pending: bool,
+    }
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Cache::default()));
+    let Ok(mut state) = cache.lock() else {
+        return Vec::new();
+    };
+    if !state.pending
+        && state
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+    {
+        state.pending = true;
+        let ctx = ui.ctx().clone();
+        if std::thread::Builder::new()
+            .name("mouse-status".into())
+            .spawn(move || {
+                let value = mouse_status::read();
+                if let Ok(mut state) = cache.lock() {
+                    state.value = value;
+                    state.last = Some(Instant::now());
+                    state.pending = false;
+                }
+                ctx.request_repaint();
+            })
+            .is_err()
+        {
+            state.pending = false;
+            state.last = Some(Instant::now());
+        }
+    }
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    let mut rows = Vec::new();
+    let boolean = |v: bool| tr(if v { "Enabled" } else { "Disabled" }).to_owned();
+    if let Some(v) = state.value.precision {
+        rows.push(("Enhance pointer precision", boolean(v), v));
+    }
+    if let Some(v) = &state.value.speed {
+        rows.push(("Pointer speed", v.clone(), false));
+    }
+    if let Some(v) = state.value.scroll_lines {
+        rows.push((
+            "Scroll lines",
+            if v == u32::MAX {
+                tr("One page at a time").to_owned()
+            } else {
+                v.to_string()
+            },
+            false,
+        ));
+    }
+    if let Some(v) = state.value.natural_scroll {
+        rows.push(("Natural scrolling", boolean(v), v));
+    }
+    if let Some(v) = state.value.acceleration {
+        rows.push(("Acceleration profile", tr(v).to_owned(), false));
+    }
+    if let Some(v) = &state.value.x11_acceleration {
+        rows.push(("X11 pointer acceleration", v.clone(), false));
+    }
+    rows
+}
+fn draw_mouse_status(ui: &mut Ui, rows: Vec<(&'static str, String, bool)>) {
+    if rows.is_empty() {
+        return;
+    }
+    ui.add_space(8.);
+    ui.separator();
+    for (label, value, enabled) in rows {
+        ui.horizontal(|ui| {
+            ui.label(tr(label));
+            ui.with_layout(eframe::egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(value).color(if enabled { GREEN } else { INK }));
+            });
+        });
+    }
 }

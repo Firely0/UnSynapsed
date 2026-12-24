@@ -19,10 +19,7 @@ fn ranges(model: u16) -> Option<(u8, u8)> {
         .map(|f| (f.min.clamp(1, 60) as u8, f.max.clamp(1, 60) as u8))
 }
 pub fn options(model: u16, values: &crate::product::Preferences, motion: bool) -> Options {
-    use crate::{
-        panels,
-        product::{Preference, preference_key},
-    };
+    use crate::product::{Preference, preference_key};
     const OFF: &str = "Switch Off Lighting";
     const DIM: &str = "Smart Dimming";
     let pref = |group, label| preference_key("Lighting", group, label);
@@ -43,9 +40,7 @@ pub fn options(model: u16, values: &crate::product::Preferences, motion: bool) -
         });
     let moving = if motion
         && enabled(DIM, "Enabled")
-        && panels::for_tab(model, "Lighting")
-            .iter()
-            .any(|p| p.title == DIM)
+        && (official_dimming(model) || unofficial_model(model))
     {
         Some(match values.get(&pref(DIM, "Dimming")) {
             Some(Preference::Choice(v)) if v == "0%" => 0,
@@ -201,6 +196,7 @@ struct Rule {
     controls: Vec<Control>,
     changed: Vec<Level>,
     scale: u8,
+    motion: Motion,
 }
 // These keyboards and mice list brightness regions directly. There is no
 // zone/effect discovery command. Only extended 0F/84 and 0F/04 accept the
@@ -233,6 +229,32 @@ pub fn candidate(pid: u16) -> bool {
     // The Nommo has stored brightness only. Never change it for an
     // idle/display rule that requires the live selector.
     !super::nommo::supported(pid) && (super::candidate(pid) || fixed(pid).next().is_some())
+}
+// A catalog panel is evidence of existing software support, not native firmware.
+pub fn official_dimming(model: u16) -> bool {
+    crate::panels::for_tab(model, "Lighting")
+        .iter()
+        .any(|p| p.title == "Smart Dimming")
+}
+fn unofficial_model(model: u16) -> bool {
+    model != 0xaa
+        && !official_dimming(model)
+        && PRODUCTS.values().any(|p| {
+            p.model == model
+                && p.family == "Mouse"
+                && p.mouse_receiver()
+                && !p.bluetooth
+                && candidate(p.pid)
+        })
+}
+pub fn unofficial_dimming(pid: u16) -> bool {
+    PRODUCTS.get(&pid).is_some_and(|p| {
+        p.family == "Mouse"
+            && !p.bluetooth
+            && matches!(p.variant, "Main" | "Receiver")
+            && candidate(pid)
+            && unofficial_model(p.model)
+    })
 }
 fn open_levels(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No live brightness route");
@@ -284,6 +306,7 @@ impl Rule {
             controls,
             changed: Vec::new(),
             scale: 100,
+            motion: Motion::default(),
         })
     }
     fn override_value(&self, c: Control, value: &mut Value) {
@@ -310,6 +333,12 @@ impl Rule {
             "The set of lighting zones changed."
         );
         let scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
+        if let Some(s) = scene.as_ref() {
+            ensure!(
+                s.key == self.profile,
+                "The active lighting scene belongs to a different profile"
+            );
+        }
         // Capture the latest user brightness only when an override begins.
         // Changing between two dimmed states always starts from that base.
         let mut levels = Vec::new();
@@ -363,7 +392,7 @@ impl Rule {
         for p in scenes
             .0
             .values_mut()
-            .filter(|p| p.link.pid == self.link.pid)
+            .filter(|p| p.link.pid == self.link.pid && p.key == self.profile)
         {
             p.scale = 100;
         }
@@ -411,9 +440,29 @@ pub struct Rules {
     #[cfg(target_os = "linux")]
     power_wake: crate::wake::Wake,
     cooler: Option<(Settings, Box<hanbo::Levels>)>,
+}
+
+// Each rule owns its motion window. A newly activated profile must not
+// inherit a previous rule's three-second hold. The cursor is still global.
+#[derive(Default)]
+struct Motion {
     pointer: Option<(i32, i32)>,
     moved: Option<Instant>,
 }
+impl Motion {
+    fn sample(&mut self, pointer: Option<(i32, i32)>, now: Instant) -> bool {
+        let Some(xy) = pointer else {
+            *self = Self::default();
+            return false;
+        };
+        if self.pointer.replace(xy).is_some_and(|old| old != xy) {
+            self.moved = Some(now);
+        }
+        self.moved
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
+    }
+}
+
 fn check_slot(scope: &mut crate::brightness::Scope<'_>, profile: &Profile) -> Result<()> {
     if let Some(wanted) = scope.slot {
         ensure!(profile.id() == Some(wanted), "Lighting profile changed");
@@ -666,15 +715,28 @@ impl Rules {
         let next = if let Some(settings) = r.target {
             ensure!(settings.options.enabled(), "Choose a lighting rule.");
             ensure!(
-                settings.options.moving.is_none() || wireless(r.pid, routes),
+                settings.options.moving.is_none()
+                    || (wireless(r.pid, routes)
+                        && PRODUCTS.get(&r.pid).is_some_and(
+                            |p| official_dimming(p.model) || unofficial_dimming(r.pid)
+                        )),
                 "Smart Dimming needs a wireless mouse."
             );
-            Some(Rule::start(open_levels(r.pid, routes)?, settings, signal)?)
+            settings.options.check(signal)?;
+            if self
+                .active
+                .get(&r.pid)
+                .is_some_and(|rule| rule.settings == settings)
+            {
+                return Ok(());
+            }
+            Some(settings)
         } else {
             None
         };
         self.stop(Some(r.pid), scenes)?;
-        if let Some(rule) = next {
+        if let Some(settings) = next {
+            let rule = Rule::start(open_levels(r.pid, routes)?, settings, signal)?;
             self.active.insert(r.pid, rule);
         }
         Ok(())
@@ -694,6 +756,9 @@ impl Rules {
         {
             self.active.remove(&pid);
             return Err(e).context("Check live brightness before continuing");
+        }
+        if let Some(r) = self.active.get_mut(&pid) {
+            r.motion = Motion::default();
         }
         Ok(())
     }
@@ -732,10 +797,6 @@ impl Rules {
             if let Err(e) = rule.restore(scenes) {
                 error = Some(e);
             }
-        }
-        if self.active.is_empty() {
-            self.pointer = None;
-            self.moved = None;
         }
         error.map_or(Ok(()), Err)
     }
@@ -837,14 +898,6 @@ impl Rules {
         now: Instant,
         event: Update,
     ) -> Result<()> {
-        if let Some(xy) = a.pointer
-            && self.pointer.replace(xy).is_some_and(|old| old != xy)
-        {
-            self.moved = Some(now);
-        }
-        let moving = self
-            .moved
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3));
         let percent = |opts: Options, motion| -> Result<u8> {
             if event == Update::Sleep {
                 return Ok(0);
@@ -873,6 +926,9 @@ impl Rules {
                 if !event.includes(opts) {
                     return false;
                 }
+                let moving = event != Update::Sleep
+                    && opts.moving.is_some()
+                    && r.motion.sample(a.pointer, now);
                 match percent(opts, moving).and_then(|n| r.apply(scenes, n)) {
                     Ok(()) => false,
                     Err(e) => {
@@ -903,6 +959,20 @@ pub fn wireless(pid: u16, routes: &radio::Routes) -> bool {
 mod tests {
     use super::*;
     use crate::catalog::tests::fake;
+
+    #[test]
+    fn motion_windows_are_independent_and_expire() {
+        let t = Instant::now();
+        let mut old = Motion::default();
+        let mut new = Motion::default();
+        assert!(!old.sample(Some((0, 0)), t));
+        assert!(old.sample(Some((1, 0)), t));
+        assert!(!new.sample(Some((1, 0)), t));
+        assert!(old.sample(Some((1, 0)), t + Duration::from_secs(2)));
+        assert!(!old.sample(Some((1, 0)), t + Duration::from_secs(3)));
+        assert!(!old.sample(None, t));
+        assert!(!old.sample(Some((9, 0)), t));
+    }
 
     #[test]
     fn dial_respects_adaptive_brightness_and_yields_to_external_levels() -> Result<()> {

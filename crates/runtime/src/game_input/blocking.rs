@@ -67,6 +67,7 @@ pub struct Session {
     pub profile: String,
     pub keys: Keys,
     pub in_game: bool,
+    pub fullscreen: bool,
     guard: Option<Guard>,
 }
 impl Session {
@@ -77,6 +78,7 @@ impl Session {
             profile,
             keys,
             in_game,
+            fullscreen: false,
             guard: None,
         })
     }

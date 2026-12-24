@@ -738,3 +738,350 @@ mod tests {
         }
     }
 }
+
+/// Presentation metadata only: capability detection and backend selection belong to callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FeatureBackend {
+    Native,
+    Software,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FeatureOrigin {
+    Official,
+    Unofficial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FeatureMaturity {
+    Stable,
+    Beta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FeatureDisclosure {
+    Pending,
+    Unsupported,
+    Available {
+        backend: FeatureBackend,
+        maturity: FeatureMaturity,
+        origin: FeatureOrigin,
+        windows_only: bool,
+    },
+}
+impl FeatureDisclosure {
+    pub const NATIVE: Self = Self::native(false);
+    pub const UNOFFICIAL_SOFTWARE_BETA: Self = Self::software_with_origin(false, true);
+    pub const UNOFFICIAL_NATIVE_BETA: Self = Self::Available {
+        backend: FeatureBackend::Native,
+        maturity: FeatureMaturity::Beta,
+        origin: FeatureOrigin::Unofficial,
+        windows_only: false,
+    };
+    pub const UNOFFICIAL_WINDOWS_SOFTWARE_BETA: Self = Self::Available {
+        backend: FeatureBackend::Software,
+        maturity: FeatureMaturity::Beta,
+        origin: FeatureOrigin::Unofficial,
+        windows_only: true,
+    };
+    pub const fn native(beta: bool) -> Self {
+        Self::available(FeatureBackend::Native, FeatureOrigin::Official, beta, false)
+    }
+    const fn available(
+        backend: FeatureBackend,
+        origin: FeatureOrigin,
+        beta: bool,
+        windows_only: bool,
+    ) -> Self {
+        Self::Available {
+            backend,
+            origin,
+            windows_only,
+            maturity: if beta {
+                FeatureMaturity::Beta
+            } else {
+                FeatureMaturity::Stable
+            },
+        }
+    }
+    pub const fn software_with_origin(official: bool, beta: bool) -> Self {
+        Self::available(
+            FeatureBackend::Software,
+            if official {
+                FeatureOrigin::Official
+            } else {
+                FeatureOrigin::Unofficial
+            },
+            beta,
+            false,
+        )
+    }
+    pub const fn fly() -> Self {
+        // The current wheel interception backend is Windows-only. The catalog
+        // does not establish official per-model support for this action.
+        Self::UNOFFICIAL_WINDOWS_SOFTWARE_BETA
+    }
+    pub fn software_dimming(model: u16) -> Self {
+        Self::software_with_origin(crate::catalog::smart_dimming::official_model(model), true)
+    }
+    pub fn polling(p: &crate::catalog::Product) -> Self {
+        if p.software_switching() {
+            Self::software_with_origin(official_polling(p.model), true)
+        } else {
+            Self::NATIVE
+        }
+    }
+    pub fn stages(pid: u16) -> Self {
+        let Some(p) = crate::catalog::PRODUCTS.get(&pid) else {
+            return Self::Pending;
+        };
+        if !crate::catalog::local_stages(pid) {
+            return Self::Unsupported;
+        }
+        Self::software_with_origin(official_stages(p.model), true)
+    }
+    fn presentation(self) -> (bool, Option<&'static str>, bool) {
+        match self {
+            Self::Available {
+                backend,
+                maturity,
+                origin,
+                windows_only,
+            } => (
+                origin == FeatureOrigin::Unofficial,
+                match (backend, windows_only) {
+                    (FeatureBackend::Software, true) => Some("Software-based (Windows)"),
+                    (FeatureBackend::Software, false) => Some("Software-based"),
+                    _ => None,
+                },
+                maturity == FeatureMaturity::Beta,
+            ),
+            Self::Pending | Self::Unsupported => (false, None, false),
+        }
+    }
+    fn labels(self) -> Vec<(&'static str, Option<&'static str>)> {
+        let (unofficial, software, _) = self.presentation();
+        let mut labels = Vec::new();
+        if unofficial {
+            labels.push(("Unofficial", Some(UNOFFICIAL_TOOLTIP)));
+        }
+        if let Some(label) = software {
+            if unofficial {
+                labels.push(("·", None));
+            }
+            labels.push((
+                label,
+                Some(if label == "Software-based (Windows)" {
+                    WINDOWS_SOFTWARE_TOOLTIP
+                } else {
+                    SOFTWARE_TOOLTIP
+                }),
+            ));
+        }
+        labels
+    }
+    pub fn show(self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            for (label, tooltip) in self.labels() {
+                let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
+                if let Some(tooltip) = tooltip {
+                    response.on_hover_text(tr(tooltip));
+                }
+            }
+            if self.presentation().2 {
+                let galley = beta_galley(ui);
+                let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
+                paint_beta(ui, rect, galley);
+                response.on_hover_text(tr(BETA_TOOLTIP));
+            }
+        });
+    }
+    /// Fixed-position cards keep separate hover targets even when labels are compacted.
+    pub fn show_compact(self, ui: &mut Ui, at: Pos2, room: f32, id: &str) {
+        let beta = self.presentation().2;
+        let badge = beta_galley(ui);
+        let size = beta_size(&badge);
+        let labels = self.labels();
+        let mut x = at.x;
+        let limit = at.x + room;
+        let reserve = if beta { size.x + 3. } else { 0. };
+        let galleys: Vec<_> = labels
+            .iter()
+            .map(|(label, _)| {
+                ui.painter()
+                    .layout_no_wrap(tr(label).to_string(), FontId::proportional(11.), SOFT)
+            })
+            .collect();
+        let width: f32 = galleys.iter().map(|g| g.size().x + 3.).sum();
+        if x + width + reserve <= limit {
+            for (i, (galley, (_, tooltip))) in galleys.into_iter().zip(labels).enumerate() {
+                let rect =
+                    Rect::from_min_size(Pos2::new(x, at.y - galley.size().y * 0.5), galley.size());
+                ui.painter().galley(rect.min, galley, SOFT);
+                if let Some(tooltip) = tooltip {
+                    ui.interact(rect, ui.id().with((id, i)), Sense::hover())
+                        .on_hover_text(tr(tooltip));
+                }
+                x = rect.max.x + 3.;
+            }
+        }
+        if beta && x + size.x <= limit {
+            let rect = Rect::from_min_size(Pos2::new(x, at.y - size.y * 0.5), size);
+            paint_beta(ui, rect, badge);
+            ui.interact(rect, ui.id().with((id, "beta")), Sense::hover())
+                .on_hover_text(tr(BETA_TOOLTIP));
+        }
+    }
+}
+// Captured vendor UI metadata establishes feature origin only, not write support.
+pub(in crate::ui) fn official_polling(model: u16) -> bool {
+    crate::panels::for_tab(model, "Performance")
+        .iter()
+        .flat_map(|p| &p.fields)
+        .any(|f| f.label == "Smart Polling Rate Switcher")
+}
+pub(in crate::ui) fn official_stages(model: u16) -> bool {
+    crate::panels::for_tab(model, "Performance")
+        .iter()
+        .filter(|p| p.title == "Sensitivity")
+        .flat_map(|p| &p.fields)
+        .any(|f| f.label == "Sensitivity Stages")
+}
+const UNOFFICIAL_TOOLTIP: &str =
+    "This feature is provided by UnSynapsed and is not officially supported by Razer.";
+const SOFTWARE_TOOLTIP: &str =
+    "This feature is implemented in software rather than using native device functionality.";
+const WINDOWS_SOFTWARE_TOOLTIP: &str =
+    "This feature is implemented in software and is available on Windows only.";
+pub(super) const BETA_TOOLTIP: &str = "This feature is experimental. Compatibility and stability are not guaranteed. Use at your own risk.\n\nWe welcome your feedback! Please report any issues or suggestions to help us improve this feature.";
+
+const BETA_INK: Color32 = Color32::from_rgb(223, 187, 98);
+pub(super) fn beta_galley(ui: &Ui) -> std::sync::Arc<Galley> {
+    ui.painter()
+        .layout_no_wrap(tr("BETA").to_string(), FontId::proportional(10.), BETA_INK)
+}
+pub(super) fn beta_size(galley: &Galley) -> Vec2 {
+    galley.size() + vec2(10., 4.)
+}
+pub(super) fn paint_beta(ui: &Ui, rect: Rect, galley: std::sync::Arc<Galley>) {
+    ui.painter()
+        .rect_filled(rect, 3., Color32::from_rgb(48, 41, 28));
+    ui.painter().rect_stroke(
+        rect,
+        3.,
+        Stroke::new(1., Color32::from_rgb(139, 113, 57)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, BETA_INK);
+}
+
+#[cfg(test)]
+mod feature_disclosure_tests {
+    use super::FeatureDisclosure;
+
+    #[test]
+    fn backend_and_maturity_are_independent() {
+        for beta in [false, true] {
+            assert_eq!(
+                FeatureDisclosure::native(beta).presentation(),
+                (false, None, beta)
+            );
+            assert_eq!(
+                FeatureDisclosure::software_with_origin(false, beta).presentation(),
+                (true, Some("Software-based"), beta)
+            );
+        }
+    }
+
+    #[test]
+    fn official_software_does_not_claim_unofficial_origin() {
+        for beta in [false, true] {
+            let disclosure = FeatureDisclosure::software_with_origin(true, beta);
+            assert_eq!(
+                disclosure.presentation(),
+                (false, Some("Software-based"), beta)
+            );
+            assert_eq!(disclosure.labels().len(), 1);
+            assert_eq!(
+                FeatureDisclosure::software_with_origin(false, beta),
+                FeatureDisclosure::software_with_origin(false, beta)
+            );
+        }
+    }
+
+    #[test]
+    fn existing_special_disclosures_keep_their_labels() {
+        assert_eq!(
+            FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.presentation(),
+            (true, None, true)
+        );
+        assert_eq!(
+            FeatureDisclosure::UNOFFICIAL_WINDOWS_SOFTWARE_BETA.presentation(),
+            (true, Some("Software-based (Windows)"), true)
+        );
+    }
+
+    #[test]
+    fn fly_and_dimming_disclosures_are_consistent() {
+        assert_eq!(
+            FeatureDisclosure::fly().presentation(),
+            (true, Some("Software-based (Windows)"), true)
+        );
+        for p in crate::catalog::PRODUCTS.values() {
+            assert_eq!(
+                FeatureDisclosure::software_dimming(p.model).presentation(),
+                (
+                    !crate::catalog::smart_dimming::official_model(p.model),
+                    Some("Software-based"),
+                    true
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn existing_fallback_keeps_beta_disclosure() {
+        assert_eq!(
+            FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.presentation(),
+            (true, Some("Software-based"), true)
+        );
+        assert_eq!(
+            FeatureDisclosure::NATIVE.presentation(),
+            (false, None, false)
+        );
+    }
+
+    #[test]
+    fn catalog_origin_is_independent_of_stage_backend() {
+        assert!(super::official_stages(203));
+        assert!(!super::official_stages(0));
+        assert!(!super::official_polling(0));
+        for p in crate::catalog::PRODUCTS
+            .values()
+            .filter(|p| crate::catalog::local_stages(p.pid))
+        {
+            assert_eq!(
+                FeatureDisclosure::stages(p.pid).presentation(),
+                (
+                    !super::official_stages(p.model),
+                    Some("Software-based"),
+                    true
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_and_unsupported_do_not_claim_a_backend() {
+        assert_eq!(
+            FeatureDisclosure::Pending.presentation(),
+            (false, None, false)
+        );
+        assert_eq!(
+            FeatureDisclosure::Unsupported.presentation(),
+            (false, None, false)
+        );
+    }
+}

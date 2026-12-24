@@ -65,9 +65,6 @@ Gamer Room can play a saved key selection on another regional edition of the sam
 
 ## Headsets and speakers
 
-- **Kraken V4 Pro.** Use the USB cable (`1532:0567`) to change settings while wired. To use the OLED hub (`1532:0568`), unplug the headset’s data cable, wake the headset and check the wireless link. The hub can still respond to dial and display commands when the headset is offline. The battery reading comes from the headset.
-  - Selecting a preset in **Sound** checks all ten bands and sends the curve if the old bands are still active. UnSynapsed keeps your Custom curve in the local profile. Linked Games switches presets without uploading bands. If only the name changes, select the preset in **Sound** to apply its curve.
-  - Setting headset brightness to zero switches off its LEDs. Raising brightness switches them back on. The hub display has its own brightness setting.
 - **BlackShark V2 Pro (2023).** Connect the USB receiver (`1532:0555`) and wake the headset. Use **Custom** for a ten-band playback curve. The app recalls the edited preset and checks the saved bands. Mic EQ and software enhancements need a processed audio route to reach other apps.
 - **Nommo V2 Pro, V2 and V2 X.** Connect by USB to edit the ten-band EQ. The graph for a named preset is an approximation. On the Pro you can recall **Custom** without resending the bands. On the V2 X, selecting a built-in preset clears the hardware custom bands. Save your curve locally first. Linked Games uses the local audio monitor for EQ and leaves saved speaker settings alone.
 - **Nommo V2 Pro and V2 lighting.** Keep UnSynapsed running for live effects on the left and right speakers. Stop playback to return to the built-in animation. The speakers cannot report the colors you see. Close other RGB apps first, and reconnect USB if a color stays fixed.
@@ -86,8 +83,6 @@ On supported headsets, you can send playback or microphone audio through UnSynap
 | Mic EQ and effects | Choose the USB microphone under **Mic** and click **Start app mic** | Select **UnSynapsed Mic** as the input |
 
 You can run both at once. For stereo playback on headsets with spatial processing, turn off **Spatial Audio** under **Demo**. Apps using the physical headset directly hear only its hardware settings.
-
-If **Start app mic** times out, check that `pipewire` and `pipewire-pulse` are running in the same desktop session and that `/usr/bin/pw-cat --help` works. UnSynapsed selects raw audio automatically on both older and newer versions of `pw-cat`. Choose the connected USB microphone again, start processing and wait for **UnSynapsed Mic** to appear in your voice app.
 
 The temporary routes stop when you stop processing, change the device profile, disconnect the device or quit UnSynapsed. Closing the window to the tray also stops the microphone. Loading a profile never starts recording.
 

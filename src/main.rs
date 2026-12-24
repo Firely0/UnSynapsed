@@ -2,6 +2,7 @@
 mod audit;
 mod i18n;
 mod instance;
+mod local_api;
 mod recorder;
 mod tray;
 mod ui;

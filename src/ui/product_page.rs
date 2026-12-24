@@ -32,6 +32,22 @@ use crate::{
 pub(super) fn input_location(p: &Product, b: &Input) -> String {
     format!("{} · {}", tr(&b.view), hand::caption(p, b))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingPick {
+    Ordinary,
+    Button6,
+    SoftwareClutch,
+    KeepClutch,
+    SoftwareFly,
+    KeepFly,
+}
+#[derive(Clone, Copy)]
+struct SoftwareSensitivity {
+    clutch: bool,
+    current_clutch: bool,
+    fly: bool,
+    current_fly: bool,
+}
 
 // Macro names are user content, even if they match a localized action.
 pub(super) fn assignment_text(a: &Assignment, p: &Product) -> String {
@@ -1480,6 +1496,53 @@ impl App {
             }
         }
     }
+    // Display only confirmed active Gaming Mode, never the configured toggle alone.
+    fn gaming_map_keys(&self, p: &Product) -> crate::game_input::blocking::Keys {
+        use crate::catalog::{gaming, onboard};
+        use crate::game_input::blocking::Keys;
+        let mut keys = Keys::default();
+        let pid = p.pid;
+        if !self.hardware.connected.contains(&pid)
+            || self.catalog_preview(pid)
+            || self.catalog_inactive(pid, false)
+            || self.switching_busy()
+        {
+            return keys;
+        }
+        let profiles = self.library.products.get(&p.model);
+        let profile = profiles.map_or("Default", |s| s.selected.as_str());
+        if let Some(session) = self
+            .game_keys
+            .blocks
+            .as_ref()
+            .filter(|s| s.pid == pid && s.profile == profile && s.active())
+        {
+            // The running software session is authoritative; never merge stale native state.
+            return session.keys;
+        }
+        if gaming::control(p).is_some() {
+            let Some(unit) = self.hardware.arrival(pid) else {
+                return keys;
+            };
+            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
+                let Some(slot) = self.active_catalog_slot(pid) else {
+                    return keys;
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            if self.worker.gaming_active(pid, unit, slot) {
+                keys.meta = true;
+                if let Some(filter) = self.product.switches.gaming_map_filter(pid, slot) {
+                    keys.tab |= filter.tab == Some(true);
+                    keys.close |= filter.f4 == Some(true);
+                    keys.space |= filter.space == Some(true);
+                }
+            }
+        }
+        keys
+    }
     pub(super) fn product_map(
         &mut self,
         ui: &mut Ui,
@@ -1600,6 +1663,11 @@ impl App {
         let mut rows = [0, 0];
         let left_handed = self.mouse_left_handed(p);
         let mut picked = None;
+        let gaming_keys = if keyboard && pick.is_none() {
+            self.gaming_map_keys(p)
+        } else {
+            Default::default()
+        };
         let active = self.library.products.get(&p.model);
         let layer = active
             .and_then(|v| v.entries.get(profile.unwrap_or(&v.selected)))
@@ -1720,6 +1788,7 @@ impl App {
                     tr("Fixed input")
                 }
             );
+            let blocked = gaming_map_blocked(&physical.id, gaming_keys);
             let shaped = keyboard && positioned(key);
             let highlighted = pick.as_ref().map_or_else(
                 || {
@@ -1731,7 +1800,7 @@ impl App {
             );
             let (mut hover, mut plate_click) = if let Some(keys) = board.as_mut().filter(|_| shaped)
             {
-                keys.draw_key(ui, *i, enabled, changed, tooltip, highlighted)
+                keys.draw_key_status(ui, *i, enabled, changed, tooltip, highlighted, blocked)
             } else {
                 let response = if enabled {
                     hit(ui, r, ("key", i))
@@ -1764,7 +1833,9 @@ impl App {
                     .clicked();
             }
             hover |= highlighted;
-            let col = if !enabled {
+            let col = if blocked {
+                Color32::LIGHT_RED
+            } else if !enabled {
                 EDGE
             } else if changed || hover {
                 GREEN
@@ -1773,9 +1844,29 @@ impl App {
             };
             if grid {
                 if !shaped {
-                    ui.painter()
-                        .rect_filled(r, 3, if changed { SELECTED } else { PANEL });
-                    border(ui, r, 3, if hover { GREEN } else { EDGE });
+                    ui.painter().rect_filled(
+                        r,
+                        3,
+                        if blocked {
+                            Color32::from_rgb(85, 25, 25)
+                        } else if changed {
+                            SELECTED
+                        } else {
+                            PANEL
+                        },
+                    );
+                    border(
+                        ui,
+                        r,
+                        3,
+                        if blocked {
+                            Color32::LIGHT_RED
+                        } else if hover {
+                            GREEN
+                        } else {
+                            EDGE
+                        },
+                    );
                 }
                 if !shaped || board.as_ref().is_some_and(boards::Board::labels) {
                     let galley = keycap_line(
@@ -2217,6 +2308,80 @@ impl App {
             name: None,
         };
     }
+    // The catalog, not whether a device is currently connected, decides
+    // whether this model needs a software fallback. Never replace native DPI clutch.
+    fn software_clutch_model(p: &Product) -> bool {
+        p.family == "Mouse"
+            && !crate::catalog::onboard::MODELS
+                .get(&p.model)
+                .is_some_and(|s| s.feature("DPI_Clutch"))
+            && Self::software_clutch_default(p.pid).is_some()
+    }
+    fn software_clutch_available(
+        p: &Product,
+        input: &Input,
+        route: Option<inputs::Route>,
+        kinds: &[ActionKind],
+    ) -> bool {
+        Self::software_clutch_model(p) && Self::held_sensitivity_input(p, input, route, kinds)
+    }
+    fn held_sensitivity_input(
+        p: &Product,
+        input: &Input,
+        route: Option<inputs::Route>,
+        kinds: &[ActionKind],
+    ) -> bool {
+        input.assignment_allowed(p)
+            && input.layer_editable(p, false)
+            && route.is_none()
+            && !crate::game_keys::assignments::available(p, input)
+            && kinds.contains(&ActionKind::Shortcut)
+            && !matches!(input.input.as_str(), "ScrollUp" | "ScrollDown")
+            && !crate::game_keys::assignments::momentary(p, input)
+    }
+    fn software_fly_model(p: &Product) -> bool {
+        cfg!(windows)
+            && p.family == "Mouse"
+            && crate::catalog::sensitivity::Sensor::new(p.pid).is_some_and(|sensor| {
+                sensor.model == p.model
+                    && sensor.accepts(crate::catalog::sensitivity::Action::OnTheFly)
+            })
+    }
+    fn software_fly_available(
+        p: &Product,
+        input: &Input,
+        route: Option<inputs::Route>,
+        kinds: &[ActionKind],
+    ) -> bool {
+        Self::software_fly_model(p) && Self::held_sensitivity_input(p, input, route, kinds)
+    }
+    pub(super) fn software_fly_card_available(p: &Product) -> bool {
+        Self::software_fly_model(p)
+            && p.layout().buttons.iter().any(|input| {
+                let route = inputs::route(p, input);
+                let kinds = Self::assignment_kinds(p, input, route);
+                Self::software_fly_available(p, input, route, &kinds)
+            })
+    }
+    pub(super) fn software_clutch_card_available(p: &Product) -> bool {
+        Self::software_clutch_model(p)
+            && p.layout().buttons.iter().any(|input| {
+                let route = inputs::route(p, input);
+                let kinds = Self::assignment_kinds(p, input, route);
+                Self::software_clutch_available(p, input, route, &kinds)
+            })
+    }
+    fn clutch_menu_kinds(kinds: &[ActionKind], software: bool) -> Vec<ActionKind> {
+        let mut offered = kinds.to_vec();
+        if software && !offered.contains(&ActionKind::DpiClutch) {
+            let at = offered
+                .iter()
+                .position(|&kind| kind == ActionKind::Dpi)
+                .map_or(offered.len(), |i| i + 1);
+            offered.insert(at, ActionKind::DpiClutch);
+        }
+        offered
+    }
     pub(super) fn catalog_trigger_can_hold(&self) -> bool {
         let Some(p) = self.product.pid.and_then(|pid| PRODUCTS.get(&pid)) else {
             return false;
@@ -2283,12 +2448,21 @@ impl App {
         route: Option<inputs::Route>,
         kinds: &[ActionKind],
     ) {
+        let clutch = Self::software_clutch_available(p, input, route, kinds);
+        let fly = Self::software_fly_available(p, input, route, kinds);
+        let software = SoftwareSensitivity {
+            clutch,
+            current_clutch: clutch
+                && self.software_clutch_binding(p.model, &self.product.draft.binding),
+            fly,
+            current_fly: fly && self.software_fly_binding(p.model, &self.product.draft.binding),
+        };
         if route.is_some()
             || self.shortcuts.panel().is_some()
             || !crate::bindings::combined::supported(p.model)
             || !(kinds.contains(&ActionKind::Shortcut) && kinds.contains(&ActionKind::Mouse))
         {
-            if Self::binding_controls(
+            let pick = Self::binding_controls(
                 ui,
                 p,
                 input,
@@ -2296,11 +2470,26 @@ impl App {
                 &self.library.macros,
                 route,
                 kinds,
-            ) && let Some(binding) =
-                self.propose(shortcuts::Destination::MouseButton6 { model: p.model })
-            {
-                self.product.draft.binding = binding;
-                self.product.draft.name = None;
+                software,
+            );
+            match pick {
+                BindingPick::SoftwareClutch => self.pick_software_clutch(p),
+                BindingPick::KeepClutch | BindingPick::KeepFly => {}
+                BindingPick::SoftwareFly => self.pick_software_fly(p),
+                BindingPick::Button6 => {
+                    if let Some(binding) =
+                        self.propose(shortcuts::Destination::MouseButton6 { model: p.model })
+                    {
+                        self.product.draft = Assignment {
+                            binding,
+                            name: None,
+                        };
+                    }
+                }
+                BindingPick::Ordinary if software.current_clutch || software.current_fly => {
+                    self.reset_assignment_link()
+                }
+                BindingPick::Ordinary => {}
             }
             if kinds.contains(&ActionKind::LocalKeymap) {
                 self.local_keymap_choice(ui, p, route.is_some_and(inputs::Route::pulse));
@@ -2322,16 +2511,52 @@ impl App {
                 tr("Imported shortcut. Review both actions before saving."),
             );
         }
-        if Self::binding_controls(ui, p, input, &mut shown, &self.library.macros, route, kinds) {
-            if let Some(binding) =
-                self.propose(shortcuts::Destination::MouseButton6 { model: p.model })
-            {
-                self.product.draft.binding = binding;
-                self.product.draft.name = None;
+        match Self::binding_controls(
+            ui,
+            p,
+            input,
+            &mut shown,
+            &self.library.macros,
+            route,
+            kinds,
+            software,
+        ) {
+            BindingPick::SoftwareClutch => self.pick_software_clutch(p),
+            BindingPick::KeepClutch | BindingPick::KeepFly => {}
+            BindingPick::SoftwareFly => self.pick_software_fly(p),
+            BindingPick::Button6 => {
+                if let Some(binding) =
+                    self.propose(shortcuts::Destination::MouseButton6 { model: p.model })
+                {
+                    self.product.draft = Assignment {
+                        binding,
+                        name: None,
+                    };
+                }
             }
-            return;
+            BindingPick::Ordinary => {
+                if software.current_clutch || software.current_fly {
+                    self.reset_assignment_link();
+                }
+                self.product.draft = self.combine_mouse(ui, shown, old, original);
+            }
         }
-        self.product.draft = self.combine_mouse(ui, shown, old, original);
+    }
+    fn pick_software_clutch(&mut self, p: &Product) {
+        if let Some(binding) = self.propose_software_clutch(p) {
+            self.product.draft = Assignment {
+                binding,
+                name: None,
+            };
+        }
+    }
+    fn pick_software_fly(&mut self, p: &Product) {
+        if let Some(binding) = self.propose_software_fly(p) {
+            self.product.draft = Assignment {
+                binding,
+                name: None,
+            };
+        }
     }
     fn binding_controls(
         ui: &mut Ui,
@@ -2341,7 +2566,8 @@ impl App {
         macros: &[Sequence],
         route: Option<inputs::Route>,
         kinds: &[ActionKind],
-    ) -> bool {
+        software: SoftwareSensitivity,
+    ) -> BindingPick {
         use ActionKind::*;
         let mut button6 = false;
         let local = route.is_some() || crate::game_keys::assignments::available(p, input);
@@ -2371,34 +2597,76 @@ impl App {
             .filter(|(v, _)| spec.is_some_and(|s| s.permits(*v)))
             .collect::<Vec<_>>();
         let macro_action = action.kind.is_macro();
+        let mut pick = None;
+        let mut pick_fly = false;
         ComboBox::from_id_salt("action-type")
             .width(ui.available_width() - 2.)
-            .selected_text(if macro_action {
+            .selected_text(if software.current_fly {
+                "On-the-fly Sensitivity"
+            } else if software.current_clutch {
+                DpiClutch.label()
+            } else if macro_action {
                 tr("Macro")
             } else {
                 tr(action.kind.label())
             })
             .show_ui(ui, |ui| {
-                for &kind in kinds {
+                // A virtual menu entry only: it never reaches Binding::encode.
+                // Place it in the existing list, next to the other DPI actions.
+                let mut fly_shown = false;
+                for kind in Self::clutch_menu_kinds(kinds, software.clutch) {
                     let label = if kind.is_macro() {
                         "Macro"
                     } else {
                         kind.label()
                     };
-                    if ui
-                        .selectable_label(
-                            kind == action.kind || kind.is_macro() && macro_action,
-                            tr(label),
-                        )
-                        .clicked()
-                    {
-                        let mut next = Assignment::default();
-                        Self::select_output(&mut next, p, kind);
-                        *action = next.binding;
-                        draft.name = None;
+                    let selected = if software.current_fly {
+                        false
+                    } else if software.current_clutch {
+                        kind == DpiClutch
+                    } else {
+                        kind == action.kind || kind.is_macro() && macro_action
+                    };
+                    if ui.selectable_label(selected, tr(label)).clicked() {
+                        pick = Some(kind);
+                    }
+                    if software.fly && kind == Dpi {
+                        pick_fly = ui
+                            .selectable_label(software.current_fly, "On-the-fly Sensitivity")
+                            .clicked();
+                        fly_shown = true;
                     }
                 }
+                if software.fly && !fly_shown {
+                    pick_fly = ui
+                        .selectable_label(software.current_fly, "On-the-fly Sensitivity")
+                        .clicked();
+                }
             });
+        if pick_fly {
+            return if software.current_fly {
+                BindingPick::KeepFly
+            } else {
+                BindingPick::SoftwareFly
+            };
+        }
+        if software.clutch && pick == Some(DpiClutch) {
+            return if software.current_clutch {
+                BindingPick::KeepClutch
+            } else {
+                BindingPick::SoftwareClutch
+            };
+        }
+        if let Some(kind) = pick {
+            let mut next = Assignment::default();
+            Self::select_output(&mut next, p, kind);
+            *action = next.binding;
+            draft.name = None;
+        } else if software.current_fly {
+            return BindingPick::KeepFly;
+        } else if software.current_clutch {
+            return BindingPick::KeepClutch;
+        }
         match action.kind {
             Shortcut | TurboKey => {
                 keyboard::assignment(ui, action, |key| {
@@ -2506,7 +2774,11 @@ impl App {
                     .suffix(format!(" / {}", tr("sec"))),
             );
         }
-        button6
+        if button6 {
+            BindingPick::Button6
+        } else {
+            BindingPick::Ordinary
+        }
     }
 
     fn edit_input(&mut self, ctx: &Context, p: &Product, input: &Input) {
@@ -2612,14 +2884,26 @@ impl App {
         let mut cancel = false;
         let row = self.function_row(p, None);
         let local_input = route.is_some() || crate::game_keys::assignments::available(p, input);
+        let software_clutch = Self::software_clutch_available(p, input, route, &kinds);
+        let offered = Self::clutch_menu_kinds(&kinds, software_clutch);
+        let display_kind = if software_clutch
+            && self.software_clutch_binding(p.model, &self.product.draft.binding)
+        {
+            ActionKind::DpiClutch
+        } else if kinds.contains(&ActionKind::Dpi)
+            && Self::software_fly_available(p, input, route, &kinds)
+            && self.software_fly_binding(p.model, &self.product.draft.binding)
+        {
+            ActionKind::Dpi
+        } else {
+            self.product.draft.binding.kind
+        };
         let drawer = assignment::Drawer {
             id: Id::new(("assign-input", p.pid, &input.id, layer)),
             current: self.product.draft.binding.clone(),
-            title: &hand::caption(
-                p,
-                hand::physical(self.mouse_left_handed(p), &p.layout().buttons, input),
-            ),
-            types: &kinds,
+            title: &hand::physical(self.mouse_left_handed(p), &p.layout().buttons, input).label,
+            display_kind,
+            types: &offered,
             pid: p.pid,
             model: p.model,
             local: local_input,
@@ -2663,6 +2947,9 @@ impl App {
             if let Some(choice) = next {
                 app.product.initial_read = false;
                 match choice {
+                    Pick::Tab(Tab::Output(ActionKind::DpiClutch)) if software_clutch => {
+                        app.pick_software_clutch(p);
+                    }
                     Pick::Tab(Tab::Output(kind)) => Self::select_output(&mut app.product.draft, p, kind),
                     Pick::Tab(Tab::Original) => {
                         if let Some(default) = row.factory(p, input, layer == 1) {
@@ -2707,7 +2994,9 @@ impl App {
                 app.product.initial_read = false;
                 app.product.draft = original;
             }
-            let choice = app.assignment_actions(ui, local_input, p.model, &app.product.draft.binding.clone());
+            let choice = app.assignment_actions(
+                ui, local_input, p.model, &app.product.draft.binding.clone(), software_clutch,
+            );
             if let Some(b) = choice {
                 app.product.draft.binding = b;
                 app.product.draft.name = None;
@@ -3123,9 +3412,148 @@ fn assignment_draft(
         .unwrap_or_default()
 }
 
+// Physical key IDs, not the current assignment or translated caption.
+fn gaming_map_blocked(id: &str, keys: crate::game_input::blocking::Keys) -> bool {
+    match id {
+        "KEY_WINDOWS" | "KEY_LEFT_WINDOWS" | "KEY_RIGHT_WINDOWS" | "KEY_LEFT_GUI"
+        | "KEY_RIGHT_GUI" => keys.meta,
+        "KEY_LEFT_ALT" | "KEY_RIGHT_ALT" => keys.tab || keys.close || keys.space,
+        "KEY_TAB" => keys.tab,
+        "KEY_F4" => keys.close,
+        "KEY_SPACEBAR" => keys.space,
+        "KEY_APPLICATION" => keys.menu,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gaming_map_only_marks_selected_shortcuts() {
+        use crate::game_input::blocking::Keys;
+        let keys = Keys {
+            meta: true,
+            tab: true,
+            ..Default::default()
+        };
+        for id in [
+            "KEY_WINDOWS",
+            "KEY_LEFT_WINDOWS",
+            "KEY_RIGHT_WINDOWS",
+            "KEY_LEFT_ALT",
+            "KEY_RIGHT_ALT",
+            "KEY_TAB",
+        ] {
+            assert!(gaming_map_blocked(id, keys), "{id}");
+            assert!(!gaming_map_blocked(id, Keys::default()), "{id}");
+        }
+        for id in ["KEY_F4", "KEY_SPACEBAR", "KEY_APPLICATION", "KEY_A"] {
+            assert!(!gaming_map_blocked(id, keys), "{id}");
+        }
+    }
+
+    #[test]
+    fn gaming_map_recognizes_catalog_gui_aliases_without_matching_other_keys() {
+        use crate::game_input::blocking::Keys;
+        let meta = Keys {
+            meta: true,
+            ..Default::default()
+        };
+        for id in ["KEY_WINDOWS", "KEY_LEFT_GUI", "KEY_RIGHT_GUI"] {
+            assert!(gaming_map_blocked(id, meta), "{id}");
+        }
+        for id in [
+            "KEY_AFTER_SPACE",
+            "KEY_BEFORE_BACKSPACE",
+            "KEY_LEFT_ALT",
+            "KEY_RIGHT_ALT",
+            "KEY_APPLICATION",
+            "KEY_TAB",
+            "KEY_F4",
+        ] {
+            assert!(!gaming_map_blocked(id, meta), "{id}");
+        }
+        let close = Keys {
+            close: true,
+            ..Default::default()
+        };
+        for id in ["KEY_LEFT_ALT", "KEY_RIGHT_ALT", "KEY_F4"] {
+            assert!(gaming_map_blocked(id, close), "{id}");
+        }
+        assert!(!gaming_map_blocked("KEY_TAB", close));
+    }
+
+    #[test]
+    fn software_clutch_uses_capabilities_not_connection_state() {
+        for (pid, id) in [(0x67, "DKM_M_01"), (0x91, "DKM_SB_03")] {
+            let p = &PRODUCTS[&pid];
+            let input = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+            let route = inputs::route(p, input);
+            let kinds = App::assignment_kinds(p, input, route);
+            assert!(App::software_clutch_card_available(p));
+            assert!(App::software_clutch_available(p, input, route, &kinds));
+            assert!(!kinds.contains(&ActionKind::DpiClutch));
+            let offered = App::clutch_menu_kinds(&kinds, true);
+            assert_eq!(
+                offered
+                    .iter()
+                    .filter(|&&kind| kind == ActionKind::DpiClutch)
+                    .count(),
+                1
+            );
+            let wheel = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| b.id == "ScrollUp")
+                .unwrap();
+            let route = inputs::route(p, wheel);
+            let kinds = App::assignment_kinds(p, wheel, route);
+            assert!(!App::software_clutch_available(p, wheel, route, &kinds));
+        }
+    }
+
+    #[test]
+    fn software_fly_is_available_only_for_supported_held_mouse_inputs() {
+        let p = &PRODUCTS[&0x67];
+        let button = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| b.id == "DKM_M_01")
+            .unwrap();
+        let route = inputs::route(p, button);
+        let kinds = App::assignment_kinds(p, button, route);
+        assert_eq!(
+            App::software_fly_available(p, button, route, &kinds),
+            cfg!(windows)
+        );
+        assert_eq!(App::software_fly_card_available(p), cfg!(windows));
+        let wheel = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| b.id == "ScrollUp")
+            .unwrap();
+        let route = inputs::route(p, wheel);
+        let kinds = App::assignment_kinds(p, wheel, route);
+        assert!(!App::software_fly_available(p, wheel, route, &kinds));
+        assert!(!App::software_fly_card_available(&PRODUCTS[&0x2b3]));
+    }
+
+    #[test]
+    fn native_clutch_never_gets_the_software_fallback() {
+        let p = &PRODUCTS[&0x62];
+        assert!(crate::catalog::onboard::MODELS[&p.model].feature("DPI_Clutch"));
+        assert!(!App::software_clutch_model(p));
+        assert!(!App::software_clutch_card_available(p));
+        let original = [ActionKind::Shortcut, ActionKind::Dpi, ActionKind::DpiClutch];
+        assert_eq!(App::clutch_menu_kinds(&original, false), original);
+        let keyboard = &PRODUCTS[&0x2b3];
+        assert!(!App::software_clutch_card_available(keyboard));
+    }
+
     #[test]
     fn keyboard_extra_rows_are_centered() {
         for width in [650., 1220., 1800.] {
@@ -3230,7 +3658,21 @@ mod tests {
         };
         let kinds = App::assignment_kinds(p, input, Some(route));
         let _ = crate::ui::offscreen_frame(&Context::default(), Default::default(), |ui| {
-            App::binding_controls(ui, p, input, &mut draft, &library, Some(route), &kinds);
+            App::binding_controls(
+                ui,
+                p,
+                input,
+                &mut draft,
+                &library,
+                Some(route),
+                &kinds,
+                SoftwareSensitivity {
+                    clutch: false,
+                    current_clutch: false,
+                    fly: false,
+                    current_fly: false,
+                },
+            );
         });
         assert_eq!(draft.binding.kind, ActionKind::MacroRepeat);
         assert_eq!(draft.binding.count, 1);
@@ -3764,6 +4206,8 @@ mod tests {
             for tab in &tabs[..tabs.len() - 1] {
                 assert!(
                     (*tab == "Customize" && p.can_assign())
+                        || crate::game_keys::section(p) == Some(*tab)
+                        || (*tab == "Customize" && crate::catalog::gaming::software(p))
                         || DevicePanel::resolve(p, tab).is_some()
                         || (*tab == "Demo"
                             && crate::catalog::levels::surround::demo(p.pid).is_some())

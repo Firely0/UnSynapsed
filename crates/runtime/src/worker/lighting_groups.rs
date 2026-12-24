@@ -164,6 +164,7 @@ impl Session {
                     Control::Zone { .. }
                         | Control::Effect { .. }
                         | Control::Brightness { .. }
+                        | Control::SmartDimming
                         | Control::Ports
                 ) =>
             {
@@ -192,6 +193,7 @@ impl Session {
                     Control::Zone { .. }
                         | Control::Effect { .. }
                         | Control::Brightness { .. }
+                        | Control::SmartDimming
                         | Control::Ports
                 ) =>
             {

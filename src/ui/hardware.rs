@@ -669,6 +669,10 @@ impl App {
         let Some(pid) = self.hardware.queued else {
             return;
         };
+        // A queued refresh must not cancel the held DPI gesture between detents.
+        if self.fly_controls_pid(pid) {
+            return;
+        }
         if self.stopped
             || self.closing
             || self.page != Screen::Product
@@ -1130,7 +1134,27 @@ impl App {
             views,
             curves,
         };
-        let show_single = filter.is_none() || !self.hardware.integrated_stages(pid, &settings);
+        let fly_separate = filter.is_some_and(|(_, group)| group == "Sensitivity")
+            && Self::software_fly_card_available(p)
+            && self.hardware.readings.iter().any(|(c, result, _)| {
+                matches!(c, Control::Stages { .. }) && matches!(result, Ok(Value::Stages { .. }))
+            });
+        let show_single =
+            !fly_separate && (filter.is_none() || !self.hardware.integrated_stages(pid, &settings));
+        // Stage zero is a UI label for the independent live DPI, never a
+        // hardware stage index or an entry in the saved stage table.
+        let independent_dpi = filter.is_some_and(|(_, group)| group == "Sensitivity")
+            && show_single
+            && self.hardware.readings.iter().any(|(c, result, next)| {
+                matches!(c, Control::Stages { .. })
+                    && matches!(result, Ok(Value::Stages { .. }))
+                    && matches!(next, Some(Value::Stages { .. }))
+            })
+            && self.hardware.readings.iter().any(|(c, result, next)| {
+                matches!(c, Control::Dpi { .. })
+                    && matches!(result, Ok(Value::Dpi(..)))
+                    && matches!(next, Some(Value::Dpi(..)))
+            });
         let mut dependencies = DependentControls::default();
         let mut save = None;
         let mut sensor_edit = false;
@@ -1209,7 +1233,7 @@ impl App {
                         if wheel_card && matches!(c, Control::SmartReel) {
                             ui.separator();
                         }
-                        let choice = profile_menu(ui, pid, *c, *draft, stored, None, show_name);
+                        let choice = profile_menu(ui, pid, *c, *draft, stored, None, show_name, false);
                         if choice == Choice::Load
                             && let Some(value) = stored
                         {
@@ -1358,7 +1382,7 @@ impl App {
                         ui.separator();
                     }
                 } else if show_name
-                    && !matches!(c, Control::Processor(_))
+                    && !matches!(c, Control::Processor(_) | Control::GameMode { .. } | Control::BladeGame)
                     && !(performance_card || power_card && power_description(pid, *c).is_some())
                 {
                     ui.separator();
@@ -1433,7 +1457,7 @@ impl App {
                     ui.add_enabled_ui(available, |ui| {
                         if menu {
                             let value = Value::Polling(loaded.unwrap_or(selected));
-                            match profile_menu(ui, pid, *c, value, stored, Some(Value::Polling(desktop)), show_name) {
+                            match profile_menu(ui, pid, *c, value, stored, Some(Value::Polling(desktop)), show_name, false) {
                                 Choice::Load => if let Some(Value::Polling(hz)) = stored { loaded = Some(hz); },
                                 Choice::Device => loaded = None,
                                 Choice::Save if available => save = Some((key, value, StageOptions::default())),
@@ -1515,10 +1539,13 @@ impl App {
                     live.custom = saved.custom;
                 }
                 let choice = if menu {
-                    profile_menu(ui, pid, *c, *edit, stored, Some(*old), show_name)
+                    profile_menu(ui, pid, *c, *edit, stored, Some(*old), show_name, independent_dpi && matches!(c, Control::Stages { .. }))
                 } else {
                     Choice::Keep
                 };
+                if independent_dpi && matches!(c, Control::Dpi { .. }) {
+                    ui.label(RichText::new(tr("DPI 0 · Live sensitivity")).color(INK));
+                }
                 match choice {
                     Choice::Load => {
                         if let Some(v) = stored {
@@ -1592,8 +1619,13 @@ impl App {
                     self.hardware.stage_draft = Some((*edit, options.clone()));
                 }
                 let can_save = savable(pid, *c, *edit);
-                let committed = finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit))
-                    || (rate_click && ui.input(|i| i.focused));
+                let committed = if *c == Control::SmartDimming {
+                    // Both widgets are discrete clicks, not drag previews.
+                    ready && ui.is_enabled() && before != *edit
+                } else {
+                    finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit))
+                        || (rate_click && ui.input(|i| i.focused))
+                };
                 let change = Change {
                     pid,
                     control: *c,
@@ -2269,6 +2301,7 @@ fn profile_menu(
     stored: Option<Value>,
     live: Option<Value>,
     show_name: bool,
+    omit_performance_description: bool,
 ) -> Choice {
     let mut action = Choice::Keep;
     // Switches already have a label. Anchor the menu beside the switch,
@@ -2347,7 +2380,7 @@ fn profile_menu(
             ui.label(tr("Choose the same lift-off distance for all surfaces."));
         } else if let Some(detail) = power_detail {
             ui.label(RichText::new(detail).color(INK));
-        } else if performance {
+        } else if performance && !omit_performance_description {
             ui.label(match c {
                 Control::Dpi { .. } | Control::Stages { .. } => {
                     tr("The number of dots-per-inch (DPI) of mouse movement.")
@@ -2374,7 +2407,7 @@ fn profile_menu(
             ui.label(tr("Choose the same lift-off distance for all surfaces."));
         } else if let Some(detail) = power_detail {
             ui.label(RichText::new(detail).color(INK));
-        } else if performance {
+        } else if performance && !omit_performance_description {
             let detail = match c {
                 Control::Dpi { .. } => tr("The number of dots-per-inch (DPI) of mouse movement."),
                 Control::Stages { .. } => {
@@ -2640,6 +2673,15 @@ pub(super) fn rate_choices(
     limit: u16,
     selected: Option<u16>,
 ) -> Option<u16> {
+    numeric_choices(ui, rates, limit, selected, "Hz")
+}
+pub(super) fn numeric_choices(
+    ui: &mut Ui,
+    rates: &[u16],
+    limit: u16,
+    selected: Option<u16>,
+    unit: &str,
+) -> Option<u16> {
     let count = rates.iter().filter(|&&hz| hz <= limit).count();
     let width = rate_width(ui.available_width(), ui.spacing().item_spacing.x, count);
     let mut choice = None;
@@ -2657,7 +2699,7 @@ pub(super) fn rate_choices(
                         ))
                         .corner_radius(3.),
                 )
-                .on_hover_text(format!("{rate} Hz"))
+                .on_hover_text(format!("{rate} {unit}"))
                 .clicked()
             {
                 choice = Some(rate);
@@ -3016,6 +3058,24 @@ fn value_editor(
         return;
     }
     match (c, edit) {
+        (Control::SmartDimming, Value::SmartDimming(on, level)) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.;
+                field_switch(ui, on, tr("SMART DIMMING"));
+                if crate::catalog::smart_dimming::unofficial_native(pid) {
+                    crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.show(ui);
+                }
+            });
+            caption(
+                ui,
+                tr("Auto-dim mouse lighting during use in wireless mode to conserve battery."),
+            );
+            ui.add_enabled_ui(*on, |ui| {
+                if let Some(i) = option_strip(ui, &["0%", "25%", "50%"], usize::from(*level / 25)) {
+                    *level = i as u8 * 25;
+                }
+            });
+        }
         (Control::Ports, Value::Ports(p)) => super::ports::edit(ui, pid, p),
         (Control::CoolingLights, Value::CoolingLights(x, y)) => super::cooler::levels(ui, x, y),
         (Control::Cooler(part), Value::Cooler(v)) => super::cooler::modes(ui, part, v),

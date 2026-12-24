@@ -178,7 +178,7 @@ pub(super) fn eligible(action: &Destination) -> bool {
     ) && !matches!(
         action,
         Destination::Sensitivity {
-            action: Adjustment::Clutch(_),
+            action: Adjustment::Clutch(_) | Adjustment::OnTheFly,
             ..
         }
     )

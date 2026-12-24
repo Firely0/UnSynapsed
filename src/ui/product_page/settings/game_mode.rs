@@ -8,19 +8,218 @@ use crate::catalog::{
 };
 use crate::game_input::blocking::{Keys, Session};
 
+// Keep the switch column identical for activation and shortcut rows.
+const ROW_FILL: Color32 = Color32::from_gray(41);
+const ROW_INSET: f32 = 10.;
+
+fn switch_row(ui: &mut Ui, title: &str, on: &mut bool, filled: bool) -> bool {
+    let width = ui.available_width();
+    let label = ui.painter().layout(
+        title.to_owned(),
+        FontId::proportional(14.),
+        INK,
+        (width - 2. * ROW_INSET - 44.).max(1.),
+    );
+    let height = (label.size().y + 16.).max(40.);
+    let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    if filled {
+        ui.painter().rect_filled(r, 4, ROW_FILL);
+    }
+    ui.painter().galley(
+        pos2(r.left() + ROW_INSET, r.center().y - label.size().y / 2.),
+        label,
+        INK,
+    );
+    let area = Rect::from_min_size(
+        pos2(r.right() - ROW_INSET - 32., r.center().y - 13.),
+        vec2(32., 26.),
+    );
+    field_switch(&mut child(ui, area, ("gaming-switch", title)), on, "")
+        .on_hover_text(title)
+        .changed()
+}
+
+// Shortcut rows share the same layout; the mandatory key is painted as a
+// checked, non-interactive checkbox using the shared checkbox geometry.
+fn shortcut_row(ui: &mut Ui, title: &str, on: &mut bool, mandatory: bool) -> bool {
+    let width = ui.available_width();
+    let label = ui.painter().layout(
+        title.to_owned(),
+        FontId::proportional(14.),
+        INK,
+        (width - 2. * ROW_INSET - 44.).max(1.),
+    );
+    let height = (label.size().y + 16.).max(40.);
+    let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.painter().rect_filled(r, 4, ROW_FILL);
+    ui.painter().galley(
+        pos2(r.left() + ROW_INSET, r.center().y - label.size().y / 2.),
+        label,
+        INK,
+    );
+    let center = pos2(r.right() - ROW_INSET - 16., r.center().y);
+    let area = Rect::from_center_size(center, vec2(20., 26.));
+    if mandatory {
+        let bounds = Rect::from_center_size(center, vec2(20., 20.));
+        ui.painter().rect_stroke(
+            bounds,
+            2,
+            Stroke::new(1., GREEN),
+            eframe::egui::StrokeKind::Inside,
+        );
+        ui.painter().add(eframe::egui::Shape::line(
+            vec![
+                center + vec2(-6., -1.),
+                center + vec2(-2., 4.),
+                center + vec2(6., -5.),
+            ],
+            Stroke::new(2., GREEN),
+        ));
+        return false;
+    }
+    crate::ui::style::check_option(&mut child(ui, area, ("gaming-check", title)), on, "")
+        .on_hover_text(title)
+        .changed()
+}
+
+fn activation_cards(ui: &mut Ui, fullscreen: &mut bool) {
+    let width = ui.available_width();
+    let gap = 8.;
+    let stacked = width < 320.;
+    let w = if stacked { width } else { (width - gap) / 2. };
+    let choices = [
+        ("Linked Games", "Selected games only"),
+        ("Fullscreen", "All fullscreen applications"),
+    ];
+    let details = choices.map(|(_, detail)| {
+        ui.painter().layout(
+            tr(detail).to_owned(),
+            FontId::proportional(12.),
+            SOFT,
+            (w - 24.).max(1.),
+        )
+    });
+    let h = (66. + details.iter().map(|g| g.size().y).fold(0_f32, f32::max)).max(90.);
+    let (area, _) = ui.allocate_exact_size(
+        vec2(width, if stacked { 2. * h + gap } else { h }),
+        Sense::hover(),
+    );
+    let cards = [0, 1].map(|i| {
+        rect(
+            area.min,
+            if stacked { 0. } else { i as f32 * (w + gap) },
+            if stacked { i as f32 * (h + gap) } else { 0. },
+            w,
+            h,
+        )
+    });
+    // Resolve both hit targets before painting, so selection updates together.
+    let responses = [0, 1].map(|i| hit(ui, cards[i], ("gaming-activation", i)));
+    for (i, response) in responses.iter().enumerate() {
+        if response.clicked() {
+            *fullscreen = i == 1;
+        }
+    }
+    for (i, (title, _)) in choices.into_iter().enumerate() {
+        let r = cards[i];
+        let selected = *fullscreen == (i == 1);
+        let color = if selected { GREEN } else { SOFT };
+        ui.painter().rect_filled(r, 5, ROW_FILL);
+        border(
+            ui,
+            r,
+            5,
+            if selected {
+                GREEN
+            } else if responses[i].hovered() {
+                SOFT
+            } else {
+                EDGE
+            },
+        );
+        let c = r.min + vec2(23., 20.);
+        if i == 0 {
+            border(ui, Rect::from_center_size(c, vec2(22., 14.)), 5, color);
+            line(ui, c + vec2(-7., 0.), c + vec2(-1., 0.), color);
+            line(ui, c + vec2(-4., -3.), c + vec2(-4., 3.), color);
+            ui.painter().circle_filled(c + vec2(4., -2.), 1.4, color);
+            ui.painter().circle_filled(c + vec2(7., 2.), 1.4, color);
+        } else {
+            for (x, y) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
+                let corner = c + vec2(x * 8., y * 8.);
+                line(ui, corner, corner - vec2(x * 5., 0.), color);
+                line(ui, corner, corner - vec2(0., y * 5.), color);
+            }
+        }
+        if selected {
+            let c = r.right_top() + vec2(-20., 20.);
+            ui.painter().circle_stroke(c, 8., Stroke::new(1., GREEN));
+            line(ui, c + vec2(-4., 0.), c + vec2(-1., 3.), GREEN);
+            line(ui, c + vec2(-1., 3.), c + vec2(4., -3.), GREEN);
+        }
+        text(
+            ui,
+            r.min + vec2(12., 45.),
+            Align2::LEFT_CENTER,
+            tr(title),
+            14.,
+            if selected { GREEN } else { INK },
+        );
+        ui.painter()
+            .galley(r.min + vec2(12., 59.), details[i].clone(), SOFT);
+    }
+}
+
 pub(in crate::ui) fn picker(ui: &mut Ui, value: &mut Value) {
-    let mut on = *value != CHOICES[0];
-    let mut game = *value == Value::GameOnly;
-    let changed = layout::switch_title(ui, TITLE, &mut on).changed();
-    ui.add_enabled_ui(on, |ui| {
-        let toggled = check_option(ui, &mut game, tr("Apply in-game only"))
-            .on_hover_text(tr(
-                "Enable Gaming Mode when a title in Linked Games is running.",
-            ))
-            .changed();
-        if changed || toggled {
+    picker_with_default(ui, value, None, false, true);
+}
+
+fn picker_with_default(
+    ui: &mut Ui,
+    value: &mut Value,
+    saved_fullscreen: Option<bool>,
+    software: bool,
+    official: bool,
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 10.;
+        let mut on = *value != CHOICES[0];
+        let mut game = gaming::automatic(*value);
+        let id = ui.id().with("gaming-last-activation");
+        let mut fullscreen = if game {
+            *value == Value::FullscreenOnly
+        } else {
+            saved_fullscreen.unwrap_or_else(|| ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false)))
+        };
+        let changed = super::super::actuation::pairs::card_header_disclosed(
+            ui,
+            TITLE,
+            &mut on,
+            true,
+            if software {
+                crate::ui::style::FeatureDisclosure::software_with_origin(official, true)
+            } else {
+                crate::ui::style::FeatureDisclosure::NATIVE
+            },
+        )
+        .changed();
+        caption(ui, tr("Prevent accidental shortcuts while gaming."));
+        let before = fullscreen;
+        let mut toggled = false;
+        ui.add_enabled_ui(on, |ui| {
+            toggled = switch_row(ui, tr("Automatic activation"), &mut game, false);
+            if game && on {
+                activation_cards(ui, &mut fullscreen);
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, fullscreen));
+        if changed || toggled || before != fullscreen {
             *value = if on && game {
-                Value::GameOnly
+                if fullscreen {
+                    Value::FullscreenOnly
+                } else {
+                    Value::GameOnly
+                }
             } else {
                 Value::Toggle(on)
             };
@@ -36,14 +235,23 @@ fn cached(form: &Form, label: &str) -> Option<bool> {
         }
     })
 }
-fn local_picker(ui: &mut Ui, form: &mut Form) {
+fn local_picker(ui: &mut Ui, form: &mut Form, software: bool, official: bool) {
     let initial = match (cached(form, "Enabled"), cached(form, ONLY)) {
+        (Some(true), Some(true)) if cached(form, gaming::FULLSCREEN) == Some(true) => {
+            Value::FullscreenOnly
+        }
         (Some(true), Some(true)) => Value::GameOnly,
         (Some(true), _) => Value::Toggle(true),
         _ => Value::Toggle(false),
     };
     let mut value = initial;
-    picker(ui, &mut value);
+    picker_with_default(
+        ui,
+        &mut value,
+        cached(form, gaming::FULLSCREEN),
+        software,
+        official,
+    );
     if initial != value {
         form.set(
             key("Customize", TITLE, "Enabled"),
@@ -51,8 +259,14 @@ fn local_picker(ui: &mut Ui, form: &mut Form) {
         );
         form.set(
             key("Customize", TITLE, ONLY),
-            Preference::Toggle(value == Value::GameOnly),
+            Preference::Toggle(gaming::automatic(value)),
         );
+        if gaming::automatic(value) {
+            form.set(
+                key("Customize", TITLE, gaming::FULLSCREEN),
+                Preference::Toggle(value == Value::FullscreenOnly),
+            );
+        }
     }
 }
 pub(super) fn on_board(pid: u16, label: &str) -> bool {
@@ -63,6 +277,19 @@ pub(super) fn on_board(pid: u16, label: &str) -> bool {
             "Disable Windows Key" | "Disable Menu Key" | "Disable Alt + Tab" | "Disable Alt + F4"
         ) || label.starts_with("Disable Combination ")
             || (label == "Disable Alt + Space" && gaming::space(pid)))
+}
+pub(super) fn software_fields() -> &'static [Field] {
+    static FIELDS: std::sync::LazyLock<Vec<Field>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(
+            r#"[
+            {"kind":"toggle","label":"Disable Windows Key"},
+            {"kind":"toggle","label":"Disable Alt + Tab"},
+            {"kind":"toggle","label":"Disable Alt + F4"}
+        ]"#,
+        )
+        .expect("shared software Gaming Mode fields")
+    });
+    &FIELDS
 }
 fn current(p: &Product, profiles: Option<&crate::product::Profiles>, running: &Session) -> bool {
     let profile = profiles.map_or("Default", |s| s.selected.as_str());
@@ -76,41 +303,53 @@ fn current(p: &Product, profiles: Option<&crate::product::Profiles>, running: &S
         .and_then(|c| c.get(&crate::catalog::saved::setting_key(gaming::control(p)?)))
         .copied()
         .or_else(|| pref.and_then(gaming::local));
-    if mode.is_some_and(|m| m != running_mode(running)) {
+    if (gaming::software(p) && mode != Some(running_mode(running)))
+        || mode.is_some_and(|m| m != running_mode(running))
+    {
         return false;
     }
     let mut keys = Keys::default();
-    for group in panels::for_tab(p.model, "Customize")
-        .iter()
-        .filter(|g| g.title == TITLE)
-    {
-        for field in &group.fields {
-            let label = field.label.as_str();
-            if field.kind != "toggle" || on_board(p.pid, label) {
-                continue;
-            }
-            let on = [TITLE, "Gaming mode"]
+    let fields: Vec<&Field> = if gaming::software(p) {
+        software_fields().iter().collect()
+    } else {
+        panels::for_tab(p.model, "Customize")
+            .iter()
+            .filter(|g| g.title.eq_ignore_ascii_case(TITLE))
+            .flat_map(|g| &g.fields)
+            .collect()
+    };
+    for field in fields {
+        let label = field.label.as_str();
+        if field.kind != "toggle" || on_board(p.pid, label) {
+            continue;
+        }
+        let on = label == "Disable Windows Key"
+            || [TITLE, "Gaming mode"]
                 .into_iter()
                 .find_map(|name| match pref?.get(&key("Customize", name, label)) {
                     Some(Preference::Toggle(on)) => Some(*on),
                     _ => None,
                 })
-                .unwrap_or(label == "Disable Windows Key");
-            keys.set(label, on);
-        }
+                .unwrap_or(false);
+        keys.set(label, on);
     }
     keys == running.keys
 }
 fn running_mode(session: &Session) -> Value {
-    if session.in_game {
+    if session.fullscreen {
+        Value::FullscreenOnly
+    } else if session.in_game {
         Value::GameOnly
     } else {
         Value::Toggle(true)
     }
 }
-fn options(ui: &mut Ui, form: &mut Form, g: &Group, mode: Value, model: u16) -> Keys {
+fn options(ui: &mut Ui, form: &mut Form, g: &Group, mode: Value, model: u16, pid: u16) -> Keys {
     let mut keys = Keys::default();
     let mut group = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 8.;
+        ui.spacing_mut().interact_size.y = 22.;
+        let mut heading_shown = false;
         for field in &g.fields {
             let label = field.label.as_str();
             if label == "Enabled" || label == ONLY {
@@ -119,20 +358,39 @@ fn options(ui: &mut Ui, form: &mut Form, g: &Group, mode: Value, model: u16) -> 
             if field.kind != "toggle" {
                 continue;
             }
-            let mut on = cached(form, label).unwrap_or(label == "Disable Windows Key");
-            if !keys.set(label, on) {
+            let mandatory = label == "Disable Windows Key";
+            let mut on = mandatory || cached(form, label).unwrap_or(false);
+            if on_board(pid, label) && !mandatory {
                 continue;
             }
+            if !mandatory && !keys.set(label, on) {
+                continue;
+            }
+            if !heading_shown {
+                ui.separator();
+                caption(ui, tr("Disable shortcuts"));
+                heading_shown = true;
+            }
             let title = match label {
-                "Disable Windows Key" if cfg!(target_os = "macos") => "Disable Command Key",
-                "Disable FN + Z" => "Disable Fn + Z (Sleep)",
-                "Disable FN + U" => "Disable Fn + U (Sleep)",
-                _ => label,
+                "Disable Windows Key" if cfg!(target_os = "macos") => "Command Key",
+                "Disable FN + Z" => "Fn + Z (Sleep)",
+                "Disable FN + U" => "Fn + U (Sleep)",
+                _ => label.strip_prefix("Disable ").unwrap_or(label),
             };
+            if mandatory {
+                ui.push_id((model, label), |ui| {
+                    shortcut_row(ui, tr(title), &mut on, true)
+                });
+                if !on_board(pid, label) {
+                    keys.set(label, true);
+                }
+                continue;
+            }
             if ui
-                .push_id((model, label), |ui| check_option(ui, &mut on, tr(title)))
+                .push_id((model, label), |ui| {
+                    shortcut_row(ui, tr(title), &mut on, false)
+                })
                 .inner
-                .changed()
             {
                 keys.set(label, on);
                 form.set(key("Customize", TITLE, label), Preference::Toggle(on));
@@ -184,7 +442,11 @@ impl App {
             self.game_keys.blocks = None;
             return;
         }
-        let game = self.games.game_open();
+        let game = if active.fullscreen {
+            crate::foreground::polling_active().is_some_and(|(full, _)| full)
+        } else {
+            self.games.game_open()
+        };
         if let Some(s) = self.game_keys.blocks.as_mut()
             && let Err(e) = s.poll(game)
         {
@@ -230,15 +492,31 @@ impl App {
             .copied();
         let mut mode = observed
             .or(saved)
-            .or_else(|| gaming::local(&form.saved))
+            .or_else(|| {
+                control
+                    .is_none()
+                    .then(|| gaming::local(&form.saved))
+                    .flatten()
+            })
             .unwrap_or(CHOICES[0]);
         let mut keys = Keys::default();
         self.local_gesture(ui, p, form, |ui, f| {
-            if g.hardware.is_none() {
-                local_picker(ui, f);
+            if g.hardware.is_none() && control.is_none() {
+                local_picker(
+                    ui,
+                    f,
+                    gaming::software(p),
+                    crate::panels::for_tab(p.model, "Customize")
+                        .iter()
+                        .any(|panel| panel.title == TITLE),
+                );
                 mode = if cached(f, "Enabled") == Some(true) {
                     if cached(f, ONLY) == Some(true) {
-                        Value::GameOnly
+                        if cached(f, gaming::FULLSCREEN) == Some(true) {
+                            Value::FullscreenOnly
+                        } else {
+                            Value::GameOnly
+                        }
                     } else {
                         CHOICES[1]
                     }
@@ -246,22 +524,15 @@ impl App {
                     CHOICES[0]
                 };
             }
-            if !g.fields.is_empty() {
-                ui.add_space(10.);
-                caption(ui, tr("When Gaming Mode is on"));
-            }
-            keys = options(ui, f, g, mode, p.model);
+            keys = options(ui, f, g, mode, p.model, pid);
         });
         if crate::catalog::onboard::actuation::gaming::available(pid) {
-            caption(
-                ui,
-                tr("Use Gaming Mode Shortcuts for the combinations stored on this keyboard."),
-            );
+            self.native_gaming_shortcuts(ui, p);
         }
         if let Some(s) = self.game_keys.blocks.as_ref().filter(|s| s.pid == pid)
             && (s.keys != keys
                 || mode == CHOICES[0]
-                || s.in_game != (mode == Value::GameOnly)
+                || running_mode(s) != mode
                 || s.profile != profile)
         {
             self.game_keys.blocks = None;
@@ -269,6 +540,8 @@ impl App {
         if let Some(s) = self.game_keys.blocks.as_ref().filter(|s| s.pid == pid) {
             let state = if s.active() {
                 tr("Blocking")
+            } else if s.fullscreen {
+                tr("Waiting for a fullscreen application")
             } else {
                 tr("Waiting for a linked game")
             };
@@ -302,8 +575,9 @@ impl App {
                 && (control.is_none() || observed.is_some())
             {
                 if command(ui, tr("Start on all keyboards")).clicked() {
-                    match Session::arm(pid, profile, keys, mode == Value::GameOnly) {
-                        Ok(s) => {
+                    match Session::arm(pid, profile, keys, gaming::automatic(mode)) {
+                        Ok(mut s) => {
+                            s.fullscreen = mode == Value::FullscreenOnly;
                             if !current(p, self.library.products.get(&p.model), &s) {
                                 self.info("Read or save the current Gaming Mode choices first.");
                                 return;

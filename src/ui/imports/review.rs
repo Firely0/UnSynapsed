@@ -203,6 +203,17 @@ impl Change {
     }
 
     pub(in crate::ui) fn refresh(mut self) -> Result<Self> {
+        self.refresh_in_place()?;
+        Ok(self)
+    }
+
+    // Keep the last preview and the user's choices on a recoverable error.
+    pub(in crate::ui) fn refresh_recoverable(mut self) -> (Self, Option<String>) {
+        let error = self.refresh_in_place().err().map(|e| format!("{e:#}"));
+        (self, error)
+    }
+
+    fn refresh_in_place(&mut self) -> Result<()> {
         let original = self.original.as_mut().context("No import to review")?;
         original.check(&self.choices)?;
         let (mut after, mut report) =
@@ -239,7 +250,7 @@ impl Change {
         self.report = report;
         self.after = after;
         self.applied = self.choices.clone();
-        Ok(self)
+        Ok(())
     }
 
     pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
@@ -577,7 +588,15 @@ mod tests {
         let mut change = change.refresh()?;
         assert_eq!(change.after, before);
         change.choices.0.remove("Copy");
-        assert!(change.refresh().is_err());
+        let (mut change, error) = change.refresh_recoverable();
+        assert!(error.is_some());
+        assert_eq!(change.after, before);
+        assert!(change.pending() && !change.can_save());
+        change.choices.0.remove("Caller");
+        let (change, error) = change.refresh_recoverable();
+        assert!(error.is_none());
+        assert!(!change.pending());
+        assert!(change.after.macros.iter().any(|m| m.name == "Copy"));
         Ok(())
     }
 

@@ -261,3 +261,145 @@ impl Snapshot {
         }
     }
 }
+
+/// A temporary native table override. Keep the actual connection and
+/// snapshot (including the exact raw table), never just a product ID.
+/// The existing reviewed packet writer performs readback and rollback.
+pub struct GamingGate {
+    link: Link,
+    current: Snapshot,
+    gaming_read_failed: bool,
+}
+impl GamingGate {
+    pub fn supported(pid: u16) -> bool {
+        Feature::Tap.available(pid)
+            && PRODUCTS
+                .get(&pid)
+                .and_then(crate::catalog::gaming::control)
+                .is_some()
+    }
+    pub fn start(before: Snapshot, routes: &crate::pairing::radio::Routes) -> Result<Self> {
+        ensure!(
+            Self::supported(before.pid),
+            "No readable native Gaming Mode on this connection"
+        );
+        let link = crate::pairing::radio::controls(before.pid, routes)?;
+        let mut gate = Self::from_link(before, link)?;
+        gate.tick()?;
+        Ok(gate)
+    }
+    pub(super) fn from_link(current: Snapshot, mut link: Link) -> Result<Self> {
+        ensure!(!current.snap_tap_gated, "Read the original Snap Tap table");
+        current.check(&mut link)?;
+        let rule = current
+            .values
+            .priority
+            .get(&Feature::Tap)
+            .context("Read Snap Tap first")?;
+        ensure!(
+            rule.enabled && !rule.rows.is_empty(),
+            "Enable and save Snap Tap first"
+        );
+        let mut gate = Self {
+            link,
+            current,
+            gaming_read_failed: false,
+        };
+        gate.verify()?;
+        Ok(gate)
+    }
+    fn same_scope(&self, snapshot: &Snapshot) -> bool {
+        self.current.pid == snapshot.pid
+            && self.current.slot == snapshot.slot
+            && self.current.driver == snapshot.driver
+            && self.current.map == snapshot.map
+            && self.current.fixed_serial == snapshot.fixed_serial
+    }
+    pub fn matches(&self, snapshot: &Snapshot) -> bool {
+        self.same_scope(snapshot) && snapshot.snap_tap_gated
+    }
+    fn verify(&mut self) -> Result<()> {
+        self.current.check(&mut self.link)?;
+        let kind = Feature::Tap;
+        let (op, _) = kind.wire(self.current.pid)?;
+        let actual = kind.read(&mut self.link, self.current.slot.id)?;
+        ensure!(
+            self.current.raw.get(&(op, 0, 0)) == Some(&actual),
+            "Snap Tap changed outside this session. Read the keyboard again."
+        );
+        Ok(())
+    }
+    pub(super) fn step_to(&mut self, active: bool) -> Result<()> {
+        self.verify()?;
+        let rule = &self.current.values.priority[&Feature::Tap];
+        if rule.enabled != active {
+            let mut rule = rule.clone();
+            rule.enabled = active;
+            self.current = self.current.update(
+                &mut self.link,
+                Tuning {
+                    priority: BTreeMap::from([(Feature::Tap, rule)]),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self) -> Result<()> {
+        self.current.check(&mut self.link)?;
+        let active = crate::catalog::gaming::active_on(&mut self.link)?;
+        self.step_to(active)
+    }
+    /// Allow one missed Gaming Mode observation in an established session.
+    /// Scope and table failures, and all write failures, remain terminal.
+    pub fn tick_running(&mut self) -> Result<()> {
+        self.current.check(&mut self.link)?;
+        let active = match crate::catalog::gaming::active_on(&mut self.link) {
+            Ok(active) => {
+                self.gaming_read_failed = false;
+                active
+            }
+            Err(_) if !self.gaming_read_failed => {
+                self.verify()?;
+                self.gaming_read_failed = true;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        self.step_to(active)
+    }
+    pub fn overlay(&self, snapshot: &mut Snapshot) -> Result<()> {
+        let (op, _) = Feature::Tap.wire(self.current.pid)?;
+        ensure!(
+            self.same_scope(snapshot)
+                && snapshot.raw.get(&(op, 0, 0)) == self.current.raw.get(&(op, 0, 0)),
+            "Snap Tap table or profile changed. Read the keyboard again."
+        );
+        snapshot
+            .values
+            .priority
+            .get_mut(&Feature::Tap)
+            .context("Read Snap Tap first")?
+            .enabled = true;
+        snapshot.snap_tap_gated = true;
+        Ok(())
+    }
+    pub fn view(&self) -> Snapshot {
+        let mut snapshot = self.current.clone();
+        // This copy is known to match the current verified raw table.
+        snapshot
+            .values
+            .priority
+            .get_mut(&Feature::Tap)
+            .unwrap()
+            .enabled = true;
+        snapshot.snap_tap_gated = true;
+        snapshot
+    }
+    pub fn finish(mut self) -> Result<Snapshot> {
+        // Restore the user's original enabled native table only if the
+        // original profile and last written bytes are still verified.
+        self.step_to(true)?;
+        Ok(self.current)
+    }
+}

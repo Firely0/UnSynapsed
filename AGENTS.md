@@ -66,6 +66,12 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 - Keep blocking I/O off the UI thread. Recheck the target, slot, layer and old values before writing. Discard stale replies after reconnects, profile changes or plate swaps.
 - Validate lengths, echoed fields and firmware limits. Preserve unrelated register bits. Explain errors with `anyhow`, `ensure!` and `.context()`. Show failed reads as unknown and never write a fallback value.
 
+### Shared device UI
+
+- Reuse existing shared UI components, cards, layouts and controls when adding or changing a feature. Keep rendering and interaction logic device-neutral and select availability by verified capabilities and the active connection, not by a single model or PID.
+- Apply shared UI improvements to all eligible devices and transports, including verified software alternatives where native support is absent. Keep native and software backends independent; shared presentation does not grant hardware write support.
+- Add device-specific UI only when a documented capability or interaction genuinely requires it. Preserve unrelated controls, localization, profile safety and loading/error states. Check representative native, software-only and unsupported devices with offscreen UI tests.
+
 ### Profiles, macros and imports
 
 - Separate editor drafts, saved profiles, live overrides and onboard slots. Preview and refresh must leave hardware unchanged. Preserve confirmation for full writes and new onboard macro uploads. Respect the lighting opt-out.
@@ -73,6 +79,35 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 - Slot IDs and names can be reused. Verify macro metadata and events. Keep dedicated recovery in `crates/engine/src/device/flash.rs` separate from `crates/engine/src/catalog/onboard/macros.rs`. After [interrupted uploads](docs/guide.md#interrupted-onboard-writes), leave uncertain slots intact and report their IDs.
 - `product::preference_key` uses section, title and label text. Preserve storage keys and serialized IDs across renames or migrate them and test older files. Use `storage::persist_checked` under the file lock to catch concurrent edits.
 - Discover [installed macro libraries](docs/guide.md#supported-macro-sources) by path. Read contents only after selection. Treat files as untrusted data. Never launch a program, arm playback or write to hardware during import. Test installed libraries and exports for names, event order, delays, loops, profile references and repeated imports.
+
+## Maintain the local API
+
+When adding or changing a device capability, inspect `src/local_api.rs`, the
+snapshot publisher in `src/ui/units.rs`, and [the API contract](docs/local-api.md).
+If the feature has useful, verified, non-sensitive machine-readable state,
+include its API representation and tests in the same change, or explain why
+it is not appropriate. Do not expose editor drafts as live hardware state.
+Use existing scoped caches and worker replies; never add API-specific HID
+polling or bypass capability, physical-unit, connection or profile checks.
+Keep unknown values null, document freshness and units, and preserve v1
+compatibility. Do not expose serials, paths, macros, tokens or personal data.
+The API is opt-in, loopback-only, authenticated and read-only. Any future
+write API requires separate explicit permissions and the normal worker safety
+path, not direct hardware access. Update docs and tests for every API change.
+
+Keep `/api/v1/capabilities` synchronized with the documented endpoint and field
+contract. Treat PID/instance as session-local dashboard identifiers; reject
+ambiguous lookups rather than guessing. Discovery must remain authenticated.
+
+Keep `docs/local-api.openapi.json` and `/api/v1/openapi.json` synchronized with
+actual routes, authentication, response types and nullable fields. Never include
+credentials or personal data in the schema. Keep the discovery consistency test
+passing when adding or removing endpoints.
+
+Keep the local API lifecycle owned by the primary `ui::Window` and persist
+configuration through the existing desktop preferences. Do not start separate
+servers for device editors or add platform-specific API services. Never log or
+return bearer tokens in API responses or diagnostics.
 
 ## Run the checks
 

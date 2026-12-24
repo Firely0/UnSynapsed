@@ -639,6 +639,8 @@ impl Plan {
 pub struct Snapshot {
     pub pid: u16,
     pub slot: crate::model::Slot,
+    /// True only when the worker owns a verified native Snap Tap session.
+    pub snap_tap_gated: bool,
     driver: bool,
     map: Option<keymap::Address>,
     pub values: Tuning,
@@ -698,6 +700,7 @@ impl Snapshot {
         let mut snap = Self {
             pid: l.pid,
             slot,
+            snap_tap_gated: false,
             driver,
             map,
             values: Tuning::default(),
@@ -801,9 +804,15 @@ impl Snapshot {
 pub struct Request {
     pub pid: u16,
     pub edit: Option<(Box<Snapshot>, Tuning)>,
+    /// Explicit user gesture, never set by an ordinary read or profile preview.
+    pub gate: Option<(Box<Snapshot>, Option<std::sync::Weak<()>>)>,
 }
 impl Request {
     pub fn run(self, routes: &crate::pairing::radio::Routes) -> Result<Box<Snapshot>> {
+        ensure!(
+            self.gate.is_none(),
+            "Native Snap Tap automation requires the device worker"
+        );
         ensure!(
             configurable(self.pid),
             "This keyboard has no switch control table"

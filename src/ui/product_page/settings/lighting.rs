@@ -393,6 +393,15 @@ impl App {
         form: &mut Form,
     ) {
         let level = g.name == "Brightness";
+        if level
+            && p.controls
+                .iter()
+                .any(|c| matches!(c, Control::Zone { .. } | Control::Chroma(_)))
+            && !self.brightness_zones_ready(p.pid)
+        {
+            ui.add_enabled_ui(false, |ui| form.level_fields(ui));
+            return;
+        }
         let actual = self.live_rows(p.pid);
         let live = Live::read(p.pid, &actual);
         let preview = self.catalog_preview(p.pid);

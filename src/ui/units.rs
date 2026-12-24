@@ -6,7 +6,18 @@ use crate::catalog::{
     PRODUCTS,
     units::{Scope, Unit},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+const API_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+fn api_retry_wait(retry_at: Option<Instant>, now: Instant) -> Duration {
+    retry_at.map_or(Duration::ZERO, |deadline| {
+        deadline.saturating_duration_since(now)
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Destination {
@@ -41,6 +52,7 @@ pub(super) struct Navigation {
     pub language_request: Option<Language>,
     pub game_lighting: bool,
     pub game_request: Option<bool>,
+    pub api_status: &'static str,
     #[cfg(windows)]
     pub presentation: Presentation,
     next: Option<Destination>,
@@ -158,6 +170,9 @@ impl App {
 }
 
 pub(crate) struct Window {
+    api: Option<crate::local_api::Server>,
+    api_applied: Option<crate::local_api::Config>,
+    api_retry_at: Option<Instant>,
     chroma: crate::chroma::Host,
     primary: Scope,
     main: Box<App>,
@@ -173,6 +188,9 @@ impl Window {
         let chroma = crate::chroma::Host::default();
         let _ = main.worker.chroma.set(chroma.feed());
         Self {
+            api: None,
+            api_applied: None,
+            api_retry_at: None,
             chroma,
             primary,
             main,
@@ -328,6 +346,145 @@ impl Window {
             }
         });
     }
+    // Cached readings only; never open a device for the API.
+    fn cached_inventory(&self) -> Vec<(u16, usize, Option<Unit>, Option<(u8, bool)>)> {
+        let mut rows = Vec::new();
+        for pid in desktop::device_pids(&self.main.hardware) {
+            let charge = match Screen::dedicated(pid) {
+                Some(Screen::Pairing) => None,
+                Some(_) => self.main.mouse_charge(),
+                None if self.main.stopped => None,
+                None => self.main.hardware.catalog_charge(pid),
+            };
+            rows.push((pid, 0, None, charge));
+        }
+        for card in &self.main.devices.cards {
+            rows.push((card.pid, card.number, Some(card.unit), card.charge));
+        }
+        rows
+    }
+
+    fn cached_performance(&self, pid: u16, unit: Option<Unit>) -> (Option<u16>, Option<[u16; 2]>) {
+        use crate::catalog::Value;
+        let app = match unit {
+            Some(unit) => match self.peers.get(&unit) {
+                Some(app) => app,
+                None => return (None, None),
+            },
+            None => &self.main,
+        };
+        if app.stopped {
+            return (None, None);
+        }
+        if matches!(Screen::dedicated(pid), Some(screen) if screen != Screen::Pairing) {
+            return if app.online && app.pid == pid {
+                (
+                    app.snap.hz,
+                    app.snap.complete(Section::Sensor).then_some(app.snap.dpi),
+                )
+            } else {
+                (None, None)
+            };
+        }
+        let selected = app.hardware.selected == Some(pid);
+        let rate = if let Some(rows) = app.hardware.polling.get(&pid) {
+            let slot = app.active_catalog_slot(pid);
+            rows.iter()
+                .find(|s| s.slot == 0 || Some(s.slot) == slot)
+                .and_then(|s| s.rate)
+        } else if selected {
+            app.hardware
+                .readings
+                .iter()
+                .find_map(|(c, value, _)| match value {
+                    Ok(Value::Polling(hz)) if c.polling_control() => Some(*hz),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let dpi = if selected && PRODUCTS.get(&pid).is_some_and(|p| p.family == "Mouse") {
+            app.hardware
+                .readings
+                .iter()
+                .find_map(|(_, value, _)| match value {
+                    Ok(Value::Dpi(x, y)) => Some([*x, *y]),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        (rate, dpi)
+    }
+
+    fn synchronize_api(&mut self, ctx: &Context) {
+        if cfg!(test) {
+            return;
+        }
+        let config = self.main.api_config();
+        if self.api_applied.as_ref() != Some(&config) {
+            self.api.take();
+            self.api_retry_at = None;
+            self.api_applied = Some(config.clone());
+        }
+        if !config.enabled {
+            self.main.devices.api_status = "Disabled";
+            return;
+        }
+        if !config.valid_token() || config.port == 0 {
+            self.main.devices.api_status = "API unavailable; check port or token";
+            return;
+        }
+        if self.api.as_ref().is_some_and(|server| !server.running()) {
+            self.api.take();
+            self.api_retry_at = Some(Instant::now() + API_RETRY_DELAY);
+            self.main.devices.api_status = "API unavailable; check port or token";
+        }
+        if self.api.is_some() {
+            return;
+        }
+        let wait = api_retry_wait(self.api_retry_at, Instant::now());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        match crate::local_api::Server::start(&config) {
+            Ok(server) => {
+                self.api = Some(server);
+                self.api_retry_at = None;
+                self.main.devices.api_status = "Running";
+            }
+            Err(e) => {
+                eprintln!("Local API unavailable: {e}");
+                self.main.devices.api_status = "API unavailable; check port or token";
+                self.api_retry_at = Some(Instant::now() + API_RETRY_DELAY);
+                ctx.request_repaint_after(API_RETRY_DELAY);
+            }
+        }
+    }
+
+    fn publish_api(&self) {
+        let Some(api) = &self.api else {
+            return;
+        };
+        let rows: Vec<_> = self
+            .cached_inventory()
+            .into_iter()
+            .filter_map(|(pid, number, unit, charge)| {
+                let p = PRODUCTS.get(&pid)?;
+                let (rate, dpi) = self.cached_performance(pid, unit);
+                Some(serde_json::json!({
+                    "pid": format!("{pid:04X}"), "instance": number,
+                    "name": p.name, "family": p.family, "variant": p.variant,
+                    "battery_percent": charge.map(|(level, _)| level),
+                    "charging": charge.map(|(_, charging)| charging),
+                    "polling_hz": rate, "dpi": dpi,
+                }))
+            })
+            .collect();
+        api.publish(serde_json::Value::Array(rows));
+    }
+
     // The Wayland tray can own this session without a native window or GL frame.
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
         let (closing, waiting) = self.foreground(|a| {
@@ -339,7 +496,12 @@ impl Window {
                 self.primary.run(|| self.main.background(ctx));
             }
             self.synchronize(ctx);
+            self.synchronize_api(ctx);
+            self.publish_api();
             self.tray_choices();
+        }
+        if closing || waiting {
+            self.api.take();
         }
         closing
     }
@@ -467,6 +629,23 @@ mod tests {
                 assert!(!a.devices.presentation.active);
             });
         }
+    }
+
+    #[test]
+    fn api_retry_wait_is_bounded_and_expires() {
+        let now = Instant::now();
+        let deadline = now + API_RETRY_DELAY;
+        assert_eq!(api_retry_wait(None, now), Duration::ZERO);
+        assert_eq!(api_retry_wait(Some(deadline), now), API_RETRY_DELAY);
+        assert_eq!(
+            api_retry_wait(Some(deadline), now + Duration::from_secs(2)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(api_retry_wait(Some(deadline), deadline), Duration::ZERO);
+        assert_eq!(
+            api_retry_wait(Some(deadline), deadline + Duration::from_secs(1)),
+            Duration::ZERO
+        );
     }
 
     #[test]

@@ -13,7 +13,35 @@ use crate::catalog::{
 const OFF: &str = "Switch Off Lighting";
 const DIM: &str = "Smart Dimming";
 pub(super) fn panel(pid: u16, name: &str) -> bool {
-    matches!(name, OFF | DIM) && scenes::adaptive::candidate(pid)
+    matches!(name, OFF | DIM)
+        && scenes::adaptive::candidate(pid)
+        && !(name == DIM
+            && PRODUCTS.get(&pid).is_some_and(|p| {
+                crate::catalog::smart_dimming::model(pid)
+                    || scenes::adaptive::official_dimming(p.model)
+                    || p.model == 0xaa
+            }))
+}
+pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
+    if section != "Lighting"
+        || !scenes::adaptive::unofficial_dimming(p.pid)
+        || groups.iter().any(|g| g.name == DIM)
+    {
+        return;
+    }
+    // Reuse the same fields and preference keys as the existing software rule.
+    static FIELDS: std::sync::LazyLock<Vec<Field>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(
+            r#"[{"label":"Enabled","kind":"toggle"},{"label":"Dimming","kind":"choice","options":["0%","25%","50%"]}]"#,
+        )
+        .expect("Valid Smart Dimming fields")
+    });
+    groups.push(Group {
+        name: DIM,
+        hardware: None,
+        fields: FIELDS.iter().collect(),
+        model_fields: vec![],
+    });
 }
 fn pref(group: &str, label: &str) -> String {
     key("Lighting", group, label)
@@ -116,17 +144,13 @@ impl App {
                         let changed = match (g.name, field.label.as_str(), field.kind.as_str()) {
                             (DIM, "Enabled", "toggle") => {
                                 let mut on = matches!(value, Some(Preference::Toggle(true)));
-                                let changed = ui
-                                    .horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(tr("SMART DIMMING"))
-                                                .size(15.)
-                                                .color(GREEN),
-                                        );
-                                        field_switch(ui, &mut on, "").changed()
-                                    })
-                                    .inner;
-                                caption(ui, tr("Dim lighting during wireless use to save power."));
+                                let changed = ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.;
+                                    let changed = field_switch(ui, &mut on, tr("SMART DIMMING")).changed();
+                                    crate::ui::style::FeatureDisclosure::software_dimming(p.model).show(ui);
+                                    changed
+                                }).inner;
+                                caption(ui, tr("Auto-dim mouse lighting during use in wireless mode to conserve battery."));
                                 changed.then_some(Preference::Toggle(on))
                             }
                             (OFF, "Display Off" | "Idle", "toggle") => {
@@ -140,9 +164,16 @@ impl App {
                                     .changed()
                                     .then_some(Preference::Toggle(on))
                             }
-                            (OFF, "Idle Timeout", _) | (DIM, "Dimming", _) => {
-                                edit(ui, field, value, true)
+                            (DIM, "Dimming", _) => {
+                                let selected = match value {
+                                    Some(Preference::Choice(v)) if v == "0%" => 0,
+                                    Some(Preference::Choice(v)) if v == "50%" => 2,
+                                    _ => 1,
+                                };
+                                option_strip(ui, &["0%", "25%", "50%"], selected)
+                                    .map(|i| Preference::Choice(["0%", "25%", "50%"][i].into()))
                             }
+                            (OFF, "Idle Timeout", _) => edit(ui, field, value, true),
                             _ => edit(ui, field, value, false),
                         };
                         if let Some(v) = changed {

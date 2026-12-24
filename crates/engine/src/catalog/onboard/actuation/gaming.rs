@@ -92,9 +92,14 @@ impl Filter {
                     }
                 })
         };
+        let tab = get("Disable Alt + Tab");
+        let f4 = get("Disable Alt + F4");
+        // A legacy shortcut choice describes the PC shortcut policy.
+        // Do not inherit an old block for its unselected counterpart.
+        let explicit = tab.is_some() || f4.is_some();
         Self {
-            tab: get("Disable Alt + Tab"),
-            f4: get("Disable Alt + F4"),
+            tab: explicit.then_some(tab.unwrap_or(false)),
+            f4: explicit.then_some(f4.unwrap_or(false)),
             space: get("Disable Alt + Space").filter(|_| space(p.pid)),
             combos: None,
         }

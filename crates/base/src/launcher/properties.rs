@@ -192,3 +192,6 @@ pub fn open_character_map() -> Result<()> {
         Ok(())
     }
 }
+
+#[path = "mouse_status.rs"]
+pub mod mouse_status;

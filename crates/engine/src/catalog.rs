@@ -59,6 +59,7 @@ pub mod seiren;
 pub mod sensitivity;
 pub mod serial;
 pub mod sidetone;
+pub mod smart_dimming;
 pub mod sound;
 pub mod speakers;
 pub mod stream;
@@ -160,6 +161,7 @@ pub enum Control {
     Fan(u8),
     Vent(u8),
     Scroll(scroll::Field),
+    SmartDimming,
     FreeSpin,
     Acceleration,
     SmartReel,
@@ -293,6 +295,8 @@ pub enum Value {
     Tracking(calibration::Distances),
     Mat(calibration::surfaces::Setting),
     SurfaceTracking(Option<u8>),
+    /// Legacy experimental native dimming preference (enabled, percent).
+    SmartDimming(bool, u8),
     WheelModes(scroll::Cycle),
     WheelLevel(u8),
     SwitchOptimization(bool),
@@ -301,6 +305,8 @@ pub enum Value {
     Brightness(u8),
     Effect(u8, [u8; 3]),
     Preset(presets::Preset),
+    /// Legacy local fullscreen policy; never sent to the device.
+    FullscreenOnly,
 }
 impl Value {
     pub fn receiver_label(mode: u8) -> &'static str {
@@ -316,6 +322,9 @@ impl Value {
 
     pub fn display(self) -> String {
         match self {
+            Self::SmartDimming(on, level) => {
+                format!("{} · {}%", if on { "On" } else { "Off" }, level)
+            }
             Self::Seiren(field, index) => field
                 .options()
                 .get(usize::from(index))
@@ -465,6 +474,7 @@ impl Value {
                 _ => "Unsupported".into(),
             },
             Self::Brightness(level) => format!("{:.1}% brightness", f32::from(level) / 2.55),
+            Self::FullscreenOnly => "Fullscreen only".into(),
         }
     }
 }
@@ -1010,6 +1020,14 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                 _ => bail!("Unknown option {opt} on {pid:04X}"),
             }
         }
+        if smart_dimming::unofficial_native(pid)
+            || (family == "Mouse"
+                && matches!(variant, "Main" | "Receiver")
+                && interface.is_some()
+                && smart_dimming::official_model(model))
+        {
+            controls.push(Control::SmartDimming);
+        }
         if calibration::Family::model(model).is_some() && matches!(variant, "Main" | "Receiver") {
             ensure!(
                 family == "Mouse" && controls.iter().any(|c| matches!(c, Control::Dpi { .. })),
@@ -1202,11 +1220,32 @@ pub static PRODUCTS: LazyLock<BTreeMap<u16, Product>> =
 
 /// This device lets us send only the current DPI. The editable list and
 /// stage shortcuts live in the selected local profile.
-pub fn local_stages(pid: u16) -> bool {
+fn legacy_local_stages(pid: u16) -> bool {
     matches!(
         pid,
         0x46 | 0x50 | 0x53 | 0x5c | 0x63 | 0x6a | 0x6b | 0x6e | 0x71 | 0x74
     )
+}
+
+/// Extend the existing selector-zero DPI path, never the hardware stage table.
+/// Only exact catalog endpoints with a defined sensor range qualify.
+fn software_only_stages(pid: u16) -> bool {
+    !legacy_local_stages(pid)
+        && PRODUCTS.get(&pid).is_some_and(|p| {
+            p.family == "Mouse"
+                && !p.dedicated()
+                && !p.bluetooth
+                && p.controls.iter().any(|c| matches!(c, Control::Dpi { .. }))
+                && !p
+                    .controls
+                    .iter()
+                    .any(|c| matches!(c, Control::Stages { .. }))
+                && crate::panels::sensitivity(p.model).is_some_and(|f| f.step > 0)
+        })
+}
+
+pub fn local_stages(pid: u16) -> bool {
+    legacy_local_stages(pid) || software_only_stages(pid)
 }
 
 pub fn valid_stage(pid: u16, xy: [u16; 2]) -> bool {
@@ -1328,7 +1367,7 @@ impl Control {
             | Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. } => "Performance",
-            Self::Timer(timers::Field::GlobalDim, _) => "Lighting",
+            Self::SmartDimming | Self::Timer(timers::Field::GlobalDim, _) => "Lighting",
             Self::Battery(_)
             | Self::Timer(..)
             | Self::Sleep(_)
@@ -1555,6 +1594,7 @@ impl Control {
             Self::GameMode { live: true } => "Gaming mode LED",
             Self::GameMode { live: false } => "Gaming mode",
             Self::Scroll(s) => s.label(),
+            Self::SmartDimming => "Smart Dimming",
             Self::FreeSpin => "Free-spin scrolling",
             Self::Acceleration => "Scroll acceleration",
             Self::SmartReel => "Smart-Reel",
@@ -1705,6 +1745,7 @@ impl Control {
             Self::Tracking => Value::Tracking(calibration::read(l)?),
             Self::Surface => Value::Mat(calibration::surfaces::read(l)?),
             Self::SurfaceTracking => Value::SurfaceTracking(calibration::mat::read(l)?),
+            Self::SmartDimming => smart_dimming::read(l)?,
             Self::Stages { .. }
             | Self::Brightness { extended: true, .. }
             | Self::FreeSpin
@@ -1918,7 +1959,16 @@ impl Control {
                     .is_some_and(|(_, saved)| matches!(new, Value::Polling(hz) if hz != saved)),
             "No change"
         );
+        if self == Self::SmartDimming {
+            return smart_dimming::change(l, old, new);
+        }
         let slot = self.edit_slot(l)?;
+        if software_only_stages(l.pid) && matches!(self, Self::Dpi { .. }) {
+            let (Value::Dpi(x, y), Value::Dpi(a, b)) = (old, new) else {
+                bail!("Expected DPI values");
+            };
+            return sensitivity::change_software_dpi(l, slot, [x, y], [a, b]);
+        }
         if self == Self::Ports {
             return strips::Ports::change(l, old, new);
         }
@@ -2714,6 +2764,7 @@ mod tests {
     #[derive(Default)]
     struct Simulated {
         processor: Option<Link>,
+        receiver: Option<(u16, bool)>,
         last: Vec<u8>,
         values: BTreeMap<(u8, u8, u8, u8), Vec<u8>>,
         writes: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
@@ -2724,12 +2775,17 @@ mod tests {
         let (store, zone) = match (class, op) {
             (22, 9) if b[5] >= 3 => (b[9], b[10]),
             (13, 1 | 2 | 13) | (3, 0 | 2 | 3 | 33) | (15, 2 | 4) | (24, 3 | 16) => (b[8], b[9]),
-            (0, 0x0e | 0x40) | (24, 28) | (2, 0x22 | 0x23 | 0x30) | (21, 11) => (b[8], 0),
+            (0, 0x0e | 0x40) | (24, 28) | (2, 0x22 | 0x23 | 0x30) | (21, 11) | (7, 0x13) => {
+                (b[8], 0)
+            }
             _ => (0, 0),
         };
         (class, op, store, zone)
     }
     impl crate::link::Transport for Simulated {
+        fn paired_receiver(&self) -> Option<(u16, bool)> {
+            self.receiver
+        }
         fn send(&mut self, b: &[u8; 90]) -> Result<()> {
             self.last = b.to_vec();
             let (class, op) = (b[6], b[7]);
@@ -2754,6 +2810,11 @@ mod tests {
                     | (23, 3 | 4 | 6 | 13 | 18 | 22)
                     | (24, 0 | 1 | 3 | 4 | 5 | 11 | 14 | 15 | 16 | 18 | 28 | 30 | 34 | 100)
                     | (7, 1 | 3 | 8 | 11 | 15 | 16 | 18 | 0x14 | 0x15) => (),
+                    (7, 0x13)
+                        if b[5] == 3 && (1..=5).contains(&b[8]) && b[9] <= 1 && b[10] <= 2 =>
+                    {
+                        ()
+                    }
                     (24, 19) if b[5] == 1 && matches!(b[8], 7..=9 | 255) => (),
                     _ => bail!("Unexpected write"),
                 }
@@ -2906,6 +2967,9 @@ mod tests {
                             (7, 11, 0) => vec![0, 1, 1, 44, 20],
                             (7, 4, 0) => vec![0, 1],
                             (7, 0x10, 0) => vec![1],
+                            (7, 0x13, 0) if b[5] == 3 && (1..=5).contains(&b[8]) => {
+                                vec![b[8], 1, 1]
+                            }
                             (7, 0x14, 0) => vec![0],
                             (15, 4, 22 | 23) if b[8] == 1 => vec![1, b[9], 0],
                             (7, 0x15, 0) => vec![1, 2, 3],
@@ -3882,6 +3946,10 @@ mod tests {
         } else {
             Simulated::default()
         };
+        // The original V3 Pro wireless dimming route requires a paired dock.
+        if pid == 0xab {
+            sim.receiver = Some((0xa4, false));
+        }
         if quick_lighting::monochrome(pid) {
             // The generic logo fixture is a custom RGB frame, which
             // fixed-color editions cannot display or replace safely.
@@ -5595,6 +5663,7 @@ mod tests {
                     | Value::MonitorLevel(_)
                     | Value::AudioMode(_)
                     | Value::GameOnly
+                    | Value::FullscreenOnly
                     | Value::Processor(_)
                     | Value::SpeakerEq(_)
                     | Value::NommoEq(_)
@@ -5685,6 +5754,7 @@ mod tests {
                         active: 1,
                         enabled: 7,
                     }),
+                    Value::SmartDimming(on, level) => Value::SmartDimming(!on, level),
                     Value::WheelLevel(_) => Value::WheelLevel(4),
                     Value::SwitchOptimization(on) => Value::SwitchOptimization(!on),
                     Value::Dpi(..) => {
@@ -5997,5 +6067,26 @@ mod tests {
         }));
         assert!(Session::default().read(0xffff).is_err());
         assert!(Session::default().read(0xe9).is_err());
+    }
+}
+
+#[cfg(test)]
+mod legacy_smart_dimming_value_tests {
+    use super::Value;
+
+    #[test]
+    fn legacy_fullscreen_only_value_round_trips() {
+        let raw = r#""FullscreenOnly""#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(value, Value::FullscreenOnly);
+        assert_eq!(serde_json::to_string(&value).unwrap(), raw);
+    }
+
+    #[test]
+    fn legacy_smart_dimming_value_round_trips() {
+        let raw = r#"{"SmartDimming":[true,25]}"#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(value, Value::SmartDimming(true, 25));
+        assert_eq!(serde_json::to_string(&value).unwrap(), raw);
     }
 }

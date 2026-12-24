@@ -867,7 +867,15 @@ impl App {
                     self.hardware.plates.get(&pid).copied(),
                 )
             });
+            let local = restore::multi_slot(pid) && self.live_catalog_profile(pid);
             let request = request
+                .and_then(|request| {
+                    if local {
+                        request.only_native_dimming()
+                    } else {
+                        Some(request)
+                    }
+                })
                 .map(|mut request| {
                     if rate_done {
                         request.skip_polling();
@@ -877,7 +885,6 @@ impl App {
                 .filter(|_| {
                     !(self.game_owns_profile(pid)
                         || self.product.opened(pid) && self.product.edit_locally
-                        || restore::multi_slot(pid) && self.live_catalog_profile(pid)
                         || self.active_catalog_slot(pid).is_some()
                             && self.catalog_inactive(pid, false))
                 });

@@ -409,6 +409,19 @@ pub struct Request {
     slot: Option<Slot>,
 }
 impl Request {
+    /// Local input playback owns other settings. Only a confirmed native
+    /// dimming edit may follow that selection on the same hardware slot.
+    pub fn only_native_dimming(mut self) -> Option<Self> {
+        self.fields.retain(|(c, _)| *c == Control::SmartDimming);
+        self.buttons = None;
+        self.zones.clear();
+        self.rules = Rules {
+            slot: self.slot.clone(),
+            ..Rules::default()
+        };
+        (!self.fields.is_empty()).then_some(self)
+    }
+
     /// Polling is already handled by the dedicated profile activation.
     pub fn skip_polling(&mut self) {
         self.fields
@@ -626,7 +639,7 @@ impl Request {
         fields.retain(|&(c, t)| match (c, t) {
             (
                 Control::GameMode { .. } | Control::BladeGame,
-                Target::Setting(value @ Value::GameOnly),
+                Target::Setting(value @ (Value::GameOnly | Value::FullscreenOnly)),
             )
             | (
                 Control::Listening(listening::Field::Latency),
@@ -764,7 +777,10 @@ impl Request {
             if matches!(previous, Value::Effect(8, _))
                 || matches!(
                     target,
-                    Value::Effect(8, _) | Value::GameOnly | Value::UsbMode(_)
+                    Value::Effect(8, _)
+                        | Value::GameOnly
+                        | Value::FullscreenOnly
+                        | Value::UsbMode(_)
                 )
             {
                 continue;
