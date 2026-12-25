@@ -208,8 +208,14 @@ impl App {
         let only_link =
             has && g.fields.is_empty() && g.hardware.is_none() && !screens::handles(p.pid, g.name);
         let inset = ((ui.available_width() - 430.) / 4.).clamp(18., 40.) as i8;
-        let compact_power =
-            section == "Power" && matches!(g.name, "Wireless Power Saving" | "Low Power Mode");
+        let compact_power = section == "Power"
+            && matches!(
+                g.name,
+                "Wireless Power Saving"
+                    | "Low Power Mode"
+                    | "Dim Lighting"
+                    | "Low Battery Warning Display"
+            );
         let padding = Margin::symmetric(
             inset,
             if compact_power || section == "OLED" || g.name == "Scroll Wheel" {
@@ -219,6 +225,7 @@ impl App {
             },
         );
         let tip = match (section, g.name) {
+            ("Power", "Low Battery Warning Display") => Some(""),
             ("Power", "Wireless Power Saving") => Some(tr(
                 "Set the idle timeout before the device enters sleep mode.",
             )),
@@ -333,7 +340,12 @@ impl App {
             hardware::end_card_profiles(
                 ui,
                 card_id,
-                rendered.response.rect.right_top() + vec2(-17., 17.),
+                rendered.response.rect.right_top()
+                    + if tip.is_empty() {
+                        vec2(-f32::from(inset) - 10., 33.)
+                    } else {
+                        vec2(-17., 17.)
+                    },
                 tip,
             );
         }

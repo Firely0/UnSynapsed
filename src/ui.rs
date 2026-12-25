@@ -887,6 +887,10 @@ impl App {
                 Reply::OnboardStored(review) => self.remember_onboard(*review),
                 Reply::Panel(pid, result) => self.panel_result(pid, result),
                 Reply::LightingRules(status) => self.hardware.lighting_rules = status,
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                Reply::DesktopPowerCapabilities(caps) => {
+                    self.hardware.desktop_power_capabilities = caps;
+                }
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
@@ -2635,10 +2639,6 @@ impl eframe::App for App {
                             });
                             ui.add_space(8.);
                             ui.label(tr("Switch polling rates while UnSynapsed is running."));
-                            if crate::catalog::PRODUCTS[&rule.pid].software_switching() {
-                                caption(ui, tr("UnSynapsed handles switching in software. Support varies by device and connection."));
-                                caption(ui, tr(BETA_TOOLTIP));
-                            }
                             caption(ui, message);
                             caption(ui, tr("Stop switching on the original profile to restore the desktop rate before disconnecting or changing slots."));
                             caption(ui, tr("An error, disconnect or slot change can leave the last rate active."));

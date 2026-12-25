@@ -521,7 +521,11 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.set_max_width(1080.);
                 card(ui, |ui| {
-                    heading(ui, tr("Automations"));
+                    ui.horizontal_wrapped(|ui| {
+                        heading(ui, tr("Automations"));
+                        crate::ui::style::FeatureDisclosure::software_with_origin(true, false)
+                            .show(ui);
+                    });
                     ui.label(tr("Customize actions when lifting or placing a headset on the stand."));
                     if self.stand_key().is_some() && rules.0.is_empty() {
                         caption(

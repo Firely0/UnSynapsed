@@ -265,6 +265,7 @@ impl Welcome {
                                 let mut products: Vec<_> = self.device_order.iter()
                                     .filter_map(|model| names.get(model).copied().map(Some))
                                     .collect();
+                                products.sort_by_key(|p| p.map(|p| device_order(p.family, p.name, p.model)));
                                 if scanning { products.push(None); }
                                 for chunk in products.chunks(columns) {
                                     ui.horizontal(|ui| {
@@ -294,9 +295,25 @@ impl Welcome {
                             }
                             Step::Import => allow = self.body(ui, load_error.as_deref()),
                             Step::Features => {
-                                heading(ui, tr("Experimental features"));
+                                ui.horizontal(|ui| {
+                                    heading(ui, tr("Experimental features"));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let id = Id::new("welcome-feature-about");
+                                        let open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                                        if command(ui, tr("About feature labels")).clicked() {
+                                            ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+                                        }
+                                    });
+                                });
+                                if ui.ctx().data(|d| d.get_temp::<bool>(Id::new("welcome-feature-about"))).unwrap_or(false) {
+                                    feature_about(ui);
+                                }
                                 caption(ui, tr("Available experimental features for your connected devices."));
-                                for (model, name, features) in experimental(app) {
+                                let devices = experimental(app);
+                                if devices.is_empty() {
+                                    caption(ui, tr("No experimental features are enabled by this setup."));
+                                }
+                                for (model, name, features) in devices {
                                     ui.add_space(8.);
                                     Frame::new().fill(BG).inner_margin(12).corner_radius(4).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -312,6 +329,8 @@ impl Welcome {
                                                 let disclosure = match (feature, native) {
                                                     ("On-the-fly Sensitivity", false) => crate::ui::style::FeatureDisclosure::fly(),
                                                     ("Smart Dimming", false) => crate::ui::style::FeatureDisclosure::software_dimming(model),
+                                                    ("Sleep or Shutdown" | "Sleep" | "Shutdown", _) => crate::ui::style::FeatureDisclosure::software_with_origin(true, true),
+                                                    ("Dim lighting when idle", _) => crate::ui::style::FeatureDisclosure::software_with_origin(true, true),
                                                     (_, true) => crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA,
                                                     _ => crate::ui::style::FeatureDisclosure::software_with_origin(official, true),
                                                 };
@@ -323,7 +342,6 @@ impl Welcome {
                                         }
                                     });
                                 }
-                                caption(ui, tr("No experimental features are enabled by this setup."));
                             }
                         }
                     });
@@ -550,11 +568,55 @@ fn feature_description(feature: &str, native: bool) -> Option<&'static str> {
         }
         "Smart Dimming" if native => "Dim the mouse during wireless use with its onboard sensor.",
         "Smart Dimming" => "Dim lighting during wireless use to save power.",
+        "Dim lighting when idle" => "Display and idle detection run while UnSynapsed is open.",
+        "Sleep" => "Turn off lighting before sleep. Brightness returns on wake.",
+        "Shutdown" => "Turn off lighting before shutdown.",
+        "Sleep or Shutdown" => {
+            "Turn off lighting before sleep or shutdown. Brightness returns on wake."
+        }
         "Snap Tap" => {
             "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap."
         }
         _ => return None,
     })
+}
+
+// Keep primary input devices ahead of lighting accessories, independently of PID.
+fn device_order(family: &str, name: &str, model: u16) -> (u8, String, u16) {
+    let priority = match family {
+        "Mouse" => 0,
+        "Keyboard" | "Keypad" => 1,
+        "Gamepad" | "Arcade controller" => 2,
+        "Audio" | "Audio earphones" | "Earbuds" => 3,
+        "Accessory" if name.starts_with("Mouse Dock") => 4,
+        "Mouse mat" => 5,
+        "Accessory" => 6,
+        "Argb controller" => 8,
+        _ => 7,
+    };
+    (priority, name.to_lowercase(), model)
+}
+
+fn feature_about(ui: &mut Ui) {
+    Frame::new().fill(BG).inner_margin(12).corner_radius(4).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(tr("Understanding experimental features")).strong().color(INK));
+        caption(ui, tr("UnSynapsed expands device functionality through hardware capabilities, software implementations and experimental integrations. These labels help you understand how each feature works, its requirements and potential limitations."));
+        for (label, detail) in [
+            ("BETA", "This feature is under active development. Behavior may vary depending on your device, firmware version, connection type and operating system. Unexpected behavior or temporary interruptions may occur. User feedback helps improve compatibility and reliability."),
+            ("Unofficial", "This feature extends your device beyond the functionality officially offered by Razer. Although the hardware may be capable of supporting it, the implementation has not been officially validated by the manufacturer. Compatibility may change with firmware updates."),
+            ("Native", "This feature communicates directly with capabilities provided by your device's hardware or firmware. Depending on the implementation, settings may continue to work without UnSynapsed running. Availability can vary between wired and wireless connections."),
+            ("Software-based", "This feature is implemented and managed by UnSynapsed rather than independently by the device firmware. The application must remain running, including in the system tray. Device disconnections, system sleep or another application controlling the device may temporarily interrupt its operation."),
+            ("Software-based (Windows)", "This implementation relies on Windows-specific system services or APIs, such as input monitoring, application detection or power events. It requires UnSynapsed to remain running and may not be available on other operating systems."),
+        ] {
+            ui.separator();
+            ui.label(RichText::new(tr(label)).strong().color(INK));
+            caption(ui, tr(detail));
+            ui.add_space(4.);
+        }
+        ui.separator();
+        caption(ui, tr("Multiple labels may appear together because they describe different aspects of a feature: its implementation, official support, platform requirements and development status."));
+    });
 }
 
 type ExperimentalFeature = (&'static str, bool, bool);
@@ -615,6 +677,34 @@ fn experimental(app: &App) -> Vec<ExperimentalDevice> {
             features.retain(|(name, _, _)| *name != "Smart Dimming");
             features.push(("Smart Dimming", true, false));
         }
+        if crate::catalog::scenes::adaptive::idle_fallback(pid) {
+            features.push(("Dim lighting when idle", false, false));
+        }
+        // Match the shared Switch Off Lighting card, including OS capabilities.
+        let lighting = crate::catalog::scenes::adaptive::idle_range(pid).is_some()
+            || crate::panels::for_tab(p.model, "Lighting")
+                .iter()
+                .any(|panel| panel.title == "Switch Off Lighting");
+        if lighting && !crate::catalog::system::dual_power(pid) {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if crate::catalog::scenes::adaptive::desktop_power_supported(
+                pid,
+                app.hardware.desktop_power_capabilities,
+            ) {
+                let caps = app.hardware.desktop_power_capabilities;
+                let label = match (caps.sleep, caps.shutdown) {
+                    (true, true) => "Sleep or Shutdown",
+                    (true, false) => "Sleep",
+                    (false, true) => "Shutdown",
+                    (false, false) => unreachable!(),
+                };
+                features.push((label, false, true));
+            }
+            #[cfg(target_os = "linux")]
+            if crate::catalog::scenes::adaptive::candidate(pid) {
+                features.push(("Sleep or Shutdown", false, true));
+            }
+        }
         if product_page::settings::welcome_matcher(p) {
             features.push(("Sensitivity Matcher", false, false));
         }
@@ -627,9 +717,18 @@ fn experimental(app: &App) -> Vec<ExperimentalDevice> {
             }
         }
     }
-    rows.into_iter()
+    let mut devices: Vec<_> = rows
+        .into_iter()
         .map(|(model, (name, features))| (model, name, features))
-        .collect()
+        .collect();
+    devices.sort_by_key(|(model, name, _)| {
+        let family = crate::catalog::PRODUCTS
+            .values()
+            .find(|p| p.model == *model)
+            .map_or("Other", |p| p.family);
+        device_order(family, name, *model)
+    });
+    devices
 }
 
 impl App {
@@ -731,6 +830,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_device_priority_is_category_then_name() {
+        assert!(device_order("Mouse", "Z", 99) < device_order("Keyboard", "A", 1));
+        assert!(device_order("Keyboard", "Z", 99) < device_order("Accessory", "Mouse Dock Pro", 1));
+        assert!(
+            device_order("Accessory", "Mouse Dock Pro", 99) < device_order("Mouse mat", "A", 1)
+        );
+        assert!(device_order("Mouse", "Alpha", 99) < device_order("Mouse", "Zulu", 1));
+    }
 
     #[test]
     fn installed_source_uses_only_its_own_files_and_allows_a_partial_first_import() -> Result<()> {

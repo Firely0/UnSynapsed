@@ -55,7 +55,7 @@ impl App {
                         );
                     });
                     card(ui, |ui| {
-                        heading(ui, tr("SWITCH OFF LIGHTING"));
+                        software_heading(ui, tr("SWITCH OFF LIGHTING"));
                         check_option(ui, &mut p.display, tr("When display is turned off"));
                         check_option(ui, &mut p.idle, tr("When idle for (minutes)"));
                         let mut minutes = p.minutes.max(1);
@@ -64,7 +64,6 @@ impl App {
                         {
                             p.minutes = minutes;
                         }
-                        caption(ui, tr("Lighting rules run while UnSynapsed is open."));
                     });
                 };
                 // Render sequentially so both columns can edit the same Light.

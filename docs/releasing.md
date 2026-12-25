@@ -35,3 +35,7 @@ These names specify the updater's accepted targets. The 0.3.0 release provides W
 ## Check the release
 
 Run the [offline verifier](../tools/verify-release.py) against every staged binary and archive using the trusted public key. Check that the release notes link to the correct guide and describe the builds actually provided. Publish the reviewed files, their detached signatures and both manifest files together. Download them again and repeat verification.
+
+## Prepare release notes
+
+Keep GitHub Markdown independent of application targeting. Follow the [agent guide](changelog-agent.md) and [JSON schema](changelog-schema.md). Validate the separate JSON against the intended version, then upload it as `UnSynapsed-changelog.json` alongside the release. This display-only asset does not replace the signed update manifest or executable verification. Missing or invalid JSON falls back to existing release notes.

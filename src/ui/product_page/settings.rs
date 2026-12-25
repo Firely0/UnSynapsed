@@ -1232,7 +1232,18 @@ impl App {
                     && !special_brightness
                     && lighting::combined(g, has_zones)));
         if !inline_lighting_heading {
-            heading(ui, tr(title));
+            let software = (section == "Lighting"
+                && g.name == "Switch Off Lighting"
+                && adaptive::panel(p.pid, g.name))
+                || (section == "Sound" && g.hardware.is_none() && headphones::monitored(p, g.name))
+                || speakers::handles(p, g.name)
+                || (crate::game_input::typing::supported(p.pid)
+                    && g.name == crate::game_input::typing::TITLE);
+            if software {
+                crate::ui::style::software_heading(ui, tr(title));
+            } else {
+                heading(ui, tr(title));
+            }
         }
         if section == "OLED" && g.name == "OLED Language" && crate::catalog::oled::supported(p.pid)
         {
@@ -1857,7 +1868,7 @@ mod tests {
                     .iter()
                     .filter(|g| g.name == "On-the-fly Sensitivity")
                     .count(),
-                cfg!(windows) as usize,
+                cfg!(any(windows, target_os = "macos")) as usize,
             );
             assert!(
                 !groups(&app, p, "Customize")

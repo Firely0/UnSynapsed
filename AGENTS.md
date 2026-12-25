@@ -72,6 +72,15 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 - Apply shared UI improvements to all eligible devices and transports, including verified software alternatives where native support is absent. Keep native and software backends independent; shared presentation does not grant hardware write support.
 - Add device-specific UI only when a documented capability or interaction genuinely requires it. Preserve unrelated controls, localization, profile safety and loading/error states. Check representative native, software-only and unsupported devices with offscreen UI tests.
 
+### Feature disclosures and Welcome
+
+- For every new or materially changed feature, review whether a disclosure is needed. Reuse `FeatureDisclosure` in `src/ui/style.rs` rather than drawing independent badges or duplicating label logic. Ordinary stable features need no extra label unless the information is useful.
+- Treat origin, backend, platform and maturity independently: `Unofficial` means functionality not officially offered by the manufacturer; `Native` means hardware/firmware-backed; `Software-based` means the application manages the feature and must remain running; `BETA` means experimental or insufficiently validated. Use only applicable labels. A software implementation is not automatically unofficial or beta.
+- Use a platform qualifier only when the implementation is actually platform-limited and the qualifier adds useful information. Update availability and disclosures when platform support changes; do not imply untested support is stable.
+- Keep device pages and the experimental feature inventory in `src/ui/welcome.rs` consistent with the same verified capability and platform checks. Include eligible experimental features automatically in Welcome discovery without enabling them or writing hardware. Do not list unsupported features.
+- Avoid repeating a backend label on a child control when the parent card already communicates it; retain feature-specific maturity and origin labels where applicable. Welcome entries must remain understandable independently of device card headings.
+- Keep the Welcome feature-label explanations accurate and localized. Test representative native, software, experimental and unsupported cases, including platform and connection differences. In the PR summary, state which disclosures apply or why none are needed.
+
 ### Profiles, macros and imports
 
 - Separate editor drafts, saved profiles, live overrides and onboard slots. Preview and refresh must leave hardware unchanged. Preserve confirmation for full writes and new onboard macro uploads. Respect the lighting opt-out.
@@ -132,3 +141,14 @@ cargo check --locked --offline --config profile.dev.package.unsynapsed.debug-ass
 - Say what changed and what remains unverified. Distinguish simulations, cross-compilation, native tests and physical results. For live tests, report the model, connection, OS, firmware if known, and restoration outcome.
 - Remove serial numbers, personal paths, key assignments and recordings from shared logs and screenshots. Keep raw captures, vendor code, signing secrets and builds out of commits.
 - The maintainer signs releases offline. Leave versions, tags and the public verification key alone unless asked to prepare a [release](docs/releasing.md).
+
+## Release-note tags
+
+Optional leading tags on release-note bullets allow the application to highlight changes relevant to connected devices. Use lowercase kebab-case, for example `- [keyboards][high-polling-rate][bug-fix] Improved polling stability.` Categories, capabilities, connections and platforms are ANDed across groups and ORed within each group. Descriptive tags do not restrict matching. Use `[overall]` for general changes. Do not infer support from a tag: use existing catalog capabilities and connected endpoints. Unsupported or unknown tags must never hide release text. Do not send connected device information to release servers. Keep old untagged notes compatible with model-name matching. Update the shared tag parser when adding a new supported targeting tag. Connection types without reliable evidence must not produce a positive match.
+
+
+## Release notes authoring
+
+Follow [the changelog authoring guide](docs/changelog-agent.md) when preparing or revising release notes. Generate separate application JSON from verified changes; do not invent device support or test results. GitHub Markdown requires no targeting tags.
+
+Use the [JSON schema](docs/changelog-schema.md) and [JSON template](docs/changelog-template.json) for application notes.

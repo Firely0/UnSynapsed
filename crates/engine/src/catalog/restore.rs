@@ -422,6 +422,20 @@ impl Request {
         (!self.fields.is_empty()).then_some(self)
     }
 
+    /// Resume only the selected profile’s live lighting policy. Do not
+    /// replay unrelated settings when a wireless lighting session returns.
+    pub fn only_lighting(mut self) -> Option<Self> {
+        self.fields.clear();
+        self.buttons = None;
+        self.zones.clear();
+        self.rules = Rules {
+            lighting: self.rules.lighting.take(),
+            slot: self.slot.clone(),
+            ..Rules::default()
+        };
+        self.rules.lighting.is_some().then_some(self)
+    }
+
     /// Polling is already handled by the dedicated profile activation.
     pub fn skip_polling(&mut self) {
         self.fields
@@ -570,24 +584,21 @@ impl Request {
             {
                 result.rules.desktop_polling = Some(rule.desktop);
             }
-            if let Some(options) = saved
-                .lighting
-                .filter(|o| o.enabled() && adaptive::candidate(unit.pid))
-            {
-                // A direct edit may have enabled just one part of an imported
-                // lighting policy. Never arm the remaining draft switches.
-                let current = adaptive::options(p.model, prefs, true);
-                if (!options.display || current.display)
-                    && (!options.sleep() || current.sleep())
-                    && (options.minutes.is_none() || options.minutes == current.minutes)
-                    && (options.moving.is_none() || options.moving == current.moving)
-                {
-                    result.rules.lighting = Some(adaptive::Settings {
-                        profile: set.selected.clone(),
-                        slot: saved.slot.clone(),
-                        options,
-                    });
+            // The selected, unpaused device/profile receipt above establishes
+            // the restore scope. Apply its saved software lighting preferences
+            // without a separate UI approval button. The worker still checks
+            // the connection, live slot, capabilities and lighting ownership.
+            if adaptive::candidate(unit.pid) && !super::system::dual_power(unit.pid) {
+                let mut options = adaptive::options(p.pid, prefs, true);
+                if super::smart_dimming::model(unit.pid) || p.model == 0xaa {
+                    options.moving = None;
                 }
+                // An explicit all-off policy must also replace an old rule.
+                result.rules.lighting = Some(adaptive::Settings {
+                    profile: set.selected.clone(),
+                    slot: saved.slot.clone(),
+                    options,
+                });
             }
         }
         (result.rules.any()

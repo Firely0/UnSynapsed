@@ -201,6 +201,13 @@ pub(super) fn heading(ui: &mut Ui, t: &str) {
     };
     draw_heading(ui, title);
 }
+pub(super) fn software_heading(ui: &mut Ui, title: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(uppercase(title)).size(15.).color(GREEN));
+        FeatureDisclosure::software_with_origin(true, false).show(ui);
+    });
+    ui.add_space(6.);
+}
 pub(super) fn product_heading(ui: &mut Ui, name: &str) {
     draw_heading(ui, name.to_uppercase());
 }
@@ -380,6 +387,14 @@ pub(super) fn check(ui: &mut Ui, at: Pos2, t: &str, v: &mut bool) {
 }
 /// Flow-layout version of the device page's fixed-position segment group.
 pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
+    let index = option_strip_click(ui, names, selected);
+    index.filter(|&index| index != selected)
+}
+
+pub(super) fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
     let width = 12.
         + names
             .iter()
@@ -399,14 +414,14 @@ pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Opti
     );
     // Two rows can have the same labels in one editor. Scope both
     // per-cell hits and the narrow fallback combo to this allocation.
-    segments(
+    segment_click(
         ui,
         r,
         &format!("choices-{}", row.id.value()),
         names,
         &mut index,
-    );
-    (index != selected).then_some(index)
+        |_| true,
+    )
 }
 
 pub(super) fn segments(ui: &mut Ui, r: Rect, id: &str, names: &[&str], value: &mut usize) {
@@ -456,6 +471,18 @@ pub(super) fn selectable_segments(
     value: &mut usize,
     enabled: impl Fn(usize) -> bool,
 ) {
+    segment_click(ui, r, id, names, value, enabled);
+}
+
+fn segment_click(
+    ui: &mut Ui,
+    r: Rect,
+    id: &str,
+    names: &[&str],
+    value: &mut usize,
+    enabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut clicked = None;
     let Some(cells) = segment_rects(ui, r, names) else {
         let mut sub = child(ui, r, id);
         ComboBox::from_id_salt(id)
@@ -465,11 +492,13 @@ pub(super) fn selectable_segments(
             .show_ui(&mut sub, |ui| {
                 for (i, name) in names.iter().enumerate() {
                     ui.add_enabled_ui(enabled(i), |ui| {
-                        ui.selectable_value(value, i, *name);
+                        if ui.selectable_value(value, i, *name).clicked() {
+                            clicked = Some(i);
+                        }
                     });
                 }
             });
-        return;
+        return clicked;
     };
     ui.painter().rect_filled(r, 18, PANEL);
     border(ui, r, 18, EDGE);
@@ -477,7 +506,8 @@ pub(super) fn selectable_segments(
         let active = enabled(i);
         let res = active.then(|| hit(ui, b, (id, i)));
         if res.as_ref().is_some_and(Response::clicked) {
-            *value = i
+            *value = i;
+            clicked = Some(i);
         }
         if *value == i || res.as_ref().is_some_and(Response::hovered) {
             ui.painter()
@@ -498,6 +528,7 @@ pub(super) fn selectable_segments(
             },
         );
     }
+    clicked
 }
 pub(super) fn rail(
     ui: &mut Ui,
@@ -759,6 +790,14 @@ pub(in crate::ui) enum FeatureMaturity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FeaturePlatform {
+    Any,
+    Windows,
+    MacOS,
+    Linux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum FeatureDisclosure {
     Pending,
     Unsupported,
@@ -766,7 +805,7 @@ pub(in crate::ui) enum FeatureDisclosure {
         backend: FeatureBackend,
         maturity: FeatureMaturity,
         origin: FeatureOrigin,
-        windows_only: bool,
+        platform: FeaturePlatform,
     },
 }
 impl FeatureDisclosure {
@@ -776,27 +815,36 @@ impl FeatureDisclosure {
         backend: FeatureBackend::Native,
         maturity: FeatureMaturity::Beta,
         origin: FeatureOrigin::Unofficial,
-        windows_only: false,
+        platform: FeaturePlatform::Any,
     };
-    pub const UNOFFICIAL_WINDOWS_SOFTWARE_BETA: Self = Self::Available {
-        backend: FeatureBackend::Software,
-        maturity: FeatureMaturity::Beta,
-        origin: FeatureOrigin::Unofficial,
-        windows_only: true,
-    };
+    // Reserved for future platform-specific features.
+    #[allow(dead_code)]
+    pub const UNOFFICIAL_WINDOWS_SOFTWARE_BETA: Self =
+        Self::software_for_platform(FeaturePlatform::Windows, false, true);
+    #[allow(dead_code)]
+    pub const UNOFFICIAL_MACOS_SOFTWARE_BETA: Self =
+        Self::software_for_platform(FeaturePlatform::MacOS, false, true);
+    #[allow(dead_code)]
+    pub const UNOFFICIAL_LINUX_SOFTWARE_BETA: Self =
+        Self::software_for_platform(FeaturePlatform::Linux, false, true);
     pub const fn native(beta: bool) -> Self {
-        Self::available(FeatureBackend::Native, FeatureOrigin::Official, beta, false)
+        Self::available(
+            FeatureBackend::Native,
+            FeatureOrigin::Official,
+            beta,
+            FeaturePlatform::Any,
+        )
     }
     const fn available(
         backend: FeatureBackend,
         origin: FeatureOrigin,
         beta: bool,
-        windows_only: bool,
+        platform: FeaturePlatform,
     ) -> Self {
         Self::Available {
             backend,
             origin,
-            windows_only,
+            platform,
             maturity: if beta {
                 FeatureMaturity::Beta
             } else {
@@ -805,6 +853,14 @@ impl FeatureDisclosure {
         }
     }
     pub const fn software_with_origin(official: bool, beta: bool) -> Self {
+        Self::software_for_platform(FeaturePlatform::Any, official, beta)
+    }
+    /// Platform, vendor support and maturity are independent presentation metadata.
+    pub const fn software_for_platform(
+        platform: FeaturePlatform,
+        official: bool,
+        beta: bool,
+    ) -> Self {
         Self::available(
             FeatureBackend::Software,
             if official {
@@ -813,13 +869,12 @@ impl FeatureDisclosure {
                 FeatureOrigin::Unofficial
             },
             beta,
-            false,
+            platform,
         )
     }
     pub const fn fly() -> Self {
-        // The current wheel interception backend is Windows-only. The catalog
-        // does not establish official per-model support for this action.
-        Self::UNOFFICIAL_WINDOWS_SOFTWARE_BETA
+        // Windows and macOS use separate wheel interception backends.
+        Self::UNOFFICIAL_SOFTWARE_BETA
     }
     pub fn software_dimming(model: u16) -> Self {
         Self::software_with_origin(crate::catalog::smart_dimming::official_model(model), true)
@@ -846,12 +901,20 @@ impl FeatureDisclosure {
                 backend,
                 maturity,
                 origin,
-                windows_only,
+                platform,
             } => (
                 origin == FeatureOrigin::Unofficial,
-                match (backend, windows_only) {
-                    (FeatureBackend::Software, true) => Some("Software-based (Windows)"),
-                    (FeatureBackend::Software, false) => Some("Software-based"),
+                match (backend, platform) {
+                    (FeatureBackend::Software, FeaturePlatform::Windows) => {
+                        Some("Software-based (Windows)")
+                    }
+                    (FeatureBackend::Software, FeaturePlatform::MacOS) => {
+                        Some("Software-based (macOS)")
+                    }
+                    (FeatureBackend::Software, FeaturePlatform::Linux) => {
+                        Some("Software-based (Linux)")
+                    }
+                    (FeatureBackend::Software, FeaturePlatform::Any) => Some("Software-based"),
                     _ => None,
                 },
                 maturity == FeatureMaturity::Beta,
@@ -871,10 +934,11 @@ impl FeatureDisclosure {
             }
             labels.push((
                 label,
-                Some(if label == "Software-based (Windows)" {
-                    WINDOWS_SOFTWARE_TOOLTIP
-                } else {
-                    SOFTWARE_TOOLTIP
+                Some(match label {
+                    "Software-based (Windows)" => WINDOWS_SOFTWARE_TOOLTIP,
+                    "Software-based (macOS)" => MACOS_SOFTWARE_TOOLTIP,
+                    "Software-based (Linux)" => LINUX_SOFTWARE_TOOLTIP,
+                    _ => SOFTWARE_TOOLTIP,
                 }),
             ));
         }
@@ -954,6 +1018,10 @@ const SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software rather than using native device functionality.";
 const WINDOWS_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on Windows only.";
+const MACOS_SOFTWARE_TOOLTIP: &str =
+    "This feature is implemented in software and is available on macOS only.";
+const LINUX_SOFTWARE_TOOLTIP: &str =
+    "This feature is implemented in software and is available on Linux only.";
 pub(super) const BETA_TOOLTIP: &str = "This feature is experimental. Compatibility and stability are not guaranteed. Use at your own risk.\n\nWe welcome your feedback! Please report any issues or suggestions to help us improve this feature.";
 
 const BETA_INK: Color32 = Color32::from_rgb(223, 187, 98);
@@ -1012,6 +1080,29 @@ mod feature_disclosure_tests {
     }
 
     #[test]
+    fn platform_origin_and_maturity_are_independent() {
+        use super::FeaturePlatform;
+        for (platform, label) in [
+            (FeaturePlatform::Any, "Software-based"),
+            (FeaturePlatform::Windows, "Software-based (Windows)"),
+            (FeaturePlatform::MacOS, "Software-based (macOS)"),
+            (FeaturePlatform::Linux, "Software-based (Linux)"),
+        ] {
+            for official in [false, true] {
+                for beta in [false, true] {
+                    let disclosure =
+                        FeatureDisclosure::software_for_platform(platform, official, beta);
+                    assert_eq!(disclosure.presentation(), (!official, Some(label), beta));
+                    let labels = disclosure.labels();
+                    assert_eq!(labels.len(), if official { 1 } else { 3 });
+                    assert_eq!(labels.last().unwrap().0, label);
+                    assert!(labels.last().unwrap().1.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn existing_special_disclosures_keep_their_labels() {
         assert_eq!(
             FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.presentation(),
@@ -1021,13 +1112,21 @@ mod feature_disclosure_tests {
             FeatureDisclosure::UNOFFICIAL_WINDOWS_SOFTWARE_BETA.presentation(),
             (true, Some("Software-based (Windows)"), true)
         );
+        assert_eq!(
+            FeatureDisclosure::UNOFFICIAL_MACOS_SOFTWARE_BETA.presentation(),
+            (true, Some("Software-based (macOS)"), true)
+        );
+        assert_eq!(
+            FeatureDisclosure::UNOFFICIAL_LINUX_SOFTWARE_BETA.presentation(),
+            (true, Some("Software-based (Linux)"), true)
+        );
     }
 
     #[test]
     fn fly_and_dimming_disclosures_are_consistent() {
         assert_eq!(
             FeatureDisclosure::fly().presentation(),
-            (true, Some("Software-based (Windows)"), true)
+            (true, Some("Software-based"), true)
         );
         for p in crate::catalog::PRODUCTS.values() {
             assert_eq!(

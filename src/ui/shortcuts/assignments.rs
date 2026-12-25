@@ -414,7 +414,7 @@ impl App {
         &mut self,
         p: &crate::catalog::Product,
     ) -> Option<Binding> {
-        if !cfg!(windows)
+        if !cfg!(any(windows, target_os = "macos"))
             || !Sensor::new(p.pid).is_some_and(|sensor| {
                 sensor.model == p.model && sensor.accepts(Adjustment::OnTheFly)
             })
@@ -468,7 +468,7 @@ impl App {
                     if requested {
                         if let Some(value) = retained { self.fly_manual(p, value); }
                     } else {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         self.stop_fly();
                         let normal = self.library.products.get(&p.model).and_then(|group| {
                             group.stage_options.get(&group.selected).and_then(|s| s.get(&p.pid))

@@ -932,7 +932,11 @@ impl App {
                     } else {
                         tr("SWITCH DEVICE PROFILE")
                     };
-                    overline(ui, title);
+                    ui.horizontal_wrapped(|ui| {
+                        overline(ui, title);
+                        crate::ui::style::FeatureDisclosure::software_with_origin(true, false)
+                            .show(ui);
+                    });
                     caption(ui, tr("Runs locally while UnSynapsed is open."));
                     edit = self.macro_target(ui, &action);
                 }

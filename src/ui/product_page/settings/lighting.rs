@@ -503,6 +503,7 @@ impl App {
             } else {
                 form.effect_fields(ui, "Lighting", g, mask);
                 if battery_effect(p.pid, form.get(&effects("Quick Effect"))) {
+                    crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
                     caption(
                         ui,
                         tr(

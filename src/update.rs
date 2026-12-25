@@ -1,4 +1,5 @@
 //! Manual, public GitHub Releases only. The metadata request never fetches code.
+pub mod changelog;
 mod install;
 mod signature;
 pub use install::{Staged, ready};
@@ -68,6 +69,10 @@ struct Release {
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,9 +156,12 @@ fn select(
 }
 
 fn request(asset_id: Option<u64>, timeout: u64) -> Result<Response<Body>> {
-    let (repo, _) = source().context("Updates are unavailable.")?;
     let path = asset_id.map_or_else(|| "latest".to_owned(), |id| format!("assets/{id}"));
-    let download = asset_id.is_some();
+    request_path(&path, asset_id.is_some(), timeout)
+}
+
+fn request_path(path: &str, download: bool, timeout: u64) -> Result<Response<Body>> {
+    let (repo, _) = source().context("Updates are unavailable.")?;
     let agent = Agent::config_builder()
         .https_only(true)
         .max_redirects(0)
@@ -204,18 +212,171 @@ fn trusted_asset_url(url: &str) -> bool {
         || url.starts_with("https://objects.githubusercontent.com/")
 }
 
-pub fn check() -> Result<Option<Offer>> {
-    let (_, key) = source().context("Updates are unavailable.")?;
-    let name = asset_name().context("Unsupported platform.")?;
-    let data = request(None, 15)?
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+pub struct Changelog {
+    pub version: String,
+    pub published_at: Option<String>,
+    pub body: String,
+    #[serde(default)]
+    pub structured: Option<changelog::Document>,
+}
+
+// Display-only cache. Never used to select or authenticate an update.
+const NOTES_CACHE_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[derive(serde::Serialize, Deserialize)]
+struct CachedNotes {
+    repository: String,
+    notes: Changelog,
+}
+
+fn notes_cache_path(version: &Version) -> Result<std::path::PathBuf> {
+    Ok(crate::storage::directory()?
+        .join("release-notes")
+        .join(format!("{version}.json")))
+}
+
+impl Changelog {
+    pub fn is_current(&self) -> bool {
+        Version::parse(self.version.trim_start_matches(['v', 'V']))
+            .ok()
+            .zip(Version::parse(CURRENT).ok())
+            .is_some_and(|(a, b)| a == b)
+    }
+}
+
+fn cache_notes(notes: &Changelog) -> Result<()> {
+    let version = Version::parse(notes.version.trim_start_matches(['v', 'V']))?;
+    let path = notes_cache_path(&version)?;
+    let _guard = crate::storage::lock(&path)?;
+    let entry = CachedNotes {
+        repository: REPOSITORY.into(),
+        notes: notes.clone(),
+    };
+    ensure!(
+        serde_json::to_vec_pretty(&entry)?.len() as u64 <= NOTES_CACHE_LIMIT,
+        "Release notes too large"
+    );
+    let original = crate::storage::read_optional(&path)?;
+    crate::storage::persist_checked(&path, original.as_deref(), &entry)
+}
+
+fn read_cached_notes(path: &std::path::Path, version: &Version) -> Result<Changelog> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(NOTES_CACHE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= NOTES_CACHE_LIMIT,
+        "Release notes too large"
+    );
+    let entry: CachedNotes = serde_json::from_slice(&bytes)?;
+    ensure!(
+        entry.repository == REPOSITORY
+            && Version::parse(entry.notes.version.trim_start_matches(['v', 'V']))? == *version,
+        "Release notes cache mismatch"
+    );
+    let mut notes = entry.notes;
+    notes.structured = notes.structured.take().and_then(|doc| {
+        let bytes = serde_json::to_vec(&doc).ok()?;
+        changelog::Document::parse(&bytes, &notes.version).ok()
+    });
+    Ok(notes)
+}
+
+pub fn cached_changelog() -> Result<Changelog> {
+    let version = Version::parse(CURRENT)?;
+    notes_cache_path(&version)
+        .and_then(|path| read_cached_notes(&path, &version))
+        .or_else(|_| changelog())
+}
+
+fn release_data(path: &str) -> Result<Vec<u8>> {
+    request_path(path, false, 15)?
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
         .read_to_vec()
-        .context("Could not read the release information.")?;
-    select(&data, CURRENT, name, &key, |asset| {
-        read_metadata(request(Some(asset.id), 15)?.body_mut(), asset.size)
+        .context("Could not read the release information.")
+}
+
+fn notes(data: &[u8]) -> Result<Changelog> {
+    let release: Release =
+        serde_json::from_slice(data).context("GitHub returned incomplete release information.")?;
+    ensure!(
+        !release.draft && !release.prerelease,
+        "The latest release is not a stable build."
+    );
+    Ok(Changelog {
+        version: release.tag_name,
+        published_at: release.published_at,
+        body: release.body.unwrap_or_default(),
+        structured: None,
     })
+}
+
+// Optional display-only asset. Missing or malformed notes never authorize or block an update.
+const CHANGELOG_ASSET: &str = "UnSynapsed-changelog.json";
+
+fn attach_structured(data: &[u8], notes: &mut Changelog) {
+    let load = || -> Result<changelog::Document> {
+        let release: Release = serde_json::from_slice(data)?;
+        ensure!(
+            release.tag_name == notes.version,
+            "Release version mismatch"
+        );
+        let asset = release.asset(CHANGELOG_ASSET, 1..=changelog::MAX_BYTES as u64)?;
+        let bytes = read_metadata(request(Some(asset.id), 15)?.body_mut(), asset.size)?;
+        ensure!(
+            bytes.len() as u64 == asset.size,
+            "Incomplete changelog asset"
+        );
+        changelog::Document::parse(&bytes, &notes.version)
+    };
+    notes.structured = load().ok();
+}
+
+pub fn changelog() -> Result<Changelog> {
+    changelog_for(CURRENT)
+}
+
+pub fn changelog_for(version: &str) -> Result<Changelog> {
+    let current = Version::parse(version.trim_start_matches(['v', 'V']))?;
+    for tag in [format!("v{current}"), current.to_string()] {
+        if let Ok(data) = release_data(&format!("tags/{tag}")) {
+            let mut result = notes(&data)?;
+            ensure!(
+                Version::parse(result.version.trim_start_matches(['v', 'V']))? == current,
+                "Release version mismatch."
+            );
+            attach_structured(&data, &mut result);
+            let _ = cache_notes(&result);
+            return Ok(result);
+        }
+    }
+    bail!("Could not load release notes for the requested version.")
+}
+
+pub fn check() -> Result<(Option<Offer>, Changelog)> {
+    let (_, key) = source().context("Updates are unavailable.")?;
+    let name = asset_name().context("Unsupported platform.")?;
+    let data = release_data("latest")?;
+    let changelog = notes(&data)?;
+    let offer = select(&data, CURRENT, name, &key, |asset| {
+        read_metadata(request(Some(asset.id), 15)?.body_mut(), asset.size)
+    })?;
+    let changelog = if offer.is_none()
+        && Version::parse(changelog.version.trim_start_matches(['v', 'V']))?
+            != Version::parse(CURRENT)?
+    {
+        self::changelog()?
+    } else {
+        let mut changelog = changelog;
+        attach_structured(&data, &mut changelog);
+        changelog
+    };
+    let _ = cache_notes(&changelog);
+    Ok((offer, changelog))
 }
 
 fn read_metadata(body: &mut Body, size: u64) -> Result<Vec<u8>> {

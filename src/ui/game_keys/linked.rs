@@ -635,6 +635,7 @@ impl App {
             .id_salt("review-inputs")
             .default_open(true)
             .show(ui, |ui| {
+                crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
                 caption(
                     ui,
                     tr("Mappings follow the focused program, including while UnSynapsed runs in the tray. Changed mappings and macros need a new review."),

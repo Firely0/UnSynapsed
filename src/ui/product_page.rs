@@ -2340,7 +2340,7 @@ impl App {
             && !crate::game_keys::assignments::momentary(p, input)
     }
     fn software_fly_model(p: &Product) -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "macos"))
             && p.family == "Mouse"
             && crate::catalog::sensitivity::Sensor::new(p.pid).is_some_and(|sensor| {
                 sensor.model == p.model
@@ -3524,9 +3524,12 @@ mod tests {
         let kinds = App::assignment_kinds(p, button, route);
         assert_eq!(
             App::software_fly_available(p, button, route, &kinds),
-            cfg!(windows)
+            cfg!(any(windows, target_os = "macos"))
         );
-        assert_eq!(App::software_fly_card_available(p), cfg!(windows));
+        assert_eq!(
+            App::software_fly_card_available(p),
+            cfg!(any(windows, target_os = "macos"))
+        );
         let wheel = p
             .layout()
             .buttons

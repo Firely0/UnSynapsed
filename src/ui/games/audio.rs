@@ -103,7 +103,7 @@ impl App {
         }
     }
     pub(in crate::ui) fn game_profile_card(&mut self, ui: &mut Ui, p: &Product, field: Field) {
-        heading(ui, tr(field.title()));
+        crate::ui::style::software_heading(ui, tr(field.title()));
         let options = field.choices(p);
         let mut edit = None;
         let mut add = false;

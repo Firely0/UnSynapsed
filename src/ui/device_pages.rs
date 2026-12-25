@@ -232,6 +232,16 @@ impl App {
             "eco",
             &mut self.p.eco,
         );
+        let at = pos2(
+            (title.right() + 14.).max(cap.x + 153.) + 42.,
+            title.center().y,
+        );
+        crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show_compact(
+            ui,
+            at,
+            cap.x + 560. - at.x,
+            "polling-cap-backend",
+        );
         let info = tr("Reduce polling at the low battery threshold while on battery.");
         fit_label(
             ui,
@@ -329,11 +339,18 @@ impl App {
             on,
         );
         let a = o + vec2(0., 187.);
-        panel_at(
+        let title = panel_at(
             ui,
             rect(a, 0., 0., 600., 224.),
             tr("SWITCH OFF LIGHTING"),
             tr("Display and idle detection run while UnSynapsed is open."),
+        );
+        let at = pos2(title.right() + 8., title.center().y);
+        crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show_compact(
+            ui,
+            at,
+            a.x + 560. - at.x,
+            "lighting-rule-backend",
         );
         let p = &mut self.p.options;
         check(
@@ -360,16 +377,6 @@ impl App {
         );
         if minutes != p.minutes.max(1) || (p.idle && p.minutes == 0) {
             p.minutes = minutes;
-        }
-        if p.display || p.idle {
-            fit_label(
-                ui,
-                rect(a, 40., 194., 520., 28.),
-                Align::LEFT,
-                tr("Automatic brightness runs while UnSynapsed is open."),
-                14.,
-                INK,
-            );
         }
         let a = o + vec2(620., 0.);
         panel_at(

@@ -5,6 +5,8 @@ use crate::catalog::{
 use crate::studio::{Group, Output};
 mod game_lights;
 mod lighting_groups;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod power_events;
 use crate::catalog::polling::{Rule, Status};
 mod catalog_state;
 use crate::{
@@ -255,6 +257,8 @@ pub enum Reply {
     Panel(u16, Result<scenes::Panel, String>),
     SceneTokens(BTreeMap<Output, u64>),
     LightingRules(scenes::adaptive::Status),
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    DesktopPowerCapabilities(unsynapsed_base::power_events::Capabilities),
     PowerRules(crate::catalog::system::follow::Active),
     Cooling(crate::catalog::system::cooling::session::Active),
     Fans(crate::catalog::vent::session::Active),
@@ -522,7 +526,7 @@ impl Worker {
     /// `wake` runs on the worker thread after each delivery.
     pub fn start(wake: Wake) -> Self {
         let (tx, request) = channel::<Option<Request>>();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         let power_tx = tx.clone();
         let (res, rx) = channel();
         let monitor_dpi = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -545,6 +549,17 @@ impl Worker {
             state.adaptive.wake_on_power(Wake::new(move || {
                 let _ = power_tx.send(None);
             }));
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let mut desktop_power = power_events::Listener::start(Wake::new(move || {
+                let _ = power_tx.send(None);
+            }));
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let mut last_desktop_caps = desktop_power.capabilities();
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            {
+                state.adaptive.set_desktop_capabilities(last_desktop_caps);
+                send(Reply::DesktopPowerCapabilities(last_desktop_caps));
+            }
             let mut input_modes = input_mode::Modes::default();
             #[cfg(target_os = "windows")]
             if !unsynapsed_engine::TEST_SUPPORT
@@ -701,6 +716,25 @@ impl Worker {
                     .power_event(&mut state.panels, pairing.is_some())
                 {
                     send(Reply::Error(format!("{e:#}")));
+                }
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    let (sleeping, shutting_down) = desktop_power.drain();
+                    let caps = desktop_power.capabilities();
+                    if caps != last_desktop_caps {
+                        last_desktop_caps = caps;
+                        state.adaptive.set_desktop_capabilities(caps);
+                        send(Reply::DesktopPowerCapabilities(caps));
+                    }
+                    if pairing.is_none()
+                        && let Err(e) = state.adaptive.desktop_power_event(
+                            &mut state.panels,
+                            sleeping,
+                            shutting_down,
+                        )
+                    {
+                        send(Reply::Error(format!("{e:#}")));
+                    }
                 }
                 let received = match received {
                     Ok(None) => continue,
@@ -2005,27 +2039,65 @@ impl Session {
                 let receiver = self.radios.get(&pid).copied().unwrap_or(pid);
                 let result = if let Some(&master) = self.arrivals.get(&receiver) {
                     let lighting = !self.lighting_disabled
+                        && !self.adaptive.recovering(pid)
                         && !self.games.active()
                         && !self
                             .panels
                             .tokens()
                             .any(|(o, _)| o == crate::studio::Output::Product(pid))
-                        && !self.adaptive.status().contains_key(&pid);
+                        && !self.extra.power_status().contains_key(&pid);
                     #[cfg(windows)]
                     let lighting = lighting && self.require_app_lighting(pid).is_ok();
-                    let dim = request.rules.lighting.clone().filter(|_| lighting);
+                    let dim =
+                        request
+                            .rules
+                            .lighting
+                            .clone()
+                            .filter(|_| lighting)
+                            .map(|mut settings| {
+                                if !scenes::adaptive::wireless(pid, &self.radios) {
+                                    settings.options.moving = None;
+                                }
+                                settings
+                            });
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    let dim = dim.map(|mut settings| {
+                        if !self.adaptive.desktop_power_available(pid) {
+                            settings.options.sleep = false;
+                        }
+                        settings
+                    });
+                    let active = self.adaptive.status();
+                    let dim = dim.filter(|settings| {
+                        if settings.options.enabled() {
+                            active.get(&pid) != Some(settings)
+                        } else {
+                            active.contains_key(&pid)
+                        }
+                    });
+                    let lighting = lighting && !active.contains_key(&pid);
                     self.extra
                         .restore_settings(*request, master, &self.radios, lighting, &mut activated)
                         .and_then(|count| {
                             if let Some(settings) = dim {
-                                self.adaptive.change(
-                                    scenes::adaptive::Request {
-                                        pid,
-                                        target: Some(settings),
-                                    },
-                                    &mut self.panels,
-                                    &self.radios,
-                                )?;
+                                crate::catalog::units::Scope::Device(master).run(|| {
+                                    if let Some(slot) = settings.slot.as_ref() {
+                                        let mut session = crate::catalog::Session::default();
+                                        session.read_via(pid, &self.radios)?;
+                                        anyhow::ensure!(
+                                            session.observed_key().as_ref() == Some(slot),
+                                            "Profile changed before restoring lighting rules"
+                                        );
+                                    }
+                                    self.adaptive.change(
+                                        scenes::adaptive::Request {
+                                            pid,
+                                            target: settings.options.enabled().then_some(settings),
+                                        },
+                                        &mut self.panels,
+                                        &self.radios,
+                                    )
+                                })?;
                             }
                             Ok(count)
                         })

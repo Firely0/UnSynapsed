@@ -97,6 +97,7 @@ impl App {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 heading(ui, tr("Audio Mixer"));
+                crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
                 if state.desk.waiting() {
                     ui.label(tr("Connecting controls…"));
                     if command(ui, tr("Cancel")).clicked() {

@@ -1,0 +1,556 @@
+{
+  "schema_version": 1,
+  "version": "0.3.0",
+  "published_at": "2026-12-24",
+  "contributors": [
+    "dudedagger42",
+    "Firely0",
+    "OOOytun",
+    "MChirodea"
+  ],
+  "sections": [
+    {
+      "id": "highlights",
+      "title": "Highlights",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Import selected macros from Logitech, Corsair, SteelSeries, ROCCAT, Turtle Beach, Glorious and Synapse 2–4.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "15 interface languages.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Per-computer profile restoration.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Smart Polling support expands from 40 to 108 models, including BlackWidow V4 Pro 75%, Kitsune and compatible Raiju and Wolverine controllers.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "smart-polling"
+            ],
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "installation-and-updates",
+      "title": "Installation and updates",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "Use Settings > UnSynapsed > Updates to upgrade from 0.1.0 or 0.2.0; save edits first. Profiles and macros remain intact. For fresh installations, extract into a writable directory and retain the executable name. Linux permission commands are available in General settings; existing rules are not replaced by the updater.",
+          "type": "information",
+          "targets": {}
+        },
+        {
+          "text": "| Platform | Portable archive |\n| --- | --- |\n| Windows x64 | `UnSynapsed-Windows-x64.zip` |\n| Linux x64 | `UnSynapsed-Linux-x64.tar.gz` |\n| macOS Apple Silicon | `UnSynapsed-macOS-arm64.tar.gz` |\n| macOS Intel | `UnSynapsed-macOS-x64.tar.gz` |",
+          "type": "information",
+          "targets": {}
+        },
+        {
+          "text": "Verify the project Ed25519 signatures before extraction. Publisher warnings may still appear.",
+          "type": "information",
+          "targets": {}
+        }
+      ]
+    },
+    {
+      "id": "macro-library",
+      "title": "Macro library",
+      "icon": "library",
+      "changes": [
+        {
+          "text": "Select installed libraries or copied source files; preview, search and import individual macros and their dependencies. Supported sources include G HUB, Gaming Software, CUE, iCUE, GG, Engine, Swarm, Swarm II and CORE. Full Synapse device migration still requires Synapse 4.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Preserve supported action sequences, delays, loops and folders; preview skipped actions and keep imported program launches inactive. Duplicate imports are skipped and name conflicts resolved.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Timeline clipboard operations, undo/redo, blocking-row diagnostics and separate press/release actions improve editing. Program shortcut handling is more reliable.",
+          "type": "improvement",
+          "targets": {}
+        }
+      ]
+    },
+    {
+      "id": "profiles-and-linked-games",
+      "title": "Profiles and Linked Games",
+      "icon": "gamepad",
+      "changes": [
+        {
+          "text": "Restore compatible settings after checking the active device and slot; local profiles need no onboard slot. Transfers and onboard macro uploads still require confirmation.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Profile menu supports creation, duplication, renaming, linking, import, export and deletion. Local resets preserve onboard slots and macros. Shared firmware settings remain separate.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Review local assignments and DPI for the attached side plate; matching onboard macros are required.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "button-mapping"
+            ]
+          }
+        },
+        {
+          "text": "Linked Games supports input and lighting changes together or lighting alone, including compatible docks. Review skipped inputs separately by device.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Naga V3 Pro can switch existing Bluetooth slots saved over USB or receiver; slot contents cannot be verified over Bluetooth.",
+          "type": "improvement",
+          "targets": {
+            "connections": [
+              "bluetooth"
+            ],
+            "models": [
+              "Naga V3 Pro"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "polling-and-wireless",
+      "title": "Polling and wireless",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Separate desktop and fullscreen rates; software switching requires the app running and two seconds of stable focus.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "smart-polling"
+            ]
+          }
+        },
+        {
+          "text": "Latest rate selection wins; profile/device changes cancel pending edits and low battery overrides switching.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "smart-polling"
+            ]
+          }
+        },
+        {
+          "text": "Receiver live and stored rates are reconciled; temporary overrides preserve stored rates where supported.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "polling-rate"
+            ],
+            "connections": [
+              "wireless"
+            ]
+          }
+        },
+        {
+          "text": "Mouse Dock V2 Pro can recover from a reconnect-related 1,000 Hz fallback after checking the paired mouse, slot and power settings.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mouse-docks"
+            ],
+            "capabilities": [
+              "polling-rate"
+            ],
+            "models": [
+              "Mouse Dock V2 Pro"
+            ]
+          }
+        },
+        {
+          "text": "Measure foreground reports with `UnSynapsed.exe --test-polling PID`; selected rates do not guarantee measured report counts.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "polling-rate"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Receiver interface selection improves battery reads and control access.",
+          "type": "bug-fix",
+          "targets": {
+            "connections": [
+              "wireless"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Compatible mice share sleep and low-battery settings across cable and receiver, while rates remain independent.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "connections": [
+              "wireless"
+            ]
+          }
+        },
+        {
+          "text": "Separate Smart-Reel and Scroll Acceleration controls; direct sensitivity entry on five-step wheels.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "smart-reel"
+            ]
+          }
+        },
+        {
+          "text": "Review compatible receivers and paired devices before scanning or unpairing.",
+          "type": "improvement",
+          "targets": {}
+        }
+      ]
+    },
+    {
+      "id": "input-controls",
+      "title": "Input controls",
+      "icon": "keyboard",
+      "changes": [
+        {
+          "text": "Verified linked slots can save individual changed buttons that previously reverted on slot changes.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "button-mapping"
+            ]
+          }
+        },
+        {
+          "text": "Improved Standard and Hypershift checks and separate underside profile-switch labels.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "button-mapping"
+            ]
+          }
+        },
+        {
+          "text": "DeathAdder Elite and Mamba TE button detection fixes.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "DeathAdder Elite"
+            ]
+          }
+        },
+        {
+          "text": "Media and wheel assignments on supported BlackWidow Elite, V3 Pro, V4 Pro and V4 Low-profile HyperSpeed connections; some require local playback.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "keyboards"
+            ],
+            "capabilities": [
+              "button-mapping"
+            ]
+          }
+        },
+        {
+          "text": "Correct Tartarus media/thumbstick detection and duplicate key events.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keypads"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Separate local playback checks for keypad and wheel; improved Tartarus V2 and Pro filter detection. No separate signed Controls driver is offered.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "keypads"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Short mode replies and unnamed slots no longer disrupt lighting and trigger reviews.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keyboards"
+            ],
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lighting-and-displays",
+      "title": "Lighting and displays",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Restore saved static color after Spectrum Cycling fallback; supported slots can be reviewed for saving.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "lighting-effects"
+            ]
+          }
+        },
+        {
+          "text": "Unverified automatic effects no longer block profile review; inspect storage exclusions.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Mouse Dock Chroma and Mouse Dock Pro can display a compatible mouse battery level while the app runs, restoring prior lighting on disconnect.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mouse-docks"
+            ],
+            "capabilities": [
+              "lighting-effects"
+            ]
+          }
+        },
+        {
+          "text": "Studio reuses matching regional LED layouts and supports retrying lighting checks.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Fixes for DeathAdder Essential fixed-color effects, BlackWidow startup Spectrum detection and bidirectional waves.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "lighting-effects"
+            ]
+          }
+        },
+        {
+          "text": "Improved BlackWidow Chroma and Blade presets, with confirmation when previous effects cannot be read.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "keyboards"
+            ],
+            "capabilities": [
+              "lighting-effects"
+            ]
+          }
+        },
+        {
+          "text": "Preview fan and strip layouts, ports and bends before writing.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "rgb-controllers"
+            ]
+          }
+        },
+        {
+          "text": "Separate design editing from applying OLED tiles.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "oled"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "audio-and-cooling",
+      "title": "Audio and cooling",
+      "icon": "headphones",
+      "changes": [
+        {
+          "text": "Handle unsolicited headset and hub status replies during settings requests.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "headsets"
+            ]
+          }
+        },
+        {
+          "text": "Kraken V4 Pro: battery/charging reads, ten-band EQ verification, LED brightness, haptics and OLED acknowledgments. Wake the headset and unplug its data cable for wireless use; Linked Games retains preset selection.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "Kraken V4 Pro"
+            ]
+          }
+        },
+        {
+          "text": "BlackShark V3 Pro for PlayStation noise cancellation checks improved.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "BlackShark V3 Pro"
+            ]
+          }
+        },
+        {
+          "text": "Newer PipeWire startup fixes and clearer audio-route errors.",
+          "type": "bug-fix",
+          "targets": {}
+        },
+        {
+          "text": "Laptop Cooling Pad: short replies, Off/preset/fixed RPM controls, and distinction between firmware presets and requested software speeds.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "Laptop Cooling Pad"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "platforms-and-localization",
+      "title": "Platforms and localization",
+      "icon": "monitor",
+      "changes": [
+        {
+          "text": "Language selection in setup and the nine-dot menu persists across restarts; names remain unchanged.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Tray Exit avoids reopening the window; settings writes retry temporary locks.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Lighting waits for initial display state.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Per-device logind sleep/shutdown lighting and wake restoration.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Per-interface permissions, receiver-specific pairing commands, Bazzite guidance and improved Huntsman V3 Pro access.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Wayland shortcut drafts preserve macro and playback choices pending approval.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Distinguish denied HID access from busy/disconnected devices, with error codes where available.",
+          "type": "improvement",
+          "targets": {}
+        }
+      ]
+    },
+    {
+      "id": "development-and-verification",
+      "title": "Development and verification",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "Six Rust crates, one desktop executable; standard Cargo target directory, focused tests, translation guidance and on-demand PR builds.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "Four catalog examples document verified per-connection operations. Shared artwork and compressed assets keep releases within the original updater limit.",
+          "type": "improvement",
+          "targets": {}
+        },
+        {
+          "text": "The upstream release reports 6,335 CI tests across Windows, Linux and macOS, including simulated devices and recorded replies. Hardware support varies by connection, model, firmware and OS.",
+          "type": "information",
+          "targets": {}
+        },
+        {
+          "text": "Thanks to [dudedagger42](https://github.com/dudedagger42) for workspace and catalog work, [Firely0](https://github.com/Firely0) for Smart Polling and device controls, [OOOytun](https://github.com/OOOytun) for Naga V3 Pro profile switching, [MChirodea](https://github.com/MChirodea) for Linux lighting, and everyone who tested devices or reported issues.",
+          "type": "information",
+          "targets": {}
+        },
+        {
+          "text": "[Original release and documentation](https://github.com/remesis/UnSynapsed/releases/tag/v0.3.0)",
+          "type": "information",
+          "targets": {}
+        }
+      ]
+    }
+  ]
+}

@@ -85,6 +85,9 @@ struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<String>,
     welcome_complete: bool,
+    show_changelog_after_updates: bool,
+    changelog_devices_expanded: bool,
+    last_changelog_version: Option<String>,
     manage_lighting: bool,
     game_lighting: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -141,6 +144,9 @@ impl Default for Preferences {
             extensions: Default::default(),
             language: None,
             welcome_complete: false,
+            show_changelog_after_updates: true,
+            changelog_devices_expanded: true,
+            last_changelog_version: None,
             manage_lighting: true,
             game_lighting: false,
             closed_tabs: Default::default(),
@@ -945,6 +951,46 @@ impl App {
             self.store_preferences(next);
         }
     }
+    pub(in crate::ui) fn changelog_devices_expanded(&self) -> bool {
+        self.desk.prefs.data.changelog_devices_expanded
+    }
+
+    pub(in crate::ui) fn set_changelog_devices_expanded(&mut self, expanded: bool) {
+        if self.desk.prefs.data.changelog_devices_expanded != expanded {
+            let mut next = self.desk.prefs.data.clone();
+            next.changelog_devices_expanded = expanded;
+            self.store_preferences(next);
+        }
+    }
+
+    pub(in crate::ui) fn changelog_startup(&mut self) -> bool {
+        let current = crate::update::CURRENT;
+        let data = &self.desk.prefs.data;
+        let previous = data
+            .last_changelog_version
+            .as_deref()
+            .and_then(|v| semver::Version::parse(v).ok());
+        let Some(current) = semver::Version::parse(current).ok() else {
+            return false;
+        };
+        let newer = previous
+            .as_ref()
+            .is_some_and(|old| current.cmp_precedence(old).is_gt());
+        if newer && data.show_changelog_after_updates {
+            return true;
+        }
+        if previous.is_none() || newer {
+            self.changelog_seen();
+        }
+        false
+    }
+
+    pub(in crate::ui) fn changelog_seen(&mut self) {
+        let mut next = self.desk.prefs.data.clone();
+        next.last_changelog_version = Some(crate::update::CURRENT.into());
+        self.store_preferences(next);
+    }
+
     fn store_preferences(&mut self, data: Preferences) -> bool {
         if data == self.desk.prefs.data {
             return true;
@@ -1215,8 +1261,14 @@ impl App {
                 tr("Progress indicators and hardware confirmations always appear."),
             );
         });
-        if let Some(url) = self.updates.card(left) {
+        let mut show = self.desk.prefs.data.show_changelog_after_updates;
+        if let Some(url) = self.updates.card(left, &mut show) {
             self.open_website(url.into());
+        }
+        if show != self.desk.prefs.data.show_changelog_after_updates {
+            let mut next = self.desk.prefs.data.clone();
+            next.show_changelog_after_updates = show;
+            self.store_preferences(next);
         }
         self.firmware_card(left);
         card(left, |ui| {
