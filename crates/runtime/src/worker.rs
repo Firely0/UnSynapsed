@@ -3009,7 +3009,16 @@ mod delivery_tests {
             .unwrap();
         let read = worker.submit(Job::ReadKeys(DOCK, BTreeMap::new())).unwrap();
         for expected in [apply, upload, read] {
-            let event = worker.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let event = loop {
+                let event = worker
+                    .rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if event.completed.is_some() {
+                    break event;
+                }
+            };
             assert_eq!(event.completed, Some(expected));
             if expected != read {
                 assert!(
@@ -3030,8 +3039,16 @@ mod delivery_tests {
         let b = worker.submit(Job::StopPairing).unwrap();
         assert_ne!(a, b);
         for expected in [a, b] {
-            wakes.recv_timeout(Duration::from_secs(3)).unwrap();
-            let event = worker.rx.try_recv().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let event = loop {
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let event = worker.rx.try_recv().unwrap();
+                if event.completed.is_some() {
+                    break event;
+                }
+            };
             assert_eq!(event.completed, Some(expected));
             assert!(matches!(event.reply, Reply::Acknowledged));
         }
