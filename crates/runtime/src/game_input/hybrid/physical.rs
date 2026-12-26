@@ -127,12 +127,7 @@ fn assemble(
     close: bool,
     authorized: bool,
     uncertain: &mut bool,
-) -> Result<
-    super::Coordinator<
-        unsynapsed_engine::catalog::gaming::hybrid::session::GuardLease<fn() -> Result<()>>,
-        Physical<unsynapsed_engine::catalog::gaming::HybridLed>,
-    >,
-> {
+) -> Result<ActiveCoordinator> {
     use unsynapsed_engine::catalog::gaming::{
         HybridLed,
         hybrid::session::{GuardLease, Session},

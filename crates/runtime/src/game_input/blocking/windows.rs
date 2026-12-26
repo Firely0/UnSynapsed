@@ -28,10 +28,10 @@ thread_local! {
     static BLOCK:RefCell<(Keys,Held)>=RefCell::new((Keys::default(),Held::default()));
     // Debug-only single slot, local to the owning hook thread. No text,
     // arbitrary key codes, timestamps, history, disk or network output.
-    static HYBRID_DEBUG:RefCell<Option<Arc<AtomicU8>>>=RefCell::new(None);
+    static HYBRID_DEBUG:RefCell<Option<Arc<AtomicU8>>>=const { RefCell::new(None) };
     // Two setting bits, not key events. The visible owner can revise the
     // existing hook's policy without dropping its pressed/release state.
-    static HYBRID_KEYS:RefCell<Option<Arc<AtomicU8>>>=RefCell::new(None);
+    static HYBRID_KEYS:RefCell<Option<Arc<AtomicU8>>>=const { RefCell::new(None) };
 }
 fn hybrid_flags(keys: Keys) -> u8 {
     u8::from(keys.tab) | (u8::from(keys.close) << 1)
@@ -241,6 +241,12 @@ fn decode_shortcut(sample: u8) -> Option<(&'static str, bool)> {
     }
 }
 
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,10 +295,5 @@ mod tests {
         assert_eq!(decode_shortcut(3), Some(("Alt + F4", false)));
         assert_eq!(decode_shortcut(4), Some(("Alt + F4", true)));
         assert_eq!(decode_shortcut(255), None);
-    }
-}
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = self.stop();
     }
 }

@@ -1165,10 +1165,10 @@ impl Worker {
                                 "Device lighting is disabled"
                             );
                             anyhow::ensure!(
-                                !state
+                                state
                                     .link
                                     .as_ref()
-                                    .is_some_and(|l| route(l.pid).paired().is_some()),
+                                    .is_none_or(|l| route(l.pid).paired().is_none()),
                                 "Close the Naga dock session first"
                             );
                             on_unit(Some(unit), || {
