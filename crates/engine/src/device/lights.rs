@@ -60,54 +60,110 @@ fn zone(id: u8, slot: u8) -> (u8, [u8; 2]) {
     }
 }
 
-impl Link {
-    /// Independent stored dock scene; never borrow a Naga profile or slot.
-    pub fn standalone_dock_light(&mut self, edit: Option<(Light, Light)>) -> Result<Light> {
-        ensure!(self.pid == DOCK, "Expected Mouse Dock V2 Pro");
-        let inventory = crate::pairing::Inventory::read(self)?;
+/// A reviewed stored dock scene. The editor groups several raw wave speeds
+/// and brightness levels together, so its displayed values alone cannot
+/// identify a stale edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockLight {
+    pub light: Light,
+    inventory: crate::pairing::Inventory,
+    brightness: u8,
+    effect: [u8; 10],
+}
+
+impl DockLight {
+    const CHANGED: &str =
+        "Dock lighting changed during selection. Refresh the dock before continuing.";
+    const PAIRING: &str = "Receiver pairings changed. Check the receiver again.";
+
+    fn read(link: &mut Link) -> Result<Self> {
         ensure!(
-            inventory.known() && !inventory.devices().any(|d| d.pid == DONGLE),
+            link.pid == DOCK,
+            "Lighting target changed. Refresh the device"
+        );
+        let inventory = crate::pairing::Inventory::read(link)?;
+        ensure!(inventory.known(), Self::PAIRING);
+        ensure!(
+            !inventory.devices().any(|d| d.pid == DONGLE),
             "Use the Naga dock lighting page while Naga is paired"
         );
-        let (before, raw) = self.read_light_raw(DOCK_ZONE, 1)?;
-        if let Some((expected, next)) = edit {
-            ensure!(
-                matches!(next.effect, 1..=4 | 6)
-                    && next.level <= 100
-                    && (1..=3).contains(&next.speed),
-                "Unsupported dock effect"
-            );
-            ensure!(
-                before == expected,
-                "Dock lighting changed. Refresh lighting"
-            );
-            ensure!(
-                crate::pairing::Inventory::read(self)? == inventory,
-                "Dock pairing changed"
-            );
-            if !next.matches_effect(&before) {
-                let data = effect_data(1, DOCK_ZONE, next);
-                cmd::EFFECT.write_on(self, BASE, data.len() as u8, &data)?;
-            }
-            if next.brightness() != before.brightness() {
-                ensure!(
-                    crate::pairing::Inventory::read(self)? == inventory,
-                    "Dock pairing changed"
-                );
-                let level = ((u16::from(next.brightness()) * 255 + 50) / 100) as u8;
-                if level != raw {
-                    cmd::BRIGHTNESS.write_on(self, BASE, 3, &[1, DOCK_ZONE, level])?;
-                }
-            }
-            self.confirm(
-                |link| Ok(next.matches_device(&link.read_light(DOCK_ZONE, 1)?)),
-                "Dock lighting",
-            )?;
-        }
-        self.read_light(DOCK_ZONE, 1)
+        let (level, brightness) = link.brightness_sample(DOCK_ZONE, 1)?;
+        let bytes = link.effect_report(DOCK_ZONE, 1)?;
+        let light = Link::decode_effect(&bytes, 1, level)?.known()?;
+        // decode_effect has validated the count and complete payload. Ignore
+        // selector 0/1 echoes and unused fixed-width padding only.
+        let mut effect = [0; 10];
+        let used = 4 + usize::from(bytes[5]) * 3;
+        effect[..used].copy_from_slice(&bytes[2..2 + used]);
+        ensure!(
+            crate::pairing::Inventory::read(link)? == inventory,
+            Self::PAIRING
+        );
+        Ok(Self {
+            light,
+            inventory,
+            brightness,
+            effect,
+        })
     }
 
-    fn read_effect(&mut self, id: u8, slot: u8, level: u8) -> Result<Effect> {
+    fn write(
+        self,
+        link: &mut Link,
+        command: cmd::Command,
+        data: &[u8],
+        matches: impl Fn(Self) -> bool,
+    ) -> Result<Self> {
+        let ack = command.write_on(link, BASE, data.len() as u8, data);
+        // A lost ACK can follow an applied change. Only the original state
+        // may justify waiting for the read-back. Never repeat a SET, retry an
+        // external conflict, or continue a second field on uncertain state.
+        for ms in [15, 100, 320, 700, 1100] {
+            thread::sleep(Duration::from_millis(ms));
+            let seen = Self::read(link)
+                .context("Could not verify the lighting controller. Refresh the device.")?;
+            ensure!(seen.inventory == self.inventory, Self::PAIRING);
+            if matches(seen) {
+                return Ok(seen);
+            }
+            ensure!(seen == self, Self::CHANGED);
+        }
+        ack?;
+        bail!("Could not verify the lighting controller. Refresh the device.")
+    }
+}
+
+impl Link {
+    /// Independent stored dock scene; never borrow a Naga profile or slot.
+    pub fn standalone_dock_light(&mut self, edit: Option<(DockLight, Light)>) -> Result<DockLight> {
+        let mut current = DockLight::read(self)?;
+        let Some((expected, next)) = edit else {
+            return Ok(current);
+        };
+        ensure!(current.inventory == expected.inventory, DockLight::PAIRING);
+        ensure!(current == expected, DockLight::CHANGED);
+        ensure!(
+            matches!(next.effect, 1..=4 | 6) && next.level <= 100 && (1..=3).contains(&next.speed),
+            "Invalid lighting setting"
+        );
+        if !next.matches_effect(&current.light) {
+            let data = effect_data(1, DOCK_ZONE, next);
+            current = current.write(self, cmd::EFFECT, &data, |seen| {
+                seen.brightness == current.brightness
+                    && next.matches_effect(&seen.light)
+                    && (next.effect != 4 || seen.effect[..3] == data[2..5])
+            })?;
+        }
+        if next.brightness() != current.light.brightness() {
+            let level = ((u16::from(next.brightness()) * 255 + 50) / 100) as u8;
+            current = current.write(self, cmd::BRIGHTNESS, &[1, DOCK_ZONE, level], |seen| {
+                seen.brightness == level && seen.effect == current.effect
+            })?;
+        }
+        Ok(current)
+    }
+
+    fn effect_report(&mut self, id: u8, slot: u8) -> Result<Vec<u8>> {
         let (tx, key) = zone(id, slot);
         let b = cmd::EFFECT.read_on(self, tx, 12, &key)?;
         // Firmware can echo the live selector for the active stored effect.
@@ -117,7 +173,11 @@ impl Link {
                 || (b.get(..2) == Some(&[0, id]) && (id == DOCK_ZONE || self.slot()? == slot)),
             "Wrong effect profile or zone"
         );
-        Self::decode_effect(&b, slot, level)
+        Ok(b)
+    }
+
+    fn read_effect(&mut self, id: u8, slot: u8, level: u8) -> Result<Effect> {
+        Self::decode_effect(&self.effect_report(id, slot)?, slot, level)
     }
 
     // On the V3 an inactive profile can answer 0F/82 with selector 0
@@ -201,7 +261,7 @@ impl Link {
         Ok(Effect::Known(l))
     }
 
-    fn inspect_light(&mut self, id: u8, slot: u8) -> Result<(Effect, u8)> {
+    fn brightness_sample(&mut self, id: u8, slot: u8) -> Result<(u8, u8)> {
         let (tx, key) = zone(id, slot);
         let a = cmd::BRIGHTNESS.read_on(self, tx, 3, &key)?;
         ensure!(
@@ -209,7 +269,12 @@ impl Link {
             "Wrong brightness profile or zone"
         );
         let level = ((u16::from(a[2]) * 100 + 127) / 255) as u8;
-        Ok((self.read_effect(id, slot, level)?, a[2]))
+        Ok((level, a[2]))
+    }
+
+    fn inspect_light(&mut self, id: u8, slot: u8) -> Result<(Effect, u8)> {
+        let (level, raw) = self.brightness_sample(id, slot)?;
+        Ok((self.read_effect(id, slot, level)?, raw))
     }
 
     pub fn read_light_raw(&mut self, id: u8, slot: u8) -> Result<(Light, u8)> {
@@ -380,6 +445,172 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::Transport;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        LostAck,
+        Brightness,
+        Speed,
+        WrongSelector,
+        PairKeyboard,
+        PairNaga,
+        SleepingNaga,
+    }
+    #[derive(Default)]
+    struct DockRig {
+        writes: RefCell<Vec<u8>>,
+        fault: Cell<Option<(usize, Fault)>>,
+    }
+    struct Standalone(Box<dyn Transport>, Rc<DockRig>);
+    impl Transport for Standalone {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            assert_eq!(packet[1], BASE);
+            if packet[6..8] != [0, 0xbf] {
+                assert_eq!(packet[6], 15);
+                assert!(matches!(packet[7], 2 | 4 | 0x82 | 0x84));
+                assert_eq!(packet[8..10], [1, DOCK_ZONE]);
+            }
+            self.0.send(packet)?;
+            if packet[7] < 128 {
+                self.1.writes.borrow_mut().push(packet[7]);
+                if matches!(self.1.fault.get(), Some((_, Fault::LostAck))) {
+                    bail!("Simulated lost acknowledgement");
+                }
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut reply = self.0.recv()?;
+            let fault = self
+                .1
+                .fault
+                .get()
+                .filter(|(n, _)| *n == self.1.writes.borrow().len())
+                .map(|(_, fault)| fault);
+            match reply[7] {
+                0xbf => {
+                    reply[5] = 7;
+                    let row = match fault {
+                        Some(Fault::PairKeyboard) => [1, 2, 92],
+                        Some(Fault::PairNaga) => [1, 0, 232],
+                        Some(Fault::SleepingNaga) => [0, 0, 232],
+                        _ => [0, 255, 255],
+                    };
+                    reply[8..15].copy_from_slice(&[2, row[0], row[1], row[2], 0, 255, 255]);
+                }
+                0x84 if matches!(fault, Some(Fault::Brightness)) => reply[10] = 99,
+                0x82 if matches!(fault, Some(Fault::Speed)) => reply[12] = 40,
+                0x82 if matches!(fault, Some(Fault::WrongSelector)) => reply[8] = 2,
+                _ => return Ok(reply),
+            }
+            reply[88] = reply[2..88].iter().fold(0, |sum, byte| sum ^ byte);
+            Ok(reply)
+        }
+    }
+    fn standalone() -> Result<(Link, Rc<DockRig>)> {
+        let mut link = crate::simulation::mock(false);
+        cmd::EFFECT.write_on(&mut link, BASE, 6, &[1, DOCK_ZONE, 4, 1, 45, 0])?;
+        let rig = Rc::new(DockRig::default());
+        link.io = Box::new(Standalone(link.io, rig.clone()));
+        Ok((link, rig))
+    }
+
+    #[test]
+    fn standalone_dock_rejects_stale_edits_even_when_display_values_match() -> Result<()> {
+        let (mut link, rig) = standalone()?;
+        let before = link.standalone_dock_light(None)?;
+        let next = Light {
+            level: 80,
+            ..before.light
+        };
+        for change in [Fault::Brightness, Fault::Speed, Fault::PairKeyboard] {
+            rig.fault.set(Some((0, change)));
+            assert_eq!(link.standalone_dock_light(None)?.light, before.light);
+            assert!(link.standalone_dock_light(Some((before, next))).is_err());
+        }
+        for change in [Fault::PairNaga, Fault::SleepingNaga, Fault::WrongSelector] {
+            rig.fault.set(Some((0, change)));
+            assert!(link.standalone_dock_light(None).is_err());
+            assert!(link.standalone_dock_light(Some((before, next))).is_err());
+        }
+        link.pid = DONGLE;
+        rig.fault.set(None);
+        assert!(link.standalone_dock_light(Some((before, next))).is_err());
+        assert!(rig.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_dock_preserves_wave_timing_on_a_brightness_edit() -> Result<()> {
+        let (mut link, rig) = standalone()?;
+        let before = link.standalone_dock_light(None)?;
+        let next = Light {
+            level: 80,
+            ..before.light
+        };
+        for invalid in [
+            Light { effect: 9, ..next },
+            Light { speed: 0, ..next },
+            Light { level: 101, ..next },
+        ] {
+            assert!(link.standalone_dock_light(Some((before, invalid))).is_err());
+        }
+        assert_eq!(
+            link.standalone_dock_light(Some((before, before.light)))?,
+            before
+        );
+        assert!(rig.writes.borrow().is_empty());
+        let after = link.standalone_dock_light(Some((before, next)))?;
+        assert_eq!(after.light, next);
+        assert_eq!(after.effect[2], 45);
+        assert_eq!(after.brightness, 204);
+        assert_eq!(*rig.writes.borrow(), [4]);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_dock_checks_each_write_and_never_repeats_a_lost_ack() -> Result<()> {
+        for change in [
+            Fault::Brightness,
+            Fault::WrongSelector,
+            Fault::PairKeyboard,
+            Fault::PairNaga,
+            Fault::LostAck,
+        ] {
+            let (mut link, rig) = standalone()?;
+            let before = link.standalone_dock_light(None)?;
+            let next = Light {
+                effect: 1,
+                level: 80,
+                ..before.light
+            };
+            rig.fault.set(Some((1, change)));
+            let result = link.standalone_dock_light(Some((before, next)));
+            if matches!(change, Fault::LostAck) {
+                assert!(next.matches_device(&result?.light));
+                assert_eq!(*rig.writes.borrow(), [2, 4]);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(*rig.writes.borrow(), [2]);
+            }
+        }
+        let (mut link, rig) = standalone()?;
+        let before = link.standalone_dock_light(None)?;
+        rig.fault.set(Some((1, Fault::PairKeyboard)));
+        let next = Light {
+            level: 80,
+            ..before.light
+        };
+        assert!(link.standalone_dock_light(Some((before, next))).is_err());
+        assert_eq!(*rig.writes.borrow(), [4]);
+        Ok(())
+    }
+
     // The mock echoes a live selector for a stored effect, as the dock does.
     #[test]
     fn stored_colorless_modes_accept_complete_unused_palettes_only() {

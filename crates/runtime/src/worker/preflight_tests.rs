@@ -997,7 +997,7 @@ fn low_battery_session(device: &PollingProfiles) -> Session {
     };
     assert!(matches!(
         session.tick(),
-        Some(Reply::Tick(_, _, Some(125), _))
+        Some(Reply::Tick(_, _, Some(PollingReading::Live(rate)), _)) if rate.hz == 125
     ));
     session
 }

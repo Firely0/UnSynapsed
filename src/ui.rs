@@ -181,7 +181,7 @@ pub struct App {
     welcome: Option<welcome::Welcome>,
     imports: imports::Imports,
     pair: wireless::PairDialog,
-    dock_light: Option<(crate::catalog::units::Unit, Light, Light)>,
+    dock_light: Option<(crate::catalog::units::Unit, crate::device::DockLight, Light)>,
     wifi: wireless::WifiDialog,
     artwork: art::Artwork,
     desk: desktop::Desktop,
@@ -1134,9 +1134,9 @@ impl App {
                 }
                 Reply::Dock(result) => self.pair.checked(result),
                 Reply::DockLight(unit, result) => {
-                    if self.hardware.arrival(DOCK) == Some(unit) {
+                    if completed && self.hardware.arrival(DOCK) == Some(unit) {
                         match result {
-                            Ok(light) => self.dock_light = Some((unit, light, light)),
+                            Ok(light) => self.dock_light = Some((unit, light, light.light)),
                             Err(e) => {
                                 self.dock_light = None;
                                 self.info(e);
@@ -1203,7 +1203,7 @@ impl App {
                     self.snap.profile.smart = false;
                     self.snap.profile.eco = false;
                     self.snap.cap_threshold = None;
-                    self.snap.hz = None;
+                    self.snap.update_polling(None);
                     self.info(&msg);
                     self.msg = msg;
                 }
@@ -1626,10 +1626,10 @@ impl App {
                     }
                     self.msg = msg;
                 }
-                Reply::Tick(power, charging, hz, status) => {
+                Reply::Tick(power, charging, rate, status) => {
                     self.snap.battery = power;
                     self.snap.charging = charging;
-                    self.snap.hz = hz;
+                    self.snap.update_polling(rate);
                     self.notice = status
                 }
             }

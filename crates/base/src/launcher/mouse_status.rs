@@ -37,6 +37,48 @@ pub fn read() -> MouseStatus {
     }
 }
 
+// Only fixed utilities and arguments supplied below. A stale X display or
+// unresponsive preferences service must not leave a process behind.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn query(program: &str, args: &[&str]) -> Option<String> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) if exit.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut output = String::new();
+    child
+        .stdout
+        .take()?
+        .take(4097)
+        .read_to_string(&mut output)
+        .ok()?;
+    (output.len() <= 4096).then(|| output.trim().to_owned())
+}
+
 #[cfg(target_os = "linux")]
 pub fn read() -> MouseStatus {
     // GNOME settings describe desktop defaults, not individual device overrides.
@@ -49,22 +91,15 @@ pub fn read() -> MouseStatus {
         if std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11") {
             return MouseStatus::default();
         }
-        let value = std::process::Command::new("/usr/bin/xset")
-            .arg("q")
-            .env("LC_ALL", "C")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let (_, tail) = line.split_once("acceleration:")?;
-                    let ratio = tail.split_whitespace().next()?;
-                    let (a, b) = ratio.split_once('/')?;
-                    let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
-                    (b != 0).then(|| format!("{a}/{b}"))
-                })
-            });
+        let value = query("/usr/bin/xset", &["q"]).and_then(|s| {
+            s.lines().find_map(|line| {
+                let (_, tail) = line.split_once("acceleration:")?;
+                let ratio = tail.split_whitespace().next()?;
+                let (a, b) = ratio.split_once('/')?;
+                let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+                (b != 0).then(|| format!("{a}/{b}"))
+            })
+        });
         return MouseStatus {
             x11_acceleration: value,
             ..Default::default()
@@ -74,14 +109,10 @@ pub fn read() -> MouseStatus {
         return MouseStatus::default();
     }
     fn get(key: &str) -> Option<String> {
-        let output = std::process::Command::new("/usr/bin/gsettings")
-            .args(["get", "org.gnome.desktop.peripherals.mouse", key])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+        query(
+            "/usr/bin/gsettings",
+            &["get", "org.gnome.desktop.peripherals.mouse", key],
+        )
     }
     MouseStatus {
         speed: get("speed")
@@ -107,19 +138,12 @@ pub fn read() -> MouseStatus {
 pub fn read() -> MouseStatus {
     // Read explicit user preferences only; absent keys are not guessed.
     fn get(key: &str) -> Option<String> {
-        let output = std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "-g", key])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+        query("/usr/bin/defaults", &["read", "-g", key])
     }
     MouseStatus {
         speed: get("com.apple.mouse.scaling")
             .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
+            .filter(|v| (0.0..=100.0).contains(v))
             .map(|v| format!("{v:.2}")),
         natural_scroll: get("com.apple.swipescrolldirection")
             .as_deref()

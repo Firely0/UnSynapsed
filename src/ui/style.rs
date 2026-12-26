@@ -391,7 +391,36 @@ pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Opti
     index.filter(|&index| index != selected)
 }
 
-pub(super) fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
+/// Keep every rate or DPI step visible. Use the same font metrics and cell
+/// padding as the strip, balancing across rows before it needs a combo box.
+pub(super) fn numeric_strip_click(
+    ui: &mut Ui,
+    names: &[&str],
+    selected: Option<usize>,
+) -> Option<usize> {
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(ui.available_width(), 36.));
+    let columns = (1..=names.len())
+        .map(|rows| names.len().div_ceil(rows))
+        .find(|&columns| {
+            names
+                .chunks(columns)
+                .all(|row| segment_rects(ui, bounds, row).is_some())
+        })
+        .unwrap_or(1);
+    let mut clicked = None;
+    for (row, labels) in names.chunks(columns).enumerate() {
+        let start = row * columns;
+        let index = selected
+            .and_then(|i| i.checked_sub(start))
+            .unwrap_or(usize::MAX);
+        if let Some(i) = option_strip_click(ui, labels, index) {
+            clicked = Some(start + i);
+        }
+    }
+    clicked
+}
+
+fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
     if names.is_empty() {
         return None;
     }

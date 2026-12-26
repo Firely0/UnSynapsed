@@ -38,6 +38,9 @@ pub(super) struct Browser {
     pub(super) mic_source: super::levels::MicSource,
     pub(super) rates: (u64, Option<crate::catalog::levels::rates::Reply>),
     pub connected: Vec<u16>,
+    // A failed scan clears live readings. Retain the last confirmed IDs
+    // only to detect replacements before accepting the next good scan.
+    unconfirmed: Option<(Vec<u16>, crate::pairing::radio::Routes)>,
     pub radios: crate::pairing::radio::Routes,
     pub shared_dock: bool,
     pub paired_routes: std::collections::BTreeSet<u16>,
@@ -73,6 +76,9 @@ pub(super) struct Browser {
 }
 
 impl Browser {
+    pub(super) fn scan_failed(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
     // Adding or removing a second device can change the dock's polling
     // limit without a USB replug. Reopen only the affected connections.
     pub(super) fn same_connection(&self, pid: u16, next: &crate::worker::Inventory) -> bool {
@@ -81,7 +87,9 @@ impl Browser {
             && crate::catalog::units::same_arrival(
                 pid,
                 &self.arrivals,
-                &self.radios,
+                self.unconfirmed
+                    .as_ref()
+                    .map_or(&self.radios, |(_, radios)| radios),
                 &next.arrivals,
                 &next.radios,
             )
@@ -95,7 +103,9 @@ impl Browser {
         )
     }
     pub(super) fn lost_connections(&self, next: &crate::worker::Inventory) -> Vec<u16> {
-        self.connected
+        self.unconfirmed
+            .as_ref()
+            .map_or(&self.connected, |(pids, _)| pids)
             .iter()
             .copied()
             .filter(|pid| {
@@ -252,6 +262,7 @@ impl Browser {
                     }
                     self.raptors = data.raptors;
                 }
+                self.unconfirmed = None;
                 self.units = data.units;
                 self.arrivals = data.arrivals;
                 self.radios = data.radios;
@@ -286,6 +297,15 @@ impl Browser {
         }
     }
     pub fn discovered(&mut self, result: Result<Vec<u16>, String>) {
+        if result.is_ok() {
+            self.unconfirmed = None;
+        } else if self.unconfirmed.is_none() {
+            self.unconfirmed = Some((
+                std::mem::take(&mut self.connected),
+                std::mem::take(&mut self.radios),
+            ));
+            self.arriving = None;
+        }
         self.batteries.clear();
         self.plates.clear();
         self.paired_routes.clear();
@@ -1177,7 +1197,11 @@ impl App {
             return;
         }
         if filter.is_some_and(|(_, group)| group == "Polling Rate")
-            && self.hardware.readings.is_empty()
+            && !self
+                .hardware
+                .readings
+                .iter()
+                .any(|(c, _, _)| c.polling_control())
             && online
             && !preview
         {
@@ -1555,7 +1579,7 @@ impl App {
                     Choice::Keep
                 };
                 if independent_dpi && matches!(c, Control::Dpi { .. }) {
-                    ui.label(RichText::new(tr("DPI 0 · Live sensitivity")).color(INK));
+                    ui.label(RichText::new(tr("Live DPI")).color(INK));
                 }
                 match choice {
                     Choice::Load => {
@@ -2709,16 +2733,19 @@ pub(super) fn numeric_choices(
         .copied()
         .filter(|&rate| rate <= limit)
         .collect();
+    if available.is_empty() {
+        return None;
+    }
     let labels: Vec<_> = available.iter().map(u16::to_string).collect();
     let names: Vec<_> = labels.iter().map(String::as_str).collect();
-    let index = available
-        .iter()
-        .position(|&rate| Some(rate) == selected)
-        .unwrap_or(usize::MAX);
-    ui.push_id(unit, |ui| {
-        option_strip_click(ui, &names, index).map(|i| available[i])
-    })
-    .inner
+    let index = available.iter().position(|&rate| Some(rate) == selected);
+    let strip = ui.push_id((unit, &available), |ui| {
+        numeric_strip_click(ui, &names, index).map(|i| available[i])
+    });
+    strip
+        .response
+        .on_hover_text(format!("{} {unit}", names.join(" / ")));
+    strip.inner
 }
 // Keep unsupported readbacks unchanged until the user explicitly selects a preset.
 fn power_presets<T: Copy + PartialEq>(
@@ -3019,9 +3046,15 @@ fn tracking_caption(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).size(14.).color(INK));
 }
 
-fn tracking_amount(ui: &mut Ui, id: &str, value: &mut u8, bounds: std::ops::RangeInclusive<u8>) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.), 65.), Sense::hover());
-    slider(ui, r.min, r.width(), id, value, bounds, true);
+fn asymmetric_fields(ui: &mut Ui, lift: &mut u8, land: &mut u8, limit: u8) {
+    tracking_caption(ui, tr("LIFT-OFF DISTANCE"));
+    if amount(ui, "lift", lift, 2..=limit, 1, "", true) {
+        *land = (*land).min(*lift - 1);
+    }
+    tracking_caption(ui, tr("LANDING DISTANCE"));
+    if amount(ui, "land", land, 1..=limit - 1, 1, "", true) {
+        *lift = (*lift).max(*land + 1);
+    }
 }
 
 /// Illustrate selected settings, not a measured sensor height.
@@ -3050,7 +3083,25 @@ fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, se
             )
         }
     };
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 140.), Sense::hover());
+    // Keep translated labels above the plot. Adjacent values can be closer
+    // together than one line of text on the 26-step sensor.
+    let width = ui.available_width();
+    let label_width = if landing.is_some() {
+        width / 2. - 22.
+    } else {
+        width - 32.
+    };
+    let label = |s, ink| {
+        ui.painter()
+            .layout(s, FontId::proportional(12.), ink, label_width.max(1.))
+    };
+    let lift_label = label(lift_label, GREEN);
+    let landing = landing.map(|(fraction, text)| (fraction, label(text, INK)));
+    let legend = lift_label
+        .size()
+        .y
+        .max(landing.as_ref().map_or(0., |(_, s)| s.size().y));
+    let (r, _) = ui.allocate_exact_size(vec2(width, 126. + legend), Sense::hover());
     let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     painter.rect_filled(r, 3, Color32::from_gray(41));
     let left = r.left() + 12.;
@@ -3087,25 +3138,12 @@ fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, se
     );
     dashed(lift_y, GREEN);
     painter.circle_filled(pos2(center, lift_y), 4.5, GREEN);
-    // Separate the two labels horizontally even for adjacent distance values.
-    painter.text(
-        pos2(left + 4., lift_y - 4.),
-        Align2::LEFT_BOTTOM,
-        lift_label,
-        FontId::proportional(12.),
-        GREEN,
-    );
+    painter.galley(pos2(left + 4., r.top() + 6.), lift_label, GREEN);
     if let Some((fraction, label)) = landing {
         let land_y = y(fraction);
         dashed(land_y, INK);
         painter.circle_filled(pos2(center, land_y), 4., INK);
-        painter.text(
-            pos2(right - 4., land_y - 4.),
-            Align2::RIGHT_BOTTOM,
-            label,
-            FontId::proportional(12.),
-            INK,
-        );
+        painter.galley(pos2(right - 4. - label.size().x, r.top() + 6.), label, INK);
     }
     painter.line_segment([pos2(left, base), pos2(right, base)], Stroke::new(2., SOFT));
     let mut x = left + 6.;
@@ -3882,6 +3920,10 @@ fn value_editor(
                 });
             }
             ui.add_space(8.);
+            if !family.supports(*sensor) {
+                ui.label(tr("Unknown tracking distance"));
+                return;
+            }
             tracking_diagram(ui, family, *sensor);
             ui.add_space(8.);
             match sensor {
@@ -3893,12 +3935,7 @@ fn value_editor(
                     let Some(limit) = family.maximum() else {
                         return;
                     };
-                    tracking_caption(ui, tr("LIFT-OFF DISTANCE"));
-                    tracking_amount(ui, "lift", lift, 2..=limit);
-                    *land = (*land).min(*lift - 1);
-                    tracking_caption(ui, tr("LANDING DISTANCE"));
-                    tracking_amount(ui, "land", land, 1..=limit - 1);
-                    *lift = (*lift).max(*land + 1);
+                    asymmetric_fields(ui, lift, land, limit);
                 }
             }
         }
@@ -4274,16 +4311,70 @@ mod tests {
     }
 
     #[test]
+    fn narrow_tracking_diagram_keeps_adjacent_translated_labels_separate() {
+        use crate::catalog::calibration::Family;
+        let previous = Language::current();
+        Language::French.activate();
+        let ctx = Context::default();
+        configure_fonts(&ctx);
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(230.);
+            tracking_diagram(
+                ui,
+                Family::Orca,
+                Distances::Asymmetric { lift: 26, land: 25 },
+            );
+        });
+        previous.activate();
+        let labels: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let Shape::Text(t) = &shape.shape {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(!labels[0].intersects(labels[1]));
+    }
+
+    #[test]
+    fn unknown_tracking_values_are_not_normalized_when_the_editor_opens() {
+        use crate::catalog::calibration::Family;
+        let pid = *PRODUCTS
+            .keys()
+            .find(|&&id| Family::for_pid(id) == Some(Family::Orca))
+            .unwrap();
+        let ctx = Context::default();
+        for (lift, land) in [(0, 0), (13, 13), (27, 12), (26, 255)] {
+            let reported = Value::Tracking(Distances::Asymmetric { lift, land });
+            let mut edit = reported;
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(250.);
+                value_editor(
+                    ui,
+                    pid,
+                    Control::Tracking,
+                    &mut edit,
+                    &mut StageOptions::default(),
+                    EditorOptions::default(),
+                );
+            });
+            assert_eq!(edit, reported);
+        }
+    }
+
+    #[test]
     fn tracking_asymmetric_fields_preserve_values_without_input() {
         let ctx = Context::default();
         let mut lift = 13;
         let mut land = 12;
         crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(520.);
-            tracking_caption(ui, tr("LIFT-OFF DISTANCE"));
-            tracking_amount(ui, "lift", &mut lift, 2..=26);
-            tracking_caption(ui, tr("LANDING DISTANCE"));
-            tracking_amount(ui, "land", &mut land, 1..=25);
+            asymmetric_fields(ui, &mut lift, &mut land, 26);
         });
         assert_eq!((lift, land), (13, 12));
     }
@@ -4292,15 +4383,124 @@ mod tests {
     fn polling_rate_strip_preserves_selection_without_input() {
         let ctx = Context::default();
         style::configure(&ctx);
-        for width in [250., 520.] {
+        for width in [180., 250., 520.] {
             crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
                 ui.set_width(width);
                 assert_eq!(
                     rate_choices(ui, &[125, 250, 500, 1000, 2000, 4000], 2000, Some(1000)),
                     None
                 );
+                assert_eq!(rate_choices(ui, &[125, 500, 1000], 1000, Some(2000)), None);
+                assert_eq!(rate_choices(ui, &[125, 500, 1000], 0, None), None);
+                let mut delay = 27_u16;
+                power_presets(ui, &mut delay, &[0, 5, 15, 30, 45, 60], |n| n.to_string());
+                power_presets(ui, &mut delay, &[], |n| n.to_string());
+                assert_eq!(delay, 27);
             });
         }
+    }
+
+    #[test]
+    fn numeric_choices_fit_narrow_cards_and_the_fixed_device_row_at_each_scale() {
+        let ctx = Context::default();
+        style::configure(&ctx);
+        let original = Language::current();
+        let rates = [125, 500, 1000, 2000, 4000, 8000];
+        let steps = [10, 25, 50, 100, 200, 500];
+        for &language in Language::ALL {
+            language.activate();
+            for scale in [0.71875, 1., 1.25, 1.5, 1.75, 2., 2.5] {
+                let mut input = RawInput::default();
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                for (width, height, options, unit) in [
+                    (180., 150., &steps[..], "DPI"),
+                    (180., 150., &rates, "Hz"),
+                    (295., 100., &rates, "Hz"),
+                    // The dedicated device page has a fixed 36-point row.
+                    (520., 36., &rates, "Hz"),
+                ] {
+                    let bounds = rect(Pos2::ZERO, 10., 10., width, height);
+                    let frame = crate::ui::offscreen_frame(&ctx, input.clone(), |ui| {
+                        let mut row = child(ui, bounds, "numeric");
+                        assert_eq!(
+                            numeric_choices(&mut row, options, u16::MAX, Some(500), unit),
+                            None
+                        );
+                        assert!(
+                            bounds.contains_rect(row.min_rect()),
+                            "{language:?} at {scale}x {width}pt"
+                        );
+                    });
+                    let labels: Vec<_> = frame
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| {
+                            let Shape::Text(t) = &shape.shape else {
+                                return None;
+                            };
+                            let text = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(
+                                shape.clip_rect.contains_rect(text),
+                                "{language:?} at {scale}x {width}pt: {text:?}"
+                            );
+                            t.galley.text().parse::<u16>().ok()
+                        })
+                        .collect();
+                    assert_eq!(labels, options, "{language:?} at {scale}x {width}pt");
+                }
+            }
+        }
+        original.activate();
+    }
+
+    #[test]
+    fn wrapped_rate_clicks_address_their_own_row_and_respect_the_limit() {
+        let ctx = Context::default();
+        style::configure(&ctx);
+        let draw = |events, limit| {
+            let mut clicked = None;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(180., 250.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    clicked =
+                        rate_choices(ui, &[125, 500, 1000, 2000, 4000, 8000], limit, Some(1000));
+                },
+            );
+            (frame, clicked)
+        };
+        let (frame, clicked) = draw(vec![], 8000);
+        assert_eq!(clicked, None);
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "8000" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(
+            draw(vec![Event::PointerMoved(pos), click(true)], 8000).1,
+            None
+        );
+        assert_eq!(draw(vec![click(false)], 8000).1, Some(8000));
+        assert_eq!(draw(vec![], 8000).1, None);
+        assert_eq!(draw(vec![click(true)], 8000).1, None);
+        assert_eq!(draw(vec![click(false)], 1000).1, None);
     }
 
     #[test]
@@ -5056,8 +5256,8 @@ mod tests {
                 app.hardware.radios.insert(pid, HYPERPOLLING);
             }
             let expected = &[125, 500, 1000, 2000, 4000, 8000][..n];
-            // The available rates come from the verified control and current
-            // receiver, not from how many labels a given platform can paint.
+            // Verify the transport's supported rates independently of the
+            // visible choices at each scale.
             assert_eq!(control.rates_for(pid), expected);
             assert!(app.hardware.rate_limit(pid) >= *expected.last().unwrap());
             app.hardware
@@ -5087,14 +5287,7 @@ mod tests {
                     .iter()
                     .filter_map(|s| s.parse::<u16>().ok())
                     .collect();
-                // At narrow widths some font metrics make the six-rate
-                // segmented strip fall back to a ComboBox. A closed combo
-                // paints only the selected rate, not every available option.
-                if width < 300. && rates == [current] {
-                    assert_eq!(n, 6, "Unexpected compact rate selector: {labels:?}");
-                } else {
-                    assert_eq!(rates, expected, "{labels:?}");
-                }
+                assert_eq!(rates, expected, "{labels:?}");
                 assert!(
                     caption.is_empty() || labels.iter().any(|s| s.contains(caption)),
                     "{labels:?}"
@@ -5220,6 +5413,36 @@ mod tests {
         b.refresh(Ok(scan), false);
         assert!(b.readings.is_empty());
         assert_eq!(b.arriving, None);
+    }
+
+    #[test]
+    fn failed_discovery_keeps_arrival_comparison_but_no_cached_readings() {
+        use crate::{catalog::units::Unit, worker::Inventory};
+        let mut b = Browser::default();
+        let mut next = Inventory {
+            usb: vec![DOCK, WIRED],
+            radios: [(0xa8, DOCK)].into(),
+            arrivals: [
+                (DOCK, Unit::new(DOCK, b"dock", 1)),
+                (WIRED, Unit::new(WIRED, b"mouse", 2)),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        b.refresh(Ok(next.clone()), true);
+        assert!(b.lost_connections(&next).is_empty());
+        for _ in 0..2 {
+            b.refresh(Err("Scan interrupted".into()), false);
+            assert!(b.scan_failed() && b.connected.is_empty() && b.radios.is_empty());
+            assert!(b.arriving.is_none() && b.lost_connections(&next).is_empty());
+        }
+        next.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 3));
+        assert_eq!(b.lost_connections(&next), [DOCK, 0xa8]);
+        next.arrivals.insert(WIRED, Unit::new(WIRED, b"other", 4));
+        assert_eq!(b.lost_connections(&next), [DOCK, WIRED, 0xa8]);
+        b.refresh(Ok(next.clone()), false);
+        assert!(!b.scan_failed() && b.lost_connections(&next).is_empty());
+        assert_eq!(b.connected, [DOCK, WIRED, 0xa8]);
     }
 
     #[test]

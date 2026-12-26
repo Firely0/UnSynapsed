@@ -2,7 +2,7 @@ use super::*;
 mod dock;
 
 fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: bool) -> bool {
-    let mut row = child(ui, rect(o, 0., 0., 520., 32.), ("polling-rates", smart));
+    let mut row = child(ui, rect(o, 0., 0., 520., 36.), ("polling-rates", smart));
     if let Some(hz) = hardware::rate_choices(&mut row, supported, u16::MAX, Some(*selected)) {
         let same = *selected == hz;
         *selected = hz;
@@ -15,10 +15,20 @@ fn surface(ui: &mut Ui, height: f32) -> Pos2 {
     r.center_top() - vec2(610., -20.)
 }
 impl App {
+    fn shared_polling_read_only(&self) -> bool {
+        self.online && self.pid == DOCK && self.snap.shared_hz.is_some() && !self.mouse_preview()
+    }
     pub(super) fn reported_rate(&self) -> String {
         let rate = |value: Option<u16>| {
             value.map_or_else(|| tr("unknown").to_string(), |hz| format!("{hz} Hz"))
         };
+        if self.snap.shared_hz.is_some() {
+            return format!(
+                "{}   •   {}",
+                trf!("Device reports {0}", rate(self.snap.shared_hz)),
+                tr("Read only")
+            );
+        }
         let mut status = trf!("Device reports {0}", rate(self.snap.hz));
         if route(self.pid)
             .via(self.hardware.radios.get(&self.pid).copied())
@@ -35,22 +45,32 @@ impl App {
         status
     }
 
-    pub(super) fn sensor(&mut self, ui: &mut Ui) {
-        let route = route(self.pid);
-        let shared = self.pid == crate::model::DOCK && self.hardware.shared_dock;
+    fn shared_rate_panel(&self, ui: &mut Ui, a: Pos2, title: &str) {
+        let info = tr("Two devices share this dock. The limit is 1,000 Hz.");
+        panel_at(ui, rect(a, 0., 0., 600., 158.), title, info);
+        fit_label(
+            ui,
+            rect(a, 40., 60., 520., 40.),
+            Align::LEFT,
+            info,
+            14.,
+            INK,
+        );
+        fit_label(
+            ui,
+            rect(a, 40., 100., 520., 40.),
+            Align::LEFT,
+            &self.reported_rate(),
+            14.,
+            INK,
+        );
+    }
+    fn polling_panel(&mut self, ui: &mut Ui, a: Pos2) -> f32 {
+        if self.shared_polling_read_only() {
+            self.shared_rate_panel(ui, a, tr("POLLING RATE"));
+            return 158.;
+        }
         let supported = self.hardware.mouse_rates(self.pid);
-        let h = sensitivity::height(&self.p);
-        let matcher_height = matcher::controls_height(ui, 520.);
-        let status_rows = mouse_status_rows(ui);
-        let extra = if status_rows.is_empty() {
-            0.
-        } else {
-            44. + 24. * status_rows.len() as f32
-        };
-        let o = surface(ui, (615. + matcher_height + extra).max(h + 40.));
-        let ruler = sensitivity::Ruler::for_route(route);
-        sensitivity::panel(ui, o, &mut self.p, ruler);
-        let a = o + vec2(620., 0.);
         panel_at(
             ui,
             rect(a, 0., 0., 600., 301.),
@@ -70,15 +90,13 @@ impl App {
                 tr("The frequency (Hz) of data updates in a second.")
             },
         );
-        if !shared
-            && rates(
-                ui,
-                a + vec2(40., 99.),
-                self.p.edit_rate(self.pid, false),
-                supported,
-                false,
-            )
-        {
+        if rates(
+            ui,
+            a + vec2(40., 99.),
+            self.p.edit_rate(self.pid, false),
+            supported,
+            false,
+        ) {
             self.reselect_rate();
         }
         if self.online {
@@ -100,27 +118,21 @@ impl App {
             13.,
             INK,
         );
-        if !shared {
-            toggle(
-                ui,
-                pos2((smart.right() + 14.).max(a.x + 255.), a.y + 149.),
-                "smart",
-                &mut self.p.smart,
-            );
-        }
+        toggle(
+            ui,
+            pos2((smart.right() + 14.).max(a.x + 255.), a.y + 149.),
+            "smart",
+            &mut self.p.smart,
+        );
         fit_label(
             ui,
             rect(a, 40., 169., 520., 39.),
             Align::LEFT,
-            if shared {
-                tr("Polling writes are unavailable while two devices are paired to the dock.")
-            } else {
-                tr("Change the polling rate when running games in full screen mode.")
-            },
+            tr("Change the polling rate when running games in full screen mode."),
             14.,
             INK,
         );
-        if self.p.smart && !shared {
+        if self.p.smart {
             rates(
                 ui,
                 a + vec2(40., 208.),
@@ -129,7 +141,23 @@ impl App {
                 true,
             );
         }
-        let a = a + vec2(0., 285.);
+        301.
+    }
+    pub(super) fn sensor(&mut self, ui: &mut Ui) {
+        let route = route(self.pid);
+        let h = sensitivity::height(&self.p);
+        let matcher_height = matcher::controls_height(ui, 520.);
+        let status_rows = mouse_status_rows(ui);
+        let extra = if status_rows.is_empty() {
+            0.
+        } else {
+            44. + 24. * status_rows.len() as f32
+        };
+        let o = surface(ui, (615. + matcher_height + extra).max(h + 40.));
+        let ruler = sensitivity::Ruler::for_route(route);
+        sensitivity::panel(ui, o, &mut self.p, ruler);
+        let a = o + vec2(620., 0.);
+        let a = a + vec2(0., self.polling_panel(ui, a) + 20.);
         panel_at(
             ui,
             rect(a, 0., 0., 600., 80. + matcher_height),
@@ -229,6 +257,10 @@ impl App {
             true,
         );
         let cap = a + vec2(0., 213.);
+        if self.shared_polling_read_only() {
+            self.shared_rate_panel(ui, cap, tr("POLLING CAP"));
+            return;
+        }
         let title = panel_at(
             ui,
             rect(cap, 0., 0., 600., 158.),
@@ -793,6 +825,11 @@ impl App {
                 heading(ui, tr("Device options"));
                 if self.page == Screen::Performance {
                     sensitivity::options(ui, &mut self.p);
+                }
+                let shared = self.shared_polling_read_only();
+                if shared && matches!(self.page, Screen::Performance | Screen::Power) {
+                    ui.label(self.reported_rate());
+                } else if self.page == Screen::Performance {
                     let supported = self.hardware.mouse_rates(self.pid);
                     for (label, game) in [(tr("Base"), false), (tr("Game"), true)] {
                         ui.label(label);
@@ -804,7 +841,7 @@ impl App {
                         });
                     }
                 }
-                if self.page == Screen::Power {
+                if self.page == Screen::Power && !shared {
                     ui.checkbox(&mut self.p.eco, tr("Cap polling at the low battery threshold"));
                     hz_menu(ui, "cap", &mut self.p.eco_hz, self.hardware.mouse_rates(self.pid));
                 }
@@ -979,55 +1016,82 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
     Language::English.activate();
 }
 
-fn mouse_status_rows(ui: &Ui) -> Vec<(&'static str, String, bool)> {
-    use crate::launcher::properties::mouse_status::{self, MouseStatus};
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    #[derive(Default)]
-    struct Cache {
-        value: MouseStatus,
-        last: Option<Instant>,
-        pending: bool,
+// OS settings apply to all mice in this desktop session. Cache per app
+// context, never poll external utilities on a timer or from a paint callback.
+use crate::launcher::properties::mouse_status::{self, MouseStatus};
+use std::sync::{Arc, OnceLock};
+
+#[derive(Clone, Default)]
+struct MouseStatusCache {
+    value: MouseStatus,
+    pending: Option<Arc<OnceLock<MouseStatus>>>,
+    last_frame: Option<u64>,
+    focused: bool,
+    dirty: bool,
+}
+impl MouseStatusCache {
+    fn visit(&mut self, frame: u64, focused: bool) -> Option<Arc<OnceLock<MouseStatus>>> {
+        if let Some(value) = self.pending.as_deref().and_then(OnceLock::get) {
+            self.value = value.clone();
+            self.pending = None;
+        }
+        let opening = self
+            .last_frame
+            .is_none_or(|last| frame.saturating_sub(last) > 1);
+        self.last_frame = Some(frame);
+        self.dirty |= opening || (focused && !self.focused);
+        self.focused = focused;
+        if !focused || !self.dirty || self.pending.is_some() {
+            return None;
+        }
+        self.dirty = false;
+        let result = Arc::new(OnceLock::new());
+        self.pending = Some(result.clone());
+        Some(result)
     }
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Cache::default()));
-    let Ok(mut state) = cache.lock() else {
-        return Vec::new();
-    };
-    if !state.pending
-        && state
-            .last
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-    {
-        state.pending = true;
+}
+
+fn mouse_status_rows(ui: &Ui) -> Vec<(&'static str, String, bool)> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let focused = ui.input(|i| i.focused);
+    let (value, pending) = ui.data_mut(|data| {
+        let cache =
+            data.get_temp_mut_or_default::<MouseStatusCache>(Id::new("system-mouse-settings"));
+        let pending = cache.visit(frame, focused);
+        (cache.value.clone(), pending)
+    });
+    if let Some(pending) = pending {
         let ctx = ui.ctx().clone();
+        let result = pending.clone();
         if std::thread::Builder::new()
             .name("mouse-status".into())
             .spawn(move || {
-                let value = mouse_status::read();
-                if let Ok(mut state) = cache.lock() {
-                    state.value = value;
-                    state.last = Some(Instant::now());
-                    state.pending = false;
-                }
+                let value = if cfg!(test) {
+                    MouseStatus::default()
+                } else {
+                    mouse_status::read()
+                };
+                let _ = result.set(value);
                 ctx.request_repaint();
             })
             .is_err()
         {
-            state.pending = false;
-            state.last = Some(Instant::now());
+            let _ = pending.set(MouseStatus::default());
         }
     }
-    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    status_rows(&value)
+}
+
+fn status_rows(value: &MouseStatus) -> Vec<(&'static str, String, bool)> {
     let mut rows = Vec::new();
     let boolean = |v: bool| tr(if v { "Enabled" } else { "Disabled" }).to_owned();
-    if let Some(v) = state.value.precision {
+    if let Some(v) = value.precision {
         rows.push(("Enhance pointer precision", boolean(v), v));
     }
-    if let Some(v) = &state.value.speed {
+    if let Some(v) = &value.speed {
         rows.push(("Pointer speed", v.clone(), false));
     }
-    if let Some(v) = state.value.scroll_lines {
+    if let Some(v) = value.scroll_lines {
         rows.push((
             "Scroll lines",
             if v == u32::MAX {
@@ -1038,13 +1102,13 @@ fn mouse_status_rows(ui: &Ui) -> Vec<(&'static str, String, bool)> {
             false,
         ));
     }
-    if let Some(v) = state.value.natural_scroll {
+    if let Some(v) = value.natural_scroll {
         rows.push(("Natural scrolling", boolean(v), v));
     }
-    if let Some(v) = state.value.acceleration {
+    if let Some(v) = value.acceleration {
         rows.push(("Acceleration profile", tr(v).to_owned(), false));
     }
-    if let Some(v) = &state.value.x11_acceleration {
+    if let Some(v) = &value.x11_acceleration {
         rows.push(("X11 pointer acceleration", v.clone(), false));
     }
     rows
@@ -1056,11 +1120,59 @@ fn draw_mouse_status(ui: &mut Ui, rows: Vec<(&'static str, String, bool)>) {
     ui.add_space(8.);
     ui.separator();
     for (label, value, enabled) in rows {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr(label));
-            ui.with_layout(eframe::egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(value).color(if enabled { GREEN } else { INK }));
-            });
+            ui.label(RichText::new(value).color(if enabled { GREEN } else { INK }));
         });
     }
+}
+
+#[test]
+fn mouse_settings_refresh_on_entry_or_return_without_polling_or_overlapping_reads() {
+    let mut state = MouseStatusCache::default();
+    assert!(state.visit(10, false).is_none());
+    let first = state.visit(11, true).unwrap();
+    assert!(state.visit(11, true).is_none());
+    assert!(state.visit(12, false).is_none());
+    assert!(state.visit(13, true).is_none());
+    assert!(first.set(MouseStatus::default()).is_ok());
+    let second = state.visit(14, true).unwrap();
+    assert!(
+        second
+            .set(MouseStatus {
+                scroll_lines: Some(u32::MAX),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    for frame in 15..=500 {
+        assert!(state.visit(frame, true).is_none());
+    }
+    let rows = status_rows(&state.value);
+    assert_eq!(
+        rows,
+        [("Scroll lines", tr("One page at a time").to_owned(), false)]
+    );
+    assert!(state.visit(502, true).is_some());
+    assert!(status_rows(&MouseStatus::default()).is_empty());
+}
+
+#[test]
+fn shared_dock_polling_distinguishes_live_reads_from_local_edits() {
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.pid = DOCK;
+    app.online = true;
+    app.snap.slot = 1;
+    app.snap
+        .update_polling(Some(crate::device::PollingReading::SharedDock(1000)));
+    assert!(app.shared_polling_read_only());
+    assert!(app.reported_rate().contains("1000 Hz"));
+    assert!(app.reported_rate().contains(tr("Read only")));
+    app.preview_mouse = true;
+    assert!(!app.shared_polling_read_only());
+    app.preview_mouse = false;
+    app.snap.update_polling(None);
+    assert!(!app.shared_polling_read_only());
+    assert!(!app.reported_rate().contains("1000 Hz"));
 }

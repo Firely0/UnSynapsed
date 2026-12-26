@@ -11,7 +11,7 @@ mod onboard_settings;
 pub use onboard::simulated_mouse;
 pub use onboard::{OnboardRequest, OnboardReview};
 mod polling;
-pub use polling::Polling;
+pub use polling::{Polling, PollingReading};
 mod preflight;
 pub use preflight::{ApplyCheck, EditTarget, Fields};
 
@@ -50,6 +50,17 @@ impl fmt::Display for Unavailable {
 }
 
 impl Snapshot {
+    pub fn update_polling(&mut self, reading: Option<PollingReading>) {
+        self.hz = reading.and_then(PollingReading::live).map(|rate| rate.hz);
+        self.shared_hz = match reading {
+            Some(PollingReading::SharedDock(hz)) => {
+                self.stored_hz = None;
+                Some(hz)
+            }
+            _ => None,
+        };
+    }
+
     pub fn editor(&self, target: Target) -> Profile {
         let mut p = self.profile.clone();
         p.target = target;
@@ -188,6 +199,8 @@ pub struct Snapshot {
     pub dpi: [u16; 2],
     /// Independently reported desktop rate on high-speed receivers.
     pub stored_hz: Option<u16>,
+    /// Standard selector zero on a shared dock. Never a writable high-speed read.
+    pub shared_hz: Option<u16>,
     pub hz: Option<u16>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +249,7 @@ fn stage_data(slot: u8, p: &Profile) -> Vec<u8> {
     }
     out
 }
-pub use lights::effect_data;
+pub use lights::{DockLight, effect_data};
 type KeyChange = (u16, [u8; 7], [u8; 7]);
 
 // A single assignment is a three-byte address and seven-byte action.
@@ -461,9 +474,9 @@ impl Link {
             s.profile.tracking = value.clone();
             s.profile.has_tracking = true;
         }
-        let p = &mut s.profile;
         s.dpi = self.read_dpi()?;
         s.slot = self.slot().unwrap_or(0);
+        let p = &mut s.profile;
         if s.slot > 1 {
             s.named_slot = self.mouse_key(s.slot).ok();
         }
@@ -482,11 +495,8 @@ impl Link {
                 s.unavailable.push(Unavailable::Stages)
             }
         }
-        s.hz = self
-            .polling()
-            .ok()
-            .filter(|rate| rate.matches_slot(s.slot))
-            .map(|rate| rate.hz);
+        s.update_polling(self.observe_polling(s.slot).ok());
+        let p = &mut s.profile;
         if let Some(hz) = s.hz {
             if self.polling_route().receiver_polling() && s.slot != 0 {
                 s.stored_hz = self
@@ -495,6 +505,8 @@ impl Link {
                     .filter(|_| self.slot().ok() == Some(s.slot));
             }
             p.hz = s.stored_hz.unwrap_or(hz);
+        } else if let Some(hz) = s.shared_hz {
+            p.hz = hz;
         } else {
             s.unavailable.push(Unavailable::Polling)
         }

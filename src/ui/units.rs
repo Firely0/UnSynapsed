@@ -402,7 +402,7 @@ impl Window {
         app.hardware.dock_route(pid).map_or(pid, |r| r.id)
     }
     fn cached_charge(app: &App, pid: u16) -> Option<(u8, bool)> {
-        if app.stopped {
+        if app.stopped || app.hardware.scan_failed() {
             return None;
         }
         match Screen::dedicated(pid) {
@@ -441,13 +441,13 @@ impl Window {
             },
             None => &self.main,
         };
-        if app.stopped {
+        if app.stopped || app.hardware.scan_failed() {
             return (None, None);
         }
         if matches!(Screen::dedicated(pid), Some(screen) if screen != Screen::Pairing) {
             return if app.online && app.pid == Self::mouse_route(app, pid) {
                 (
-                    app.snap.hz,
+                    app.snap.hz.or(app.snap.shared_hz),
                     (app.snap.complete(Section::Sensor) && !app.snap.dpi.contains(&0))
                         .then_some(app.snap.dpi),
                 )
@@ -764,6 +764,13 @@ mod tests {
         window.main.snap.dpi = [0, 0];
         assert_eq!(window.cached_performance(pid, None), (Some(8000), None));
         window.main.stopped = true;
+        assert_eq!(Window::cached_charge(&window.main, pid), None);
+        assert_eq!(window.cached_performance(pid, None), (None, None));
+        window.main.stopped = false;
+        window
+            .main
+            .hardware
+            .refresh(Err("Scan failed".into()), false);
         assert_eq!(Window::cached_charge(&window.main, pid), None);
         assert_eq!(window.cached_performance(pid, None), (None, None));
     }

@@ -99,8 +99,8 @@ impl Kind {
             Self::Keyboard => "keyboard",
         }
     }
-    // Scan and bind on Dock V2 Pro use the opposite dual-link category bit.
-    // Keep the ordinary transaction ID for unpair.
+    // Synapse 241/6120 sets the keyboard category bit and clears the mouse
+    // bit for scan (46) and bind (41) only. Unpair (42) uses the normal ID.
     fn pairing_tx(self, receiver: u16) -> u8 {
         let tx = self.tx(receiver);
         if receiver == DOCK { tx ^ 0x80 } else { tx }
@@ -922,6 +922,7 @@ mod tests {
             assert_eq!(result.status(DONGLE), Status::Asleep);
             assert_eq!(result.status(0x25c), Status::Empty);
             assert_eq!(*rig.writes.borrow(), [vec![0x42, 2, 92]]);
+            assert_eq!(*rig.endpoints.borrow(), [0x1f]);
         }
         let rig = Rig::new();
         rig.slots.set(BOTH);
@@ -929,6 +930,21 @@ mod tests {
         assert!(reviewed(&rig)?.remove(DOCK, DONGLE).is_err());
         assert_eq!(*rig.writes.borrow(), [vec![0x42, 0, 232]]);
         assert_eq!(*rig.endpoints.borrow(), [0x9f]);
+        Ok(())
+    }
+    #[test]
+    fn removal_preflight_never_writes_or_authorizes_a_later_pairing() -> Result<()> {
+        let rig = Rig::new();
+        rig.slots.set(BOTH);
+        let mut review = reviewed(&rig)?;
+        assert!(review.validate_remove(HYPERFLUX, DONGLE).is_err());
+        assert!(review.validate_remove(DOCK, 0x271).is_err());
+        review.validate_remove(DOCK, DONGLE)?;
+        assert!(rig.writes.borrow().is_empty());
+        rig.slots.set(ACTIVE);
+        assert!(review.validate_remove(DOCK, DONGLE).is_err());
+        assert!(review.remove(DOCK, DONGLE).is_err());
+        assert!(rig.writes.borrow().is_empty());
         Ok(())
     }
     #[test]
