@@ -595,7 +595,7 @@ impl App {
                     let measure = |text: &str| ui.painter().layout_no_wrap(
                         text.to_owned(), egui::FontId::proportional(14.), ui.visuals().text_color(),
                     ).size().x;
-                    if measure(&title) + measure(&range) + 24. <= width {
+                    if measure(title) + measure(&range) + 24. <= width {
                         ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.label(title);
                             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -1579,8 +1579,8 @@ impl App {
                     return;
                 }
                 let show_name = filter.is_none_or(|(_, group)| {
-                    !(group == "Polling Rate" && c.label() == "Polling")
-                        && !group.eq_ignore_ascii_case(control_title(pid, *c))
+                    !(group == "Polling Rate" && c.label() == "Polling"
+                        || group.eq_ignore_ascii_case(control_title(pid, *c)))
                 });
                 if wheel_card {
                     if matches!(c, Control::SmartReel) {
@@ -1602,8 +1602,9 @@ impl App {
                     && result.is_ok()
                     && next.is_some()
                     && !matches!(next, Some(Value::StreamLevel(_)));
-                if !menu && show_name && !matches!(next, Some(Value::Toggle(_)) if idle_power_toggle(pid, *c))
-                    && !(power_card && compact_idle_duration(pid, *c) && result.is_ok() && next.is_some()) {
+                if !(menu || !show_name
+                    || matches!(next, Some(Value::Toggle(_)) if idle_power_toggle(pid, *c))
+                    || power_card && compact_idle_duration(pid, *c) && result.is_ok() && next.is_some()) {
                     overline(ui, tr(control_title(pid, *c)));
                 }
                 let (Ok(old), Some(edit)) = (result.as_ref(), next.as_mut()) else {
@@ -2452,6 +2453,12 @@ fn idle_power_header_switch(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
     let mut header = child(ui, rect, "idle-power-header-switch");
     field_switch(&mut header, on, "").on_hover_text(label);
     true
+}
+
+fn idle_power_switch(ui: &mut Ui, on: &mut bool, label: &str) {
+    if !idle_power_header_switch(ui, on, label) {
+        field_switch(ui, on, label);
+    }
 }
 
 fn compact_idle_duration(pid: u16, c: Control) -> bool {
@@ -4256,9 +4263,7 @@ fn value_editor(
             }
         }
         (_, Value::Toggle(on)) if idle_power_toggle(pid, c) => {
-            if !idle_power_header_switch(ui, on, tr(control_title(pid, c))) {
-                field_switch(ui, on, tr(control_title(pid, c)));
-            }
+            idle_power_switch(ui, on, tr(control_title(pid, c)));
         }
         (_, Value::Toggle(on)) => {
             ui.horizontal(|ui| {

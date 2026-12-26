@@ -580,9 +580,9 @@ impl Canvas {
         zones: &Zones,
         maps: &Maps,
         editable: bool,
-        position: u32,
-        battery: Option<u8>,
+        preview: (u32, Option<u8>),
     ) {
+        let (position, battery) = preview;
         if self.origins(t, zones).is_empty() {
             return;
         }
@@ -1111,8 +1111,7 @@ impl Editor {
                 zones,
                 maps,
                 !overview,
-                self.position,
-                battery,
+                (self.position, battery),
             );
             return;
         }

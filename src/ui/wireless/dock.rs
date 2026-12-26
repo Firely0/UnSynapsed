@@ -674,13 +674,14 @@ mod tests {
                         _ => None,
                     })
                 };
-                if awake && width >= 980. {
-                    if let (Some(polling), Some(unpair)) = (
+                if awake
+                    && width >= 980.
+                    && let (Some(polling), Some(unpair)) = (
                         position(tr("Configure Polling Rate")),
                         position(tr("Unpair…")),
-                    ) {
-                        assert!(unpair > polling);
-                    }
+                    )
+                {
+                    assert!(unpair > polling);
                 }
                 assert!(!app.pair.open && app.pending.is_none() && app.scan.is_none());
             }
