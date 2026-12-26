@@ -2477,7 +2477,7 @@ fn idle_power_header_switch(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
         return false;
     };
     let mut header = child(ui, rect, "idle-power-header-switch");
-    field_switch(&mut header, on, "").on_hover_text(label);
+    header_switch(&mut header, on, label);
     true
 }
 

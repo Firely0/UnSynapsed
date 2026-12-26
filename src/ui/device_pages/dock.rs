@@ -165,7 +165,7 @@ impl App {
                                     light.reverse = direction == 1;
                                     expandable_subcard(
                                         ui,
-                                        tr("Additional effect settings"),
+                                        "Additional effect settings",
                                         None,
                                         |ui| {
                                             ui.add(

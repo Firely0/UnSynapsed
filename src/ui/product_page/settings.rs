@@ -801,7 +801,7 @@ impl App {
         ui.add_enabled_ui(ready, |ui| {
             expandable_subcard(
                 ui,
-                tr("Individual zone controls"),
+                "Individual zone controls",
                 if ready { None } else { Some(false) },
                 |ui| {
                     if ready {
@@ -1798,7 +1798,7 @@ impl App {
                     && let Some(group) = groups.iter().find(|g| g.name == "Effects").and_then(|g| g.hardware)
                 {
                     ui.push_id((self.card_scope(p), "individual-effects"), |ui| {
-                        expandable_card(ui, tr("Individual zone controls"), tr("Lighting zones"), |ui| {
+                        expandable_card(ui, tr("Individual zone controls"), "lighting-zones", |ui| {
                             self.product_controls(ui, p.pid, Some((section, group)));
                         });
                     });

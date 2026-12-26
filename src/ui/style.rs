@@ -5,7 +5,9 @@ use eframe::egui::*;
 mod chart;
 mod fields;
 pub(super) use chart::frequency_chart;
-pub(super) use fields::{amount, check_option, field_switch, labeled_level, wheel_amount};
+pub(super) use fields::{
+    amount, check_option, field_switch, header_switch, labeled_level, wheel_amount,
+};
 
 const WORKSPACE_WIDTH: f32 = 1280.;
 
@@ -275,18 +277,9 @@ pub(super) fn expandable_subcard<R>(
     forced_open: Option<bool>,
     inside: impl FnOnce(&mut Ui) -> R,
 ) {
-    expandable_subcard_with_divider(ui, title, forced_open, true, inside);
-}
-
-/// Use the existing control-editor separator when the body already draws one.
-pub(super) fn expandable_subcard_with_divider<R>(
-    ui: &mut Ui,
-    title: &str,
-    forced_open: Option<bool>,
-    divider: bool,
-    inside: impl FnOnce(&mut Ui) -> R,
-) {
+    // Keep persistent state keyed by the source even when the language changes.
     let id = ui.make_persistent_id(title);
+    let title = tr(title);
     let mut state = collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
     if let Some(open) = forced_open {
         state.set_open(open);
@@ -348,9 +341,7 @@ pub(super) fn expandable_subcard_with_divider<R>(
             );
             response.on_hover_cursor(CursorIcon::PointingHand);
             if state.is_open() {
-                if divider {
-                    ui.separator();
-                }
+                ui.separator();
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(depth_id, depth.saturating_add(1)));
                 inside(ui);
@@ -1392,6 +1383,23 @@ pub(super) fn paint_beta(ui: &Ui, rect: Rect, galley: std::sync::Arc<Galley>) {
     );
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, BETA_INK);
+}
+
+#[cfg(test)]
+#[test]
+fn lighting_disclosure_survives_a_language_change() {
+    let ctx = Context::default();
+    let saved = Language::current();
+    let mut displayed = false;
+    for (language, force) in [(Language::English, Some(true)), (Language::Japanese, None)] {
+        language.activate();
+        super::offscreen_frame(&ctx, Default::default(), |ui| {
+            displayed = false;
+            expandable_subcard(ui, "Individual zone controls", force, |_| displayed = true);
+        });
+    }
+    saved.activate();
+    assert!(displayed);
 }
 
 #[cfg(test)]

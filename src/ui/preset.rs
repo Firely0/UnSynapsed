@@ -303,7 +303,7 @@ impl Editor {
             if field.is_some_and(|f| f.effect_speed)
                 || matches!(self.0.get(speed), Some(Preference::Number(1..=3)))
             {
-                expandable_subcard(ui, tr("Additional effect settings"), None, |ui| {
+                expandable_subcard(ui, "Additional effect settings", None, |ui| {
                     self.number(
                         ui,
                         speed,
@@ -372,7 +372,7 @@ impl Editor {
                 };
                 self.direction(ui, "Wave Direction", current, &choices);
                 if !fast || self.0.get("Wave Rate") != Some(&Preference::Number(16)) {
-                    expandable_subcard(ui, tr("Additional effect settings"), None, |ui| {
+                    expandable_subcard(ui, "Additional effect settings", None, |ui| {
                         self.number(
                             ui,
                             "Wave Rate",

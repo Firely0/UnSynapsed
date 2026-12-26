@@ -3,7 +3,13 @@
 use super::*;
 use crate::i18n::trf;
 
-fn option(ui: &mut Ui, value: &mut bool, label: &str, switch: bool) -> Response {
+fn option(
+    ui: &mut Ui,
+    value: &mut bool,
+    label: &str,
+    switch: bool,
+    accessible_label: &str,
+) -> Response {
     let w = if switch { 32. } else { 20. };
     let gap = if label.is_empty() { 0. } else { 10. };
     let text = ui.painter().layout(
@@ -18,8 +24,14 @@ fn option(ui: &mut Ui, value: &mut bool, label: &str, switch: bool) -> Response 
         *value = !*value;
         response.mark_changed();
     }
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *value, label));
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::Checkbox,
+            ui.is_enabled(),
+            *value,
+            accessible_label,
+        )
+    });
     if ui.is_rect_visible(r) {
         let left = if switch { r.right() - w } else { r.left() };
         let center = pos2(left + w / 2., r.center().y);
@@ -67,10 +79,14 @@ fn option(ui: &mut Ui, value: &mut bool, label: &str, switch: bool) -> Response 
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 pub(in crate::ui) fn field_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    option(ui, value, label, true)
+    option(ui, value, label, true, label)
+}
+/// A separate heading already displays the setting name.
+pub(in crate::ui) fn header_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
+    option(ui, value, "", true, label).on_hover_text(label)
 }
 pub(in crate::ui) fn check_option(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    option(ui, value, label, false)
+    option(ui, value, label, false, label)
 }
 
 fn snap(n: i32, lo: i32, hi: i32, step: i32) -> i32 {
