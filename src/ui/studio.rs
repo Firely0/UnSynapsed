@@ -21,6 +21,27 @@ pub(super) struct StudioMap {
     pub ports: Option<crate::studio::layout::Layout>,
 }
 
+pub(in crate::ui) fn frame_issue(issue: scenes::FrameIssue) -> String {
+    match issue {
+        scenes::FrameIssue::UnknownLayout => format!("00/86 · {}", tr("Unknown keyboard layout")),
+        scenes::FrameIssue::ZonesOnly => tr("Zones").to_owned(),
+        scenes::FrameIssue::NoCustomFrame => {
+            format!("0F/81 · {} · {}", tr("Custom frame"), tr("Unavailable"))
+        }
+        scenes::FrameIssue::OtherRegions => {
+            format!("0F/80 · {}", tr("Other lighting regions are present"))
+        }
+        scenes::FrameIssue::NotRgb => format!("0F/80 · {}", tr("RGB region inventory changed")),
+        scenes::FrameIssue::Dimensions([x, y]) => format!(
+            "0F/80 · {} · {x} × {y}",
+            tr("Unexpected lighting dimensions")
+        ),
+        scenes::FrameIssue::Unverified => {
+            tr("Check the lighting layout and live frame support").to_owned()
+        }
+    }
+}
+
 pub(super) fn output_name(output: Output) -> &'static str {
     match output {
         Output::Mouse | Output::Dock => tr(output.name()),
@@ -28,6 +49,38 @@ pub(super) fn output_name(output: Output) -> &'static str {
             .get(&model)
             .filter(|p| p.model == model)
             .map_or(tr("Disconnected device"), |p| p.name),
+    }
+}
+
+// Same model-keyed product photos as the dashboard. The artwork key
+// is never substituted for the verified transport identity used by playback.
+fn output_thumbnail(
+    ui: &mut Ui,
+    photos: &mut photos::Photos,
+    artwork: &art::Artwork,
+    output: Output,
+    size: f32,
+) {
+    let (bounds, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    output_photo_at(ui, photos, artwork, output, bounds);
+}
+
+fn output_photo_at(
+    ui: &Ui,
+    photos: &mut photos::Photos,
+    artwork: &art::Artwork,
+    output: Output,
+    bounds: Rect,
+) {
+    let model = match output {
+        Output::Mouse => crate::model::WIRED,
+        Output::Dock => crate::model::DOCK,
+        Output::Product(model) => model,
+    };
+    if let Some(p) = PRODUCTS.get(&model)
+        && !photos.draw(ui, p.model, bounds)
+    {
+        artwork.device_symbol(ui, p.family, bounds.center(), bounds.width().min(30.));
     }
 }
 
@@ -398,7 +451,9 @@ impl App {
         self.scene_supported(&program, target).then_some(program)
     }
     pub(super) fn scene_ready(&self) -> bool {
-        self.pending.is_none()
+        !self.closing
+            && !self.stopped
+            && self.pending.is_none()
             && !self.switching_busy()
             && self.studio.pending.is_none()
             && !self.writes.in_progress()
@@ -601,7 +656,11 @@ impl App {
         let selected = p.for_output(t);
         let p = selected.as_ref();
         if let Output::Product(model) = t {
-            return self.panel(model).is_some_and(|panel| panel.supports(p));
+            // Use the same profile-specific cable map as the worker request.
+            // This does not grant an endpoint or bypass live zone validation.
+            return self
+                .prepared_panel(model)
+                .is_some_and(|panel| panel.supports(p));
         }
         p.supports(t == Output::Dock)
             && match p {
@@ -674,73 +733,279 @@ impl App {
         }
     }
     pub(super) fn scene_stop_controls(&mut self, ui: &mut Ui) {
-        let mut stop = None;
-        for (&id, run) in &self.studio.current {
-            ui.horizontal_wrapped(|ui| {
-                let destination = run
-                    .targets
-                    .keys()
-                    .map(|t| t.name())
-                    .collect::<Vec<_>>()
-                    .join(" + ");
-                ui.colored_label(GREEN, format!("{destination} · {}", run.title));
-                if ui
-                    .add_enabled(self.pending.is_none(), Button::new(tr("Stop")))
-                    .clicked()
-                {
-                    stop = Some(id);
-                }
-            });
+        if self.studio.current.is_empty() {
+            return;
         }
+        let mut stop = None;
+        compact_card(ui, |ui| {
+            for (&id, run) in &self.studio.current {
+                ui.push_id(id, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let destination = run
+                            .targets
+                            .keys()
+                            .map(|&t| output_name(t))
+                            .collect::<Vec<_>>()
+                            .join(" + ");
+                        ui.colored_label(GREEN, format!("{destination} · {}", run.title));
+                        if ui
+                            .add_enabled(
+                                self.pending.is_none() && self.studio.pending.is_none(),
+                                Button::new(tr("Stop")),
+                            )
+                            .clicked()
+                        {
+                            stop = Some(id);
+                        }
+                    });
+                });
+            }
+        });
         if let Some(id) = stop {
             self.stop_scene(id, None);
         }
     }
+
     pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: Program) {
+        if self.hardware.lighting_disabled {
+            caption(
+                ui,
+                tr(
+                    "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
+                ),
+            );
+            return;
+        }
         let targets: Vec<_> = self
             .scene_outputs()
             .into_iter()
-            .filter(|&t| self.can_play_target(t) && self.scene_supported(&program, t))
+            .filter(|&t| {
+                self.can_play_target(t)
+                    && self.scene_route(t).is_some()
+                    && self.scene_supported(&program, t)
+            })
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-        caption(
-            ui,
-            tr("Play live until stopped or the active slot changes. Stored lighting stays intact."),
-        );
-        ui.horizontal_wrapped(|ui| {
-            for &target in &targets {
-                let label = match target {
-                    Output::Mouse => tr("Play on mouse").to_owned(),
-                    Output::Dock => tr("Play on dock").to_owned(),
-                    Output::Product(_) => trf!("Play on {0}", output_name(target)),
-                };
-                if ui
-                    .add_enabled(self.scene_ready(), Button::new(label))
-                    .clicked()
-                {
-                    self.start_scene(
-                        name.into(),
-                        BTreeMap::from([(target, program.clone())]),
-                        false,
+        // Live targets remain stoppable even if the new draft is incompatible.
+        let displayed: BTreeSet<_> = targets
+            .iter()
+            .copied()
+            .chain(
+                self.studio
+                    .current
+                    .values()
+                    .flat_map(|run| run.targets.keys().copied()),
+            )
+            .collect();
+        let mut launch = None;
+        let mut stop = None;
+        let ready = self.scene_ready();
+        compact_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, tr("Devices"));
+                if targets.len() > 1 && primary(ui, tr("Play in sync"), ready) {
+                    launch = Some(targets.clone());
+                }
+            });
+            if displayed.is_empty() {
+                caption(ui, tr("No compatible lighting zones"));
+                return;
+            }
+            caption(
+                ui,
+                tr(
+                    "Play live until stopped or the active slot changes. Stored lighting stays intact.",
+                ),
+            );
+            let width = ui.available_width().max(1.);
+            let gap = 8.;
+            let (columns, tile_width) = room_tile_grid(width, gap);
+            let displayed: Vec<_> = displayed.into_iter().collect();
+            let action_height = room_action_height(ui.spacing().interact_size.y);
+            for row in displayed.chunks(columns) {
+                let (bounds, _) =
+                    ui.allocate_exact_size(vec2(width, 68. + action_height + 10.), Sense::hover());
+                for (column, &target) in row.iter().enumerate() {
+                    let tile = Rect::from_min_size(
+                        bounds.min + vec2(column as f32 * (tile_width + gap), 0.),
+                        vec2(tile_width, bounds.height()),
                     );
+                    ui.painter().rect_filled(tile, 5, TILE);
+                    let mut tile_ui = child(ui, tile, ("room-device", target));
+                    let running = self.studio.running(target).map(|(id, _)| id);
+                    let photo_size = (tile.width() * 0.24).clamp(1., 48.);
+                    let photo =
+                        Rect::from_min_size(tile.min + vec2(8., 10.), Vec2::splat(photo_size));
+                    output_photo_at(&tile_ui, &mut self.photos, &self.artwork, target, photo);
+                    let left = (photo.right() + 8.).min(tile.right());
+                    let right = (tile.right() - 8.).max(left);
+                    let title = Rect::from_min_max(
+                        pos2(left, tile.top() + 5.),
+                        pos2(right, tile.top() + 39.),
+                    );
+                    if title.width() > 2. {
+                        fit_label(&tile_ui, title, Align::Min, output_name(target), 14., INK);
+                        tile_ui
+                            .interact(title, tile_ui.id().with("name"), Sense::hover())
+                            .on_hover_text(output_name(target));
+                    }
+                    if running.is_some() {
+                        let status = Rect::from_min_max(
+                            pos2(left, tile.top() + 39.),
+                            pos2(right, tile.top() + 60.),
+                        );
+                        if status.width() > 2. {
+                            fit_label(&tile_ui, status, Align::Min, tr("Running"), 12., GREEN);
+                        }
+                    }
+                    let action = Rect::from_min_max(
+                        pos2(
+                            (tile.left() + 8.).min(tile.right()),
+                            tile.bottom() - 10. - action_height,
+                        ),
+                        pos2(
+                            (tile.right() - 8.).max((tile.left() + 8.).min(tile.right())),
+                            tile.bottom() - 10.,
+                        ),
+                    );
+                    let compatible = targets.contains(&target);
+                    let stop_ready = self.pending.is_none() && self.studio.pending.is_none();
+                    // Replacing a live effect already has a token-checked
+                    // worker path. Do not force a stop/restore cycle first.
+                    let split = running.is_some() && compatible && action.width() >= 112.;
+                    let (play_bounds, stop_bounds) = if split {
+                        (
+                            Rect::from_min_max(
+                                action.min,
+                                pos2(action.center().x - 3., action.bottom()),
+                            ),
+                            Rect::from_min_max(
+                                pos2(action.center().x + 3., action.top()),
+                                action.max,
+                            ),
+                        )
+                    } else {
+                        (action, action)
+                    };
+                    if compatible && (running.is_none() || split) {
+                        let mut play = child(&mut tile_ui, play_bounds, "play");
+                        if !ready {
+                            play.disable();
+                        }
+                        if play
+                            .put(
+                                play_bounds,
+                                Button::new(tr("Play")).min_size(play_bounds.size()),
+                            )
+                            .clicked()
+                        {
+                            launch = Some(vec![target]);
+                        }
+                    }
+                    if let Some(id) = running {
+                        let mut stop_ui = child(&mut tile_ui, stop_bounds, "stop");
+                        if !stop_ready {
+                            stop_ui.disable();
+                        }
+                        if stop_ui
+                            .put(
+                                stop_bounds,
+                                Button::new(tr("Stop")).min_size(stop_bounds.size()),
+                            )
+                            .clicked()
+                        {
+                            stop = Some((id, target));
+                        }
+                    }
                 }
             }
-            if targets.len() > 1 && primary(ui, tr("Play in sync"), self.scene_ready()) {
-                self.start_scene(
-                    name.into(),
-                    targets.iter().map(|t| (*t, program.clone())).collect(),
-                    false,
-                );
-            }
         });
+        if let Some((id, target)) = stop {
+            self.stop_scene(id, Some(target));
+        } else if let Some(targets) = launch {
+            self.start_scene(
+                name.into(),
+                targets.into_iter().map(|t| (t, program.clone())).collect(),
+                false,
+            );
+        }
     }
+}
+
+// Leave room for the active UI theme's minimum button height, rather than
+// clipping a full-size widget inside a 24-point action row.
+fn room_action_height(interact: f32) -> f32 {
+    interact.max(32.) + 4.
+}
+
+// Row geometry is independent of label lengths and device count.
+fn room_tile_grid(width: f32, gap: f32) -> (usize, f32) {
+    let columns = (((width + gap) / (250. + gap)).floor() as usize).clamp(1, 4);
+    let tile_width = ((width - (columns - 1) as f32 * gap) / columns as f32).max(1.);
+    (columns, tile_width)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gamer_room_action_row_respects_theme_height() {
+        for minimum in [18., 24., 32., 44., 56.] {
+            let height = room_action_height(minimum);
+            assert!(height >= minimum + 4.);
+            let tile_height = 68. + height + 10.;
+            assert_eq!(tile_height - 10. - height, 68.);
+        }
+    }
+
+    #[test]
+    fn gamer_room_tiles_fit_every_row() {
+        for width in [120., 250., 510., 800., 1160., 1880.] {
+            let (columns, tile) = room_tile_grid(width, 8.);
+            assert!((1..=4).contains(&columns));
+            assert!(tile * columns as f32 + 8. * (columns - 1) as f32 <= width + 0.01);
+        }
+    }
+
+    #[test]
+    fn gamer_room_running_device_can_replace_or_stop_without_a_write() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        app.hardware.connected.push(pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"test", 1));
+        app.studio
+            .panels
+            .insert(pid, Ok(Panel::static_sample(pid, 5)));
+        let program = Program::Preset(Light {
+            effect: 1,
+            ..Default::default()
+        });
+        app.studio.started(
+            17,
+            Run {
+                title: "Existing".into(),
+                targets: BTreeMap::from([(target, program.clone())]),
+                routes: BTreeMap::from([(target, (pid, app.hardware.arrivals[&pid]))]),
+                game: false,
+                start: Instant::now(),
+            },
+        );
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(700.);
+            app.scene_play_controls(ui, "New", program.clone());
+        });
+        for label in ["Play", "Stop"] {
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == tr(label)
+                    && s.clip_rect.expand(0.5).contains_rect(t.visual_bounding_rect()))));
+        }
+        assert!(app.pending.is_none());
+        assert_eq!(app.studio.running(target).unwrap().0, 17);
+    }
+
     #[test]
     fn kraken_lighting_retry_is_scoped_to_the_hub() {
         let ctx = Context::default();

@@ -349,7 +349,7 @@ fn editor_layout(ui: &mut Ui, d: &mut Destination, key: Chord, card: bool) -> bo
 // Software-only preferences, scoped to the selected local profile.
 pub(super) const FLY_STEP: &str = "on-the-fly-dpi-step";
 pub(super) const FLY_ENABLED: &str = "on-the-fly-enabled";
-pub(super) const WHEEL_SCOPE: &str = if cfg!(target_os = "macos") {
+pub(in crate::ui) const WHEEL_SCOPE: &str = if cfg!(target_os = "macos") {
     "While held, any mouse wheel can adjust this mouse’s DPI. Continuous and horizontal scrolling pass through."
 } else {
     "Hold the shortcut and scroll the selected mouse. With other mouse sources, normal scrolling also works."

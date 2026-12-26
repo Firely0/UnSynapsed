@@ -1,13 +1,15 @@
 //! Both generations of Mouse Dock share a connection card. Show observed
 //! slots separately from verified routes. Only the latter can open an editor.
 use super::*;
+use crate::i18n::uppercase;
 
 fn link(ui: &mut Ui, name: &str) -> bool {
     ui.add(
-        Label::new(RichText::new(name).underline())
+        Label::new(RichText::new(name).strong().underline())
             .sense(Sense::click())
             .wrap(),
     )
+    .on_hover_text(tr("Open Device Settings"))
     .clicked()
 }
 
@@ -95,49 +97,37 @@ impl App {
         Ok(children)
     }
 
-    fn receiver_rows(
-        &self,
-        ui: &mut Ui,
-        children: &Result<Vec<(u16, Child)>, &'static str>,
-        mut active: impl FnMut(&mut Ui, u16, &str),
-    ) {
-        match children {
+    pub(in crate::ui) fn receiver_summary(&mut self, ui: &mut Ui, receiver: u16) {
+        if !self.hardware.connected.contains(&receiver) {
+            return;
+        }
+        match self.receiver_children(receiver) {
             Err(message) => {
-                ui.label(*message);
+                ui.label(message);
             }
             Ok(children) => {
-                for &(pid, status) in children {
+                for (pid, status) in children {
                     let name = format!("Razer {}", radio_name(pid));
-                    if status != Child::Routed {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(&name);
-                            caption(
-                                ui,
-                                if status == Child::Asleep {
-                                    tr("Asleep")
-                                } else {
-                                    tr("Awake")
-                                },
-                            );
-                        });
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        paired_device_thumbnail(ui, &mut self.photos, &self.artwork, pid);
+                        ui.label(&name);
+                        caption(
+                            ui,
+                            match status {
+                                Child::Routed => tr("Connected"),
+                                Child::Asleep => tr("Asleep"),
+                                _ => tr("Awake"),
+                            },
+                        );
+                    });
                     match status {
                         Child::Asleep => caption(ui, tr("Wake the paired device and refresh.")),
                         Child::Conflict(other) => conflict(ui, other),
                         Child::Unavailable => caption(ui, tr("Check the receiver again.")),
-                        Child::Routed => active(ui, pid, &name),
+                        Child::Routed => {}
                     }
                 }
             }
-        }
-    }
-
-    pub(in crate::ui) fn receiver_summary(&self, ui: &mut Ui, receiver: u16) {
-        if self.hardware.connected.contains(&receiver) {
-            self.receiver_rows(ui, &self.receiver_children(receiver), |ui, _, name| {
-                ui.label(name);
-                caption(ui, tr("Awake"));
-            });
         }
     }
 
@@ -147,9 +137,10 @@ impl App {
 
     pub(in crate::ui) fn dock_wireless_card(&mut self, ui: &mut Ui, receiver: u16) {
         let width = ui.available_width();
-        let (photo, _) = ui.allocate_exact_size(vec2(width, 275.), Sense::hover());
+        // Leave more of the viewport for the controls, even at high UI scale.
+        let (photo, _) = ui.allocate_exact_size(vec2(width, 180.), Sense::hover());
         let center = photo.center();
-        for y in 1..12 {
+        for y in 1..8 {
             for x in 1..(width / 22.) as usize {
                 let dot = photo.min + vec2(x as f32 * 22., y as f32 * 22.);
                 let opacity = (1. - ((dot.x - center.x) / (width / 2.).max(1.)).powi(2)).max(0.);
@@ -160,86 +151,186 @@ impl App {
                 );
             }
         }
-        let bounds = Rect::from_center_size(center, vec2(190., 220.));
+        let bounds = Rect::from_center_size(center, vec2(140., 160.));
         if !self.photos.draw(ui, receiver, bounds) {
             self.artwork.draw(ui, "dock", bounds);
         }
+
         let connected = self.hardware.connected.contains(&receiver);
         let devices = self.receiver_children(receiver);
-        let enabled = self.pending.is_none() && !self.pair.busy();
-        let card_width = width.min(620.);
+        let refreshing = self.scan.is_some();
+        let enabled = self.pending.is_none() && !self.pair.busy() && !refreshing;
+        let card_width = width.min(780.);
+        let mut refresh = false;
         let mut inspect = false;
         let mut utility = false;
         let mut settings = false;
         let mut open = None;
+
         ui.vertical_centered(|ui| {
             ui.allocate_ui_with_layout(vec2(card_width, 0.), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(card_width);
-                card(ui, |ui| {
-                    let at = ui.max_rect().right_top() + vec2(-2., 0.);
-                    help(ui, at, tr("Check the receiver for paired devices, including sleeping ones. Unpairing requires confirmation."));
-                    heading(ui, "HyperPolling Wireless");
-                    let mut details = |ui: &mut Ui| {
-                        self.receiver_rows(ui, &devices, |ui, pid, name| {
-                            let product = crate::catalog::PRODUCTS.get(&pid).filter(|p| p.variant != "Shared");
-                            // A dedicated editor can be on a different USB route.
-                            let dedicated = Screen::dedicated(pid).is_some();
-                            let active = self.online
-                                && ((self.pid == pid && self.hardware.radios.get(&pid) == Some(&receiver))
-                                    || crate::routes::paired_route(receiver, pid)
-                                        .is_some_and(|r| self.pid == r.id));
-                            if let Some(p) = product.filter(|_| !dedicated || active) {
-                                ui.push_id(pid, |ui| {
-                                    if link(ui, name) {
-                                        open = Some((p, false));
-                                    }
-                                    if (dedicated || p.polling_tab().is_some()) && link(ui, tr("Configure Polling Rate")) {
-                                        open = Some((p, true));
-                                    }
+                compact_card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
+                        self.artwork.symbol(ui, "pair", icon.center(), 26.);
+                        ui.label(RichText::new(uppercase("HyperPolling Wireless")).size(15.).color(GREEN));
+                        let status = if refreshing {
+                            tr("Checking the receiver…")
+                        } else if self.hardware.inventory_failed() {
+                            tr("Unavailable")
+                        } else if connected {
+                            tr("USB connected")
+                        } else {
+                            tr("Receiver offline")
+                        };
+                        header_status(ui, status, connected && !refreshing);
+                    });
+                    ui.add_space(8.);
+                    overline(ui, tr("PAIRED DEVICES"));
+                    match &devices {
+                        Err(message) => {
+                            Frame::new()
+                                .fill(ui.visuals().faint_bg_color)
+                                .corner_radius(5)
+                                .inner_margin(12)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(if self.hardware.inventory_failed() {
+                                        tr("Could not read paired devices. Check the receiver again.")
+                                    } else if !connected {
+                                        tr("Connect the USB receiver directly.")
+                                    } else {
+                                        *message
+                                    });
                                 });
-                            } else {
-                                ui.label(name);
+                        }
+                        Ok(children) => {
+                            for &(pid, status) in children {
+                                let name = format!("Razer {}", radio_name(pid));
+                                let product = crate::catalog::PRODUCTS.get(&pid).filter(|p| p.variant != "Shared");
+                                let dedicated = Screen::dedicated(pid).is_some();
+                                let active = self.online
+                                    && ((self.pid == pid && self.hardware.radios.get(&pid) == Some(&receiver))
+                                        || crate::routes::paired_route(receiver, pid)
+                                            .is_some_and(|r| self.pid == r.id));
+                                // A reported slot alone does not authorize editor access.
+                                let editor = product.filter(|_| status == Child::Routed && (!dedicated || active));
+                                let polling = editor.filter(|p| dedicated || p.polling_tab().is_some());
+                                let charge = if status != Child::Routed {
+                                    None
+                                } else if self.hardware.radios.get(&pid) == Some(&receiver) {
+                                    self.hardware.catalog_charge(pid)
+                                } else {
+                                    crate::routes::paired_route(receiver, pid)
+                                        .filter(|r| self.hardware.paired_routes.contains(&r.id))
+                                        .and_then(|r| self.hardware.route_charge(r.id))
+                                };
+
+                                ui.push_id(pid, |ui| {
+                                    Frame::new()
+                                        .fill(ui.visuals().faint_bg_color)
+                                        .corner_radius(5)
+                                        .inner_margin(12)
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let mut open_device = false;
+                                            let mut open_polling = false;
+                                            let mut identity = |ui: &mut Ui| {
+                                                paired_device_thumbnail(ui, &mut self.photos, &self.artwork, pid);
+                                                if editor.is_some() {
+                                                    open_device |= link(ui, &name);
+                                                } else {
+                                                    ui.label(RichText::new(&name).strong());
+                                                }
+                                                let label = match status {
+                                                    Child::Routed => tr("Connected"),
+                                                    Child::Asleep => tr("Asleep"),
+                                                    Child::Conflict(_) | Child::Unavailable => tr("Unavailable"),
+                                                };
+                                                header_status(ui, label, status == Child::Routed);
+                                                if let Some((level, charging)) = charge {
+                                                    // Reserve exactly the shared gauge's label + icon width.
+                                                    let width = text_width(ui, &format!("{level}%"), 14.) + 26.;
+                                                    let (bounds, response) = ui.allocate_exact_size(vec2(width, 26.), Sense::hover());
+                                                    Self::draw_charge(ui, bounds.right_center() - vec2(7., 0.), Some((level, charging)));
+                                                    response.on_hover_text(if charging { tr("charging") } else { tr("Battery level") });
+                                                }
+                                            };
+                                            let mut actions = |ui: &mut Ui| {
+                                                // Right-to-left layout: Unpair is always the rightmost action.
+                                                inspect |= ui.add_enabled(enabled, Button::new(tr("Unpair…")))
+                                                    .on_hover_text(tr("Review paired devices before removing a pairing"))
+                                                    .clicked();
+                                                if polling.is_some() {
+                                                    open_polling |= command(ui, tr("Configure Polling Rate")).clicked();
+                                                }
+                                            };
+                                            let action_width = text_width(ui, tr("Unpair…"), 14.) + 32.
+                                                + if polling.is_some() {
+                                                    text_width(ui, tr("Configure Polling Rate"), 14.) + 40.
+                                                } else { 0. };
+                                            let row_width = ui.available_width();
+                                            if status == Child::Routed && row_width >= action_width + 300. {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width((row_width - action_width - ui.spacing().item_spacing.x).max(1.));
+                                                        ui.horizontal_wrapped(&mut identity);
+                                                    });
+                                                    ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), &mut actions);
+                                                });
+                                            } else {
+                                                ui.horizontal_wrapped(&mut identity);
+                                                if status == Child::Routed {
+                                                    ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), &mut actions);
+                                                }
+                                            }
+                                            if open_device {
+                                                open = editor.map(|p| (p, false));
+                                            } else if open_polling {
+                                                open = polling.map(|p| (p, true));
+                                            }
+                                            match status {
+                                                Child::Routed => {}
+                                                Child::Asleep => caption(ui, tr("Wake the paired device and refresh.")),
+                                                Child::Conflict(other) => conflict(ui, other),
+                                                Child::Unavailable => caption(ui, tr("Check the receiver again.")),
+                                            }
+                                        });
+                                });
+                                ui.add_space(4.);
                             }
+                        }
+                    }
+
+                    ui.add_space(6.);
+                    ui.separator();
+                    ui.add_space(6.);
+                    // Receiver-wide actions appear once, even on multi-device docks.
+                    ui.horizontal_wrapped(|ui| {
+                        utility = primary(ui, tr("Open Pairing Utility"), enabled);
+                        ui.add_enabled_ui(enabled, |ui| {
+                            refresh |= command(ui, tr("Check connection"))
+                                .on_hover_text(tr("Check the receiver for paired devices, including sleeping ones. Unpairing requires confirmation."))
+                                .clicked();
                         });
                         if receiver == DOCK {
-                            settings = link(ui, tr("Connection settings"));
+                            settings = command(ui, tr("Connection settings")).clicked();
                         }
-                    };
-                    let mut actions = |ui: &mut Ui| {
-                        ui.add_enabled_ui(enabled, |ui| {
-                            inspect |= link(ui, tr("Check connection"));
-                            utility = link(ui, tr("Open Pairing Utility"));
-                            if devices.as_ref().is_ok_and(|rows| rows.iter().any(|(_, status)| *status == Child::Routed)) {
-                                inspect |= command(ui, tr("Unpair…")).on_hover_text(tr("Review paired devices before removing a pairing")).clicked();
-                            }
-                        });
-                    };
-                    ui.horizontal_top(|ui| {
-                        if ui.available_width() >= 320. {
-                            let (icon, _) = ui.allocate_exact_size(Vec2::splat(42.), Sense::hover());
-                            self.artwork.symbol(ui, "pair", icon.center(), 40.);
-                        }
-                        let available = ui.available_width();
-                        if available >= 410. {
-                            ui.vertical(|ui| {
-                                ui.set_width(available - 180.);
-                                details(ui);
-                            });
-                            ui.vertical(&mut actions);
-                        } else {
-                            ui.vertical(|ui| {
-                                details(ui);
-                                ui.add_space(6.);
-                                actions(ui);
-                            });
+                        if refreshing || (self.pair.checking && self.pair.receiver == receiver) {
+                            ui.spinner();
                         }
                     });
                 });
             });
         });
+
         if inspect || utility {
             self.pair.receiver_for(receiver);
-            if inspect {
+            // Opening the utility is an explicit user action: prefill its
+            // review with a fresh read instead of requiring another click.
+            // The worker still owns inspection and all pairing/write guards.
+            if inspect || connected {
                 self.discover();
                 if connected {
                     self.pair.checking = true;
@@ -250,6 +341,10 @@ impl App {
                     }
                 }
             }
+        } else if refresh {
+            // Discovery already reads receiver slots and battery information.
+            // Keep connection refresh in place; only pairing review opens a dialog.
+            self.discover();
         } else if settings {
             self.go(Screen::General);
         } else if let Some((p, performance)) = open {
@@ -278,6 +373,101 @@ mod tests {
             arrivals: [(id, Unit::new(id, b"receiver", 1))].into(),
             receiver_slots: [(id, slots)].into(),
             ..Default::default()
+        }
+    }
+
+    // Draw the dashboard's model-keyed image first, then check that the
+    // paired-device UI actually paints that same texture (not a family icon).
+    fn model_texture(app: &mut App, ctx: &Context, pid: u16) -> eframe::egui::TextureId {
+        let model = crate::catalog::PRODUCTS[&pid].model;
+        let frame = crate::ui::offscreen_frame(ctx, RawInput::default(), |ui| {
+            let (bounds, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+            assert!(
+                app.photos.draw(ui, model, bounds),
+                "{pid:04X} -> {model:04X}"
+            );
+        });
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh.texture_id),
+                _ => None,
+            })
+            .expect("bundled model photo was painted")
+    }
+
+    #[test]
+    fn paired_device_photos_use_catalog_models_for_every_supported_radio() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for &(pid, _) in MICE.iter().chain(KEYBOARDS) {
+            let expected = model_texture(&mut app, &ctx, pid);
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                paired_device_thumbnail(ui, &mut app.photos, &app.artwork, pid);
+            });
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Mesh(mesh) if mesh.texture_id == expected)),
+                "paired radio {pid:04X} fell back instead of painting its model photo"
+            );
+        }
+    }
+
+    #[test]
+    fn paired_device_photos_remain_visible_on_shared_receivers_when_asleep() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        Language::English.activate();
+        configure_fonts(&ctx);
+        let pid = 0xcd; // Basilisk V3 Pro 35K: radio CD, product art CC.
+        let expected = model_texture(&mut app, &ctx, pid);
+        for (receiver_id, count) in [
+            (DOCK_PRO, 1),
+            (DOCK, 2),
+            (crate::pairing::HYPERPOLLING, 1),
+            (0xcf, 2),
+        ] {
+            for awake in [true, false] {
+                let mut data = [count, u8::from(awake), 0, pid as u8, 0, 0, 0];
+                if count == 2 {
+                    data[5..7].fill(255); // Empty second slot.
+                }
+                let mut scan = receiver(receiver_id, data);
+                if awake {
+                    scan.radios.insert(pid, receiver_id);
+                }
+                app.hardware.refresh(Ok(scan), false);
+                assert_eq!(
+                    app.receiver_children(receiver_id),
+                    Ok(vec![(
+                        pid,
+                        if awake { Child::Routed } else { Child::Asleep }
+                    )])
+                );
+                for summary in [false, true] {
+                    let frame = crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(510., 800.))),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            if summary {
+                                app.receiver_summary(ui, receiver_id);
+                            } else {
+                                app.dock_wireless_card(ui, receiver_id);
+                            }
+                        },
+                    );
+                    assert!(
+                        frame.shapes.iter().any(|s| matches!(&s.shape,
+                            Shape::Mesh(mesh) if mesh.texture_id == expected)),
+                        "receiver {receiver_id:04X}, awake={awake}, summary={summary}"
+                    );
+                    assert!(!app.pair.open && app.pending.is_none() && app.scan.is_none());
+                }
+            }
         }
     }
 
@@ -437,6 +627,64 @@ mod tests {
             assert!(!app.pair.open && app.pending.is_none() && app.scan.is_none());
         }
         Language::English.activate();
+    }
+
+    #[test]
+    fn dock_card_uses_verified_charge_and_one_receiver_refresh() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        Language::English.activate();
+        configure_fonts(&ctx);
+        let pid = 0xa8;
+        let mut scan = receiver(DOCK_PRO, [1, 1, 0, 0xa8, 0, 0, 0]);
+        scan.radios.insert(pid, DOCK_PRO);
+        scan.battery.insert(pid, (73, false));
+        app.hardware.refresh(Ok(scan), false);
+        for (awake, expected) in [(true, tr("Connected")), (false, tr("Asleep"))] {
+            if !awake {
+                let mut asleep = receiver(DOCK_PRO, [1, 0, 0, 0xa8, 0, 0, 0]);
+                // Even a stale battery sample must not be attributed to an asleep slot.
+                asleep.battery.insert(pid, (73, false));
+                app.hardware.refresh(Ok(asleep), false);
+            }
+            for width in [510., 980.] {
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+                        ..Default::default()
+                    },
+                    |ui| app.dock_wireless_card(ui, DOCK_PRO),
+                );
+                let count = |name: &str| {
+                    frame
+                        .shapes
+                        .iter()
+                        .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name))
+                        .count()
+                };
+                assert!(count(expected) > 0);
+                assert_eq!(count(tr("Check connection")), 1);
+                assert_eq!(count(tr("Open Pairing Utility")), 1);
+                assert_eq!(count("73%") > 0, awake);
+                assert_eq!(count(tr("Unpair…")) > 0, awake);
+                let position = |label: &str| {
+                    frame.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => Some(t.pos.x),
+                        _ => None,
+                    })
+                };
+                if awake && width >= 980. {
+                    if let (Some(polling), Some(unpair)) = (
+                        position(tr("Configure Polling Rate")),
+                        position(tr("Unpair…")),
+                    ) {
+                        assert!(unpair > polling);
+                    }
+                }
+                assert!(!app.pair.open && app.pending.is_none() && app.scan.is_none());
+            }
+        }
     }
 
     #[test]

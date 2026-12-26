@@ -35,12 +35,28 @@ pub(super) fn workspace_rect(bounds: Rect) -> Rect {
 }
 
 pub(super) fn scroll_page(ui: &mut Ui, id: impl AsIdSalt, contents: impl FnOnce(&mut Ui)) {
+    scroll_page_mode(ui, id, false, contents);
+}
+
+// Gamer Room is a workspace, not a fixed-width settings form.
+pub(super) fn scroll_page_mode(
+    ui: &mut Ui,
+    id: impl AsIdSalt,
+    wide: bool,
+    contents: impl FnOnce(&mut Ui),
+) {
     // Keep the scrollbar and scroll input at window size, even in the gutters.
     ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let bounds = workspace_rect(ui.max_rect());
+            let bounds = if wide {
+                let bounds = ui.max_rect();
+                let margin = (bounds.width() - 1880.).max(0.) * 0.5;
+                bounds.shrink2(vec2(margin, 0.))
+            } else {
+                workspace_rect(ui.max_rect())
+            };
             ui.scope_builder(UiBuilder::new().max_rect(bounds), contents);
             super::focus::reveal(ui);
         });
@@ -185,22 +201,236 @@ pub(super) fn input_line(
 }
 
 pub(super) fn card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
+    card_with_margin(ui, 24, 12., inside);
+}
+
+pub(super) fn compact_card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
+    card_with_margin(ui, 16, 8., inside);
+}
+
+fn card_with_margin(ui: &mut Ui, margin: i8, gap: f32, inside: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
         .corner_radius(5)
-        .inner_margin(24)
+        .inner_margin(Margin::same(margin))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             inside(ui);
         });
-    ui.add_space(12.);
+    ui.add_space(gap);
 }
+/// A main device card whose heading is also its disclosure control.
+pub(super) fn expandable_card(
+    ui: &mut Ui,
+    title: &str,
+    state_key: &str,
+    inside: impl FnOnce(&mut Ui),
+) {
+    card(ui, |ui| {
+        let id = ui.make_persistent_id(state_key);
+        let mut state =
+            collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click());
+        if response.clicked() {
+            state.set_open(!state.is_open());
+        }
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), state.is_open(), title)
+        });
+        let visuals = ui.style().interact(&response);
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect, 4, visuals.bg_fill);
+        }
+        let galley = input_line(ui, &uppercase(title), 15., rect.width() - 30., GREEN);
+        ui.painter().galley(
+            pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
+            galley,
+            GREEN,
+        );
+        let center = pos2(rect.right() - 12., rect.center().y);
+        let dy = if state.is_open() { -3. } else { 3. };
+        ui.painter().line(
+            vec![
+                center + vec2(-4., -dy),
+                center + vec2(0., dy),
+                center + vec2(4., -dy),
+            ],
+            Stroke::new(1.5, visuals.fg_stroke.color),
+        );
+        response.on_hover_cursor(CursorIcon::PointingHand);
+        if state.is_open() {
+            ui.add_space(6.);
+            inside(ui);
+        }
+        state.store(ui.ctx());
+    });
+}
+
+/// A compact, full-width disclosure card for nested lighting controls.
+/// Keep the body unmounted while closed, just like a collapsing header.
+pub(super) fn expandable_subcard<R>(
+    ui: &mut Ui,
+    title: &str,
+    forced_open: Option<bool>,
+    inside: impl FnOnce(&mut Ui) -> R,
+) {
+    expandable_subcard_with_divider(ui, title, forced_open, true, inside);
+}
+
+/// Use the existing control-editor separator when the body already draws one.
+pub(super) fn expandable_subcard_with_divider<R>(
+    ui: &mut Ui,
+    title: &str,
+    forced_open: Option<bool>,
+    divider: bool,
+    inside: impl FnOnce(&mut Ui) -> R,
+) {
+    let id = ui.make_persistent_id(title);
+    let mut state = collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    if let Some(open) = forced_open {
+        state.set_open(open);
+    }
+    let depth_id = Id::new("expandable-subcard-depth");
+    let depth = ui
+        .ctx()
+        .data(|data| data.get_temp::<u8>(depth_id))
+        .unwrap_or(0);
+    let base = ui.visuals().faint_bg_color;
+    let shift = depth.min(3) * 8;
+    let channel = |value: u8| {
+        if ui.visuals().dark_mode {
+            value.saturating_add(shift)
+        } else {
+            value.saturating_sub(shift)
+        }
+    };
+    let fill = Color32::from_rgb(channel(base.r()), channel(base.g()), channel(base.b()));
+    Frame::new()
+        .fill(fill)
+        .corner_radius(5)
+        .inner_margin(if state.is_open() { 10 } else { 6 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(
+                    ui.available_width(),
+                    if state.is_open() { 28. } else { 24. },
+                ),
+                Sense::click(),
+            );
+            if response.clicked() && forced_open.is_none() {
+                state.set_open(!state.is_open());
+            }
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), state.is_open(), title)
+            });
+            let visuals = ui.style().interact(&response);
+            if response.hovered() || response.has_focus() {
+                ui.painter().rect_filled(rect, 4, visuals.bg_fill);
+            }
+            let ink = visuals.fg_stroke.color;
+            let galley = input_line(ui, title, 14., rect.width() - 34., ink);
+            ui.painter().galley(
+                pos2(rect.left() + 4., rect.center().y - galley.size().y * 0.5),
+                galley,
+                ink,
+            );
+            let center = pos2(rect.right() - 12., rect.center().y);
+            let dy = if state.is_open() { -3. } else { 3. };
+            ui.painter().line(
+                vec![
+                    center + vec2(-4., -dy),
+                    center + vec2(0., dy),
+                    center + vec2(4., -dy),
+                ],
+                Stroke::new(1.5, ink),
+            );
+            response.on_hover_cursor(CursorIcon::PointingHand);
+            if state.is_open() {
+                if divider {
+                    ui.separator();
+                }
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(depth_id, depth.saturating_add(1)));
+                inside(ui);
+                ui.ctx().data_mut(|data| data.insert_temp(depth_id, depth));
+            }
+        });
+    state.store(ui.ctx());
+}
+
 pub(super) fn heading(ui: &mut Ui, t: &str) {
     let title = match t.strip_prefix(crate::APP_NAME) {
         Some(rest) => format!("{}{}", crate::APP_NAME, uppercase(rest)),
         None => uppercase(t),
     };
     draw_heading(ui, title);
+}
+/// Compact status text beside a card title, wrapping on narrow layouts.
+pub(super) fn header_status(ui: &mut Ui, label: &str, live: bool) -> Response {
+    let color = if live { GREEN } else { SOFT };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.), color);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 12., 26.), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 4, ui.visuals().faint_bg_color);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2., galley, color);
+    response
+}
+pub(super) fn heading_with_status(ui: &mut Ui, title: &str, status: &str) {
+    polling_heading(ui, title, Some(status), None);
+}
+/// Keep the live readout beside the title without consuming the card height.
+pub(super) fn heading_with_live_status(
+    ui: &mut Ui,
+    title: &str,
+    saved: Option<&str>,
+    live: &str,
+    detail: &str,
+) {
+    polling_heading(ui, title, saved, Some((live, detail)));
+}
+fn polling_heading(ui: &mut Ui, title: &str, saved: Option<&str>, live: Option<(&str, &str)>) {
+    let title = uppercase(title);
+    let measure = |label: &str, size, color| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(size), color)
+            .size()
+            .x
+    };
+    let title_width = measure(&title, 15., GREEN);
+    let saved_width = saved.map_or(0., |s| measure(s, 12., SOFT) + 12.);
+    let live_width = live.map_or(0., |(s, _)| measure(s, 12., GREEN) + 12.);
+    let spacing = ui.spacing().item_spacing.x;
+    let width = ui.available_width();
+    let fits = title_width + saved_width + live_width + 3. * spacing <= width;
+    if fits {
+        ui.allocate_ui_with_layout(
+            vec2(width, 26.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(title.as_str()).size(15.).color(GREEN));
+                if let Some((live, detail)) = live {
+                    header_status(ui, live, true).on_hover_text(detail);
+                }
+                if let Some(saved) = saved {
+                    header_status(ui, saved, false);
+                }
+            },
+        );
+    } else {
+        ui.label(RichText::new(title).size(15.).color(GREEN));
+        if let Some(saved) = saved {
+            header_status(ui, saved, false);
+        }
+        if let Some((live, detail)) = live {
+            header_status(ui, live, true).on_hover_text(detail);
+        }
+    }
+    ui.add_space(6.);
 }
 pub(super) fn software_heading(ui: &mut Ui, title: &str) {
     ui.horizontal_wrapped(|ui| {
@@ -663,6 +893,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn polling_status_headers_do_not_fill_vertical_space() {
+        let ctx = Context::default();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(520.);
+            let start = ui.cursor().top();
+            heading_with_live_status(
+                ui,
+                "Polling Rate",
+                Some("Slot 1 saved rate 1000 Hz."),
+                "1000 Hz now",
+                "Live",
+            );
+            assert!(ui.cursor().top() - start < 90.);
+            let start = ui.cursor().top();
+            heading_with_status(ui, "Polling Rate", "Slot 1 saved rate 1000 Hz.");
+            assert!(ui.cursor().top() - start < 90.);
+        });
+    }
+
+    #[test]
     fn product_headings_use_catalog_casing_in_turkish() {
         let ctx = Context::default();
         Language::Turkish.activate();
@@ -759,6 +1009,27 @@ mod tests {
                     .is_none()
                 );
             });
+        }
+    }
+
+    #[test]
+    fn gamer_room_workspace_expands_without_changing_other_pages() {
+        let ctx = Context::default();
+        for (wide, expected) in [(false, 1280.), (true, 1880.)] {
+            let mut width = 0.;
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2400., 1000.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    scroll_page_mode(ui, ("room-width", wide), wide, |page| {
+                        width = page.max_rect().width();
+                    })
+                },
+            );
+            assert!((width - expected).abs() < 1.);
         }
     }
 

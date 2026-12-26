@@ -218,14 +218,18 @@ impl App {
             );
         let padding = Margin::symmetric(
             inset,
-            if compact_power || section == "OLED" || g.name == "Scroll Wheel" {
+            if g.hardware == Some("LED Indicator") {
+                16
+            } else if compact_power || section == "OLED" || g.name == "Scroll Wheel" {
                 24
             } else {
                 30
             },
         );
         let tip = match (section, g.name) {
+            (_, "LED Indicator") if g.hardware == Some("LED Indicator") => Some(""),
             ("Power", "Low Battery Warning Display") => Some(""),
+            ("Power", "Dim Lighting") => Some(tr("Dim lighting when idle")),
             ("Power", "Wireless Power Saving") => Some(tr(
                 "Set the idle timeout before the device enters sleep mode.",
             )),
@@ -242,7 +246,7 @@ impl App {
             ("Performance", "Sensitivity") if p.family == "Mouse" => Some(tr(
                 "Select a DPI stage. Hover over a row for axis settings where available.",
             )),
-            (_, "Polling Rate") if p.switching() => Some(tr(
+            (_, _) if g.hardware == Some("Polling Rate") && p.switching() => Some(tr(
                 "Choose a rate supported by this connection. Confirm before starting Smart Polling.",
             )),
             ("Performance", "Mouse Properties") => Some(tr("Open system mouse settings.")),
@@ -292,10 +296,8 @@ impl App {
                 Some(tr("This function applies to the entire OLED display."))
             }
             ("OLED", "OLED Language") => Some(tr("Read or change the display menu language.")),
-            ("OLED", "Time to Home Screen") => {
-                Some(tr("Choose the delay before the home screen appears."))
-            }
-            ("OLED", "Dim OLED Display") => Some(tr("Choose when the display dims.")),
+            ("OLED", "Time to Home Screen") => Some(tr("Show the home screen after (seconds)")),
+            ("OLED", "Dim OLED Display") => Some(tr("Dim the display after (minutes)")),
             ("OLED", "Screen Saver" | "Screen Timeout Options") => {
                 Some(tr("Choose what appears after the OLED display dims."))
             }
@@ -337,34 +339,64 @@ impl App {
                 }
             });
         if let Some(tip) = tip {
+            let polling_tip = (g.hardware == Some("Polling Rate") && p.switching()).then(|| {
+                format!("{tip}\n{}", tr("Use a separate polling rate for full-screen apps while UnSynapsed is running."))
+            });
             hardware::end_card_profiles(
                 ui,
                 card_id,
                 rendered.response.rect.right_top()
-                    + if tip.is_empty() {
+                    + if tip.is_empty() && g.hardware != Some("LED Indicator") {
                         vec2(-f32::from(inset) - 10., 33.)
                     } else {
                         vec2(-17., 17.)
                     },
-                tip,
+                polling_tip.as_deref().unwrap_or(tip),
             );
         }
         // Keep these tooltips separate from the existing profile menu.
         let corner_tip = match g.name {
-            name if name.eq_ignore_ascii_case("Gaming Mode") => Some(
-                "Prevent accidental shortcuts. Automatic mode activates for linked games or fullscreen applications; fullscreen detection can include non-game apps.",
-            ),
-            "On-the-fly Sensitivity" => Some("Hold a button and scroll to adjust DPI."),
-            "Snap Tap" => Some(
-                "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap.",
-            ),
+            name if name.eq_ignore_ascii_case("Gaming Mode") => {
+                let mut tip = tr("Prevent accidental shortcuts. Automatic mode activates for linked games or fullscreen applications; fullscreen detection can include non-game apps.").to_owned();
+                if cfg!(windows) && crate::catalog::gaming::hybrid::test_connection(p.pid) {
+                    tip.push('\n');
+                    tip.push_str(tr("Alt+Tab and Alt+F4 pass through unless selected for blocking. Uses the native Gaming Mode indicator; optional blocking affects all keyboards."));
+                }
+                Some(tip)
+            }
+            "Snap Tap" => Some(format!(
+                "{}\n{}",
+                tr(
+                    "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap."
+                ),
+                tr("Requires local playback and active Gaming Mode."),
+            )),
             _ => None,
         };
+        if g.name == "On-the-fly Sensitivity" {
+            let tip = format!(
+                "{}\n{}\n{}\n{}",
+                tr("Hold the assigned mouse button and scroll to adjust DPI."),
+                tr("Live adjustment only"),
+                tr(crate::ui::shortcuts::sensitivity::WHEEL_SCOPE),
+                trf!(
+                    "Select a mouse button in {0}, choose {2} under {1}, and save the assignment.",
+                    tr("Customize"),
+                    tr("Mouse Function"),
+                    tr("On-the-fly Sensitivity")
+                ),
+            );
+            help(
+                ui,
+                rendered.response.rect.right_top() + vec2(-17., 17.),
+                &tip,
+            );
+        }
         if let Some(tip) = corner_tip {
             help(
                 ui,
                 rendered.response.rect.right_top() + vec2(-17., 17.),
-                tr(tip),
+                &tip,
             );
         }
         ui.add_space((20. - ui.spacing().item_spacing.y).max(0.));

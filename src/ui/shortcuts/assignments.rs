@@ -561,14 +561,11 @@ impl App {
                 }
             }
             let enabled = sensitivity::fly_enabled(self, p.model);
-            caption(ui, tr("Hold the assigned mouse button and scroll to adjust DPI."));
             if enabled && self.fly_shared_source(sensor) {
                 caption(
                     ui,
                     tr("Wheel adjustment requires one mouse input source. Disconnect other pointers or use DPI up and down."),
                 );
-            } else {
-                caption(ui, tr(sensitivity::WHEEL_SCOPE));
             }
             ui.add_space(10.);
             ui.label(tr("DPI step"));
@@ -585,9 +582,32 @@ impl App {
                 );
                 self.update_library(next);
             }
-            caption(ui, trf!("{0}–{1} DPI · Live adjustment only", field.min, field.max));
-            ui.add_space(14.);
-            self.software_fly_live_row(ui, p, true);
+            ui.add_space(8.);
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let range = trf!("{0}–{1} DPI", field.min, field.max);
+                    let width = ui.available_width();
+                    let title = tr("Live sensitivity");
+                    let measure = |text: &str| ui.painter().layout_no_wrap(
+                        text.to_owned(), egui::FontId::proportional(14.), ui.visuals().text_color(),
+                    ).size().x;
+                    if measure(&title) + measure(&range) + 24. <= width {
+                        ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(title);
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                caption(ui, range);
+                            });
+                        });
+                    } else {
+                        ui.label(title);
+                        caption(ui, range);
+                    }
+                    self.software_fly_live_row(ui, p, true);
+                });
             ui.add_space(10.);
             ui.separator();
             ui.add_space(8.);
@@ -597,14 +617,16 @@ impl App {
             let has_shortcut = !links.is_empty();
             let mut assigned = false;
             for link in links {
+                let buttons = self.saved_shortcut_buttons(p, link.chord);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Shortcut"));
                     ui.label(RichText::new(link.chord.label()).color(GREEN));
+                    if !buttons.is_empty() {
+                        caption(ui, trf!("Saved buttons · {0}", buttons.join(", ")));
+                    }
                 });
-                let buttons = self.saved_shortcut_buttons(p, link.chord);
                 if !buttons.is_empty() {
                     assigned = true;
-                    caption(ui, trf!("Saved buttons · {0}", buttons.join(", ")));
                 }
                 if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
                     ui.colored_label(Color32::LIGHT_RED, notice(error));
@@ -614,7 +636,7 @@ impl App {
                 ui.add_space(8.);
                 let label = if has_shortcut { tr("No button assignments found.") } else { tr("Button assignment required") };
                 ui.label(RichText::new(label).strong().color(GREEN));
-                caption(ui, trf!("Select a mouse button in {0}, choose {2} under {1}, and save the assignment.", tr("Customize"), tr("Mouse Function"), tr("On-the-fly Sensitivity")));
+
             }
         });
     }
@@ -638,21 +660,6 @@ impl App {
             return;
         };
         let enabled = sensitivity::fly_enabled(self, p.model);
-        if stage_row {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(r.center(), 15., crate::ui::style::EDGE);
-                ui.painter().text(
-                    r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "0",
-                    egui::FontId::proportional(14.),
-                    crate::ui::style::INK,
-                );
-                ui.label(tr("DPI 0 · Live sensitivity"));
-            });
-        }
         let live = self.fly_live(p);
         let scope = self.sensitivity_scope(sensor);
         let separate = live.is_some_and(|[x, y]| x != y);
@@ -680,7 +687,11 @@ impl App {
         }
         ui.push_id(id, |ui| {
             ui.add_enabled_ui(ready, |ui| {
-                crate::ui::sensitivity::preference(ui, field, &mut dpi);
+                if stage_row {
+                    crate::ui::sensitivity::live_stage(ui, field, &mut dpi);
+                } else {
+                    crate::ui::sensitivity::preference(ui, field, &mut dpi);
+                }
             });
         });
         let commit = id.with("commit");

@@ -345,7 +345,7 @@ impl App {
                     .iter()
                     .any(|(c, _, _)| matches!(c, Control::Zone { .. }))
             {
-                ui.collapsing(tr("Individual zone controls"), |ui| {
+                expandable_subcard(ui, tr("Individual zone controls"), None, |ui| {
                     self.product_controls(ui, pid, Some(("Lighting", BRIGHT)));
                 });
             }

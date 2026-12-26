@@ -137,6 +137,30 @@ fn dialog(name: &'static str) -> Modal {
     )
 }
 
+// Paired slots report a connection PID; bundled product photos are indexed
+// by the catalog's physical model, just like the dashboard. This is purely
+// presentational: never substitute the model ID into a pairing or worker job.
+fn paired_device_thumbnail(
+    ui: &mut Ui,
+    photos: &mut photos::Photos,
+    artwork: &art::Artwork,
+    pid: u16,
+) {
+    let (bounds, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+    let product = crate::catalog::PRODUCTS
+        .get(&pid)
+        .filter(|p| p.variant != "Shared");
+    if product.is_some_and(|p| photos.draw(ui, p.model, bounds)) {
+        return;
+    }
+    artwork.device_symbol(
+        ui,
+        product.map_or("Accessory", |p| p.family),
+        bounds.center(),
+        24.,
+    );
+}
+
 fn radio_name(pid: u16) -> &'static str {
     MICE.iter()
         .chain(KEYBOARDS)
@@ -609,6 +633,9 @@ impl App {
                         } else {
                             trf!("Radio {0}", format_args!("{:04X}", device.pid))
                         };
+                        if supports(d.receiver, device.pid) {
+                            paired_device_thumbnail(ui, &mut self.photos, &self.artwork, device.pid);
+                        }
                         ui.label(label);
                         caption(ui, if device.awake { tr("Awake") } else { tr("Asleep") });
                         if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
@@ -665,6 +692,7 @@ impl App {
                         if primary(ui, tr("Pair device"), true) {
                             choice = Some(pid);
                         }
+                        paired_device_thumbnail(ui, &mut self.photos, &self.artwork, pid);
                         ui.label(radio_name(pid));
                     });
                 }

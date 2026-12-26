@@ -145,10 +145,10 @@ fn v2_catalog_supports_stepping_splitting_and_adding() {
     };
     assert_eq!(tap(482., 16.), (2, [2600; 2]));
     assert_eq!(tap(136., 83.), (2, [2650; 2]));
-    assert_eq!(tap(429., 89.), (2, [2650; 2]));
-    assert_eq!(tap(278., 131.), (2, [2650, 15050]));
-    assert_eq!(tap(429., 112.), (2, [2650; 2]));
-    assert_eq!(tap(469., 89.), (1, [2600; 2]));
+    assert_eq!(tap(502., 89.), (2, [2650; 2]));
+    assert_eq!(tap(314.5, 131.), (2, [2650, 15050]));
+    assert_eq!(tap(502., 112.), (2, [2650; 2]));
+    assert_eq!(tap(542., 89.), (1, [2600; 2]));
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn v2_restores_hidden_stages_and_unlinked_equal_values_after_reopening() {
         (edit, options.clone())
     };
     let ctx = Context::default();
-    let (_, opts) = tap(&ctx, 429., 157.);
+    let (_, opts) = tap(&ctx, 502., 157.);
     assert_eq!(opts.split, [false, true]);
     let (value, opts) = tap(&ctx, 155., 16.);
     assert!(matches!(

@@ -55,6 +55,8 @@ For a Raptor 27, search for the display ID to identify the video input. Use the 
 | HyperPolling Wireless Dongle | 17 | — |
 | HyperFlux V2 Hard Edition | 19 | 9 |
 
+Paired-device cards and the pairing utility show the same bundled model photos as the dashboard, including sleeping devices. If a photo is unavailable, a generic device icon is shown.
+
 If the slot you need is occupied, **Unpair…** asks you to confirm removal. Have a spare input device or cable ready. **Stop waiting** cannot undo a command already sent. Check the receiver again after an interruption. The controls available through a receiver can differ from those available over USB.
 
 The Mouse Dock V2 Pro and HyperFlux V2 can each host a compatible mouse and keyboard together. If they’re already paired, wake both and choose **Check receiver**. You can leave both pairings in place.
@@ -103,7 +105,7 @@ These paths are experimental. The Windows hardware check read the actual V3 pair
 
 ### Philips Hue
 
-Choose **Gamer Room → Philips Hue** or **Add WiFi Device → Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
+Choose **Gamer Room → Wi-Fi lights → Philips Hue** or **Add WiFi Device → Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
 
 For a room effect, create an Entertainment area in the Philips Hue app first. Open **Entertainment areas**, select the area and an effect or compatible saved Studio scene, then choose **Start streaming**. If the bridge needs a new streaming key, disconnect and pair again using its link button. The effect keeps running when you close the panel. Choose **Stop** or exit UnSynapsed to end it.
 
@@ -601,9 +603,11 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 - The V3 Pro uses a segmented 100 to 50,000 DPI scale with single-DPI adjustment. The V2 Pro uses a linear 100 to 30,000 scale in steps of 50. In the V2 editor, **DPI** and **DPI stages** are separate device settings. After reading controls, finish a DPI stage edit to send the stage table.
 - **Performance → Sensitivity Matcher** accepts a known DPI or compares two drags over the same measured distance. Pointer acceleration and movement speed affect this estimate. Choosing a match updates the active DPI stage.
 
-### Ambient in Studio
+### Gamer Room and Ambient
 
-Open **Gamer Room → Studio → Ambient**. Select the connected devices you want to light. **Map colors to LEDs** uses the positions in the Studio **Move** tool. Arrange devices side by side to spread the selected screen area across them. A keyboard with verified frame control samples each key’s area. A device labeled **Zones** shows one average color for its part of the screen. **One color** uses the same average everywhere.
+Gamer Room separates Studio, Quick Effects, Lighting Scenes, Ambient and Wi-Fi Lights. Quick Effects has its own temporary preset draft, separate from the named Lighting Scenes editor. In Studio, click **Effect layers** or **Properties** to collapse a side panel; drag the divider above the timeline to adjust preview height, or double-click it to restore the default. These layout changes do not edit the timeline. Live sessions can be stopped from any room tab.
+
+Open **Gamer Room → Ambient**. Select the connected devices you want to light. **Map colors to LEDs** uses the positions in the Studio **Move** tool. Arrange devices side by side to spread the selected screen area across them. A keyboard with verified frame control samples each key’s area. A device labeled **Zones** shows one average color for its part of the screen. **One color** uses the same average everywhere.
 
 Choose a region preset, drag a box on the screen diagram or enter percentages. Set the maximum refresh rate to 2, 5 or 10 frames per second. Device checks and transfers can slow playback. Choose **Start Ambient** to begin sampling on the selected devices. Other devices keep their current effects. Studio lists each running session and its devices. Choose **Stop** beside a session to end it.
 
@@ -611,9 +615,9 @@ Sampling continues in the tray. On Windows, macOS and X11 it uses the primary di
 
 ### Ambient on Wayland
 
-Start Ambient in Studio or open **Lighting** on a supported Chroma ARGB controller, choose **Ambient**, select a screen region and choose **Start Ambient**. Use the desktop’s sharing dialog to pick one monitor. Every running Ambient effect samples its own region on that monitor, including while the app is in the tray. UnSynapsed keeps only average colors in memory. It saves no images or permission tokens.
+Start Ambient on the Gamer Room Ambient tab or open **Lighting** on a supported Chroma ARGB controller, choose **Ambient**, select a screen region and choose **Start Ambient**. Use the desktop’s sharing dialog to pick one monitor. Every running Ambient effect samples its own region on that monitor, including while the app is in the tray. UnSynapsed keeps only average colors in memory. It saves no images or permission tokens.
 
-Choose **Stop** in Studio or **Stop live effect** on the last controller to end sharing or cancel an open dialog. Sharing also ends when you turn off **Manage device lighting** or the desktop reports a lock or suspend event. If the desktop stops sharing during playback, the last colors can remain visible while other effects continue. Choose **Start Ambient** again to request a new session.
+Choose **Stop** in Gamer Room or **Stop live effect** on the last controller to end sharing or cancel an open dialog. Sharing also ends when you turn off **Manage device lighting** or the desktop reports a lock or suspend event. If the desktop stops sharing during playback, the last colors can remain visible while other effects continue. Choose **Start Ambient** again to request a new session.
 
 This effect needs a local session with logind, a desktop portal with ScreenCast support and PipeWire 0.3.50 or later with CPU-readable video buffers. Restart UnSynapsed after installing PipeWire. These requirements apply only to Ambient on Wayland. On X11 the effect still samples the primary display.
 

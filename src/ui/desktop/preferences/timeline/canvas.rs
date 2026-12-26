@@ -1,8 +1,9 @@
 //! Editing is local to the draft. The device canvas never opens a transport.
 use super::*;
+#[cfg(test)]
 use crate::catalog::scenes::FrameIssue;
 use crate::studio::layout::{self, Cell, GROUPS, Layout, Selection};
-use crate::ui::studio::StudioMap;
+use crate::ui::studio::{StudioMap, frame_issue};
 use std::collections::BTreeSet;
 
 pub(super) type Maps = BTreeMap<Output, StudioMap>;
@@ -70,29 +71,15 @@ pub(super) struct Canvas {
     pub(super) center: bool,
     drawing: Option<StrokeState>,
     no_names: bool,
+    single_preview: bool,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
     pub(super) save: bool,
     pub(super) retry_lighting: Option<u16>,
+    pub(super) preview_height: Option<f32>,
+    pub(super) drawn_preview_height: Option<f32>,
     offline_keys: Option<Output>,
     notice: String,
-}
-
-fn frame_issue(issue: FrameIssue) -> String {
-    match issue {
-        FrameIssue::UnknownLayout => format!("00/86 · {}", tr("Unknown keyboard layout")),
-        FrameIssue::ZonesOnly => tr("Zones").to_owned(),
-        FrameIssue::NoCustomFrame => {
-            format!("0F/81 · {} · {}", tr("Custom frame"), tr("Unavailable"))
-        }
-        FrameIssue::OtherRegions => format!("0F/80 · {}", tr("Other lighting regions are present")),
-        FrameIssue::NotRgb => format!("0F/80 · {}", tr("RGB region inventory changed")),
-        FrameIssue::Dimensions([x, y]) => format!(
-            "0F/80 · {} · {x} × {y}",
-            tr("Unexpected lighting dimensions")
-        ),
-        FrameIssue::Unverified => tr("Check the lighting layout and live frame support").to_owned(),
-    }
 }
 
 fn model(t: Output) -> u16 {
@@ -244,6 +231,12 @@ impl Canvas {
         self.drawing = None;
     }
 
+    pub(super) fn focus_target(&mut self, target: Output) {
+        self.current = Some(target);
+        self.single_preview = true;
+        self.reset_view();
+    }
+
     fn choose(&mut self, ui: &mut Ui, l: &mut Layer, zones: &Zones) -> Option<Output> {
         let old = l.target;
         ui.horizontal_wrapped(|ui| {
@@ -253,7 +246,12 @@ impl Canvas {
                 .truncate()
                 .selected_text(l.target.map_or(tr("All devices"), output_name))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut l.target, None, tr("All devices"));
+                    if ui
+                        .selectable_value(&mut l.target, None, tr("All devices"))
+                        .clicked()
+                    {
+                        self.single_preview = false;
+                    }
                     if l.target.is_none() && zones.len() > 1 {
                         ui.menu_button(tr("Show on canvas"), |ui| {
                             for &t in zones.keys() {
@@ -266,6 +264,7 @@ impl Canvas {
                                         )
                                         .clicked()
                                 {
+                                    self.single_preview = true;
                                     self.reset_view();
                                     ui.close();
                                 }
@@ -310,10 +309,14 @@ impl Canvas {
                 });
             });
             if old != l.target {
+                self.single_preview = false;
                 l.mask.clear();
                 l.pixels = None;
             }
         });
+        if l.target.is_none() && self.current.is_some_and(|t| !zones.contains_key(&t)) {
+            self.single_preview = false;
+        }
         let target = l
             .target
             .or_else(|| self.current.filter(|v| zones.contains_key(v)))
@@ -330,7 +333,7 @@ impl Canvas {
         target
     }
 
-    fn tools(&mut self, ui: &mut Ui) {
+    fn tools(&mut self, ui: &mut Ui, all_devices: bool) {
         ui.horizontal_wrapped(|ui| {
             for (tool, name, tip) in [
                 (
@@ -364,7 +367,9 @@ impl Canvas {
                 }
             }
             ui.separator();
-            if self.tool != Tool::Move {
+            if self.tool != Tool::Move
+                && !(all_devices && self.tool == Tool::Select && !self.single_preview)
+            {
                 let zoom = if self.zoom > 0. {
                     self.zoom
                 } else {
@@ -531,14 +536,31 @@ fn chip(cell: &Cell, r: Rect, scale: f32) -> Rect {
     )
 }
 
+// Default positions span a normalized 2000-point field. Leave enough room
+// for both its edge insets and a gap between adjacent default cards.
+fn overview_half_extent(extent: f32, count: usize, cap: f32) -> f32 {
+    let n = count.max(1) as f32;
+    ((extent - 12. - n * 6.) / (2. * (n + 1.))).clamp(1., cap)
+}
+
 impl Canvas {
+    pub(super) fn display_height(&self, ui: &Ui) -> f32 {
+        // Reserve room for the divider, timeline ruler and at least one clip
+        // inside the actual center panel, not the entire window.
+        let limit = (ui.available_height() - 112.).clamp(80., 640.);
+        self.preview_height
+            .unwrap_or(limit.min(520.))
+            .clamp(80., limit)
+    }
+
     pub(super) fn origins(&self, t: &Timeline, zones: &Zones) -> BTreeMap<Output, [i16; 2]> {
-        let mut ids = zones
+        let ids = zones
             .keys()
             .copied()
             .chain(t.layers.iter().filter_map(|l| l.target))
             .collect::<BTreeSet<_>>();
-        ids.extend(self.current);
+        // A previous preview focus is not a physical or offline draft target.
+        // Disconnected devices must not skew the default Ambient arrangement.
         crate::studio::ambient::origins(&ids, &t.positions)
     }
     fn arrangement_map<'a>(&self, target: Output, maps: &'a Maps) -> Option<&'a Layout> {
@@ -551,29 +573,44 @@ impl Canvas {
             .and_then(|&id| layout::find(pid, id))
             .or_else(|| layout::variants(pid).next().map(|(_, map)| map))
     }
-    fn arrange(&mut self, ui: &mut Ui, t: &mut Timeline, zones: &Zones, maps: &Maps) {
-        let origins = self.origins(t, zones);
-        let n = origins.len();
-        if n == 0 {
+    fn arrange(
+        &mut self,
+        ui: &mut Ui,
+        t: &mut Timeline,
+        zones: &Zones,
+        maps: &Maps,
+        editable: bool,
+        position: u32,
+        battery: Option<u8>,
+    ) {
+        if self.origins(t, zones).is_empty() {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if small(ui, tr("Reset positions")).clicked() {
+            if editable && small(ui, tr("Reset positions")).clicked() {
                 t.positions.clear();
             }
             let mut show = !self.no_names;
             if ui.checkbox(&mut show, tr("Device names")).changed() {
                 self.no_names = !show;
             }
-            ui.weak(tr("Drag devices to set the path of waves and ripples."));
+            if editable {
+                ui.weak(tr("Drag devices to set the path of waves and ripples."));
+            } else {
+                ui.weak(tr("All devices"));
+            }
         });
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 285.), Sense::hover());
+        let origins = self.origins(t, zones);
+        let n = origins.len();
+        let h = self.display_height(ui);
+        self.drawn_preview_height = Some(h);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         ui.painter().rect_filled(r, 5, Color32::from_gray(11));
         let cols = n.min(4);
         let rows = n.div_ceil(cols);
         let half = vec2(
-            (r.width() / cols as f32 * 0.44).min(94.),
-            (r.height() / rows as f32 * 0.44).min(38.),
+            overview_half_extent(r.width(), cols, 145.),
+            overview_half_extent(r.height(), rows, 90.),
         );
         let area = r.shrink2(half + vec2(6., 6.));
         let unit = area.size().max(Vec2::splat(1.)) / 2000.;
@@ -583,9 +620,14 @@ impl Canvas {
             let handle = ui.interact(
                 rect,
                 ui.id().with(("move-device", id)),
-                Sense::click_and_drag(),
+                if editable {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::hover()
+                },
             );
-            if handle.dragged()
+            if editable
+                && handle.dragged()
                 && let Some(p) = handle.interact_pointer_pos()
             {
                 let pos = (area.clamp(p) - area.center()) / unit;
@@ -606,7 +648,13 @@ impl Canvas {
             );
             let painter = ui.painter_at(rect);
             if let Some(layout) = self.arrangement_map(id, maps) {
-                let size = vec2(layout.size[0] as f32, layout.size[1] as f32);
+                let art = art::get(layout.outline);
+                let logical = Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(layout.size[0] as f32, layout.size[1] as f32),
+                );
+                let bounds = art.bounds.map_or(logical, |r| r.union(logical));
+                let size = bounds.size();
                 let k = ((rect.height() - if self.no_names { 10. } else { 27. }) / size.y)
                     .min((rect.width() - 10.) / size.x)
                     .max(0.);
@@ -614,9 +662,40 @@ impl Canvas {
                     let b = Rect::from_center_size(
                         at - vec2(0., if self.no_names { 0. } else { 9. }),
                         size * k,
-                    );
+                    )
+                    .translate(-bounds.min.to_vec2() * k);
+                    let view = art::View {
+                        origin: b.min,
+                        scale: k,
+                    };
+                    art.outline(&painter, view);
+                    let selected = t.selected(id);
+                    let regions = zones.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut zone_colors = BTreeMap::new();
                     for c in layout.visible() {
-                        painter.rect_filled(chip(c, b, k), 1, GREEN.gamma_multiply(0.8));
+                        let color = if editable {
+                            GREEN.gamma_multiply(0.8)
+                        } else {
+                            let z = zone(c, regions);
+                            let to_color = |rgb: anyhow::Result<Rgb>| {
+                                rgb.map(|rgb| {
+                                    swatch(rgb).gamma_multiply(selected.level as f32 / 100.)
+                                })
+                                .unwrap_or(SOFT.gamma_multiply(0.4))
+                            };
+                            if selected.matrix_layout().is_some() {
+                                to_color(selected.pixel(position, z, layout, c, 0.))
+                            } else {
+                                *zone_colors.entry(z).or_insert_with(|| {
+                                    let rank =
+                                        regions.iter().position(|(id, _)| *id == z).unwrap_or(0);
+                                    to_color(selected.sample(position, z, rank, battery, 0.))
+                                })
+                            }
+                        };
+                        if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
+                            painter.rect_filled(chip(c, b, k), 1, color);
+                        }
                     }
                 }
             }
@@ -642,7 +721,9 @@ impl Canvas {
                 );
             }
             handle
-                .on_hover_cursor(if on && ui.input(|i| i.pointer.primary_down()) {
+                .on_hover_cursor(if !editable {
+                    CursorIcon::Default
+                } else if on && ui.input(|i| i.pointer.primary_down()) {
                     CursorIcon::Grabbing
                 } else {
                     CursorIcon::Grab
@@ -669,7 +750,8 @@ impl Canvas {
         let bounds = art.bounds.map_or(rect, |r| r.union(rect));
         let size = bounds.size();
         let w = ui.available_width();
-        let h = (ui.ctx().content_rect().height() - 540.).clamp(246., 415.);
+        let h = self.display_height(ui);
+        self.drawn_preview_height = Some(h);
         let (frame, response) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
         let p = ui.painter_at(frame);
         p.rect_filled(frame, 2, Color32::from_gray(45));
@@ -1006,7 +1088,11 @@ impl Editor {
         let c = &mut self.canvas;
         c.input(ui, &mut self.draft, &mut self.selected);
         let target = c.choose(ui, &mut self.draft.layers[self.selected], zones);
-        c.tools(ui);
+        c.drawn_preview_height = None;
+        c.tools(
+            ui,
+            self.draft.layers[self.selected].target.is_none() && zones.len() > 1,
+        );
         if target.is_none() && zones.is_empty() {
             caption(
                 ui,
@@ -1014,8 +1100,20 @@ impl Editor {
             );
             return;
         }
-        if c.tool == Tool::Move {
-            c.arrange(ui, &mut self.draft, zones, maps);
+        let overview = self.draft.layers[self.selected].target.is_none()
+            && zones.len() > 1
+            && c.tool == Tool::Select
+            && !c.single_preview;
+        if c.tool == Tool::Move || overview {
+            c.arrange(
+                ui,
+                &mut self.draft,
+                zones,
+                maps,
+                !overview,
+                self.position,
+                battery,
+            );
             return;
         }
         let Some(target) = target else { return };

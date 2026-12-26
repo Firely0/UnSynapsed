@@ -82,17 +82,14 @@ impl App {
                     card(ui, |ui| {
                         heading(ui, tr("EFFECTS"));
                         let mut advanced = usize::from(self.desk.advanced);
-                        let (r, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width().min(272.), 36.),
-                            Sense::hover(),
-                        );
-                        segments(
+                        if let Some(next) = option_strip(
                             ui,
-                            r,
-                            "dock-fx-mode",
                             &[tr("Quick Effects"), tr("Advanced Effects")],
-                            &mut advanced,
-                        );
+                            advanced,
+                        ) {
+                            advanced = next;
+                        }
+                        ui.add_space(8.);
                         self.desk.advanced = advanced == 1;
                         if self.desk.advanced {
                             caption(
@@ -101,42 +98,32 @@ impl App {
                             );
                             studio = command(ui, tr("Open Studio")).clicked();
                         } else {
-                            caption(
-                                ui,
-                                if light.brightness() == 0 {
-                                    tr("Turn up brightness to see this effect.")
-                                } else {
-                                    tr("Quick Effects update the dock.")
-                                },
-                            );
-                            ComboBox::from_id_salt("dock-effect")
-                                .width(ui.available_width().min(150.))
-                                .selected_text(tr(if !Light::available(light.effect, true) {
-                                    "Select…"
-                                } else if light.effect == 3 {
-                                    "Spectrum Cycling"
-                                } else {
-                                    FX.get(light.effect as usize).copied().unwrap_or("Select…")
-                                }))
-                                .show_ui(ui, |ui| {
-                                    for (i, name) in FX.iter().enumerate() {
-                                        if Light::available(i as u8, true)
-                                            && ui
-                                                .selectable_value(
-                                                    &mut light.effect,
-                                                    i as u8,
-                                                    tr(if i == 3 {
-                                                        "Spectrum Cycling"
-                                                    } else {
-                                                        name
-                                                    }),
-                                                )
-                                                .changed()
-                                        {
-                                            light.random = false;
-                                        }
+                            if light.brightness() == 0 {
+                                caption(ui, tr("Turn up brightness to see this effect."));
+                            }
+                            let selected = tr(if !Light::available(light.effect, true) {
+                                "Select…"
+                            } else if light.effect == 3 {
+                                "Spectrum Cycling"
+                            } else {
+                                FX.get(light.effect as usize).copied().unwrap_or("Select…")
+                            });
+                            preset::effect_combo(ui, "dock-effect", selected, |ui| {
+                                for (i, name) in FX.iter().enumerate() {
+                                    if Light::available(i as u8, true)
+                                        && ui
+                                            .selectable_value(
+                                                &mut light.effect,
+                                                i as u8,
+                                                tr(if i == 3 { "Spectrum Cycling" } else { name }),
+                                            )
+                                            .changed()
+                                    {
+                                        light.random = false;
                                     }
-                                });
+                                }
+                            });
+                            ui.add_space(6.);
                             // A direct swatch or hex commit must still switch
                             // Spectrum (or any supported effect) to Static.
                             let current = (light.effect == 1).then_some(light.rgb);
@@ -170,11 +157,17 @@ impl App {
                                         &mut direction,
                                     );
                                     light.reverse = direction == 1;
-                                    ui.collapsing(tr("Additional effect settings"), |ui| {
-                                        ui.add(
-                                            Slider::new(&mut light.speed, 1..=3).text(tr("Speed")),
-                                        );
-                                    });
+                                    expandable_subcard(
+                                        ui,
+                                        tr("Additional effect settings"),
+                                        None,
+                                        |ui| {
+                                            ui.add(
+                                                Slider::new(&mut light.speed, 1..=3)
+                                                    .text(tr("Speed")),
+                                            );
+                                        },
+                                    );
                                 }
                                 if light.effect == 10 {
                                     caption(ui, tr("Local playback level · app must stay open"));
@@ -286,19 +279,17 @@ impl App {
                             FX.get(effect as usize).copied().unwrap_or("Select…")
                         })
                     };
-                    ComboBox::from_id_salt("standalone-dock-effect")
-                        .width(ui.available_width().min(240.))
-                        .selected_text(label(light.effect))
-                        .show_ui(ui, |ui| {
-                            for effect in [1u8, 2, 3, 4, 6] {
-                                if ui
-                                    .selectable_value(&mut light.effect, effect, label(effect))
-                                    .changed()
-                                {
-                                    light.random = false;
-                                }
+                    preset::effect_combo(ui, "standalone-dock-effect", label(light.effect), |ui| {
+                        for effect in [1u8, 2, 3, 4, 6] {
+                            if ui
+                                .selectable_value(&mut light.effect, effect, label(effect))
+                                .changed()
+                            {
+                                light.random = false;
                             }
-                        });
+                        }
+                    });
+                    ui.add_space(6.);
                     if light.effect == 2 {
                         check_option(ui, &mut light.random, tr("Random colors"));
                     }

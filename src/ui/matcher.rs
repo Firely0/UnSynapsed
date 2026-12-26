@@ -3,31 +3,16 @@ use super::*;
 use crate::matching::Capture;
 use std::collections::BTreeMap;
 
-fn prompts() -> [&'static str; 2] {
+pub(super) fn prompts() -> [&'static str; 2] {
     [
         tr("Create a new sensitivity matcher calibration from a different mouse."),
         tr("Match the sensitivity of your mouse to a previously calibrated mouse."),
     ]
 }
 
-// The dedicated performance page positions its cards explicitly. Let both
-// descriptions wrap before laying out the picker and the next card.
-pub(super) fn controls_height(ui: &Ui, width: f32) -> f32 {
-    let labels: f32 = prompts()
-        .iter()
-        .map(|text| {
-            ui.painter()
-                .layout(
-                    (*text).to_owned(),
-                    TextStyle::Body.resolve(ui.style()),
-                    INK,
-                    width,
-                )
-                .size()
-                .y
-        })
-        .sum();
-    (labels + 114.).ceil().max(155.)
+// Reserve space for the compact row and any connection/profile notice.
+pub(super) fn controls_height(_ui: &Ui, _width: f32) -> f32 {
+    72.
 }
 
 /// The calibration bank is shared. The selected name belongs to one mouse,
@@ -611,82 +596,92 @@ impl App {
             );
         }
         let idle = self.pending.is_none() && self.confirmation.is_none();
-        let [create, reuse] = prompts();
-        ui.label(create);
-        if ui
-            .add_enabled(
-                idle,
-                Button::new(RichText::new(tr("CALIBRATE")).size(12.).color(BLACK))
-                    .fill(GREEN)
-                    .min_size(vec2(104., 28.)),
-            )
-            .clicked()
-        {
-            self.new_match(dest.clone());
-        }
-        ui.add_space(10.);
-        ui.label(reuse);
         let book = self.calibrations();
         let current = book.current(&dest);
         let mut apply = None;
         let mut action = None;
-        ui.add_enabled_ui(idle && !book.rows.is_empty(), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.;
-                let picker = ComboBox::from_id_salt("matcher-list")
-                    .width((ui.available_width() - 58.).clamp(90., 244.))
-                    .truncate()
-                    .selected_text(current.unwrap_or(tr("None")))
-                    .show_ui(ui, |ui| {
-                        for (n, &x) in &book.rows {
-                            let valid = dest.ruler().snap(x.into()) == x;
-                            let r =
-                                ui.add_enabled(valid, Button::selectable(current == Some(n), n));
-                            if r.clicked() {
-                                apply = Some(n.clone());
-                                ui.close();
-                            }
-                            r.on_hover_text(if valid {
-                                format!("{n}  ·  {x} DPI")
-                            } else {
-                                trf!("{0} DPI is unavailable for this sensor.", x)
-                            });
-                        }
-                    });
-                if let Some(n) = current {
-                    picker.response.on_hover_text(n);
-                }
-                ui.menu_button("•••", |ui| {
-                    let mut item = |ui: &mut Ui, n: &str| {
-                        if ui.button(tr("Rename")).clicked() {
-                            action = Some((n.into(), Action::Rename(n.into())));
-                            ui.close();
-                        }
-                        if ui.button(tr("Delete")).clicked() {
-                            action = Some((n.into(), Action::Delete(Some(n.into()))));
-                            ui.close();
-                        }
-                    };
-                    if let Some(n) = current {
-                        item(ui, n);
-                        ui.separator();
-                    }
-                    ui.menu_button(tr("Manage calibrations"), |ui| {
-                        ScrollArea::vertical().max_height(320.).show(ui, |ui| {
-                            for (n, &dpi) in &book.rows {
-                                ui.menu_button(format!("{n}   ·   {dpi} DPI"), |ui| item(ui, n));
+        let mut calibrate = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            let label = RichText::new(tr("CALIBRATE")).size(12.).color(BLACK);
+            let button_width = ui
+                .painter()
+                .layout_no_wrap(tr("CALIBRATE").to_owned(), FontId::proportional(12.), BLACK)
+                .size()
+                .x
+                + 24.;
+            let button_width = button_width.max(104.);
+            let picker_width = (ui.available_width() - button_width - 66.).max(90.);
+            ui.add_enabled_ui(idle && !book.rows.is_empty(), |ui| {
+                ui.horizontal(|ui| {
+                    let picker = ComboBox::from_id_salt("matcher-list")
+                        .width(picker_width)
+                        .truncate()
+                        .selected_text(current.unwrap_or(tr("None")))
+                        .show_ui(ui, |ui| {
+                            for (n, &x) in &book.rows {
+                                let valid = dest.ruler().snap(x.into()) == x;
+                                let r = ui
+                                    .add_enabled(valid, Button::selectable(current == Some(n), n));
+                                if r.clicked() {
+                                    apply = Some(n.clone());
+                                    ui.close();
+                                }
+                                r.on_hover_text(if valid {
+                                    format!("{n}  ·  {x} DPI")
+                                } else {
+                                    trf!("{0} DPI is unavailable for this sensor.", x)
+                                });
                             }
                         });
-                    });
-                    if ui.button(tr("Delete all")).clicked() {
-                        action = Some((String::new(), Action::Delete(None)));
-                        ui.close();
+                    if let Some(n) = current {
+                        picker.response.on_hover_text(n);
                     }
+                    ui.menu_button("•••", |ui| {
+                        let mut item = |ui: &mut Ui, n: &str| {
+                            if ui.button(tr("Rename")).clicked() {
+                                action = Some((n.into(), Action::Rename(n.into())));
+                                ui.close();
+                            }
+                            if ui.button(tr("Delete")).clicked() {
+                                action = Some((n.into(), Action::Delete(Some(n.into()))));
+                                ui.close();
+                            }
+                        };
+                        if let Some(n) = current {
+                            item(ui, n);
+                            ui.separator();
+                        }
+                        ui.menu_button(tr("Manage calibrations"), |ui| {
+                            ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                                for (n, &dpi) in &book.rows {
+                                    ui.menu_button(format!("{n}   ·   {dpi} DPI"), |ui| {
+                                        item(ui, n)
+                                    });
+                                }
+                            });
+                        });
+                        if ui.button(tr("Delete all")).clicked() {
+                            action = Some((String::new(), Action::Delete(None)));
+                            ui.close();
+                        }
+                    });
                 });
             });
+            calibrate = ui
+                .add_enabled(
+                    idle,
+                    Button::new(label)
+                        .fill(GREEN)
+                        .min_size(vec2(button_width, 28.)),
+                )
+                .clicked();
         });
         if let Some(name) = apply {
             self.select_match(&dest, book.clone(), &name);
+        }
+        if calibrate {
+            self.new_match(dest.clone());
         }
         if let Some((name, action)) = action {
             self.desk.matcher.0 = Some(Box::new(Dialog {

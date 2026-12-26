@@ -23,6 +23,23 @@ const NAMES: &[(u16, &str)] = &[
     (12, "Wheel"),
 ];
 
+// Shared effect selector, using the native card style on every lighting page.
+pub(super) fn effect_combo(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    selected: &str,
+    options: impl FnOnce(&mut Ui),
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 30.;
+        ComboBox::from_id_salt(id)
+            .selected_text(selected)
+            .width(ui.available_width().min(240.))
+            .truncate()
+            .show_ui(ui, options);
+    });
+}
+
 #[derive(Default, PartialEq, Clone)]
 pub(super) struct Editor(pub BTreeMap<&'static str, Preference>);
 impl Editor {
@@ -203,17 +220,14 @@ impl Editor {
             self.name()
         };
         let mut picked = None;
-        ComboBox::from_id_salt("preset")
-            .selected_text(tr(text))
-            .width(ui.available_width().min(260.))
-            .truncate()
-            .show_ui(ui, |ui| {
-                for option in options {
-                    if ui.selectable_label(text == option, tr(option)).clicked() {
-                        picked = Some(option);
-                    }
+        effect_combo(ui, "preset", tr(text), |ui| {
+            for option in options {
+                if ui.selectable_label(text == option, tr(option)).clicked() {
+                    picked = Some(option);
                 }
-            });
+            }
+        });
+        ui.add_space(6.);
         if let Some(mut name) = picked {
             if fast && matches!(name, "Fast Wave" | "Wave") {
                 self.0.insert(
@@ -289,7 +303,7 @@ impl Editor {
             if field.is_some_and(|f| f.effect_speed)
                 || matches!(self.0.get(speed), Some(Preference::Number(1..=3)))
             {
-                ui.collapsing(tr("Additional effect settings"), |ui| {
+                expandable_subcard(ui, tr("Additional effect settings"), None, |ui| {
                     self.number(
                         ui,
                         speed,
@@ -358,7 +372,7 @@ impl Editor {
                 };
                 self.direction(ui, "Wave Direction", current, &choices);
                 if !fast || self.0.get("Wave Rate") != Some(&Preference::Number(16)) {
-                    ui.collapsing(tr("Additional effect settings"), |ui| {
+                    expandable_subcard(ui, tr("Additional effect settings"), None, |ui| {
                         self.number(
                             ui,
                             "Wave Rate",
@@ -430,23 +444,22 @@ pub(super) fn headset(ui: &mut Ui, v: &mut crate::catalog::nxp::Effect) {
     };
     let first = a.unwrap_or([0, 255, 0]);
     let second = b.unwrap_or([0, 138, 255]);
-    eframe::egui::ComboBox::from_id_salt("headset-effect")
-        .selected_text(tr(v.label()))
-        .show_ui(ui, |ui| {
-            for fx in [
-                Off,
-                Static(first),
-                Breathing(Palette::Single(first)),
-                Spectrum,
-                Meter(1),
-                Frame(first, second),
-            ] {
-                let selected = v.label() == fx.label();
-                if ui.selectable_label(selected, tr(fx.label())).clicked() && !selected {
-                    *v = fx;
-                }
+    effect_combo(ui, "headset-effect", tr(v.label()), |ui| {
+        for fx in [
+            Off,
+            Static(first),
+            Breathing(Palette::Single(first)),
+            Spectrum,
+            Meter(1),
+            Frame(first, second),
+        ] {
+            let selected = v.label() == fx.label();
+            if ui.selectable_label(selected, tr(fx.label())).clicked() && !selected {
+                *v = fx;
             }
-        });
+        }
+    });
+    ui.add_space(6.);
     if let Some(rgb) = static_color(ui, if let Static(c) = *v { Some(c) } else { None }) {
         *v = Static(rgb);
     }

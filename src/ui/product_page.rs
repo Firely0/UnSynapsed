@@ -2164,6 +2164,7 @@ impl App {
         } else {
             self.product_map(ui, p, None);
         }
+        self.local_activation(ui, p);
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
         let layers = function_row::supported(p.model)
             || p.layout().buttons.iter().any(|b| b.layer_editable(p, true));
@@ -2191,10 +2192,7 @@ impl App {
                 &mut self.product.layer,
             );
         }
-        // Keypads can have both analog controller settings and keymaps.
-        // Keep the bank picker next to the diagram on both layers.
         self.map_bar(ui, p);
-        self.local_activation(ui, p);
         self.controller_cards(ui, p);
         if !oled_keyboard(p) && self.playback.contains_key(&p.pid) {
             self.special_inputs(ui, p);

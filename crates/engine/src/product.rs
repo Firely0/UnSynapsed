@@ -204,6 +204,15 @@ impl Product {
         LAYOUTS.get(&model).unwrap_or(&EMPTY)
     }
     pub fn tabs(&self) -> Vec<&'static str> {
+        // An identification-only ARGB Bluetooth endpoint shares the model's
+        // panel registry, not its USB controls. Do not expose inherited local
+        // ARGB/lighting editors as if the endpoint could configure the device.
+        if self.bluetooth
+            && crate::catalog::strips::spec(self.model).is_some()
+            && self.controls.is_empty()
+        {
+            return vec!["Overview"];
+        }
         // The Emote's original layout describes the whole kit. The volume
         // controls live on a separate USB Audio adapter (0524).
         if self.pid == crate::catalog::emote::PID {
@@ -527,6 +536,22 @@ impl Profiles {
 mod tests {
     use super::*;
     use crate::catalog::PRODUCTS;
+    #[test]
+    fn argb_tabs_follow_connection_capabilities_not_model_panels() {
+        use crate::catalog::{Control, strips};
+        for pid in [strips::USB, strips::WIRELESS] {
+            let p = &PRODUCTS[&pid];
+            assert!(p.controls.contains(&Control::Ports));
+            assert!(p.tabs().contains(&"Customize"));
+            assert!(p.tabs().contains(&"Lighting"));
+        }
+        let p = &PRODUCTS[&0x0f2d];
+        assert_eq!(p.model, strips::WIRELESS);
+        assert!(p.bluetooth && p.controls.is_empty());
+        assert!(strips::spec(p.pid).is_none());
+        assert_eq!(p.tabs(), vec!["Overview"]);
+    }
+
     #[test]
     fn local_preferences_migrate_duplicate_and_rename_without_sharing_edits() {
         let mut p: Profiles =

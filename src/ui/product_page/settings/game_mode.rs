@@ -236,7 +236,6 @@ fn picker_with_default(
             },
         )
         .changed();
-        caption(ui, tr("Prevent accidental shortcuts while gaming."));
         let before = fullscreen;
         let mut toggled = false;
         ui.add_enabled_ui(on, |ui| {
@@ -638,9 +637,10 @@ impl App {
                 // Match the native Automatic activation row: preserve the
                 // saved choice, but allow edits only while Gaming Mode is on.
                 hybrid = ui
-                    .add_enabled_ui(hybrid_available && !hybrid_busy && mode != CHOICES[0], |ui| {
-                        hybrid_toggle(ui, f, pid, hybrid_loading)
-                    })
+                    .add_enabled_ui(
+                        hybrid_available && !hybrid_busy && mode != CHOICES[0],
+                        |ui| hybrid_toggle(ui, f, pid, hybrid_loading),
+                    )
                     .inner;
             }
             keys = ui
@@ -648,12 +648,6 @@ impl App {
                     options(ui, f, g, mode, p.model, pid, hybrid)
                 })
                 .inner;
-            if hybrid {
-                caption(
-                    ui,
-                    tr("Alt+Tab and Alt+F4 pass through unless selected for blocking. Uses the native Gaming Mode indicator; optional blocking affects all keyboards."),
-                );
-            }
         });
         #[cfg(windows)]
         if was_hybrid && !hybrid {

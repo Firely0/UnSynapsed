@@ -285,8 +285,21 @@ enum ApiSuspension {
     Unsaved(crate::local_api::Config),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RoomTab {
+    #[default]
+    Studio,
+    Quick,
+    Scenes,
+    Ambient,
+    Wifi,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    room_tab: RoomTab,
+    quick_light: Light,
+    quick_name: String,
     data: Preferences,
     // A configuration failure must never fall back to an environment token.
     api_suspended: Option<ApiSuspension>,
@@ -1669,9 +1682,78 @@ impl App {
         });
     }
 
-    pub(super) fn gamer_room(&mut self, ui: &mut Ui) {
-        self.studio_editor(ui);
-        card(ui, |ui| {
+    pub(in crate::ui) fn room_scroll_key(&self) -> u8 {
+        self.desk.prefs.room_tab as u8
+    }
+
+    pub(in crate::ui) fn gamer_room(&mut self, ui: &mut Ui) {
+        let width = (ui.available_width().min(1880.) - 32.).max(1.);
+        let width = if self.desk.prefs.room_tab == RoomTab::Studio {
+            width
+        } else {
+            width.min(1160.)
+        };
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(width, ui.available_height()),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    self.room_content(ui);
+                },
+            );
+        });
+    }
+
+    fn room_content(&mut self, ui: &mut Ui) {
+        compact_card(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let tabs = [
+                    RoomTab::Studio,
+                    RoomTab::Quick,
+                    RoomTab::Scenes,
+                    RoomTab::Ambient,
+                    RoomTab::Wifi,
+                ];
+                let labels = [
+                    tr("Studio"),
+                    tr("Quick Effects"),
+                    tr("Lighting scenes"),
+                    tr("Ambient"),
+                    tr("Wi-Fi lights"),
+                ];
+                let mut selected = self.desk.prefs.room_tab as usize;
+                let (bounds, _) = ui
+                    .allocate_exact_size(vec2(ui.available_width().min(960.), 38.), Sense::hover());
+                selectable_segments(ui, bounds, "room-tabs", &labels, &mut selected, |_| true);
+                self.desk.prefs.room_tab = tabs[selected];
+            });
+        });
+        if self.desk.prefs.room_tab == RoomTab::Studio {
+            self.studio_editor(ui);
+        } else {
+            ScrollArea::vertical()
+                .id_salt(("room-content", self.room_scroll_key()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.scene_stop_controls(ui);
+                    if self.desk.prefs.room_tab != RoomTab::Wifi {
+                        self.studio.panel_status(ui);
+                    }
+                    match self.desk.prefs.room_tab {
+                        RoomTab::Quick => self.room_quick_effect(ui),
+                        RoomTab::Scenes => self.room_scene_editor(ui),
+                        RoomTab::Ambient => self.room_ambient(ui),
+                        RoomTab::Wifi => self.room_wifi(ui),
+                        RoomTab::Studio => {}
+                    }
+                    crate::ui::focus::reveal(ui);
+                });
+        }
+    }
+
+    fn room_wifi(&mut self, ui: &mut Ui) {
+        compact_card(ui, |ui| {
             heading(ui, tr("Wi-Fi lights"));
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, tr("Add WiFi Device"), true) {
@@ -1680,24 +1762,75 @@ impl App {
                 if command(ui, "Philips Hue").clicked() {
                     self.open_product(0x301);
                 }
-                for i in 0..self.wifi.lights.len() {
-                    let light = self.wifi.lights[i];
+            });
+            if self.wifi.lights.is_empty() {
+                caption(ui, tr("No saved Wi-Fi light"));
+            }
+            for i in 0..self.wifi.lights.len() {
+                let light = self.wifi.lights[i];
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(p) = crate::catalog::PRODUCTS.get(&light.pid) {
+                        let (bounds, _) = ui.allocate_exact_size(Vec2::splat(48.), Sense::hover());
+                        if !self.photos.draw(ui, p.model, bounds) {
+                            self.artwork
+                                .device_symbol(ui, p.family, bounds.center(), 30.);
+                        }
+                    }
                     if command(ui, format!("{} · {}", light.name(), light.suffix())).clicked() {
                         self.open_light(ui.ctx(), light);
                     }
+                });
+            }
+        });
+    }
+
+    fn room_quick_effect(&mut self, ui: &mut Ui) {
+        let state = &mut self.desk.prefs;
+        compact_card(ui, |ui| {
+            heading(ui, tr("Quick Effects"));
+            ui.horizontal_wrapped(|ui| {
+                for (name, source) in &state.data.scenes {
+                    if ui
+                        .selectable_label(*name == state.quick_name, name)
+                        .clicked()
+                    {
+                        state.quick_name.clone_from(name);
+                        state.quick_light = *source;
+                    }
                 }
             });
+            let before = state.quick_light;
+            room_effect_controls(ui, &mut state.quick_light);
+            if before != state.quick_light {
+                state.quick_name.clear();
+            }
         });
-        let mut next = self.desk.prefs.data.clone();
+        let chosen = self.desk.prefs.quick_light;
+        let name = self.desk.prefs.quick_name.clone();
+        self.scene_play_controls(
+            ui,
+            if name.is_empty() {
+                tr("Quick Effects")
+            } else {
+                &name
+            },
+            crate::studio::Program::Preset(chosen),
+        );
+    }
+
+    fn room_scene_editor(&mut self, ui: &mut Ui) {
+        let mut update = None;
+        let mut remove = None;
         let state = &mut self.desk.prefs;
-        card(ui, |ui| {
+        compact_card(ui, |ui| {
             heading(ui, tr("Lighting scenes"));
             caption(
                 ui,
                 tr("Design a lighting effect and save it locally to reuse across profiles."),
             );
             ui.horizontal_wrapped(|ui| {
-                for (name, source) in &next.scenes {
+                for (name, source) in &state.data.scenes {
                     if ui.selectable_label(*name == state.name, name).clicked() {
                         state.name.clone_from(name);
                         state.light = *source;
@@ -1706,43 +1839,7 @@ impl App {
                 }
             });
             let l = &mut state.light;
-            ui.horizontal(|ui| {
-                ComboBox::from_id_salt("scene-effect")
-                    .width(160.)
-                    .selected_text(tr(FX[l.effect as usize]))
-                    .show_ui(ui, |ui| {
-                        for (i, name) in FX.iter().enumerate() {
-                            if (i != 10 || crate::meter::AVAILABLE)
-                                && ui
-                                    .selectable_value(&mut l.effect, i as u8, tr(name))
-                                    .changed()
-                            {
-                                l.random = false;
-                            }
-                        }
-                    });
-                if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
-                    ui.label(tr("Color"));
-                    ui.color_edit_button_srgb(&mut l.rgb);
-                    if matches!(l.effect, 6 | 9 | 10) {
-                        ui.label(tr("Second color"));
-                        ui.color_edit_button_srgb(&mut l.alt);
-                    }
-                }
-            });
-            if l.effect != 0 {
-                ui.add(
-                    Slider::new(&mut l.level, 0..=100)
-                        .suffix("%")
-                        .text(tr("Brightness")),
-                );
-            }
-            if matches!(l.effect, 4 | 5) {
-                ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
-            }
-            if l.effect == 4 {
-                ui.checkbox(&mut l.reverse, tr("Reverse direction"));
-            }
+            room_effect_controls(ui, l);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -1757,7 +1854,7 @@ impl App {
                     state.delete = false;
                 }
                 let key = state.name.trim();
-                let existing = next.scenes.get(key);
+                let existing = state.data.scenes.get(key);
                 if primary(
                     ui,
                     if existing.is_some() {
@@ -1765,20 +1862,17 @@ impl App {
                     } else {
                         tr("Save scene")
                     },
-                    !key.is_empty() && existing != Some(l) && !next.timelines.contains_key(key),
+                    !key.is_empty()
+                        && key.len() <= 256
+                        && !key.chars().any(char::is_control)
+                        && existing != Some(l)
+                        && !state.data.timelines.contains_key(key),
                 ) {
-                    next.scenes.insert(key.to_owned(), *l);
-                    state.delete = false;
+                    update = Some((key.to_owned(), *l));
                 } else if existing.is_some() {
                     if state.delete {
                         if command(ui, tr("Remove scene and its links")).clicked() {
-                            next.global.retain(|link| !link.uses_scene(key));
-                            next.scenes.remove(key);
-                            for game in next.games.values_mut() {
-                                game.scenes.retain(|_, s| s != key);
-                            }
-                            state.name.clear();
-                            state.delete = false;
+                            remove = Some(key.to_owned());
                         }
                         if command(ui, tr("Cancel")).clicked() {
                             state.delete = false;
@@ -1789,7 +1883,35 @@ impl App {
                 }
             });
         });
-        self.store_preferences(next);
+        // An external settings change or storage error must not make the
+        // editor appear to have removed/saved a scene that is still on disk.
+        if update.is_some() || remove.is_some() {
+            let mut next = self.desk.prefs.data.clone();
+            let removed = remove.is_some();
+            if let Some(key) = remove {
+                next.global.retain(|link| !link.uses_scene(&key));
+                next.scenes.remove(&key);
+                for game in next.games.values_mut() {
+                    game.scenes.retain(|_, s| s.as_str() != key.as_str());
+                }
+            } else if let Some((key, light)) = update {
+                next.scenes.insert(key, light);
+            }
+            if self.store_preferences(next) {
+                let state = &mut self.desk.prefs;
+                if removed {
+                    state.name.clear();
+                }
+                state.delete = false;
+                // Preserve the independent Quick Effects draft. Only clear
+                // its saved-scene selection when that source no longer matches.
+                if !state.quick_name.is_empty()
+                    && state.data.scenes.get(&state.quick_name) != Some(&state.quick_light)
+                {
+                    state.quick_name.clear();
+                }
+            }
+        }
         if self.hardware.lighting_disabled {
             caption(
                 ui,
@@ -1801,7 +1923,6 @@ impl App {
         }
         let chosen = self.desk.prefs.light;
         let name = self.desk.prefs.name.clone();
-        self.scene_stop_controls(ui);
         self.scene_play_controls(
             ui,
             if name.is_empty() {
@@ -1893,6 +2014,46 @@ impl App {
             });
         });
     }
+}
+
+// A single local editor for both preset drafts. Only explicit playback or
+// saving a named scene changes anything outside these UI fields.
+fn room_effect_controls(ui: &mut Ui, l: &mut Light) {
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in FX.iter().enumerate() {
+            if (i != 10 || crate::meter::AVAILABLE)
+                && ui
+                    .selectable_value(&mut l.effect, i as u8, tr(name))
+                    .changed()
+            {
+                l.random = false;
+            }
+        }
+    });
+    ui.add_space(8.);
+    ui.horizontal_wrapped(|ui| {
+        if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
+            ui.label(tr("Color"));
+            ui.color_edit_button_srgb(&mut l.rgb);
+            if matches!(l.effect, 6 | 9 | 10) {
+                ui.label(tr("Second color"));
+                ui.color_edit_button_srgb(&mut l.alt);
+            }
+        }
+        if l.effect != 0 {
+            ui.add(
+                Slider::new(&mut l.level, 0..=100)
+                    .suffix("%")
+                    .text(tr("Brightness")),
+            );
+        }
+        if matches!(l.effect, 4 | 5) {
+            ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
+        }
+        if l.effect == 4 {
+            ui.checkbox(&mut l.reverse, tr("Reverse direction"));
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -2553,6 +2714,48 @@ mod tests {
     }
 
     #[test]
+    fn gamer_room_tabs_keep_quick_and_named_scene_drafts_separate() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        Language::English.activate();
+        configure_fonts(&ctx);
+        app.desk.prefs.name = "Named draft".into();
+        app.desk.prefs.light.level = 71;
+        app.desk.prefs.quick_light.level = 22;
+        let before = app.desk.prefs.data.clone();
+        for width in [680., 1500.] {
+            for tab in [
+                RoomTab::Quick,
+                RoomTab::Scenes,
+                RoomTab::Ambient,
+                RoomTab::Wifi,
+            ] {
+                app.desk.prefs.room_tab = tab;
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                        ..Default::default()
+                    },
+                    |ui| app.gamer_room(ui),
+                );
+                let shown = |label: &str| {
+                    frame.shapes.iter().any(|s| {
+                        matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text() == label)
+                    })
+                };
+                assert_eq!(shown(tr("Save scene")), tab == RoomTab::Scenes);
+                assert_eq!(app.desk.prefs.name, "Named draft");
+                assert_eq!(app.desk.prefs.light.level, 71);
+                assert_eq!(app.desk.prefs.quick_light.level, 22);
+                assert!(app.desk.prefs.data == before);
+                assert!(app.pending.is_none() && app.scan.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn shortcuts_and_scene_targets_follow_the_available_editors() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -2593,6 +2796,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        app.desk.prefs.room_tab = RoomTab::Scenes;
         let scenes = room(&mut app);
         assert!(scenes.iter().any(|s| s == "LIGHTING SCENES"));
         assert!(!scenes.iter().any(|s| s == "SYNC LIGHTING"));
@@ -2606,7 +2810,9 @@ mod tests {
         );
         app.set_lighting_management(false);
         let paused = room(&mut app);
-        assert!(paused.iter().any(|s| s == "WI-FI LIGHTS"));
+        app.desk.prefs.room_tab = RoomTab::Wifi;
+        let wifi = room(&mut app);
+        assert!(wifi.iter().any(|s| s == "WI-FI LIGHTS"));
         assert!(paused.iter().any(|s| s == "LIGHTING SCENES"));
         assert!(!paused.iter().any(|s| s == "SYNC LIGHTING"));
     }

@@ -23,7 +23,7 @@ fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
             });
         }
         "Audio Meter" => {
-            ui.collapsing(tr("Additional effect settings"), |ui| {
+            expandable_subcard(ui, tr("Additional effect settings"), None, |ui| {
                 edit.color(ui, "Color", [0, 255, 0], fill)
             });
             let mut gain = value(edit, "Color boost", 100);

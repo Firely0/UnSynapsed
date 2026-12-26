@@ -1113,6 +1113,36 @@ impl App {
         }
     }
 
+    // Use only the selected device's successful polling reading. The same
+    // predicate controls both the heading and removal of the old caption.
+    pub(super) fn polling_header_saved(&self, pid: u16, tab: &str) -> Option<(u8, u16)> {
+        if self.hardware.selected != Some(pid)
+            || !self.hardware.connected.contains(&pid)
+            || self.polling_preview(pid)
+            || self.polling_profile_pending(pid)
+            || self.hardware.pending_read(pid)
+        {
+            return None;
+        }
+        let mut readings = self
+            .hardware
+            .readings
+            .iter()
+            .filter_map(|(c, result, next)| {
+                if c.tab_for(pid) == tab
+                    && control_group(*c) == "Polling Rate"
+                    && matches!(result, Ok(Value::Polling(_)))
+                    && matches!(next, Some(Value::Polling(_)))
+                {
+                    c.saved_polling()
+                } else {
+                    None
+                }
+            });
+        let saved = readings.next()?;
+        readings.next().is_none().then_some(saved)
+    }
+
     pub(super) fn product_controls(&mut self, ui: &mut Ui, pid: u16, filter: Option<(&str, &str)>) {
         let p = &PRODUCTS[&pid];
         if self.hardware.selected != Some(pid) && !self.hardware.readings.is_empty() {
@@ -1141,6 +1171,11 @@ impl App {
         let preview = self.catalog_preview(pid);
         let polling_preview = self.polling_preview(pid);
         let polling_pending = self.polling_profile_pending(pid);
+        let header_saved = filter.and_then(|(tab, group)| {
+            (group == "Polling Rate")
+                .then(|| self.polling_header_saved(pid, tab))
+                .flatten()
+        });
         let fallback = crate::product::Profiles::default();
         let profiles = self.library.products.get(&p.model).unwrap_or(&fallback);
         let name = profiles.selected.clone();
@@ -1295,7 +1330,9 @@ impl App {
                     if c.label() == "Polling" && !performance_card {
                         ui.label(tr("The frequency (Hz) of data updates in a second."));
                     }
-                    let show_name = c.label() != "Polling" && !group.eq_ignore_ascii_case(c.label());
+                    let show_name = c.label() != "Polling"
+                        && !group.eq_ignore_ascii_case(c.label())
+                        && !(group == "LED Indicator" && matches!(c, Control::Indicator(_)));
                     let initial = match *c {
                         Control::Camera(crate::catalog::camera::Property::Picture) => crate::catalog::camera::Picture::draft(pid).map(Value::Picture),
                         Control::Camera(prop) => settings
@@ -1475,7 +1512,10 @@ impl App {
                     caption(ui, trf!("{0} · Manage device lighting is off in Settings.", tr(c.label())));
                     return;
                 }
-                let show_name = filter.is_none_or(|(_, group)| !group.eq_ignore_ascii_case(control_title(pid, *c)));
+                let show_name = filter.is_none_or(|(_, group)| {
+                    !(group == "Polling Rate" && c.label() == "Polling")
+                        && !group.eq_ignore_ascii_case(control_title(pid, *c))
+                });
                 if wheel_card {
                     if matches!(c, Control::SmartReel) {
                         ui.separator();
@@ -1487,7 +1527,7 @@ impl App {
                     ui.separator();
                 }
                 if power_card && matches!(c, Control::Timer(crate::catalog::timers::Field::DimTime(_) | crate::catalog::timers::Field::SleepTime(_), _)) {
-                    ui.add_space(6.);
+                    ui.add_space(2.);
                 }
                 let menu = filter.is_some()
                     && !c.live_only_for(pid)
@@ -1496,7 +1536,8 @@ impl App {
                     && result.is_ok()
                     && next.is_some()
                     && !matches!(next, Some(Value::StreamLevel(_)));
-                if !menu && show_name {
+                if !menu && show_name && !matches!(next, Some(Value::Toggle(_)) if idle_power_toggle(pid, *c))
+                    && !(power_card && compact_idle_duration(pid, *c) && result.is_ok() && next.is_some()) {
                     overline(ui, tr(control_title(pid, *c)));
                 }
                 let (Ok(old), Some(edit)) = (result.as_ref(), next.as_mut()) else {
@@ -1614,7 +1655,13 @@ impl App {
                         caption(ui, trf!("Up to {0} Hz on this connection.", rate_limit));
                     }
                     if let Some(note) = crate::catalog::polling::mouse_hint(pid, polling_receiver, shared_dock, *c) {
-                        caption(ui, notice(note));
+                        let prefix = c.saved_polling().filter(|saved| Some(*saved) == header_saved)
+                            .map(|(slot, hz)| format!("Slot {slot} saved rate {hz} Hz."));
+                        let remaining = prefix.as_deref().and_then(|prefix| note.strip_prefix(prefix))
+                            .unwrap_or(&note).trim();
+                        if !remaining.is_empty() {
+                            caption(ui, notice(remaining));
+                        }
                     }
                     return;
                 }
@@ -1715,7 +1762,13 @@ impl App {
                         pid, polling_receiver, shared_dock, *c,
                     )
                 {
-                    caption(ui, notice(note));
+                    let prefix = c.saved_polling().filter(|saved| Some(*saved) == header_saved)
+                        .map(|(slot, hz)| format!("Slot {slot} saved rate {hz} Hz."));
+                    let remaining = prefix.as_deref().and_then(|prefix| note.strip_prefix(prefix))
+                        .unwrap_or(&note).trim();
+                    if !remaining.is_empty() {
+                        caption(ui, notice(remaining));
+                    }
                 }
                 if has_stage_options(pid, *edit) {
                     self.hardware.stage_draft = Some((*edit, options.clone()));
@@ -2301,6 +2354,53 @@ struct CardProfiles {
     entries: Vec<CardProfileEntry>,
     model_values: Vec<String>,
 }
+// Reserve only a compact header slot; the existing editor still owns the
+// toggle, its enabled state, profile actions and completed-edit handling.
+pub(in crate::ui) fn idle_power_heading(ui: &mut Ui, title: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(crate::i18n::uppercase(title))
+                .size(15.)
+                .color(GREEN),
+        );
+        let (rect, _) = ui.allocate_exact_size(vec2(32., 26.), Sense::hover());
+        if let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) {
+            ui.data_mut(|d| d.insert_temp(id.with("idle-power-header"), rect));
+        }
+    });
+    ui.add_space(6.);
+}
+
+fn idle_power_header_switch(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
+    let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) else {
+        return false;
+    };
+    let Some(rect) = ui.data_mut(|d| {
+        let key = id.with("idle-power-header");
+        let rect = d.get_temp::<Rect>(key);
+        d.remove::<Rect>(key);
+        rect
+    }) else {
+        return false;
+    };
+    let mut header = child(ui, rect, "idle-power-header-switch");
+    field_switch(&mut header, on, "").on_hover_text(label);
+    true
+}
+
+fn compact_idle_duration(pid: u16, c: Control) -> bool {
+    idle_power_toggle(pid, c)
+        && matches!(
+            c,
+            Control::Timer(
+                crate::catalog::timers::Field::DimTime(_)
+                    | crate::catalog::timers::Field::SleepTime(_),
+                _
+            ) | Control::SilenceTimeout
+                | Control::Sleep(_)
+        )
+}
+
 fn card_scope() -> Id {
     Id::new("device-card-profile-scope")
 }
@@ -2351,6 +2451,7 @@ fn card_options(ui: &mut Ui, card: &CardProfiles) {
 pub(in crate::ui) fn end_card_profiles(ui: &mut Ui, id: Id, at: Pos2, tip: &str) {
     let card = ui.data_mut(|d| {
         d.remove::<Id>(card_scope());
+        d.remove::<Rect>(id.with("idle-power-header"));
         d.remove_temp::<CardProfiles>(id).unwrap_or_default()
     });
     let profile_only = tip.is_empty();
@@ -2434,6 +2535,7 @@ fn profile_menu(
     // Switches already have a label. Anchor the menu beside the switch,
     // leaving the full width for any manual slider below it.
     use crate::catalog::camera::{Feature, Property};
+    let compact_power_toggle = matches!(value, Value::Toggle(_)) && idle_power_toggle(pid, c);
     let switch = matches!((c,value),(Control::Camera(p),Value::Optics(d)) if
         d.auto.is_some() || p==Property::LowLight || matches!(p,Property::Isp(f) if f.toggle()||f==Feature::Compression));
     let dsp = matches!(c, Control::Processor(_));
@@ -2444,7 +2546,7 @@ fn profile_menu(
         && matches!(control_group(c), "Sensitivity" | "Polling Rate");
     let power_detail = power_description(pid, c);
     let tracking = c == Control::Tracking;
-    let inline = wheel && ui.available_width() >= 310.
+    let inline = (wheel || compact_power_toggle) && ui.available_width() >= 310.
         || (gaming
             || switch && ui.available_width() >= 310.
             || dsp && ui.available_width() >= 398.)
@@ -2515,6 +2617,8 @@ fn profile_menu(
                 _ => tr("The frequency (Hz) of data updates in a second."),
             });
         } else if show_name
+            && !compact_idle_duration(pid, c)
+            && !compact_power_toggle
             && !switch
             && !dsp
             && !gaming
@@ -2543,7 +2647,7 @@ fn profile_menu(
                 _ => tr("The frequency (Hz) of data updates in a second."),
             };
             ui.label(RichText::new(detail).color(INK));
-        } else if show_name && !switch && !dsp && !gaming && !wheel {
+        } else if show_name && !compact_power_toggle && !switch && !dsp && !gaming && !wheel {
             if live.is_some() {
                 overline(ui, tr(control_title(pid, c)));
             } else {
@@ -2647,9 +2751,15 @@ fn support_text(p: &crate::catalog::Product) -> String {
         .join(" · ")
 }
 
+fn idle_power_toggle(pid: u16, c: Control) -> bool {
+    c.tab_for(pid) == "Power"
+        && matches!(control_group(c), "Dim Lighting" | "Wireless Power Saving")
+}
+
 fn control_title(pid: u16, c: Control) -> &'static str {
     match c {
         Control::FreeSpin => "Scrolling Mode",
+        Control::Indicator(_) => "LED Indicator",
         Control::SilenceDetection | Control::SilenceTimeout
             if crate::catalog::PRODUCTS
                 .get(&pid)
@@ -3851,18 +3961,13 @@ fn value_editor(
                 ui.label(tr("This function applies to the entire OLED display."));
                 amount(ui, "oled", n, Setting::minimum(pid)..=100, 1, "%", true);
             } else if matches!(s, Setting::Home | Setting::Dim) {
-                ui.label(if s == Setting::Home {
-                    tr("Show the home screen after (seconds)")
-                } else {
-                    tr("Dim the display after (minutes)")
-                });
                 power_presets(ui, n, s.choices(pid), |choice| {
                     if choice == 0 {
                         notice(s.describe(choice))
                     } else if s == Setting::Home {
-                        (u16::from(choice) * 5).to_string()
+                        trf!("{0} sec", u16::from(choice) * 5)
                     } else {
-                        choice.to_string()
+                        trf!("{0} min", choice)
                     }
                 });
             } else if s == Setting::Warning {
@@ -4084,6 +4189,11 @@ fn value_editor(
                 *gaming = i != 0;
             }
         }
+        (_, Value::Toggle(on)) if idle_power_toggle(pid, c) => {
+            if !idle_power_header_switch(ui, on, tr(control_title(pid, c))) {
+                field_switch(ui, on, tr(control_title(pid, c)));
+            }
+        }
         (_, Value::Toggle(on)) => {
             ui.horizontal(|ui| {
                 let (b, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
@@ -4211,9 +4321,9 @@ fn value_editor(
             });
         }
         (_, Value::Indicator(mode)) => {
-            ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
                 for m in 1..=3 {
-                    ui.selectable_value(mode, m, notice(Value::Indicator(m).display()));
+                    ui.radio_value(mode, m, notice(Value::Indicator(m).display()));
                 }
             });
         }

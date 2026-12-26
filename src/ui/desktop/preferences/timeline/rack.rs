@@ -427,8 +427,8 @@ impl Editor {
         let mut action = None;
         ScrollArea::vertical()
             .id_salt("layers")
-            .auto_shrink([false, false])
-            .max_height((height * 0.45).max(148.))
+            .auto_shrink([false, true])
+            .max_height((height * 0.40).clamp(64., 180.))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.;
                 let mut prior = None;

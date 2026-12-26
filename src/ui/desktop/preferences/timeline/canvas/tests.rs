@@ -316,3 +316,14 @@ fn arrangement_is_scoped_and_survives_saving_a_timeline() {
     assert_ne!(color(Output::Mouse), color(Output::Dock));
     assert_eq!(color(Output::Mouse), color(Output::Product(619)));
 }
+
+#[test]
+fn gamer_room_default_overview_cards_do_not_overlap() {
+    for extent in [220., 420., 800., 1280.] {
+        for count in 1..=4 {
+            let half = overview_half_extent(extent, count, 145.);
+            let spacing = (extent - 2. * half - 12.) / count as f32;
+            assert!(spacing >= 2. * half + 5.9);
+        }
+    }
+}

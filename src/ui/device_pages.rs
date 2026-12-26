@@ -166,7 +166,7 @@ impl App {
             ui,
             rect(a, 0., 0., 600., 80. + matcher_height),
             tr("SENSITIVITY MATCHER"),
-            tr("Enter a known DPI or compare two mouse movements over the same marked distance."),
+            &matcher::prompts().join("\n"),
         );
         let mut sub = child(ui, rect(a, 40., 68., 520., matcher_height), "matcher-card");
         self.matcher_controls(&mut sub, None);
@@ -449,62 +449,38 @@ impl App {
                 }
             });
         } else {
-            let mut detail =
-                tr("Quick Effects update all mouse zones. Use Advanced for one zone.").to_owned();
-            if shared {
-                detail.push('\n');
-                detail.push_str(tr(
-                    "Copy a lighting effect to update the mouse and dock together.",
-                ));
-            }
             fit_label(
                 ui,
-                rect(a, 40., 112., 520., 66.),
+                rect(a, 40., 112., 520., 48.),
                 Align::LEFT,
-                &detail,
+                tr("Quick Effects update all mouse zones. Use Advanced for one zone."),
                 14.,
                 INK,
             );
         }
-        // Keep the controls in one flow. A long effect name, copy link or hex
-        // entry can wrap and must move the following row down with it.
-        let mut sub = child(ui, rect(a, 40., 182., 520., 166.), "effects");
+        // Keep the selector, copy action and effect-specific controls in flow.
+        // Quick mode does not reserve the taller advanced zone-picker area.
+        let top = if self.desk.advanced { 188. } else { 164. };
+        let mut sub = child(ui, rect(a, 40., top, 520., 348. - top), "effects");
         let (copy, both) = sub
             .horizontal_wrapped(|ui| {
-                ComboBox::from_id_salt("effect")
-                    .width(150.)
-                    .selected_text(tr(FX[l.effect as usize]))
-                    .show_ui(ui, |ui| {
-                        for (i, s) in FX.iter().enumerate() {
-                            if !Light::available(i as u8, false) {
-                                continue;
-                            }
-                            if ui.selectable_value(&mut l.effect, i as u8, tr(s)).changed() {
-                                l.random = false;
-                            }
+                preset::effect_combo(ui, "effect", tr(FX[l.effect as usize]), |ui| {
+                    for (i, s) in FX.iter().enumerate() {
+                        if !Light::available(i as u8, false) {
+                            continue;
                         }
-                    });
+                        if ui.selectable_value(&mut l.effect, i as u8, tr(s)).changed() {
+                            l.random = false;
+                        }
+                    }
+                });
                 let both = shared && Light::available(l.effect, true);
                 let label = if both {
                     tr("Copy to mouse and dock zones")
                 } else {
                     tr("Copy to mouse zones")
                 };
-                let (area, _) = ui.allocate_exact_size(
-                    vec2(35. + text_width(ui, label, 14.), 28.),
-                    Sense::hover(),
-                );
-                let c = area.left_center() + vec2(12., 0.);
-                for i in 0..30 {
-                    let d = Vec2::angled(i as f32 * std::f32::consts::TAU / 30.);
-                    line(
-                        ui,
-                        c + d * 8.,
-                        c + d * 12.,
-                        Color32::from(ecolor::Hsva::new(i as f32 / 30., 1., 1., 1.)),
-                    );
-                }
-                (link_at(ui, c + vec2(23., 0.), label), both)
+                (ui.link(label).clicked(), both)
             })
             .inner;
         if copy {
@@ -1067,8 +1043,12 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
                     assert!(labels.contains(&tr(name)), "{} {name}", language.code());
                 }
             } else {
-                let hint = tr("Copy a lighting effect to update the mouse and dock together.");
-                assert!(labels.iter().any(|s| s.contains(hint)));
+                let hint = tr("Quick Effects update all mouse zones. Use Advanced for one zone.");
+                assert!(
+                    labels.iter().any(|s| s.contains(hint)),
+                    "{} {hint}",
+                    language.code()
+                );
             }
         }
     }
