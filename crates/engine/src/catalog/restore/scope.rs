@@ -217,7 +217,9 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         System(_) | Laptop(_) | PerformanceMode | SystemFans | MicMute | StreamFirmware
         | StreamBrightness | PodBattery | MicrophoneMute | MicrophoneVolume | Pump | Ports
         | Radiator | Cooler(_) | Fan(_) | Vent(_) | DischargeCurve | Battery(_) => false,
-        SmartDimming => catalog::smart_dimming::model(pid),
+        // A per-slot Smart Dimming read or explicit edit is not evidence
+        // that the host should reapply firmware state on reconnect.
+        SmartDimming => false,
     }
 }
 

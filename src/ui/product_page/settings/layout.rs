@@ -88,6 +88,12 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
                 if pairing_card(p, "Customize") {
                     words.push(PAIRING);
                 }
+                if crate::game_keys::software_snap_tap(p) {
+                    words.push(crate::game_keys::PANEL);
+                }
+                if crate::catalog::gaming::software(p) {
+                    words.push(crate::catalog::gaming::TITLE);
+                }
                 (p.pid, words.join("\n").to_lowercase())
             })
             .collect()
@@ -262,14 +268,16 @@ impl App {
                 "Configure lighting rules for display power and inactivity.",
             )),
             ("Lighting", "Smart Dimming")
-                if crate::catalog::smart_dimming::official_native(p.pid) =>
+                if g.hardware.is_some()
+                    && crate::catalog::smart_dimming::official_native(p.pid) =>
             {
                 Some(tr(
                     "Native firmware dimming during wireless mouse movement.",
                 ))
             }
             ("Lighting", "Smart Dimming")
-                if crate::catalog::smart_dimming::unofficial_native(p.pid) =>
+                if g.hardware.is_some()
+                    && crate::catalog::smart_dimming::unofficial_native(p.pid) =>
             {
                 Some(tr(
                     "Native firmware dimming observed over Mouse Dock Pro. USB configuration verified; physical dimming not observed over USB.",
@@ -570,6 +578,25 @@ mod tests {
             assert!(!lighting.iter().any(|g| g.name == MATCHER));
         }
         assert!(count > 0);
+    }
+
+    #[test]
+    fn snap_tap_and_gaming_mode_are_searchable_without_a_layout() {
+        let keypad = &PRODUCTS[&0x0113];
+        assert!(keypad.layout().buttons.is_empty());
+        assert!(matches_extra(keypad, "snap tap"));
+        assert!(matches_extra(keypad, "gaming mode"));
+        for p in PRODUCTS.values() {
+            assert_eq!(
+                p.matches_setting("snap tap") || matches_extra(p, "snap tap"),
+                crate::game_keys::software_keyboard(p),
+                "{:04X}",
+                p.pid
+            );
+            if crate::catalog::gaming::software(p) {
+                assert!(matches_extra(p, "gaming mode"), "{:04X}", p.pid);
+            }
+        }
     }
 
     #[test]

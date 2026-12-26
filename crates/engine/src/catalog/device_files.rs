@@ -242,6 +242,16 @@ struct Lighting {
     logo: Option<Logo>,
     map: Option<Map>,
     windows_lighting: Option<Bare>,
+    smart_dimming: Option<SmartDimming>,
+}
+/// Several physical receivers can share a child ID. The firmware setting
+/// can be available through just one of them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmartDimming {
+    status: Statuses,
+    #[serde(default)]
+    through: Vec<Id>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -424,7 +434,8 @@ impl Device {
             lighting.brightness,
             lighting.logo,
             lighting.map,
-            lighting.windows_lighting
+            lighting.windows_lighting,
+            lighting.smart_dimming
         );
         if let Some(status) = self.memory.as_ref().and_then(|m| m.status.as_ref()) {
             all.insert("memory", status);
@@ -454,6 +465,25 @@ impl Device {
                 status,
                 Some(Status::Known | Status::Confirmed | Status::Broken)
             )
+    }
+
+    fn smart_dimming_on(&self, via: Via, through: Option<Id>) -> bool {
+        self.offers("lighting.smart_dimming", via)
+            && match through {
+                None => !via.paired(),
+                Some(id) => {
+                    via.paired()
+                        && self
+                            .lighting
+                            .smart_dimming
+                            .as_ref()
+                            .is_some_and(|feature| feature.through.contains(&id))
+                        && self
+                            .connections
+                            .all()
+                            .any(|(v, c)| v == via && c.through.contains(&id))
+                }
+            }
     }
 
     /// A shared maximum applies to fast links only. The same device may
@@ -511,6 +541,25 @@ impl Device {
                 !map.layouts.is_empty()
                     && map.layouts.iter().collect::<BTreeSet<_>>().len() == map.layouts.len(),
                 "List each LED layout exactly once"
+            );
+        }
+        if let Some(dimming) = &l.smart_dimming {
+            let mut listed = 0;
+            for (via, c) in self.connections.all().filter(|(v, _)| v.paired()) {
+                let count = c
+                    .through
+                    .iter()
+                    .filter(|id| dimming.through.contains(id))
+                    .count();
+                ensure!(
+                    (count > 0) == self.offers("lighting.smart_dimming", via),
+                    "Smart Dimming needs the exact receivers for {via:?}"
+                );
+                listed += count;
+            }
+            ensure!(
+                listed == dimming.through.len(),
+                "List each Smart Dimming receiver once and only if it can pair"
             );
         }
         if let Some(b) = &l.brightness {
@@ -684,6 +733,12 @@ impl Device {
                         .is_some_and(|s| *s != Status::None),
                     "A test covers {name}, which this connection does not have"
                 );
+                if name == "lighting.smart_dimming" && r.connection.paired() {
+                    ensure!(
+                        self.smart_dimming_on(r.connection, r.through),
+                        "A Smart Dimming test must name a supported receiver"
+                    );
+                }
             }
         }
         for (name, status) in statuses {
@@ -846,7 +901,7 @@ impl Device {
             {
                 let link = Link {
                     pid: c.id.0,
-                    io: Box::new(Paired(dock)),
+                    io: Box::new(NoTraffic(Some(dock))),
                 };
                 let (get, set) =
                     power::threshold_transactions(&link, u8::from_str_radix(&address, 16)?)?;
@@ -862,6 +917,17 @@ impl Device {
             options.push("scroll".into());
         }
         options.extend(lights.iter().map(|code| format!("led={code}")));
+        // The catalog records a protocol once per child PID even if only a
+        // dock provides it. Check the individual routes separately below.
+        if !via.paired()
+            && master.is_none()
+            && self
+                .connections
+                .all()
+                .any(|(v, other)| other.id == c.id && self.offers("lighting.smart_dimming", v))
+        {
+            options.push("smart-dim".into());
+        }
         if options.is_empty() {
             options.push("-".into());
         }
@@ -874,6 +940,11 @@ impl Device {
     }
 
     fn check_paired(&self, via: Via, c: &Connection, dock: u16) -> Result<()> {
+        ensure!(
+            self.smart_dimming_on(via, Some(Id(dock)))
+                == smart_dimming::available(c.id.0, Some(dock)),
+            "Smart Dimming differs on {via:?} via {dock:04X}"
+        );
         let receiver = self
             .connections
             .receiver
@@ -1098,11 +1169,11 @@ fn device_file_quirks_match_the_code() {
     }
 }
 
-/// A device behind a dock. Nothing here may send a request.
-struct Paired(u16);
-impl crate::link::Transport for Paired {
+/// A direct or paired device. Nothing here may send a request.
+struct NoTraffic(Option<u16>);
+impl crate::link::Transport for NoTraffic {
     fn paired_receiver(&self) -> Option<(u16, bool)> {
-        Some((self.0, false))
+        self.0.map(|id| (id, false))
     }
     fn send(&mut self, _: &[u8; 90]) -> Result<()> {
         panic!("Sent a request")
@@ -1142,6 +1213,11 @@ fn device_files_match_the_code_on_every_connection() {
             let through = if via.paired() {
                 c.through.iter().map(|r| Some(r.0)).collect()
             } else {
+                assert_eq!(
+                    d.smart_dimming_on(via, None),
+                    smart_dimming::available(id, None),
+                    "{at}"
+                );
                 vec![None]
             };
             for dock in through {
@@ -1401,6 +1477,49 @@ fn a_dock_cannot_invent_controls_or_change_their_addresses() -> Result<()> {
         let mat = d.connections.hyperflux.as_ref().unwrap();
         d.check_paired(Via::Hyperflux, mat, 0xcf)?;
     }
+    Ok(())
+}
+
+#[test]
+fn smart_dimming_evidence_does_not_follow_the_shared_mouse_id() -> Result<()> {
+    let text = fixture(0xaa);
+    let d = Device::parse(text)?;
+    let name = "lighting.smart_dimming";
+    let dock = d.connections.dock.as_ref().unwrap();
+    assert_eq!(d.shown(name, Via::Cable, None), Some(Status::Confirmed));
+    assert_eq!(
+        d.shown(name, Via::Dock, Some(Id(0xa4))),
+        Some(Status::Confirmed)
+    );
+    assert_eq!(d.evidence(name, Via::Dock, dock), None);
+    assert_eq!(d.statuses()[name].on(Via::Dock), Some(&Status::Known));
+    assert!(d.smart_dimming_on(Via::Cable, None));
+    assert!(d.smart_dimming_on(Via::Dock, Some(Id(0xa4))));
+    for (via, pid, through) in [
+        (Via::Receiver, 0xab, None),
+        (Via::Bluetooth, 0xac, None),
+        (Via::Dock, 0xab, Some(0xf1)),
+        (Via::Dock, 0xab, Some(0xb3)),
+        (Via::Hyperflux, 0xab, Some(0xcf)),
+    ] {
+        assert!(!d.smart_dimming_on(via, through.map(Id)));
+        assert_eq!(d.shown(name, via, through.map(Id)), None);
+        let mut link = Link {
+            pid,
+            io: Box::new(NoTraffic(through)),
+        };
+        assert!(smart_dimming::read(&mut link).is_err());
+        let old = Value::SmartDimming(false, 25);
+        let new = Value::SmartDimming(true, 50);
+        assert!(smart_dimming::change(&mut link, old, new, Some(1)).is_err());
+    }
+    // Neither a misattributed test nor a broader declaration can grant
+    // another receiver access to the active-slot command.
+    let wrong = text.replace(r#"through = "00A4""#, r#"through = "00F1""#);
+    assert!(Device::parse(&wrong).is_err());
+    let extra = text.replace(r#"through = ["00A4"]"#, r#"through = ["00A4", "00F1"]"#);
+    let extra = Device::parse(&extra)?;
+    assert!(extra.check_paired(Via::Dock, dock, 0xf1).is_err());
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use crate::{
     catalog::buttons::live::Plan as ButtonPlan,
     catalog::onboard::local::desktop::assignments::{Actions, OutputBank},
     game_keys::{
-        assignments::{Sources, check_source, linkable, supported},
+        assignments::{Sources, check_source, linkable_profile, supported},
         pointer,
     },
     product::{Assignment, AssignmentLabel, defaults, function_row::Row as FunctionRow},
@@ -83,7 +83,7 @@ impl Config {
         sources: Sources<'_>,
     ) -> Result<Self> {
         ensure!(
-            linkable(p, p.family == "Mouse"),
+            linkable_profile(p, p.family == "Mouse", store, &store.selected),
             "No local input assignments on this device"
         );
         Self::compile(p, Some(store), macros, Some(sources))
@@ -415,6 +415,7 @@ impl Routing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game_keys::assignments::linkable;
     use crate::{
         bindings::{Binding, Step},
         catalog::{PRODUCTS, onboard},
@@ -696,7 +697,7 @@ mod tests {
             game: "Game".into(),
             profile: "Playing".into(),
             path: std::env::temp_dir().join(path),
-            pairs_allowed: config.pairs_allowed(false),
+            activation: config.activation(false, false),
             config,
             stream: None,
             typing: false,
@@ -716,7 +717,7 @@ mod tests {
             // Simulate an X11 window ID and an AX process/window pair.
             // The full path disambiguates two identical executable names.
             let selected = Some(paths[from].as_path());
-            assert_eq!(Session::select_link(&mut links, selected), Some(from));
+            assert_eq!(Session::select_link(&mut links, selected)?, Some(from));
             links[from].active = Some((
                 Target {
                     app: "game".into(),
@@ -731,7 +732,7 @@ mod tests {
                 panic!()
             };
             for _ in 0..3 {
-                assert_eq!(Session::select_link(&mut links, selected), Some(from));
+                assert_eq!(Session::select_link(&mut links, selected)?, Some(from));
                 assert!(buttons.upgrade().is_some() && dpi.upgrade().is_some());
                 assert!(links[from].local_buttons().is_none());
                 assert!(links[from].local_sensitivity(None).is_none());
@@ -740,7 +741,7 @@ mod tests {
             links[from].typing = from == 1;
             let next = 1 - from;
             assert_eq!(
-                Session::select_link(&mut links, Some(&paths[next])),
+                Session::select_link(&mut links, Some(&paths[next]))?,
                 Some(next)
             );
             assert!(links.iter().all(|s| s.active.is_none()));
@@ -758,7 +759,7 @@ mod tests {
             ));
             let (_, previous) = links[0].local_buttons().unwrap().focus.unwrap();
             for _ in 0..3 {
-                assert_eq!(Session::select_link(&mut links, path), None);
+                assert_eq!(Session::select_link(&mut links, path)?, None);
                 assert!(previous.upgrade().is_none());
                 assert!(links.iter_mut().all(|s| !s.active()
                     && s.local_buttons().is_none()
@@ -791,7 +792,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Release);
         let (_, refocused) = s.local_buttons().unwrap().focus.unwrap();
         assert!(refocused.upgrade().is_some() && buttons.upgrade().is_none());
-        s.release_focus();
+        s.release_focus()?;
         assert!(refocused.upgrade().is_none() && dpi.upgrade().is_none());
         s.active = Some((target, None));
         let (_, next) = s.local_buttons().unwrap().focus.unwrap();

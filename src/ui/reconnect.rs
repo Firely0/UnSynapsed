@@ -47,8 +47,6 @@ struct Watch {
     checking: bool,
     due: bool,
     device_due: bool,
-    lighting_due: bool,
-    lighting_check_at: Instant,
     error: Option<String>,
 }
 impl Watch {
@@ -62,8 +60,6 @@ impl Watch {
             rate: Handover::Idle,
             due: true,
             device_due: Self::shared(unit.pid),
-            lighting_due: true,
-            lighting_check_at: Instant::now(),
             error: None,
         }
     }
@@ -89,8 +85,6 @@ impl Watch {
         if !online {
             self.due = true;
             self.device_due = Self::shared(self.unit.pid);
-            self.lighting_due = true;
-            self.lighting_check_at = Instant::now();
             self.rate = Handover::Idle;
         }
         self.online = Some(online);
@@ -314,8 +308,6 @@ impl State {
     pub fn selected(&mut self, pid: u16) {
         if let Some(watch) = self.watches.get_mut(&pid) {
             watch.due = true;
-            watch.lighting_due = true;
-            watch.lighting_check_at = Instant::now();
             watch.error = None;
             watch.rate = Handover::Idle;
         }
@@ -363,22 +355,6 @@ impl App {
         }
         device.profiles.get(self.restore_profile_name(unit.pid))
     }
-    pub(super) fn saved_lighting_options(
-        &self,
-        pid: u16,
-        target: &adaptive::Settings,
-    ) -> Option<adaptive::Options> {
-        let watch = self.reconnect.watches.get(&pid)?;
-        let saved = self.saved_settings(watch.unit)?;
-        if saved.paused
-            || saved.slot != target.slot
-            || self.restore_profile_name(pid) != target.profile
-        {
-            return None;
-        }
-        saved.lighting
-    }
-
     fn shared_settings(&self, unit: Unit) -> Option<&Saved> {
         self.restore_settings()
             .get(&unit.folder())
@@ -825,63 +801,6 @@ impl App {
             let unit = w.unit;
             let probe = audio_presence::supported(pid);
             if !w.ready(probe, now) {
-                // The normal restore has already been consumed. A separate
-                // lighting-only attempt also covers verified local profiles.
-                if !(!w.lighting_due
-                    || w.lighting_check_at > now
-                    || self.hardware.lighting_disabled
-                    || self.game_owns_profile(pid)
-                    || self.catalog_inactive(pid, false)
-                    || self.product.opened(pid) && self.product.edit_locally)
-                    && (!probe || w.online == Some(true))
-                {
-                    let request = self.saved_settings(unit).and_then(|saved| {
-                        Request::from_profile(
-                            unit,
-                            saved,
-                            self.library.products.get(&PRODUCTS[&pid].model),
-                            &self.library.macros,
-                            self.hardware.plates.get(&pid).copied(),
-                        )?
-                        .only_lighting()
-                    });
-                    let request = request.filter(|r| {
-                        r.rules.lighting.as_ref().is_some_and(|target| {
-                            target.slot.as_ref().is_none_or(|slot| {
-                                self.switching.identities.get(&pid) == Some(slot)
-                                    && self.active_catalog_slot(pid) == Some(slot.id)
-                            })
-                        })
-                    });
-                    let active = self.hardware.lighting_rules.get(&pid);
-                    let matched = request.as_ref().is_some_and(|r| {
-                        let mut target = r.rules.lighting.clone().expect("lighting-only request");
-                        if !adaptive::wireless(pid, &self.hardware.radios) {
-                            target.options.moving = None;
-                        }
-                        #[cfg(any(target_os = "windows", target_os = "macos"))]
-                        if !adaptive::desktop_power_supported(
-                            pid,
-                            self.hardware.desktop_power_capabilities,
-                        ) {
-                            target.options.sleep = false;
-                        }
-                        if target.options.enabled() {
-                            active == Some(&target)
-                        } else {
-                            active.is_none()
-                        }
-                    });
-                    if let Some(w) = self.reconnect.get(unit) {
-                        w.lighting_due = !matched;
-                        w.lighting_check_at = now + Duration::from_secs(4);
-                    }
-                    let request = request.filter(|_| !matched);
-                    if let Some(request) = request {
-                        self.send(Job::RestoreSettings(Box::new(request)));
-                        return;
-                    }
-                }
                 continue;
             }
             // Only the explicitly selected profile may take over a running
@@ -948,15 +867,7 @@ impl App {
                     self.hardware.plates.get(&pid).copied(),
                 )
             });
-            let local = restore::multi_slot(pid) && self.live_catalog_profile(pid);
             let request = request
-                .and_then(|request| {
-                    if local {
-                        request.only_native_dimming()
-                    } else {
-                        Some(request)
-                    }
-                })
                 .map(|mut request| {
                     if rate_done {
                         request.skip_polling();
@@ -966,6 +877,7 @@ impl App {
                 .filter(|_| {
                     !(self.game_owns_profile(pid)
                         || self.product.opened(pid) && self.product.edit_locally
+                        || restore::multi_slot(pid) && self.live_catalog_profile(pid)
                         || self.active_catalog_slot(pid).is_some()
                             && self.catalog_inactive(pid, false))
                 });
@@ -993,42 +905,18 @@ impl App {
                 continue;
             }
             // A profile switch may rearm its own settings but never a
-            // device-wide sensor or screen setting. Consume only after
-            // submission; a UI-side rejection has not attempted any write.
-            if w.device_due {
-                if let Some(shared) = shared {
-                    self.send(Job::RestoreSettings(Box::new(shared)));
-                    if self.pending.is_some()
-                        && let Some(w) = self.reconnect.get(unit)
-                    {
-                        w.device_due = false;
-                    }
-                    return;
-                }
-                w.device_due = false;
+            // device-wide sensor or screen setting. Consume before sending.
+            if std::mem::take(&mut w.device_due)
+                && let Some(shared) = shared
+            {
+                self.send(Job::RestoreSettings(Box::new(shared)));
+                return;
             }
-            if w.due {
-                if let Some(request) = request {
-                    #[cfg(windows)]
-                    if request.touches_gaming_mode()
-                        && crate::catalog::gaming::hybrid::test_connection(pid)
-                        && (self.hybrid_transition_busy(pid) || self.hybrid_waiting_for_off(pid))
-                    {
-                        continue;
-                    }
-                    let lighting = request.rules.lighting.is_some();
-                    self.send(Job::RestoreSettings(Box::new(request)));
-                    if self.pending.is_some()
-                        && let Some(w) = self.reconnect.get(unit)
-                    {
-                        w.due = false;
-                        if lighting {
-                            w.lighting_check_at = now + Duration::from_secs(4);
-                        }
-                    }
-                    return;
-                }
-                w.due = false;
+            if std::mem::take(&mut w.due)
+                && let Some(request) = request
+            {
+                self.send(Job::RestoreSettings(Box::new(request)));
+                return;
             }
         }
     }

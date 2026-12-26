@@ -4,8 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 use table::priority::{Row, Rule};
 
-/// Both editors use the same activation switch. The native worker and
-/// the reviewed software input session implement the condition separately.
+/// Restrict local playback without rewriting the keyboard’s saved pairs.
 pub(in crate::ui) fn gaming_only_option(ui: &mut Ui, value: &mut bool) -> bool {
     ui.scope(|ui| {
         ui.separator();
@@ -360,6 +359,13 @@ impl Capture {
                         line(ui, c + vec2(-8., 4.), c + vec2(-4., 8.), SOFT);
                         if recording {
                             ui.add_space(8.);
+                            // egui can deliver the same digit for the number row
+                            // and numpad. The list preserves distinct USB usages.
+                            if (0x59..=0x63)
+                                .any(|usage| map(usage).is_some_and(|id| keys.contains_key(&id)))
+                            {
+                                caption(ui, tr("Use the list below for number pad keys."));
+                            }
                             ui.horizontal(|ui| {
                                 let width = (ui.available_width() - 76.).max(60.);
                                 ComboBox::from_id_salt("choose-pair-key")
@@ -419,6 +425,29 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_a_disabled_pair_does_not_enable_it() {
+        let mut rule = Rule {
+            enabled: false,
+            rows: Vec::new(),
+        };
+        let mut capture = Capture::default();
+        for (a, b) in [(4, 7), (26, 22)] {
+            capture.start(0, None);
+            capture.release(&mut rule, Some(a));
+            capture.release(&mut rule, Some(b));
+            assert_eq!(
+                rule.rows,
+                [Row {
+                    first: a,
+                    second: b,
+                    mode: 0
+                }]
+            );
+            assert!(!rule.enabled);
+        }
+    }
+
     #[test]
     fn capture_waits_for_the_second_release_and_preserves_the_previous_pair() {
         let mut rule = Rule {

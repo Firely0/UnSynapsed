@@ -97,16 +97,6 @@ impl Switches {
     pub(super) fn invalidate(&mut self) {
         *self = Self::default();
     }
-    pub(in crate::ui) fn gate_stopped(&mut self, pid: u16) {
-        if self.waiting.is_none()
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|s| s.pid == pid && s.snap_tap_gated)
-        {
-            self.invalidate();
-        }
-    }
     pub(in crate::ui) fn received(&mut self, pid: u16, result: Result<Box<SwitchState>, String>) {
         if self.waiting != Some(pid) {
             return;
@@ -574,45 +564,9 @@ impl App {
         }
     }
     fn switch_request(&mut self, pid: u16, edit: Option<(Box<SwitchState>, Tuning)>) {
-        self.send(Job::Actuation(Request {
-            pid,
-            edit,
-            gate: None,
-        }));
+        self.send(Job::Actuation(Request { pid, edit }));
         if self.pending.is_some() {
             self.product.switches.waiting = Some(pid);
-        }
-    }
-    fn switch_gaming_gate(&mut self, p: &Product, before: Box<SwitchState>, enabled: bool) {
-        let pid = p.pid;
-        let lease = if enabled {
-            let Some(unit) = self.hardware.arrival(pid) else {
-                self.info("Reconnect the keyboard and read switches first.");
-                return;
-            };
-            let profile = self
-                .library
-                .products
-                .get(&p.model)
-                .map_or("Default", |set| set.selected.as_str())
-                .to_owned();
-            let lease = std::sync::Arc::new(());
-            self.game_keys
-                .native_tap
-                .insert(pid, (profile, unit, lease.clone()));
-            Some(std::sync::Arc::downgrade(&lease))
-        } else {
-            None
-        };
-        self.send(Job::Actuation(Request {
-            pid,
-            edit: None,
-            gate: Some((before, lease)),
-        }));
-        if self.pending.is_some() {
-            self.product.switches.waiting = Some(pid);
-        } else if enabled {
-            self.game_keys.native_tap.remove(&pid);
         }
     }
     pub(super) fn switch_panel(&mut self, ui: &mut Ui, p: &Product, customize: bool) {
@@ -641,13 +595,6 @@ impl App {
             .and_then(|set| set.preferences.get(&set.selected))
             .map(|prefs| Tuning::local(p, prefs))
             .unwrap_or_default();
-        let initial_gaming_only = self
-            .product
-            .switches
-            .live
-            .as_ref()
-            .is_some_and(|s| s.snap_tap_gated);
-        let mut gaming_only = initial_gaming_only;
         let mut host = self
             .library
             .products
@@ -749,7 +696,7 @@ impl App {
                         ui.add_space(12.);
                     }
                     if table::priority_on_customize(p.pid) {
-                        next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gaming_only));
+                        next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready));
                         ui.add_space(12.);
                     }
                     if !(table::behavior::zones(p.pid) || table::behavior::interrupts(p.pid)) {
@@ -760,19 +707,10 @@ impl App {
                 }
                 state.keyboard(ui, p, &data, &mut self.boards);
                 let switches = state.controls(ui, p, &data, ready).map(|edit| change(&state.selected, p.model, &data, edit));
-                let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gaming_only);
+                let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready);
                 next = switches.or(priority);
             });
         });
-        if gaming_only != initial_gaming_only {
-            if live
-                && ready
-                && let Some(before) = self.product.switches.live.clone()
-            {
-                self.switch_gaming_gate(p, before, gaming_only);
-            }
-            return;
-        }
         if refresh {
             self.switch_request(p.pid, None);
             return;

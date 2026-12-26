@@ -11,7 +11,10 @@ use anyhow::{Context, bail};
 use std::{
     cell::RefCell,
     ptr::null_mut,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -43,12 +46,6 @@ impl Block {
         {
             return Self::default();
         }
-        Self::configured(prefs)
-    }
-    /// Review the configured shortcuts independently of the live Gaming
-    /// Mode switch. Gated sessions apply this mask only while Gaming Mode
-    /// is verified active; editing the mask still changes the approval.
-    pub(super) fn configured(prefs: &Preferences) -> Self {
         let mut mask = 0;
         for (label, bits) in [
             ("Disable Windows Key", 3),
@@ -221,6 +218,41 @@ pub(super) struct Guard {
     ping: Option<mpsc::SyncSender<()>>,
     join: Option<thread::JoinHandle<Result<()>>>,
 }
+
+// Foreground filters can run in another device workspace. Reserve only
+// their overlapping shortcut sources, for exactly the filter's lifetime.
+// This is independent of which Windows hook was installed most recently.
+static SHORTCUT_USERS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+struct ShortcutClaims([bool; 2]);
+impl ShortcutClaims {
+    fn acquire(config: &Config) -> Self {
+        let alt = config.uses(0xe2) || config.uses(0xe6);
+        let claims = [
+            alt || config.uses(0x2b) || config.block.0 & 8 != 0,
+            alt || config.uses(0x3d) || config.block.0 & 16 != 0,
+        ];
+        for (count, claimed) in SHORTCUT_USERS.iter().zip(claims) {
+            if claimed {
+                count.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Self(claims)
+    }
+}
+impl Drop for ShortcutClaims {
+    fn drop(&mut self) {
+        for (count, claimed) in SHORTCUT_USERS.iter().zip(self.0) {
+            if claimed {
+                count.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+pub(super) fn hybrid_conflict(keys: blocking::Keys) -> bool {
+    (keys.tab && SHORTCUT_USERS[0].load(Ordering::Acquire) != 0)
+        || (keys.close && SHORTCUT_USERS[1].load(Ordering::Acquire) != 0)
+}
+
 fn finish_keys(keys: &mut State, mut release: impl FnMut(u8) -> Result<()>) -> Result<()> {
     // One declined release must not skip the other pairs or the playback worker.
     let mut result = Ok(());
@@ -229,6 +261,18 @@ fn finish_keys(keys: &mut State, mut release: impl FnMut(u8) -> Result<()>) -> R
         result = result.and(up);
     }
     result.and(keys.routing.finish())
+}
+#[cfg(test)]
+pub(super) fn declining_guard() -> Guard {
+    // Exercise the real release and join path without installing a hook.
+    let (tx, rx) = mpsc::sync_channel(1);
+    Guard {
+        ping: Some(tx),
+        join: Some(thread::spawn(move || {
+            while rx.recv().is_ok() {}
+            bail!("declined release")
+        })),
+    }
 }
 impl Guard {
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
@@ -255,11 +299,13 @@ impl Guard {
         };
         let (start, wait) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel(1);
+        let claims = ShortcutClaims::acquire(config);
         let thread = thread::Builder::new().name("game-keys".into()).spawn(
             crate::catalog::units::scoped(move || {
                 if !filter.focused() {
                     return Ok(());
                 }
+                let _claims = claims;
                 FILTER.with(|f| f.replace(Some(filter)));
                 // SAFETY: current executable's module, callback and message pump
                 // stay alive on this thread until the hook is removed below.
@@ -360,7 +406,7 @@ impl Guard {
         }
         Ok(guard)
     }
-    fn finish(&mut self) -> Result<()> {
+    pub(super) fn finish(&mut self) -> Result<()> {
         self.ping.take();
         if let Some(thread) = self.join.take() {
             thread
@@ -404,6 +450,38 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use crate::game_keys::{PANEL, field, section};
+    #[test]
+    fn foreground_sources_take_priority_over_hybrid_but_unrelated_pairs_do_not() {
+        let tab = blocking::Keys::hybrid(true, false);
+        let f4 = blocking::Keys::hybrid(false, true);
+        let claim = |first, second| {
+            ShortcutClaims::acquire(&Config {
+                pairs: vec![[first, second]],
+                ..Default::default()
+            })
+        };
+        let _movement = claim(4, 7);
+        assert!(!hybrid_conflict(tab) && !hybrid_conflict(f4));
+        let physical_tab = claim(0x2b, 7);
+        assert!(hybrid_conflict(tab) && !hybrid_conflict(f4));
+        let blocked_tab = ShortcutClaims::acquire(&Config {
+            block: Block(8),
+            ..Default::default()
+        });
+        drop(physical_tab);
+        assert!(hybrid_conflict(tab) && !hybrid_conflict(f4));
+        drop(blocked_tab);
+        let physical_f4 = claim(0x3d, 7);
+        assert!(!hybrid_conflict(tab) && hybrid_conflict(f4));
+        drop(physical_f4);
+        for modifier in [0xe2, 0xe6] {
+            let _alt = claim(modifier, 7);
+            assert!(hybrid_conflict(tab) && hybrid_conflict(f4));
+        }
+        assert!(!hybrid_conflict(tab) && !hybrid_conflict(f4));
+    }
+
     #[test]
     fn a_saved_off_switch_disables_shortcuts_even_if_the_profile_has_older_flags() {
         let prefs = Preferences::from([(
@@ -418,7 +496,87 @@ mod tests {
     }
     use super::*;
     #[test]
-    fn gaming_gate_reviews_shortcut_choices_not_the_live_switch() -> Result<()> {
+    fn gate_changes_and_manual_stop_propagate_filter_cleanup_errors() {
+        for gate in [Some(false), Some(true), None] {
+            let mut session = super::super::tests::leased_session();
+            session.config.gaming_only = Some(session.pid);
+            session.activation.pairs = gate != Some(true);
+            let guard = declining_guard();
+            session.active = Some((
+                Target {
+                    app: "Example".into(),
+                    window: 1,
+                },
+                Some(guard),
+            ));
+            let result = match gate {
+                Some(active) => session.poll(active),
+                None => session.stop(),
+            };
+            assert_eq!(result.unwrap_err().to_string(), "declined release");
+            assert!(session.active.is_none());
+            assert!(session.dpi_lease.is_none() && session.button_lease.is_none());
+            assert_eq!(session.activation.pairs, gate != Some(true));
+            assert!(session.stop().is_ok());
+        }
+    }
+    #[test]
+    fn fallback_preserves_reviewed_shortcuts_and_only_gates_the_selected_actions() -> Result<()> {
+        use crate::catalog::{PRODUCTS, Value, gaming};
+        let p = PRODUCTS
+            .values()
+            .find(|p| gaming::software(p) && section(p).is_some())
+            .unwrap();
+        let tab = section(p).unwrap();
+        let mut set = Profiles::default();
+        let name = set.selected.clone();
+        let prefs = set.preferences.entry(name.clone()).or_default();
+        for label in ["Enabled", "Disable Alt + Tab"] {
+            prefs.insert(
+                preference_key("Customize", gaming::TITLE, label),
+                Preference::Toggle(true),
+            );
+        }
+        prefs.insert(field(tab), Preference::KeyPairs(Pairs(vec![[4, 7]])));
+        prefs.insert(
+            preference_key(tab, PANEL, "Enabled"),
+            Preference::Toggle(true),
+        );
+        let old = Config::saved(p, Some(&set))?;
+        assert_eq!(old.block, Block(8));
+        assert!(old.activation(false, false).shortcuts);
+        assert_eq!(old.local_gaming, None);
+        let prefs = set.preferences.get_mut(&name).unwrap();
+        for label in [gaming::ONLY, gaming::FULLSCREEN] {
+            prefs.insert(
+                preference_key("Customize", gaming::TITLE, label),
+                Preference::Toggle(true),
+            );
+        }
+        let full = Config::saved(p, Some(&set))?;
+        assert!(full.fullscreen_shortcuts);
+        assert_eq!(full.local_gaming, None);
+        assert_eq!(full.block, Block(8));
+        let inactive = full.effective(full.activation(false, false));
+        assert_eq!(inactive.pairs, old.pairs);
+        assert_eq!(inactive.block, Block::default());
+        set.preferences.get_mut(&name).unwrap().insert(
+            crate::game_keys::gaming_only_field(),
+            Preference::Toggle(true),
+        );
+        let both = Config::saved(p, Some(&set))?;
+        assert!(both.fullscreen_shortcuts);
+        assert_eq!(both.local_gaming, Some(Value::FullscreenOnly));
+        for (gaming, fullscreen) in [(false, false), (true, true), (false, true), (true, false)] {
+            let current = both.effective(both.activation(gaming, fullscreen));
+            assert_eq!(!current.pairs.is_empty(), gaming);
+            assert_eq!(current.block != Block::default(), fullscreen);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gaming_pairs_cannot_reactivate_disabled_shortcuts() -> Result<()> {
         use crate::catalog::PRODUCTS;
         use crate::games::{Game, LocalKeys};
         let p = &PRODUCTS[&0x0203];
@@ -449,15 +607,21 @@ mod tests {
         };
         let off = Config::saved(p, Some(&set))?;
         assert_eq!(off.gaming_only, Some(p.pid));
-        assert_eq!(off.block, Block(8));
-        assert_eq!(off.without_pairs().block, Block::default());
+        assert_eq!(off.block, Block::default());
+        assert_eq!(
+            off.effective(off.activation(true, true)).block,
+            Block::default()
+        );
         set.preferences
             .get_mut(&name)
             .unwrap()
             .insert(enabled, Preference::Toggle(true));
         let on = Config::saved(p, Some(&set))?;
-        assert_eq!(off, on);
-        assert_eq!(off.approval(&game)?, on.approval(&game)?);
+        assert_eq!(on.block, Block(8));
+        let idle = on.effective(on.activation(false, false));
+        assert_eq!(idle.block, Block(8));
+        assert!(idle.pairs.is_empty());
+        assert_ne!(off.approval(&game)?, on.approval(&game)?);
         set.preferences
             .get_mut(&name)
             .unwrap()

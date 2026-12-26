@@ -8,7 +8,9 @@ use unsynapsed_base::{
     wake::Wake,
 };
 
-#[derive(Default)]
+use std::sync::{Arc, Mutex, Weak};
+
+#[derive(Default, Clone, Copy)]
 struct Pending {
     sleeping: bool,
     shutting_down: bool,
@@ -31,8 +33,10 @@ impl Pending {
                 self.shutting_down = true;
             }
             Event::Resume => {
+                if self.sleeping {
+                    self.generation = self.generation.saturating_add(1);
+                }
                 self.sleeping = false;
-                self.generation = self.generation.saturating_add(1);
             }
             Event::Cancel(Transition::Sleep) => self.sleeping = false,
             Event::Cancel(Transition::Shutdown) => self.shutting_down = false,
@@ -40,56 +44,137 @@ impl Pending {
     }
 }
 
-pub(super) struct Listener {
-    monitor: Option<Monitor>,
-    pending: Pending,
+// A workspace can contain several device workers. Give them the same
+// OS event history without installing a window or IOKit loop per device.
+#[derive(Default)]
+struct Subscribers(Mutex<Vec<Weak<Wake>>>);
+impl Subscribers {
+    fn register(&self, wake: &Arc<Wake>) {
+        let mut subscribers = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        subscribers.retain(|w| w.strong_count() > 0);
+        subscribers.push(Arc::downgrade(wake));
+    }
+    fn notify(&self) {
+        let active: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for wake in active {
+            wake.now();
+        }
+    }
 }
 
-impl Listener {
-    pub(super) fn start(wake: Wake) -> Self {
-        // Simulated worker tests must not register real system listeners.
+struct Shared {
+    monitor: Option<Monitor>,
+    pending: Pending,
+    subscribers: Arc<Subscribers>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        let subscribers = Arc::new(Subscribers::default());
+        let events = subscribers.clone();
         let monitor = if unsynapsed_engine::TEST_SUPPORT {
             None
         } else {
-            Monitor::start_with_wake(wake).ok()
+            Monitor::start_with_wake(Wake::new(move || events.notify())).ok()
         };
         Self {
             monitor,
             pending: Pending::default(),
+            subscribers,
+        }
+    }
+}
+
+pub(super) struct Listener {
+    shared: Arc<Mutex<Shared>>,
+    // Only live workers receive a wake. The last one closes the monitor.
+    _wake: Arc<Wake>,
+}
+impl Listener {
+    pub(super) fn start(wake: Wake) -> Self {
+        static MONITOR: Mutex<Weak<Mutex<Shared>>> = Mutex::new(Weak::new());
+        let mut root = MONITOR.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = root.upgrade().unwrap_or_else(|| {
+            let monitor = Arc::new(Mutex::new(Shared::new()));
+            *root = Arc::downgrade(&monitor);
+            monitor
+        });
+        let wake = Arc::new(wake);
+        shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .register(&wake);
+        Self {
+            shared,
+            _wake: wake,
         }
     }
 
     pub(super) fn capabilities(&self) -> Capabilities {
-        self.monitor
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .monitor
             .as_ref()
             .map(Monitor::capabilities)
             .unwrap_or_default()
     }
 
-    pub(super) fn drain(&mut self) -> (bool, bool, u64) {
-        if let Some(monitor) = &self.monitor {
+    pub(super) fn drain(&self) -> (bool, bool, u64) {
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Shared {
+            monitor, pending, ..
+        } = &mut *guard;
+        if let Some(monitor) = monitor {
             while let Ok(event) = monitor.try_recv() {
-                self.pending.apply(event);
+                pending.apply(event);
             }
             let capabilities = monitor.capabilities();
             if !capabilities.sleep {
-                self.pending.sleeping = false;
+                pending.sleeping = false;
             }
             if !capabilities.shutdown {
-                self.pending.shutting_down = false;
+                pending.shutting_down = false;
             }
         }
-        (
-            self.pending.sleeping,
-            self.pending.shutting_down,
-            self.pending.generation,
-        )
+        (pending.sleeping, pending.shutting_down, pending.generation)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_workers_share_one_listener_and_unregister_on_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let register = || {
+            let count = calls.clone();
+            Listener::start(Wake::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+        let a = register();
+        let b = register();
+        assert!(Arc::ptr_eq(&a.shared, &b.shared));
+        let subscribers = a.shared.lock().unwrap().subscribers.clone();
+        subscribers.notify();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        drop(b);
+        subscribers.notify();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        drop(a);
+        subscribers.notify();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn power_events_track_independent_transitions() {
@@ -104,6 +189,6 @@ mod tests {
         pending.apply(Event::Resume);
         pending.apply(Event::Resume);
         assert!(!pending.sleeping && !pending.shutting_down);
-        assert!(pending.generation > 2);
+        assert_eq!(pending.generation, 3);
     }
 }

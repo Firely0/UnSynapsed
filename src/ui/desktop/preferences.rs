@@ -2013,6 +2013,15 @@ mod tests {
         app.retry_api_config(false);
         assert!(app.desk.prefs.api_suspended.is_some());
         assert_eq!(fs::read(&path)?, enabled);
+        assert!(!app.api_config().enabled);
+
+        // Suspension is session-local. The next instance follows the last
+        // successfully saved configuration, as the retry warning explains.
+        let mut restarted = App::workspace(&ctx);
+        restarted.test_desktop(&temp);
+        assert!(restarted.api_config().enabled);
+        assert_eq!(restarted.api_config().port, 9124);
+        assert_eq!(fs::read(&path)?, enabled);
         Ok(())
     }
 

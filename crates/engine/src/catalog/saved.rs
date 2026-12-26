@@ -165,7 +165,7 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
             super::speakers::controls(pid) == Some(c)
         }
         (Value::SmartDimming(_, 0 | 25 | 50), _, Control::SmartDimming) => {
-            super::smart_dimming::model(pid)
+            super::smart_dimming::supported(pid)
         }
         (v, _, Control::Scroll(s)) => s.accepts(v),
         (Value::Dpi(x, y), Value::Dpi(..), Control::Dpi { max, .. }) => {

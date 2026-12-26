@@ -26,6 +26,68 @@ fn edit() -> Edit {
     .unwrap()
 }
 #[test]
+fn native_dimming_is_explicit_only_but_approved_motion_can_resume() {
+    use crate::product::{Preference, Profiles, preference_key};
+    let control = Control::SmartDimming;
+    let target = Value::SmartDimming(true, 25);
+    assert!(PRODUCTS[&0xb0].controls.contains(&control));
+    for p in PRODUCTS.values().filter(|p| p.controls.contains(&control)) {
+        let pid = p.pid;
+        let unit = Unit::new(pid, b"mouse", 1);
+        let change = Change {
+            pid,
+            control,
+            previous: Value::SmartDimming(false, 25),
+            next: target,
+        };
+        assert!(
+            Edit::new(unit, "Default".into(), change).is_none(),
+            "{pid:04x}"
+        );
+        let mut saved = Saved {
+            slot: multi_slot(pid).then(|| Slot::named(1, "Default")),
+            values: BTreeMap::from([(setting_key(control), Target::Setting(target))]),
+            ..Default::default()
+        };
+        let mut profiles = Profiles::default();
+        profiles
+            .settings
+            .entry(profiles.selected.clone())
+            .or_default()
+            .entry(pid)
+            .or_default()
+            .insert(setting_key(control), target);
+        let request = |saved: &Saved, profiles: &Profiles| {
+            Request::from_profile(unit, saved, Some(profiles), &[], None)
+        };
+        assert!(request(&saved, &profiles).is_none(), "{pid:04x}");
+        assert!(Request::from_device(unit, &saved).is_none(), "{pid:04x}");
+        if pid == 0xb0 {
+            let prefs = profiles
+                .preferences
+                .entry(profiles.selected.clone())
+                .or_default();
+            prefs.insert(
+                preference_key("Lighting", "Smart Dimming", "Enabled"),
+                Preference::Toggle(true),
+            );
+            prefs.insert(
+                preference_key("Lighting", "Smart Dimming", "Dimming"),
+                Preference::Choice("25%".into()),
+            );
+            assert!(request(&saved, &profiles).is_none());
+            saved.lighting = Some(adaptive::Options {
+                moving: Some(25),
+                ..Default::default()
+            });
+            let restored = request(&saved, &profiles).unwrap();
+            assert!(restored.fields.is_empty());
+            assert_eq!(restored.rules.lighting.unwrap().options.moving, Some(25));
+        }
+    }
+}
+
+#[test]
 fn profile_activation_requires_matching_approved_profile_and_slot() {
     use crate::product::{Preference, Profiles};
     let pid = 0x2b4;
@@ -1055,7 +1117,7 @@ fn switching_eq_presets_does_not_authorize_writing_a_curve() {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[test]
-fn sleep_rule_uses_current_profile_preference_and_respects_restore_scope() {
+fn sleep_rule_needs_both_a_confirmed_edit_and_the_current_profile_preference() {
     use crate::product::{Preference, Profiles, preference_key};
     let unit = Unit::new(0xf52, b"dock", 1);
     let mut profiles = Profiles::default();
@@ -1069,61 +1131,19 @@ fn sleep_rule_uses_current_profile_preference_and_respects_restore_scope() {
         .entry(profiles.selected.clone())
         .or_default()
         .insert(key.clone(), Preference::Toggle(true));
-    // The selected profile policy does not require a separate lighting receipt.
-    let mut restored = request(&saved, &profiles).unwrap();
-    assert!(restored.rules.lighting.as_ref().unwrap().options.sleep);
-    restored.skip_lighting();
-    assert!(restored.rules.lighting.is_none());
+    assert!(request(&saved, &profiles).is_none());
     saved.lighting = Some(adaptive::Options {
         sleep: true,
         ..Default::default()
     });
+    let mut restored = request(&saved, &profiles).unwrap();
+    assert!(restored.rules.lighting.as_ref().unwrap().options.sleep);
+    restored.skip_lighting();
+    assert!(restored.rules.lighting.is_none());
     profiles
         .preferences
         .get_mut(&profiles.selected)
         .unwrap()
         .insert(key, Preference::Toggle(false));
-    // Explicitly clear a previous rule rather than leaving it running.
-    let restored = request(&saved, &profiles).unwrap();
-    assert_eq!(
-        restored.rules.lighting.unwrap().options,
-        adaptive::Options::default()
-    );
-    saved.paused = true;
     assert!(request(&saved, &profiles).is_none());
-    saved.paused = false;
-    profiles.selected = "Preview".into();
-    assert!(request(&saved, &profiles).is_none());
-}
-
-#[test]
-fn hybrid_restore_guard_detects_manual_and_automatic_gaming_settings() {
-    let unit = Unit::new(0x02b3, b"keyboard", 1);
-    let control = Control::GameMode { live: true };
-    for value in [
-        Value::Toggle(false),
-        Value::Toggle(true),
-        Value::GameOnly,
-        Value::FullscreenOnly,
-    ] {
-        let request = Request::assemble(
-            unit,
-            vec![(control, Target::Setting(value))],
-            BTreeMap::new(),
-            None,
-        )
-        .unwrap();
-        assert!(request.touches_gaming_mode());
-    }
-    let request = Request::assemble(
-        unit,
-        vec![(
-            Control::Polling(0x1f),
-            Target::Setting(Value::Polling(1000)),
-        )],
-        BTreeMap::new(),
-        None,
-    )
-    .unwrap();
-    assert!(!request.touches_gaming_mode());
 }

@@ -199,6 +199,9 @@ struct Level {
     normal: u8,
     last: u8,
     pending: Option<u8>,
+    // A confirmed external edit permanently revokes this channel even if
+    // the same number reappears before cleanup.
+    relinquished: bool,
 }
 impl Level {
     fn read(l: &mut Link, c: Control) -> Result<u8> {
@@ -226,11 +229,10 @@ impl Level {
         }
     }
     fn update(&mut self, l: &mut Link, profile: &Profile, next: u8) -> Result<()> {
-        ensure!(
-            Self::read(l, self.control)? == self.last,
-            "{} changed outside UnSynapsed",
-            self.control.label()
-        );
+        if self.relinquished || Self::read(l, self.control)? != self.last {
+            self.relinquished = true;
+            bail!("{} changed outside UnSynapsed", self.control.label());
+        }
         if self.last == next {
             return Ok(());
         }
@@ -254,26 +256,19 @@ impl Level {
             return Ok(());
         }
         // A readable mismatch is not an uncertain transport result.
-        if result.is_ok() {
+        if let Ok(actual) = result.as_ref() {
             self.pending = None;
+            self.relinquished = *actual != self.last;
         }
         sent?;
         result?;
         bail!("{} did not confirm the live level", self.control.label())
     }
-    // Resolve an uncertain write only against the original profile and
-    // either the previous confirmed value or the exact attempted value.
-    fn reconcile(&mut self, l: &mut Link, profile: &Profile) -> Result<()> {
-        let Some(target) = self.pending else {
-            return Ok(());
-        };
-        profile.check(l, true)?;
-        let raw = Self::read(l, self.control)?;
-        ensure!(
-            raw == self.last || raw == target,
-            "{} changed outside UnSynapsed",
-            self.control.label()
-        );
+    fn confirm(&mut self, raw: u8) -> Result<()> {
+        if self.relinquished || (raw != self.last && self.pending != Some(raw)) {
+            self.relinquished = true;
+            bail!("{} changed outside UnSynapsed", self.control.label());
+        }
         self.last = raw;
         self.pending = None;
         Ok(())
@@ -337,8 +332,7 @@ pub fn official_dimming(model: u16) -> bool {
         .any(|p| p.title == "Smart Dimming")
 }
 fn unofficial_model(model: u16) -> bool {
-    model != 0xaa
-        && !official_dimming(model)
+    !official_dimming(model)
         && PRODUCTS.values().any(|p| {
             p.model == model
                 && p.family == "Mouse"
@@ -423,17 +417,13 @@ impl Rule {
             Err(_) if now < until => return Ok(false),
             Err(e) => return Err(e),
         };
-        ensure!(profile == self.profile, "Lighting profile changed");
+        if profile != self.profile {
+            self.changed.clear();
+            bail!("Lighting profile changed");
+        }
         for level in &mut self.changed {
             match Level::read(&mut self.link, level.control) {
-                Ok(raw) => {
-                    ensure!(
-                        raw == level.last || level.pending == Some(raw),
-                        "Lighting changed outside UnSynapsed"
-                    );
-                    level.last = raw;
-                    level.pending = None;
-                }
+                Ok(raw) => level.confirm(raw)?,
                 Err(_) if now < until => return Ok(false),
                 Err(e) => return Err(e),
             }
@@ -459,11 +449,7 @@ impl Rule {
         if self.scale == percent {
             return Ok(());
         }
-        self.profile.check(&mut self.link, true)?;
-        ensure!(
-            self.controls == controls(&mut self.link)?,
-            "The set of lighting zones changed."
-        );
+        self.verify_route()?;
         let scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
         if let Some(s) = scene.as_ref() {
             ensure!(
@@ -492,12 +478,14 @@ impl Rule {
                     normal: raw,
                     last: raw,
                     pending: None,
+                    relinquished: false,
                 });
-            ensure!(
-                level.pending.is_none() && raw == level.last,
-                "{} was changed by another controller",
-                c.label()
-            );
+            if level.pending.is_some() || raw != level.last {
+                if let Some(owned) = self.changed.iter_mut().find(|v| v.control == c) {
+                    owned.relinquished = true;
+                }
+                bail!("{} was changed by another controller", c.label());
+            }
             levels.push(level);
         }
         self.changed = levels;
@@ -522,6 +510,17 @@ impl Rule {
         self.scale = percent;
         Ok(())
     }
+    fn verify_route(&mut self) -> Result<()> {
+        if Profile::current(&mut self.link)? != self.profile {
+            self.changed.clear();
+            bail!("Lighting profile changed");
+        }
+        if controls(&mut self.link)? != self.controls {
+            self.changed.clear();
+            bail!("The set of lighting zones changed.");
+        }
+        Ok(())
+    }
     fn restore(&mut self, scenes: &mut Bank) -> Result<()> {
         for p in scenes
             .0
@@ -534,22 +533,31 @@ impl Rule {
         if self.changed.is_empty() {
             return Ok(());
         }
-        self.profile.check(&mut self.link, true)?;
+        self.verify_route()?;
         let mut error = None;
-        for level in &mut self.changed {
-            let result = (|| -> Result<()> {
-                level.reconcile(&mut self.link, &self.profile)?;
+        for mut level in std::mem::take(&mut self.changed) {
+            let raw = match Level::read(&mut self.link, level.control) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    // Queue only a failed read, never a rejected or
+                    // unconfirmed restore write.
+                    if !level.relinquished {
+                        self.changed.push(level);
+                    }
+                    error = Some(e);
+                    continue;
+                }
+            };
+            let result = level.confirm(raw).and_then(|()| {
                 if level.last != level.normal {
                     level.update(&mut self.link, &self.profile, level.normal)?;
                 }
                 Ok(())
-            })();
+            });
             if let Err(e) = result {
                 error = Some(e);
             }
         }
-        self.changed
-            .retain(|v| v.normal != v.last || v.pending.is_some());
         error.map_or(Ok(()), Err)
     }
 }
@@ -649,6 +657,7 @@ fn brightness(
                 normal: raw,
                 last: raw,
                 pending: None,
+                relinquished: false,
             });
         ensure!(
             level.pending.is_none() && raw == level.last,
@@ -783,6 +792,17 @@ impl Rules {
             ..Default::default()
         };
     }
+    // A motion override is still armed while the pointer is stationary.
+    // Releasing its current levels does not relinquish ownership.
+    pub fn check_native_dimming(&self, pid: u16) -> Result<()> {
+        ensure!(
+            self.active
+                .get(&pid)
+                .is_none_or(|r| r.settings.options.moving.is_none()),
+            "Another lighting session is active"
+        );
+        Ok(())
+    }
     pub fn status(&self) -> Status {
         self.active
             .iter()
@@ -888,6 +908,17 @@ impl Rules {
             self.cooler = next;
             return self.tick(scenes);
         }
+        let pid = r.pid;
+        self.change_rule(r, scenes, routes, signal, || open_levels(pid, routes))
+    }
+    fn change_rule(
+        &mut self,
+        r: Request,
+        scenes: &mut Bank,
+        routes: &radio::Routes,
+        signal: Activity,
+        open: impl FnOnce() -> Result<Link>,
+    ) -> Result<()> {
         let next = if let Some(settings) = r.target {
             ensure!(settings.options.enabled(), "Choose a lighting rule.");
             ensure!(
@@ -910,7 +941,7 @@ impl Rules {
             // validates the complete profile and live channels. Do this
             // before stopping the working rule. The new rule captures its
             // brightness baseline only when it first applies an override.
-            Some(Rule::start(open_levels(r.pid, routes)?, settings, signal)?)
+            Some(Rule::start(open()?, settings, signal)?)
         } else {
             None
         };
@@ -1019,7 +1050,7 @@ impl Rules {
         self.recovery.contains_key(&pid)
     }
     fn defer_restore(&mut self, pid: u16, rule: Rule, now: Instant) {
-        if !rule.changed.is_empty() {
+        if rule.changed.iter().any(|level| !level.relinquished) {
             self.recovery.insert(
                 pid,
                 (
@@ -1058,7 +1089,9 @@ impl Rules {
             })();
             match safe {
                 Ok(false) => false,
-                Ok(true) => rule.restore(scenes).is_err() && !final_attempt,
+                Ok(true) => {
+                    rule.restore(scenes).is_err() && !rule.changed.is_empty() && !final_attempt
+                }
                 Err(_) => !final_attempt,
             }
         });
@@ -1104,7 +1137,7 @@ impl Rules {
                     }
                 }
                 Err(failure)
-                    .context("Sleep lighting stopped. Check the connection and active profile")
+                    .context("Sleep lighting stopped. Check the connection and active profile.")
             }
         }
     }
@@ -1132,10 +1165,11 @@ impl Rules {
         scenes: &mut Bank,
         sleeping: bool,
         shutting_down: bool,
+        resumed: bool,
     ) -> Result<()> {
         self.desktop_shutdown = shutting_down;
         let preparing = sleeping || shutting_down;
-        if self.desktop_preparing == preparing {
+        if self.desktop_preparing == preparing && (preparing || !resumed) {
             return Ok(());
         }
         self.desktop_preparing = preparing;
@@ -1156,7 +1190,7 @@ impl Rules {
         #[cfg(target_os = "linux")]
         let (preparing, _delay) = self.power_state(scenes)?;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        let preparing = self.desktop_preparing && self.options().any(|(_, o)| o.sleep());
+        let preparing = self.desktop_preparing;
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let preparing = false;
         self.update(
@@ -1321,6 +1355,63 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_replacement_does_not_drop_or_restore_an_active_rule() -> Result<()> {
+        let mut rules = Rules::default();
+        let mut bank = Bank::default();
+        let pid = 0xf2c;
+        let mut current = rule()?;
+        current.apply(&mut bank, 25)?;
+        let before = levels(&mut current)?;
+        let original = current.settings.clone();
+        rules.active.insert(pid, current);
+        let target = Settings {
+            profile: "Stale".into(),
+            slot: Some(Slot::named(1, "Stale")),
+            options: Options {
+                display: true,
+                ..Default::default()
+            },
+        };
+        let request = Request {
+            pid,
+            target: Some(target),
+        };
+        let result = rules.change_rule(
+            request,
+            &mut bank,
+            &Default::default(),
+            signal(0, false, 0),
+            || Ok(fake(pid)),
+        );
+        assert!(result.is_err());
+        let retained = rules.active.get_mut(&pid).unwrap();
+        assert_eq!(retained.settings, original);
+        assert_eq!(levels(retained)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn native_dimming_waits_until_motion_ownership_ends() -> Result<()> {
+        let mut rules = Rules::default();
+        let mut bank = Bank::default();
+        rules.active.insert(0xf2c, rule()?);
+        assert!(rules.check_native_dimming(0xf2c).is_err());
+        assert!(rules.check_native_dimming(0xb0).is_ok());
+        rules.release(0xf2c, &mut bank)?;
+        assert!(rules.check_native_dimming(0xf2c).is_err());
+        // Display and idle rules are independent of motion.
+        rules
+            .active
+            .get_mut(&0xf2c)
+            .unwrap()
+            .settings
+            .options
+            .moving = None;
+        assert!(rules.check_native_dimming(0xf2c).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn dial_respects_adaptive_brightness_and_yields_to_external_levels() -> Result<()> {
         use crate::brightness::{Memory, Scope, Turns};
         let mut r = rule()?;
@@ -1466,12 +1557,12 @@ mod tests {
             };
             rules.active.insert(0xf2c, r);
             let mut scenes = Bank::default();
-            rules.desktop_power_event(&mut scenes, true, false)?;
+            rules.desktop_power_event(&mut scenes, true, false, false)?;
             assert_eq!(
                 levels(rules.active.get_mut(&0xf2c).unwrap())?,
                 if enabled { [0; 2] } else { [127; 2] }
             );
-            rules.desktop_power_event(&mut scenes, false, false)?;
+            rules.desktop_power_event(&mut scenes, false, false, false)?;
             assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [127; 2]);
         }
         Ok(())
@@ -1495,9 +1586,9 @@ mod tests {
             player.frame()?;
             let target = Output::Product(0xf2c);
             scenes.0.insert(target, player);
-            rules.desktop_power_event(&mut scenes, sleeping, shutting_down)?;
+            rules.desktop_power_event(&mut scenes, sleeping, shutting_down, false)?;
             if cancel {
-                rules.desktop_power_event(&mut scenes, false, false)?;
+                rules.desktop_power_event(&mut scenes, false, false, false)?;
             }
             rules.stop(explicit_stop.then_some(0xf2c), &mut scenes)?;
             if shutting_down && !cancel && !explicit_stop {
@@ -1796,6 +1887,39 @@ mod tests {
         rules.defer_restore(0xf2c, r, now);
         rules.retry_restore(&mut scenes, now + Duration::from_secs(4), false);
         assert!(!rules.recovering(0xf2c));
+        Ok(())
+    }
+    #[test]
+    fn observing_an_external_edit_revokes_restore_even_when_the_old_value_returns() -> Result<()> {
+        let mut r = rule()?;
+        let mut scenes = Bank::default();
+        r.apply(&mut scenes, 0)?;
+        let c = r.controls[0];
+        c.write_at(&mut r.link, 0, Value::Brightness(0), Value::Brightness(224))?;
+        assert!(r.apply(&mut scenes, 100).is_err());
+        c.write_at(&mut r.link, 0, Value::Brightness(224), Value::Brightness(0))?;
+        assert!(r.restore(&mut scenes).is_err());
+        assert_eq!(levels(&mut r)?, [0, 127]);
+        let mut rules = Rules::default();
+        rules.defer_restore(0xf2c, r, Instant::now());
+        assert!(!rules.recovering(0xf2c));
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn shutdown_cannot_relight_a_deferred_channel_when_no_rules_remain() -> Result<()> {
+        let mut r = rule()?;
+        let mut scenes = Bank::default();
+        r.apply(&mut scenes, 0)?;
+        let mut rules = Rules::default();
+        rules.defer_restore(0xf2c, r, Instant::now() - Duration::from_secs(5));
+        rules.desktop_power_event(&mut scenes, false, true, false)?;
+        rules.tick(&mut scenes)?;
+        assert!(rules.recovering(0xf2c));
+        assert_eq!(
+            levels(&mut rules.recovery.get_mut(&0xf2c).unwrap().0)?,
+            [0, 0]
+        );
         Ok(())
     }
     #[test]

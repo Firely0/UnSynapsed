@@ -2,8 +2,10 @@
 //! this never injects, routes or retains keystrokes. Only fixed shortcuts
 //! selected explicitly on the visible card can be suppressed. Authorization
 //! is in memory, never read from a profile or an imported assignment.
+use crate::catalog::{Control, PRODUCTS, gaming, onboard, units::Unit};
+use crate::worker::Worker;
 use anyhow::{Result, ensure};
-pub mod hybrid;
+use std::time::Instant;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -28,6 +30,13 @@ pub struct Keys {
     pub sleep: bool,
 }
 impl Keys {
+    pub fn hybrid(tab: bool, close: bool) -> Self {
+        Self {
+            tab,
+            close,
+            ..Self::default()
+        }
+    }
     pub fn set(&mut self, name: &str, on: bool) -> bool {
         let key = match name {
             "Disable Windows Key" => &mut self.meta,
@@ -67,54 +76,91 @@ pub struct Session {
     pub pid: u16,
     pub profile: String,
     pub keys: Keys,
-    pub in_game: bool,
-    pub fullscreen: bool,
+    trigger: Trigger,
+    armed_at: Instant,
     guard: Option<Guard>,
-    #[cfg(windows)]
-    hybrid_backend: bool,
 }
+
+/// Hybrid follows firmware's indicator. The preference chooses a policy,
+/// while only the Start gesture supplies a particular arrival and slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Always,
+    Linked,
+    Fullscreen,
+    Hybrid { unit: Unit, slot: u8 },
+}
+
+pub fn hybrid_preference(pid: u16) -> Option<&'static str> {
+    let product = PRODUCTS.get(&pid)?;
+    if !cfg!(windows)
+        || product.family != "Keyboard"
+        || product.model != 0x02b3
+        || product.bluetooth
+        || gaming::control(product) != Some(Control::GameMode { live: true })
+    {
+        return None;
+    }
+    match (pid, product.variant) {
+        (0x02b3, "Main") => Some("Hybrid Enabled"),
+        (0x02b4, "Receiver") => Some("Hybrid Wireless Enabled"),
+        _ => None,
+    }
+}
+
+impl Trigger {
+    pub fn hybrid(pid: u16, unit: Unit, slot: u8) -> Option<Self> {
+        (unit.pid == pid
+            && !unit.bluetooth
+            && hybrid_preference(pid).is_some()
+            && (1..=onboard::spec(pid)?.slots).contains(&slot))
+        .then_some(Self::Hybrid { unit, slot })
+    }
+}
+
 impl Session {
-    pub fn arm(pid: u16, profile: String, keys: Keys, in_game: bool) -> Result<Self> {
+    pub fn arm(pid: u16, profile: String, keys: Keys, trigger: Trigger) -> Result<Self> {
         ensure!(keys != Keys::default(), "Select shortcuts to disable.");
+        if let Trigger::Hybrid { unit, slot } = trigger {
+            ensure!(
+                !profile.is_empty() && Trigger::hybrid(pid, unit, slot) == Some(trigger),
+                "Connect the device and read the active profile to start shortcut blocking."
+            );
+            ensure!(
+                keys == Keys::hybrid(keys.tab, keys.close),
+                "Read or save the current Gaming Mode choices first."
+            );
+        }
         Ok(Self {
             pid,
             profile,
             keys,
-            in_game,
-            fullscreen: false,
+            trigger,
+            armed_at: Instant::now(),
             guard: None,
-            #[cfg(windows)]
-            hybrid_backend: false,
         })
+    }
+    pub fn trigger(&self) -> Trigger {
+        self.trigger
+    }
+    pub fn hybrid(&self) -> bool {
+        matches!(self.trigger, Trigger::Hybrid { .. })
     }
     pub fn active(&self) -> bool {
         self.guard.is_some()
     }
-    // Only the scoped Hybrid owner enables live option updates and a
-    // fixed-shortcut debug sample. General sessions retain neither.
-    #[cfg(windows)]
-    pub(super) fn enable_hybrid_backend(&mut self) {
-        self.hybrid_backend = true;
+    pub fn indicator_on(&self, worker: &Worker) -> bool {
+        let Trigger::Hybrid { unit, slot } = self.trigger else {
+            return false;
+        };
+        // The keyboard map and Snap Tap can already be watching this LED.
+        // Their cached ON must not authorize a new shortcut session.
+        worker
+            .gaming_sample(self.pid, unit, Some(slot))
+            .is_some_and(|(at, on)| on && at > self.armed_at)
     }
-    #[cfg(windows)]
-    pub(super) fn update_hybrid_keys(&mut self, next: Keys) -> Result<()> {
-        ensure!(
-            self.hybrid_backend
-                && next != Keys::default()
-                && next == hybrid::keys(next.tab, next.close),
-            "Hybrid shortcut update not authorized"
-        );
-        if let Some(guard) = self.guard.as_mut() {
-            guard.update_hybrid_keys(next)?;
-        }
-        self.keys = next;
-        Ok(())
-    }
-    #[cfg(windows)]
-    pub(super) fn debug_shortcut(&self) -> Option<Option<(&'static str, bool)>> {
-        self.guard.as_ref().and_then(Guard::debug_shortcut)
-    }
-    fn stop_hook(&mut self) -> Result<()> {
+    pub fn stop(&mut self) -> Result<()> {
+        self.armed_at = Instant::now();
         if let Some(guard) = self.guard.take() {
             #[cfg(windows)]
             {
@@ -126,18 +172,24 @@ impl Session {
         }
         Ok(())
     }
-
-    pub fn poll(&mut self, game: bool) -> Result<()> {
-        if self.in_game && !game {
-            self.stop_hook()?;
+    pub fn poll(&mut self, enabled: bool, worker: &Worker) -> Result<()> {
+        let ready = match self.trigger {
+            Trigger::Always => true,
+            Trigger::Linked | Trigger::Fullscreen => enabled,
+            Trigger::Hybrid { .. } => enabled && self.indicator_on(worker),
+        };
+        if !ready {
+            if self.active() {
+                self.stop()?;
+            }
         } else if let Some(g) = self.guard.as_mut() {
             g.check()?;
         } else {
-            #[cfg(windows)]
-            let guard = Guard::start(self.keys, self.hybrid_backend)?;
-            #[cfg(not(windows))]
-            let guard = Guard::start(self.keys)?;
-            self.guard = Some(guard);
+            self.guard = Some(Guard::start(
+                self.keys,
+                #[cfg(windows)]
+                self.hybrid(),
+            )?);
         }
         Ok(())
     }
@@ -170,6 +222,73 @@ impl Held {
 mod tests {
     use super::*;
     #[test]
+    fn hybrid_requires_a_live_supported_route_and_known_slot() {
+        for &pid in PRODUCTS.keys() {
+            let expected = match pid {
+                0x02b3 if cfg!(windows) => Some("Hybrid Enabled"),
+                0x02b4 if cfg!(windows) => Some("Hybrid Wireless Enabled"),
+                _ => None,
+            };
+            assert_eq!(hybrid_preference(pid), expected, "{pid:04X}");
+        }
+        let pid = 0x02b3;
+        let unit = Unit::new(pid, b"wired", 1);
+        for (other, slot) in [
+            (unit, 0),
+            (unit, 6),
+            (Unit::paired(pid, b"bluetooth"), 1),
+            (Unit::new(0x02b4, b"receiver", 1), 1),
+        ] {
+            assert!(Trigger::hybrid(pid, other, slot).is_none());
+            // Constructing a trigger directly cannot bypass the same checks.
+            assert!(
+                Session::arm(
+                    pid,
+                    "Default".into(),
+                    Keys::hybrid(true, false),
+                    Trigger::Hybrid { unit: other, slot },
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hybrid_never_arms_the_windows_key_or_starts_without_the_indicator() -> Result<()> {
+        for pid in [0x02b3, 0x02b4] {
+            let unit = Unit::new(pid, b"keyboard", 1);
+            let trigger = Trigger::hybrid(pid, unit, 2).unwrap();
+            let arm = |keys| Session::arm(pid, "Default".into(), keys, trigger);
+            assert!(arm(Keys::default()).is_err());
+            for key in [
+                "Disable Windows Key",
+                "Disable Menu Key",
+                "Disable Alt + Space",
+                "Disable Copilot Key",
+                "Disable FN + U",
+            ] {
+                let mut keys = Keys::hybrid(true, true);
+                assert!(keys.set(key, true));
+                assert!(arm(keys).is_err());
+            }
+            for keys in [
+                Keys::hybrid(true, false),
+                Keys::hybrid(false, true),
+                Keys::hybrid(true, true),
+            ] {
+                let mut session = arm(keys)?;
+                assert!(session.hybrid());
+                assert!(!session.active());
+                session.poll(true, &Worker::detached())?;
+                assert!(!session.active());
+                session.stop()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn modifier_release_order_is_balanced() {
         let mut held = Held::default();
         assert!(held.stop(8, true, true));
@@ -194,12 +313,12 @@ mod tests {
     }
     #[test]
     fn idle_game_does_not_arm_an_input_filter() {
-        assert!(Session::arm(721, "Test".into(), Keys::default(), false).is_err());
+        assert!(Session::arm(721, "Test".into(), Keys::default(), Trigger::Always).is_err());
         let mut k = Keys::default();
         assert!(!k.set("K", true));
         assert!(k.set("Disable Alt + Tab", true));
-        let mut s = Session::arm(721, "Test".into(), k, true).unwrap();
-        assert!(s.poll(false).is_ok());
+        let mut s = Session::arm(721, "Test".into(), k, Trigger::Linked).unwrap();
+        assert!(s.poll(false, &Worker::detached()).is_ok());
         assert!(!s.active());
         assert_eq!(k.description(), "Alt + Tab");
     }

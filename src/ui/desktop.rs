@@ -526,7 +526,7 @@ impl App {
                 game_keys::labels::blocked(block.keys)
             );
             if stop_session(ui, start, wide, label, &hint) {
-                self.game_keys.blocks = None;
+                self.stop_keyboard_blocks();
             }
         }
         for (i, s) in ["grid", "gear", "home"].into_iter().enumerate() {

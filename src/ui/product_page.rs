@@ -1517,6 +1517,20 @@ impl App {
             .as_ref()
             .filter(|s| s.pid == pid && s.profile == profile && s.active())
         {
+            if let crate::game_input::blocking::Trigger::Hybrid { unit, slot } = session.trigger() {
+                // Firmware still owns the Windows key. Display it together
+                // with the two optional software chords only for this LED.
+                if self.hardware.arrival(pid) == Some(unit)
+                    && self.active_catalog_slot(pid) == Some(slot)
+                    && session.indicator_on(&self.worker)
+                {
+                    return Keys {
+                        meta: true,
+                        ..session.keys
+                    };
+                }
+                return keys;
+            }
             // The running software session is authoritative; never merge stale native state.
             return session.keys;
         }

@@ -1051,6 +1051,9 @@ impl App {
             caption(ui, tr("Read the device to check its current settings."));
             return;
         }
+        // Devices & Modules lists controls without the product page's
+        // group filter. Do not expose a second editor for the same motion rule.
+        let local_dim = self.prefer_local_dimming(p);
         let wheel_card = filter == Some(("Customize", "Scroll Wheel"));
         let power_card = matches!(
             filter,
@@ -1217,6 +1220,7 @@ impl App {
             for (i, c) in p.controls.iter().enumerate().filter(|(_, c)| {
                 c.tab_for(pid) == tab
                     && control_group(**c) == group
+                    && !(local_dim && **c == Control::SmartDimming)
                     && !camera::covers(pid, **c)
                     && (show_single || !matches!(c, Control::Dpi { .. }))
             }) {
@@ -1389,6 +1393,9 @@ impl App {
         };
         let mut write = None;
         for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
+            if local_dim && *c == Control::SmartDimming && result.is_ok() {
+                continue;
+            }
             if !show_single && matches!(c, Control::Dpi { .. }) {
                 continue;
             }
@@ -1654,13 +1661,8 @@ impl App {
                     self.hardware.stage_draft = Some((*edit, options.clone()));
                 }
                 let can_save = savable(pid, *c, *edit);
-                let committed = if *c == Control::SmartDimming {
-                    // Both widgets are discrete clicks, not drag previews.
-                    ready && ui.is_enabled() && before != *edit
-                } else {
-                    finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit))
-                        || (rate_click && ui.input(|i| i.focused))
-                };
+                let committed = finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit))
+                    || (rate_click && ui.input(|i| i.focused));
                 let change = Change {
                     pid,
                     control: *c,

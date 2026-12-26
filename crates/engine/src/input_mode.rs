@@ -11,13 +11,12 @@ use crate::{
             inputs::{self, Route},
             joystick,
         },
-        units::{self, Unit},
     },
     link::Link,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         mpsc::{SyncSender, sync_channel},
@@ -29,7 +28,6 @@ use std::{
 pub enum Mode {
     Pod(crate::catalog::ble::pod::InputId),
     Buttons { special: bool, media_wheel: bool },
-    Hybrid { slot: Option<u8> },
     Stick { eight: bool },
     Cooling(cooling::Buttons),
     Travel(travel::Selection),
@@ -38,66 +36,17 @@ pub enum Mode {
 // USB reads stay on the hardware thread. A slow/disconnected control
 // endpoint must not delay key releases on the listener thread.
 type Health = Arc<Mutex<Result<Instant, String>>>;
-type StopReceipt = Arc<Mutex<Option<Result<(), String>>>>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Command {
     Change(Change),
     Legacy(legacy::Request),
-    VerifyHybridNative(VerifyHybridNative),
-}
-pub struct VerifyHybridNative {
-    unit: Unit,
-    deadline: Instant,
-    reply: SyncSender<Result<(), String>>,
 }
 pub struct Change {
     pid: u16,
     start: Option<(Mode, Health)>,
-    owner: Health,
-    unit: Option<Unit>,
-    stop_receipt: Option<StopReceipt>,
     deadline: Instant,
-    reply: SyncSender<Result<(), ModeFailure>>,
-}
-
-#[derive(Debug)]
-struct ModeUncertain(String);
-impl std::fmt::Display for ModeUncertain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for ModeUncertain {}
-
-/// True only when the worker could not acknowledge or verify restoration.
-pub fn restoration_uncertain(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ModeUncertain>().is_some()
-}
-
-pub(crate) fn uncertain_restoration(message: String) -> anyhow::Error {
-    ModeUncertain(message).into()
-}
-
-#[derive(Debug)]
-struct ModeFailure {
-    message: String,
-    uncertain: bool,
-}
-impl ModeFailure {
-    fn from_error(error: anyhow::Error) -> Self {
-        Self {
-            uncertain: restoration_uncertain(&error),
-            message: format!("{error:#}"),
-        }
-    }
-    fn into_error(self) -> anyhow::Error {
-        if self.uncertain {
-            ModeUncertain(self.message).into()
-        } else {
-            anyhow::Error::msg(self.message)
-        }
-    }
+    reply: SyncSender<Result<(), String>>,
 }
 
 /// Queues a command on the thread that owns the device links. The sender
@@ -112,89 +61,26 @@ impl Host {
         ensure!((self.0)(cmd), "Device worker stopped");
         Ok(())
     }
-    fn change(
-        &self,
-        pid: u16,
-        start: Option<(Mode, Health)>,
-        owner: Health,
-        unit: Option<Unit>,
-        stop_receipt: Option<StopReceipt>,
-    ) -> Result<()> {
+    fn change(&self, pid: u16, start: Option<(Mode, Health)>) -> Result<()> {
         let (reply, rx) = sync_channel(0);
         let deadline = Instant::now() + TIMEOUT;
         self.send(Command::Change(Change {
             pid,
             start,
-            owner,
-            unit,
-            stop_receipt,
             deadline,
             reply,
         }))?;
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|e| ModeUncertain(format!("Device mode did not respond: {e}")))?
-            .map_err(ModeFailure::into_error)
-    }
-    /// Read-only recovery. The original scoped unit must still be present.
-    /// The caller polls this reply without blocking the UI.
-    pub fn verify_hybrid_native(
-        &self,
-        unit: Unit,
-    ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>> {
-        ensure!(
-            !unit.bluetooth && crate::catalog::gaming::hybrid::test_connection(unit.pid),
-            "Unvalidated Hybrid interface"
-        );
-        let (reply, rx) = sync_channel(1);
-        self.send(Command::VerifyHybridNative(VerifyHybridNative {
-            unit,
-            deadline: Instant::now() + TIMEOUT,
-            reply,
-        }))?;
-        Ok(rx)
+            .context("Device mode did not respond")?
+            .map_err(anyhow::Error::msg)
     }
     pub fn enter(&self, pid: u16, mode: Mode) -> Result<Guard> {
-        ensure!(
-            !matches!(mode, Mode::Hybrid { .. }),
-            "Hybrid requires a physical scope"
-        );
-        self.enter_inner(pid, mode, None)
-    }
-    /// Explicit physical arrival; never fall back to an unscoped PID open.
-    /// This is an acquisition primitive, not permission to activate Hybrid.
-    pub fn enter_scoped(&self, unit: Unit, mode: Mode) -> Result<Guard> {
-        ensure!(
-            !unit.bluetooth
-                && match mode {
-                    Mode::Buttons { .. } => unit.pid == 0x02b3,
-                    Mode::Hybrid { .. } =>
-                        crate::catalog::gaming::hybrid::test_connection(unit.pid),
-                    _ => false,
-                },
-            "Unvalidated Hybrid interface"
-        );
-        ensure!(
-            matches!(mode, Mode::Buttons { .. } | Mode::Hybrid { .. }),
-            "Unvalidated Hybrid mode"
-        );
-        self.enter_inner(unit.pid, mode, Some(unit))
-    }
-    fn enter_inner(&self, pid: u16, mode: Mode, unit: Option<Unit>) -> Result<Guard> {
         let health = Arc::new(Mutex::new(Ok(Instant::now())));
-        self.change(
-            pid,
-            Some((mode, health.clone())),
-            health.clone(),
-            unit,
-            None,
-        )?;
+        self.change(pid, Some((mode, health.clone())))?;
         Ok(Guard {
             host: Some(self.clone()),
             pid,
             health,
-            unit,
-            stop_receipt: Arc::new(Mutex::new(None)),
-            stop_requested: false,
         })
     }
 }
@@ -202,43 +88,14 @@ pub struct Guard {
     host: Option<Host>,
     pid: u16,
     health: Health,
-    unit: Option<Unit>,
-    stop_receipt: StopReceipt,
-    stop_requested: bool,
 }
 impl Guard {
     pub fn check(&self) -> Result<()> {
         check_health(&self.health)
     }
-    pub fn check_unit(&self, unit: Unit) -> Result<()> {
-        ensure!(self.unit == Some(unit), "Input lease scope changed");
-        self.check()
-    }
     pub fn finish(&mut self) -> Result<()> {
-        let prior = self
-            .stop_receipt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(result) = prior {
-            if result.is_ok() {
-                self.host = None;
-            }
-            return result.map_err(uncertain_restoration);
-        }
-        if let Some(host) = self.host.as_ref() {
-            self.stop_requested = true;
-            let result = host.change(
-                self.pid,
-                None,
-                self.health.clone(),
-                self.unit,
-                Some(self.stop_receipt.clone()),
-            );
-            if result.is_ok() {
-                self.host = None;
-            }
-            return result;
+        if let Some(host) = self.host.take() {
+            host.change(self.pid, None)?;
         }
         Ok(())
     }
@@ -253,11 +110,7 @@ fn check_health(health: &Health) -> Result<()> {
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        // An explicit stop already submitted a cleanup to the hardware
-        // owner. Do not enqueue an unobserved second stop after its error.
-        if !self.stop_requested {
-            let _ = self.finish();
-        }
+        let _ = self.finish();
     }
 }
 
@@ -309,21 +162,6 @@ impl Temporary {
             Self::Cooling { link, buttons, .. } => buttons.verify(link),
         }
     }
-    fn finish_reported(&mut self) -> Result<()> {
-        let mode_only = matches!(&*self, Self::Device(driver) if driver.stick.is_none());
-        let first = self.finish();
-        let result = match first {
-            Err(first) if mode_only => match self.finish() {
-                Ok(()) => Ok(()), // the original mode is now verified
-                Err(second) => Err(anyhow::anyhow!("{first:#}; {second:#}")),
-            },
-            result => result,
-        };
-        if let Self::Device(driver) = self {
-            driver.cleanup_reported = true;
-        }
-        result
-    }
     fn finish(&mut self) -> Result<()> {
         match self {
             Self::Device(d) => d.finish(),
@@ -338,9 +176,6 @@ struct Driver {
     link: Link,
     tx: u8,
     restore_driver: bool,
-    restore_write_attempted: bool,
-    cleanup_reported: bool,
-    hybrid_slot: Option<Option<u8>>,
     travel: Option<travel::Source>,
     // (original state, tested state). An existing digital mapping can
     // be borrowed, but a later change by another controller is never undone.
@@ -362,13 +197,6 @@ impl Driver {
         match mode {
             Mode::Pod(_) => bail!("The Control Pod requires a paired Bluetooth connection"),
             Mode::Travel(_) => {}
-            Mode::Hybrid { slot } => {
-                ensure!(
-                    crate::catalog::gaming::hybrid::test_connection(link.pid),
-                    "Unvalidated Hybrid interface"
-                );
-                onboard::guard(&mut link, slot)?;
-            }
             Mode::Cooling(_) => bail!("Cooling pads only use individual button modes"),
             Mode::Buttons {
                 special,
@@ -395,14 +223,6 @@ impl Driver {
             ),
         }
         let driver = onboard::driver_mode(&mut link, tx)?;
-        // Hybrid must acquire its own transition from confirmed native
-        // mode, on wired and receiver routes alike. Borrowing an existing
-        // Driver Mode would leave restore_driver false at Gaming Mode OFF.
-        // Never force another feature's pre-existing mode back to native.
-        ensure!(
-            !(matches!(mode, Mode::Hybrid { .. }) && driver),
-            "The keyboard is already in software mode"
-        );
         ensure!(
             !(driver
                 && matches!(
@@ -425,12 +245,6 @@ impl Driver {
             link,
             tx,
             restore_driver: false,
-            restore_write_attempted: false,
-            cleanup_reported: false,
-            hybrid_slot: match mode {
-                Mode::Hybrid { slot } => Some(slot),
-                _ => None,
-            },
             stick: None,
         };
         let stick = if let Mode::Stick { eight } = mode {
@@ -448,9 +262,6 @@ impl Driver {
             "Input setup timed out before the mode change"
         );
         let mut setup = || -> Result<()> {
-            if let Some(slot) = lease.hybrid_slot {
-                onboard::guard(&mut lease.link, slot)?;
-            }
             if !driver {
                 // A lost acknowledgement can still mean the mode changed.
                 lease.restore_driver = true;
@@ -465,10 +276,7 @@ impl Driver {
         };
         if let Err(e) = setup() {
             if let Err(restore) = lease.finish() {
-                return Err(ModeUncertain(format!(
-                    "{e:#}. Could not restore the original mode. {restore:#}"
-                ))
-                .into());
+                bail!("{e:#}. Could not restore the original mode. {restore:#}")
             }
             return Err(e);
         }
@@ -484,9 +292,6 @@ impl Driver {
         )
     }
     fn verify(&mut self) -> Result<()> {
-        if let Some(slot) = self.hybrid_slot {
-            onboard::guard(&mut self.link, slot)?;
-        }
         ensure!(
             onboard::driver_mode(&mut self.link, self.tx)?,
             "The device left software mode."
@@ -524,18 +329,7 @@ impl Driver {
         let stick = self.restore_stick();
         if self.restore_driver {
             if onboard::driver_mode(&mut self.link, self.tx)? {
-                ensure!(
-                    !self.restore_write_attempted,
-                    "Could not confirm the original mode. Reconnect the device."
-                );
-                self.restore_write_attempted = true;
-                if let Err(error) = self.set(false) {
-                    // A lost acknowledgement can still be a successful
-                    // restore. Read the original link; never resend the mode write.
-                    if !matches!(onboard::driver_mode(&mut self.link, self.tx), Ok(false)) {
-                        return Err(error);
-                    }
-                }
+                self.set(false)?;
             }
             self.restore_driver = false;
         }
@@ -544,47 +338,16 @@ impl Driver {
 }
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if matches!(&*self, Self::Device(driver) if driver.cleanup_reported) {
-            return;
-        }
-        if let Err(error) = self.finish() {
-            // The original transport is being released. Do not silently
-            // discard an unconfirmed cleanup outcome.
-            eprintln!("Temporary input restoration unconfirmed: {error:#}");
-        }
+        let _ = self.finish();
     }
 }
 
 #[derive(Default)]
-pub struct Modes(BTreeMap<u16, (Temporary, Health)>, BTreeSet<Unit>, bool);
+pub struct Modes(BTreeMap<u16, (Temporary, Health)>);
 impl Modes {
-    pub fn set_hybrid_power_blocked(&mut self, blocked: bool) {
-        self.2 = blocked;
-    }
-    /// True while this exact Hybrid arrival is in temporary mode or its
-    /// restoration is unknown. Only confirmed native mode clears the lock.
-    pub fn hybrid_protected(&self, unit: Unit) -> bool {
-        self.1.contains(&unit)
-    }
-
-    pub fn hybrid_protected_pid(&self, pid: u16) -> Option<Unit> {
-        self.1.iter().copied().find(|unit| unit.pid == pid)
-    }
-
-    pub fn forget_replaced_hybrid(&mut self, current: impl Fn(u16) -> Option<Unit>) {
-        let active = &self.0;
-        self.1.retain(|unit| {
-            active.contains_key(&unit.pid)
-                || current(unit.pid).is_none_or(|present| present == *unit)
-        });
-    }
-
     pub fn tick(&mut self) {
         for (lease, health) in self.0.values_mut() {
             if health.lock().unwrap_or_else(|e| e.into_inner()).is_err() {
-                // Health failure revokes the consumer. Its owner must close
-                // input before releasing mode; never auto-resume or restore
-                // from this tick while a hook may still be running.
                 continue;
             }
             let result = lease
@@ -594,56 +357,18 @@ impl Modes {
             *health.lock().unwrap_or_else(|e| e.into_inner()) = result;
         }
     }
-    fn verify_hybrid_native(&self, unit: Unit, deadline: Instant, pairing: bool) -> Result<()> {
-        ensure!(
-            !unit.bluetooth && crate::catalog::gaming::hybrid::test_connection(unit.pid),
-            "Unvalidated Hybrid interface"
-        );
-        ensure!(Instant::now() < deadline, "Input setup request expired");
-        ensure!(!pairing, "Finish pairing before testing replacement");
-        ensure!(
-            !self.0.contains_key(&unit.pid),
-            "Stop the other replacement test first"
-        );
-        let product = PRODUCTS.get(&unit.pid).context("Unknown device")?;
-        let tx = inputs::mode_tx(unit.pid).context("Unknown input protocol")?;
-        units::Scope::Device(unit).run(|| {
-            ensure!(
-                units::discover()?.usb.contains(&unit.pid),
-                "Hybrid USB arrival disconnected"
-            );
-            let mut link = product.open_controls()?;
-            // The HID protocol read is not a mode-changing command.
-            confirm_hybrid_native(&mut link, tx)?;
-            ensure!(
-                units::discover()?.usb.contains(&unit.pid),
-                "Hybrid USB arrival disconnected"
-            );
-            ensure!(Instant::now() < deadline, "Input setup request expired");
-            Ok(())
-        })
+    /// The listener owns the device until its temporary mode is released,
+    /// including the interval between a failed health check and cleanup.
+    pub fn held(&self) -> impl Iterator<Item = u16> + '_ {
+        self.0.keys().copied()
     }
     pub fn process(&mut self, cmd: Command, pairing: bool) -> Option<String> {
         let cmd = match cmd {
             Command::Change(cmd) => cmd,
             Command::Legacy(cmd) => return cmd.process(self, pairing),
-            Command::VerifyHybridNative(check) => {
-                let result = self.verify_hybrid_native(check.unit, check.deadline, pairing);
-                if result.is_ok() {
-                    self.1.remove(&check.unit);
-                }
-                // A dropped UI/replaced arrival cannot block this worker.
-                let _ = check.reply.try_send(result.map_err(|e| format!("{e:#}")));
-                return None;
-            }
         };
         let pid = cmd.pid;
         if let Some((mode, health)) = cmd.start {
-            let hybrid_unit = if matches!(mode, Mode::Hybrid { .. }) {
-                cmd.unit
-            } else {
-                None
-            };
             let start = || -> Result<Temporary> {
                 ensure!(Instant::now() < cmd.deadline, "Input setup request expired");
                 ensure!(!pairing, "Finish pairing before testing replacement");
@@ -651,45 +376,19 @@ impl Modes {
                     !self.0.contains_key(&pid),
                     "Stop the other replacement test first"
                 );
-                if matches!(mode, Mode::Hybrid { .. }) {
-                    ensure!(!self.2, "Hybrid input not authorized");
-                    let unit = hybrid_unit.context("Hybrid requires a validated physical scope")?;
-                    ensure!(
-                        crate::catalog::gaming::hybrid::test_connection(unit.pid)
-                            && !unit.bluetooth,
-                        "Hybrid requires a validated physical scope"
-                    );
-                }
-                let guarded = cmd.unit.map_or_else(
-                    || self.hybrid_protected_pid(pid).is_some(),
-                    |unit| self.hybrid_protected(unit),
-                );
-                if guarded {
-                    return Err(uncertain_restoration(
-                        "Hybrid restoration unconfirmed. Reconnect the device.".into(),
-                    ));
-                }
                 if let Mode::Pod(container) = mode {
                     ensure!(pid == onboard::pod::PID, "Wrong Control Pod interface");
                     return crate::catalog::ble::pod::Playback::start(container, cmd.deadline)
                         .map(Temporary::Pod);
                 }
-                let open = || -> Result<Link> {
+                Temporary::enter(
                     PRODUCTS
                         .get(&pid)
                         .context("Unknown device")?
-                        .open_controls()
-                };
-                let link = if let Some(unit) = cmd.unit {
-                    ensure!(
-                        unit.pid == pid && !unit.bluetooth,
-                        "Wrong physical interface"
-                    );
-                    units::Scope::Device(unit).run(open)?
-                } else {
-                    open()?
-                };
-                Temporary::enter(link, mode, cmd.deadline)
+                        .open_controls()?,
+                    mode,
+                    cmd.deadline,
+                )
             };
             match start() {
                 Ok(mut lease) => {
@@ -697,88 +396,27 @@ impl Modes {
                     // If the listener already timed out, undo the change here.
                     if cmd.reply.send(Ok(())).is_ok() {
                         self.0.insert(pid, (lease, health));
-                        if let Some(unit) = hybrid_unit {
-                            self.1.insert(unit);
-                        }
-                    } else if let Err(e) = lease.finish_reported() {
-                        if let Some(unit) = hybrid_unit {
-                            self.1.insert(unit);
-                        }
+                    } else if let Err(e) = lease.finish() {
                         return Some(restore_error(pid, &e));
                     }
                 }
                 Err(e) => {
-                    if restoration_uncertain(&e)
-                        && let Some(unit) = hybrid_unit
-                    {
-                        self.1.insert(unit);
-                    }
-                    let _ = cmd.reply.send(Err(ModeFailure::from_error(e)));
+                    let _ = cmd.reply.send(Err(format!("{e:#}")));
                 }
             }
             return None;
         }
-        // Replay the terminal result of this same stop, never a new lease.
-        if let Some(receipt) = &cmd.stop_receipt {
-            let prior = receipt.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(prior) = prior {
-                let _ = cmd.reply.send(prior.map_err(|message| ModeFailure {
-                    message,
-                    uncertain: true,
-                }));
-                return None;
-            }
-        }
-        // A delayed stop must not remove a newer lease, even for the same PID.
-        let owned = self
+        let failure = self
             .0
-            .get(&pid)
-            .is_some_and(|(_, active)| Arc::ptr_eq(active, &cmd.owner));
-        let hybrid_owned = owned && self.0.get(&pid).is_some_and(|(lease, _)| {
-            matches!(lease, Temporary::Device(driver) if driver.hybrid_slot.is_some())
-        });
-        let failure = owned
-            .then(|| self.0.remove(&pid))
-            .flatten()
-            .and_then(|(mut lease, _)| lease.finish_reported().err())
+            .remove(&pid)
+            .and_then(|(mut lease, _)| lease.finish().err())
             .map(|e| restore_error(pid, &e));
-        if hybrid_owned
-            && failure.is_none()
-            && let Some(unit) = cmd.unit
-        {
-            // Hook and auxiliary LED link were closed before Guard::finish
-            // was sent. Device Mode is now positively restored.
-            self.1.remove(&unit);
-        }
-        if let Some(receipt) = &cmd.stop_receipt {
-            *receipt.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(failure.clone().map_or(Ok(()), Err));
-        }
-        if cmd
-            .reply
-            .send(failure.clone().map_or(Ok(()), |message| {
-                Err(ModeFailure {
-                    message,
-                    uncertain: true,
-                })
-            }))
-            .is_err()
-        {
+        if cmd.reply.send(failure.clone().map_or(Ok(()), Err)).is_err() {
             return failure;
         }
         None
     }
 }
-fn confirm_hybrid_native(link: &mut Link, tx: u8) -> Result<()> {
-    // Never borrow or clear another owner's driver mode. A read proving
-    // native mode is the only way this check can succeed.
-    ensure!(
-        !onboard::driver_mode(link, tx)?,
-        "The keyboard is already in software mode"
-    );
-    Ok(())
-}
-
 fn restore_error(pid: u16, e: &anyhow::Error) -> String {
     format!("Could not confirm the original mode on 1532:{pid:04X}. Reconnect the device. {e:#}")
 }

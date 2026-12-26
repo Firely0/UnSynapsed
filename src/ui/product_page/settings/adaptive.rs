@@ -1,6 +1,6 @@
 //! Lighting rules. Profiles keep the local choices. A change
-//! enables just that option on the verified current connection. Saved
-//! rules resume through the verified profile restore path.
+//! enables just that option on the verified current connection. Starting
+//! all saved rules requires the explicit Start action.
 use super::*;
 use crate::catalog::{
     onboard,
@@ -12,15 +12,55 @@ use crate::catalog::{
 
 const OFF: &str = "Switch Off Lighting";
 const DIM: &str = "Smart Dimming";
-pub(super) fn panel(pid: u16, name: &str) -> bool {
-    matches!(name, OFF | DIM)
-        && scenes::adaptive::candidate(pid)
-        && !(name == DIM
-            && PRODUCTS.get(&pid).is_some_and(|p| {
-                crate::catalog::smart_dimming::model(pid)
-                    || scenes::adaptive::official_dimming(p.model)
-                    || p.model == 0xaa
-            }))
+pub(super) fn panel(pid: u16, g: &Group) -> bool {
+    (g.name == OFF || (g.name == DIM && g.hardware.is_none())) && scenes::adaptive::candidate(pid)
+}
+impl App {
+    // Keep the existing local policy editable until the user turns it off.
+    // An unsupported firmware reply must not remove a working motion rule.
+    pub(in crate::ui) fn prefer_local_dimming(&self, p: &Product) -> bool {
+        if !p.controls.contains(&crate::catalog::Control::SmartDimming)
+            || !scenes::adaptive::candidate(p.pid)
+        {
+            return false;
+        }
+        if !crate::catalog::smart_dimming::available(
+            p.pid,
+            self.hardware.radios.get(&p.pid).copied(),
+        ) {
+            return true;
+        }
+        let active = self
+            .hardware
+            .lighting_rules
+            .get(&p.pid)
+            .is_some_and(|r| r.options.moving.is_some());
+        let enabled = self
+            .library
+            .products
+            .get(&p.model)
+            .and_then(|set| set.preferences.get(&set.selected))
+            .is_some_and(|prefs| {
+                matches!(
+                    prefs.get(&pref(DIM, "Enabled")),
+                    Some(Preference::Toggle(true))
+                )
+            });
+        // A partial read can omit the native row entirely.
+        let missing = self.hardware.selected == Some(p.pid)
+            && !self.hardware.readings.is_empty()
+            && !self.hardware.readings.iter().any(|row| {
+                matches!(
+                    row,
+                    (
+                        crate::catalog::Control::SmartDimming,
+                        Ok(crate::catalog::Value::SmartDimming(..)),
+                        _
+                    )
+                )
+            });
+        active || enabled || missing
+    }
 }
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
     if section == "Lighting" && scenes::adaptive::idle_range(p.pid).is_some() {
@@ -46,7 +86,9 @@ pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
         }
     }
     if section != "Lighting"
-        || !scenes::adaptive::unofficial_dimming(p.pid)
+        || !(scenes::adaptive::unofficial_dimming(p.pid)
+            || (p.controls.contains(&crate::catalog::Control::SmartDimming)
+                && scenes::adaptive::candidate(p.pid)))
         || groups.iter().any(|g| g.name == DIM)
     {
         return;
@@ -152,7 +194,6 @@ impl App {
         let previous = status
             .filter(|old| old.profile == target.profile && old.slot == target.slot)
             .map(|r| r.options)
-            .or_else(|| self.saved_lighting_options(p.pid, &target))
             .unwrap_or_default();
         target.options = merge(previous, target.options, keys);
         if target.options != previous {
@@ -162,24 +203,29 @@ impl App {
             }));
         }
     }
+    pub(super) fn power_event_label(&self, pid: u16) -> Option<&'static str> {
+        if crate::catalog::system::dual_power(pid) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        return Some("Sleep or Shutdown");
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if scenes::adaptive::desktop_power_supported(pid, self.hardware.desktop_power_capabilities)
+        {
+            return power_label(self.hardware.desktop_power_capabilities);
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     pub(super) fn light_rule_card(&mut self, ui: &mut Ui, p: &Product, g: &Group, form: &mut Form) {
         let dim = g.name == DIM;
         let motion = wireless(p.pid, &self.hardware.radios);
-        #[cfg(target_os = "linux")]
-        let power = (!dim).then_some("Sleep or Shutdown");
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        let power = if !dim
-            && !crate::catalog::system::dual_power(p.pid)
-            && scenes::adaptive::desktop_power_supported(
-                p.pid,
-                self.hardware.desktop_power_capabilities,
-            ) {
-            power_label(self.hardware.desktop_power_capabilities)
-        } else {
+        let power = if dim {
             None
+        } else {
+            self.power_event_label(p.pid)
         };
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        let power: Option<&str> = None;
         self.local_gesture(ui, p, form, |ui, form| {
             if let Some(label) = power {
                 // Keep the original preference key on every platform.
@@ -196,7 +242,7 @@ impl App {
                             "Shutdown" => "Turn off lighting before shutdown.",
                             _ => "Turn off lighting before sleep or shutdown. Brightness returns on wake.",
                         }));
-                        crate::ui::style::FeatureDisclosure::native(true).show(ui);
+                        crate::ui::style::FeatureDisclosure::software_with_origin(true, true).show(ui);
                     });
                 });
             }
@@ -268,6 +314,19 @@ impl App {
                     })
                 });
             }
+            #[cfg(target_os = "linux")]
+            if !dim {
+                let label = "Sleep or Shutdown";
+                let k = pref(OFF, label);
+                let mut on = matches!(form.get(&k), Some(Preference::Toggle(true)));
+                if field_switch(ui, &mut on, tr(label)).changed() {
+                    form.set(k, Preference::Toggle(on));
+                }
+                caption(
+                    ui,
+                    tr("Turn off lighting before sleep or shutdown. Brightness returns on wake."),
+                );
+            }
         });
         if dim {
             caption(
@@ -279,6 +338,53 @@ impl App {
                 },
             );
         }
+        let current = self.hardware.lighting_rules.get(&p.pid).cloned();
+        let wanted = self.rule_target(p, &form.saved);
+        let can_start = wanted
+            .as_ref()
+            .is_some_and(|t| t.options.enabled() && current.as_ref() != Some(t));
+        if wanted.is_none() {
+            caption(
+                ui,
+                tr(
+                    "Saved locally. Connect the device and read its active profile to run lighting rules.",
+                ),
+            );
+        } else if current.is_none() {
+            caption(ui, tr("Lighting rules run while UnSynapsed is open."));
+        }
+        if dim {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let free = self.pending.is_none() && !self.stopped;
+            let mut change = None;
+            if let Some(running) = &current {
+                ui.colored_label(GREEN, trf!("Running · {0}", running.profile));
+                if ui
+                    .add_enabled(free, Button::new(tr("Stop rules")))
+                    .clicked()
+                {
+                    change = Some(None);
+                }
+            }
+            if can_start
+                && primary(
+                    ui,
+                    if current.is_some() {
+                        tr("Use saved rules")
+                    } else {
+                        tr("Start saved rules")
+                    },
+                    free,
+                )
+            {
+                change = Some(wanted);
+            }
+            if let Some(target) = change {
+                self.send(Job::LightingRule(Request { pid: p.pid, target }));
+            }
+        });
     }
 }
 #[cfg(test)]
@@ -295,6 +401,123 @@ mod tests {
         ] {
             assert_eq!(power_label(Capabilities { sleep, shutdown }), expected);
         }
+    }
+
+    #[test]
+    fn software_dimming_keeps_the_saved_rules_controls() {
+        let mut app = App::workspace(&Context::default());
+        for p in PRODUCTS
+            .values()
+            .filter(|p| scenes::adaptive::candidate(p.pid))
+        {
+            app.hardware.selected = Some(p.pid);
+            if p.controls.contains(&crate::catalog::Control::SmartDimming) {
+                app.hardware.readings = vec![(
+                    crate::catalog::Control::SmartDimming,
+                    Err("unsupported".into()),
+                    None,
+                )];
+            } else {
+                app.hardware.readings.clear();
+            }
+            let cards = groups(&app, p, "Lighting");
+            if cards.iter().any(|g| g.name == DIM && panel(p.pid, g)) {
+                assert!(
+                    cards.iter().any(|g| g.name == OFF && panel(p.pid, g)),
+                    "{:04x}",
+                    p.pid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dimming_ownership_is_shared_with_devices_and_modules() {
+        use crate::catalog::{Control, Value};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&0xb0];
+        app.hardware.selected = Some(p.pid);
+        app.hardware.connected.push(p.pid);
+        app.hardware.received(
+            p.pid,
+            Ok(vec![(
+                Control::SmartDimming,
+                Ok(Value::SmartDimming(false, 25)),
+            )]),
+        );
+        let has_native = |app: &mut App| {
+            let out = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(560.);
+                app.product_controls(ui, p.pid, None);
+            });
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+            out.shapes.iter().any(
+                |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("SMART DIMMING")),
+            )
+        };
+        assert!(has_native(&mut app));
+        app.hardware.lighting_rules.insert(
+            p.pid,
+            Settings {
+                profile: "Default".into(),
+                slot: None,
+                options: Options {
+                    moving: Some(25),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(!has_native(&mut app));
+        app.hardware.lighting_rules.remove(&p.pid);
+        let set = app.library.products.entry(p.model).or_default();
+        set.preferences
+            .entry(set.selected.clone())
+            .or_default()
+            .insert(pref(DIM, "Enabled"), Preference::Toggle(true));
+        assert!(!has_native(&mut app));
+    }
+
+    #[test]
+    fn the_original_receiver_needs_a_verified_dock_for_the_native_card() {
+        let mut app = App::workspace(&Context::default());
+        let p = &PRODUCTS[&0xab];
+        assert!(app.prefer_local_dimming(p));
+        app.hardware.radios.insert(p.pid, 0xa4);
+        assert!(!app.prefer_local_dimming(p));
+    }
+
+    #[test]
+    fn unavailable_dimming_preserves_one_usable_motion_card() {
+        use crate::catalog::{Control, Value};
+        let mut app = App::workspace(&Context::default());
+        let p = &PRODUCTS[&0xb0];
+        app.hardware.selected = Some(p.pid);
+        let local = |app: &App| {
+            let cards = groups(app, p, "Lighting");
+            let dim: Vec<_> = cards.iter().filter(|g| g.name == DIM).collect();
+            assert_eq!(dim.len(), 1);
+            panel(p.pid, dim[0]) && dim[0].fields.iter().any(|f| f.label == "Enabled")
+        };
+        let c = Control::SmartDimming;
+        assert!(!local(&app));
+        app.hardware.readings = vec![(
+            Control::Zone { tx: 31, zone: 4 },
+            Ok(Value::Brightness(128)),
+            None,
+        )];
+        assert!(local(&app));
+        app.hardware.readings = vec![(c, Err("unsupported".into()), None)];
+        assert!(local(&app));
+        app.hardware.readings = vec![(c, Ok(Value::SmartDimming(false, 25)), None)];
+        assert!(!local(&app));
+        let set = app.library.products.entry(p.model).or_default();
+        set.preferences
+            .entry(set.selected.clone())
+            .or_default()
+            .insert(pref(DIM, "Enabled"), Preference::Toggle(true));
+        assert!(local(&app));
+        assert!(app.pending.is_none());
     }
 
     #[cfg(target_os = "linux")]

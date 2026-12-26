@@ -822,7 +822,9 @@ pub(in crate::ui) enum FeatureMaturity {
 pub(in crate::ui) enum FeaturePlatform {
     Any,
     Windows,
+    #[cfg(test)]
     MacOS,
+    #[cfg(test)]
     Linux,
 }
 
@@ -846,14 +848,12 @@ impl FeatureDisclosure {
         origin: FeatureOrigin::Unofficial,
         platform: FeaturePlatform::Any,
     };
-    // Reserved for future platform-specific features.
-    #[allow(dead_code)]
     pub const UNOFFICIAL_WINDOWS_SOFTWARE_BETA: Self =
         Self::software_for_platform(FeaturePlatform::Windows, false, true);
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const UNOFFICIAL_MACOS_SOFTWARE_BETA: Self =
         Self::software_for_platform(FeaturePlatform::MacOS, false, true);
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const UNOFFICIAL_LINUX_SOFTWARE_BETA: Self =
         Self::software_for_platform(FeaturePlatform::Linux, false, true);
     pub const fn native(beta: bool) -> Self {
@@ -906,7 +906,10 @@ impl FeatureDisclosure {
         Self::UNOFFICIAL_SOFTWARE_BETA
     }
     pub fn software_dimming(model: u16) -> Self {
-        Self::software_with_origin(crate::catalog::smart_dimming::official_model(model), true)
+        Self::software_with_origin(
+            crate::catalog::scenes::adaptive::official_dimming(model),
+            true,
+        )
     }
     pub fn polling(p: &crate::catalog::Product) -> Self {
         if p.software_switching() {
@@ -937,9 +940,11 @@ impl FeatureDisclosure {
                     (FeatureBackend::Software, FeaturePlatform::Windows) => {
                         Some("Software-based (Windows)")
                     }
+                    #[cfg(test)]
                     (FeatureBackend::Software, FeaturePlatform::MacOS) => {
                         Some("Software-based (macOS)")
                     }
+                    #[cfg(test)]
                     (FeatureBackend::Software, FeaturePlatform::Linux) => {
                         Some("Software-based (Linux)")
                     }
@@ -952,10 +957,13 @@ impl FeatureDisclosure {
         }
     }
     fn labels(self) -> Vec<(&'static str, Option<&'static str>)> {
-        let (unofficial, software, _) = self.presentation();
+        let (unofficial, software, beta) = self.presentation();
         let mut labels = Vec::new();
         if unofficial {
             labels.push(("Unofficial", Some(UNOFFICIAL_TOOLTIP)));
+        }
+        if software.is_none() && beta {
+            labels.push(("Native", None));
         }
         if let Some(label) = software {
             if unofficial {
@@ -974,15 +982,20 @@ impl FeatureDisclosure {
         labels
     }
     pub fn show(self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        let labels = self.labels();
+        let beta = self.presentation().2;
+        if labels.is_empty() && !beta {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            for (label, tooltip) in self.labels() {
+            for (label, tooltip) in labels {
                 let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
                 if let Some(tooltip) = tooltip {
                     response.on_hover_text(tr(tooltip));
                 }
             }
-            if self.presentation().2 {
+            if beta {
                 let galley = beta_galley(ui);
                 let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
                 paint_beta(ui, rect, galley);
@@ -1041,17 +1054,16 @@ pub(in crate::ui) fn official_stages(model: u16) -> bool {
         .flat_map(|p| &p.fields)
         .any(|f| f.label == "Sensitivity Stages")
 }
-const UNOFFICIAL_TOOLTIP: &str =
+pub(super) const UNOFFICIAL_TOOLTIP: &str =
     "This feature is provided by UnSynapsed and is not officially supported by Razer.";
-const SOFTWARE_TOOLTIP: &str =
-    "This feature is implemented in software rather than using native device functionality.";
+pub(super) const SOFTWARE_TOOLTIP: &str = "Runs locally while UnSynapsed is open.";
 const WINDOWS_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on Windows only.";
 const MACOS_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on macOS only.";
 const LINUX_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on Linux only.";
-pub(super) const BETA_TOOLTIP: &str = "This feature is experimental. Compatibility and stability are not guaranteed. Use at your own risk.\n\nWe welcome your feedback! Please report any issues or suggestions to help us improve this feature.";
+pub(super) const BETA_TOOLTIP: &str = "Experimental feature. Behavior may vary by device.";
 
 const BETA_INK: Color32 = Color32::from_rgb(223, 187, 98);
 pub(super) fn beta_galley(ui: &Ui) -> std::sync::Arc<Galley> {
@@ -1101,9 +1113,11 @@ mod feature_disclosure_tests {
                 (false, Some("Software-based"), beta)
             );
             assert_eq!(disclosure.labels().len(), 1);
-            assert_eq!(
-                FeatureDisclosure::software_with_origin(false, beta),
-                FeatureDisclosure::software_with_origin(false, beta)
+            assert!(
+                disclosure
+                    .labels()
+                    .iter()
+                    .all(|(label, _)| *label != "Unofficial")
             );
         }
     }
@@ -1128,6 +1142,17 @@ mod feature_disclosure_tests {
                     assert!(labels.last().unwrap().1.is_some());
                 }
             }
+        }
+    }
+    #[test]
+    fn no_labels_or_space_for_unavailable_features() {
+        for item in [
+            FeatureDisclosure::Unsupported,
+            FeatureDisclosure::Pending,
+            FeatureDisclosure::NATIVE,
+        ] {
+            assert!(item.labels().is_empty());
+            assert!(!item.presentation().2);
         }
     }
 
@@ -1161,7 +1186,7 @@ mod feature_disclosure_tests {
             assert_eq!(
                 FeatureDisclosure::software_dimming(p.model).presentation(),
                 (
-                    !crate::catalog::smart_dimming::official_model(p.model),
+                    !crate::catalog::scenes::adaptive::official_dimming(p.model),
                     Some("Software-based"),
                     true
                 )

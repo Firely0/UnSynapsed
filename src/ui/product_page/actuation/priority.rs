@@ -39,7 +39,7 @@ fn row_ui(
 ) {
     let mut remove = None;
     if kind == Feature::Tap {
-        ui.add_enabled_ui(rule.enabled || rule.rows.is_empty(), |ui| {
+        ui.scope(|ui| {
             capture.show(
                 ui,
                 rule,
@@ -103,7 +103,6 @@ impl Editor {
         values: &Tuning,
         snapshot: Option<&SwitchState>,
         ready: bool,
-        gaming_only: &mut bool,
     ) -> Option<Tuning> {
         let kinds = FEATURES
             .into_iter()
@@ -150,7 +149,6 @@ impl Editor {
                 .get(&kind)
                 .cloned()
                 .unwrap_or_else(|| kind.default_rule(&keys));
-            let gated = kind == Feature::Tap && snapshot.is_some_and(|s| s.snap_tap_gated);
             let mut rule = self
                 .drafts
                 .remove(&kind)
@@ -160,27 +158,14 @@ impl Editor {
                 ui.spacing_mut().item_spacing.y = 4.;
                 pairs::card_header(
                     ui, kind.title(), &mut rule.enabled,
-                    ready && !gated && !*gaming_only,
+                    ready && !rule.rows.is_empty(),
                 );
                 caption(ui, if kind.single(p.pid) {
-                    "Prioritize the most recently pressed key."
+                    tr("Prioritize the most recently pressed key.")
                 } else {
-                    "Choose a priority for each key pair."
+                    tr("Choose a priority for each key pair.")
                 });
                 ui.add_space(3.);
-                if table::priority::GamingGate::supported(p.pid) {
-                    let can_change = ready && snapshot.is_some()
-                        && (gated || original.enabled && rule.enabled);
-                    ui.add_enabled_ui(can_change, |ui| {
-                        if pairs::gaming_only_option(ui, gaming_only) {
-                            self.capture.cancel();
-                            // Switching the gate discards unsaved table edits,
-                            // just as the previous gate control did.
-                            rule = original.clone();
-                        }
-                    });
-                    caption(ui, "Session only · Restores the native table when stopped.");
-                }
             } else {
                 caption(ui, match kind {
                     Feature::Flex => tr("Choose a physical switch and the key to send when that switch is released."),
@@ -191,7 +176,7 @@ impl Editor {
             }
             let mut cancelled = false;
             ui.push_id(kind, |ui| {
-                ui.add_enabled_ui(ready && !gated && !(kind == Feature::Tap && *gaming_only), |ui| {
+                ui.add_enabled_ui(ready, |ui| {
                     if kind == Feature::Tap {
                         ui.spacing_mut().item_spacing.y = 4.;
                     }
@@ -230,7 +215,9 @@ impl Editor {
             help(
                 ui,
                 rendered.response.rect.right_top() + vec2(-17., 17.),
-                "Choose how paired keys behave when both are held. Use each switch in one pair. Enable and save Snap Tap before activating the Gaming Mode condition.",
+                tr(
+                    "Choose how paired keys behave when both are held. Use each switch in one pair.",
+                ),
             );
         }
         ui.add_space(12.);

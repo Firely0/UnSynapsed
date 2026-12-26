@@ -248,18 +248,8 @@ impl Window {
         }
         let units = &self.main.hardware.units;
         let active = self.active;
-        self.peers.retain(|unit, app| {
-            let keep = Some(*unit) == active || units.contains(unit);
-            #[cfg(windows)]
-            if !keep {
-                // The main inventory no longer contains this exact split
-                // arrival. Retire its quarantine before dropping the editor.
-                Scope::Device(*unit).run(|| app.retire_hybrid_arrival(*unit));
-            }
-            #[cfg(not(windows))]
-            let _ = app;
-            keep
-        });
+        self.peers
+            .retain(|unit, _| Some(*unit) == active || units.contains(unit));
         self.main.devices.endpoints.clear();
         if units.is_empty() && self.peers.is_empty() {
             self.main.devices.cards.clear();

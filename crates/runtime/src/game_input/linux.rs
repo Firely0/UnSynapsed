@@ -20,6 +20,17 @@ mod blackwidow;
 pub(super) fn scan(usage: u8) -> Option<u8> {
     u8::try_from(code(usage)? + 8).ok()
 }
+fn check_display(display: &str) -> Result<()> {
+    ensure!(
+        crate::foreground::x11::local_display(display),
+        "Local key playback requires a local X11 session"
+    );
+    Ok(())
+}
+pub(super) fn preflight_pairs() -> Result<()> {
+    // This check never opens a server connection or grabs a key.
+    check_display(&std::env::var("DISPLAY").unwrap_or_default())
+}
 struct WindowKeys {
     target: Target,
     window: Window,
@@ -33,10 +44,7 @@ struct WindowKeys {
 impl WindowKeys {
     fn new(target: &Target, config: &Config) -> Result<Self> {
         let display = std::env::var("DISPLAY").unwrap_or_default();
-        ensure!(
-            crate::foreground::x11::local_display(&display),
-            "Local key playback requires a local X11 session"
-        );
+        check_display(&display)?;
         let (conn, idx) = x11rb::connect(Some(&format!("unix/{display}")))?;
         let window = Window::try_from(target.window)?;
         ensure!(
@@ -215,10 +223,10 @@ impl WindowKeys {
     fn run(mut self, rx: mpsc::Receiver<()>) -> Result<()> {
         let mut heartbeat = Instant::now();
         let mut check = Instant::now();
-        loop {
+        'poll: loop {
             while let Some(event) = self.conn.poll_for_event()? {
                 if !self.event(event)? {
-                    return Ok(());
+                    break 'poll;
                 }
             }
             if !self.macro_keys.drain(&self.target, &mut self.pairs)? {
@@ -339,6 +347,19 @@ pub(super) struct Guard {
     ping: Option<mpsc::SyncSender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
+#[cfg(test)]
+pub(super) fn declining_guard() -> Guard {
+    // Exercise the real release and join path without an X11 connection.
+    let (tx, rx) = mpsc::sync_channel(1);
+    Guard {
+        driver_enabled: false,
+        ping: Some(tx),
+        thread: Some(thread::spawn(move || {
+            while rx.recv().is_ok() {}
+            bail!("declined release")
+        })),
+    }
+}
 impl Guard {
     pub(super) fn legacy_macros_enabled(&self) -> bool {
         self.driver_enabled
@@ -356,7 +377,7 @@ impl Guard {
             thread: Some(handle),
         })
     }
-    fn stop(&mut self) -> Result<()> {
+    pub(super) fn finish(&mut self) -> Result<()> {
         self.ping.take();
         if let Some(t) = self.thread.take() {
             t.join()
@@ -373,14 +394,26 @@ impl Guard {
             }
             return Ok(true);
         }
-        self.stop()?;
+        self.finish()?;
         Ok(false)
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.finish();
     }
+}
+
+#[test]
+fn pair_preflight_requires_the_same_local_session_as_focus_tracking() {
+    for name in ["", "host:0", "localhost:10", ":not-a-display"] {
+        assert!(check_display(name).is_err());
+    }
+    // A valid DISPLAY can also belong to XWayland.
+    assert_eq!(
+        check_display(":0").is_ok(),
+        !crate::foreground::LINUX_SESSION.wayland
+    );
 }
 
 #[test]

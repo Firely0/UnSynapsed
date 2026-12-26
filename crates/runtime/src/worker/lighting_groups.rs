@@ -5,6 +5,7 @@ impl Job {
     pub fn writes_lighting(&self) -> bool {
         match self {
             Self::GlobalBrightness(_)
+            | Self::DockLight(_, Some(_))
             | Self::Backlight(_)
             | Self::Scene(..)
             | Self::QuickLighting(_)
@@ -172,6 +173,13 @@ impl Session {
             }
             _ => {}
         }
+        if let Job::Change(c) = job
+            && c.control == Control::SmartDimming
+        {
+            // A profile's motion preference has no ownership of live
+            // brightness or effects. Leave unrelated scenes and rules alone.
+            return self.adaptive.check_native_dimming(c.pid);
+        }
         self.yield_game_lights(job)?;
         let pid = match job {
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => {
@@ -193,7 +201,6 @@ impl Session {
                     Control::Zone { .. }
                         | Control::Effect { .. }
                         | Control::Brightness { .. }
-                        | Control::SmartDimming
                         | Control::Ports
                 ) =>
             {
@@ -382,6 +389,7 @@ mod tests {
         for (control, blocked) in [
             (Control::Zone { tx: 31, zone: 5 }, true),
             (Control::Ports, true),
+            (Control::SmartDimming, true),
             (Control::HeadsetIndicator(1), true),
             (Control::System(system::Field::Lid), true),
             (Control::System(system::Field::Charge), false),

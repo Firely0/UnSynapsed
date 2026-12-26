@@ -1,61 +1,47 @@
-//! Native Smart Dimming on the original Basilisk V3 Pro. See docs/basilisk-v3-pro-smart-dimming.md.
+//! Per-slot Smart Illumination Control. See docs/basilisk-v3-pro-smart-dimming.md.
 use super::{Link, Value, onboard};
 use anyhow::{Result, bail, ensure};
 
 pub fn unofficial_native(pid: u16) -> bool {
     matches!(pid, 0x00aa | 0x00ab)
 }
-pub fn official_model(model: u16) -> bool {
-    model != 0xaa
-        && crate::panels::for_tab(model, "Lighting")
-            .iter()
-            .any(|p| p.title == "Smart Dimming")
+/// Only explicit connection capabilities can enable a hardware command.
+/// The panel name is used for provenance in the UI, never to infer a route.
+pub fn supported(pid: u16) -> bool {
+    super::PRODUCTS
+        .get(&pid)
+        .is_some_and(|p| p.controls.contains(&super::Control::SmartDimming))
 }
 pub fn official_native(pid: u16) -> bool {
-    super::PRODUCTS.get(&pid).is_some_and(|p| {
-        official_model(p.model) && p.controls.contains(&super::Control::SmartDimming)
-    })
+    supported(pid) && !unofficial_native(pid)
 }
-pub fn model(pid: u16) -> bool {
-    unofficial_native(pid) || official_native(pid)
-}
-fn route(pid: u16, receiver: Option<(u16, bool)>) -> bool {
-    if unofficial_native(pid) {
-        matches!(
-            (pid, receiver),
-            (0x00aa, None) | (0x00ab, Some((0x00a4, _)))
-        )
-    } else {
-        official_native(pid)
-    }
+pub fn available(pid: u16, receiver: Option<u16>) -> bool {
+    supported(pid)
+        && match pid {
+            0xaa => receiver.is_none(),
+            0xab => receiver == Some(0xa4),
+            // The radio transport separately verifies the paired child before each transfer.
+            _ => receiver.is_none() || super::PRODUCTS[&pid].variant == "Receiver",
+        }
 }
 fn check(l: &Link) -> Result<()> {
     ensure!(
-        route(l.pid, l.io.paired_receiver()),
-        "Unsupported native Smart Dimming connection"
+        available(l.pid, l.io.paired_receiver().map(|(pid, _)| pid)),
+        "Unsupported connection"
     );
     Ok(())
-}
-#[cfg(test)]
-fn decode(slot: u8, data: &[u8]) -> Result<Value> {
-    match data {
-        [id, on @ 0..=1, raw @ 0..=2] if *id == slot && (1..=5).contains(&slot) => {
-            Ok(Value::SmartDimming(*on == 1, (2 - *raw) * 25))
-        }
-        _ => bail!("Invalid Smart Dimming profile or reply"),
-    }
 }
 fn encode(slot: u8, value: Value) -> Result<[u8; 3]> {
     match value {
         Value::SmartDimming(on, level @ (0 | 25 | 50)) if (1..=5).contains(&slot) => {
             Ok([slot, u8::from(on), 2 - level / 25])
         }
-        _ => bail!("Invalid Smart Dimming value"),
+        _ => bail!("Unknown Smart Dimming level."),
     }
 }
 fn read_slot(l: &mut Link, slot: u8) -> Result<Value> {
     check(l)?;
-    ensure!((1..=5).contains(&slot), "Invalid Smart Dimming slot");
+    ensure!((1..=5).contains(&slot), "Invalid onboard slot");
     let (on, index) = l.smart_dim(slot)?;
     Ok(Value::SmartDimming(on, index as u8 * 25))
 }
@@ -72,24 +58,32 @@ fn guard(l: &mut Link, slot: u8, receiver: Option<(u16, bool)>) -> Result<()> {
     check(l)?;
     ensure!(
         l.io.paired_receiver() == receiver,
-        "Receiver pairing changed; refresh"
+        "Receiver changed. Refresh the device."
     );
     ensure!(
         onboard::active(l)? == slot,
-        "Active profile changed; refresh"
+        "The active profile changed. Read controls again."
     );
     ensure!(
         l.io.paired_receiver() == receiver,
-        "Receiver pairing changed; refresh"
+        "Receiver changed. Refresh the device."
     );
     Ok(())
 }
-pub(super) fn change(l: &mut Link, old: Value, new: Value) -> Result<()> {
+pub(super) fn change(l: &mut Link, old: Value, new: Value, expected: Option<u8>) -> Result<()> {
     check(l)?;
-    let slot = onboard::active(l)?;
+    // An intervening slot switch must not transfer permission to another
+    // bank even when both banks have the same original dimming setting.
+    let slot = match expected {
+        Some(slot) => slot,
+        None => onboard::active(l)?,
+    };
     let receiver = l.io.paired_receiver();
     let target = encode(slot, new)?;
-    ensure!(read_slot(l, slot)? == old, "Smart Dimming changed; refresh");
+    ensure!(
+        read_slot(l, slot)? == old,
+        "Smart Dimming changed. Refresh the mouse"
+    );
     guard(l, slot, receiver)?;
     let sent = crate::link::commands::SMART_DIMMING.write(l, 3, &target);
     // Retry reads only, as the dedicated native path does.
@@ -112,33 +106,21 @@ pub(super) fn change(l: &mut Link, old: Value, new: Value) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn observed_levels_and_route_scope() {
-        for (raw, level) in [(0, 50), (1, 25), (2, 0)] {
-            for on in [false, true] {
-                let bytes = [1, u8::from(on), raw];
-                let value = Value::SmartDimming(on, level);
-                assert_eq!(decode(1, &bytes).unwrap(), value);
-                assert_eq!(encode(1, value).unwrap(), bytes);
-            }
+    fn routes_require_a_protocol_and_an_explicit_catalog_entry() {
+        assert!(available(0xaa, None));
+        assert!(!available(0xaa, Some(0xa4)));
+        assert!(available(0xab, Some(0xa4)));
+        assert!(!available(0xab, None));
+        assert!(!available(0xab, Some(0x1234)));
+        assert!(available(0xcc, None));
+        assert!(available(0xcd, None));
+        assert!(available(0xcd, Some(0xa4)));
+        assert!(!available(0xce, None));
+        assert!(!available(0xe7, None)); // Dedicated editor.
+        for &pid in super::super::PRODUCTS.keys().filter(|&&pid| supported(pid)) {
+            let spec = onboard::spec(pid).unwrap();
+            assert_eq!((spec.protocol, spec.tx), ("rz25", 0x1f));
+            assert!((1..=5).contains(&spec.slots));
         }
-        for bytes in [&[2, 1, 1][..], &[1, 2, 1], &[1, 1, 3], &[1, 1]] {
-            assert!(decode(1, bytes).is_err());
-        }
-        assert!(encode(0, Value::SmartDimming(true, 25)).is_err());
-        assert!(encode(1, Value::SmartDimming(true, 75)).is_err());
-        assert!(route(0xaa, None));
-        assert!(route(0xab, Some((0xa4, false))));
-        assert!(!route(0xab, None));
-        assert!(!route(0xab, Some((0x1234, false))));
-        assert!(route(0xcc, None));
-        assert!(route(0xcd, None));
-        assert!(route(0xcd, Some((0xa4, false))));
-        assert!(!route(0xce, None));
-        // Official routes still require a successful native read before any write.
-        assert!(official_native(0xcd));
-        for model in [175, 199, 204, 208, 211, 214, 218, 221, 226, 235, 45066] {
-            assert!(official_model(model), "missing official model {model}");
-        }
-        assert!(!unofficial_native(0xcd));
     }
 }

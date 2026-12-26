@@ -9,6 +9,22 @@ use anyhow::Context;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapOptions, CGEventTapProxy, CGEventType};
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut};
 
+pub(super) fn preflight_pairs() -> Result<()> {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+    // SAFETY: query this process's Accessibility trust without prompting
+    // or inspecting another app. The game need not have focus yet.
+    ensure!(
+        unsafe { AXIsProcessTrusted() } != 0,
+        "Allow UnSynapsed in Privacy & Security → Accessibility for local shortcuts."
+    );
+    // Posting is checked separately. No event tap is installed until focus.
+    Output::open(false, false)?;
+    Ok(())
+}
+
 struct Filter {
     codes: Vec<(u16, u8)>,
     keys: State,
@@ -163,14 +179,28 @@ impl Guard {
         );
         Ok(true)
     }
+    pub(super) fn finish(&mut self) -> Result<()> {
+        // Always release even if the event tap has already failed.
+        self.running().and(self.release())
+    }
+    fn release(&mut self) -> Result<()> {
+        self.tap.disable();
+        let mut keys = std::mem::take(&mut self.tap.state.get_mut().keys);
+        let mut released = true;
+        for u in keys.held() {
+            if let Some(key) = code(u).and_then(|k| CGEvent::new_keyboard_event(None, k, false)) {
+                CGEvent::post_to_pid(self.pid, Some(&key));
+            } else {
+                released = false;
+            }
+        }
+        keys.routing.finish()?;
+        ensure!(released, "macOS stopped local key playback");
+        Ok(())
+    }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.tap.disable();
-        for u in self.tap.state.get_mut().keys.held() {
-            if let Some(key) = code(u).and_then(|k| CGEvent::new_keyboard_event(None, k, false)) {
-                CGEvent::post_to_pid(self.pid, Some(&key));
-            }
-        }
+        let _ = self.release();
     }
 }

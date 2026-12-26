@@ -449,8 +449,10 @@ fn matrix_editor(pid: u16, section: &str, name: &str) -> bool {
 
 fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
     let mut groups = Vec::<Group>::new();
+    let local_dim = section == "Lighting" && app.prefer_local_dimming(p);
     let mut include = |c: crate::catalog::Control| {
-        if c.tab_for(p.pid) != section {
+        if c.tab_for(p.pid) != section || (local_dim && c == crate::catalog::Control::SmartDimming)
+        {
             return;
         }
         let group = hardware::control_group(c);
@@ -482,6 +484,17 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         include(c);
     }
     let fast = p.switching();
+    // A partial refresh may omit polling while other controls succeed.
+    // Keep the read action and any running switcher's Stop action reachable.
+    if fast
+        && let Some(c) = p
+            .controls
+            .iter()
+            .copied()
+            .find(|c| c.switchable_polling(p.pid))
+    {
+        include(c);
+    }
     if section == "Demo"
         && let Some(name) = crate::catalog::levels::surround::demo(p.pid)
     {
@@ -572,12 +585,16 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
             model_fields: vec![],
         });
     }
-    if section == "Customize" && crate::catalog::gaming::software(p) {
-        groups.retain(|g| !g.name.eq_ignore_ascii_case(game_mode::TITLE));
+    if section == "Customize"
+        && crate::catalog::gaming::software(p)
+        && !groups
+            .iter()
+            .any(|g| g.name.eq_ignore_ascii_case(game_mode::TITLE))
+    {
         groups.push(Group {
             name: game_mode::TITLE,
             hardware: None,
-            fields: game_mode::software_fields().iter().collect(),
+            fields: vec![],
             model_fields: vec![],
         });
     }
@@ -636,6 +653,82 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
             .unwrap_or(usize::MAX)
     });
     groups
+}
+
+pub(in crate::ui) fn local_keyboard_session() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::foreground::x11::local_display(&std::env::var("DISPLAY").unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
+    cfg!(any(windows, target_os = "macos"))
+}
+
+// Welcome is a read-only inventory. Use the same predicates as the cards,
+// including the actual radio route and any active software dimming rule.
+pub(in crate::ui) fn experimental(
+    app: &App,
+    p: &Product,
+) -> Vec<(&'static str, crate::ui::style::FeatureDisclosure)> {
+    use crate::catalog::{gaming, scenes, smart_dimming};
+    use crate::ui::style::FeatureDisclosure as Badge;
+    let mut rows = Vec::new();
+    let pid = p.pid;
+    if p.dedicated() || !app.connected_products().iter().any(|item| item.pid == pid) {
+        return rows;
+    }
+    if p.software_switching() {
+        rows.push(("Smart Polling Rate Switcher", Badge::polling(p)));
+    }
+    if App::software_fly_card_available(p) {
+        rows.push(("On-the-fly Sensitivity", Badge::fly()));
+    }
+    if App::software_clutch_card_available(p) {
+        rows.push(("Sensitivity Clutch", Badge::UNOFFICIAL_SOFTWARE_BETA));
+    }
+    if crate::catalog::local_stages(pid) {
+        rows.push(("Sensitivity Stages", Badge::stages(pid)));
+    }
+    if layout::unofficial_matcher(p) {
+        rows.push(("Sensitivity Matcher", Badge::UNOFFICIAL_SOFTWARE_BETA));
+    }
+    if crate::game_keys::software_snap_tap(p) && local_keyboard_session() {
+        rows.push((
+            "Snap Tap",
+            Badge::software_with_origin(crate::game_keys::official_snap_tap(p), true),
+        ));
+    }
+    if gaming::software(p) && local_keyboard_session() {
+        let official = crate::panels::for_tab(p.model, "Customize")
+            .iter()
+            .any(|panel| panel.title == gaming::TITLE);
+        rows.push((gaming::TITLE, Badge::software_with_origin(official, true)));
+    }
+    if crate::game_input::blocking::hybrid_preference(pid).is_some() {
+        rows.push(("Hybrid", Badge::UNOFFICIAL_WINDOWS_SOFTWARE_BETA));
+    }
+    if app.hardware.allows_lighting(pid) {
+        for g in groups(app, p, "Lighting") {
+            if g.name == "Smart Dimming" {
+                if adaptive::panel(pid, &g) {
+                    rows.push((g.name, Badge::software_dimming(p.model)));
+                } else if smart_dimming::unofficial_native(pid)
+                    && smart_dimming::available(pid, app.hardware.radios.get(&pid).copied())
+                {
+                    rows.push((g.name, Badge::UNOFFICIAL_NATIVE_BETA));
+                }
+            } else if adaptive::panel(pid, &g) {
+                if scenes::adaptive::idle_fallback(pid) {
+                    rows.push((
+                        "Dim lighting when idle",
+                        Badge::software_with_origin(true, true),
+                    ));
+                }
+                if let Some(label) = app.power_event_label(pid) {
+                    rows.push((label, Badge::software_with_origin(true, true)));
+                }
+            }
+        }
+    }
+    rows
 }
 
 pub(super) fn local_count(app: &App, p: &Product, section: &str) -> usize {
@@ -715,35 +808,6 @@ impl Form {
     }
 }
 impl App {
-    fn brightness_zones_ready(&self, pid: u16) -> bool {
-        self.hardware.selected == Some(pid)
-            && self.hardware.connected.contains(&pid)
-            && self.hardware.reading != Some(pid)
-            && !self.catalog_preview(pid)
-            && self.hardware.readings.iter().any(|(c, result, _)| {
-                matches!(c, crate::catalog::Control::Zone { .. }) && result.is_ok()
-            })
-            && !self.hardware.readings.iter().any(|(c, result, _)| {
-                matches!(
-                    c,
-                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
-                ) && result.is_err()
-            })
-    }
-
-    fn brightness_zone_controls(&mut self, ui: &mut Ui, p: &Product, section: &str, group: &str) {
-        let ready = self.brightness_zones_ready(p.pid);
-        ui.add_enabled_ui(ready, |ui| {
-            eframe::egui::CollapsingHeader::new(tr("Individual zone controls"))
-                .open(if ready { None } else { Some(false) })
-                .show(ui, |ui| {
-                    if ready {
-                        self.product_controls(ui, p.pid, Some((section, group)));
-                    }
-                });
-        });
-    }
-
     // Move only this gesture's fields into the selected profile. An open
     // local settings form may also contain unrelated edits awaiting Save.
     fn save_completed_preferences(
@@ -961,14 +1025,12 @@ impl App {
             ui.add_space(3.);
             let gaming_field = game_keys::gaming_only_field();
             let mut gaming_only = matches!(form.get(&gaming_field), Some(Preference::Toggle(true)));
-            ui.add_enabled_ui(rule.enabled, |ui| {
-                if super::actuation::pairs::gaming_only_option(ui, &mut gaming_only) {
-                    form.set(gaming_field.clone(), Preference::Toggle(gaming_only));
-                    self.save_completed_preferences(p, form, &[gaming_field]);
-                }
-            });
-            // An empty table must remain editable so the first pair can be added.
-            ui.add_enabled_ui(rule.enabled || rule.rows.is_empty(), |ui| {
+            if super::actuation::pairs::gaming_only_option(ui, &mut gaming_only) {
+                form.set(gaming_field.clone(), Preference::Toggle(gaming_only));
+                self.save_completed_preferences(p, form, &[gaming_field]);
+            }
+            // Choose both keys before enabling a previously approved link.
+            ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
                 self.product.pairs.show(
                     ui,
@@ -983,6 +1045,11 @@ impl App {
                 form.set(field.clone(), Preference::KeyPairs(Pairs::from_rule(&rule)));
                 form.set(enabled.clone(), Preference::Toggle(rule.enabled));
                 self.save_completed_preferences(p, form, &[field, enabled]);
+            }
+            #[cfg(target_os = "linux")]
+            if !local_keyboard_session() {
+                caption(ui, tr("Local key playback requires a local X11 session"));
+                return;
             }
             if rule.enabled {
                 caption(
@@ -1209,20 +1276,14 @@ impl App {
             self.gaming_card(ui, p, g, form);
             return;
         }
-        let has_zones = self.live_lighting_zones(p.pid)
-            || p.controls.iter().any(|c| {
-                matches!(
-                    c,
-                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
-                )
-            });
+        let has_zones = self.live_lighting_zones(p.pid);
         let special_brightness = crate::studio::quick::handles(p.pid)
             && (p.pid == crate::catalog::hanbo::PID
                 || crate::catalog::speakers::v2::lighting(p.pid));
         let inline_lighting_heading = section == "Lighting"
             && ((g.name == "Smart Dimming"
-                && (crate::catalog::smart_dimming::model(p.pid)
-                    || (adaptive::panel(p.pid, g.name)
+                && (crate::catalog::smart_dimming::supported(p.pid)
+                    || (adaptive::panel(p.pid, g)
                         && g.fields
                             .iter()
                             .any(|f| f.label == "Enabled" && f.kind == "toggle"))))
@@ -1234,7 +1295,7 @@ impl App {
         if !inline_lighting_heading {
             let software = (section == "Lighting"
                 && g.name == "Switch Off Lighting"
-                && adaptive::panel(p.pid, g.name))
+                && adaptive::panel(p.pid, g))
                 || (section == "Sound" && g.hardware.is_none() && headphones::monitored(p, g.name))
                 || speakers::handles(p, g.name)
                 || (crate::game_input::typing::supported(p.pid)
@@ -1338,7 +1399,7 @@ impl App {
             self.power_source_card(ui, p, g, form);
             return;
         }
-        if section == "Lighting" && adaptive::panel(p.pid, g.name) {
+        if section == "Lighting" && adaptive::panel(p.pid, g) {
             self.light_rule_card(ui, p, g, form);
             return;
         }
@@ -1399,7 +1460,11 @@ impl App {
             }
             if let Some(group) = g.hardware.filter(|_| g.name != "Effects") {
                 ui.separator();
-                self.brightness_zone_controls(ui, p, section, group);
+                // Each row checks its own readback. A failed sibling prevents
+                // a linked edit, but leaves verified zones available.
+                ui.collapsing(tr("Individual zone controls"), |ui| {
+                    self.product_controls(ui, p.pid, Some((section, group)));
+                });
             }
             return;
         }
@@ -1585,13 +1650,7 @@ impl App {
             self.offer_tutorial(guides::Topic::Dynamic, ui);
         }
         let mut groups = groups(self, p, section);
-        let has_zones = self.live_lighting_zones(p.pid)
-            || p.controls.iter().any(|c| {
-                matches!(
-                    c,
-                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
-                )
-            });
+        let has_zones = self.live_lighting_zones(p.pid);
         let studio_in_card = section == "Lighting"
             && crate::catalog::scenes::candidate(p.pid)
             && !crate::studio::quick::handles(p.pid)
@@ -1811,15 +1870,68 @@ impl App {
     }
 }
 
-/// First-run discovery uses the same eligibility as the Performance card.
-pub(in crate::ui) fn welcome_matcher(p: &Product) -> bool {
-    layout::unofficial_matcher(p)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_keyboard_has_one_snap_tap_path_and_local_pairs_compile_without_a_layout()
+    -> anyhow::Result<()> {
+        use crate::catalog::onboard::actuation::{self, priority::Feature};
+        use crate::game_keys::{self, assignments};
+        use crate::product::Profiles;
+        let app = App::workspace(&Context::default());
+        let mut checked = 0;
+        for p in PRODUCTS
+            .values()
+            .filter(|p| game_keys::software_keyboard(p))
+        {
+            checked += 1;
+            let tabs = p.tabs();
+            let native = Feature::Tap.available(p.pid);
+            let tab = game_keys::section(p);
+            let hardware = native
+                && ((actuation::supported(p.pid) && tabs.contains(&"Actuation"))
+                    || (actuation::priority_on_customize(p.pid) && tabs.contains(&"Customize")));
+            let count = tabs
+                .iter()
+                .flat_map(|tab| groups(&app, p, tab))
+                .filter(|group| group.name == game_keys::PANEL)
+                .count();
+            let generic = assignments::linkable(p, false);
+            assert_eq!(usize::from(hardware) + count, 1, "{:04X}", p.pid);
+            assert_eq!(hardware, native, "{:04X}", p.pid);
+            if native {
+                assert!(tab.is_none());
+                continue;
+            }
+            let tab = tab.expect("keyboard editor");
+            let mut set = Profiles::default();
+            let name = set.selected.clone();
+            let prefs = set.preferences.entry(name.clone()).or_default();
+            prefs.insert(
+                key(tab, game_keys::PANEL, "Enabled"),
+                Preference::Toggle(true),
+            );
+            assert!(
+                assignments::linkable_profile(p, false, &set, &name),
+                "{:04X}",
+                p.pid
+            );
+            assert!(!assignments::linkable_profile(p, true, &set, &name));
+            let config = crate::game_input::Config::linked(p, &set, &[], Default::default())?;
+            assert_eq!(config.pairs, [[4, 7]], "{:04X}", p.pid);
+            assert!(config.travel.is_none() && config.legacy_macros().is_none());
+            assert!(config.assigned().is_empty());
+            assert!(config.includes(p.pid));
+            if !generic {
+                set.preferences.clear();
+                assert!(!assignments::linkable_profile(p, false, &set, &name));
+            }
+        }
+        assert!(checked > 0);
+        Ok(())
+    }
     #[test]
     fn software_clutch_card_stays_in_customize_online_and_offline() {
         let mut app = App::workspace(&Context::default());
@@ -1881,7 +1993,7 @@ mod tests {
 
     #[test]
     fn smart_polling_uses_the_existing_card_on_new_connections() {
-        let app = App::workspace(&Context::default());
+        let mut app = App::workspace(&Context::default());
         for p in PRODUCTS
             .values()
             .filter(|p| p.switching() && !p.dedicated())
@@ -1890,15 +2002,24 @@ mod tests {
             let tab = p
                 .polling_tab()
                 .unwrap_or_else(|| panic!("No polling control for {pid:04x}"));
-            let cards = groups(&app, p, tab);
-            assert_eq!(
-                cards
-                    .iter()
-                    .filter(|g| g.hardware == Some("Polling Rate"))
-                    .count(),
-                1,
-                "{pid:04x}: {tab}"
-            );
+            let check = |app: &App| {
+                assert_eq!(
+                    groups(app, p, tab)
+                        .iter()
+                        .filter(|g| g.hardware == Some("Polling Rate"))
+                        .count(),
+                    1,
+                    "{pid:04x}: {tab}"
+                );
+            };
+            check(&app);
+            if let Some(&other) = p.controls.iter().find(|c| !c.polling_control()) {
+                app.hardware.selected = Some(pid);
+                app.hardware.readings = vec![(other, Err("unavailable".into()), None)];
+                check(&app);
+                app.hardware.readings.clear();
+                app.hardware.selected = None;
+            }
         }
         // Controller connections use the same card, but keep their own
         // advertised rate lists (including lists without a 500 Hz option).
@@ -2065,6 +2186,139 @@ mod tests {
                 .is_some_and(|next| next.distance(pos) <= 2.)
         );
         draw(vec![button(false)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hybrid_requires_a_visible_start_and_stops_on_scope_changes() {
+        use crate::catalog::{Control, Value, units::Unit};
+        use crate::game_input::blocking::{Keys, Trigger};
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let pid = 0x02b3;
+        let p = &PRODUCTS[&pid];
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.arrivals.insert(pid, unit);
+        app.hardware.connected.push(pid);
+        app.hardware.selected = Some(pid);
+        app.product.pid = Some(pid);
+        app.switching.observed.insert(pid, 1);
+        let control = Control::GameMode { live: true };
+        let off = Value::Toggle(false);
+        app.hardware.readings = vec![(control, Ok(off), Some(off))];
+        let group = groups(&app, p, "Customize")
+            .into_iter()
+            .find(|g| g.name.eq_ignore_ascii_case(game_mode::TITLE))
+            .unwrap();
+        let set = app.library.products.entry(p.model).or_default();
+        let name = set.selected.clone();
+        let prefs = set.preferences.entry(name.clone()).or_default();
+        let saved = |label| key("Customize", game_mode::TITLE, label);
+        for label in ["Hybrid Enabled", "Disable Windows Key", "Disable Alt + F4"] {
+            prefs.insert(saved(label), Preference::Toggle(true));
+        }
+        let draw = |app: &mut App, events| {
+            let mut form = Form {
+                saved: app.library.products[&p.model].preferences[&name].clone(),
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 1200.))),
+                    ..Default::default()
+                },
+                |ui| app.gaming_card(ui, p, &group, &mut form),
+            )
+        };
+        let visible = |frame: &FullOutput, text: &str| {
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(tr(text))))
+        };
+        let frame = draw(&mut app, vec![]);
+        assert!(visible(&frame, "Hybrid"));
+        assert!(visible(&frame, "Select shortcuts to disable."));
+        assert!(!visible(&frame, "Start on all keyboards"));
+        let change = |app: &mut App, on| {
+            app.library
+                .products
+                .get_mut(&p.model)
+                .unwrap()
+                .preferences
+                .get_mut(&name)
+                .unwrap()
+                .insert(saved("Hybrid Disable Alt + Tab"), Preference::Toggle(on));
+        };
+        change(&mut app, true);
+        app.switching.observed.remove(&pid);
+        assert!(!visible(&draw(&mut app, vec![]), "Start on all keyboards"));
+        app.switching.observed.insert(pid, 1);
+        app.hardware.readings.clear();
+        assert!(!visible(&draw(&mut app, vec![]), "Start on all keyboards"));
+        app.hardware.readings = vec![(control, Ok(off), Some(off))];
+        let frame = draw(&mut app, vec![]);
+        assert!(visible(&frame, "Start on all keyboards"));
+        app.poll_keyboard_blocks(&ctx);
+        assert!(app.game_keys.blocks.is_none());
+        let start = |app: &mut App| {
+            click_label(
+                &mut |events| draw(app, events),
+                tr("Start on all keyboards"),
+            );
+            let session = app.game_keys.blocks.as_ref().unwrap();
+            assert_eq!(session.trigger(), Trigger::Hybrid { unit, slot: 1 });
+            assert_eq!(session.keys, Keys::hybrid(true, false));
+            assert!(!session.active());
+        };
+        start(&mut app);
+        app.verify_keyboard_blocks(pid, Some(&vec![(control, Ok(off))]));
+        assert!(visible(&draw(&mut app, vec![]), "Waiting for Gaming Mode"));
+        click_label(
+            &mut |events| draw(&mut app, events),
+            tr("Stop shortcut blocking"),
+        );
+        assert!(app.game_keys.blocks.is_none());
+
+        for readings in [
+            None,
+            Some(vec![]),
+            Some(vec![(control, Err("unavailable".into()))]),
+        ] {
+            start(&mut app);
+            app.verify_keyboard_blocks(pid, readings.as_ref());
+            assert!(app.game_keys.blocks.is_none());
+        }
+        start(&mut app);
+        app.library.products.get_mut(&p.model).unwrap().selected = "Other".into();
+        app.poll_keyboard_blocks(&ctx);
+        assert!(app.game_keys.blocks.is_none());
+        app.library.products.get_mut(&p.model).unwrap().selected = name.clone();
+        start(&mut app);
+        app.hardware.connected.clear();
+        app.poll_keyboard_blocks(&ctx);
+        assert!(app.game_keys.blocks.is_none());
+        app.hardware.connected.push(pid);
+        start(&mut app);
+        change(&mut app, false);
+        app.poll_keyboard_blocks(&ctx);
+        assert!(app.game_keys.blocks.is_none());
+        change(&mut app, true);
+        start(&mut app);
+        app.switching.observed.insert(pid, 2);
+        app.poll_keyboard_blocks(&ctx);
+        assert!(app.game_keys.blocks.is_none());
+        app.switching.observed.insert(pid, 1);
+        start(&mut app);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"keyboard", 2));
+        app.poll_keyboard_blocks(&ctx);
+        assert!(app.game_keys.blocks.is_none());
+        assert!(app.pending.is_none() && app.confirmation.is_none());
     }
 
     #[test]
@@ -2298,7 +2552,7 @@ mod tests {
     #[test]
     fn every_visible_settings_card_has_an_editor_or_an_os_action() {
         let ctx = Context::default();
-        let app = App::workspace(&ctx);
+        let mut app = App::workspace(&ctx);
         for p in PRODUCTS.values() {
             for section in p.tabs() {
                 if section == "Overview" || super::DevicePanel::resolve(p, section).is_some() {
@@ -2321,6 +2575,27 @@ mod tests {
                     p.pid
                 );
                 for card in cards {
+                    // Software-only keyboards can have no vendor panel fields.
+                    // Verify the rendered activation and shortcut editors.
+                    if section == "Customize"
+                        && card.name.eq_ignore_ascii_case(game_mode::TITLE)
+                        && crate::catalog::gaming::software(p)
+                    {
+                        assert!(card.hardware.is_none());
+                        let mut form = Form::default();
+                        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                            ui.set_width(390.);
+                            app.render_group(ui, p, section, &card, &mut form, false);
+                        });
+                        for label in ["Automatic activation", "Disable shortcuts"] {
+                            assert!(frame.shapes.iter().any(|s|
+                                matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr(label))
+                            ), "{:04X} {section} {} · {label}", p.pid, card.name);
+                        }
+                        assert!(form.draft.is_empty() && app.game_keys.blocks.is_none());
+                        assert!(app.pending.is_none() && app.confirmation.is_none());
+                        continue;
+                    }
                     assert!(
                         card.hardware.is_some()
                             || !card.fields.is_empty()
