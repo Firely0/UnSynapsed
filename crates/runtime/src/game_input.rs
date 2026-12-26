@@ -1,7 +1,6 @@
 //! Foreground game key rules. A saved pair table never starts playback.
 //! Only the selected switches matter. No typed text is collected, logged,
 //! replayed later or sent to the application.
-#[cfg(any(windows, test))]
 use crate::product::{Preference, preference_key};
 use crate::{
     catalog::Product,
