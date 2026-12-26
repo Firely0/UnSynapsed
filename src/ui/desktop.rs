@@ -688,6 +688,8 @@ impl App {
                 || {
                     if self.online && route(self.pid).paired().is_some() {
                         tr("On dock")
+                    } else if pid == DOCK && self.hardware.connected.contains(&pid) {
+                        tr("Connected")
                     } else {
                         tr("Offline")
                     }
@@ -1478,6 +1480,17 @@ mod tests {
             app.library.selected.insert(target, name.into());
         }
         app
+    }
+
+    #[test]
+    fn dock_card_distinguishes_receiver_connection_from_dedicated_session() {
+        let ctx = Context::default();
+        let mut app = paired_app(&ctx, &[]);
+        assert_eq!(app.card_status(DOCK), tr("On dock"));
+        app.online = false;
+        assert_eq!(app.card_status(DOCK), tr("Connected"));
+        app.hardware.connected.clear();
+        assert_eq!(app.card_status(DOCK), tr("Offline"));
     }
 
     #[test]

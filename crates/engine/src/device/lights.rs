@@ -61,6 +61,52 @@ fn zone(id: u8, slot: u8) -> (u8, [u8; 2]) {
 }
 
 impl Link {
+    /// Independent stored dock scene; never borrow a Naga profile or slot.
+    pub fn standalone_dock_light(&mut self, edit: Option<(Light, Light)>) -> Result<Light> {
+        ensure!(self.pid == DOCK, "Expected Mouse Dock V2 Pro");
+        let inventory = crate::pairing::Inventory::read(self)?;
+        ensure!(
+            inventory.known() && !inventory.devices().any(|d| d.pid == DONGLE),
+            "Use the Naga dock lighting page while Naga is paired"
+        );
+        let (before, raw) = self.read_light_raw(DOCK_ZONE, 1)?;
+        if let Some((expected, next)) = edit {
+            ensure!(
+                matches!(next.effect, 1..=4 | 6)
+                    && next.level <= 100
+                    && (1..=3).contains(&next.speed),
+                "Unsupported dock effect"
+            );
+            ensure!(
+                before == expected,
+                "Dock lighting changed. Refresh lighting"
+            );
+            ensure!(
+                crate::pairing::Inventory::read(self)? == inventory,
+                "Dock pairing changed"
+            );
+            if !next.matches_effect(&before) {
+                let data = effect_data(1, DOCK_ZONE, next);
+                cmd::EFFECT.write_on(self, BASE, data.len() as u8, &data)?;
+            }
+            if next.brightness() != before.brightness() {
+                ensure!(
+                    crate::pairing::Inventory::read(self)? == inventory,
+                    "Dock pairing changed"
+                );
+                let level = ((u16::from(next.brightness()) * 255 + 50) / 100) as u8;
+                if level != raw {
+                    cmd::BRIGHTNESS.write_on(self, BASE, 3, &[1, DOCK_ZONE, level])?;
+                }
+            }
+            self.confirm(
+                |link| Ok(next.matches_device(&link.read_light(DOCK_ZONE, 1)?)),
+                "Dock lighting",
+            )?;
+        }
+        self.read_light(DOCK_ZONE, 1)
+    }
+
     fn read_effect(&mut self, id: u8, slot: u8, level: u8) -> Result<Effect> {
         let (tx, key) = zone(id, slot);
         let b = cmd::EFFECT.read_on(self, tx, 12, &key)?;

@@ -159,6 +159,20 @@ impl Review {
             .unchanged(&Inventory::read(&mut self.dock)?)?;
         Ok(self.dock)
     }
+    /// Read-only preflight before the worker releases any live sessions.
+    /// remove() still revalidates immediately before the actual write.
+    pub fn validate_remove(&mut self, receiver: u16, pid: u16) -> Result<()> {
+        ensure!(
+            self.inventory.known() && self.inventory.devices().any(|d| d.pid == pid),
+            "Choose a paired device from this receiver."
+        );
+        ensure!(
+            !self.expired() && self.dock.pid == receiver,
+            "Check the receiver again before continuing."
+        );
+        self.inventory.unchanged(&Inventory::read(&mut self.dock)?)
+    }
+
     /// One SET, then independent read-back. A missing acknowledgment never
     /// triggers a second removal. Do not claim undo for a lost radio pairing.
     pub fn remove(self, receiver: u16, pid: u16) -> Result<Inventory> {

@@ -1217,6 +1217,8 @@ impl App {
         } else if self.editor.loading
             || self.import_modal()
             || self.confirmation.is_some()
+            || self.assignment_pending()
+            || self.exit_after_io
             || self.pending.is_some()
             || self.edits_pending()
             || self.studio_writing()
@@ -1259,13 +1261,27 @@ impl App {
         if let Some(staged) = self.updates.poll() {
             if let Some(reason) = self.restart_blocker() {
                 self.updates.status = reason.into();
-            } else if self
-                .updates
-                .install
-                .as_ref()
-                .is_some_and(|tx| tx.send(staged).is_ok())
-            {
+            } else if let Some(install) = self.updates.install.clone() {
+                // A downloaded executable must not remain queued if an
+                // exit confirmation is canceled. Keep it local until exit
+                // is actually committed, including Hybrid cleanup.
+                #[cfg(windows)]
+                if !self.stop_hybrid() || self.hybrid_exit_needs_check() {
+                    self.updates.status =
+                        "Hybrid restoration unconfirmed. Reconnect the device.".into();
+                    return;
+                }
                 self.request_exit(ctx);
+                if self.closing {
+                    if install.send(staged).is_err() {
+                        self.updates.status = "Could not schedule a restart.".into();
+                    }
+                } else {
+                    // The download is discarded; an ordinary later exit
+                    // must never install a previously canceled update.
+                    self.exit_after_io = false;
+                    self.updates.status = "Could not schedule a restart.".into();
+                }
             } else {
                 self.updates.status = "Could not schedule a restart.".into();
             }

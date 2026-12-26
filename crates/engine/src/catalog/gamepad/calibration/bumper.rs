@@ -4,30 +4,48 @@ use anyhow::Result;
 #[cfg(not(target_os = "macos"))]
 use anyhow::{Context, ensure};
 use std::sync::{
-    Arc, Weak,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
-pub struct Listener(Arc<AtomicBool>);
+#[derive(Default)]
+struct ListenerState {
+    released: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+pub struct Listener(Arc<ListenerState>);
 impl Listener {
-    pub fn start(pid: u16) -> Option<Self> {
-        super::spec(pid)?;
-        if crate::TEST_SUPPORT {
-            return None;
+    pub fn start(pid: u16) -> Result<Option<Self>> {
+        if super::spec(pid).is_none() {
+            return Ok(None);
         }
-        let state = Arc::new(AtomicBool::new(false));
+        if crate::TEST_SUPPORT {
+            return Ok(None);
+        }
+        let state = Arc::new(ListenerState::default());
         let handle = Arc::downgrade(&state);
         std::thread::Builder::new()
             .name("Controller bumper".into())
             .spawn(crate::catalog::units::scoped(move || {
-                let _ = watch(pid, handle);
-            }))
-            .ok()?;
-        Some(Self(state))
+                if let Err(error) = watch(pid, handle.clone())
+                    && let Some(state) = handle.upgrade()
+                {
+                    *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("{error:#}"));
+                }
+            }))?;
+        Ok(Some(Self(state)))
+    }
+    pub fn error(&self) -> Option<String> {
+        self.0
+            .error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn released(&self) -> bool {
-        self.0.swap(false, Ordering::AcqRel)
+        self.0.released.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -41,7 +59,7 @@ fn decode(pid: u16, buf: &[u8]) -> Option<bool> {
     };
     (buf.len() == n).then(|| buf[10] & 16 != 0)
 }
-fn watch(pid: u16, handle: Weak<AtomicBool>) -> Result<()> {
+fn watch(pid: u16, handle: Weak<ListenerState>) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     let device = {
         let api = hidapi::HidApi::new()?;
@@ -80,7 +98,7 @@ fn watch(pid: u16, handle: Weak<AtomicBool>) -> Result<()> {
                 && !down
                 && let Some(value) = handle.upgrade()
             {
-                value.store(true, Ordering::Release);
+                value.released.store(true, Ordering::Release);
             }
             previous = Some(down);
         }

@@ -1,5 +1,6 @@
 //! The indicator and keyboard shortcut policy are separate. The USB report
 //! is a binary value. Only the local process monitor has a third mode.
+pub mod hybrid;
 use super::{Change, Control, Product, Readings, Session, Value, onboard};
 use crate::product::{Preference, Preferences, preference_key};
 use anyhow::{Context, Result, bail, ensure};
@@ -150,6 +151,12 @@ impl Rule {
         }
         Ok(())
     }
+    /// Verify the old rule after a rejected selection without writing.
+    pub fn verify_current(&self, s: &mut Session) -> Result<()> {
+        let mut copy = *self;
+        copy.set(s, self.current)
+    }
+
     pub fn fullscreen(&self) -> bool {
         self.mode == Value::FullscreenOnly
     }
@@ -245,5 +252,82 @@ mod tests {
         session.2 = Some(3);
         rows[0].1 = Ok(Value::Toggle(true));
         assert!(!r.overlay(&session, &mut rows));
+    }
+}
+
+/// Scoped Hybrid LED transport. Keeps the original USB handle;
+/// never reopens by PID after a failed read or a replacement arrival.
+#[cfg(windows)]
+pub struct HybridLed {
+    scope: hybrid::session::Scope,
+    link: crate::link::Link,
+    slot: Option<u8>,
+    control: Control,
+}
+
+#[cfg(windows)]
+impl HybridLed {
+    pub fn open(scope: hybrid::session::Scope) -> Result<Self> {
+        ensure!(
+            hybrid::test_connection(scope.unit.pid)
+                && !scope.unit.bluetooth
+                && !scope.profile.is_empty(),
+            "Unvalidated Hybrid LED interface"
+        );
+        let product = super::PRODUCTS
+            .get(&scope.unit.pid)
+            .context("Unknown keyboard")?;
+        let control = Control::GameMode { live: true };
+        // Do not substitute the persistent Gaming Mode selector.
+        ensure!(
+            product.controls.contains(&control),
+            "No registered live Gaming Mode LED"
+        );
+        let mut link = super::units::Scope::Device(scope.unit).run(|| product.open_controls())?;
+        // The original editor/worker slot is the authorization. Do not
+        // adopt whichever bank happened to become active during startup.
+        onboard::guard(&mut link, scope.slot)?;
+        let slot = scope.slot;
+        let mut led = Self {
+            scope,
+            link,
+            slot,
+            control,
+        };
+        led.read()?;
+        Ok(led)
+    }
+
+    pub fn check(&self, scope: &hybrid::session::Scope) -> Result<()> {
+        ensure!(scope == &self.scope, "Hybrid LED scope changed");
+        let found = super::units::Scope::Device(scope.unit).run(super::units::discover)?;
+        ensure!(
+            found.usb.contains(&scope.unit.pid),
+            "Hybrid USB arrival disconnected"
+        );
+        Ok(())
+    }
+
+    pub fn read(&mut self) -> Result<bool> {
+        self.check(&self.scope)?;
+        onboard::guard(&mut self.link, self.slot)?;
+        let Value::Toggle(on) = self.control.read(&mut self.link)? else {
+            bail!("Unexpected Hybrid LED state");
+        };
+        onboard::guard(&mut self.link, self.slot)?;
+        self.check(&self.scope)?;
+        Ok(on)
+    }
+
+    pub fn write(&mut self, target: bool) -> Result<()> {
+        let old = self.read()?;
+        if old != target {
+            self.check(&self.scope)?;
+            onboard::guard(&mut self.link, self.slot)?;
+            self.control
+                .change(&mut self.link, Value::Toggle(old), Value::Toggle(target))?;
+        }
+        ensure!(self.read()? == target, "Hybrid LED readback mismatch");
+        Ok(())
     }
 }

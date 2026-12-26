@@ -135,7 +135,7 @@ impl Session {
             && fields.restoring
         {
             anyhow::ensure!(
-                !self.games.active()
+                !self.games.owns_target(p.target)
                     && !self.live.tokens().contains_key(&p.target)
                     && self.live.game_owner(p.target).is_none(),
                 "Another lighting session is active"

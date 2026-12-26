@@ -102,16 +102,36 @@ impl Link {
             (cmd::POLL_RATE, 1000)
         };
         ensure!(selector <= 5, "Invalid polling profile");
-        let [echo, divisor] = command.read(self, 2, &[selector])?[..] else {
-            bail!("Malformed polling reply")
-        };
-        ensure!(
-            echo == selector && divisor.is_power_of_two(),
-            "Invalid polling selector or divisor"
-        );
-        let hz = base / u16::from(divisor);
-        ensure!(route.rates.contains(&hz), "Unexpected rate {hz}");
-        Ok(hz)
+        let read =
+            |link: &mut Link, command: cmd::Command, base: u16, selector: u8| -> Result<u16> {
+                let [echo, divisor] = command.read(link, 2, &[selector])?[..] else {
+                    bail!("Malformed polling reply")
+                };
+                ensure!(
+                    echo == selector && divisor.is_power_of_two(),
+                    "Invalid polling selector or divisor"
+                );
+                let hz = base / u16::from(divisor);
+                ensure!(route.rates.contains(&hz), "Unexpected rate {hz}");
+                Ok(hz)
+            };
+        match read(self, command, base, selector) {
+            Ok(hz) => Ok(hz),
+            Err(error) if self.pid == DOCK => {
+                if !self.shared_polling_dock()? {
+                    return Err(error);
+                }
+                let active = self.slot()?;
+                let bank = if selector == 0 { active } else { selector };
+                let hz = read(self, cmd::POLL_RATE, 1000, bank)?;
+                ensure!(
+                    self.slot()? == active && self.shared_polling_dock()?,
+                    "Polling connection or profile changed"
+                );
+                Ok(hz)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// A save of one existing profile field. Check the old bank separately

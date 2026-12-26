@@ -993,21 +993,42 @@ impl App {
                 continue;
             }
             // A profile switch may rearm its own settings but never a
-            // device-wide sensor or screen setting. Consume before sending.
-            if std::mem::take(&mut w.device_due)
-                && let Some(shared) = shared
-            {
-                self.send(Job::RestoreSettings(Box::new(shared)));
-                return;
-            }
-            if std::mem::take(&mut w.due)
-                && let Some(request) = request
-            {
-                if request.rules.lighting.is_some() {
-                    w.lighting_check_at = now + Duration::from_secs(4);
+            // device-wide sensor or screen setting. Consume only after
+            // submission; a UI-side rejection has not attempted any write.
+            if w.device_due {
+                if let Some(shared) = shared {
+                    self.send(Job::RestoreSettings(Box::new(shared)));
+                    if self.pending.is_some()
+                        && let Some(w) = self.reconnect.get(unit)
+                    {
+                        w.device_due = false;
+                    }
+                    return;
                 }
-                self.send(Job::RestoreSettings(Box::new(request)));
-                return;
+                w.device_due = false;
+            }
+            if w.due {
+                if let Some(request) = request {
+                    #[cfg(windows)]
+                    if request.touches_gaming_mode()
+                        && crate::catalog::gaming::hybrid::test_connection(pid)
+                        && (self.hybrid_transition_busy(pid) || self.hybrid_waiting_for_off(pid))
+                    {
+                        continue;
+                    }
+                    let lighting = request.rules.lighting.is_some();
+                    self.send(Job::RestoreSettings(Box::new(request)));
+                    if self.pending.is_some()
+                        && let Some(w) = self.reconnect.get(unit)
+                    {
+                        w.due = false;
+                        if lighting {
+                            w.lighting_check_at = now + Duration::from_secs(4);
+                        }
+                    }
+                    return;
+                }
+                w.due = false;
             }
         }
     }

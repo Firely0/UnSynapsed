@@ -6,8 +6,8 @@ use std::path::Path;
 
 #[derive(Default)]
 pub(in crate::ui) struct Libraries {
-    scan: Option<Pending<Vec<SourceLibrary>>>,
-    found: Option<Result<Vec<SourceLibrary>>>,
+    scan: Option<Pending<(Vec<SourceLibrary>, Vec<String>)>>,
+    found: Option<Result<(Vec<SourceLibrary>, Vec<String>)>>,
 }
 
 impl Libraries {
@@ -17,7 +17,7 @@ impl Libraries {
         exclude: Option<&Path>,
     ) -> Option<SourceLibrary> {
         if self.found.is_none() && self.scan.is_none() {
-            match Pending::spawn(|| Ok(sources::installed())) {
+            match Pending::spawn(|| Ok(sources::installed_with_warnings())) {
                 Ok(scan) => self.scan = Some(scan),
                 Err(e) => self.found = Some(Err(e)),
             }
@@ -35,7 +35,16 @@ impl Libraries {
         let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             match &self.found {
-                Some(Ok(found)) => {
+                Some(Ok((found, warnings))) => {
+                    for warning in warnings {
+                        caption(
+                            ui,
+                            trf!(
+                                "Could not check for installed libraries · {0}",
+                                notice(warning.clone())
+                            ),
+                        );
+                    }
                     let mut visible = false;
                     for item in found {
                         if item.paths.len() == 1 && Some(item.paths[0].as_path()) == exclude {
@@ -55,7 +64,7 @@ impl Libraries {
                             }
                         });
                     }
-                    if !visible {
+                    if !visible && warnings.is_empty() {
                         caption(
                             ui,
                             if exclude.is_some() {

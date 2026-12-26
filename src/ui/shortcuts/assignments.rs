@@ -611,6 +611,7 @@ impl App {
             action: Adjustment::OnTheFly,
             trigger: crate::catalog::sensitivity::Trigger::Manual(old, target),
             expected: Some(slot),
+            expected_key: None,
         }));
     }
     fn clutch_preference_key() -> String {

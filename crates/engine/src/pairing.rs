@@ -99,6 +99,12 @@ impl Kind {
             Self::Keyboard => "keyboard",
         }
     }
+    // Scan and bind on Dock V2 Pro use the opposite dual-link category bit.
+    // Keep the ordinary transaction ID for unpair.
+    fn pairing_tx(self, receiver: u16) -> u8 {
+        let tx = self.tx(receiver);
+        if receiver == DOCK { tx ^ 0x80 } else { tx }
+    }
     fn tx(self, receiver: u16) -> u8 {
         // UMA has a single slot, but its category-specific mouse scan and
         // bind use getRzDevice("MOUSE", true) just like dual-link receivers.
@@ -425,7 +431,7 @@ impl Pairing {
             "Another pairing operation is active"
         );
         let started = Instant::now();
-        let ack = dock.request(kind.tx(dock.pid), 0, 0x46, 1, &[1])?;
+        let ack = dock.request(kind.pairing_tx(dock.pid), 0, 0x46, 1, &[1])?;
         ensure!(
             ack.first() == Some(&1),
             "Receiver did not confirm scan start"
@@ -524,7 +530,13 @@ impl Pairing {
                 let [hi, lo] = pid.to_be_bytes();
                 let ack = self
                     .dock
-                    .request(Kind::of(pid).tx(self.dock.pid), 0, 0x41, 3, &[1, hi, lo])
+                    .request(
+                        Kind::of(pid).pairing_tx(self.dock.pid),
+                        0,
+                        0x41,
+                        3,
+                        &[1, hi, lo],
+                    )
                     .context(
                         "Pairing may have been sent. Check the receiver before trying again",
                     )?;
@@ -851,6 +863,13 @@ mod tests {
             assert_eq!(Kind::of(device).tx(HYPERFLUX), expected);
         }
         assert_eq!(Kind::Mouse.tx(DOCK_PRO), 0xff);
+        assert_eq!(Kind::Mouse.pairing_tx(DOCK), 0x1f);
+        assert_eq!(Kind::Keyboard.pairing_tx(DOCK), 0x9f);
+        for receiver in [DOCK_PRO, HYPERFLUX, HYPERPOLLING] {
+            for kind in [Kind::Mouse, Kind::Keyboard] {
+                assert_eq!(kind.pairing_tx(receiver), kind.tx(receiver));
+            }
+        }
         Ok(())
     }
     #[test]
@@ -868,7 +887,7 @@ mod tests {
         p.confirm(DOCK, 0x25c)?;
         assert_eq!(p.advance(|| Ok(vec![DOCK]))?, None);
         assert_eq!(*rig.writes.borrow(), [vec![0x46, 1], vec![0x41, 1, 2, 92]]);
-        assert_eq!(*rig.endpoints.borrow(), [0x1f, 0x1f]);
+        assert_eq!(*rig.endpoints.borrow(), [0x9f, 0x9f]);
         rig.slots.set(BOTH);
         assert_eq!(p.advance(|| Ok(vec![DOCK]))?, Some(0x25c));
         let before = Inventory::parse(DOCK, &SLEEP)?;
@@ -1096,6 +1115,7 @@ mod tests {
         assert!(poll(&mut session)?);
         assert!(poll(&mut session).is_err());
         assert_eq!(*rig.writes.borrow(), [vec![0x46, 1], vec![0x41, 1, 0, 232]]);
+        assert_eq!(*rig.endpoints.borrow(), [0x1f, 0x1f]);
         Ok(())
     }
 

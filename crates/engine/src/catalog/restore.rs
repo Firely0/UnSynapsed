@@ -409,6 +409,14 @@ pub struct Request {
     slot: Option<Slot>,
 }
 impl Request {
+    /// Automatic restore can contain a native indicator write or resume a
+    /// Gaming Mode rule. Both need the same worker exclusion as manual edits.
+    pub fn touches_gaming_mode(&self) -> bool {
+        let gaming = |c| matches!(c, Control::GameMode { .. } | Control::BladeGame);
+        self.fields.iter().any(|(c, _)| gaming(*c))
+            || self.rules.game.is_some_and(|(c, _)| gaming(c))
+    }
+
     /// Local input playback owns other settings. Only a confirmed native
     /// dimming edit may follow that selection on the same hardware slot.
     pub fn only_native_dimming(mut self) -> Option<Self> {

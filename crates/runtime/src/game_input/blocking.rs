@@ -3,6 +3,7 @@
 //! selected explicitly on the visible card can be suppressed. Authorization
 //! is in memory, never read from a profile or an imported assignment.
 use anyhow::{Result, ensure};
+pub mod hybrid;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -69,6 +70,8 @@ pub struct Session {
     pub in_game: bool,
     pub fullscreen: bool,
     guard: Option<Guard>,
+    #[cfg(windows)]
+    hybrid_backend: bool,
 }
 impl Session {
     pub fn arm(pid: u16, profile: String, keys: Keys, in_game: bool) -> Result<Self> {
@@ -80,18 +83,61 @@ impl Session {
             in_game,
             fullscreen: false,
             guard: None,
+            #[cfg(windows)]
+            hybrid_backend: false,
         })
     }
     pub fn active(&self) -> bool {
         self.guard.is_some()
     }
+    // Only the scoped Hybrid owner enables live option updates and a
+    // fixed-shortcut debug sample. General sessions retain neither.
+    #[cfg(windows)]
+    pub(super) fn enable_hybrid_backend(&mut self) {
+        self.hybrid_backend = true;
+    }
+    #[cfg(windows)]
+    pub(super) fn update_hybrid_keys(&mut self, next: Keys) -> Result<()> {
+        ensure!(
+            self.hybrid_backend
+                && next != Keys::default()
+                && next == hybrid::keys(next.tab, next.close),
+            "Hybrid shortcut update not authorized"
+        );
+        if let Some(guard) = self.guard.as_mut() {
+            guard.update_hybrid_keys(next)?;
+        }
+        self.keys = next;
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub(super) fn debug_shortcut(&self) -> Option<Option<(&'static str, bool)>> {
+        self.guard.as_ref().and_then(Guard::debug_shortcut)
+    }
+    fn stop_hook(&mut self) -> Result<()> {
+        if let Some(guard) = self.guard.take() {
+            #[cfg(windows)]
+            {
+                let mut guard = guard;
+                guard.stop()?;
+            }
+            #[cfg(not(windows))]
+            drop(guard);
+        }
+        Ok(())
+    }
+
     pub fn poll(&mut self, game: bool) -> Result<()> {
         if self.in_game && !game {
-            self.guard = None;
+            self.stop_hook()?;
         } else if let Some(g) = self.guard.as_mut() {
             g.check()?;
         } else {
-            self.guard = Some(Guard::start(self.keys)?);
+            #[cfg(windows)]
+            let guard = Guard::start(self.keys, self.hybrid_backend)?;
+            #[cfg(not(windows))]
+            let guard = Guard::start(self.keys)?;
+            self.guard = Some(guard);
         }
         Ok(())
     }

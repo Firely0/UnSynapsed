@@ -37,6 +37,7 @@ impl App {
 
     pub(super) fn sensor(&mut self, ui: &mut Ui) {
         let route = route(self.pid);
+        let shared = self.pid == crate::model::DOCK && self.hardware.shared_dock;
         let supported = self.hardware.mouse_rates(self.pid);
         let h = sensitivity::height(&self.p);
         let matcher_height = matcher::controls_height(ui, 520.);
@@ -69,13 +70,15 @@ impl App {
                 tr("The frequency (Hz) of data updates in a second.")
             },
         );
-        if rates(
-            ui,
-            a + vec2(40., 99.),
-            self.p.edit_rate(self.pid, false),
-            supported,
-            false,
-        ) {
+        if !shared
+            && rates(
+                ui,
+                a + vec2(40., 99.),
+                self.p.edit_rate(self.pid, false),
+                supported,
+                false,
+            )
+        {
             self.reselect_rate();
         }
         if self.online {
@@ -97,21 +100,27 @@ impl App {
             13.,
             INK,
         );
-        toggle(
-            ui,
-            pos2((smart.right() + 14.).max(a.x + 255.), a.y + 149.),
-            "smart",
-            &mut self.p.smart,
-        );
+        if !shared {
+            toggle(
+                ui,
+                pos2((smart.right() + 14.).max(a.x + 255.), a.y + 149.),
+                "smart",
+                &mut self.p.smart,
+            );
+        }
         fit_label(
             ui,
             rect(a, 40., 169., 520., 39.),
             Align::LEFT,
-            tr("Change the polling rate when running games in full screen mode."),
+            if shared {
+                tr("Polling writes are unavailable while two devices are paired to the dock.")
+            } else {
+                tr("Change the polling rate when running games in full screen mode.")
+            },
             14.,
             INK,
         );
-        if self.p.smart {
+        if self.p.smart && !shared {
             rates(
                 ui,
                 a + vec2(40., 208.),

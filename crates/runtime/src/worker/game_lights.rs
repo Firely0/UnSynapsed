@@ -25,6 +25,16 @@ impl Games {
         !self.current.is_empty() || !self.yielded.is_empty()
     }
 
+    pub(super) fn owns_pid(&self, pid: u16) -> bool {
+        self.current.values().any(|claim| claim.pid == pid)
+    }
+
+    pub(super) fn owns_target(&self, target: Target) -> bool {
+        self.current
+            .keys()
+            .any(|out| out.dedicated() == Some(target))
+    }
+
     pub(super) fn begin(&mut self, out: Output, pid: u16, owner: u64) -> bool {
         let next = Claim {
             pid,
@@ -346,6 +356,24 @@ mod tests {
             assert_eq!(link.read_light_raw(DOCK_ZONE, 0)?.0.rgb, foreign.rgb);
         }
         Ok(())
+    }
+
+    #[test]
+    fn yielded_game_is_not_a_live_claim_and_other_devices_are_independent() {
+        let mut games = Games::default();
+        games.begin(Output::Mouse, DOCK, 1);
+        games.begin(Output::Product(0x02b3), 0x02b4, 2);
+        assert!(games.owns_pid(DOCK));
+        assert!(games.owns_pid(0x02b4));
+        assert!(!games.owns_pid(0x02b3));
+        assert!(games.owns_target(Target::Mouse));
+        games.stop(Output::Mouse);
+        assert!(!games.owns_pid(DOCK));
+        assert!(!games.owns_target(Target::Mouse));
+        assert!(games.owns_pid(0x02b4));
+        games.stop(Output::Product(0x02b3));
+        assert!(games.active()); // Retain veto until client disconnects.
+        assert!(!games.owns_pid(0x02b4));
     }
 
     #[test]

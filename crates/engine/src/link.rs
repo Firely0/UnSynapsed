@@ -418,14 +418,22 @@ impl Link {
             "No matching reply to {tx:02X} {class:02X}/{op:02X}. Wake the device and close other controllers"
         )
     }
-    pub(crate) fn check_polling_link(&mut self, hz: u16) -> Result<()> {
-        if self.pid == DOCK && hz > 1000 {
-            let list = commands::PAIRED_DEVICES.read_on(self, BASE, 80, &[])?;
-            ensure!(
-                alone(&list, DONGLE),
-                "Rates above 1,000 Hz require the mouse to be the only device paired to this dock"
-            );
+    pub fn shared_polling_dock(&mut self) -> Result<bool> {
+        if self.pid != DOCK {
+            return Ok(false);
         }
+        let list = commands::PAIRED_DEVICES.read_on(self, BASE, 80, &[])?;
+        ensure!(
+            paired(&list, DONGLE),
+            "Dock has no matching awake mouse. Check pairing and wake the mouse"
+        );
+        Ok(!alone(&list, DONGLE))
+    }
+    pub(crate) fn check_polling_link(&mut self, _hz: u16) -> Result<()> {
+        ensure!(
+            !self.shared_polling_dock()?,
+            "Polling writes are unavailable while two devices are paired to the dock."
+        );
         Ok(())
     }
     pub fn verify(&mut self) -> Result<()> {

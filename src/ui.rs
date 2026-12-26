@@ -181,6 +181,7 @@ pub struct App {
     welcome: Option<welcome::Welcome>,
     imports: imports::Imports,
     pair: wireless::PairDialog,
+    dock_light: Option<(crate::catalog::units::Unit, Light, Light)>,
     wifi: wireless::WifiDialog,
     artwork: art::Artwork,
     desk: desktop::Desktop,
@@ -299,6 +300,7 @@ impl App {
             welcome: None,
             imports: Default::default(),
             pair: Default::default(),
+            dock_light: None,
             wifi: Default::default(),
             artwork,
             desk: desktop::Desktop::default(),
@@ -541,6 +543,75 @@ impl App {
         } else {
             None
         };
+        #[cfg(windows)]
+        let mut hybrid_request_pid = None;
+        // The native main Gaming Mode control must never write its LED
+        // while Hybrid is holding the temporary driver-mode lease.
+        #[cfg(windows)]
+        if let Job::Change(change) = &job
+            && crate::catalog::gaming::hybrid::test_connection(change.pid)
+            && matches!(
+                change.control,
+                crate::catalog::Control::GameMode { .. } | crate::catalog::Control::BladeGame
+            )
+        {
+            if self.hybrid_transition_busy(change.pid) {
+                self.info("Another device operation is in progress. Try again after it finishes.");
+                return;
+            }
+            if self.hybrid_waiting_for_off(change.pid)
+                && change.next != crate::catalog::Value::Toggle(false)
+            {
+                self.info("Switch Gaming Mode off to rearm Hybrid.");
+                return;
+            }
+            if self.hybrid_change_relevant(change.pid) {
+                if !self.stop_hybrid_before_change(change.pid, change.next) {
+                    return;
+                }
+                hybrid_request_pid = Some(change.pid);
+            }
+        }
+        // Confirmed reconnect settings can also include native Gaming Mode.
+        // Release this exact arrival before sending that restore, then wait
+        // for the existing acknowledgement/fresh-read transition.
+        #[cfg(windows)]
+        if let Job::RestoreSettings(request) = &job
+            && request.touches_gaming_mode()
+            && crate::catalog::gaming::hybrid::test_connection(request.unit.pid)
+        {
+            let pid = request.unit.pid;
+            if self.hybrid_transition_busy(pid) || self.hybrid_waiting_for_off(pid) {
+                self.info("Another device operation is in progress. Try again after it finishes.");
+                return;
+            }
+            if self.game_keys.hybrid.active_unit() == Some(request.unit) {
+                if !self.stop_hybrid_before_change(pid, crate::catalog::Value::Toggle(true)) {
+                    return;
+                }
+                hybrid_request_pid = Some(pid);
+            }
+        }
+        // A pending slot/profile switch must never run behind a live
+        // Hybrid Guard. Release before submitting the profile operation.
+        #[cfg(windows)]
+        if let Some(pid) = job.hybrid_profile_change_pid() {
+            if self.hybrid_transition_busy(pid) {
+                self.info("Another device operation is in progress. Try again after it finishes.");
+                return;
+            }
+            if self
+                .game_keys
+                .hybrid
+                .active_unit()
+                .is_some_and(|unit| unit.pid == pid)
+            {
+                if !self.stop_hybrid_before_change(pid, crate::catalog::Value::Toggle(true)) {
+                    return;
+                }
+                hybrid_request_pid = Some(pid);
+            }
+        }
         // A profile read must see the normal device mode. Release a
         // temporary input session before accessing this device, including
         // before a review that will be compared with a later profile write.
@@ -631,6 +702,10 @@ impl App {
         self.reconnect.rule = rule_edit;
         self.switching.dock_write = dock_write;
         self.pending = Some(id);
+        #[cfg(windows)]
+        if let Some(pid) = hybrid_request_pid {
+            self.bind_hybrid_request(pid, id);
+        }
         if sampling {
             return;
         }
@@ -771,6 +846,8 @@ impl App {
         self.msg = "Disconnected. Reconnect and refresh to read the mouse.".into();
     }
     fn disconnect_catalog(&mut self, pid: u16) {
+        #[cfg(windows)]
+        self.disconnect_hybrid(pid);
         self.disconnect_linked_inputs(pid);
         self.resume.disconnect(pid);
         self.mixer.clear(pid);
@@ -891,6 +968,11 @@ impl App {
                 Reply::DesktopPowerCapabilities(caps) => {
                     self.hardware.desktop_power_capabilities = caps;
                 }
+                #[cfg(windows)]
+                Reply::HybridPower {
+                    blocked,
+                    generation,
+                } => self.hybrid_power_changed(blocked, generation),
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
@@ -1051,6 +1133,17 @@ impl App {
                     }
                 }
                 Reply::Dock(result) => self.pair.checked(result),
+                Reply::DockLight(unit, result) => {
+                    if self.hardware.arrival(DOCK) == Some(unit) {
+                        match result {
+                            Ok(light) => self.dock_light = Some((unit, light, light)),
+                            Err(e) => {
+                                self.dock_light = None;
+                                self.info(e);
+                            }
+                        }
+                    }
+                }
                 Reply::Found(id, choices) => {
                     if self.pending == Some(id) {
                         self.pair.found = Some((id, choices));
@@ -2256,6 +2349,8 @@ impl eframe::App for App {
                 self.desk.message = None;
             }
         }
+        #[cfg(windows)]
+        self.hybrid_exit_dialog(&ctx);
         let time = ctx.input(|i| i.time);
         if self.msg != self.desk.last_status {
             self.desk.last_status.clone_from(&self.msg);

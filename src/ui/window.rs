@@ -144,6 +144,7 @@ impl App {
             }
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         } else if self.dirty()
+            || self.hybrid_exit_needs_check()
             || self.assignment_pending()
             || self.pending.is_some()
             || self.recorder.is_some()
@@ -262,6 +263,13 @@ impl App {
         if self.wifi.hue.stop() || room || self.wifi.busy() {
             self.exit_after_io = true;
             ctx.request_repaint_after(Duration::from_millis(90));
+            return;
+        }
+        // Restore Hybrid explicitly while the hardware worker and original
+        // scoped connection are still available, rather than relying on Drop.
+        #[cfg(windows)]
+        if !self.hybrid_exit_ready(ctx) {
+            self.exit_after_io = false;
             return;
         }
         self.closing = true;

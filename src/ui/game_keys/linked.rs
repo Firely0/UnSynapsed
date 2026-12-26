@@ -515,11 +515,16 @@ impl App {
                     } else {
                         self.active_catalog_slot(pid)
                     };
-                    if let Some(request) = s.local_sensitivity(expected)
-                        && self.submit(Job::Sensitivity(request)).is_err()
-                    {
-                        self.worker_stopped();
-                        return;
+                    if let Some(mut request) = s.local_sensitivity(expected) {
+                        request.expected_key = if self.online && pid == self.pid {
+                            self.snap.active_key()
+                        } else {
+                            self.switching.identities.get(&pid).cloned()
+                        };
+                        if self.submit(Job::Sensitivity(request)).is_err() {
+                            self.worker_stopped();
+                            return;
+                        }
                     }
                 }
                 self.game_keys.linked.push(s);

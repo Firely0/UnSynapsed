@@ -238,20 +238,23 @@ impl Session {
             l.pid == ticket.pid && self.observed_slot == Some(l.slot()?),
             "The connected mouse or profile changed."
         );
-        let rules = ticket.rule.take().map(|p| {
+        let mut rules = ticket.rule.take().map(|p| {
             let mut r = *p;
             [r.hz, r.game_hz] = r.rates(ticket.pid);
             r.eco_hz = r.eco_hz.min(r.hz);
             r
         });
-        if let Some(p) = &rules {
+        let unsupported_polling = rules.as_ref().is_some_and(|p| {
             let supported = l.polling_route().rates;
-            ensure!(
-                supported.contains(&p.hz)
-                    && (!p.smart || supported.contains(&p.game_hz))
-                    && (!p.eco || supported.contains(&p.eco_hz)),
-                "The saved polling rule is unavailable on this connection."
-            );
+            l.shared_polling_dock().unwrap_or(true)
+                || !supported.contains(&p.hz)
+                || (p.smart && !supported.contains(&p.game_hz))
+                || (p.eco && !supported.contains(&p.eco_hz))
+        });
+        if unsupported_polling {
+            // Do not translate, clamp or write an unsupported Hz value.
+            // The selected profile's other settings remain usable.
+            rules = None;
         }
         let (previous, selected) = select_existing(l, &ticket, &mut self.live)?;
         let changed = previous != selected;
@@ -267,9 +270,14 @@ impl Session {
             }
             self.local_profile = None;
         }
+        if unsupported_polling {
+            self.policy = None;
+        }
         let l = self.link.as_mut().unwrap();
-        let mut snap = l.snapshot(true)?;
-        l.verify()?;
+        let mut snap = l
+            .snapshot(true)
+            .context("Request completed, refresh failed")?;
+        l.verify().context("Request completed, refresh failed")?;
         ensure!(
             snap.slot == selected.id
                 && l.slot()? == selected.id
@@ -281,7 +289,8 @@ impl Session {
         // the USB default despite both selectors echoing 8 kHz. Use the
         // measured workaround only for that transition, never on polling,
         // refresh, or an unlinked profile. A failed pair is not retried.
-        let mut warning = None;
+        let mut warning = unsupported_polling
+            .then(|| "The saved polling rule is unavailable on this connection.".to_owned());
         if (ticket.resume_only || changed)
             && let Some(rule) = &rules
             && let Some(current) = Polling::from_snapshot(polling_route, &snap)
@@ -306,12 +315,17 @@ impl Session {
         if let Some(p) = rules
             && warning.is_none()
         {
-            let current = self.rate.context(
-                "Profile active. Check the polling rate before resuming automatic rules.",
-            )?;
-            // The dock's selector is shared. Returning from a high-rate profile
-            // must also restore a second profile that has no automatic rules.
-            self.policy = (p.smart || p.eco || current.hz != p.hz).then_some(p);
+            if let Some(current) = self.rate {
+                // The dock's selector is shared. Returning from a high-rate profile
+                // must also restore a second profile that has no automatic rules.
+                self.policy = (p.smart || p.eco || current.hz != p.hz).then_some(p);
+            } else {
+                self.policy = None;
+                warning = Some(
+                    "Profile active. Check the polling rate before resuming automatic rules."
+                        .into(),
+                );
+            }
         }
         snap.rules = self.lighting.options();
         self.live.overlay(&mut snap.profile);

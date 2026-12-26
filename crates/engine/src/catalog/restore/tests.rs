@@ -1095,3 +1095,35 @@ fn sleep_rule_uses_current_profile_preference_and_respects_restore_scope() {
     profiles.selected = "Preview".into();
     assert!(request(&saved, &profiles).is_none());
 }
+
+#[test]
+fn hybrid_restore_guard_detects_manual_and_automatic_gaming_settings() {
+    let unit = Unit::new(0x02b3, b"keyboard", 1);
+    let control = Control::GameMode { live: true };
+    for value in [
+        Value::Toggle(false),
+        Value::Toggle(true),
+        Value::GameOnly,
+        Value::FullscreenOnly,
+    ] {
+        let request = Request::assemble(
+            unit,
+            vec![(control, Target::Setting(value))],
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(request.touches_gaming_mode());
+    }
+    let request = Request::assemble(
+        unit,
+        vec![(
+            Control::Polling(0x1f),
+            Target::Setting(Value::Polling(1000)),
+        )],
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(!request.touches_gaming_mode());
+}

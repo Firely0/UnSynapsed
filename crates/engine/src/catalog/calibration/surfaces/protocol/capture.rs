@@ -183,13 +183,16 @@ impl Request {
         } else {
             Ok(())
         };
-        let disable = sensor.set(&mut l, 3, &[0]);
+        let _disable = sensor.set(&mut l, 3, &[0]);
         sensor
             .confirm_active(&mut l, false)
             .context("Could not verify the return to Default. Read the mouse again.")?;
-        disable?;
+        // The readback, not the SET acknowledgement, proves Default was restored.
+        // A successful capture has already finished collection; preserve actual
+        // capture failures even if cleanup also lost its acknowledgement.
+        let sample = capture?;
         stop?;
-        self.mat.sample = Some(capture?);
+        self.mat.sample = Some(sample);
         spec.setting(&self.mat)?;
         Ok(self.mat)
     }

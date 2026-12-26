@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[derive(Default)]
 pub(super) struct State {
     target: Option<Target>,
+    arrival: Option<crate::catalog::units::Unit>,
     incoming: Option<Receiver<Result<Publication, String>>>,
     reference: Option<Result<Publication, String>>,
     reading: Option<RequestId>,
@@ -23,10 +24,11 @@ impl State {
     fn busy(&self) -> bool {
         self.incoming.is_some() || self.reading.is_some()
     }
-    fn select(&mut self, target: Option<Target>) {
-        if self.target != target {
+    fn select(&mut self, target: Option<Target>, arrival: Option<crate::catalog::units::Unit>) {
+        if self.target != target || self.arrival != arrival {
             *self = Self {
                 target,
+                arrival,
                 ..Self::default()
             };
         }
@@ -84,6 +86,12 @@ fn target(browser: &hardware::Browser, pid: u16) -> Target {
     }
 }
 
+// Dock-routed targets borrow the physical receiver's arrival, just as
+// ordinary radio children do. A replacement at the same port is a new Unit.
+fn arrival(browser: &hardware::Browser, target: Target) -> Option<crate::catalog::units::Unit> {
+    browser.arrival(target.via.unwrap_or(target.pid))
+}
+
 fn support(p: &Product) -> String {
     let name = p
         .name
@@ -122,9 +130,10 @@ impl App {
     pub(super) fn retain_firmware_target(&mut self) {
         if let Some(previous) = self.firmware.target
             && (!self.hardware.connected_models().contains(&previous.pid)
-                || target(&self.hardware, previous.pid) != previous)
+                || target(&self.hardware, previous.pid) != previous
+                || arrival(&self.hardware, previous) != self.firmware.arrival)
         {
-            self.firmware.select(None);
+            self.firmware.select(None, None);
         }
     }
 
@@ -180,7 +189,8 @@ impl App {
             });
             let p = &PRODUCTS[&pid];
             let selected = target(&self.hardware, pid);
-            self.firmware.select(Some(selected));
+            self.firmware
+                .select(Some(selected), arrival(&self.hardware, selected));
             self.firmware.poll();
             let published = PRODUCTS
                 .get(&p.model)
@@ -348,7 +358,8 @@ mod tests {
         let pid = 0xa8;
         app.hardware.discovered(Ok(vec![pid]));
         let direct = target(&app.hardware, pid);
-        app.firmware.select(Some(direct));
+        app.firmware
+            .select(Some(direct), arrival(&app.hardware, direct));
         // Get two request IDs from the idle worker without any hardware I/O.
         let old = app.worker.submit(Job::StopBrowser).unwrap();
         app.firmware.reading = Some(old);
@@ -359,7 +370,8 @@ mod tests {
         assert!(!app.firmware.busy());
         assert!(tx.send(Ok(Publication::default())).is_err());
         app.hardware.discovered(Ok(vec![pid]));
-        app.firmware.select(Some(direct));
+        app.firmware
+            .select(Some(direct), arrival(&app.hardware, direct));
         let current = app.worker.submit(Job::StopBrowser).unwrap();
         app.firmware.reading = Some(current);
         app.firmware.installed(Some(old), direct, Err("old".into()));
@@ -378,6 +390,47 @@ mod tests {
         app.hardware.radios.insert(pid, 0xa4);
         app.retain_firmware_target();
         assert!(app.firmware.installed.is_none());
+    }
+
+    #[test]
+    fn replacement_on_same_route_invalidates_firmware_results() {
+        use crate::catalog::units::Unit;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0xa8;
+        for via in [None, Some(0xa4)] {
+            app.hardware.discovered(Ok(vec![pid]));
+            if let Some(receiver) = via {
+                app.hardware.radios.insert(pid, receiver);
+            }
+            let selected = target(&app.hardware, pid);
+            let physical = via.unwrap_or(pid);
+            app.hardware
+                .arrivals
+                .insert(physical, Unit::new(physical, b"port", 1));
+            app.firmware
+                .select(Some(selected), arrival(&app.hardware, selected));
+            let old = app.worker.submit(Job::StopBrowser).unwrap();
+            app.firmware.reading = Some(old);
+            app.firmware.installed = Some(Ok(Installed::default()));
+            let (tx, rx) = channel();
+            app.firmware.incoming = Some(rx);
+            app.retain_firmware_target();
+            assert!(app.firmware.busy());
+            app.hardware
+                .arrivals
+                .insert(physical, Unit::new(physical, b"port", 2));
+            app.retain_firmware_target();
+            assert!(app.firmware.target.is_none());
+            assert!(app.firmware.installed.is_none());
+            assert!(!app.firmware.busy());
+            assert!(tx.send(Ok(Publication::default())).is_err());
+            app.firmware
+                .select(Some(selected), arrival(&app.hardware, selected));
+            app.firmware
+                .installed(Some(old), selected, Ok(Installed::default()));
+            assert!(app.firmware.installed.is_none());
+        }
     }
 
     #[test]

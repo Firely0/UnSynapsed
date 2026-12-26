@@ -12,14 +12,29 @@ use unsynapsed_base::{
 struct Pending {
     sleeping: bool,
     shutting_down: bool,
+    generation: u64,
 }
 
 impl Pending {
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Prepare(Transition::Sleep) => self.sleeping = true,
-            Event::Prepare(Transition::Shutdown) => self.shutting_down = true,
-            Event::Resume | Event::Cancel(Transition::Sleep) => self.sleeping = false,
+            Event::Prepare(Transition::Sleep) => {
+                if !self.sleeping {
+                    self.generation = self.generation.saturating_add(1);
+                }
+                self.sleeping = true;
+            }
+            Event::Prepare(Transition::Shutdown) => {
+                if !self.shutting_down {
+                    self.generation = self.generation.saturating_add(1);
+                }
+                self.shutting_down = true;
+            }
+            Event::Resume => {
+                self.sleeping = false;
+                self.generation = self.generation.saturating_add(1);
+            }
+            Event::Cancel(Transition::Sleep) => self.sleeping = false,
             Event::Cancel(Transition::Shutdown) => self.shutting_down = false,
         }
     }
@@ -51,7 +66,7 @@ impl Listener {
             .unwrap_or_default()
     }
 
-    pub(super) fn drain(&mut self) -> (bool, bool) {
+    pub(super) fn drain(&mut self) -> (bool, bool, u64) {
         if let Some(monitor) = &self.monitor {
             while let Ok(event) = monitor.try_recv() {
                 self.pending.apply(event);
@@ -64,7 +79,11 @@ impl Listener {
                 self.pending.shutting_down = false;
             }
         }
-        (self.pending.sleeping, self.pending.shutting_down)
+        (
+            self.pending.sleeping,
+            self.pending.shutting_down,
+            self.pending.generation,
+        )
     }
 }
 
@@ -79,10 +98,12 @@ mod tests {
         pending.apply(Event::Prepare(Transition::Sleep));
         pending.apply(Event::Prepare(Transition::Shutdown));
         assert!(pending.sleeping && pending.shutting_down);
+        assert_eq!(pending.generation, 2);
         pending.apply(Event::Cancel(Transition::Shutdown));
         assert!(pending.sleeping && !pending.shutting_down);
         pending.apply(Event::Resume);
         pending.apply(Event::Resume);
         assert!(!pending.sleeping && !pending.shutting_down);
+        assert!(pending.generation > 2);
     }
 }

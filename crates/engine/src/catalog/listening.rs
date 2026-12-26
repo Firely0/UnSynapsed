@@ -342,6 +342,12 @@ impl Guarded {
         }
         Ok(())
     }
+    /// Verify the old rule after a rejected selection without writing.
+    pub fn verify_current(&self, session: &mut super::Session) -> Result<()> {
+        let mut copy = *self;
+        copy.set(session, self.current)
+    }
+
     pub fn transition(&mut self, session: &mut super::Session, game: bool) -> Result<()> {
         self.set(session, Mode::latency(game))
     }

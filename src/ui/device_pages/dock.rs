@@ -4,6 +4,12 @@ impl App {
     // Legacy dock profiles use Light rather than catalog Preferences. Keep that
     // storage and transport intact while sharing the current card widgets.
     pub(super) fn dock_lighting_cards(&mut self, ui: &mut Ui) {
+        if self.hardware.connected.contains(&DOCK)
+            && !(self.online && route(self.pid).paired().is_some())
+        {
+            self.standalone_dock_cards(ui);
+            return;
+        }
         let zone = DOCK_ZONE;
         let connected = self.online && route(self.pid).paired().is_some();
         let saved = self.p.lights.get(&zone).copied();
@@ -206,6 +212,81 @@ impl App {
         }
         if studio {
             self.open_studio(crate::studio::Output::Dock);
+        }
+    }
+    fn standalone_dock_cards(&mut self, ui: &mut Ui) {
+        let Some(unit) = self.hardware.arrival(DOCK) else {
+            caption(ui, tr("Refresh the device."));
+            return;
+        };
+        if self.dock_light.is_some_and(|(old, _, _)| old != unit) {
+            self.dock_light = None;
+        }
+        let mut job = None;
+        ui.add_enabled_ui(self.pending.is_none(), |ui| {
+            if command(ui, tr("Refresh")).clicked() {
+                job = Some(Job::DockLight(unit, None));
+            }
+            if let Some((_, before, mut light)) = self.dock_light {
+                card(ui, |ui| {
+                    heading(ui, tr("BRIGHTNESS"));
+                    let mut on = !light.disabled;
+                    field_switch(ui, &mut on, "");
+                    light.disabled = !on;
+                    amount(
+                        ui,
+                        "standalone-dock-level",
+                        &mut light.level,
+                        0..=100,
+                        1,
+                        "%",
+                        on,
+                    );
+                });
+                card(ui, |ui| {
+                    heading(ui, tr("EFFECTS"));
+                    ComboBox::from_id_salt("standalone-dock-effect")
+                        .selected_text(tr(FX
+                            .get(light.effect as usize)
+                            .copied()
+                            .unwrap_or("Select…")))
+                        .show_ui(ui, |ui| {
+                            for effect in [1u8, 2, 3, 4, 6] {
+                                ui.selectable_value(
+                                    &mut light.effect,
+                                    effect,
+                                    tr(FX[effect as usize]),
+                                );
+                            }
+                        });
+                    if light.effect == 2 {
+                        check_option(ui, &mut light.random, tr("Random colors"));
+                    }
+                    if matches!(light.effect, 1 | 6) || (light.effect == 2 && !light.random) {
+                        preset::dock_color(ui, "Color", &mut light.rgb);
+                    }
+                    if light.effect == 6 {
+                        preset::dock_color(ui, "Color 2", &mut light.alt);
+                    }
+                    if light.effect == 4 {
+                        check_option(ui, &mut light.reverse, tr("Direction"));
+                        ui.add(Slider::new(&mut light.speed, 1..=3).text(tr("Speed")));
+                    }
+                    if ui
+                        .add_enabled(
+                            light != before && matches!(light.effect, 1..=4 | 6),
+                            Button::new(tr("Apply")),
+                        )
+                        .clicked()
+                    {
+                        job = Some(Job::DockLight(unit, Some((before, light))));
+                    }
+                });
+                self.dock_light = Some((unit, before, light));
+            }
+        });
+        if let Some(job) = job {
+            self.send(job);
         }
     }
 }

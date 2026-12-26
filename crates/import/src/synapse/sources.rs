@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use installed::installed;
+pub use installed::{installed, installed_with_warnings};
 
 pub const EXTENSIONS: &[&str] = &[
     "xml",

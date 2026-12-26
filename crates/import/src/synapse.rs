@@ -54,6 +54,11 @@ pub fn verify_backup(path: &Path, macros: &[Sequence], folders: &Folders) -> Res
 }
 
 pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
+    read_group_cancellable(paths, || false)
+}
+
+pub fn read_group_cancellable(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> Result<Group> {
+    ensure!(!cancelled(), "Import cancelled");
     let mut warnings = vec![];
     let mut batch = batch::Batch::default();
     let mut xml = vec![];
@@ -61,6 +66,7 @@ pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
     let mut budget = 2 * store::LIMIT;
     let paths = sources::expand(paths)?;
     for path in &paths {
+        ensure!(!cancelled(), "Import cancelled");
         ensure!(
             paths.len() == 1 || !path.is_dir(),
             "Import one Synapse database at a time"
@@ -82,6 +88,7 @@ pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
         })?;
         batch.add(group, folders, xml.len() + engine.len())?;
     }
+    ensure!(!cancelled(), "Import cancelled");
     let mut folders = Folders::default();
     batch.add(
         finish_xml(xml, &mut folders, &mut warnings)?,
@@ -89,6 +96,7 @@ pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
         engine.len(),
     )?;
     let mut folders = Folders::default();
+    ensure!(!cancelled(), "Import cancelled");
     record_delays(&mut folders, &engine);
     batch.add(convert(&engine)?, folders, 0)?;
     batch.finish(warnings)

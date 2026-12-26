@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod assignments;
 pub mod blocking;
+pub mod hybrid;
 mod pointer;
 pub mod quick;
 mod stream;
@@ -422,6 +423,7 @@ impl Session {
             action: Action::Clutch(pair),
             trigger,
             expected,
+            expected_key: None,
         })
     }
     pub fn local_buttons(&mut self) -> Option<crate::catalog::buttons::live::Request> {

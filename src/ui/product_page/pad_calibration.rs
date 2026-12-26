@@ -12,6 +12,7 @@ pub(super) struct Editor {
     queued: Option<Action>,
     read_after: Option<Instant>,
     bumper: Option<bumper::Listener>,
+    bumper_error: Option<String>,
     message: String,
 }
 impl App {
@@ -44,8 +45,15 @@ impl App {
                     if s.saved {
                         e.bumper = None;
                         self.hardware.message = format!("{} calibration verified.", part.name());
-                    } else if !part.trigger() && s.step < 4 && e.bumper.is_none() {
-                        e.bumper = bumper::Listener::start(pid)
+                    } else if !part.trigger()
+                        && s.step < 4
+                        && e.bumper.is_none()
+                        && e.bumper_error.is_none()
+                    {
+                        match bumper::Listener::start(pid) {
+                            Ok(listener) => e.bumper = listener,
+                            Err(error) => e.bumper_error = Some(format!("{error:#}")),
+                        }
                     } else if s.step >= 4 {
                         e.bumper = None
                     }
@@ -230,6 +238,13 @@ impl Editor {
                     }
                 }
                 ui.add_space(18.);
+                if let Some(error) = self.bumper.as_ref().and_then(|v| v.error()) {
+                    self.bumper = None;
+                    self.bumper_error = Some(error);
+                }
+                if !trigger && s.step < 4 && let Some(error) = &self.bumper_error {
+                    caption(ui, &format!("{}: {}", tr("Left bumper unavailable. Use Next."), error));
+                }
                 let lb = self.bumper.as_ref().is_some_and(|v| v.released());
                 ui.horizontal(|ui| {
                     if primary(ui, tr("CANCEL"), !saving) {

@@ -906,13 +906,16 @@ impl Rules {
             {
                 return Ok(());
             }
-            Some(settings)
+            // Rule::start only reads the original scoped device and
+            // validates the complete profile and live channels. Do this
+            // before stopping the working rule. The new rule captures its
+            // brightness baseline only when it first applies an override.
+            Some(Rule::start(open_levels(r.pid, routes)?, settings, signal)?)
         } else {
             None
         };
         self.stop(Some(r.pid), scenes)?;
-        if let Some(settings) = next {
-            let rule = Rule::start(open_levels(r.pid, routes)?, settings, signal)?;
+        if let Some(rule) = next {
             self.active.insert(r.pid, rule);
         }
         Ok(())

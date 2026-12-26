@@ -1,5 +1,5 @@
 //! Database and export parsing never runs on the UI or device worker.
-//! Worker cancellation drops the receiver. A read can never save on its own.
+//! Read cancellation is cooperative. A read can never save on its own.
 use super::*;
 mod files;
 mod libraries;
@@ -11,20 +11,40 @@ pub(super) use libraries::Libraries;
 pub(super) use review::{Change, Data};
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
-pub(super) struct Pending<T>(Receiver<Result<T>>);
+pub(super) struct Pending<T>(Receiver<Result<T>>, Arc<AtomicBool>);
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Relaxed);
+    }
+}
 
 impl<T: Send + 'static> Pending<T> {
     pub(super) fn spawn(run: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Self> {
+        Self::spawn_cancellable(move |_| run())
+    }
+
+    fn spawn_cancellable(
+        run: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
         std::thread::Builder::new()
             .name("local-import".into())
             .spawn(move || {
-                let _ = tx.send(run());
+                if !flag.load(Ordering::Relaxed) {
+                    let _ = tx.send(run(&flag));
+                }
             })?;
-        Ok(Self(rx))
+        Ok(Self(rx, cancel))
     }
     // Keep ownership with the caller until the worker has started.
     pub(super) fn spawn_with_input<I: Send + 'static>(
@@ -46,7 +66,7 @@ impl<T: Send + 'static> Pending<T> {
         input_tx
             .send(input)
             .map_err(|error| (error.0, anyhow!("The import stopped. Try again.")))?;
-        Ok(Self(rx))
+        Ok(Self(rx, Arc::new(AtomicBool::new(false))))
     }
     pub(super) fn poll(&self, ctx: &Context) -> Option<Result<T>> {
         match self.0.try_recv() {
@@ -88,19 +108,35 @@ impl Source {
 impl Input {
     fn start(self, library: &Library, model: &'static Model) -> Dialog {
         let before = library.clone();
-        start(Phase::Reading, move || {
-            self.read(before, model)
+        match Pending::spawn_cancellable(move |cancel| {
+            self.read_cancellable(before, model, cancel)
                 .map(Box::new)
                 .map(Transfer::Checked)
-        })
+        }) {
+            Ok(task) => Dialog::Working(task, Phase::Reading),
+            Err(e) => Dialog::Message(format!("Could not start import. {e:#}")),
+        }
     }
 
+    #[cfg(test)]
     fn read(self, before: Library, model: &'static Model) -> Result<Change> {
+        self.read_cancellable(before, model, &AtomicBool::new(false))
+    }
+
+    fn read_cancellable(
+        self,
+        before: Library,
+        model: &'static Model,
+        cancel: &AtomicBool,
+    ) -> Result<Change> {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Import cancelled");
         match self {
             Self::Macros(paths) => Change::read(
                 before,
                 model,
-                Data::Macros(synapse::read_group(&paths)?),
+                Data::Macros(synapse::read_group_cancellable(&paths, || {
+                    cancel.load(Ordering::Relaxed)
+                })?),
                 None,
             ),
             Self::Database(dir, product) => {

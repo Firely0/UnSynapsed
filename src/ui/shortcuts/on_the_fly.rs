@@ -134,6 +134,7 @@ impl App {
                         gesture.step,
                     ),
                     expected: Some(gesture.slot),
+                    expected_key: None,
                 }));
                 gesture.pending = self.pending;
                 if gesture.pending.is_none() {

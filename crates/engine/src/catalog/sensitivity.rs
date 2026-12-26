@@ -175,6 +175,39 @@ impl Sensor {
             Ok(onboard::baseline(l)?.unwrap_or(1))
         }
     }
+    fn clutch_key(self, l: &mut Link, slot: u8) -> Result<Option<crate::model::Slot>> {
+        ensure!(
+            self.slot(l)? == slot,
+            "The active profile changed. Try again."
+        );
+        let key = if self.dedicated {
+            Some(l.mouse_key(slot)?)
+        } else if onboard::spec(self.pid).is_some_and(|s| s.slots > 1) {
+            // Like polling, DPI uses the normal route, not device mode.
+            Some(onboard::polling_key(l, slot)?)
+        } else {
+            None
+        };
+        ensure!(
+            self.slot(l)? == slot,
+            "The active profile changed. Try again."
+        );
+        Ok(key)
+    }
+
+    fn check_clutch_key(
+        self,
+        l: &mut Link,
+        slot: u8,
+        key: Option<&crate::model::Slot>,
+    ) -> Result<()> {
+        ensure!(
+            self.clutch_key(l, slot)?.as_ref() == key,
+            "The active profile changed. Try again."
+        );
+        Ok(())
+    }
+
     fn read(self, l: &mut Link) -> Result<[u16; 2]> {
         let Value::Dpi(x, y) = self.dpi.read_at(l, 0)? else {
             bail!("DPI unavailable")
@@ -349,6 +382,8 @@ pub struct Request {
     pub action: Action,
     pub trigger: Trigger,
     pub expected: Option<u8>,
+    /// Known UI profile identity for a temporary DPI lease, if available.
+    pub expected_key: Option<crate::model::Slot>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Change {
@@ -388,6 +423,7 @@ pub struct Clutch {
     sensor: Sensor,
     link: Link,
     slot: u8,
+    key: Option<crate::model::Slot>,
     before: [u16; 2],
     held: [u16; 2],
     trigger: Trigger,
@@ -400,6 +436,8 @@ impl Clutch {
             && self.trigger.pressed().unwrap_or(false)
     }
     pub fn release(mut self) -> Result<Change> {
+        self.sensor
+            .check_clutch_key(&mut self.link, self.slot, self.key.as_ref())?;
         self.sensor
             .set(&mut self.link, self.slot, self.held, self.before)?;
         Ok(Change {
@@ -442,6 +480,7 @@ impl Request {
             action,
             trigger,
             expected,
+            expected_key,
         } = self;
         if action == Action::OnTheFly {
             ensure!(sensor.accepts(action), "Unsupported DPI control");
@@ -462,6 +501,22 @@ impl Request {
             expected.is_none_or(|id| slot == id),
             "The active profile changed. Try again."
         );
+        let key = if matches!(action, Action::Clutch(_)) {
+            let key = sensor.clutch_key(&mut link, slot)?;
+            // Single-slot devices may have no readable profile identity.
+            // For banked devices a missing/failed key read above is terminal.
+            if let Some(actual) = key.as_ref() {
+                ensure!(
+                    expected_key
+                        .as_ref()
+                        .is_none_or(|reviewed| reviewed.matches(actual)),
+                    "The active profile changed. Try again."
+                );
+            }
+            key
+        } else {
+            None
+        };
         let before = sensor.read(&mut link)?;
         if action == Action::OnTheFly {
             ensure!(
@@ -503,11 +558,39 @@ impl Request {
                 None,
             ));
         }
+        if clutch {
+            sensor.check_clutch_key(&mut link, slot, key.as_ref())?;
+        }
+        if clutch && !trigger.pressed()? {
+            return Ok((
+                Change {
+                    pid: sensor.pid,
+                    slot,
+                    dpi: before,
+                },
+                None,
+            ));
+        }
         if let Err(e) = sensor.set(&mut link, slot, before, target) {
-            // A lost acknowledgement can follow a successful change. Only
-            // attempt a restore if the slot and exact requested value agree.
+            // A lost acknowledgement can follow a successful change. Never
+            // write a rollback until the original profile and live value
+            // have been read back; an already unchanged DPI needs no write.
             if clutch {
-                let _ = sensor.set(&mut link, slot, target, before);
+                let restore = (|| -> Result<()> {
+                    sensor.check_clutch_key(&mut link, slot, key.as_ref())?;
+                    let actual = sensor.read(&mut link)?;
+                    if actual == before {
+                        return Ok(());
+                    }
+                    ensure!(
+                        actual == target,
+                        "Profile or DPI changed outside the shortcut"
+                    );
+                    sensor.set(&mut link, slot, target, before)
+                })();
+                if let Err(restore) = restore {
+                    return Err(e.context(format!("Sensitivity clutch stopped. {restore:#}")));
+                }
             }
             return Err(e);
         }
@@ -522,6 +605,7 @@ impl Request {
                 sensor,
                 link,
                 slot,
+                key,
                 before,
                 held: target,
                 trigger,

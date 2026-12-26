@@ -173,7 +173,7 @@ pub(super) fn baseline(l: &mut Link) -> Result<Option<u8>> {
         Ok(None)
     }
 }
-pub(super) fn guard(l: &mut Link, before: Option<u8>) -> Result<()> {
+pub(crate) fn guard(l: &mut Link, before: Option<u8>) -> Result<()> {
     ensure!(
         before == baseline(l)?,
         "The active profile changed. Read controls again."

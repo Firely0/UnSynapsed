@@ -6,9 +6,29 @@ use std::{
 };
 
 #[derive(Default)]
-struct Sources(Vec<Library>);
+struct Sources(Vec<Library>, Vec<String>);
 
 impl Sources {
+    fn dirs(&mut self, root: &Path) -> Vec<PathBuf> {
+        self.scan(root, true, |_| true)
+    }
+
+    fn files(&mut self, root: &Path, relative: &str, kinds: &[&str]) -> Vec<PathBuf> {
+        folder(root, relative)
+            .map(|dir| self.scan(&dir, false, |p| extension(p, kinds)))
+            .unwrap_or_default()
+    }
+
+    fn scan(&mut self, root: &Path, dirs: bool, accept: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+        match entries(root, dirs, accept) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.1.push(format!("{}: {error:#}", root.display()));
+                Vec::new()
+            }
+        }
+    }
+
     fn add(&mut self, title: &str, paths: Vec<PathBuf>) {
         if !paths.is_empty() && self.0.len() < 256 && self.0.iter().all(|s| s.paths != paths) {
             self.0.push(Library {
@@ -26,8 +46,8 @@ impl Sources {
 
     fn accounts(&mut self, root: &Path, title: &str, subdir: &str) {
         let mut n = 0;
-        for account in dirs(root) {
-            let paths = files(&account, subdir, &["xml"]);
+        for account in self.dirs(root) {
+            let paths = self.files(&account, subdir, &["xml"]);
             if !paths.is_empty() {
                 n += 1;
                 self.add(&format!("{title} · Account {n}"), paths);
@@ -43,7 +63,7 @@ impl Sources {
             self.accounts(&accounts, "Synapse 2", "Macros");
         }
         if let Some(migration) = folder(root, "Razer/Razer Synapse3 Data") {
-            for (i, backup) in dirs(&migration).into_iter().rev().take(32).enumerate() {
+            for (i, backup) in self.dirs(&migration).into_iter().rev().take(32).enumerate() {
                 self.accounts(
                     &backup,
                     &format!("Synapse 3 backup {}", i + 1),
@@ -95,15 +115,15 @@ impl Sources {
             ]
         };
         self.first("Logitech G HUB", root, &ghub);
-        let mut profiles = files(root, "Logitech/Logitech Gaming Software/profiles", &["xml"]);
-        profiles.extend(files(
+        let mut profiles = self.files(root, "Logitech/Logitech Gaming Software/profiles", &["xml"]);
+        profiles.extend(self.files(
             root,
             "Logitech/G-Series Software/Keyboard/Profiles",
             &["lgp"],
         ));
         if mac {
-            profiles.extend(files(root, "Logitech/Gaming/profiles", &["xml"]));
-            profiles.extend(files(root, "Logitech/G-Series Software", &["lgp"]));
+            profiles.extend(self.files(root, "Logitech/Gaming/profiles", &["xml"]));
+            profiles.extend(self.files(root, "Logitech/G-Series Software", &["lgp"]));
         }
         self.add("Logitech Gaming Software", profiles);
         for subdir in [
@@ -111,12 +131,12 @@ impl Sources {
             "Logitech/Logitech Gaming Software/On-Board Profiles",
         ] {
             if let Some(dir) = folder(root, subdir) {
-                let mut data = files(&dir, "", &["dat"]);
-                for model in dirs(&dir) {
+                let mut data = self.files(&dir, "", &["dat"]);
+                for model in self.dirs(&dir) {
                     if data.len() >= MAX_FILES {
                         break;
                     }
-                    data.extend(files(&model, "", &["dat"]));
+                    data.extend(self.files(&model, "", &["dat"]));
                 }
                 self.add("Logitech Gaming Software · Onboard backups", data);
             }
@@ -130,7 +150,7 @@ impl Sources {
             ("Corsair/CUE", "CUE / iCUE"),
         ] {
             if let Some(cue) = folder(root, dir) {
-                let mut data = files(&cue, "profiles", &["cueprofiledata", "cueprofile"]);
+                let mut data = self.files(&cue, "profiles", &["cueprofiledata", "cueprofile"]);
                 for lib in [
                     "actions",
                     "hardware-actions",
@@ -142,8 +162,8 @@ impl Sources {
                 self.add(&format!("Corsair {name}"), data);
             }
         }
-        let mut legacy = files(root, "Corsair/HID/Profiles", &["prf"]);
-        legacy.extend(files(root, "Corsair/HID/Actions", &["act"]));
+        let mut legacy = self.files(root, "Corsair/HID/Profiles", &["prf"]);
+        legacy.extend(self.files(root, "Corsair/HID/Actions", &["act"]));
         self.add("Corsair HID", legacy);
         self.first(
             "SteelSeries Engine 2",
@@ -208,17 +228,11 @@ fn file(root: &Path, name: &str) -> Option<PathBuf> {
     vendors::regular(&path).then_some(path)
 }
 
-fn dirs(root: &Path) -> Vec<PathBuf> {
-    entries(root, true, |_| true).unwrap_or_default()
-}
-
-fn files(root: &Path, relative: &str, kinds: &[&str]) -> Vec<PathBuf> {
-    folder(root, relative)
-        .and_then(|dir| entries(&dir, false, |p| extension(p, kinds)).ok())
-        .unwrap_or_default()
-}
-
 pub fn installed() -> Vec<Library> {
+    installed_with_warnings().0
+}
+
+pub fn installed_with_warnings() -> (Vec<Library>, Vec<String>) {
     let root = |name| {
         env::var_os(name)
             .map(PathBuf::from)
@@ -263,7 +277,7 @@ pub fn installed() -> Vec<Library> {
         }
     }
     sources.0.sort_by(|a, b| a.title.cmp(&b.title));
-    sources.0
+    (sources.0, sources.1)
 }
 
 #[cfg(test)]

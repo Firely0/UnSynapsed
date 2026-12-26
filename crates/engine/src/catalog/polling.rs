@@ -1406,6 +1406,11 @@ impl Guarded {
         }
         if session.2 != self.policy.slot {
             self.focus = FocusGate::default();
+        } else if full.is_none() {
+            // Unknown foreground is not desktop. Keep the confirmed live
+            // rate and restart the focus debounce on the next valid sample.
+            self.focus = FocusGate::default();
+            return Ok(false);
         } else if PRODUCTS
             .get(&self.policy.rule.pid)
             .is_some_and(|p| p.software_switching())
@@ -2163,6 +2168,22 @@ mod tests {
             [(0xff, 2), (0xff, 1), (0xff, 2), (0xff, 1)]
         );
         assert_eq!(device.borrow().divisor, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_foreground_keeps_live_rate_and_restarts_debounce() -> Result<()> {
+        let (mut session, mut policy, device) = ordinary_switcher()?;
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        assert!(!policy.tick(&mut session, Some(true), ms(0))?);
+        assert!(policy.tick(&mut session, Some(true), ms(2000))?);
+        assert!(!policy.tick(&mut session, None, ms(3000))?);
+        assert!(!policy.tick(&mut session, None, ms(6000))?);
+        assert_eq!(device.borrow().standard_writes, [(0xff, 2)]);
+        assert!(!policy.tick(&mut session, Some(false), ms(6100))?);
+        assert!(policy.tick(&mut session, Some(false), ms(8100))?);
+        assert_eq!(device.borrow().standard_writes, [(0xff, 2), (0xff, 1)]);
         Ok(())
     }
 

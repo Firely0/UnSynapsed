@@ -721,6 +721,11 @@ impl App {
                         action,
                         trigger: crate::catalog::sensitivity::Trigger::Key(key.usage),
                         expected,
+                        expected_key: if model == WIRED {
+                            self.snap.active_key()
+                        } else {
+                            self.switching.identities.get(&sensor.pid).cloned()
+                        },
                     }));
                 }
                 return;

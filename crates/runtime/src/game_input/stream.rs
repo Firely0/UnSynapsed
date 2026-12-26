@@ -473,7 +473,9 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if let Err(error) = self.stop() {
+            eprintln!("Keyboard listener cleanup failed: {error:#}");
+        }
     }
 }
 
