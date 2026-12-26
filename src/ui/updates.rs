@@ -895,19 +895,12 @@ fn table_rule(line: &str) -> bool {
         })
 }
 
-// Prefer validated release assets; retain the bundled v0.3.0 fallback.
+// Prefer validated release assets; retain bundled notes for known versions.
 fn structured_notes(notes: &Changelog) -> Option<update::changelog::Document> {
-    if let Some(doc) = &notes.structured {
-        return Some(doc.clone());
-    }
-    if notes.version.trim_start_matches(['v', 'V']) != "0.3.0" {
-        return None;
-    }
-    update::changelog::Document::parse(
-        include_bytes!("../../assets/changelog/v0.3.0.json"),
-        "0.3.0",
-    )
-    .ok()
+    notes
+        .structured
+        .clone()
+        .or_else(|| update::bundled_changelog(&notes.version))
 }
 
 fn structured_matches(p: &crate::catalog::Product, t: &update::changelog::Targets) -> bool {

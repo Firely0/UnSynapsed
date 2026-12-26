@@ -340,6 +340,16 @@ pub fn changelog() -> Result<Changelog> {
     changelog_for(CURRENT)
 }
 
+// Bundled notes are display-only and never authorize an update.
+pub(crate) fn bundled_changelog(version: &str) -> Option<changelog::Document> {
+    let bytes: &[u8] = match version.trim_start_matches(['v', 'V']) {
+        "0.3.0" => include_bytes!("../assets/changelog/v0.3.0.json"),
+        "0.4.0" => include_bytes!("../assets/changelog/v0.4.0.json"),
+        _ => return None,
+    };
+    changelog::Document::parse(bytes, version).ok()
+}
+
 pub fn changelog_for(version: &str) -> Result<Changelog> {
     let current = Version::parse(version.trim_start_matches(['v', 'V']))?;
     for tag in [format!("v{current}"), current.to_string()] {
@@ -353,6 +363,14 @@ pub fn changelog_for(version: &str) -> Result<Changelog> {
             let _ = cache_notes(&result);
             return Ok(result);
         }
+    }
+    if let Some(doc) = bundled_changelog(version) {
+        return Ok(Changelog {
+            version: format!("v{current}"),
+            published_at: doc.published_at.clone(),
+            body: String::new(),
+            structured: Some(doc),
+        });
     }
     bail!("Could not load release notes for the requested version.")
 }
