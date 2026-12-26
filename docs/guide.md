@@ -197,9 +197,11 @@ A [USB ID](controller-input.md) can identify a controller even when the system p
 
 UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. Use the flag in setup or beside the nine-dot menu to change it. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
 
-Choose **Device profiles**, **Macros**, both, or **Skip for now**. You can reopen setup under **Settings → UnSynapsed → Open setup**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
+Start on **Connected hardware**. Choose **Continue to Dashboard** to start fresh, even if no devices are connected. If **Experimental features** appears, you can review what is available for your devices and open **About feature labels**. Viewing this list leaves your settings unchanged. You can reopen setup under **Settings → UnSynapsed → Open setup**.
 
-On Windows, setup looks for a local Synapse 4 database. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
+To bring over existing settings, choose **Import profiles and macros…**. Select **Device profiles**, **Macros**, both, or **Skip for now**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
+
+On Windows, opening the import step starts a search for a local Synapse 4 database. The importer reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into the import step or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
 
 Choose **Review import**. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
@@ -213,9 +215,9 @@ Exit Synapse and copy this entire folder, including `CURRENT`, to the destinatio
 
 If you see `https_apps.razer.com_0.indexeddb.blob` beside the database, copy that folder too. Keep the two folders together so setup can read large records.
 
-On the destination computer, open **Settings → UnSynapsed → Open setup**. If a database is already detected, select **Use a backup**. Drop the `.leveldb` folder or paste its path, then choose **Review import**.
+On the destination computer, open **Settings → UnSynapsed → Open setup** and choose **Import profiles and macros…**. If a database is already detected, select **Use a backup**. Drop the `.leveldb` folder or paste its path, then choose **Review import**.
 
-The **Import Razer profiles** buttons in Settings and on device pages use a detected database directly. If none is available, drop the copied folder or paste its full path and select **Import**. A catalog device page imports only the selected model. The dedicated mouse and dock profile menus use the same all-device import as Settings. Use setup for a preview before saving.
+The **Import Razer profiles** buttons in Settings and on device pages use a detected database for the preview. If none is available, drop the copied folder or paste its full path and select **Import** to read it. A catalog device page imports only the selected model. The dedicated mouse and dock profile menus use the same all-device import as Settings. Review the changes and choose **Import** to save them locally.
 
 ## First run on a Naga V3 Pro
 
@@ -328,7 +330,13 @@ Playback and testing can temporarily switch a whole device into software mode an
 
 ### Snap Tap
 
-On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**. Last input priority gives the second key priority while both keys are held. Release it to resume the first. Some models have a fixed A/D pair. Others let you choose the keys. If the panel asks for a game, choose one under **Local key playback** and keep UnSynapsed running.
+On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**. Last input priority gives the second key priority while both keys are held. Release it to resume the first. A and D are the default pair. You can change the keys. Depending on the device and connection, the editor accepts one pair or up to four. If the panel asks for a game, choose one under **Local key playback** and keep UnSynapsed running.
+
+Check the game’s input rules before enabling key priorities or shortcuts. Software Snap Tap requires local playback while the linked game has focus. On Linux, use a local X11 session. If you select **Apply only when Gaming Mode is active**, Gaming Mode must also be on.
+
+On keyboards that support the Gaming Mode condition for onboard Snap Tap, choose **Read switches**, then enable and save Snap Tap. Turn on **Apply only when Gaming Mode is active** and review the warning before choosing **Start**. **This changes the onboard profile.** Turn the condition off to stop the session before switching devices or profiles. A profile change, disconnection or unexpected exit can leave Snap Tap off.
+
+If restoration fails, return to the original keyboard and onboard profile. Choose **Read switches**, then **Restore Snap Tap** if offered. If the app cannot verify the original settings, check the key pairs and enabled state manually.
 
 ### Windows input support
 
@@ -375,7 +383,7 @@ Choose a local profile in the device menu or the [tray](#opening-the-app-and-usi
 
 ## Importing and recovering local data
 
-UnSynapsed reads dropped exports, Synapse profiles and named macros in the background. You can cancel while the source is being read. Manual imports merge entries into the local library when the read finishes. First-launch setup offers a preview before saving. Neither flow applies settings to a device.
+UnSynapsed reads dropped exports, Synapse profiles and named macros in the background. Manual imports and first-launch setup both show a preview. Check the selected items and warnings. If you change the selection, choose **Update preview** when prompted. **Import** saves the reviewed changes to your local library. You can cancel the read or preview without changing the library. Importing leaves device settings unchanged.
 
 If a profile makes your library unreadable, choose **Review recovery** at startup or in **Profiles**. Check the readable entries, skipped profiles and unresolved macro calls. Recovery preserves unresolved calls as inactive rows and skips profiles that depend on them. Relink each affected row before playback. Review the target sequence before selecting it again.
 
@@ -631,6 +639,12 @@ Choose **Stop** in Gamer Room or **Stop live effect** on the last controller to 
 
 This effect needs a local session with logind, a desktop portal with ScreenCast support and PipeWire 0.3.50 or later with CPU-readable video buffers. Restart UnSynapsed after installing PipeWire. These requirements apply only to Ambient on Wayland. On X11 the effect still samples the primary display.
 
+### Windows and macOS sleep lighting
+
+On supported devices, open **Lighting → Switch Off Lighting**. When desktop power notifications are available, Windows offers **Sleep or Shutdown** and macOS offers **Sleep**. These experimental rules are off by default. Keep UnSynapsed running so it can respond to system notifications.
+
+UnSynapsed tries to switch off live lighting when the system signals sleep or, on Windows, shutdown. Windows can finish shutting down before the device responds. After waking, check the brightness if the device disconnected, you changed profiles or another rule or controller adjusted the level.
+
 ### Linux sleep and shutdown
 
 Open a supported device’s **Lighting → Switch Off Lighting** card and enable **Sleep or Shutdown**. Leave UnSynapsed running. On Linux systems with logind, the app asks for a short delay to turn off live lighting before sleep or shutdown. It skips this step during receiver pairing. When you wake the computer or cancel shutdown, brightness returns unless another rule still dims the device or another controller changed the level. This setting is off by default and leaves onboard profiles unchanged.
@@ -689,6 +703,8 @@ Global launch shortcuts work on Windows, macOS and Linux with X11. On Wayland, a
 
 ## Privacy and files
 
+The optional [local API](local-api.md) lets a client on this computer read cached device information. It starts disabled. If you enable it in the main workspace, keep the access token private. A failed settings save can leave the previous configuration on disk. Check the status and retry the save before restarting.
+
 UnSynapsed has no telemetry, account, automatic update checks, cloud sync or web view. It uses local system fonts with a bundled fallback and local HID interfaces. Manual app update checks and approved downloads contact GitHub. Manual firmware checks contact Razer. Device configuration works offline.
 
 Enabling [game lighting](#game-lighting) starts a local HTTP listener at `http://localhost:54235/razer/chromasdk` and a temporary loopback port per registered client. Other programs on this computer can send lighting requests without a password. App names come from the clients. The service rejects browser-origin requests and accepts no LAN connections. Turn the option off to close the listener and clear the sessions.
@@ -711,7 +727,9 @@ When matching devices first get separate editors, each starts with a copy of the
 
 If only one previously numbered USB device returns, an approved Linked Games mapping can resume automatically when its device, program and settings still match and there is no competing input or shortcut. If several devices could match, select the intended library yourself.
 
-Back up the entire `UnSynapsed` folder, including `devices/`. Each separate library uses a folder derived from the product ID and a hash of the operating system’s connection identity. The number on the tab can change between launches.
+Back up the entire `UnSynapsed` folder, including `devices/`. Keep backups private. If you enabled the [local API](local-api.md) in Settings, `desktop.json` can contain its plain-text token. Restoring that file can enable the API again. Check the setting after restoring a backup.
+
+Each separate library uses a folder derived from the product ID and a hash of the operating system’s connection identity. The number on the tab can change between launches.
 
 To recover macro drafts, drop a saved library JSON file onto the macro editor. Macros with the same name and different actions get a numbered suffix. Import never writes to hardware. Keep device dumps and personal macros private.
 
@@ -871,6 +889,10 @@ Some versions require another device such as a HyperFlux V2 pad. If that connect
 If Razer lists an updater guide, confirm the exact model and connection on that page before downloading anything. Some listings are incomplete or older than Razer Support. Use **Razer Support** to check missing versions, BIOS or embedded controller updates. UnSynapsed never installs or flashes firmware.
 
 ### Manual updates
+
+**Settings > UnSynapsed > Updates > Changelog** shows the English notes bundled with the app. The first launch records the version. After upgrading from a recorded older version, **Show changelog after updates** can open the notes once. Viewing installed notes and matching connected devices work offline. If the bundle is missing or invalid, the app skips it.
+
+An explicit update check can also show an unsigned preview of the GitHub release text. The app never follows links in this text. Use **View release on GitHub** to open the project’s page for that version.
 
 **Settings → UnSynapsed → Updates → View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
 

@@ -784,7 +784,7 @@ mod tests {
                     charge,
                 }),
             };
-            let mut session = Session(Some((link, vec![])), None, None);
+            let mut session = Session::from_controls(link, vec![], None);
             session.battery(0x57d, &Default::default())
         };
         assert_eq!(read(true, 0, Some(1)).unwrap(), (0, true));

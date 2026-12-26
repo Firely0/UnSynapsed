@@ -32,6 +32,20 @@ pub fn active_on(link: &mut crate::link::Link) -> Result<bool> {
         _ => bail!("Unexpected Gaming Mode state"),
     }
 }
+/// The UI obtained this identity from the active catalog profile. Check
+/// the same slot and metadata without adopting a new device-mode baseline.
+pub(crate) fn hybrid_identity(
+    link: &mut crate::link::Link,
+    identity: &crate::model::Slot,
+) -> Result<()> {
+    ensure!(
+        hybrid::test_connection(link.pid)
+            && identity.identifies_bank()
+            && onboard::polling_key(link, identity.id)? == *identity,
+        "Advanced Shortcut Control scope changed"
+    );
+    Ok(())
+}
 /// Read-only verification for a scoped foreground input session.
 pub fn active_via(
     pid: u16,
@@ -194,14 +208,19 @@ pub struct HybridLed {
     link: crate::link::Link,
     slot: Option<u8>,
     control: Control,
+    identity: crate::model::Slot,
+    profile_check: std::time::Instant,
 }
 
 #[cfg(windows)]
 impl HybridLed {
-    pub fn open(scope: hybrid::session::Scope) -> Result<Self> {
+    pub fn open(scope: hybrid::session::Scope, identity: crate::model::Slot) -> Result<Self> {
         ensure!(
-            hybrid::test_connection(scope.unit.pid)
+            !crate::TEST_SUPPORT
+                && hybrid::test_connection(scope.unit.pid)
                 && !scope.unit.bluetooth
+                && scope.unit != scope.unit.persistent()
+                && scope.slot == Some(identity.id)
                 && !scope.profile.is_empty(),
             "Unvalidated Advanced Shortcut Control LED interface"
         );
@@ -214,19 +233,24 @@ impl HybridLed {
             product.controls.contains(&control),
             "No registered live Gaming Mode LED"
         );
+        ensure!(
+            super::units::unique_usb(scope.unit.pid)? == scope.unit,
+            "Advanced Shortcut Control USB arrival disconnected"
+        );
         let mut link = super::units::Scope::Device(scope.unit).run(|| product.open_controls())?;
         // The original editor/worker slot is the authorization. Do not
         // adopt whichever bank happened to become active during startup.
-        onboard::guard(&mut link, scope.slot)?;
-        let slot = scope.slot;
-        let mut led = Self {
+        hybrid_identity(&mut link, &identity)?;
+        // The coordinator immediately samples this exact transport, with
+        // the scope rechecked on both sides. Do not duplicate that read.
+        Ok(Self {
+            slot: scope.slot,
             scope,
             link,
-            slot,
             control,
-        };
-        led.read()?;
-        Ok(led)
+            identity,
+            profile_check: std::time::Instant::now(),
+        })
     }
 
     pub fn check(&self, scope: &hybrid::session::Scope) -> Result<()> {
@@ -234,9 +258,8 @@ impl HybridLed {
             scope == &self.scope,
             "Advanced Shortcut Control LED scope changed"
         );
-        let found = super::units::Scope::Device(scope.unit).run(super::units::discover)?;
         ensure!(
-            found.usb.contains(&scope.unit.pid),
+            super::units::unique_usb(scope.unit.pid)? == scope.unit,
             "Advanced Shortcut Control USB arrival disconnected"
         );
         Ok(())
@@ -244,6 +267,10 @@ impl HybridLed {
 
     pub fn read(&mut self) -> Result<bool> {
         self.check(&self.scope)?;
+        if self.profile_check.elapsed() >= std::time::Duration::from_secs(1) {
+            hybrid_identity(&mut self.link, &self.identity)?;
+            self.profile_check = std::time::Instant::now();
+        }
         onboard::guard(&mut self.link, self.slot)?;
         let Value::Toggle(on) = self.control.read(&mut self.link)? else {
             bail!("Unexpected Advanced Shortcut Control LED state");
@@ -251,21 +278,6 @@ impl HybridLed {
         onboard::guard(&mut self.link, self.slot)?;
         self.check(&self.scope)?;
         Ok(on)
-    }
-
-    pub fn write(&mut self, target: bool) -> Result<()> {
-        let old = self.read()?;
-        if old != target {
-            self.check(&self.scope)?;
-            onboard::guard(&mut self.link, self.slot)?;
-            self.control
-                .change(&mut self.link, Value::Toggle(old), Value::Toggle(target))?;
-        }
-        ensure!(
-            self.read()? == target,
-            "Advanced Shortcut Control LED readback mismatch"
-        );
-        Ok(())
     }
 }
 
@@ -276,7 +288,7 @@ mod tests {
     fn inspecting_memory_rechecks_only_the_existing_rule() -> Result<()> {
         let pid = 515;
         let c = control(&crate::catalog::PRODUCTS[&pid]).unwrap();
-        let mut s = Session(Some((crate::catalog::tests::fake(pid), vec![])), None, None);
+        let mut s = Session::from_controls(crate::catalog::tests::fake(pid), vec![], None);
         let old = Value::Toggle(false);
         let change = Change {
             pid,

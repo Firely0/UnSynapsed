@@ -100,7 +100,10 @@ impl App {
     }
 
     pub(in crate::ui) fn show_tray_prompt(&self) {
-        if (self.confirmation.is_some() || self.desk.message.is_some() || self.assignment_pending())
+        if (self.navigation_blocked()
+            || self.confirmation.is_some()
+            || self.desk.message.is_some()
+            || self.assignment_pending())
             && let Some(tray) = &self.tray
         {
             tray.show();

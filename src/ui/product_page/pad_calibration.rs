@@ -18,6 +18,18 @@ pub(super) struct Editor {
     message: String,
 }
 impl Editor {
+    pub(super) fn stop(&mut self) {
+        // Begin, Read and Next collect samples only. Discard the listener,
+        // measurements and unsubmitted clicks, including a queued Finish.
+        // A Save already sent to the worker still reports its result.
+        let waiting = self.waiting.filter(|a| matches!(a, Action::Save(_)));
+        *self = Self {
+            arrival: waiting.and(self.arrival),
+            waiting,
+            ..Self::default()
+        };
+    }
+
     fn bumper_released(&mut self) -> bool {
         match self.bumper.as_ref().map(bumper::Listener::poll) {
             Some(bumper::Event::Released) => true,
@@ -74,7 +86,15 @@ impl App {
     fn controller_page_live(&self, ctx: &Context) -> bool {
         self.page == Screen::Product
             && !self.product.preview
+            && !self.closing
+            && !self.exit_after_io
             && !self.stopped
+            && !self.product.memory.open
+            && !self.product.manage
+            && self.confirmation.is_none()
+            && !self.import_modal()
+            && !self.updates.modal()
+            && self.onboard.is_none()
             && ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
             && self.hardware.selected == self.product.pid
             && self.product.pid.is_some_and(|id| {
@@ -86,7 +106,7 @@ impl App {
     }
     pub(in crate::ui) fn guard_controller(&mut self, ctx: &Context) {
         if !self.controller_page_live(ctx) {
-            self.product.calibration = Editor::default();
+            self.product.calibration.stop();
         } else {
             let arrival = self.product.pid.and_then(|pid| self.controller_unit(pid));
             self.product.calibration.retain_arrival(arrival);
@@ -102,6 +122,27 @@ impl App {
         let Some(action) = e.waiting.take() else {
             return;
         };
+        if let Action::Save(token) = action
+            && e.state.is_none()
+        {
+            // The wizard closed while the worker was verifying a write.
+            // Show the outcome only for the original controller.
+            if self.hardware.selected == Some(pid) {
+                match result {
+                    Ok(State {
+                        token: id,
+                        saved: true,
+                        part: Some(part),
+                        ..
+                    }) if id == token => {
+                        self.hardware.message = format!("{} calibration verified.", part.name());
+                    }
+                    Err(message) => self.hardware.message = message,
+                    _ => {}
+                }
+            }
+            return;
+        }
         match result {
             Ok(s) => {
                 if let Some(part) = s.part {
@@ -111,16 +152,6 @@ impl App {
                     } else if matches!(action, Action::Next(_)) && s.step < 4 {
                         // Discard a second press from the previous step.
                         e.bumper_released();
-                    } else if !part.trigger()
-                        && s.step < 4
-                        && e.bumper.is_none()
-                        && !e.bumper_error
-                        && let Some(unit) = arrival
-                    {
-                        match bumper::Listener::start(unit) {
-                            Ok(listener) => e.bumper = listener,
-                            Err(_) => e.bumper_error = true,
-                        }
                     } else if s.step >= 4 {
                         e.bumper = None
                     }
@@ -176,7 +207,7 @@ impl App {
                         && e.message.is_empty()
                         && e.queued.is_none()
                         && active.is_none()
-                        && !matches!(e.waiting, Some(Action::Begin(_)));
+                        && !matches!(e.waiting, Some(Action::Begin(_) | Action::Save(_)));
                     for parts in [Part::TRIGGERS, Part::STICKS] {
                         if !spec.triggers() && parts[0].trigger() {
                             continue;
@@ -203,7 +234,8 @@ impl App {
                 });
             });
         });
-        if let Some(s) = active
+        if connected
+            && let Some(s) = active
             && let Some(part) = s.part
         {
             reset = e.wizard(ui.ctx(), s, part);
@@ -245,6 +277,20 @@ impl App {
 }
 impl Editor {
     fn wizard(&mut self, ctx: &Context, s: State, part: Part) -> bool {
+        // A late Begin can arrive while another workspace is visible.
+        // Open the input collection only from the visible stick wizard.
+        if !s.saved
+            && !part.trigger()
+            && s.step < 4
+            && self.bumper.is_none()
+            && !self.bumper_error
+            && let Some(unit) = self.arrival
+        {
+            match bumper::Listener::start(unit) {
+                Ok(listener) => self.bumper = listener,
+                Err(_) => self.bumper_error = true,
+            }
+        }
         let mut close = false;
         let lb = self.bumper_released();
         let saving = matches!(self.waiting, Some(Action::Save(_)));
@@ -386,6 +432,124 @@ mod tests {
             saved: false,
             pressure: 0.,
             progress: 0.,
+        }
+    }
+
+    #[test]
+    fn hiding_or_switching_drops_the_listener_and_unsent_clicks() {
+        use crate::ui::units::Destination;
+        let ctx = Context::default();
+        let pid = 0xa75;
+        for switch in [false, true] {
+            let mut app = App::workspace(&ctx);
+            let unit = Unit::new(pid, b"pad", 1);
+            app.product.pid = Some(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            let (listener, reading) = bumper::Listener::simulated();
+            app.product.calibration = Editor {
+                arrival: Some(unit),
+                state: Some(sample(Part::Left, 2)),
+                queued: Some(Action::Next(42)),
+                bumper: Some(listener),
+                ..Default::default()
+            };
+            assert!(reading());
+            if switch {
+                let other = Unit::new(pid, b"other", 2);
+                app.change_device(Destination::Device(other, pid));
+            } else {
+                app.tray = Some(crate::tray::Tray::mock(&ctx, true, false));
+                let out = ctx.run_logic(&RawInput::default(), |ctx| app.close_window(ctx));
+                assert!(
+                    out.viewport_commands[&ViewportId::ROOT]
+                        .contains(&ViewportCommand::Visible(false))
+                );
+            }
+            assert!(!reading());
+            let e = &mut app.product.calibration;
+            assert!(e.state.is_none() && e.waiting.is_none() && e.queued.is_none());
+        }
+    }
+
+    #[test]
+    fn tray_exit_discards_unsent_finish_and_ignores_a_late_sample() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0xa75;
+        let unit = Unit::new(pid, b"pad", 1);
+        app.product.pid = Some(pid);
+        app.page = Screen::Product;
+        app.product.section = PRODUCTS[&pid]
+            .tabs()
+            .iter()
+            .position(|t| *t == "Calibration")
+            .unwrap();
+        app.hardware.selected = Some(pid);
+        app.hardware.connected.push(pid);
+        app.hardware.arrivals.insert(pid, unit);
+        app.product.calibration = Editor {
+            arrival: Some(unit),
+            state: Some(sample(Part::Left, 4)),
+            queued: Some(Action::Save(42)),
+            waiting: Some(Action::Read(42)),
+            ..Default::default()
+        };
+        // Simulate an outstanding request without reading a controller.
+        app.pending = Some(app.worker.submit(Job::StopPairing).unwrap());
+        app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+        let input = RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        crate::ui::offscreen_frame(&ctx, input.clone(), |ui| {
+            assert!(app.controller_page_live(ui.ctx()));
+        });
+        let _ = ctx.run_logic(&input, |ctx| app.poll_tray(ctx));
+        assert!(app.exit_after_io && !app.closing);
+        assert!(!app.controller_page_live(&ctx));
+        app.pad_result(pid, Ok(sample(Part::Left, 4)));
+        let e = &app.product.calibration;
+        assert!(e.state.is_none() && e.waiting.is_none() && e.queued.is_none());
+        app.exit_after_io = false;
+        app.closing = true;
+        assert!(!app.controller_page_live(&ctx));
+    }
+
+    #[test]
+    fn a_hidden_save_still_reports_verification_without_reopening_the_wizard() {
+        let pid = 0xa75;
+        for success in [false, true] {
+            let mut app = App::workspace(&Context::default());
+            let unit = Unit::new(pid, b"pad", 1);
+            app.product.pid = Some(pid);
+            app.hardware.selected = Some(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            let state = sample(Part::Left, 4);
+            app.product.calibration = Editor {
+                arrival: Some(unit),
+                state: Some(state),
+                waiting: Some(Action::Save(state.token)),
+                ..Default::default()
+            };
+            app.product.stop_previews();
+            app.product.stop_previews();
+            let result = if success {
+                Ok(State {
+                    saved: true,
+                    ..state
+                })
+            } else {
+                Err("Unconfirmed".into())
+            };
+            app.pad_result(pid, result);
+            let expected = if success {
+                "Left Thumbstick calibration verified."
+            } else {
+                "Unconfirmed"
+            };
+            assert_eq!(app.hardware.message, expected);
+            let e = &app.product.calibration;
+            assert!(e.state.is_none() && e.waiting.is_none() && e.bumper.is_none());
         }
     }
 

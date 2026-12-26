@@ -194,7 +194,7 @@ mod tests {
             .into_iter()
             .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
             .collect();
-        Session(Some((l, allowed)), None, None)
+        Session::from_controls(l, allowed, None)
     }
 
     fn edits(session: &Session) -> Vec<Change> {

@@ -1,18 +1,24 @@
 {
   "schema_version": 1,
-  "version": "0.0.0",
-  "published_at": null,
-  "contributors": [],
+  "version": "0.4.0",
+  "published_at": "2026-12-26",
   "sections": [
     {
-      "id": "polling",
-      "title": "Polling Rate",
+      "id": "mice-and-docks",
+      "title": "Mice, receivers and docks",
       "icon": "polling",
       "changes": [
         {
-          "text": "Replace with a verified change.",
-          "type": "improvement",
-          "targets": {"capabilities": ["polling-rate"]}
+          "text": "Mouse Dock V2 Pro can show Connected with another mouse paired or no mouse awake.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "Mouse Dock V2 Pro"
+            ],
+            "pids": [
+              "00F1"
+            ]
+          }
         }
       ]
     }

@@ -571,7 +571,7 @@ fn mouse_control_identity_does_not_depend_on_device_mode() {
             pid,
             io: Box::new(NoMode(link.io)),
         };
-        let mut session = crate::catalog::Session(Some((link, vec![])), None, Some(1));
+        let mut session = crate::catalog::Session::from_controls(link, vec![], Some(1));
         assert!(session.observed_key().is_none());
         assert_eq!(
             session.observed_control_key(),
@@ -592,7 +592,7 @@ fn keyboard_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Result<
         let inv = inspect(&mut link)?;
         assert_eq!(inv.active, 1);
         assert!(inv.driver);
-        let mut session = crate::catalog::Session(Some((link, vec![])), None, Some(1));
+        let mut session = crate::catalog::Session::from_controls(link, vec![], Some(1));
         assert_eq!(session.observed_key().unwrap().id, 1);
         assert!(state.borrow().writes.is_empty());
         let (mut link, _) = session.0.take().unwrap();
@@ -973,12 +973,9 @@ fn stored_controller_links_follow_usb_aliases_and_reject_replacement_peers() -> 
 #[test]
 fn profile_change_invalidates_previous_live_authorization_without_a_write() {
     let (link, state) = device(0xa7);
-    let mut session = crate::catalog::Session(
-        Some((
-            link,
-            vec![(crate::catalog::Control::FreeSpin, Value::Toggle(false))],
-        )),
-        None,
+    let mut session = crate::catalog::Session::from_controls(
+        link,
+        vec![(crate::catalog::Control::FreeSpin, Value::Toggle(false))],
         Some(1),
     );
     assert_eq!(session.physical_switch(), None);
@@ -1198,11 +1195,8 @@ mod single_button {
                 .iter()
                 .find(|k| matches!(k, Control::Dpi { .. }))
                 .unwrap();
-            let mut session = Session(
-                Some((link, vec![(dpi, Value::Dpi(800, 800))])),
-                None,
-                Some(slot),
-            );
+            let mut session =
+                Session::from_controls(link, vec![(dpi, Value::Dpi(800, 800))], Some(slot));
             let mut next = Binding::new(ActionKind::Mouse);
             next.value = 104;
             let target = buttons::Target { pid, id: 9, shift };
@@ -1401,7 +1395,7 @@ fn catalog_button_approval_pins_the_source_actions_and_original_button() -> Resu
         .find(|k| matches!(k, Control::Dpi { .. }))
         .copied()
         .unwrap();
-    let mut session = Session(Some((l, vec![(dpi, Value::Dpi(800, 800))])), None, Some(1));
+    let mut session = Session::from_controls(l, vec![(dpi, Value::Dpi(800, 800))], Some(1));
     let target = buttons::Target {
         pid,
         id: 64,

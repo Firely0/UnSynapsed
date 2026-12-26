@@ -300,6 +300,7 @@
             ]
           },
           "polling_hz": {
+            "description": "Last verified live polling rate in hertz. Null when only a stored profile setting or draft is available.",
             "type": [
               "integer",
               "null"
@@ -387,7 +388,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Milliseconds since the published inventory last changed, or null before the first publication. Individual device readings may be older."
+            "description": "Milliseconds since the inventory last changed. Null whenever the snapshot is pending, including after a failed scan. Individual device readings may be older."
           }
         },
         "required": [

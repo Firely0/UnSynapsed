@@ -6,8 +6,8 @@ use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use std::{
     cell::RefCell,
@@ -72,10 +72,19 @@ unsafe extern "C-unwind" fn filter(
     let keys = state.keys;
     let flags = CGEvent::flags(Some(current));
     if keys.meta {
+        let command = flags.contains(CGEventFlags::MaskCommand);
         if matches!(vk, 0x36 | 0x37) {
-            return null_mut();
+            let down = match kind {
+                CGEventType::KeyDown => Some(true),
+                CGEventType::KeyUp => Some(false),
+                _ => None,
+            };
+            let bit = if vk == 0x37 { 1 } else { 2 };
+            if state.held.command(bit, down, command) {
+                return null_mut();
+            }
         }
-        if flags.contains(CGEventFlags::MaskCommand) {
+        if command && !state.held.forwarded_command() {
             CGEvent::set_flags(Some(current), flags & !CGEventFlags::MaskCommand);
         }
     }
@@ -136,6 +145,9 @@ impl Guard {
         };
         let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)
             .context("Could not connect to the keyboard event service.")?;
+        state.borrow_mut().held = Held::mac_pressed(keys, |code| {
+            CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, code)
+        });
         // SAFETY: CoreFoundation provides this constant for the process.
         run.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
         CGEvent::tap_enable(&port, true);

@@ -37,7 +37,7 @@ pub(super) fn socket() -> Result<String> {
 fn pactl(args: &[&str]) -> Result<Vec<u8>> {
     let socket = socket()?;
     run_mixer(
-        Command::new("/usr/bin/pactl")
+        unsynapsed_base::launcher::child_command("/usr/bin/pactl")
             .arg(format!("--server=unix:{socket}"))
             .arg("--format=json")
             .args(args),

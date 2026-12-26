@@ -193,7 +193,7 @@ impl GameLights {
         let Some(claim) = self.0.as_ref().filter(|c| c.unit.pid == pid) else {
             return;
         };
-        let Editor(None, Some(SpecialSession::Nxp(session)), None) = editor else {
+        let Editor(None, Some(SpecialSession::Nxp(session)), None, None) = editor else {
             return;
         };
         let Some(h) = session.headset.as_mut() else {

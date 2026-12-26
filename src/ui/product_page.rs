@@ -36,7 +36,7 @@ pub(super) fn input_location(p: &Product, b: &Input) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingPick {
     Ordinary,
-    LocalMouse(assignment::LocalMouse),
+    Mouse(assignment::LocalMouse),
     SoftwareClutch,
     KeepClutch,
     SoftwareFly,
@@ -328,7 +328,7 @@ impl Page {
     fn next_read(&mut self, target: buttons::Target, inspected: bool, unread: bool) -> Option<Job> {
         match std::mem::take(&mut self.button_read) {
             ButtonRead::Controls | ButtonRead::Assignment if inspected => {
-                Some(Job::Button(target, None))
+                Some(Job::Button(target, None, None))
             }
             ButtonRead::Controls if unread => {
                 self.button_read = ButtonRead::Assignment;
@@ -423,6 +423,7 @@ impl Page {
     }
     pub(super) fn stop_previews(&mut self) {
         self.input_test = Default::default();
+        self.calibration.stop();
         #[cfg(any(windows, target_os = "linux"))]
         {
             self.video = Default::default();
@@ -2479,6 +2480,13 @@ impl App {
     ) -> bool {
         Self::software_fly_model(p) && Self::held_sensitivity_input(p, input, route, kinds)
     }
+    // Desktop shortcuts can move between platforms. Validate a saved
+    // mouse trigger without requiring this platform to support capture.
+    pub(super) fn wheel_button_input(p: &Product, input: &Input, shift: bool) -> bool {
+        let route = inputs::route(p, input);
+        let kinds = Self::assignment_kinds(p, input, route);
+        input.layer_editable(p, shift) && Self::held_sensitivity_input(p, input, route, &kinds)
+    }
     pub(super) fn software_fly_card_available(p: &Product) -> bool {
         Self::software_fly_model(p)
             && p.layout().buttons.iter().any(|input| {
@@ -2589,7 +2597,8 @@ impl App {
         kinds: &[ActionKind],
     ) {
         let clutch = Self::software_clutch_available(p, input, route, kinds);
-        let fly = Self::software_fly_available(p, input, route, kinds);
+        let fly = Self::software_fly_available(p, input, route, kinds)
+            && buttons::physical(p, &input.input, &input.view).is_some();
         let software = SoftwareSensitivity {
             clutch,
             current_clutch: clutch
@@ -2615,7 +2624,7 @@ impl App {
                 BindingPick::SoftwareClutch => self.pick_software_clutch(p),
                 BindingPick::KeepClutch | BindingPick::KeepFly => {}
                 BindingPick::SoftwareFly => self.pick_software_fly(p),
-                BindingPick::LocalMouse(request) => {
+                BindingPick::Mouse(request) => {
                     if let Some(binding) = self.propose(request.action(p.model)) {
                         self.product.draft = Assignment {
                             binding,
@@ -2660,7 +2669,7 @@ impl App {
             BindingPick::SoftwareClutch => self.pick_software_clutch(p),
             BindingPick::KeepClutch | BindingPick::KeepFly => {}
             BindingPick::SoftwareFly => self.pick_software_fly(p),
-            BindingPick::LocalMouse(request) => {
+            BindingPick::Mouse(request) => {
                 if let Some(binding) = self.propose(request.action(p.model)) {
                     self.product.draft = Assignment {
                         binding,
@@ -2907,7 +2916,7 @@ impl App {
                     .suffix(format!(" / {}", tr("sec"))),
             );
         }
-        request.map_or(BindingPick::Ordinary, BindingPick::LocalMouse)
+        request.map_or(BindingPick::Ordinary, BindingPick::Mouse)
     }
 
     fn edit_input(&mut self, ctx: &Context, p: &Product, input: &Input) {
@@ -3241,6 +3250,7 @@ impl App {
                                 binding: draft.binding.clone(),
                                 sequence: playback.as_ref().ok().and_then(|s| s.as_deref().cloned()),
                             }),
+                            None,
                         ));
                     }
                 }
@@ -3284,7 +3294,7 @@ impl App {
                     }
                 } else if primary(ui, tr("Read button"), ready && !busy) {
                     app.product.button_read = ButtonRead::Idle;
-                    read = Some(Job::Button(t, None));
+                    read = Some(Job::Button(t, None, None));
                 }
                 if !app.hardware.message.is_empty() {
                     caption(ui, notice(&app.hardware.message));
@@ -3377,7 +3387,7 @@ impl App {
             }
             let stored = set.then(|| draft.binding.clone());
             let revision = match &write {
-                Some(Job::Button(t, Some(_))) => self.active_revision(p, &next, Some(*t)),
+                Some(Job::Button(t, Some(_), ..)) => self.active_revision(p, &next, Some(*t)),
                 _ => None,
             };
             let scroll = p.family == "Mouse"
@@ -3397,7 +3407,7 @@ impl App {
                     self.resume.revision = revision;
                 } else if let Some(job) = write {
                     self.product.live = None;
-                    let pending = if let Job::Button(t, Some(edit)) = &job
+                    let pending = if let Job::Button(t, Some(edit), ..) = &job
                         && edit.binding.kind == ActionKind::Perfect180
                     {
                         self.library
@@ -3408,7 +3418,7 @@ impl App {
                         None
                     };
                     let idle = self.pending.is_none();
-                    self.send(job);
+                    self.send_catalog_button(job);
                     if idle && self.pending.is_some() {
                         self.pending_turn = pending;
                         self.resume.revision = revision;
@@ -3423,7 +3433,7 @@ impl App {
             }
         } else if let Some(job) = read {
             self.product.live = None;
-            self.send(job);
+            self.send_catalog_button(job);
         }
         if cancel
             || (close && !self.defer_assignment(assignment::Leave::Close))
@@ -4496,7 +4506,7 @@ mod tests {
             Some(Job::Inspect(0xa7))
         ));
         assert!(
-            matches!(page.next_read(target, true, false), Some(Job::Button(t, None)) if t == target)
+            matches!(page.next_read(target, true, false), Some(Job::Button(t, None, None)) if t == target)
         );
         page.received(target, Err("No reply".into()), false);
         assert!(page.next_read(target, true, false).is_none());

@@ -104,12 +104,21 @@ fn raptor_title(index: usize) -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn raptor_indices(
+    browser: &hardware::Browser,
+    pid: u16,
+) -> Option<std::ops::Range<usize>> {
+    (pid == crate::catalog::display::FAST && browser.separate_raptors())
+        .then_some(0..browser.raptors.usb.len())
+}
+
 fn device_tiles(browser: &hardware::Browser) -> Vec<Tile> {
     let mut tiles = Vec::new();
     for pid in device_pids(browser) {
         #[cfg(target_os = "linux")]
-        if pid == crate::catalog::display::FAST && browser.separate_raptors() {
-            tiles.extend((0..browser.raptors.usb.len()).map(Tile::Raptor));
+        if let Some(indices) = raptor_indices(browser, pid) {
+            tiles.extend(indices.map(Tile::Raptor));
             continue;
         }
         tiles.push(Tile::Product(pid, None));
@@ -451,7 +460,7 @@ impl App {
         let count = usize::from(self.surround.is_some())
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
-            + usize::from(self.game_keys.blocks.is_some());
+            + usize::from(self.keyboard_block_status().is_some());
         #[cfg(target_os = "linux")]
         let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title_rect.left() - start.x > 115. * count as f32;
@@ -517,19 +526,10 @@ impl App {
             }
             start.x += if wide { 115. } else { 36. };
         }
-        if let Some(block) = &self.game_keys.blocks {
-            let label = if block.active() {
-                tr("Key blocking")
-            } else {
-                tr("Waiting")
-            };
-            let hint = trf!(
-                "Stop blocking shortcuts on all keyboards · {0}",
-                game_keys::labels::blocked(block.keys)
-            );
-            if stop_session(ui, start, wide, label, &hint) {
-                self.game_keys.blocks = None;
-            }
+        if let Some((label, hint)) = self.keyboard_block_status()
+            && stop_session(ui, start, wide, label, &hint)
+        {
+            self.stop_keyboard_blocks();
         }
         for (i, s) in ["grid", "gear", "home"].into_iter().enumerate() {
             let c = o + vec2(w - 108. + i as f32 * 44., 60.);

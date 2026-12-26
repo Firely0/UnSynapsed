@@ -88,6 +88,12 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
                 if pairing_card(p, "Customize") {
                     words.push(PAIRING);
                 }
+                if crate::game_keys::software_snap_tap(p) {
+                    words.push(crate::game_keys::PANEL);
+                }
+                if crate::catalog::gaming::software(p) {
+                    words.push(crate::catalog::gaming::TITLE);
+                }
                 (p.pid, words.join("\n").to_lowercase())
             })
             .collect()
@@ -266,18 +272,18 @@ impl App {
                 "Configure lighting rules for display power and inactivity.",
             )),
             ("Lighting", "Smart Dimming")
-                if crate::catalog::smart_dimming::official_native(p.pid) =>
+                if g.hardware.is_some()
+                    && crate::catalog::smart_dimming::official_native(p.pid) =>
             {
                 Some(tr(
                     "Native firmware dimming during wireless mouse movement.",
                 ))
             }
             ("Lighting", "Smart Dimming")
-                if crate::catalog::smart_dimming::unofficial_native(p.pid) =>
+                if g.hardware.is_some()
+                    && crate::catalog::smart_dimming::unofficial_native(p.pid) =>
             {
-                Some(tr(
-                    "Native firmware dimming observed over Mouse Dock Pro. USB configuration verified; physical dimming not observed over USB.",
-                ))
+                Some(tr(EXPERIMENTAL_NATIVE_DIMMING))
             }
             ("Lighting", "Smart Dimming")
                 if crate::catalog::scenes::adaptive::unofficial_dimming(p.pid) =>
@@ -286,9 +292,7 @@ impl App {
                     "Reduce lighting during wireless mouse movement. Not officially supported by Razer on this device. UnSynapsed provides software-based dimming while running.",
                 ))
             }
-            ("Lighting", "Smart Dimming") => Some(tr(
-                "Software-based dimming uses pointer movement while UnSynapsed is running. Native support is not verified on this catalog route.",
-            )),
+            ("Lighting", "Smart Dimming") => Some(tr(POINTER_DIMMING)),
             ("OLED", "Home Screen Display") => {
                 Some(tr("Choose the home screen shown after inactivity."))
             }
@@ -357,20 +361,14 @@ impl App {
         // Keep these tooltips separate from the existing profile menu.
         let corner_tip = match g.name {
             name if name.eq_ignore_ascii_case("Gaming Mode") => {
-                let mut tip = tr("Prevent accidental shortcuts. Automatic mode activates for linked games or fullscreen applications; fullscreen detection can include non-game apps.").to_owned();
+                let mut tip = tr(AUTO_GAMING_MODE).to_owned();
                 if cfg!(windows) && crate::catalog::gaming::hybrid::test_connection(p.pid) {
                     tip.push('\n');
                     tip.push_str(tr("Alt+Tab and Alt+F4 pass through unless selected for blocking. Uses the native Gaming Mode indicator; optional blocking affects all keyboards."));
                 }
                 Some(tip)
             }
-            "Snap Tap" => Some(format!(
-                "{}\n{}",
-                tr(
-                    "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap."
-                ),
-                tr("Requires local playback and active Gaming Mode."),
-            )),
+            "Snap Tap" => Some(tr("Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap.").to_owned()),
             _ => None,
         };
         if g.name == "On-the-fly Sensitivity" {
@@ -380,9 +378,8 @@ impl App {
                 tr("Live adjustment only"),
                 tr(crate::ui::shortcuts::sensitivity::WHEEL_SCOPE),
                 trf!(
-                    "Select a mouse button in {0}, choose {2} under {1}, and save the assignment.",
+                    "Select a mouse button in {0}, choose {1} from the action list, and save the assignment.",
                     tr("Customize"),
-                    tr("Mouse Function"),
                     tr("On-the-fly Sensitivity")
                 ),
             );
@@ -602,6 +599,25 @@ mod tests {
             assert!(!lighting.iter().any(|g| g.name == MATCHER));
         }
         assert!(count > 0);
+    }
+
+    #[test]
+    fn snap_tap_and_gaming_mode_are_searchable_without_a_layout() {
+        // Legacy keypads may gain button layouts independently of search.
+        let keypad = &PRODUCTS[&0x0113];
+        assert!(matches_extra(keypad, "snap tap"));
+        assert!(matches_extra(keypad, "gaming mode"));
+        for p in PRODUCTS.values() {
+            assert_eq!(
+                p.matches_setting("snap tap") || matches_extra(p, "snap tap"),
+                crate::game_keys::software_keyboard(p),
+                "{:04X}",
+                p.pid
+            );
+            if crate::catalog::gaming::software(p) {
+                assert!(matches_extra(p, "gaming mode"), "{:04X}", p.pid);
+            }
+        }
     }
 
     #[test]

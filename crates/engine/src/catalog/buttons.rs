@@ -51,6 +51,38 @@ pub struct Edit {
     pub overlay: Option<String>,
 }
 
+/// Only a button read or edit that can arm a held wheel gesture needs
+/// this proof. Keep ordinary button inspection usable without it.
+pub struct WheelReview {
+    pub key: Option<crate::model::Slot>,
+    pub power_generation: u64,
+}
+
+pub const WHEEL_REPLACES_TURN: &str =
+    "Remove Perfect 180 from this button before assigning a wheel shortcut.";
+
+impl WheelReview {
+    fn check(&self, link: &mut Link, slot: Option<u8>) -> Result<()> {
+        let sensor =
+            super::sensitivity::Sensor::new(link.pid).context("No compatible mouse route")?;
+        let matches = match &self.key {
+            Some(key) => {
+                sensor.banked()
+                    && key.identifies_bank()
+                    && Some(key.id) == slot
+                    && super::onboard::polling_key(link, key.id)? == *key
+            }
+            None => !sensor.banked() && slot.is_none(),
+        };
+        ensure!(matches, "The active profile changed. Try again.");
+        ensure!(
+            link.io.paired_receiver().is_none_or(|(_, shared)| !shared),
+            "This receiver can’t identify the wheel. Use the DPI slider or DPI up and down."
+        );
+        Ok(())
+    }
+}
+
 fn mouse_dpi(p: &Product) -> Option<Control> {
     if p.family != "Mouse" || p.dedicated() {
         return None;
@@ -176,6 +208,15 @@ impl Target {
     }
 
     fn put(self, link: &mut Link, before: LiveReading, value: [u8; 7]) -> Result<[u8; 7]> {
+        self.put_checked(link, before, value, |_| Ok(()))
+    }
+    fn put_checked(
+        self,
+        link: &mut Link,
+        before: LiveReading,
+        value: [u8; 7],
+        check: impl FnOnce(&mut Link) -> Result<()>,
+    ) -> Result<[u8; 7]> {
         ensure!(
             link.pid == self.pid && self.id != 1,
             "Wrong mouse or protected input"
@@ -194,6 +235,7 @@ impl Target {
         args[3..].copy_from_slice(&value);
         // A single assignment is ten bytes. Only the button inventory is
         // eighty. Never reissue an uncertain SET.
+        check(link)?;
         link.set(2, 12, 10, &args)
             .context("Assignment unconfirmed. Read the button before retrying")?;
         let actual = self
@@ -306,6 +348,29 @@ impl Session {
     }
 
     pub fn button(&mut self, target: Target, change: Option<Edit>) -> Result<[u8; 7]> {
+        self.checked_button(target, change, None)
+    }
+    pub fn checked_button(
+        &mut self,
+        target: Target,
+        change: Option<Edit>,
+        wheel: Option<&WheelReview>,
+    ) -> Result<[u8; 7]> {
+        if wheel.is_some()
+            && let Some(edit) = &change
+        {
+            // Replacing Perfect 180 writes slot 1. A wheel shortcut only
+            // authorizes a live F-key and can never upload a macro.
+            ensure!(edit.old[0] != 22, WHEEL_REPLACES_TURN);
+            ensure!(
+                edit.binding.kind == ActionKind::Shortcut
+                    && edit.binding.mods == 0
+                    && (104..=115).contains(&edit.binding.value)
+                    && edit.upload.is_none()
+                    && edit.sequence.is_none(),
+                "The sensitivity gesture ended."
+            );
+        }
         let p = PRODUCTS.get(&target.pid).context("Unknown mouse")?;
         let dpi = mouse_dpi(p).context("No compatible mouse route")?;
         let (link, allowed) = self.0.as_mut().context("Read controls first")?;
@@ -330,6 +395,10 @@ impl Session {
             "No matching switch on this layout"
         );
         target.check_inventory(link)?;
+        // Selector zero follows the active profile. A matching F-key on a
+        // different bank must never authorize the expected mouse button.
+        let check = |link: &mut Link| wheel.map_or(Ok(()), |review| review.check(link, self.2));
+        check(link)?;
         let Some(Edit {
             old,
             mut binding,
@@ -338,7 +407,14 @@ impl Session {
             ..
         }) = change
         else {
-            return target.inspect(link);
+            if wheel.is_none() {
+                return target.inspect(link);
+            }
+            // Display-only reads can accept a single echoed layer. A
+            // shortcut needs the same evidence as a live assignment.
+            let action = target.read(link)?;
+            check(link)?;
+            return Ok(action);
         };
         ensure!(
             upload.is_none() && binding.kind != ActionKind::SavedSetting,
@@ -377,12 +453,15 @@ impl Session {
             super::onboard::guard(link, self.2)?;
             return target.turn_write(link, old, next);
         }
-        if key_action(old) == key_action(next) {
-            return Ok(old);
-        }
-        // A physical profile switch can happen during a slow macro lookup.
-        super::onboard::guard(link, self.2)?;
-        target.put(link, before, next)
+        let confirmed = if key_action(old) == key_action(next) {
+            old
+        } else {
+            // A physical profile switch can happen during a slow macro lookup.
+            super::onboard::guard(link, self.2)?;
+            target.put_checked(link, before, next, check)?
+        };
+        check(link)?;
+        Ok(confirmed)
     }
 }
 
@@ -403,6 +482,12 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Response {
         Normal,
+        Wheel {
+            slot: u8,
+            identity: u8,
+            after_read: u8,
+            after_write: u8,
+        },
         BadLayer,
         DelayedLayer,
         FixedLayer,
@@ -433,6 +518,30 @@ mod tests {
             }
             let bytes = match (cmd[6], cmd[7]) {
                 (0, 0x84) => vec![0, 0],
+                (5, 0x84) if let Response::Wheel { slot, .. } = self.mode => vec![slot],
+                (5, 0x88)
+                    if let Response::Wheel {
+                        slot,
+                        identity,
+                        after_read,
+                        after_write,
+                    } = self.mode =>
+                {
+                    assert_eq!(cmd[8], slot);
+                    let mut data = cmd[8..8 + usize::from(cmd[5])].to_vec();
+                    if cmd[10] == 0 {
+                        let id = if self.writes.get() != 0 {
+                            after_write
+                        } else if self.reads != 0 {
+                            after_read
+                        } else {
+                            identity
+                        };
+                        data[5..21].fill(id);
+                        data[21] = b'A';
+                    }
+                    data
+                }
                 (5, 0x84) => vec![1],
                 (2, 0x84) => match self.mode {
                     Response::Truncated => vec![3, 1, 64],
@@ -443,7 +552,7 @@ mod tests {
                     assert_eq!(cmd[5], 10);
                     if matches!(cmd[9], 1 | 65)
                         && self.target.id == 9
-                        && self.mode == Response::ClobberOther
+                        && matches!(self.mode, Response::ClobberOther | Response::IgnoredLayer)
                     {
                         // Other inventoried buttons also ignore the selector.
                         assert!(matches!(self.target.pid, 0xa7 | 0xa8));
@@ -535,7 +644,13 @@ mod tests {
         let mouse = Mouse {
             target,
             writes: writes.clone(),
-            action: ORIGINAL,
+            action: if matches!(mode, Response::Wheel { .. })
+                || mode == Response::IgnoredLayer && matches!(target.pid, 0xa7 | 0xa8)
+            {
+                [2, 2, 0, 104, 0, 0, 0]
+            } else {
+                ORIGINAL
+            },
             reply: [0; 90],
             reads: 0,
             mode,
@@ -546,11 +661,7 @@ mod tests {
         };
         let dpi = mouse_dpi(&PRODUCTS[&target.pid]).unwrap();
         (
-            Session(
-                Some((link, vec![(dpi, Value::Dpi(800, 800))])),
-                None,
-                Some(1),
-            ),
+            Session::from_controls(link, vec![(dpi, Value::Dpi(800, 800))], Some(1)),
             writes,
         )
     }
@@ -563,6 +674,131 @@ mod tests {
             profile: String::new(),
             overlay: None,
         }
+    }
+
+    #[test]
+    fn only_a_single_bank_mouse_can_verify_a_wheel_button_without_a_profile_key() -> Result<()> {
+        let review = WheelReview {
+            key: None,
+            power_generation: 0,
+        };
+        let (mut banked, _) = session(Response::Normal);
+        assert!(banked.checked_button(TARGET, None, Some(&review)).is_err());
+
+        let target = Target {
+            pid: 0xa5, // Viper V2 Pro, single bank with live button editing
+            id: 4,
+            shift: false,
+        };
+        let (mut editor, writes) = for_target(target, Response::Normal);
+        editor.2 = None;
+        let mut edit = key();
+        edit.binding.value = 104;
+        let next = edit.binding.encode()?;
+        assert_eq!(
+            editor.checked_button(target, Some(edit), Some(&review))?,
+            next
+        );
+        assert_eq!(editor.checked_button(target, None, Some(&review))?, next);
+        assert_eq!(writes.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_display_only_hypershift_echo_cannot_arm_a_wheel_shortcut() -> Result<()> {
+        let review = WheelReview {
+            key: Some(crate::model::Slot::named(1, "Default")),
+            power_generation: 0,
+        };
+        for pid in [0xa7, 0xa8] {
+            let target = Target {
+                pid,
+                id: 9,
+                shift: true,
+            };
+            let (mut editor, writes) = for_target(target, Response::IgnoredLayer);
+            assert_eq!(editor.button(target, None)?, [2, 2, 0, 104, 0, 0, 0]);
+            let err = editor
+                .checked_button(target, None, Some(&review))
+                .unwrap_err();
+            assert!(err.to_string().contains("Cannot distinguish"), "{err:#}");
+            assert_eq!(writes.get(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wheel_receipt_requires_the_same_live_bank_around_reads_and_writes() -> Result<()> {
+        let checked = |slot, identity, after_read, after_write| {
+            let (mut editor, writes) = session(Response::Wheel {
+                slot,
+                identity,
+                after_read,
+                after_write,
+            });
+            editor.2 = Some(2); // the last successful control read
+            (editor, writes)
+        };
+        let reviewed = |identity| WheelReview {
+            key: Some(crate::model::Slot {
+                id: 2,
+                label: "A".into(),
+                identity,
+            }),
+            power_generation: 0,
+        };
+        let expected = reviewed(Some([1; 16]));
+        let f13 = [2, 2, 0, 104, 0, 0, 0];
+        let edit = || {
+            Some(Edit {
+                old: f13,
+                binding: Binding {
+                    value: 105,
+                    ..Default::default()
+                },
+                ..key()
+            })
+        };
+        // The ordinary editor can show the F13 bytes from B. That same
+        // report cannot arm a shortcut on A even if the UI never saw B.
+        let (mut other, _) = checked(3, 1, 1, 1);
+        assert_eq!(other.button(TARGET, None)?, f13);
+        for (slot, before, after) in [(3, 1, 1), (2, 2, 2), (2, 1, 2)] {
+            for change in [None, edit()] {
+                let (mut editor, writes) = checked(slot, before, after, after);
+                assert!(
+                    editor
+                        .checked_button(TARGET, change, Some(&expected))
+                        .is_err()
+                );
+                assert_eq!(writes.get(), 0);
+            }
+        }
+        for blank in [None, Some([0; 16]), Some([255; 16])] {
+            let id = blank.unwrap_or_default()[0];
+            let (mut editor, writes) = checked(2, id, id, id);
+            assert!(
+                editor
+                    .checked_button(TARGET, edit(), Some(&reviewed(blank)))
+                    .is_err()
+            );
+            assert_eq!(writes.get(), 0);
+        }
+        let (mut editor, writes) = checked(2, 1, 1, 2);
+        assert!(
+            editor
+                .checked_button(TARGET, edit(), Some(&expected))
+                .is_err()
+        );
+        assert_eq!(writes.get(), 1, "never replay a SET after losing the bank");
+        let (mut editor, writes) = checked(2, 1, 1, 1);
+        assert_eq!(editor.checked_button(TARGET, None, Some(&expected))?, f13);
+        assert_eq!(
+            editor.checked_button(TARGET, edit(), Some(&expected))?[3],
+            105
+        );
+        assert_eq!(writes.get(), 1);
+        Ok(())
     }
 
     #[test]
@@ -628,7 +864,7 @@ mod tests {
                 }),
             };
             let dpi = mouse_dpi(&PRODUCTS[&MODEL]).unwrap();
-            let mut sess = Session(Some((link, vec![(dpi, Value::Dpi(800, 800))])), None, None);
+            let mut sess = Session::from_controls(link, vec![(dpi, Value::Dpi(800, 800))], None);
             let r = sess.boss(Change {
                 previous: vec![(4, None), (5, None)],
                 next: Action::Switch.shortcut().unwrap(),

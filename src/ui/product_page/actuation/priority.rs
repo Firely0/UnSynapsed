@@ -9,7 +9,23 @@ pub(super) struct Editor {
     tab: Option<Feature>,
     capture: pairs::Capture,
     drafts: BTreeMap<Feature, Rule>,
+    review: Option<Id>,
 }
+pub(super) struct GateChoice {
+    pub(super) scope: Id,
+    pub(super) enabled: bool,
+    pub(super) available: bool,
+    pub(super) locked: bool,
+}
+pub(super) fn review_scope(
+    power: Option<u64>,
+    arrival: Option<Unit>,
+    profile: &str,
+    read: u64,
+) -> Id {
+    Id::new(("native-tap", power, arrival, profile, read))
+}
+
 fn dropdown(ui: &mut Ui, id: &str, label: &str, n: &mut u8, choices: &BTreeMap<u8, &str>) {
     ComboBox::from_id_salt(id)
         .width(136.)
@@ -96,6 +112,41 @@ fn row_ui(
     }
 }
 impl Editor {
+    fn gaming_condition(
+        &mut self,
+        ui: &mut Ui,
+        gate: &mut GateChoice,
+        gated: bool,
+        can_change: bool,
+        read: bool,
+    ) {
+        // A stale press or a checked switch from an earlier read cannot
+        // approve a different profile or a newly read table.
+        let mut review = can_change && !gated && self.review == Some(gate.scope);
+        ui.push_id(gate.scope, |ui| {
+            ui.add_enabled_ui(can_change, |ui| {
+                let option = if gated { &mut gate.enabled } else { &mut review };
+                if pairs::gaming_only_option(ui, option) {
+                    self.capture.cancel();
+                }
+            });
+            if !gate.available && !gate.locked && !gated {
+                caption(ui, tr(if read {
+                    "Cannot verify the original keyboard profile."
+                } else {
+                    "Read switches on the original USB keyboard first."
+                }));
+            } else if review || gated {
+                caption(ui, tr("This writes Snap Tap to the onboard profile. Switching profiles, disconnecting or closing the app unexpectedly can leave it off."));
+                if review && primary(ui, tr("Start"), can_change) {
+                    gate.enabled = true;
+                    review = false;
+                }
+            }
+        });
+        self.review = review.then_some(gate.scope);
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -103,7 +154,7 @@ impl Editor {
         values: &Tuning,
         snapshot: Option<&SwitchState>,
         ready: bool,
-        gaming_only: &mut bool,
+        gate: &mut GateChoice,
     ) -> Option<Tuning> {
         let kinds = FEATURES
             .into_iter()
@@ -130,6 +181,7 @@ impl Editor {
             }
             if self.tab != Some(kind) {
                 self.capture.cancel();
+                self.review = None;
             }
             self.tab = Some(kind);
             if let Some(error) = snapshot.and_then(|s| s.unavailable.get(&kind)) {
@@ -160,26 +212,18 @@ impl Editor {
                 ui.spacing_mut().item_spacing.y = 4.;
                 pairs::card_header(
                     ui, kind.title(), &mut rule.enabled,
-                    ready && !gated && !*gaming_only,
+                    ready && !gated && !gate.locked,
                 );
-                caption(ui, if kind.single(p.pid) {
+                caption(ui, tr(if kind.single(p.pid) {
                     "Prioritize the most recently pressed key."
                 } else {
                     "Choose a priority for each key pair."
-                });
+                }));
                 ui.add_space(3.);
                 if table::priority::GamingGate::supported(p.pid) {
-                    let can_change = ready && snapshot.is_some()
-                        && (gated || original.enabled && rule.enabled);
-                    ui.add_enabled_ui(can_change, |ui| {
-                        if pairs::gaming_only_option(ui, gaming_only) {
-                            self.capture.cancel();
-                            // Switching the gate discards unsaved table edits,
-                            // just as the previous gate control did.
-                            rule = original.clone();
-                        }
-                    });
-                    caption(ui, "Session only · Restores the native table when stopped.");
+                    let can_change = ready && snapshot.is_some() && !gate.locked
+                        && (gated || gate.available && original.enabled && rule == original);
+                    self.gaming_condition(ui, gate, gated, can_change, snapshot.is_some());
                 }
             } else {
                 caption(ui, match kind {
@@ -191,7 +235,7 @@ impl Editor {
             }
             let mut cancelled = false;
             ui.push_id(kind, |ui| {
-                ui.add_enabled_ui(ready && !gated && !(kind == Feature::Tap && *gaming_only), |ui| {
+                ui.add_enabled_ui(ready && !gated && !(kind == Feature::Tap && (gate.enabled || gate.locked)), |ui| {
                     if kind == Feature::Tap {
                         ui.spacing_mut().item_spacing.y = 4.;
                     }
@@ -230,10 +274,99 @@ impl Editor {
             help(
                 ui,
                 rendered.response.rect.right_top() + vec2(-17., 17.),
-                "Choose how paired keys behave when both are held. Use each switch in one pair. Enable and save Snap Tap before activating the Gaming Mode condition.",
+                tr(if table::priority::GamingGate::supported(p.pid) {
+                    "Choose how paired keys behave when both are held. Use each switch in one pair. Enable and save Snap Tap before activating the Gaming Mode condition."
+                } else {
+                    "Choose how each pair behaves when both keys are held. Use each switch in one pair."
+                }),
             );
         }
         ui.add_space(12.);
         edit
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_snap_tap_warning_and_start_are_scoped_to_the_reviewed_read() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let original = Language::current();
+    for &language in Language::ALL {
+        language.activate();
+        configure_fonts(&ctx);
+        let mut gate = GateChoice {
+            scope: review_scope(Some(1), None, "Default", 1),
+            enabled: false,
+            available: true,
+            locked: false,
+        };
+        let mut editor = Editor {
+            review: Some(gate.scope),
+            ..Default::default()
+        };
+        let width = 272.;
+        let draw = |editor: &mut Editor, gate: &mut GateChoice, events| {
+            let input = RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| {
+                editor.gaming_condition(ui, gate, false, true, true);
+            })
+        };
+        let frame = draw(&mut editor, &mut gate, vec![]);
+        let mut start = None;
+        let mut warning = false;
+        for item in frame.shapes {
+            if let Shape::Text(t) = item.shape
+                && !t.galley.text().is_empty()
+            {
+                let area = t.visual_bounding_rect();
+                assert!(
+                    area.left() >= 0. && area.right() <= width,
+                    "{language:?} {area:?} {:?}",
+                    t.galley.text()
+                );
+                if t.galley.text() == tr("Start") {
+                    start = Some(t.pos + t.galley.size() * 0.5);
+                }
+                warning |= t.galley.text()
+                    == tr(
+                        "This writes Snap Tap to the onboard profile. Switching profiles, disconnecting or closing the app unexpectedly can leave it off.",
+                    );
+            }
+        }
+        assert!(warning);
+        assert!(!gate.enabled);
+        let pos = start.expect("Start");
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        draw(&mut editor, &mut gate, click(true));
+        let wake = review_scope(Some(2), None, "Default", 1);
+        assert_ne!(gate.scope, review_scope(Some(1), None, "Default", 2));
+        assert_ne!(gate.scope, wake);
+        assert_ne!(wake, review_scope(None, None, "Default", 1));
+        gate.scope = wake;
+        draw(&mut editor, &mut gate, click(false));
+        assert!(editor.review.is_none());
+        assert!(!gate.enabled);
+        editor.review = Some(gate.scope);
+        draw(&mut editor, &mut gate, vec![]);
+        draw(&mut editor, &mut gate, click(true));
+        draw(&mut editor, &mut gate, click(false));
+        assert!(gate.enabled, "{language:?}");
+        assert!(editor.review.is_none());
+    }
+    original.activate();
 }

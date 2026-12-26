@@ -180,6 +180,7 @@ mod tests {
         let rate = crate::catalog::polling::Status {
             slot: 2,
             rate: Some(8000),
+            live_selector: true,
             rule: crate::catalog::polling::Rule {
                 pid: 1,
                 desktop: 1000,

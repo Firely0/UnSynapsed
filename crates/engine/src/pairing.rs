@@ -1056,12 +1056,12 @@ mod tests {
         let rig = Rig::new();
         rig.slots.set(BOTH);
         let mut review = reviewed(&rig)?;
-        assert!(review.validate_remove(HYPERFLUX, DONGLE).is_err());
-        assert!(review.validate_remove(DOCK, 0x271).is_err());
-        review.validate_remove(DOCK, DONGLE)?;
+        assert!(review.validate(HYPERFLUX, Some(DONGLE)).is_err());
+        assert!(review.validate(DOCK, Some(0x271)).is_err());
+        review.validate(DOCK, Some(DONGLE))?;
         assert!(rig.writes.borrow().is_empty());
         rig.slots.set(ACTIVE);
-        assert!(review.validate_remove(DOCK, DONGLE).is_err());
+        assert!(review.validate(DOCK, Some(DONGLE)).is_err());
         assert!(review.remove(DOCK, DONGLE).is_err());
         assert!(rig.writes.borrow().is_empty());
         Ok(())

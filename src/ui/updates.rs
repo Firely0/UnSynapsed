@@ -1,11 +1,24 @@
+//! Manual updates keep their verification and install path. The installed
+//! changelog is embedded and all device targeting happens locally.
 use super::*;
-use crate::update::{self, Changelog, Offer, Staged};
+use crate::catalog::Product;
+use crate::update::{
+    self, Offer, Staged,
+    changelog::{
+        self, Capability, Category, Change, Connection, Document, Kind, Platform, Preview, Targets,
+    },
+};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Notes {
+    Installed,
+    AfterUpdate,
+    Offered,
+}
+
 enum Event {
-    Checked(Option<Offer>, Changelog),
-    Notes(Changelog),
-    NewNotes(Changelog),
+    Checked(Option<Offer>, Option<Preview>),
     Progress(u64),
     Ready(Staged),
     Failed(String),
@@ -14,22 +27,44 @@ enum Event {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) install: Option<Sender<Staged>>,
+    // The foreground editor cannot know whether another workspace can exit.
+    // Window owns the final decision, including any failed device cleanup.
+    pub(super) staged: Option<Staged>,
     incoming: Option<Receiver<Event>>,
     offer: Option<Offer>,
     received: u64,
-    notes: Option<Changelog>,
-    new_notes: Option<Changelog>,
-    showing_new: bool,
-    show_notes: bool,
-    notes_error: String,
-    status: String,
+    notes: Option<Notes>,
+    preview: Option<Preview>,
     startup_checked: bool,
-    automatic_notes: bool,
+    waiting_for_reveal: bool,
+    status: String,
+    #[cfg(test)]
+    tasks_started: usize,
 }
 
 impl State {
+    pub(super) fn hiding_window(&mut self) {
+        // The viewport can continue to report focus in the same frame as
+        // the hide command. No modal may take over the first tray action.
+        self.waiting_for_reveal = !self.startup_checked;
+    }
+
+    fn foreground(&mut self, ctx: &Context) -> bool {
+        ctx.input(|i| {
+            // eframe updates raw focus during logic-only tray ticks. The
+            // processed input can still describe the previous painted frame.
+            let visible = i.raw.focused
+                && i.viewport().focused != Some(false)
+                && i.viewport().visible() != Some(false);
+            if !visible {
+                self.waiting_for_reveal = false;
+            }
+            visible && !self.waiting_for_reveal && !i.viewport().close_requested()
+        })
+    }
+
     pub(super) fn modal(&self) -> bool {
-        self.offer.is_some() || self.show_notes
+        self.offer.is_some() || self.notes.is_some()
     }
 
     fn run(
@@ -37,6 +72,10 @@ impl State {
         ctx: &Context,
         task: impl FnOnce(&Sender<Event>) -> anyhow::Result<Event> + Send + 'static,
     ) {
+        #[cfg(test)]
+        {
+            self.tasks_started += 1;
+        }
         self.status.clear();
         self.received = 0;
         let (send, rx) = mpsc::channel();
@@ -57,16 +96,37 @@ impl State {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.staged = None;
         self.incoming = None;
         self.offer = None;
-        self.show_notes = false;
-        self.showing_new = false;
-        self.automatic_notes = false;
-        self.notes_error.clear();
+        self.notes = None;
         self.status.clear();
     }
 
+    pub(super) fn finalize_install(&mut self, allow: bool) -> bool {
+        let Some(staged) = self.staged.take() else {
+            return true;
+        };
+        if allow
+            && self
+                .install
+                .as_ref()
+                .is_some_and(|tx| tx.send(staged).is_ok())
+        {
+            return true;
+        }
+        // Dropping the staged file here is final. A later ordinary exit must
+        // never pick up an update from a failed or canceled attempt.
+        self.status = "Could not schedule a restart.".into();
+        false
+    }
+
     fn poll(&mut self) -> Option<Staged> {
+        // Let someone finish reading installed notes during a manual check.
+        // Leave the reply queued until it has a separate surface to show on.
+        if self.notes.is_some() {
+            return None;
+        }
         let rx = self.incoming.as_ref()?;
         let event = loop {
             match rx.try_recv() {
@@ -78,30 +138,16 @@ impl State {
                 }
             }
         };
-        let showing_notes = self.show_notes;
-        let automatic_notes = self.automatic_notes;
-        let showing_new = self.showing_new;
         self.cancel();
-        self.show_notes = showing_notes;
-        self.automatic_notes = automatic_notes;
-        self.showing_new = showing_new;
         match event {
-            Event::Checked(offer, notes) => {
-                if offer.is_some() {
-                    self.new_notes = Some(notes);
-                } else {
-                    self.new_notes = None;
-                    self.notes = Some(notes);
-                }
-                self.offer = offer;
-                if self.offer.is_none() {
+            Event::Checked(offer, preview) => {
+                if offer.is_none() {
                     self.status = "UnSynapsed is up to date.".into();
                 }
+                self.offer = offer;
+                self.preview = preview;
             }
-            Event::Notes(notes) => self.notes = Some(notes),
-            Event::NewNotes(notes) => self.new_notes = Some(notes),
             Event::Ready(staged) => return Some(staged),
-            Event::Failed(reason) if showing_notes => self.notes_error = reason,
             Event::Failed(reason) => self.status = reason,
             Event::Progress(_) => unreachable!(),
         }
@@ -121,7 +167,7 @@ impl State {
                 ui.add_space(8.);
                 let busy = self.incoming.is_some();
                 if primary(ui, tr("Check for updates"), update::enabled() && !busy) {
-                    self.new_notes = None;
+                    self.preview = None;
                     self.run(ui.ctx(), |_| {
                         update::check().map(|(offer, notes)| Event::Checked(offer, notes))
                     });
@@ -133,27 +179,15 @@ impl State {
                 {
                     open = Some(url);
                 }
-                if ui
-                    .add_enabled_ui(update::enabled() && !busy, |ui| {
-                        command(ui, tr("Changelog")).clicked()
-                    })
-                    .inner
-                {
-                    self.show_notes = true;
-                    self.showing_new = false;
-                    self.notes_error.clear();
-                    if self.notes.is_none() {
-                        self.run(ui.ctx(), |_| update::cached_changelog().map(Event::Notes));
-                    }
+                if changelog::current().is_some() && command(ui, tr("Changelog")).clicked() {
+                    self.notes = Some(Notes::Installed);
                 }
-                if self.new_notes.is_some()
+                if self.preview.is_some()
                     && ui
-                        .add_enabled_ui(!busy, |ui| command(ui, tr("What's New")).clicked())
-                        .inner
+                        .add_enabled(!busy, Button::new(tr("What's New")))
+                        .clicked()
                 {
-                    self.show_notes = true;
-                    self.showing_new = true;
-                    self.notes_error.clear();
+                    self.notes = Some(Notes::Offered);
                 }
                 if busy && !self.modal() {
                     ui.spinner();
@@ -170,327 +204,92 @@ impl State {
     }
 }
 
-fn connected_names(app: &App) -> Vec<&'static crate::catalog::Product> {
-    app.hardware
-        .connected_models()
-        .into_iter()
-        .filter(|pid| app.hardware.connected.contains(pid))
-        .filter_map(|pid| crate::catalog::PRODUCTS.get(&pid))
-        .collect()
-}
-
-// Group 0 is descriptive, 1 category, 2 capability, 3 connection, 4 OS.
-fn tag_group(tag: &str) -> u8 {
-    match tag {
-        "mice" | "keyboards" | "keypads" | "gamepads" | "headsets" | "mouse-docks"
-        | "mouse-mats" | "rgb-controllers" | "accessories" => 1,
-        "polling-rate"
-        | "high-polling-rate"
-        | "smart-polling"
-        | "dpi"
-        | "sensitivity-stages"
-        | "on-the-fly-sensitivity"
-        | "sensitivity-clutch"
-        | "button-mapping"
-        | "snap-tap"
-        | "rgb-lighting"
-        | "chroma"
-        | "lighting-effects"
-        | "brightness"
-        | "idle-lighting"
-        | "smart-dimming"
-        | "battery"
-        | "oled"
-        | "scroll-wheel"
-        | "smart-reel"
-        | "calibration" => 2,
-        "wired" | "wireless" | "bluetooth" | "hyperspeed" => 3,
-        "windows" | "macos" | "linux" => 4,
-        _ => 0,
-    }
-}
-
-fn known_tag(tag: &str) -> bool {
-    tag_group(tag) != 0
-        || matches!(
-            tag,
-            "overall"
-                | "ui"
-                | "performance"
-                | "stability"
-                | "security"
-                | "macros"
-                | "rapid-trigger"
-                | "charging"
-                | "power-management"
-                | "sleep"
-                | "shutdown"
-                | "pairing"
-                | "profiles"
-                | "onboard-memory"
-                | "profile-switching"
-                | "welcome"
-                | "import"
-                | "local-api"
-                | "updates"
-                | "system-tray"
-                | "localization"
-                | "native"
-                | "software-based"
-                | "new-feature"
-                | "improvement"
-                | "bug-fix"
-                | "compatibility"
-                | "breaking-change"
-        )
-}
-
-fn note_tags(line: &str) -> (Vec<&str>, &str) {
-    let mut rest = line.trim_start();
-    rest = rest
-        .strip_prefix("- ")
-        .or_else(|| rest.strip_prefix("* "))
-        .unwrap_or(rest);
-    let mut tags = Vec::new();
-    while let Some((tag, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
-        if !known_tag(tag) || tail.starts_with('(') {
-            break;
-        }
-        tags.push(tag);
-        rest = tail.trim_start();
-    }
-    if tags.is_empty() {
-        (tags, line)
-    } else {
-        (tags, rest)
-    }
-}
-
-fn tag_matches(p: &crate::catalog::Product, tag: &str) -> bool {
+// A target matches one actual connected catalog entry. Do not combine a
+// capability from one endpoint with a transport or model from another.
+fn relevant(p: &Product, t: &Targets) -> bool {
     use crate::catalog::Control as C;
     let has = |f: fn(&C) -> bool| p.controls.iter().any(f);
-    match tag {
-        "mice" => p.family == "Mouse",
-        "keyboards" => p.family == "Keyboard",
-        "keypads" => p.family == "Keypad",
-        "gamepads" => p.family == "Gamepad",
-        "headsets" => p.family == "Headset",
-        "mouse-docks" => p.family.eq_ignore_ascii_case("Mouse dock"),
-        "mouse-mats" => p.family.eq_ignore_ascii_case("Mouse mat"),
-        "rgb-controllers" => p.name.to_ascii_lowercase().contains("rgb controller"),
-        "accessories" => p.family.eq_ignore_ascii_case("Accessory"),
-        "polling-rate" => p.controls.iter().any(|c| c.polling_control()),
-        "high-polling-rate" => p
+    let category = |c: &Category| match c {
+        Category::Mice => p.family == "Mouse",
+        Category::Keyboards => p.family == "Keyboard",
+        Category::Keypads => p.family == "Keypad",
+        Category::Gamepads => p.family == "Gamepad",
+        Category::Headsets => p.family == "Audio" && crate::catalog::restore::headset(p.pid),
+        Category::MouseDocks => p.family == "Accessory" && p.name.starts_with("Mouse Dock "),
+        Category::MouseMats => p.family == "Mouse mat",
+        Category::RgbControllers => p.family == "Argb controller",
+        Category::Accessories => p.family == "Accessory",
+    };
+    let capability = |cap: &Capability| match cap {
+        Capability::PollingRate => p.controls.iter().any(|c| c.polling_control()),
+        Capability::HighPollingRate => p
             .controls
             .iter()
-            .any(|c| c.polling_control() && c.rates_for(p.pid).iter().any(|&hz| hz > 1000)),
-        "smart-polling" => p.switching(),
-        "dpi" => has(|c| matches!(c, C::Dpi { .. })),
-        "sensitivity-stages" => {
+            .any(|c| c.polling_control() && c.rates_for(p.pid).iter().any(|&rate| rate > 1000)),
+        Capability::SmartPolling => p.switching(),
+        Capability::Dpi => has(|c| matches!(c, C::Dpi { .. })),
+        Capability::SensitivityStages => {
             has(|c| matches!(c, C::Stages { .. })) || crate::catalog::local_stages(p.pid)
         }
-        "on-the-fly-sensitivity" => App::software_fly_card_available(p),
-        "sensitivity-clutch" => App::software_clutch_card_available(p),
-        "button-mapping" => p.can_assign(),
-        "snap-tap" => {
-            crate::game_keys::software_snap_tap(p) || crate::game_keys::official_snap_tap(p)
+        Capability::OnTheFlySensitivity => App::software_fly_card_available(p),
+        Capability::SensitivityClutch => App::software_clutch_card_available(p),
+        Capability::ButtonMapping => p.can_assign(),
+        Capability::SnapTap => {
+            crate::catalog::onboard::actuation::priority::Feature::Tap.available(p.pid)
+                || App::software_snap_tap_available(p)
         }
-        "rgb-lighting" | "chroma" => {
+        Capability::RgbLighting => {
             has(|c| matches!(c, C::Chroma(_) | C::Zone { .. } | C::Effect { .. }))
         }
-        "lighting-effects" => has(|c| matches!(c, C::Effect { .. })),
-        "brightness" => has(|c| matches!(c, C::Brightness { .. })),
-        "idle-lighting" => crate::catalog::scenes::adaptive::idle_fallback(p.pid),
-        "smart-dimming" => {
+        Capability::LightingEffects => has(|c| matches!(c, C::Effect { .. })),
+        Capability::Brightness => has(|c| matches!(c, C::Brightness { .. })),
+        Capability::IdleLighting => crate::catalog::scenes::adaptive::idle_fallback(p.pid),
+        Capability::SmartDimming => {
             has(|c| matches!(c, C::SmartDimming))
                 || crate::catalog::scenes::adaptive::unofficial_dimming(p.pid)
         }
-        "battery" => p.battery_control().is_some(),
-        "oled" => has(|c| matches!(c, C::Oled(_))),
-        "scroll-wheel" => has(|c| matches!(c, C::Scroll(_) | C::FreeSpin | C::SmartReel)),
-        "smart-reel" => has(|c| matches!(c, C::SmartReel)),
-        "calibration" => has(|c| matches!(c, C::Surface | C::SurfaceTracking | C::Tracking)),
-        "bluetooth" => p.bluetooth,
-        "wireless" => p.bluetooth || p.variant == "Receiver" || p.mouse_receiver(),
-        "wired" => {
-            !p.bluetooth
-                && (p.variant == "Wired"
-                    || p.variant == "Main"
-                        && matches!(p.family, "Keyboard" | "Keypad")
-                        && crate::catalog::gaming::hybrid::test_connection(p.pid))
+        Capability::Battery => p.battery_control().is_some(),
+        Capability::Oled => has(|c| matches!(c, C::Oled(_))),
+        Capability::ScrollWheel => has(|c| matches!(c, C::Scroll(_) | C::FreeSpin | C::SmartReel)),
+        Capability::SmartReel => has(|c| matches!(c, C::SmartReel)),
+        Capability::Calibration => {
+            has(|c| matches!(c, C::Surface | C::SurfaceTracking | C::Tracking))
         }
-        // No reliable HyperSpeed proof from a generic USB receiver alone.
-        "hyperspeed" => false,
-        "windows" => cfg!(windows),
-        "macos" => cfg!(target_os = "macos"),
-        "linux" => cfg!(target_os = "linux"),
-        _ => false,
-    }
-}
-
-fn tagged_match(p: &crate::catalog::Product, tags: &[&str], line: &str) -> bool {
-    let targeted = tags.iter().any(|t| matches!(tag_group(t), 1..=3));
-    (targeted || matches_device(line, p.name))
-        && (1..=4).all(|group| {
-            !tags.iter().any(|t| tag_group(t) == group)
-                || tags
-                    .iter()
-                    .any(|t| tag_group(t) == group && tag_matches(p, t))
-        })
-}
-
-fn tag_chip(ui: &mut Ui, tag: &str) {
-    let label = tag
-        .split('-')
-        .map(|word| match word {
-            "dpi" => "DPI".to_owned(),
-            "oled" => "OLED".to_owned(),
-            "rgb" => "RGB".to_owned(),
-            "macos" => "macOS".to_owned(),
-            "ui" => "UI".to_owned(),
-            _ => {
-                let mut chars = word.chars();
-                chars
-                    .next()
-                    .map(|c| c.to_uppercase().to_string() + chars.as_str())
-                    .unwrap_or_default()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let color = match tag_group(tag) {
-        1 => Color32::from_rgb(154, 219, 137),
-        2 => Color32::from_rgb(155, 205, 236),
-        3 => Color32::from_rgb(204, 191, 239),
-        4 => Color32::from_rgb(210, 210, 210),
-        _ => Color32::from_rgb(225, 194, 135),
     };
-    Frame::new()
-        .fill(Color32::from_gray(35))
-        .stroke(eframe::egui::Stroke::new(1., color.gamma_multiply(0.45)))
-        .corner_radius(8)
-        .inner_margin(5)
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).color(color).size(11.));
-        });
-}
-
-fn tagged_note(ui: &mut Ui, line: &str) {
-    let (tags, text) = note_tags(line);
-    if !tags.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for tag in tags {
-                tag_chip(ui, tag);
-            }
-        });
-    }
-    note_line(ui, text);
-}
-
-fn matches_device(line: &str, name: &str) -> bool {
-    let line = line.to_lowercase();
-    let name = name.to_lowercase();
-    let name = name.strip_prefix("razer ").unwrap_or(&name);
-    !name.is_empty()
-        && line.match_indices(name).any(|(start, matched)| {
-            let end = start + matched.len();
-            !line[..start]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-                && !line[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphanumeric)
-        })
-}
-
-// The optional eframe URL opener is disabled. Use the checked OS launcher.
-fn changelog_link(ui: &mut Ui, label: impl Into<eframe::egui::WidgetText>, url: &str) {
-    if ui.link(label).on_hover_text(url).clicked()
-        && let Err(e) = crate::launcher::Launch::Website(url.to_owned()).open()
-    {
-        ui.ctx().data_mut(|data| {
-            data.insert_temp(
-                Id::new("changelog-browser-error"),
-                format!("Could not open the browser. {e}"),
-            );
-        });
-    }
-}
-
-fn take_changelog_browser_error(ctx: &Context) -> Option<String> {
-    ctx.data_mut(|data| {
-        let id = Id::new("changelog-browser-error");
-        let error = data.get_temp::<String>(id);
-        data.remove::<String>(id);
-        error
-    })
-}
-
-// Render a bounded Markdown subset; never execute HTML or fetch remote images.
-fn inline_note(ui: &mut Ui, mut line: &str) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        while !line.is_empty() {
-            if let Some(rest) = line.strip_prefix("<a href=\"")
-                && let Some((url, rest)) = rest.split_once("\">")
-                && let Some((label, tail)) = rest.split_once("</a>")
-                && url.starts_with("https://")
-                && !url.chars().any(char::is_whitespace)
-            {
-                changelog_link(ui, label, url);
-                line = tail;
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix('\\')
-                && let Some(c) = rest.chars().next()
-                && c.is_ascii_punctuation()
-            {
-                ui.label(c.to_string());
-                line = &rest[c.len_utf8()..];
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix('[')
-                && let Some((label, target)) = rest.split_once("](")
-                && let Some((url, tail)) = target.split_once(')')
-                && url.starts_with("https://")
-                && !url.chars().any(char::is_whitespace)
-            {
-                changelog_link(ui, label, url);
-                line = tail;
-                continue;
-            }
-            let mut consumed = false;
-            for marker in ["***", "___", "**", "__", "~~", "`", "*", "_"] {
-                if let Some(rest) = line.strip_prefix(marker)
-                    && let Some((text, tail)) = rest.split_once(marker)
-                    && !text.is_empty()
-                {
-                    let rich = RichText::new(text).color(ui.visuals().text_color());
-                    let rich = match marker {
-                        "***" | "___" => rich.strong().italics(),
-                        "**" | "__" => rich.strong(),
-                        "~~" => rich.strikethrough(),
-                        "`" => rich.monospace(),
-                        _ => rich.italics(),
-                    };
-                    ui.label(rich);
-                    line = tail;
-                    consumed = true;
-                    break;
-                }
-            }
-            if !consumed {
-                let first = line.chars().next().unwrap().len_utf8();
-                let end = line[first..]
-                    .find(['*', '_', '~', '`', '[', '<', '\\'])
-                    .map_or(line.len(), |i| first + i);
-                ui.label(&line[..end]);
-                line = &line[end..];
-            }
+    let connection = |c: &Connection| match c {
+        // A Main entry may be a radio-only device. Use only routes with
+        // positive cable evidence. Authors can name other exact PIDs.
+        Connection::Wired => {
+            !p.bluetooth
+                && (p.variant == "USB"
+                    || (p.variant == "Main"
+                        && crate::catalog::gaming::hybrid::test_connection(p.pid))
+                    || crate::routes::ROUTES.iter().any(|route| {
+                        route.pid == p.pid && route.connection == crate::routes::Connection::Cable
+                    }))
         }
-    });
+        Connection::Bluetooth => p.bluetooth,
+        Connection::Receiver => !p.bluetooth && (p.variant == "Receiver" || p.mouse_receiver()),
+    };
+    let platform = |os: &Platform| match os {
+        Platform::Windows => cfg!(windows),
+        Platform::Macos => cfg!(target_os = "macos"),
+        Platform::Linux => cfg!(target_os = "linux"),
+    };
+    !(t.categories.is_empty()
+        && t.capabilities.is_empty()
+        && t.connections.is_empty()
+        && t.models.is_empty()
+        && t.pids.is_empty())
+        && (t.platforms.is_empty() || t.platforms.iter().any(platform))
+        && (t.pids.is_empty() || t.pids.iter().any(|id| id.0 == p.pid))
+        && (t.models.is_empty()
+            || t.models
+                .iter()
+                .any(|name| p.name.eq_ignore_ascii_case(name)))
+        && (t.categories.is_empty() || t.categories.iter().any(category))
+        && (t.connections.is_empty() || t.connections.iter().any(connection))
+        && (t.capabilities.is_empty() || t.capabilities.iter().any(capability))
 }
 
 fn markdown_heading(line: &str) -> Option<(usize, &str)> {
@@ -511,405 +310,6 @@ fn markdown_heading(line: &str) -> Option<(usize, &str)> {
         tail.trim()
     };
     Some((count, title))
-}
-
-fn note_line(ui: &mut Ui, line: &str) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        ui.add_space(5.);
-    } else if let Some((level, title)) = markdown_heading(trimmed) {
-        ui.add_space(4.);
-        ui.scope(|ui| {
-            ui.style_mut().override_text_style = Some(eframe::egui::TextStyle::Heading);
-            ui.style_mut().override_font_id =
-                Some(eframe::egui::FontId::proportional(match level {
-                    1 => 20.,
-                    2 => 17.,
-                    _ => 15.,
-                }));
-            inline_note(ui, title);
-        });
-    } else if ['-', '*', '_'].iter().any(|&mark| {
-        let chars: Vec<_> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        chars.len() >= 3 && chars.iter().all(|&c| c == mark)
-    }) {
-        ui.separator();
-    } else if let Some(text) = trimmed.strip_prefix('>') {
-        ui.horizontal(|ui| {
-            ui.colored_label(Color32::GRAY, "│");
-            inline_note(ui, text.trim_start());
-        });
-    } else if let Some(text) = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-    {
-        ui.horizontal(|ui| {
-            ui.add_space(((line.len() - line.trim_start().len()) as f32 * 4.).min(48.));
-            ui.label("•");
-            inline_note(ui, text);
-        });
-    } else if let Some((number, text)) = trimmed.split_once(". ")
-        && !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-    {
-        ui.horizontal(|ui| {
-            ui.add_space(((line.len() - line.trim_start().len()) as f32 * 4.).min(48.));
-            ui.label(format!("{number}."));
-            inline_note(ui, text);
-        });
-    } else {
-        inline_note(ui, line);
-    }
-}
-
-fn username(value: &str) -> Option<&str> {
-    let value = value.trim_matches(|c: char| matches!(c, ' ' | '@' | '*' | '`' | ',' | '.'));
-    let value = value.strip_prefix("https://github.com/").unwrap_or(value);
-    (!value.is_empty()
-        && value.len() <= 39
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && !value.starts_with('-')
-        && !value.ends_with('-')
-        && !value.contains("--"))
-    .then_some(value)
-}
-
-// Only recognize explicit acknowledgements, not arbitrary mentions in release notes.
-fn contributor_names(body: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for line in body.lines() {
-        let line = line.trim_start_matches([' ', '-', '*', '#']);
-        let lower = line.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("thanks to ") else {
-            continue;
-        };
-        let rest = &line[line.len() - rest.len()..];
-        for part in rest.split(',') {
-            let part = part.trim().trim_start_matches("and ");
-            let Some((candidate, _)) = part.split_once(" for ") else {
-                continue;
-            };
-            let candidate = candidate.trim();
-            let candidate = if let Some((_, url)) = candidate.split_once("](https://github.com/") {
-                url.strip_suffix(')').unwrap_or("")
-            } else {
-                candidate
-            };
-            if candidate.eq_ignore_ascii_case("everyone") || candidate.eq_ignore_ascii_case("all") {
-                continue;
-            }
-            if let Some(name) = username(candidate)
-                && !names.iter().any(|old| old.eq_ignore_ascii_case(name))
-                && names.len() < 24
-            {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    names
-}
-
-fn release_contributors(ui: &mut Ui, notes: &Changelog) {
-    let mut names = Vec::<String>::new();
-    if let Some(doc) = structured_notes(notes) {
-        for candidate in doc.contributors {
-            if let Some(name) = username(&candidate)
-                && !names.iter().any(|old| old.eq_ignore_ascii_case(name))
-                && names.len() < 24
-            {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    for name in contributor_names(&notes.body) {
-        if names.len() < 24 && !names.iter().any(|old| old.eq_ignore_ascii_case(&name)) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        return;
-    }
-    ui.add_space(4.);
-    ui.horizontal(|ui| {
-        ui.colored_label(GREEN, RichText::new("♡").size(19.));
-        ui.label(
-            RichText::new(tr("Thanks to our contributors"))
-                .strong()
-                .color(ui.visuals().text_color()),
-        );
-    });
-    ui.horizontal_wrapped(|ui| {
-        for name in names {
-            changelog_link(
-                ui,
-                format!("@{name}"),
-                &format!("https://github.com/{name}"),
-            );
-        }
-    });
-    ui.separator();
-}
-
-fn release_title(ui: &mut Ui, notes: &Changelog, artwork: &art::Artwork) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), eframe::egui::Sense::hover());
-        artwork.draw(ui, "home", rect);
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "UnSynapsed {}",
-                    notes.version.trim_start_matches(['v', 'V'])
-                ))
-                .strong()
-                .size(22.),
-            );
-            if let Some(date) = &notes.published_at {
-                caption(ui, date.split('T').next().unwrap_or(date));
-            }
-        });
-    });
-    release_contributors(ui, notes);
-}
-
-// Convert a limited, inert HTML subset to the existing Markdown renderer.
-fn normalize_note(line: &str) -> String {
-    let mut out = line.to_owned();
-    for (from, to) in [
-        ("<strong>", "**"),
-        ("</strong>", "**"),
-        ("<b>", "**"),
-        ("</b>", "**"),
-        ("<em>", "*"),
-        ("</em>", "*"),
-        ("<i>", "*"),
-        ("</i>", "*"),
-        ("<del>", "~~"),
-        ("</del>", "~~"),
-        ("<s>", "~~"),
-        ("</s>", "~~"),
-        ("<code>", "`"),
-        ("</code>", "`"),
-        ("<br>", "\n"),
-        ("<br/>", "\n"),
-        ("<br />", "\n"),
-        ("<hr>", "\n---\n"),
-        ("<hr/>", "\n---\n"),
-        ("<hr />", "\n---\n"),
-        ("<p>", ""),
-        ("</p>", "\n"),
-        ("<ul>", ""),
-        ("</ul>", ""),
-        ("<ol>", ""),
-        ("</ol>", ""),
-        ("<li>", "- "),
-        ("</li>", "\n"),
-        ("&nbsp;", " "),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&amp;", "&"),
-    ] {
-        out = out.replace(from, to);
-    }
-    out
-}
-
-fn note_names(line: &str, devices: &[&crate::catalog::Product]) -> Vec<&'static str> {
-    let (tags, text) = note_tags(line);
-    let mut names: Vec<_> = devices
-        .iter()
-        .filter(|p| tagged_match(p, &tags, text))
-        .map(|p| p.name)
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-fn render_note_blocks(
-    ui: &mut Ui,
-    lines: &[&str],
-    devices: &[&crate::catalog::Product],
-    depth: usize,
-) {
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        i += 1;
-        if trimmed.contains('|')
-            && i < lines.len()
-            && table_rule(lines[i])
-            && table_cells(trimmed).len() == table_cells(lines[i]).len()
-        {
-            let header = table_cells(trimmed);
-            i += 1;
-            ui.push_id(("release-table", depth, i), |ui| {
-                let width = (ui.available_width() / header.len().max(1) as f32 - 12.).max(80.);
-                ScrollArea::horizontal().show(ui, |ui| {
-                    eframe::egui::Grid::new("cells")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for cell in &header {
-                                ui.vertical(|ui| {
-                                    ui.set_width(width);
-                                    ui.label(RichText::new(cell.as_str()).strong());
-                                });
-                            }
-                            ui.end_row();
-                            while i < lines.len()
-                                && lines[i].contains('|')
-                                && !lines[i].trim().is_empty()
-                            {
-                                let cells = table_cells(lines[i]);
-                                if cells.len() != header.len() {
-                                    break;
-                                }
-                                for cell in &cells {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(width);
-                                        inline_note(ui, &normalize_note(cell));
-                                    });
-                                }
-                                ui.end_row();
-                                i += 1;
-                            }
-                        });
-                });
-            });
-        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence = &trimmed[..3];
-            let begin = i;
-            while i < lines.len() && !lines[i].trim_start().starts_with(fence) {
-                i += 1;
-            }
-            ui.label(RichText::new(lines[begin..i].join("\n")).monospace());
-            if i < lines.len() {
-                i += 1;
-            }
-        } else if trimmed == "<details>" || trimmed == "<details open>" {
-            let mut title = String::from("Details");
-            while i < lines.len() && lines[i].trim().is_empty() {
-                i += 1;
-            }
-            if i < lines.len()
-                && let Some(summary) = lines[i]
-                    .trim()
-                    .strip_prefix("<summary>")
-                    .and_then(|s| s.strip_suffix("</summary>"))
-            {
-                title = normalize_note(summary).replace("**", "");
-                i += 1;
-            }
-            let begin = i;
-            let mut nesting = 1usize;
-            while i < lines.len() {
-                match lines[i].trim() {
-                    "<details>" | "<details open>" => nesting += 1,
-                    "</details>" => {
-                        nesting -= 1;
-                        if nesting == 0 {
-                            break;
-                        }
-                    }
-                    _ => (),
-                }
-                i += 1;
-            }
-            let body = &lines[begin..i];
-            let relevant = body
-                .iter()
-                .any(|line| !note_names(line, devices).is_empty());
-            if depth < 8 {
-                ui.push_id((depth, begin), |ui| {
-                    eframe::egui::CollapsingHeader::new(title)
-                        .default_open(relevant || trimmed == "<details open>")
-                        .show(ui, |ui| {
-                            render_note_blocks(ui, body, devices, depth + 1);
-                        });
-                });
-            } else {
-                ui.label(title);
-                ui.label(body.join("\n"));
-            }
-            if i < lines.len() {
-                i += 1;
-            }
-        } else if trimmed == "</details>" {
-            continue;
-        } else {
-            let normalized = normalize_note(line);
-            let names = note_names(&normalized, devices);
-            if !names.is_empty() && markdown_heading(&normalized).is_none() {
-                Frame::new()
-                    .fill(Color32::from_rgb(34, 43, 32))
-                    .corner_radius(5)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.colored_label(GREEN, names.join(" · "));
-                        for part in normalized.lines() {
-                            tagged_note(ui, part);
-                        }
-                    });
-            } else if normalized.is_empty() {
-                ui.add_space(5.);
-            } else {
-                for part in normalized.lines() {
-                    tagged_note(ui, part);
-                }
-            }
-        }
-    }
-}
-
-// Extract visible notes even from collapsed sections, but never from code or headings.
-fn relevant_notes(lines: &[&str], devices: &[&crate::catalog::Product]) -> Vec<String> {
-    let mut relevant = Vec::new();
-    let mut fence: Option<&str> = None;
-    for line in lines {
-        let t = line.trim();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            let marker = &t[..3];
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
-            }
-            continue;
-        }
-        if fence.is_some()
-            || t.is_empty()
-            || t.starts_with('|')
-            || t.starts_with("<details")
-            || t.starts_with("</details")
-            || t.starts_with("<summary")
-            || t.starts_with("</summary")
-            || markdown_heading(t).is_some()
-            || t.to_ascii_lowercase().starts_with("thanks to ")
-        {
-            continue;
-        }
-        let normalized = normalize_note(t);
-        for part in normalized.lines() {
-            let part = part.trim();
-            if !part.is_empty()
-                && markdown_heading(part).is_none()
-                && !note_names(part, devices).is_empty()
-                && !relevant.iter().any(|previous: &String| {
-                    note_tags(previous).1.trim_start_matches("- ").trim()
-                        == note_tags(part).1.trim_start_matches("- ").trim()
-                })
-            {
-                relevant.push(part.to_owned());
-            }
-        }
-    }
-    relevant
 }
 
 fn table_cells(line: &str) -> Vec<String> {
@@ -944,28 +344,6 @@ fn table_rule(line: &str) -> bool {
             let cell = cell.trim_matches(':');
             cell.len() >= 3 && cell.bytes().all(|b| b == b'-')
         })
-}
-
-// Prefer validated release assets; retain bundled notes for known versions.
-fn structured_notes(notes: &Changelog) -> Option<update::changelog::Document> {
-    notes
-        .structured
-        .clone()
-        .or_else(|| update::bundled_changelog(&notes.version))
-}
-
-fn structured_matches(p: &crate::catalog::Product, t: &update::changelog::Targets) -> bool {
-    if t.categories.is_empty()
-        && t.capabilities.is_empty()
-        && t.connections.is_empty()
-        && t.models.is_empty()
-    {
-        return false;
-    }
-    [&t.categories, &t.capabilities, &t.connections, &t.platforms]
-        .iter()
-        .all(|group| group.is_empty() || group.iter().any(|tag| tag_matches(p, tag)))
-        && (t.models.is_empty() || t.models.iter().any(|model| matches_device(p.name, model)))
 }
 
 fn structured_heading(ui: &mut Ui, title: &str, icon: &str) {
@@ -1007,98 +385,102 @@ fn structured_heading(ui: &mut Ui, title: &str, icon: &str) {
                 p.circle_filled(c, 2., GREEN);
             }
         }
-        ui.label(
-            RichText::new(title)
-                .strong()
-                .size(17.)
-                .color(ui.visuals().text_color()),
+        ui.add(
+            Label::new(
+                RichText::new(title)
+                    .strong()
+                    .size(17.)
+                    .color(ui.visuals().text_color()),
+            )
+            .wrap(),
         );
     });
 }
 
-fn structured_change(ui: &mut Ui, change: &update::changelog::Change) {
-    let lines: Vec<_> = change.text.lines().collect();
-    if lines.len() >= 2 && lines[0].contains('|') && table_rule(lines[1]) {
-        render_note_blocks(ui, &lines, &[], 0);
-    } else {
-        note_line(ui, &format!("- {}", change.text));
-    }
-}
-
-fn structured_feature<'a>(
-    section: &'a update::changelog::Section,
-    change: &update::changelog::Change,
-) -> (&'a str, &'a str) {
-    let has = |tag: &str| change.targets.capabilities.iter().any(|v| v == tag);
-    if has("smart-polling") {
-        ("Smart Polling", "polling")
-    } else if has("polling-rate") {
-        ("Polling Rate", "polling")
-    } else if has("smart-reel") {
-        ("Smart-Reel", "polling")
-    } else if section.id == "polling-and-wireless"
-        && change.targets.connections.iter().any(|v| v == "wireless")
+// Bundled entries support the archive table and code names. All other text,
+// including Markdown links or embedded HTML, stays inert.
+fn structured_change(ui: &mut Ui, change: &Change) {
+    let mut lines = change.text.lines();
+    if let (Some(header), Some(rule)) = (lines.next(), lines.next())
+        && table_rule(rule)
+        && table_cells(header).len() == 2
+        && table_cells(rule).len() == 2
+        && lines.clone().all(|line| table_cells(line).len() == 2)
     {
-        ("Wireless", "polling")
-    } else {
-        (&section.title, &section.icon)
+        for (index, line) in std::iter::once(header).chain(lines).enumerate() {
+            let cells = table_cells(line);
+            ui.columns(2, |columns| {
+                for (col, value) in columns.iter_mut().zip(cells) {
+                    let label = RichText::new(value.trim_matches('`'));
+                    col.add(Label::new(if index == 0 { label.strong() } else { label }).wrap());
+                }
+            });
+        }
+        return;
     }
+    let label = RichText::new(format!("• {}", change.text.replace('`', "")));
+    ui.add(
+        Label::new(match change.kind {
+            Kind::BreakingChange => label.strong(),
+            _ => label,
+        })
+        .wrap(),
+    );
 }
 
-fn structured_release(
-    ui: &mut Ui,
-    doc: &update::changelog::Document,
-    devices: &[&crate::catalog::Product],
-    expanded: &mut bool,
-) {
-    use update::changelog::{Change, Section};
-    type DeviceChangeGroup<'a> = (Vec<&'a str>, Vec<(&'a Section, &'a Change)>);
-    let mut groups: Vec<DeviceChangeGroup<'_>> = Vec::new();
+type Highlights<'a> =
+    std::collections::BTreeMap<Vec<&'static str>, Vec<(&'a changelog::Section, &'a Change)>>;
+
+fn highlights<'a>(doc: &'a Document, devices: &[&Product]) -> Highlights<'a> {
+    let mut groups = Highlights::new();
     for section in &doc.sections {
         for change in &section.changes {
             let mut names: Vec<_> = devices
                 .iter()
-                .filter(|p| structured_matches(p, &change.targets))
+                .filter(|p| relevant(p, &change.targets))
                 .map(|p| p.name)
                 .collect();
             names.sort_unstable();
             names.dedup();
-            if names.is_empty() {
-                continue;
-            }
-            if let Some(group) = groups.iter_mut().find(|g| g.0 == names) {
-                group.1.push((section, change));
-            } else {
-                groups.push((names, vec![(section, change)]));
+            if !names.is_empty() {
+                groups.entry(names).or_default().push((section, change));
             }
         }
     }
-    let count: usize = groups.iter().map(|g| g.1.len()).sum();
+    groups
+}
+
+fn structured_release(ui: &mut Ui, doc: &Document, devices: &[&Product], expanded: &mut bool) {
+    if let Some(date) = &doc.published_at {
+        caption(ui, date);
+    }
+    if !doc.contributors.is_empty() {
+        ui.label(RichText::new(tr("Thanks to our contributors")).strong());
+        ui.add(
+            Label::new(
+                doc.contributors
+                    .iter()
+                    .map(|s| format!("@{s}"))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+            .wrap(),
+        );
+        ui.separator();
+    }
+    let groups = highlights(doc, devices);
+    let count: usize = groups.values().map(Vec::len).sum();
     if count > 0 {
-        let response = ui.horizontal(|ui| {
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::splat(14.), eframe::egui::Sense::click());
-            let c = rect.center();
-            let points = if *expanded {
-                [Vec2::new(-4., -2.), Vec2::new(0., 2.), Vec2::new(4., -2.)]
-            } else {
-                [Vec2::new(-2., -4.), Vec2::new(2., 0.), Vec2::new(-2., 4.)]
-            };
-            let stroke = eframe::egui::Stroke::new(1.5, GREEN);
-            ui.painter()
-                .line_segment([c + points[0], c + points[1]], stroke);
-            ui.painter()
-                .line_segment([c + points[1], c + points[2]], stroke);
-            let label = ui.add(
-                eframe::egui::Button::new(
-                    RichText::new(format!("{} ({count})", tr("Relevant to your devices")))
-                        .color(GREEN),
-                )
-                .frame(false),
-            );
-            response.clicked() || label.clicked()
-        });
-        if response.inner {
+        let arrow = if *expanded { "−" } else { "+" };
+        let label = format!("{arrow}  {} ({count})", tr("Relevant to your devices"));
+        if ui
+            .add(
+                Button::new(RichText::new(label).color(GREEN))
+                    .wrap()
+                    .frame(false),
+            )
+            .clicked()
+        {
             *expanded = !*expanded;
         }
         if *expanded {
@@ -1110,23 +492,13 @@ fn structured_release(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(GREEN, names.join(" · "));
-                        let mut features: Vec<((&str, &str), Vec<&Change>)> = Vec::new();
+                        let mut previous = None;
                         for (section, change) in entries {
-                            let feature = structured_feature(section, change);
-                            if let Some(group) = features.iter_mut().find(|g| g.0 == feature) {
-                                group.1.push(change);
-                            } else {
-                                features.push((feature, vec![change]));
+                            if previous != Some(&section.title) {
+                                structured_heading(ui, &section.title, &section.icon);
+                                previous = Some(&section.title);
                             }
-                        }
-                        for (index, ((title, icon), changes)) in features.into_iter().enumerate() {
-                            if index > 0 {
-                                ui.separator();
-                            }
-                            structured_heading(ui, title, icon);
-                            for change in changes {
-                                structured_change(ui, change);
-                            }
+                            structured_change(ui, change);
                         }
                     });
             }
@@ -1143,115 +515,91 @@ fn structured_release(
     }
 }
 
-fn release_notes(
-    ui: &mut Ui,
-    notes: &Changelog,
-    devices: &[&crate::catalog::Product],
-    height: f32,
-    expanded: &mut bool,
-) {
-    ScrollArea::vertical().max_height(height).show(ui, |ui| {
-        if let Some(doc) = structured_notes(notes) {
-            structured_release(ui, &doc, devices, expanded);
-            return;
+fn preview_body(ui: &mut Ui, preview: &Preview) {
+    let Some(body) = preview.body.as_deref() else {
+        caption(ui, tr("No release notes provided."));
+        return;
+    };
+    // The GitHub body is unsigned. Keep it separate from install controls,
+    // with no remote images, links, rich HTML, downloads or command actions.
+    for line in body.lines() {
+        if let Some((_, title)) = markdown_heading(line) {
+            ui.add(Label::new(RichText::new(title).strong()).wrap());
+        } else if line.trim().is_empty() {
+            ui.add_space(5.);
+        } else {
+            ui.add(Label::new(line).wrap());
         }
-        if notes.body.trim().is_empty() {
-            caption(ui, tr("No release notes provided."));
-            return;
-        }
-        let title = format!(
-            "UnSynapsed {}",
-            notes.version.trim_start_matches(['v', 'V'])
-        );
-        let adapted = &notes.body;
-        let lines: Vec<_> = adapted
-            .lines()
-            .filter(|line| markdown_heading(line).is_none_or(|(_, text)| text != title))
-            .collect();
-        let relevant = relevant_notes(&lines, devices);
-        if !relevant.is_empty() {
-            let arrow = if *expanded { "-" } else { "+" };
-            if ui
-                .add(
-                    eframe::egui::Button::new(
-                        RichText::new(format!(
-                            "{}  {} ({})",
-                            arrow,
-                            tr("Relevant to your devices"),
-                            relevant.len()
-                        ))
-                        .color(GREEN),
-                    )
-                    .frame(false),
-                )
-                .clicked()
-            {
-                *expanded = !*expanded;
-            }
-            if *expanded {
-                let mut groups: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
-                for line in &relevant {
-                    let names = note_names(line, devices);
-                    if let Some(group) = groups.iter_mut().find(|group| group.0 == names) {
-                        group.1.push(line.as_str());
-                    } else {
-                        groups.push((names, vec![line.as_str()]));
-                    }
-                }
-                for (names, entries) in groups {
-                    Frame::new()
-                        .fill(Color32::from_rgb(34, 43, 32))
-                        .corner_radius(5)
-                        .inner_margin(10)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.colored_label(GREEN, names.join(" · "));
-                            let mut previous_tags = Vec::new();
-                            for (index, line) in entries.iter().enumerate() {
-                                if index > 0 {
-                                    ui.separator();
-                                }
-                                let (tags, text) = note_tags(line);
-                                if tags != previous_tags {
-                                    if !tags.is_empty() {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for tag in &tags {
-                                                tag_chip(ui, tag);
-                                            }
-                                        });
-                                    }
-                                    previous_tags = tags;
-                                }
-                                note_line(ui, text);
-                            }
-                        });
-                }
-            }
-            ui.separator();
-            heading(ui, tr("Full changelog"));
-        }
-        let original: Vec<_> = adapted
-            .lines()
-            .filter(|line| markdown_heading(line).is_none_or(|(_, text)| text != title))
-            .collect();
-        render_note_blocks(ui, &original, &[], 0);
-    });
-}
-
-fn release_link(ui: &mut Ui, notes: &Changelog) {
-    if let Some(repo) = update::repository_url()
-        && semver::Version::parse(notes.version.trim_start_matches(['v', 'V'])).is_ok()
-    {
-        changelog_link(
-            ui,
-            tr("View release on GitHub"),
-            &format!("{repo}/releases/tag/{}", notes.version),
-        );
     }
 }
 
+fn release_notes(
+    ui: &mut Ui,
+    view: Notes,
+    preview: Option<&Preview>,
+    devices: &[&Product],
+    expanded: &mut bool,
+    open: &mut Option<String>,
+) -> bool {
+    let offered = matches!(view, Notes::Offered);
+    heading(
+        ui,
+        if view == Notes::Installed {
+            tr("Changelog")
+        } else {
+            tr("What's New")
+        },
+    );
+    if offered {
+        caption(ui, tr("Release notes from GitHub are unsigned."));
+    }
+    let tag = if offered {
+        preview.map(|p| p.tag.as_str())
+    } else {
+        Some(changelog::TAG)
+    };
+    ScrollArea::vertical()
+        .id_salt(("changelog", tag))
+        .max_height((ui.ctx().content_rect().height() - 168.).clamp(48., 510.))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(tag) = tag {
+                let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("UnSynapsed {version}"))
+                            .strong()
+                            .size(21.),
+                    )
+                    .wrap(),
+                );
+            }
+            if offered {
+                if let Some(preview) = preview {
+                    preview_body(ui, preview);
+                }
+            } else if let Some(doc) = changelog::current() {
+                structured_release(ui, doc, devices, expanded);
+            }
+        });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let close = primary(ui, tr("Close"), true);
+        if let Some(url) = tag.and_then(changelog::release_url)
+            && ui
+                .link(tr("View release on GitHub"))
+                .on_hover_text(&url)
+                .clicked()
+        {
+            *open = Some(url);
+        }
+        close
+    })
+    .inner
+}
+
 impl App {
-    fn restart_blocker(&self) -> Option<&'static str> {
+    pub(super) fn restart_blocker(&self) -> Option<&'static str> {
         if self.dirty() || self.recorder.is_some() {
             Some("Save or discard your macro changes before installing.")
         } else if self.studio_dirty() {
@@ -1265,6 +613,8 @@ impl App {
             || self.confirmation.is_some()
             || self.assignment_pending()
             || self.exit_after_io
+            || self.close_after_edits
+            || self.onboard.is_some()
             || self.pending.is_some()
             || self.edits_pending()
             || self.studio_writing()
@@ -1279,26 +629,29 @@ impl App {
     }
 
     pub(super) fn poll_update(&mut self, ctx: &Context) {
+        // Each device editor shares the main preferences. Only the visible
+        // primary window may acknowledge an installed version.
         if !self.updates.startup_checked
+            && self.updates.foreground(ctx)
+            && self.updates.install.is_some()
+            && self.devices.current.is_none()
+            && !self.devices.desktop_unavailable
+            && self.startup == window::Startup::Normal
             && self.welcome.is_none()
-            && !self.closing
-            && self.confirmation.is_none()
-            && !self.import_modal()
+            && self.load_error.is_none()
+            && self.desk.message.is_none()
             && !self.updates.modal()
             && self.updates.incoming.is_none()
-            && !ctx.input(|i| i.viewport().minimized == Some(true))
+            && self.restart_blocker().is_none()
         {
             self.updates.startup_checked = true;
-            if update::enabled() && self.changelog_startup() {
-                self.updates.notes = None;
-                self.updates.showing_new = false;
-                self.updates.show_notes = true;
-                self.updates.automatic_notes = true;
-                self.updates
-                    .run(ctx, |_| update::cached_changelog().map(Event::Notes));
+            if changelog::current().is_some() && self.changelog_startup() {
+                self.updates.notes = Some(Notes::AfterUpdate);
             }
         }
-        if (self.page != Screen::Settings && !self.updates.automatic_notes) || self.closing {
+        if (self.page != Screen::Settings && self.updates.notes != Some(Notes::AfterUpdate))
+            || self.closing
+        {
             if self.updates.incoming.is_some() || self.updates.modal() {
                 self.updates.cancel();
             }
@@ -1307,25 +660,11 @@ impl App {
         if let Some(staged) = self.updates.poll() {
             if let Some(reason) = self.restart_blocker() {
                 self.updates.status = reason.into();
-            } else if let Some(install) = self.updates.install.clone() {
-                // A downloaded executable must not remain queued if an
-                // exit confirmation is canceled. Keep it local until exit
-                // is actually committed, including Hybrid cleanup.
-                #[cfg(windows)]
-                if !self.stop_hybrid() || self.hybrid_exit_needs_check() {
-                    self.updates.status =
-                        "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
-                            .into();
-                    return;
-                }
+            } else if self.updates.install.is_some() {
                 self.request_exit(ctx);
                 if self.closing {
-                    if install.send(staged).is_err() {
-                        self.updates.status = "Could not schedule a restart.".into();
-                    }
+                    self.updates.staged = Some(staged);
                 } else {
-                    // The download is discarded; an ordinary later exit
-                    // must never install a previously canceled update.
                     self.exit_after_io = false;
                     self.updates.status = "Could not schedule a restart.".into();
                 }
@@ -1335,103 +674,50 @@ impl App {
         }
     }
 
+    fn dismiss_notes(&mut self) {
+        if self.updates.notes.take() == Some(Notes::AfterUpdate) {
+            self.changelog_seen();
+        }
+    }
+
     pub(super) fn update_dialog(&mut self, ctx: &Context) {
-        let devices = connected_names(self);
-        let mut expanded = self.changelog_devices_expanded();
-        if self.updates.show_notes {
-            let mut close = false;
-            let mut refresh = false;
-            let busy = self.updates.incoming.is_some();
-            let showing_new = self.updates.showing_new;
-            let displayed = if showing_new {
-                &self.updates.new_notes
-            } else {
-                &self.updates.notes
-            };
+        if let Some(view) = self.updates.notes {
+            let mut expanded = self.window_options().changelog_devices_expanded;
+            let mut open = None;
+            let devices = self.connected_products();
             let modal = Modal::new(Id::new("release-notes")).show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 660.));
-                heading(
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(140., 660.));
+                release_notes(
                     ui,
-                    if showing_new || self.updates.automatic_notes {
-                        tr("What's New")
-                    } else {
-                        tr("Changelog")
-                    },
-                );
-                if let Some(notes) = displayed {
-                    release_title(ui, notes, &self.artwork);
-                    release_notes(
-                        ui,
-                        notes,
-                        &devices,
-                        (ctx.content_rect().height() - 240.).clamp(80., 460.),
-                        &mut expanded,
-                    );
-                }
-                if busy {
-                    ui.spinner();
-                    caption(ui, tr("Checking GitHub…"));
-                }
-                if !self.updates.notes_error.is_empty() {
-                    caption(ui, notice(&self.updates.notes_error));
-                }
-                ui.horizontal(|ui| {
-                    if let Some(notes) = displayed {
-                        release_link(ui, notes);
-                    }
-                    ui.with_layout(
-                        eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
-                        |ui| {
-                            close = primary(ui, tr("Close"), true);
-                            refresh = command(ui, tr("Refresh")).clicked() && !busy;
-                        },
-                    );
-                });
+                    view,
+                    self.updates.preview.as_ref(),
+                    &devices,
+                    &mut expanded,
+                    &mut open,
+                )
             });
-            if let Some(error) = take_changelog_browser_error(ctx) {
-                self.info(error);
+            if let Some(url) = open {
+                self.open_website(url);
             }
-            self.set_changelog_devices_expanded(expanded);
-            if close || modal.should_close() {
-                if self.updates.automatic_notes
-                    && self
-                        .updates
-                        .notes
-                        .as_ref()
-                        .is_some_and(Changelog::is_current)
-                {
-                    self.changelog_seen();
-                }
-                self.updates.cancel();
-            } else if refresh {
-                self.updates.notes_error.clear();
-                let version = if showing_new {
-                    self.updates
-                        .new_notes
-                        .as_ref()
-                        .map(|notes| notes.version.clone())
-                } else {
-                    None
-                };
-                self.updates.run(ctx, move |_| {
-                    if let Some(version) = version {
-                        update::changelog_for(&version).map(Event::NewNotes)
-                    } else {
-                        update::changelog().map(Event::Notes)
-                    }
-                });
+            if expanded != self.window_options().changelog_devices_expanded {
+                self.request_window_option(|options| options.changelog_devices_expanded = expanded);
+            }
+            if modal.inner || modal.should_close() {
+                // Closing the preview returns to its original verified offer.
+                self.dismiss_notes();
             }
             return;
         }
-        let Some(offer) = self.updates.offer.clone() else {
+        let Some(offer) = &self.updates.offer else {
             return;
         };
         let downloading = self.updates.incoming.is_some();
         let blocker = self.restart_blocker();
+        let mut preview = false;
         let mut yes = false;
         let mut cancel = false;
         let modal = Modal::new(Id::new("install-release")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 660.));
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(140., 460.));
             if downloading {
                 heading(ui, tr("Downloading update"));
                 let fraction = self.updates.received as f32 / offer.size as f32;
@@ -1456,15 +742,8 @@ impl App {
                         format_args!("{:.1}", offer.size as f64 / 1_000_000.)
                     ),
                 );
-                if let Some(notes) = &self.updates.new_notes {
-                    release_title(ui, notes, &self.artwork);
-                    release_notes(
-                        ui,
-                        notes,
-                        &devices,
-                        (ctx.content_rect().height() - 330.).clamp(60., 360.),
-                        &mut expanded,
-                    );
+                if self.updates.preview.is_some() {
+                    preview = command(ui, tr("What's New")).clicked();
                 }
                 ui.add_space(6.);
                 ui.label(tr(
@@ -1474,18 +753,16 @@ impl App {
                     caption(ui, notice(reason));
                 }
                 ui.add_space(10.);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     cancel = command(ui, tr("Not now")).clicked();
                     yes = primary(ui, tr("Yes, install and restart"), blocker.is_none());
                 });
             }
         });
-        if let Some(error) = take_changelog_browser_error(ctx) {
-            self.info(error);
-        }
-        self.set_changelog_devices_expanded(expanded);
         if cancel || modal.should_close() {
             self.updates.cancel();
+        } else if preview {
+            self.updates.notes = Some(Notes::Offered);
         } else if yes {
             let offer = offer.clone();
             self.updates.run(ctx, move |send| {
@@ -1504,25 +781,6 @@ impl App {
 mod tests {
     use super::*;
     use eframe::egui;
-
-    #[test]
-    fn release_acknowledgements() {
-        assert_eq!(
-            contributor_names(
-                "Thanks to dudedagger42 for the workspace refactor and catalog work, Firely0 for Smart Polling and device controls, OOOytun for Naga V3 Pro profile switching, MChirodea for Linux sleep and shutdown lighting, and everyone who tested hardware, shared captures and reported issues."
-            ),
-            vec!["dudedagger42", "Firely0", "OOOytun", "MChirodea"]
-        );
-        assert_eq!(
-            contributor_names(
-                "Thanks to [Alice](https://github.com/Alice) for fixes, @alice for tests, and Bob for docs."
-            ),
-            vec!["Alice", "Bob"]
-        );
-        assert!(
-            contributor_names("Fixed @Alice's device.\nThanks to everyone for testing.").is_empty()
-        );
-    }
 
     #[test]
     fn release_table_syntax() {
@@ -1545,22 +803,529 @@ mod tests {
     }
 
     #[test]
-    fn device_note_matches_full_name_case_insensitively() {
-        assert!(matches_device(
-            "- Fixed Razer Basilisk V3 Pro 35K polling",
-            "Basilisk V3 Pro 35K"
+    fn notes_require_matching_the_actual_endpoint_and_all_target_groups() {
+        let products = &crate::catalog::PRODUCTS;
+        let matches = |pid, t| relevant(&products[&pid], &t);
+        let targets = |value| serde_json::from_value::<Targets>(value).unwrap();
+        use serde_json::json;
+        assert!(!matches(0xe9, Targets::default()));
+        assert!(!matches(
+            0xe9,
+            targets(json!({"platforms":["windows","linux","macos"]}))
         ));
-        assert!(!matches_device(
-            "- Fixed Basilisk V3",
-            "Basilisk V3 Pro 35K"
+        let naga = || {
+            targets(
+                json!({"categories":["keyboards","mice"],"connections":["bluetooth"],"models":["Naga V3 Pro"]}),
+            )
+        };
+        assert!(matches(0xe9, naga()));
+        assert!(!matches(0xe7, naga()));
+        assert!(!matches(0xe8, naga()));
+        let receiver = || targets(json!({"connections":["receiver"]}));
+        assert!(matches(0xe8, receiver()));
+        assert!(!matches(0xe7, receiver()));
+        assert!(!matches(0xe9, receiver()));
+        let radio = || targets(json!({"connections":["wireless"]}));
+        assert!(matches(0xe8, radio()));
+        assert!(!matches(0xe9, radio()));
+        assert!(matches(0xb4, radio())); // Radio-only Main entry.
+        assert!(!matches(0xb4, targets(json!({"connections":["wired"]}))));
+        let keyboard = || {
+            targets(json!({
+                "models":["BlackWidow V4 Pro 75%"],
+                "connections":["wired","receiver"]
+            }))
+        };
+        assert!(matches(0x02b3, keyboard()));
+        assert!(matches(0x02b4, keyboard()));
+        assert!(!matches(0x02b5, keyboard()));
+        let precise = || targets(json!({"pids":["02B3","02b4"]}));
+        assert!(matches(0x02b3, precise()) && matches(0x02b4, precise()));
+        assert!(!matches(0x02b5, precise()));
+        assert!(!matches(
+            0x02b3,
+            targets(json!({"pids":["02B3"],"connections":["receiver"]}))
         ));
-        assert!(!matches_device("Basilisk V30", "Basilisk V3"));
+        assert!(!matches(
+            0x02b3,
+            targets(json!({"models":["BlackWidow V4 Pro"]}))
+        ));
+        assert!(matches(
+            0x028d,
+            targets(json!({"models":["blackwidow v4 pro"]}))
+        ));
+        assert!(!matches(0xe9, targets(json!({"models":["Naga"]}))));
+        let playstation = || {
+            targets(
+                json!({"models":["BlackShark V3 Pro For Playstation"],"categories":["headsets"]}),
+            )
+        };
+        assert!(matches(0x101c, playstation()));
+        assert!(!matches(0x0576, playstation()));
+        assert!(!matches(0x0a4e, playstation()));
+        assert!(!matches(
+            0x0524,
+            targets(json!({"categories":["headsets"]}))
+        ));
+        assert!(matches(
+            0xf1,
+            targets(json!({"categories":["mouse-docks"]}))
+        ));
+        assert!(matches(
+            0xf1f,
+            targets(json!({"categories":["rgb-controllers"]}))
+        ));
+        assert!(!matches(
+            0xf1,
+            targets(json!({"categories":["mouse-docks"],"capabilities":["smart-polling"]}))
+        ));
+        let preview = highlights(
+            changelog::current().unwrap(),
+            &[&products[&0xe8], &products[&0xe8]],
+        );
+        assert!(preview.keys().all(|names| names.len() == 1));
+        assert!(
+            preview
+                .values()
+                .flatten()
+                .any(|(_, change)| change.text.starts_with("Naga V3 Pro"))
+        );
+        let bluetooth = highlights(changelog::current().unwrap(), &[&products[&0xe9]]);
+        assert!(bluetooth.is_empty());
+    }
+
+    #[test]
+    fn installed_notes_and_untrusted_preview_render_offline_at_multiple_scales() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let original = Language::current();
+        let preview = Preview {
+            tag: "v1.2.3".into(),
+            body: Some("## Notes\n[Click](file:///tmp) <img src=\"https://example.org\">".into()),
+        };
+        let products = &crate::catalog::PRODUCTS;
+        let devices = [&products[&0xe9], &products[&0xf1], &products[&0x101c]];
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            if language != Language::English {
+                assert_ne!(tr("Relevant to your devices"), "Relevant to your devices");
+                assert_ne!(
+                    tr("Release notes from GitHub are unsigned."),
+                    "Release notes from GitHub are unsigned."
+                );
+            }
+            for (width, scale, view) in [
+                (280., 1.25, Notes::Installed),
+                (620., 2., Notes::AfterUpdate),
+                (280., 1.5, Notes::Offered),
+            ] {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut open = None;
+                let mut expanded = true;
+                let frame = offscreen_frame(&ctx, input, |ui| {
+                    ui.set_width(width);
+                    assert!(!release_notes(
+                        ui,
+                        view,
+                        Some(&preview),
+                        &devices,
+                        &mut expanded,
+                        &mut open
+                    ));
+                    assert!(
+                        ui.min_size().x <= width + 1.,
+                        "{language:?} {width} {:?}",
+                        ui.min_size()
+                    );
+                });
+                assert!(expanded && open.is_none());
+                assert!(frame.platform_output.commands.is_empty());
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==tr("Close")))
+                );
+                for shape in &frame.shapes {
+                    if let Shape::Text(t) = &shape.shape {
+                        assert!(
+                            t.pos.x >= -2. && t.pos.x + t.galley.size().x <= width + 2.,
+                            "{language:?} at {width} and {scale}x: {} starts at {:?}, size {:?}",
+                            t.galley.text(),
+                            t.pos,
+                            t.galley.size()
+                        );
+                    }
+                }
+                if view == Notes::Offered {
+                    assert!(frame.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text().contains("file:///tmp"))));
+                }
+            }
+        }
+        original.activate();
+    }
+
+    fn text_position(frame: &FullOutput, label: &str) -> Pos2 {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing UI text: {label}"))
+    }
+
+    fn click_label(mut frame: impl FnMut(Vec<egui::Event>) -> FullOutput, label: &str) {
+        let position = text_position(&frame(Vec::new()), label);
+        frame(vec![egui::Event::PointerMoved(position)]);
+        for pressed in [true, false] {
+            let result = frame(vec![egui::Event::PointerButton {
+                pos: position,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert!(result.platform_output.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn unsigned_text_is_inert_and_never_visible_in_the_install_prompt() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let external = "[Get the update](https://example.invalid/download)";
+        let html = r#"<a href="https://example.invalid">Install</a>"#;
+        let preview = Preview {
+            tag: "v1.2.3".into(),
+            body: Some(format!("{external}\n{html}")),
+        };
+        let mut open = None;
+        let mut frame = |events| {
+            offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 620., 540.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    release_notes(
+                        ui,
+                        Notes::Offered,
+                        Some(&preview),
+                        &[],
+                        &mut true,
+                        &mut open,
+                    );
+                },
+            )
+        };
+        click_label(&mut frame, external);
+        click_label(&mut frame, html);
+        assert!(open.is_none(), "Unsigned text attempted to open a browser");
+
+        let mut app = App::workspace(&ctx);
+        app.updates.offer = Some(update::test_offer());
+        app.updates.preview = Some(preview);
+        let draw = |app: &mut App| {
+            offscreen_frame(&ctx, RawInput::default(), |ui| app.update_dialog(ui.ctx()))
+        };
+        draw(&mut app);
+        let confirmation = draw(&mut app);
+        text_position(&confirmation, tr("Yes, install and restart"));
+        text_position(&confirmation, tr("What's New"));
+        assert!(!confirmation.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text().contains("example.invalid") || t.galley.text() == tr("View release on GitHub"))));
+        app.updates.notes = Some(Notes::Offered);
+        draw(&mut app);
+        let reading = draw(&mut app);
+        text_position(&reading, external);
+        assert!(
+            !reading
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == tr("Yes, install and restart")))
+        );
+        app.dismiss_notes();
+        assert_eq!(
+            app.updates.offer.as_ref().unwrap().version.to_string(),
+            "1.2.3"
+        );
+        assert_eq!(app.updates.tasks_started, 0);
+    }
+
+    #[test]
+    fn installed_notes_remain_available_while_a_manual_check_is_running() {
+        let ctx = Context::default();
+        configure(&ctx);
+        for busy in [false, true] {
+            let (send, rx) = mpsc::channel();
+            let mut updates = State {
+                incoming: busy.then_some(rx),
+                ..Default::default()
+            };
+            let frame = |events| {
+                offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 395., 350.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| assert!(updates.card(ui, &mut true).is_none()),
+                )
+            };
+            click_label(frame, tr("Changelog"));
+            assert!(updates.notes == Some(Notes::Installed));
+            assert_eq!(updates.tasks_started, 0);
+            if busy {
+                assert!(
+                    send.send(Event::Checked(Some(update::test_offer()), None))
+                        .is_ok()
+                );
+                assert!(updates.poll().is_none());
+                assert!(updates.offer.is_none() && updates.incoming.is_some());
+                updates.notes = None;
+                assert!(updates.poll().is_none());
+                assert!(updates.offer.is_some() && updates.incoming.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_upgrade_shows_bundled_notes_and_never_starts_a_network_task() {
+        let cached = serde_json::json!({
+            "repository": update::repository_url(),
+            "notes": {"version":format!("v{}", update::CURRENT), "body":"Cached text", "published_at":null}
+        }).to_string();
+        for (previous, enabled, shown, legacy_cache) in [
+            (None, true, false, None),
+            (Some("invalid"), true, false, None),
+            (Some("0.3.0"), false, false, None),
+            (Some("0.3.0"), true, true, None),
+            (Some("0.3.0"), true, true, Some("{")),
+            (Some("0.3.0"), true, true, Some(cached.as_str())),
+            (Some(update::CURRENT), true, false, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("desktop.json");
+            let cache = dir
+                .path()
+                .join("release-notes")
+                .join(format!("{}.json", update::CURRENT));
+            if let Some(legacy) = legacy_cache {
+                std::fs::create_dir(cache.parent().unwrap()).unwrap();
+                std::fs::write(&cache, legacy).unwrap();
+            }
+            let saved = serde_json::json!({
+                "last_changelog_version":previous,
+                "show_changelog_after_updates":enabled,
+                "welcome_complete":true
+            });
+            std::fs::write(&file, saved.to_string()).unwrap();
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            let (tx, _) = mpsc::channel();
+            app.updates.install = Some(tx);
+            let show = |app: &mut App, focused| {
+                offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        focused,
+                        ..Default::default()
+                    },
+                    |ui| app.poll_update(ui.ctx()),
+                );
+            };
+            app.msg = "Device status".into();
+            show(&mut app, false);
+            assert!(!app.updates.startup_checked && !app.updates.modal());
+            show(&mut app, true);
+            assert!(app.updates.startup_checked);
+            assert_eq!(app.msg, "Device status");
+            assert_eq!(app.updates.notes == Some(Notes::AfterUpdate), shown);
+            assert!(app.updates.incoming.is_none() && app.updates.offer.is_none());
+            if shown {
+                app.change_device(super::super::units::Destination::Primary(None));
+                assert!(!app.devices.returning_home());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), saved.to_string());
+                app.dismiss_notes();
+            }
+            show(&mut app, true);
+            assert!(!app.updates.modal() && app.updates.incoming.is_none());
+            assert_eq!(app.updates.tasks_started, 0);
+            assert_eq!(std::fs::read_to_string(cache).ok().as_deref(), legacy_cache);
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(stored["last_changelog_version"], update::CURRENT);
+        }
+    }
+
+    #[test]
+    fn starting_in_the_tray_waits_for_a_real_foreground_before_displaying_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("desktop.json");
+        let saved = br#"{"last_changelog_version":"0.3.0","welcome_complete":true}"#;
+        std::fs::write(&file, saved).unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.updates.install = Some(mpsc::channel().0);
+        app.startup = window::Startup::ToTray(None);
+        app.tray = Some(crate::tray::Tray::mock(&ctx, true, false));
+        let tick = |app: &mut App, focused: bool, occluded: bool| {
+            let mut input = RawInput {
+                focused,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().occluded = Some(occluded);
+            ctx.run_logic(&input, |ctx| {
+                app.try_start_in_tray(ctx);
+                app.poll_tray(ctx);
+                app.poll_update(ctx);
+            })
+        };
+        tick(&mut app, true, false);
+        let hidden = tick(&mut app, true, false);
+        assert!(
+            hidden.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Visible(false))
+        );
+        for (focused, covered) in [(true, false), (false, true), (true, true)] {
+            tick(&mut app, focused, covered);
+            assert!(!app.updates.startup_checked && !app.updates.modal());
+            assert!(!app.navigation_blocked());
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        tick(&mut app, true, false);
+        assert!(app.updates.notes == Some(Notes::AfterUpdate));
+        assert_eq!(app.updates.tasks_started, 0);
+    }
+
+    #[test]
+    fn startup_never_acknowledges_updates_after_a_settings_load_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("desktop.json");
+        let saved = br#"{"schema_version":2}"#;
+        std::fs::write(&file, saved).unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        assert!(app.devices.desktop_unavailable);
+        assert!(app.desk.message.take().is_some());
+        app.updates.install = Some(mpsc::channel().0);
+        offscreen_frame(
+            &ctx,
+            RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| app.poll_update(ui.ctx()),
+        );
+        assert!(!app.updates.startup_checked && !app.updates.modal());
+        assert!(app.desk.message.is_none());
+        assert_eq!(app.updates.tasks_started, 0);
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+    }
+
+    #[test]
+    fn post_update_notes_wait_for_the_primary_and_do_not_loop_after_a_save_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("desktop.json");
+        let saved = r#"{"last_changelog_version":"0.3.0","welcome_complete":true}"#;
+        std::fs::write(&file, saved).unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.updates.install = Some(mpsc::channel().0);
+        let display = |app: &mut App, minimized| {
+            let mut input = RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(minimized);
+            offscreen_frame(&ctx, input, |ui| app.poll_update(ui.ctx()));
+        };
+        display(&mut app, true);
+        assert!(!app.updates.startup_checked && !app.updates.modal());
+        app.startup = window::Startup::ToTray(None);
+        display(&mut app, false);
+        assert!(!app.updates.startup_checked && !app.updates.modal());
+        app.startup = window::Startup::Normal;
+        app.devices.current = Some((crate::catalog::units::Unit::new(0xc4, b"peer", 1), 2));
+        display(&mut app, false);
+        assert!(!app.updates.startup_checked && !app.updates.modal());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+
+        app.devices.current = None;
+        display(&mut app, false);
+        assert!(app.updates.notes == Some(Notes::AfterUpdate));
+        let concurrent = br#"{"hide_notices":true}"#;
+        std::fs::write(&file, concurrent).unwrap();
+        app.dismiss_notes();
+        assert!(app.desk.message.take().is_some());
+        display(&mut app, false);
+        assert!(app.updates.startup_checked && !app.updates.modal());
+        assert_eq!(app.updates.tasks_started, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), concurrent);
+    }
+
+    #[test]
+    fn only_a_committed_exit_can_hand_off_an_installer_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (send, receive) = mpsc::channel();
+        let mut state = State {
+            install: Some(send),
+            staged: Some(update::test_staged(&dir)),
+            ..State::default()
+        };
+        assert!(!state.finalize_install(false));
+        assert!(!state.status.is_empty());
+        assert!(state.staged.is_none() && state.finalize_install(true));
+        assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        state.staged = Some(update::test_staged(&dir));
+        state.cancel();
+        assert!(state.finalize_install(true));
+        assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
+
+        state.staged = Some(update::test_staged(&dir));
+        assert!(state.finalize_install(true));
+        assert!(state.staged.is_none() && receive.try_recv().is_ok());
+        assert!(state.finalize_install(true));
+        assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
+
+        drop(receive);
+        state.staged = Some(update::test_staged(&dir));
+        assert!(!state.finalize_install(true));
+        assert!(state.staged.is_none() && !state.status.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.path().join("app")).unwrap(), b"old");
     }
 
     #[test]
     fn restart_waits_for_pairing_and_queued_device_edits() {
         let mut app = App::workspace(&Context::default());
         assert!(app.restart_blocker().is_none());
+        app.exit_after_io = true;
+        assert!(app.restart_blocker().is_some());
+        app.exit_after_io = false;
         app.pair.open_for_connected(&[]);
         assert!(app.restart_blocker().is_some());
         app.pair = Default::default();
@@ -1586,7 +1351,7 @@ mod tests {
                 ..Default::default()
             };
             let mut opened = vec![];
-            let mut frame = |events| {
+            let frame = |events| {
                 offscreen_frame(
                     &ctx,
                     RawInput {
@@ -1597,29 +1362,11 @@ mod tests {
                     |ui| opened.extend(updates.card(ui, &mut true)),
                 )
             };
-            let pos = frame(vec![])
-                .shapes
-                .into_iter()
-                .find_map(|shape| match shape.shape {
-                    Shape::Text(t) if t.galley.text() == "View repository" => {
-                        Some(t.pos + t.galley.size() * 0.5)
-                    }
-                    _ => None,
-                })
-                .expect("Clickable repository link");
-            frame(vec![egui::Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos,
-                    pressed,
-                    button: PointerButton::Primary,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
+            click_label(frame, tr("View repository"));
             assert_eq!(
                 opened,
                 ["https://github.com/remesis/UnSynapsed"],
-                "width={width} busy={busy} pos={pos:?}"
+                "width={width} busy={busy}"
             );
             assert_eq!(updates.incoming.is_some(), busy);
         }

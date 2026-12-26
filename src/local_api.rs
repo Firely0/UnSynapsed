@@ -3,7 +3,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -13,6 +13,8 @@ use std::{
 };
 
 const MAX_CLIENTS: usize = 4;
+const MAX_HEADER_BYTES: usize = 8192;
+const DEFAULT_PORT: u16 = 8765;
 
 type Snapshot = (Instant, Arc<Value>, u64, Instant);
 
@@ -33,18 +35,42 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            port: 8765,
+            port: DEFAULT_PORT,
             token: String::new(),
         }
     }
 }
 impl Config {
-    pub(crate) fn from_env() -> Self {
+    pub(crate) fn initial() -> &'static Self {
+        static INITIAL: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+        INITIAL.get_or_init(|| {
+            #[cfg(not(test))]
+            return Self::from_variables(std::env::var);
+            #[cfg(test)]
+            Self::default()
+        })
+    }
+    fn from_variables(read: impl Fn(&'static str) -> Result<String, std::env::VarError>) -> Self {
+        // Only an absent port may use the default. An invalid explicit port
+        // stays unavailable until the user chooses a valid one in Settings.
+        let port = match read("UNSYNAPSED_API_PORT") {
+            Err(std::env::VarError::NotPresent) => DEFAULT_PORT,
+            Ok(value) if value.bytes().all(|b| b.is_ascii_digit()) => value.parse().unwrap_or(0),
+            _ => 0,
+        };
         Self {
-            enabled: std::env::var("UNSYNAPSED_API").ok().as_deref() == Some("1"),
-            port: std::env::var("UNSYNAPSED_API_PORT").map_or(8765, |v| v.parse().unwrap_or(0)),
-            token: std::env::var("UNSYNAPSED_API_TOKEN").unwrap_or_default(),
+            enabled: read("UNSYNAPSED_API").ok().as_deref() == Some("1"),
+            port,
+            token: read("UNSYNAPSED_API_TOKEN").unwrap_or_default(),
         }
+    }
+    fn address(&self) -> anyhow::Result<SocketAddrV4> {
+        anyhow::ensure!(
+            self.enabled && self.valid_token(),
+            "Invalid API configuration"
+        );
+        anyhow::ensure!(self.port != 0, "API port must be nonzero");
+        Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port))
     }
     pub(crate) fn valid_token(&self) -> bool {
         (32..=256).contains(&self.token.len())
@@ -69,17 +95,10 @@ impl Config {
 
 impl Server {
     pub(crate) fn start(config: &Config) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            config.enabled && config.valid_token(),
-            "Invalid API configuration"
-        );
-        let port = config.port;
-        let token = config.token.clone();
-        anyhow::ensure!(port != 0, "API port must be nonzero");
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+        let listener = TcpListener::bind(config.address()?)?;
         Self::start_listener(
             listener,
-            token,
+            config.token.clone(),
             Duration::from_millis(250),
             Duration::from_millis(500),
         )
@@ -180,9 +199,11 @@ impl Server {
     }
 
     pub(crate) fn running(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
+        !self.stop.load(Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 
     pub(crate) fn publish(&self, devices: Value) {
@@ -192,7 +213,12 @@ impl Server {
     }
 }
 
-fn update_snapshot(data: &mut (Instant, Arc<Value>, u64, Instant), devices: Value) {
+fn update_snapshot(data: &mut Snapshot, devices: Value) {
+    // A pending inventory has no new timestamp. The first valid scan, even
+    // for an empty desk, publishes a revision. Losing it revokes those rows.
+    if devices.is_null() && data.1.is_null() {
+        return;
+    }
     data.0 = Instant::now();
     if data.1.as_ref() != &devices {
         data.1 = Arc::new(devices);
@@ -216,14 +242,26 @@ impl Drop for Server {
     }
 }
 
+fn http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 #[allow(deprecated)] // ring provides the existing constant-time comparison.
 fn response(request: &str, token: &str, devices: &Value, age: Duration) -> (u16, Value) {
     let mut lines = request.split("\r\n");
     let Some(line) = lines.next() else {
         return (400, json!({"error":"bad_request"}));
     };
-    let parts: Vec<_> = line.split_ascii_whitespace().collect();
-    if parts.len() != 3 || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1") {
+    let mut parts = line.split(' ');
+    let (Some(method), Some(path), Some("HTTP/1.0" | "HTTP/1.1"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return (400, json!({"error":"bad_request"}));
+    };
+    if !http_token(method) || !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic())
+    {
         return (400, json!({"error":"bad_request"}));
     }
     let mut auth = None;
@@ -232,14 +270,10 @@ fn response(request: &str, token: &str, devices: &Value, age: Duration) -> (u16,
         let Some((name, value)) = line.split_once(':') else {
             return (400, json!({"error":"bad_request"}));
         };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-            || value.bytes().any(|b| b < 32 && b != b'\t' || b == 127)
-        {
+        if !http_token(name) || value.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
             return (400, json!({"error":"bad_request"}));
         }
+        let value = value.trim_matches([' ', '\t']);
         if name.eq_ignore_ascii_case("content-length") {
             if content_length_seen {
                 return (400, json!({"error":"unsupported_request"}));
@@ -250,11 +284,11 @@ fn response(request: &str, token: &str, devices: &Value, age: Duration) -> (u16,
             if auth.is_some() {
                 return (400, json!({"error":"duplicate_authorization"}));
             }
-            auth = Some(value.trim());
+            auth = Some(value);
         }
         if name.eq_ignore_ascii_case("origin")
             || name.eq_ignore_ascii_case("transfer-encoding")
-            || (name.eq_ignore_ascii_case("content-length") && value.trim() != "0")
+            || (name.eq_ignore_ascii_case("content-length") && value != "0")
         {
             return (400, json!({"error":"unsupported_request"}));
         }
@@ -265,10 +299,10 @@ fn response(request: &str, token: &str, devices: &Value, age: Duration) -> (u16,
     }) {
         return (401, json!({"error":"unauthorized"}));
     }
-    if parts[0] != "GET" {
+    if method != "GET" {
         return (405, json!({"error":"read_only"}));
     }
-    match parts[1] {
+    match path {
         "/api/v1/status" => (
             200,
             json!({"api_version":1,"read_only":true,"snapshot_available":devices.is_array(),"snapshot_age_ms":age.as_millis(),"device_count":devices.as_array().map(Vec::len),"snapshot_state":if devices.is_array() { "ready" } else { "pending" }}),
@@ -386,43 +420,53 @@ fn client_io<T>(
     }
 }
 
+fn read_request(
+    stream: &mut impl Read,
+    read_timeout: Duration,
+    request_timeout: Duration,
+    stop: &AtomicBool,
+) -> io::Result<Option<String>> {
+    let deadline = Instant::now() + request_timeout;
+    let mut request = Vec::new();
+    let mut buf = [0u8; 1024];
+    while request.len() < MAX_HEADER_BYTES {
+        let read_by = deadline.min(Instant::now() + read_timeout);
+        let n = client_io(stop, read_by, || stream.read(&mut buf))?;
+        if n == 0 || request.len() + n > MAX_HEADER_BYTES || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        // A terminator may straddle two reads. Avoid rescanning the entire
+        // header for every byte a slow client sends.
+        let start = request.len().saturating_sub(3);
+        request.extend_from_slice(&buf[..n]);
+        if let Some(end) = request[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            if start + end + 4 != request.len() {
+                return Ok(None);
+            }
+            return Ok(String::from_utf8(request).ok());
+        }
+    }
+    Ok(None)
+}
+
 fn serve(
     stream: &mut TcpStream,
     token: &str,
-    data: &Mutex<(Instant, Arc<Value>, u64, Instant)>,
+    data: &Mutex<Snapshot>,
     session_id: &str,
     read_timeout: Duration,
     request_timeout: Duration,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + request_timeout;
-    let mut request = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        if request.len() >= 8192 {
-            return Ok(());
-        }
-        let read_by = deadline.min(Instant::now() + read_timeout);
-        let n = client_io(stop, read_by, || stream.read(&mut buf))?;
-        if n == 0 || Instant::now() >= deadline {
-            return Ok(());
-        }
-        request.extend_from_slice(&buf[..n]);
-    }
-    if request.len() > 8192
-        || request.windows(4).position(|w| w == b"\r\n\r\n") != Some(request.len() - 4)
-    {
-        return Ok(());
-    }
-    let Ok(request) = std::str::from_utf8(&request) else {
+    let Some(request) = read_request(stream, read_timeout, request_timeout, stop)? else {
         return Ok(());
     };
     let (stamp, devices, revision, changed_at) = data
         .lock()
         .map_err(|_| std::io::Error::other("snapshot unavailable"))?
         .clone();
-    let (code, mut body) = if local_authority(request, stream.local_addr()?.port()) {
-        response(request, token, &devices, stamp.elapsed())
+    let (code, mut body) = if local_authority(&request, stream.local_addr()?.port()) {
+        response(&request, token, &devices, stamp.elapsed())
     } else {
         (400, json!({"error":"bad_request"}))
     };
@@ -468,6 +512,90 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_and_valid_settings_can_select_a_loopback_address() {
+        use std::env::VarError;
+        let token = "a".repeat(32);
+        let config = |enabled: Option<&str>, port: Result<&str, VarError>, token: &str| {
+            Config::from_variables(|name| match name {
+                "UNSYNAPSED_API" => enabled.map(str::to_owned).ok_or(VarError::NotPresent),
+                "UNSYNAPSED_API_PORT" => port.clone().map(str::to_owned),
+                "UNSYNAPSED_API_TOKEN" => Ok(token.to_owned()),
+                _ => panic!("Unexpected environment lookup"),
+            })
+        };
+        for enabled in [None, Some(""), Some("true"), Some("0"), Some("1 ")] {
+            assert!(config(enabled, Ok("8765"), &token).address().is_err());
+        }
+        for port in [
+            Ok(""),
+            Ok("0"),
+            Ok("+8765"),
+            Ok("65536"),
+            Ok("localhost:8765"),
+            Err(VarError::NotUnicode("invalid".into())),
+        ] {
+            let invalid = config(Some("1"), port, &token);
+            assert_eq!(invalid.port, 0);
+            assert!(invalid.address().is_err());
+        }
+        for invalid in [
+            "",
+            &"a".repeat(31),
+            &"a".repeat(257),
+            &format!("{token}="),
+            &format!("{token}\n"),
+        ] {
+            assert!(config(Some("1"), Ok("8765"), invalid).address().is_err());
+        }
+        for (port, expected) in [(Err(VarError::NotPresent), 8765), (Ok("12345"), 12345)] {
+            let address = config(Some("1"), port, &token).address().unwrap();
+            assert_eq!(address, SocketAddrV4::new(Ipv4Addr::LOCALHOST, expected));
+        }
+    }
+
+    #[test]
+    fn header_reader_accepts_fragmentation_and_rejects_overflow_or_pipelining() {
+        let stop = AtomicBool::new(false);
+        let timeout = Duration::from_secs(2);
+        let request = b"GET /api/v1/status HTTP/1.1\r\nHost: localhost:8765\r\n\r\n";
+        for offset in 0..=request.len() {
+            let mut reader = request[..offset].chain(&request[offset..]);
+            let parsed = read_request(&mut reader, timeout, timeout, &stop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.as_bytes(), request);
+        }
+        let exact = format!("{}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES - 4));
+        assert!(
+            read_request(&mut exact.as_bytes(), timeout, timeout, &stop)
+                .unwrap()
+                .is_some()
+        );
+        for bytes in [
+            format!("x{exact}").into_bytes(),
+            [request.as_slice(), request.as_slice()].concat(),
+            request[..request.len() - 1].to_vec(),
+            b"\xff\r\n\r\n".to_vec(),
+        ] {
+            assert!(
+                read_request(&mut bytes.as_slice(), timeout, timeout, &stop)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut unread = request.as_slice();
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            read_request(&mut unread, timeout, timeout, &stop)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(unread, request);
+    }
+
     #[test]
     fn require_one_loopback_authority_on_the_bound_port() {
         let request = |headers: &str| format!("GET /api/v1/devices HTTP/1.1\r\n{headers}\r\n\r\n");
@@ -633,6 +761,25 @@ mod tests {
         );
     }
     #[test]
+    fn a_lost_scan_revokes_the_cached_inventory_until_a_fresh_scan() {
+        let start = Instant::now() - Duration::from_secs(1);
+        let mut data = (start, Arc::new(Value::Null), 0, start);
+        update_snapshot(&mut data, Value::Null);
+        assert_eq!((data.0, data.2), (start, 0));
+        update_snapshot(&mut data, json!([{"pid":"00AF"}]));
+        assert_eq!(data.2, 1);
+        update_snapshot(&mut data, Value::Null);
+        assert!(data.1.is_null());
+        assert_eq!(data.2, 2);
+        let lost = data.0;
+        update_snapshot(&mut data, Value::Null);
+        assert_eq!((data.0, data.2), (lost, 2));
+        update_snapshot(&mut data, json!([]));
+        assert_eq!(data.2, 3);
+        assert!(data.1.as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn status_distinguishes_pending_and_empty() {
         let request = "GET /api/v1/status HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n";
         let pending = response(request, "secret", &Value::Null, Duration::ZERO).1;
@@ -658,8 +805,47 @@ mod tests {
         assert_eq!(check("Origin : https://example.com\r\n"), 400);
         assert_eq!(check("Content-Length: 0\r\nContent-Length: 0\r\n"), 400);
         assert_eq!(check("Transfer-Encoding: chunked\r\n"), 400);
+        assert_eq!(check("Content-Length: 1\r\n"), 400);
+        assert_eq!(check("Content-Length: \u{00A0}0\r\n"), 400);
+        assert_eq!(check("oRiGin: null\r\n"), 400);
         assert_eq!(check("Authorization: Bearer secret\r\n"), 400);
         assert_eq!(check("X-Test: ok\r\nContent-Length: 0\r\n"), 200);
+    }
+
+    #[test]
+    fn token_rotation_applies_to_every_endpoint_and_bad_request_lines_stay_inert() {
+        let devices = json!([{"pid":"00F1", "instance":0, "name":"example"}]);
+        let call = |line: &str, bearer: &str| {
+            let request =
+                format!("{line}\r\nHost: 127.0.0.1:8765\r\nAuthorization: Bearer {bearer}\r\n\r\n");
+            response(&request, "new", &devices, Duration::ZERO)
+        };
+        for path in [
+            "/api/v1/status",
+            "/api/v1/devices",
+            "/api/v1/devices/00F1/0",
+            "/api/v1/openapi.json",
+            "/api/v1/capabilities",
+        ] {
+            let line = format!("GET {path} HTTP/1.1");
+            assert_eq!(call(&line, "new").0, 200);
+            for invalid in ["old", "new\u{00a0}", "NEW", ""] {
+                let (code, body) = call(&line, invalid);
+                assert_eq!(code, 401);
+                assert_eq!(body, json!({"error":"unauthorized"}));
+            }
+            assert_eq!(call(&format!("PUT {path} HTTP/1.1"), "new").0, 405);
+        }
+        for line in [
+            "GET\n/api/v1/status HTTP/1.1",
+            "GET  /api/v1/status HTTP/1.1",
+            "GET /api/v1/status\tHTTP/1.1",
+            "GET /api/v1/status HTTP/1.1 extra",
+            "GET https://example.invalid/api/v1/status HTTP/1.1",
+            "GET /api/v1/status HTTP/2",
+        ] {
+            assert_eq!(call(line, "new").0, 400);
+        }
     }
     #[test]
     fn device_lookup_and_discovery() {

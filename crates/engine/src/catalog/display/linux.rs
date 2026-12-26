@@ -94,7 +94,12 @@ impl Ports {
         if let Some(target) = active {
             return self.usb.iter().find(|&t| t == target);
         }
-        let port = port?;
+        let Some(port) = port else {
+            return match self.usb.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            };
+        };
         self.usb
             .iter()
             .find(|t| std::ffi::OsStr::new(&t.usb) == port)
@@ -439,6 +444,13 @@ mod tests {
         let mut stale = first.clone();
         stale.unit = Unit::new(FAST, first.usb.as_bytes(), 1);
         assert_eq!(ports.game_target(Some(&stale), configured), None);
+        let remaining = Ports {
+            usb: vec![other.clone()],
+            panels: 1,
+        };
+        assert_eq!(remaining.game_target(None, None), Some(&other));
+        assert_eq!(remaining.game_target(Some(&first), None), None);
+        assert_eq!(remaining.game_target(None, Some(OsStr::new("1-2"))), None);
     }
 
     #[test]

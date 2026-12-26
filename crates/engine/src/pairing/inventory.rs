@@ -78,6 +78,14 @@ impl Inventory {
     pub fn devices(&self) -> impl Iterator<Item = Device> + '_ {
         self.slots.iter().flatten().copied()
     }
+    /// The OS can merge both radio children into one mouse collection.
+    /// A short dock scan identifies the Naga but cannot exclude a second slot.
+    pub fn sole_mouse(&self, pid: u16) -> bool {
+        !keyboard(pid)
+            && (!matches!(self.receiver, DOCK | HYPERFLUX) || self.count == 2)
+            && self.status(pid) == Status::Awake
+            && self.devices().count() == 1
+    }
     pub fn known(&self) -> bool {
         let mut classes = [false; 2];
         self.devices().all(|d| {
@@ -180,25 +188,28 @@ impl Review {
     pub fn expired(&self) -> bool {
         self.examined.elapsed() >= TIMEOUT
     }
-    fn validate(&mut self, receiver: u16) -> Result<()> {
+    /// Check the reviewed device before the caller unwinds temporary input
+    /// state. This does not authorize a write. Claim checks the live slots again.
+    pub fn validate(&mut self, receiver: u16, removing: Option<u16>) -> Result<()> {
         ensure!(
             !self.expired() && self.dock.pid == receiver,
             "Check the receiver again before continuing."
         );
+        if let Some(pid) = removing {
+            self.require_device(pid)?;
+        }
         self.inventory.unchanged(&Inventory::read(&mut self.dock)?)
     }
-    pub(super) fn claim(mut self, receiver: u16) -> Result<Link> {
-        self.validate(receiver)?;
-        Ok(self.dock)
-    }
-    /// Read-only preflight before the worker releases any live sessions.
-    /// remove_after() revalidates the reviewed inventory before the write.
-    pub fn validate_remove(&mut self, receiver: u16, pid: u16) -> Result<()> {
+    fn require_device(&self, pid: u16) -> Result<()> {
         ensure!(
             self.inventory.known() && self.inventory.devices().any(|d| d.pid == pid),
             "Choose a paired device from this receiver."
         );
-        self.validate(receiver)
+        Ok(())
+    }
+    pub(super) fn claim(mut self, receiver: u16) -> Result<Link> {
+        self.validate(receiver, None)?;
+        Ok(self.dock)
     }
     /// One SET, then independent read-back. A missing acknowledgment never
     /// triggers a second removal. Do not claim undo for a lost radio pairing.
@@ -214,10 +225,7 @@ impl Review {
         release: impl FnOnce(Inventory) -> Result<()>,
     ) -> Result<Inventory> {
         let before = self.inventory;
-        ensure!(
-            before.known() && before.devices().any(|d| d.pid == pid),
-            "Choose a paired device from this receiver."
-        );
+        self.require_device(pid)?;
         let examined = self.examined;
         let mut dock = self.claim(receiver)?;
         let current = Inventory::read(&mut dock)?;

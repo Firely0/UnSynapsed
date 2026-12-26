@@ -432,9 +432,7 @@ impl App {
                 Some(Dialog::Review(Box::new(recovery), report))
             }
             Transfer::Restored(lib, backup) => {
-                self.macro_library_changed();
-                self.library = lib;
-                self.load_error = None;
+                self.set_library(Ok(lib));
                 self.imports.deferred = false;
                 self.restore_profiles();
                 if !self.dirty() {
@@ -475,8 +473,7 @@ impl App {
                     ));
                 }
                 let first = change.before.macros.len();
-                self.macro_library_changed();
-                self.library = change.after;
+                self.set_library(Ok(change.after));
                 self.review_changed_links();
                 if self.welcome.is_some() {
                     self.restore_imported_profiles(&change.before);
@@ -672,6 +669,37 @@ mod tests {
         );
         assert!(units::selected().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn window_close_without_a_tray_waits_for_an_accepted_import() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        assert!(app.tray.is_none());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.imports.dialog = Some(Dialog::Working(Pending(rx, cancel.clone()), Phase::Writing));
+        let mut close = RawInput::default();
+        close
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        let output = ctx.run_logic(&close, |ctx| app.poll_tray(ctx));
+        assert!(
+            output.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::CancelClose)
+        );
+        assert!(app.exit_after_io && !app.closing && app.writing_import());
+        assert!(!cancel.load(Ordering::Acquire));
+
+        tx.send(Ok(Transfer::Written(PathBuf::from("local.backup"))))
+            .unwrap();
+        let _ =
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.import_screen(ui.ctx()));
+        assert!(!app.writing_import());
+        let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+        assert!(app.closing && !app.exit_after_io);
     }
 
     #[test]

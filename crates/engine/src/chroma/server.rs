@@ -20,7 +20,7 @@ use tokio::{
     task::{LocalSet, spawn_local},
 };
 
-const DISCOVERY: u16 = 54235;
+pub const DISCOVERY: u16 = 54235;
 const ROOT: &str = "/razer/chromasdk";
 pub(super) const MAX_APPS: usize = 8;
 // Retain the shared limit until the socket itself closes. A client

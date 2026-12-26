@@ -489,16 +489,6 @@ impl App {
                 Ok(None) => {}
             }
         }
-        #[cfg(any(windows, target_os = "macos"))]
-        if self.hardware.connected.contains(&p.pid)
-            && self
-                .library
-                .products
-                .get(&p.model)
-                .is_some_and(|set| set.selected != name)
-        {
-            self.leave_fly_profile(p.pid);
-        }
         if self.load_catalog_editor(p, name, false) && self.hardware.connected.contains(&p.pid) {
             // An explicit switch to a software-only profile supersedes the
             // previous manual slot. Never reselect it on the next launch.
@@ -605,8 +595,6 @@ impl App {
         }
     }
     pub(super) fn request_switch(&mut self, choice: Selection) {
-        #[cfg(any(windows, target_os = "macos"))]
-        self.stop_fly();
         self.resume.disconnect(choice.pid);
         if self
             .switching

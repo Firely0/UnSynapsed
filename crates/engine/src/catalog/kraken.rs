@@ -867,6 +867,7 @@ mod tests {
                 initial: Some(Reading::Lighting(initial)),
             })),
             None,
+            None,
         );
         let change = Change {
             pid,

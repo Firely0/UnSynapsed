@@ -22,6 +22,16 @@ pub(super) struct Target {
 }
 
 impl Target {
+    fn verified_unit(&self) -> bool {
+        self.unit.is_some_and(|unit| {
+            !unit.bluetooth
+                && unit.pid == self.radio.unwrap_or(self.pid)
+                && self
+                    .radio
+                    .is_none_or(|master| crate::pairing::supports(master, self.pid))
+        })
+    }
+
     fn verified_slot(&self) -> bool {
         !crate::catalog::restore::multi_slot(self.pid)
             || self
@@ -60,7 +70,9 @@ impl App {
     }
 
     pub(super) fn review_rate(&mut self, rule: Rule) {
-        let target = self.polling_target(rule.pid);
+        let Some(target) = self.live_polling_target(rule.pid) else {
+            return;
+        };
         if !target.verified_slot() {
             self.info("Read the active profile before starting Smart Polling.");
             return;
@@ -112,13 +124,22 @@ impl App {
                 .get(&pid)
                 .filter(|_| banked)
                 .cloned(),
-            unit: self
-                .hardware
-                .arrival(pid)
-                .or_else(crate::catalog::units::selected),
+            // Only the USB arrival submitted to the worker counts. A
+            // selected workspace can survive a disconnect or a failed read.
+            unit: self.hardware.arrival(pid),
             radio: self.hardware.radios.get(&pid).copied(),
             limit: self.hardware.rate_limit(pid),
         }
+    }
+
+    fn live_polling_target(&mut self, pid: u16) -> Option<Target> {
+        let target = self.polling_target(pid);
+        if target.verified_unit() {
+            return Some(target);
+        }
+        self.cancel_rate_edit(pid);
+        self.hardware.message = "The device reconnected. Read the settings again.".into();
+        None
     }
 
     pub(super) fn active_rate(&self, pid: u16) -> Option<Status> {
@@ -172,7 +193,9 @@ impl App {
     }
 
     pub(super) fn queue_manual_rate(&mut self, pid: u16, c: Control, old: u16, next: u16) {
-        let target = self.polling_target(pid);
+        let Some(target) = self.live_polling_target(pid) else {
+            return;
+        };
         self.polling_edits.waiting = Some(Draft {
             target,
             control: c,
@@ -194,7 +217,9 @@ impl App {
             self.polling_edits.waiting = None;
             return;
         }
-        let target = self.polling_target(expected.rule.pid);
+        let Some(target) = self.live_polling_target(expected.rule.pid) else {
+            return;
+        };
         self.polling_edits.waiting = Some(Draft {
             target,
             control: c,
@@ -473,6 +498,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::units::Unit;
+
+    fn attach(app: &mut App, pid: u16) {
+        app.hardware.select(pid);
+        app.hardware.connected.push(pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"device", 1));
+    }
+
     #[test]
     fn inspecting_single_slot_memory_cannot_change_the_polling_selector() {
         let mut app = App::workspace(&Context::default());
@@ -494,8 +529,7 @@ mod tests {
             let [desktop, fullscreen, ..] = *c.rates_for(pid) else {
                 continue;
             };
-            app.hardware.select(pid);
-            app.hardware.connected.push(pid);
+            attach(&mut app, pid);
             let before = app.polling_target(pid);
             app.switching.observed.insert(pid, 1);
             app.switching
@@ -518,7 +552,6 @@ mod tests {
 
     #[test]
     fn polling_confirmation_cannot_follow_reconnect_rename_slot_or_new_startup_permission() {
-        use crate::catalog::units::Unit;
         let pid = 0x2b4;
         let mut app = App::workspace(&Context::default());
         app.hardware.select(pid);
@@ -575,8 +608,7 @@ mod tests {
             let ctx = Context::default();
             let pid = 0x6e;
             let mut app = App::workspace(&ctx);
-            app.hardware.select(pid);
-            app.hardware.connected.push(pid);
+            attach(&mut app, pid);
             let c = PRODUCTS[&pid]
                 .controls
                 .iter()
@@ -593,6 +625,7 @@ mod tests {
                     slot: 0,
                     rule,
                     rate: Some(1000),
+                    live_selector: true,
                 };
                 app.hardware.polling.insert(pid, vec![status]);
                 app.queue_active_rate(
@@ -635,8 +668,7 @@ mod tests {
                 .copied()
                 .find(|c| c.polling_control())
                 .unwrap();
-            app.hardware.select(pid);
-            app.hardware.connected.push(pid);
+            attach(&mut app, pid);
             app.hardware
                 .received(pid, Ok(vec![(control, Ok(Value::Polling(1000)))]));
             app.switching.observed.insert(pid, 2);
@@ -676,9 +708,9 @@ mod tests {
             rule,
             slot: 2,
             rate: Some(1000),
+            live_selector: true,
         };
-        app.hardware.select(pid);
-        app.hardware.connected.push(pid);
+        attach(&mut app, pid);
         app.switching.observed.insert(pid, 2);
         app.hardware.polling.insert(pid, vec![status]);
         app.queue_active_rate(
@@ -726,8 +758,7 @@ mod tests {
             .copied()
             .find(|c| c.polling_control())
             .unwrap();
-        app.hardware.select(pid);
-        app.hardware.connected.push(pid);
+        attach(&mut app, pid);
         app.hardware
             .received(pid, Ok(vec![(control, Ok(Value::Polling(1000)))]));
         app.switching.observed.insert(pid, 2);
@@ -744,8 +775,66 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_workspace_cannot_supply_a_missing_or_invalid_polling_arrival() {
+        let pid = 0x6e;
+        let rule = Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 500,
+        };
+        let c = PRODUCTS[&pid]
+            .controls
+            .iter()
+            .copied()
+            .find(|c| c.switchable_polling(pid))
+            .unwrap();
+        let unit = Unit::new(pid, b"mouse", 1);
+        crate::catalog::units::Scope::Device(unit).run(|| {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.hardware.select(pid);
+            app.hardware.connected.push(pid);
+            let status = Status {
+                slot: 0,
+                rule,
+                rate: Some(1000),
+                live_selector: true,
+            };
+            for arrival in [
+                None,
+                Some(Unit::paired(pid, b"paired")),
+                Some(Unit::new(0x99, b"other", 1)),
+            ] {
+                app.hardware.arrivals = arrival.into_iter().map(|u| (pid, u)).collect();
+                app.review_rate(rule);
+                assert!(app.confirmation.is_none() && app.polling_edits.review.is_none());
+                app.queue_manual_rate(pid, c, 1000, 500);
+                assert!(!app.rate_queued(pid));
+                app.queue_active_rate(
+                    c,
+                    status,
+                    Rule {
+                        desktop: 500,
+                        ..rule
+                    },
+                    true,
+                );
+                assert!(!app.rate_queued(pid));
+            }
+            app.hardware.arrivals.insert(pid, unit);
+            app.review_rate(rule);
+            let review = app.confirmation.take().unwrap();
+            app.queue_manual_rate(pid, c, 1000, 500);
+            assert!(app.rate_queued(pid));
+            app.hardware.arrivals.clear();
+            assert!(!app.take_rate_review(&review));
+            app.flush_polling_edits(&ctx);
+            assert!(!app.rate_queued(pid) && app.pending.is_none());
+        });
+    }
+
+    #[test]
     fn replugged_receiver_invalidates_a_queued_mouse_edit() {
-        use crate::catalog::units::Unit;
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         let pid = 0xb7;
@@ -759,6 +848,7 @@ mod tests {
             .arrivals
             .insert(radio, Unit::new(radio, b"receiver", 1));
         app.queue_manual_rate(pid, c, 1000, 4000);
+        assert!(app.rate_queued(pid));
         let target = app.polling_target(pid);
         assert_eq!(target.unit, app.hardware.arrivals.get(&radio).copied());
         app.hardware
@@ -789,6 +879,7 @@ mod tests {
             rule,
             slot: 2,
             rate: Some(1000),
+            live_selector: true,
         };
         app.hardware.select(pid);
         app.hardware.connected.push(pid);

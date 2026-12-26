@@ -42,7 +42,6 @@ impl Pane {
 
     #[cfg(windows)]
     pub fn open(self) -> Result<()> {
-        use std::process::Command;
         match self {
             Self::Mixer => return super::open_url("ms-settings:apps-volume"),
             Self::Trackpad => return super::open_url("ms-settings:devices-touchpad"),
@@ -53,11 +52,11 @@ impl Pane {
         if self == Self::Color {
             let app = dir.join("colorcpl.exe");
             if app.is_file() {
-                return super::spawn(Command::new(app).current_dir(&dir));
+                return super::spawn(super::child_command(app).current_dir(&dir));
             }
             return super::open_url("ms-settings:display");
         }
-        let mut launcher = Command::new(dir.join("control.exe"));
+        let mut launcher = super::child_command(dir.join("control.exe"));
         launcher.current_dir(&dir);
         match self {
             Self::Keyboard => launcher.args(["/name", "Microsoft.Keyboard"]),
@@ -130,7 +129,7 @@ impl Pane {
         let (command, arg) = self
             .linux_target()
             .context("No supported settings app was found in /usr/bin.")?;
-        super::spawn(std::process::Command::new(command).args(arg))
+        super::spawn(super::child_command(command).args(arg))
     }
 }
 
@@ -176,13 +175,13 @@ pub fn open_character_map() -> Result<()> {
     #[cfg(windows)]
     {
         let dir = system_dir()?;
-        super::spawn(std::process::Command::new(dir.join("charmap.exe")).current_dir(dir))
+        super::spawn(super::child_command(dir.join("charmap.exe")).current_dir(dir))
     }
     #[cfg(target_os = "linux")]
     {
         let app = character_tool()
             .ok_or_else(|| anyhow::anyhow!("No system character picker was found."))?;
-        super::spawn(&mut std::process::Command::new(app))
+        super::spawn(&mut super::child_command(app))
     }
     #[cfg(target_os = "macos")]
     {

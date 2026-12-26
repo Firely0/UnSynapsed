@@ -16,6 +16,11 @@ impl Libraries {
         ui: &mut Ui,
         exclude: Option<&Path>,
     ) -> Option<SourceLibrary> {
+        // Offscreen setup tests must not enumerate the developer's libraries.
+        #[cfg(test)]
+        if self.found.is_none() && self.scan.is_none() {
+            self.found = Some(Ok((Vec::new(), Vec::new())));
+        }
         if self.found.is_none() && self.scan.is_none() {
             match Pending::spawn(|| Ok(sources::installed_with_warnings())) {
                 Ok(scan) => self.scan = Some(scan),

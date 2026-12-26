@@ -26,6 +26,14 @@ impl App {
     }
 
     pub(super) fn raptor_selected(&mut self, target: Target) {
+        // The worker has verified this exact port. Retarget before either
+        // direct navigation or history can schedule another edit.
+        let arrival = self.hardware.raptors.lighting_arrival(Some(&target));
+        self.hardware.arrivals.remove(&FAST);
+        if let Some(unit) = arrival {
+            self.hardware.arrivals.insert(FAST, unit);
+        }
+        self.reconnect.select_raptor(arrival);
         if self.resume_raptor_jump(&target) {
             return;
         }

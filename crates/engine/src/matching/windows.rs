@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     os::windows::{io::AsRawHandle, process::CommandExt},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
 };
 use windows_sys::Win32::{
@@ -24,7 +24,7 @@ pub(super) fn compare(
     base: u16,
     update: impl Fn(Progress) -> Result<bool>,
 ) -> Result<()> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = unsynapsed_base::launcher::child_command(std::env::current_exe()?)
         .arg("--compare-mice")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())

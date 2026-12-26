@@ -3,8 +3,10 @@ use super::*;
 use crate::catalog::onboard::actuation::{
     self as table, Key as Switch, Rapid, Request, Snapshot as SwitchState, Tuning,
 };
+use crate::catalog::units::Unit;
 use crate::game_keys::response;
 use std::collections::BTreeSet;
+use table::priority::{GamingGate, GateRequest, GateStatus};
 mod behavior;
 mod gaming;
 pub(in crate::ui) mod pairs;
@@ -13,7 +15,9 @@ mod priority;
 #[derive(Default)]
 pub(in crate::ui) struct Switches {
     live: Option<Box<SwitchState>>,
+    read_generation: u64,
     waiting: Option<u16>,
+    arrival: Option<Unit>,
     error: String,
     selected: BTreeSet<String>,
     separate: bool,
@@ -95,7 +99,10 @@ impl boards::Board {
 
 impl Switches {
     pub(super) fn invalidate(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            read_generation: self.read_generation,
+            ..Self::default()
+        };
     }
     pub(in crate::ui) fn gate_stopped(&mut self, pid: u16) {
         if self.waiting.is_none()
@@ -112,6 +119,7 @@ impl Switches {
             return;
         }
         self.waiting = None;
+        self.read_generation = self.read_generation.wrapping_add(1);
         match result {
             Ok(s) => {
                 self.live = Some(s);
@@ -574,6 +582,11 @@ impl App {
         }
     }
     fn switch_request(&mut self, pid: u16, edit: Option<(Box<SwitchState>, Tuning)>) {
+        if edit.is_some() && self.product.switches.arrival != self.hardware.arrival(pid) {
+            self.product.switches.invalidate();
+            self.info("Reconnect the keyboard and read switches first.");
+            return;
+        }
         self.send(Job::Actuation(Request {
             pid,
             edit,
@@ -581,39 +594,63 @@ impl App {
         }));
         if self.pending.is_some() {
             self.product.switches.waiting = Some(pid);
+            self.product.switches.arrival = self.hardware.arrival(pid);
         }
     }
-    fn switch_gaming_gate(&mut self, p: &Product, before: Box<SwitchState>, enabled: bool) {
+    fn switch_gaming_gate(
+        &mut self,
+        p: &Product,
+        before: Box<SwitchState>,
+        restore: bool,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
         let pid = p.pid;
-        let lease = if enabled {
-            let Some(unit) = self.hardware.arrival(pid) else {
-                self.info("Reconnect the keyboard and read switches first.");
-                return;
-            };
-            let profile = self
-                .library
-                .products
-                .get(&p.model)
-                .map_or("Default", |set| set.selected.as_str())
-                .to_owned();
-            let lease = std::sync::Arc::new(());
+        let unit = self
+            .hardware
+            .arrival(pid)
+            .context("Reconnect the keyboard and read switches first.")?;
+        let profile = self
+            .library
+            .products
+            .get(&p.model)
+            .map_or("Default", |set| set.selected.as_str());
+        ensure!(
+            self.product.switches.arrival == Some(unit)
+                && before.pid == pid
+                && self.pending.is_none()
+                && self.native_tap_current(unit, &before.slot, profile),
+            "Snap Tap connection changed"
+        );
+        let command = if restore {
+            let (approved, lease) = self
+                .game_keys
+                .native_tap
+                .get(&pid)
+                .context("Snap Tap session ended")?;
+            ensure!(approved == profile, "Snap Tap profile changed");
+            lease.restore(Some(unit), before)?
+        } else {
+            ensure!(
+                !self.game_keys.native_tap.contains_key(&pid),
+                "Snap Tap session already active"
+            );
+            let (lease, command) = GateRequest::start(unit, before)?;
             self.game_keys
                 .native_tap
-                .insert(pid, (profile, unit, lease.clone()));
-            Some(std::sync::Arc::downgrade(&lease))
-        } else {
-            None
+                .insert(pid, (profile.to_owned(), lease));
+            command
         };
         self.send(Job::Actuation(Request {
             pid,
             edit: None,
-            gate: Some((before, lease)),
+            gate: Some(command),
         }));
         if self.pending.is_some() {
             self.product.switches.waiting = Some(pid);
-        } else if enabled {
-            self.game_keys.native_tap.remove(&pid);
+        } else {
+            self.retire_native_tap(pid);
         }
+        Ok(())
     }
     pub(super) fn switch_panel(&mut self, ui: &mut Ui, p: &Product, customize: bool) {
         let live = p.pid != 0x244
@@ -621,13 +658,15 @@ impl App {
             && !self.catalog_preview(p.pid)
             && !self.product.preview;
         let active = self.active_catalog_slot(p.pid);
+        let arrival = self.hardware.arrival(p.pid);
         let free = self.pending.is_none() && !self.stopped;
         let state = &mut self.product.switches;
-        if state
-            .live
-            .as_ref()
-            .is_some_and(|s| !live || s.pid != p.pid || active.is_some_and(|a| a != s.slot.id))
-        {
+        if state.live.as_ref().is_some_and(|s| {
+            !live
+                || s.pid != p.pid
+                || arrival != state.arrival
+                || active.is_some_and(|a| a != s.slot.id)
+        }) {
             state.invalidate();
         }
         if live && free && state.waiting.is_none() && state.live.is_none() && state.error.is_empty()
@@ -647,7 +686,35 @@ impl App {
             .live
             .as_ref()
             .is_some_and(|s| s.snap_tap_gated);
-        let mut gaming_only = initial_gaming_only;
+        let lease = self.game_keys.native_tap.get(&p.pid);
+        let profile = self
+            .library
+            .products
+            .get(&p.model)
+            .map_or("Default", |set| set.selected.as_str());
+        // A press that straddles sleep cannot authorize a new table
+        // write, even when the keyboard and bank appear unchanged.
+        let power = self.input_generation();
+        let mut gate = priority::GateChoice {
+            scope: priority::review_scope(
+                power,
+                arrival,
+                profile,
+                self.product.switches.read_generation,
+            ),
+            enabled: initial_gaming_only,
+            available: live
+                && power.is_some()
+                && !self.hardware.inventory_failed()
+                && self.product.switches.live.as_deref().is_some_and(|s| {
+                    GamingGate::available(arrival, s)
+                        && arrival
+                            .is_some_and(|unit| self.native_tap_current(unit, &s.slot, profile))
+                }),
+            locked: lease.is_some_and(|(_, lease)| lease.status() != GateStatus::Running),
+        };
+        let mut restore = false;
+        let mut dismiss = false;
         let mut host = self
             .library
             .products
@@ -675,6 +742,31 @@ impl App {
             ui.add_space(margin);
             ui.vertical(|ui| {
                 ui.set_width(width - 2. * margin);
+                if let Some((approved, lease)) = lease {
+                    match lease.status() {
+                        GateStatus::Recovery | GateStatus::Detached => {
+                            card(ui, |ui| {
+                                heading(ui, tr("Check Snap Tap"));
+                                caption(ui, trf!("Snap Tap may be off on onboard profile {0}. Return to the original profile and read switches again.", lease.slot().id));
+                                let same_unit = arrival == Some(lease.unit()) && lease.status() == GateStatus::Recovery;
+                                if !same_unit || approved != profile {
+                                    caption(ui, tr("The original connection or profile is no longer selected. Check the table manually."));
+                                }
+                                ui.push_id(("check", gate.scope), |ui| ui.horizontal_wrapped(|ui| {
+                                    if same_unit {
+                                        let can_restore = ready && gate.available && approved == profile
+                                            && state.live.as_deref().is_some_and(|s| lease.can_restore(arrival, s));
+                                        restore = primary(ui, tr("Restore Snap Tap"), can_restore);
+                                    }
+                                    dismiss = ui.add_enabled(free, Button::new(tr("I’ll check manually"))).clicked();
+                                }));
+                            });
+                            ui.add_space(8.);
+                        }
+                        GateStatus::Stopping | GateStatus::Restoring => caption(ui, tr("Checking switch settings…")),
+                        _ => {}
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     if live
                         && ui
@@ -749,7 +841,7 @@ impl App {
                         ui.add_space(12.);
                     }
                     if table::priority_on_customize(p.pid) {
-                        next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gaming_only));
+                        next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gate));
                         ui.add_space(12.);
                     }
                     if !(table::behavior::zones(p.pid) || table::behavior::interrupts(p.pid)) {
@@ -760,16 +852,26 @@ impl App {
                 }
                 state.keyboard(ui, p, &data, &mut self.boards);
                 let switches = state.controls(ui, p, &data, ready).map(|edit| change(&state.selected, p.model, &data, edit));
-                let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gaming_only);
+                let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gate);
                 next = switches.or(priority);
             });
         });
-        if gaming_only != initial_gaming_only {
-            if live
+        if dismiss {
+            self.game_keys.native_tap.remove(&p.pid);
+            self.product.switches.invalidate();
+            return;
+        }
+        if restore || gate.enabled != initial_gaming_only {
+            if !restore && !gate.enabled {
+                if let Some((_, lease)) = lease {
+                    lease.stop();
+                }
+            } else if live
                 && ready
                 && let Some(before) = self.product.switches.live.clone()
+                && let Err(e) = self.switch_gaming_gate(p, before, restore)
             {
-                self.switch_gaming_gate(p, before, gaming_only);
+                self.info(format!("{e:#}"));
             }
             return;
         }

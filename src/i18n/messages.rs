@@ -552,7 +552,11 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
             .starts_with("{0}\n\nLinked Games → Local profiles can remap ordinary keys")
         || matches!(
             pattern.key,
-            "The pad now reports {0}." | "Could not read the current setting ({0})."
+            "The pad now reports {0}."
+                | "Could not read the current setting ({0})."
+                | "Advanced Shortcut Control input release: {0}; restoration: {1}"
+                | "Advanced Shortcut Control input: {0}; restore: {1}"
+                | "{0}; Advanced Shortcut Control cleanup: {1}"
         )
     {
         failure = translate(values[0], depth + 1);
@@ -884,6 +888,31 @@ mod tests {
             )
         );
         Language::English.activate();
+    }
+
+    #[test]
+    fn shortcut_recovery_localizes_both_diagnostics() {
+        let original = Language::current();
+        let errors = [
+            "Advanced Shortcut Control input closed",
+            "Advanced Shortcut Control device lease lost",
+        ];
+        for &language in Language::ALL {
+            language.activate();
+            for pattern in [
+                "Advanced Shortcut Control input release: {0}; restoration: {1}",
+                "Advanced Shortcut Control input: {0}; restore: {1}",
+                "{0}; Advanced Shortcut Control cleanup: {1}",
+            ] {
+                let actual = notice(render(pattern, &errors));
+                assert_eq!(
+                    actual,
+                    render(tr(pattern), &[tr(errors[0]), tr(errors[1])]),
+                    "{language:?} · {pattern}"
+                );
+            }
+        }
+        original.activate();
     }
 
     #[test]

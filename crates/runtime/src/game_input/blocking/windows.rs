@@ -3,11 +3,11 @@
 use super::{Held, Keys};
 use anyhow::{Result, bail};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -18,20 +18,64 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_APPS, VK_F4, VK_F23, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SLEEP,
-            VK_SPACE, VK_TAB,
+            VK_APPS, VK_F4, VK_F23, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SLEEP, VK_SPACE, VK_TAB,
         },
         WindowsAndMessaging::*,
     },
 };
 thread_local! {
     static BLOCK:RefCell<(Keys,Held)>=RefCell::new((Keys::default(),Held::default()));
+    static DESKTOP_LOST: Cell<bool> = const { Cell::new(false) };
     // Debug-only single slot, local to the owning hook thread. No text,
     // arbitrary key codes, timestamps, history, disk or network output.
+    #[cfg(debug_assertions)]
     static HYBRID_DEBUG:RefCell<Option<Arc<AtomicU8>>>=const { RefCell::new(None) };
     // Two setting bits, not key events. The visible owner can revise the
     // existing hook's policy without dropping its pressed/release state.
     static HYBRID_KEYS:RefCell<Option<Arc<AtomicU8>>>=const { RefCell::new(None) };
+    static HYBRID_LIVE:RefCell<Option<Arc<AtomicBool>>>=const { RefCell::new(None) };
+}
+
+// A stop or workspace handover revokes suppression immediately, even if
+// the independent HID read on the coordinator has not returned yet.
+fn authorized() -> bool {
+    HYBRID_LIVE.with(|slot| {
+        slot.try_borrow().is_ok_and(|value| {
+            value
+                .as_ref()
+                .is_none_or(|live| live.load(Ordering::Acquire))
+        })
+    })
+}
+
+fn interactive() -> bool {
+    DESKTOP_LOST.with(|lost| {
+        if !lost.get() && !crate::foreground::interactive() {
+            lost.set(true);
+        }
+        !lost.get()
+    })
+}
+
+// A press forwarded before hook installation must still get its release.
+// A later Alt-modified repeat does not transfer that ownership.
+pub(in crate::game_input) fn pressed_shortcuts(keys: Keys, down: impl Fn(u16) -> bool) -> Held {
+    let mut held = Held::default();
+    for (selected, vk, mask) in [
+        (keys.meta, VK_LWIN, 1),
+        (keys.meta, VK_RWIN, 2),
+        (keys.menu, VK_APPS, 4),
+        (keys.tab, VK_TAB, 8),
+        (keys.close, VK_F4, 16),
+        (keys.space, VK_SPACE, 32),
+        (keys.copilot, VK_F23, 64),
+        (keys.sleep, VK_SLEEP, 128),
+    ] {
+        if selected && down(vk) {
+            held.pressed |= mask;
+        }
+    }
+    held
 }
 fn hybrid_flags(keys: Keys) -> u8 {
     u8::from(keys.tab) | (u8::from(keys.close) << 1)
@@ -50,6 +94,8 @@ unsafe extern "system" fn shortcut(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         // Hybrid debug may retain one fixed shortcut classification only.
         let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
         if k.flags & LLKHF_INJECTED == 0
+            && authorized()
+            && interactive()
             && BLOCK.with(|cell| {
                 let Ok(mut state) = cell.try_borrow_mut() else {
                     return false;
@@ -77,9 +123,7 @@ unsafe extern "system" fn shortcut(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         VK_SPACE if keys.space => Some((32, alt)),
                         VK_SLEEP if keys.sleep => Some((128, true)),
                         VK_F23 if keys.copilot => {
-                            // SAFETY: only test the modifier flags for the Copilot chord.
-                            let modifier =
-                                |code: u16| (unsafe { GetAsyncKeyState(i32::from(code)) }) < 0;
+                            let modifier = crate::game_input::windows::down;
                             Some((
                                 64,
                                 modifier(VK_SHIFT)
@@ -95,6 +139,7 @@ unsafe extern "system" fn shortcut(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 // Only the two fixed Hybrid chords are observable, even when
                 // their option is unchecked. Ordinary letters, modifiers,
                 // standalone Tab/F4, releases and injected events are ignored.
+                #[cfg(debug_assertions)]
                 if down && alt {
                     let sample = match code {
                         VK_TAB => 1,
@@ -123,19 +168,26 @@ unsafe extern "system" fn shortcut(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 pub(super) struct Guard {
     ping: Option<mpsc::SyncSender<()>>,
     handle: Option<thread::JoinHandle<Result<()>>>,
+    #[cfg(debug_assertions)]
     last_shortcut: Option<Arc<AtomicU8>>,
     hybrid_keys: Option<Arc<AtomicU8>>,
     // Hybrid has already reserved ownership before entering driver mode.
     _permit: Option<crate::game_input::hybrid::physical::OwnerPermit>,
 }
 impl Guard {
-    pub(super) fn start(keys: Keys, hybrid_backend: bool) -> Result<Self> {
+    pub(super) fn start(keys: Keys, hybrid_backend: Option<Arc<AtomicBool>>) -> Result<Self> {
+        crate::game_input::windows::on_user_desktop(|| Self::install(keys, hybrid_backend))
+    }
+    fn install(keys: Keys, authorization: Option<Arc<AtomicBool>>) -> Result<Self> {
+        let hybrid_backend = authorization.is_some();
         let permit = if hybrid_backend {
             None
         } else {
             Some(crate::game_input::hybrid::physical::OwnerPermit::normal()?)
         };
+        #[cfg(debug_assertions)]
         let last_shortcut = hybrid_backend.then(|| Arc::new(AtomicU8::new(0)));
+        #[cfg(debug_assertions)]
         let debug = last_shortcut.clone();
         let hybrid_keys = hybrid_backend.then(|| Arc::new(AtomicU8::new(hybrid_flags(keys))));
         let live = hybrid_keys.clone();
@@ -144,9 +196,13 @@ impl Guard {
         let h = thread::Builder::new()
             .name("gaming-shortcuts".into())
             .spawn(crate::catalog::units::scoped(move || -> Result<()> {
-                BLOCK.with(|b| b.borrow_mut().0 = keys);
+                #[cfg(debug_assertions)]
                 HYBRID_DEBUG.with(|slot| *slot.borrow_mut() = debug);
                 HYBRID_KEYS.with(|slot| *slot.borrow_mut() = live);
+                HYBRID_LIVE.with(|slot| *slot.borrow_mut() = authorization);
+                if !authorized() || !interactive() {
+                    bail!("The active desktop changed.");
+                }
                 // SAFETY: fixed callback, current executable. Pump and unhook on this thread.
                 let hook = unsafe {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(shortcut), GetModuleHandleW(null()), 0)
@@ -154,10 +210,18 @@ impl Guard {
                 if hook.is_null() {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                let observed = if hybrid_backend {
+                    // Both fixed options can change while the hook runs.
+                    super::hybrid::keys(true, true)
+                } else {
+                    keys
+                };
+                let inherited = pressed_shortcuts(observed, crate::game_input::windows::down);
+                BLOCK.with(|b| *b.borrow_mut() = (keys, inherited));
                 let _ = ready.send(());
                 let mut seen = Instant::now();
                 let mut msg = MSG::default();
-                while seen.elapsed() < Duration::from_secs(4) {
+                while seen.elapsed() < Duration::from_secs(4) && authorized() && interactive() {
                     match rx.try_recv() {
                         Ok(()) => seen = Instant::now(),
                         Err(mpsc::TryRecvError::Empty) => {}
@@ -179,11 +243,15 @@ impl Guard {
                 if unsafe { UnhookWindowsHookEx(hook) } == 0 {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                if DESKTOP_LOST.with(Cell::get) {
+                    bail!("The active desktop changed.");
+                }
                 Ok(())
             }))?;
         let mut guard = Self {
             ping: Some(tx),
             handle: Some(h),
+            #[cfg(debug_assertions)]
             last_shortcut,
             hybrid_keys,
             _permit: permit,
@@ -202,6 +270,7 @@ impl Guard {
         live.store(hybrid_flags(next), Ordering::Release);
         Ok(())
     }
+    #[cfg(debug_assertions)]
     pub(super) fn debug_shortcut(&self) -> Option<Option<(&'static str, bool)>> {
         if self.handle.as_ref().is_none_or(|h| h.is_finished()) {
             return None;
@@ -211,7 +280,10 @@ impl Guard {
             .map(|last| decode_shortcut(last.load(Ordering::Relaxed)))
     }
     pub(super) fn stop(&mut self) -> Result<()> {
-        self.last_shortcut = None;
+        #[cfg(debug_assertions)]
+        {
+            self.last_shortcut = None;
+        }
         self.hybrid_keys = None;
         self.ping.take();
         if let Some(h) = self.handle.take() {
@@ -231,6 +303,7 @@ impl Guard {
         Ok(())
     }
 }
+#[cfg(debug_assertions)]
 fn decode_shortcut(sample: u8) -> Option<(&'static str, bool)> {
     match sample {
         1 => Some(("Alt + Tab", false)),
@@ -250,6 +323,36 @@ impl Drop for Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arming_during_a_held_key_always_passes_the_original_release() {
+        for vk in [VK_TAB, VK_F4] {
+            let mut held =
+                pressed_shortcuts(super::super::hybrid::keys(true, true), |key| key == vk);
+            let (mask, on) = hybrid_selection(vk, true, 3).unwrap();
+            assert!(held.stop(mask, true, on));
+            assert!(!held.stop(mask, false, false));
+            assert!(held.stop(mask, true, on));
+            assert!(held.stop(mask, false, false));
+            assert_eq!(held, Held::default());
+        }
+    }
+
+    #[test]
+    fn test_support_refuses_both_installers() {
+        for hybrid in [None, Some(Arc::new(AtomicBool::new(true)))] {
+            assert!(Guard::start(super::super::hybrid::keys(true, true), hybrid).is_err());
+        }
+    }
+    #[test]
+    fn cancellation_revokes_the_live_filter_without_waiting_for_led_io() {
+        let live = Arc::new(AtomicBool::new(true));
+        HYBRID_LIVE.with(|slot| *slot.borrow_mut() = Some(live.clone()));
+        assert!(authorized());
+        live.store(false, Ordering::Release);
+        assert!(!authorized());
+        HYBRID_LIVE.with(|slot| *slot.borrow_mut() = None);
+        assert!(authorized());
+    }
     #[test]
     fn live_option_change_keeps_the_original_release_balanced() {
         let mut held = Held::default();
@@ -287,6 +390,7 @@ mod tests {
         assert_eq!(hybrid_selection(VK_LWIN, true, 3), None);
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn only_fixed_hybrid_debug_outcomes_decode() {
         assert_eq!(decode_shortcut(0), None);

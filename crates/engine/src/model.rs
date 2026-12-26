@@ -454,6 +454,15 @@ impl Slot {
             identity: None,
         }
     }
+    /// The first bank can be a built-in default without a UUID. Number
+    /// and label alone cannot pin a replaceable named bank for later writes.
+    pub fn identifies_bank(&self) -> bool {
+        self.id == 1
+            || (self.id != 0
+                && self
+                    .identity
+                    .is_some_and(|id| id != [0; 16] && id != [u8::MAX; 16]))
+    }
     pub fn matches(&self, actual: &Self) -> bool {
         self.id == actual.id
             && self.label == actual.label

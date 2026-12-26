@@ -62,15 +62,12 @@ fn fixture(pid: u16) -> (Session, Rc<RefCell<Data>>) {
         ignored: false,
     }));
     (
-        Session(
-            Some((
-                Link {
-                    pid,
-                    io: Box::new(Mock(d.clone(), [0; 90], pid)),
-                },
-                vec![],
-            )),
-            None,
+        Session::from_controls(
+            Link {
+                pid,
+                io: Box::new(Mock(d.clone(), [0; 90], pid)),
+            },
+            vec![],
             None,
         ),
         d,

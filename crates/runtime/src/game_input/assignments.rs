@@ -252,6 +252,10 @@ impl Config {
         self.assignments.legacy_macros
     }
     pub fn conflicts_with(&self, key: u8) -> bool {
+        #[cfg(windows)]
+        if self.block.keys().sources().any(|usage| usage == key) {
+            return true;
+        }
         // Legacy macro mode enables all five M keys at once. Reserve
         // F13–F17 for conflict checks without filtering unassigned keys.
         self.uses(key) || (self.legacy_macros().is_some() && (104..=108).contains(&key))
@@ -784,6 +788,7 @@ mod tests {
             stream: None,
             typing: false,
             active: None,
+            filter_claim: None,
             legacy_host: None,
             legacy: None,
             dpi_lease: None,

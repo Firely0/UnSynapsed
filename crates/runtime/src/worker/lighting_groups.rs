@@ -122,7 +122,7 @@ impl Session {
         self.require_app_lighting(pid)?;
         let arrival = self.arrivals.get(&master).copied();
         #[cfg(target_os = "linux")]
-        let arrival = if master == crate::catalog::display::FAST && self.raptors.usb.len() > 1 {
+        let arrival = if master == crate::catalog::display::FAST {
             // The Linux Raptor editor selects a stand independently of DRM.
             self.raptors.selected_arrival()
         } else {
@@ -319,6 +319,18 @@ impl Session {
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => {
                 self.require_app_lighting(r.pid)?
             }
+            Job::Change(c)
+                if matches!(
+                    c.control,
+                    Control::Zone { .. }
+                        | Control::Effect { .. }
+                        | Control::Brightness { .. }
+                        | Control::SmartDimming
+                        | Control::Ports
+                ) =>
+            {
+                self.require_app_lighting(c.pid)?
+            }
             _ => {}
         }
         if let Job::Change(c) = job
@@ -386,6 +398,52 @@ impl Session {
 use crate::catalog::dynamic_lighting::{self, Owner};
 #[cfg(windows)]
 impl Session {
+    pub(super) fn has_lighting_restorations(&self) -> bool {
+        !self.lighting_disabled
+            && (self.adaptive.has_sessions()
+                || self.panels.tokens().next().is_some()
+                || self.games.active()
+                || !self.extra.power_status().is_empty())
+    }
+
+    // Do not restore a dark level or send a Studio frame on the strength
+    // of a pre-suspend LampArray reading. A full controller scan follows
+    // on the normal worker path, including publication of new owners.
+    pub(super) fn revalidate_lighting_owners_on_wake(&mut self) {
+        self.last_scan = None;
+        if self.lighting_disabled || self.usb.is_empty() || unsynapsed_engine::TEST_SUPPORT {
+            return;
+        }
+        let fresh = crate::catalog::units::discover().unwrap_or_default();
+        let safe = self.recheck_lighting(&fresh, dynamic_lighting::scan);
+        self.retain_lighting(&safe);
+    }
+
+    fn recheck_lighting(
+        &mut self,
+        fresh: &crate::catalog::units::Discovery,
+        scan: impl FnOnce(&[u16], &BTreeMap<u16, Unit>) -> dynamic_lighting::Owners,
+    ) -> Vec<u16> {
+        let stable = |&pid: &u16| {
+            let master = self.radios.get(&pid).copied().unwrap_or(pid);
+            fresh.usb.contains(&master)
+                && self
+                    .arrivals
+                    .get(&master)
+                    .is_some_and(|old| !old.bluetooth && fresh.arrivals.get(&master) == Some(old))
+        };
+        let mut retained = self.usb.iter().copied().filter(stable).collect::<Vec<_>>();
+        let observed = scan(&retained, &self.arrivals);
+        retained.extend(self.radios.keys().copied().filter(stable));
+        // Forget active lighting on every missing arrival. Keep previously
+        // detected LampArrays blocked until inventory confirms ownership.
+        // A failed scan must not turn a legacy device into a LampArray.
+        let prior: Vec<_> = self.usb.iter().chain(self.radios.keys()).copied().collect();
+        let allowed = self.update_owners(&prior, observed);
+        retained.retain(|pid| allowed.contains(pid));
+        retained
+    }
+
     pub(super) fn scan_lighting_owners(&mut self, usb: &[u16], retained: &[u16]) -> Vec<u16> {
         self.update_owners(retained, dynamic_lighting::scan(usb, &self.arrivals))
     }
@@ -526,6 +584,78 @@ impl Session {
 mod tests {
     use super::*;
     use crate::brightness::{Request, Targets, Turns};
+    #[test]
+    fn starting_and_stopping_rules_never_acquires_a_later_arrival() {
+        let pid = 0x025d;
+        let unit = Unit::new(pid, b"keyboard", 1);
+        let mut session = Session::default();
+        session.usb.push(pid);
+        let settings = scenes::adaptive::Settings {
+            profile: "Work".into(),
+            slot: None,
+            options: scenes::adaptive::Options {
+                display: true,
+                ..Default::default()
+            },
+        };
+        for target in [None, Some(settings)] {
+            let mut request = super::super::Request {
+                id: RequestId(1),
+                job: Job::LightingRule(scenes::adaptive::Request { pid, target }),
+                arrival: None,
+            };
+            session.arrivals.insert(pid, unit);
+            assert!(!session.current_request(&request));
+            request.arrival = Some(unit);
+            assert!(session.current_request(&request));
+            session.arrivals.insert(pid, Unit::new(pid, b"keyboard", 2));
+            assert!(!session.current_request(&request));
+            session.arrivals.clear();
+            assert!(!session.current_request(&request));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_rechecks_controller_ownership_and_attachment_before_restoring_levels() {
+        let ids = [0x025d, 0x028d, 0x0295, 0x026b, 0x011a];
+        let mut session = Session::default();
+        session.usb.extend(ids);
+        for pid in ids {
+            session.arrivals.insert(pid, Unit::new(pid, b"keyboard", 1));
+            if pid != 0x011a {
+                session.owners.insert(pid, Owner::App);
+            }
+        }
+        let mut fresh = crate::catalog::units::Discovery {
+            usb: ids.to_vec(),
+            arrivals: session.arrivals.clone(),
+            ..Default::default()
+        };
+        fresh
+            .arrivals
+            .insert(0x026b, Unit::new(0x026b, b"keyboard", 2));
+        let safe = session.recheck_lighting(&fresh, |stable, _| {
+            assert!(!stable.contains(&0x026b));
+            [(0x025d, Owner::Windows), (0x0295, Owner::App)].into()
+        });
+        assert_eq!(safe, [0x0295, 0x011a]);
+        assert_eq!(session.owners[&0x025d], Owner::Windows);
+        assert_eq!(session.owners[&0x028d], Owner::Unverified);
+        assert_eq!(session.owners[&0x026b], Owner::Unverified);
+        assert!(
+            session
+                .recheck_lighting(&Default::default(), |_, _| Default::default())
+                .is_empty()
+        );
+        assert!(
+            ids[..4]
+                .iter()
+                .all(|&id| session.require_app_lighting(id).is_err())
+        );
+        assert!(session.require_app_lighting(0x011a).is_ok());
+    }
+
     #[cfg(windows)]
     #[test]
     fn handoff_requires_the_same_direct_usb_device_and_global_lighting_permission() {

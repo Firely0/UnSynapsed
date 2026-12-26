@@ -1,13 +1,13 @@
 //! Device-specific wheel observation. Run Raw Input in a separate process
 //! so its mouse registration cannot replace winit's. Raw Input identifies
 //! the sender but cannot selectively suppress the legacy wheel message.
-use super::{Detents, MAX_HOLD, queue_ticks, verified_handles};
+use super::{Detents, Heartbeat, MAX_HOLD, SOURCE_CHANGED, queue_ticks, verified_handles};
 use crate::catalog::{onboard::local::raw_wheel, units::Unit};
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{Read, Write},
     os::windows::{io::AsRawHandle, process::CommandExt},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
     thread,
     time::{Duration, Instant},
@@ -36,27 +36,27 @@ impl Drop for Helper {
     }
 }
 
-fn held(key: u8, start: Instant, alive: &AtomicBool) -> bool {
+fn held(key: u8, heartbeat: &Heartbeat, alive: &AtomicBool) -> bool {
     alive.load(Ordering::Acquire)
-        && start.elapsed() < MAX_HOLD
+        && heartbeat.current()
         && crate::controls::pressed(key).unwrap_or(false)
 }
 
 pub(super) fn listen(
     key: u8,
     unit: Unit,
-    start: Instant,
+    heartbeat: &Heartbeat,
     alive: &AtomicBool,
     ticks: &AtomicI32,
     wake: &crate::wake::Wake,
 ) -> Result<()> {
     let mut child = Helper(
-        Command::new(std::env::current_exe()?)
+        unsynapsed_base::launcher::child_command(std::env::current_exe()?)
             .arg("--dpi-wheel-input")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()?,
     );
     let input = child.0.stdin.as_mut().context("Missing wheel input pipe")?;
@@ -69,68 +69,68 @@ pub(super) fn listen(
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut ready = false;
     let mut detents = Detents::default();
-    while held(key, start, alive) {
-        // A dead helper must not leave a backlog of apparently live
-        // detents after a removal, reconnect or failed identity check.
-        if let Some(status) = child.0.try_wait()? {
-            if !held(key, start, alive) {
-                return Ok(());
-            }
-            let mut detail = String::new();
-            if let Some(stderr) = child.0.stderr.take() {
-                stderr.take(4096).read_to_string(&mut detail)?;
-            }
-            anyhow::bail!(
-                "Physical DPI wheel input stopped ({status}): {}",
-                detail.trim()
-            );
+    while held(key, heartbeat, alive) {
+        // A dead helper cannot authorize any buffered wheel events.
+        if child.0.try_wait()?.is_some() {
+            ensure!(!held(key, heartbeat, alive), SOURCE_CHANGED);
+            return Ok(());
         }
-        let output = child
-            .0
-            .stdout
-            .as_mut()
-            .context("Missing wheel output pipe")?;
+        let output = child.0.stdout.as_mut().context(SOURCE_CHANGED)?;
         let available = match raw_wheel::available(output) {
             Ok(n) => n,
-            Err(_) if !held(key, start, alive) => return Ok(()),
-            Err(e) => {
-                // The pipe can close just before the process exit is observable.
-                // Give the next iteration a chance to collect its error report.
-                if Instant::now() < deadline || ready {
-                    thread::sleep(Duration::from_millis(10));
-                    if child.0.try_wait()?.is_some() {
-                        continue;
-                    }
-                }
-                return Err(e).context("Physical DPI wheel output pipe closed");
-            }
+            Err(_) if !held(key, heartbeat, alive) => return Ok(()),
+            Err(_) => anyhow::bail!(SOURCE_CHANGED),
         };
         if !ready {
             if available != 0 {
                 let mut response = [0];
                 output.read_exact(&mut response)?;
-                ensure!(response[0] == READY, "Unexpected DPI wheel response");
+                ensure!(response[0] == READY, SOURCE_CHANGED);
                 ready = true;
             } else {
-                ensure!(Instant::now() < deadline, "DPI wheel did not respond");
+                ensure!(Instant::now() < deadline, SOURCE_CHANGED);
             }
         } else {
-            // Signed two-byte deltas preserve high-resolution wheel steps.
-            // A partial packet is left in the pipe until it is complete.
-            // Limit the drain so release and cancellation stay responsive.
-            for _ in 0..(available / 2).min(64) {
-                if !held(key, start, alive) {
-                    return Ok(());
-                }
-                let mut packet = [0; 2];
-                output.read_exact(&mut packet)?;
-                let n = detents.add(i32::from(i16::from_le_bytes(packet)));
-                queue_ticks(ticks, n, wake);
+            let steps = drain(output, available, &mut detents, || {
+                held(key, heartbeat, alive)
+            })?;
+            // Discard the whole burst if the source or lease has expired.
+            if !held(key, heartbeat, alive) {
+                return Ok(());
             }
+            ensure!(child.0.try_wait()?.is_none(), SOURCE_CHANGED);
+            queue_ticks(ticks, steps, wake);
         }
         thread::sleep(Duration::from_millis(8));
     }
     Ok(())
+}
+
+// A partial two-byte step stays in the pipe until it is complete. Drain a
+// bounded burst, preserving signed high-resolution motion between reads.
+fn drain(
+    output: &mut impl Read,
+    available: u32,
+    detents: &mut Detents,
+    current: impl Fn() -> bool,
+) -> Result<i32> {
+    let mut steps = 0;
+    for _ in 0..(available / 2).min(64) {
+        if !current() {
+            return Ok(0);
+        }
+        let mut packet = [0; 2];
+        output.read_exact(&mut packet).context(SOURCE_CHANGED)?;
+        steps += detents.add(i32::from(i16::from_le_bytes(packet)));
+    }
+    Ok(steps)
+}
+
+// Initial arrival notifications are normal. Explicit removal of a selected
+// device must end the gesture even if Windows has already recycled its handle.
+fn same_devices(expected: &[usize], current: &[usize], removed: Option<usize>) -> bool {
+    removed.is_none_or(|h| !expected.contains(&h))
+        && super::same_sources(expected, current.iter().copied())
 }
 
 fn handshake(bytes: &[u8; HANDSHAKE]) -> Result<(u16, u8, [u8; 24])> {
@@ -162,8 +162,16 @@ fn run() -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     let mut request = [0; HANDSHAKE];
+    ensure!(
+        raw_wheel::available(&rx)? == HANDSHAKE as u32,
+        "Unexpected DPI wheel request"
+    );
     rx.read_exact(&mut request)?;
     let (pid, key, token) = handshake(&request)?;
+    ensure!(
+        !crate::TEST_SUPPORT && crate::controls::pressed(key)?,
+        "Inactive sensitivity shortcut"
+    );
     let start = Instant::now();
     // Register before enumerating: device changes during identification
     // are queued and invalidate this gesture instead of rebinding it.
@@ -218,18 +226,9 @@ fn run() -> Result<()> {
                 }
             }
             WM_INPUT_DEVICE_CHANGE => {
-                // Registration can deliver initial arrival notifications.
-                // Never adopt a new handle during an existing gesture.
-                ensure!(
-                    msg.wParam != 2 // GIDC_REMOVAL
-                        || !handles.contains(&(msg.lParam as usize)),
-                    "Selected DPI wheel source removed"
-                );
+                let removed = (msg.wParam == GIDC_REMOVAL as usize).then_some(msg.lParam as usize);
                 let (current, _) = verified_handles(pid, token)?;
-                ensure!(
-                    current.len() == handles.len() && current.iter().all(|h| handles.contains(h)),
-                    "Selected DPI wheel source set changed"
-                );
+                ensure!(same_devices(&handles, &current, removed), SOURCE_CHANGED);
             }
             WM_CLOSE => anyhow::bail!("DPI wheel receiver closed"),
             WM_TIMER => {}
@@ -242,9 +241,8 @@ fn run() -> Result<()> {
 }
 
 pub fn helper() {
-    if let Err(error) = run() {
-        // stdout is reserved for the binary wheel protocol.
-        let _ = writeln!(std::io::stderr(), "{error:#}");
+    if run().is_err() {
+        // stdout carries only the binary protocol. Never echo raw paths or tokens.
         std::process::exit(1);
     }
 }
@@ -253,6 +251,36 @@ pub fn helper() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn keep_the_original_arrival_across_notifications() {
+        let handles = &[17, 42];
+        assert!(same_devices(handles, &[42, 17], None));
+        assert!(same_devices(handles, &[17, 42], Some(3)));
+        assert!(!same_devices(handles, &[17, 42], Some(42)));
+        assert!(!same_devices(handles, &[17, 17], None));
+        assert!(!same_devices(handles, &[42, 23], None));
+    }
+    #[test]
+    fn partial_high_resolution_packets_never_outlive_a_hold() {
+        let mut detents = Detents::default();
+        let mut input = &[60, 0, 60, 0, 136, 255][..];
+        assert_eq!(drain(&mut input, 3, &mut detents, || true).unwrap(), 0);
+        assert_eq!(input.len(), 4);
+        assert_eq!(drain(&mut input, 2, &mut detents, || true).unwrap(), 1);
+        assert_eq!(drain(&mut input, 2, &mut detents, || true).unwrap(), -1);
+        assert!(drain(&mut input, 2, &mut detents, || true).is_err());
+
+        let held = std::cell::Cell::new(true);
+        let bytes = [120, 0].repeat(70);
+        let mut input = bytes.as_slice();
+        assert_eq!(
+            drain(&mut input, 140, &mut detents, || held.replace(false)).unwrap(),
+            0
+        );
+        assert_eq!(input.len(), 138);
+        assert_eq!(drain(&mut input, 138, &mut detents, || true).unwrap(), 64);
+        assert_eq!(input.len(), 10);
+    }
     #[test]
     fn handshake_requires_nonzero_identity_and_allowed_hold_key() {
         let mut bytes = [0; HANDSHAKE];
@@ -266,6 +294,9 @@ mod tests {
         bytes[at + 2] = 68;
         assert!(handshake(&bytes).is_err());
         bytes[at + 2] = 115;
+        bytes[at..at + 2].fill(0);
+        assert!(handshake(&bytes).is_err());
+        bytes[at] = 1;
         bytes[0] = 0;
         assert!(handshake(&bytes).is_err());
     }

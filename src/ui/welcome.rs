@@ -14,6 +14,7 @@ enum Action {
     Back,
     Save,
     Done,
+    Features,
     Start,
     Finish,
     Previous,
@@ -27,10 +28,13 @@ enum Step {
 }
 
 pub(super) struct Welcome {
+    // Only public product IDs, display numbers and read-only disclosures cross
+    // workspace boundaries. Resolve text after the language picker runs.
+    pub(super) other_features: Vec<Features>,
     step: Step,
     scan_started: bool,
+    from_import: bool,
     scan_since: Option<std::time::Instant>,
-    device_order: Vec<u16>,
     lookup: Option<Pending<Option<PathBuf>>>,
     detected: Option<PathBuf>,
     libraries: imports::Libraries,
@@ -43,6 +47,14 @@ pub(super) struct Welcome {
     pending: Option<Pending<(Review, Option<String>)>>,
     review: Option<Review>,
     error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Features {
+    pub pid: u16,
+    pub receiver: Option<u16>,
+    pub number: Option<usize>,
+    pub rows: Vec<(&'static str, style::FeatureDisclosure)>,
 }
 
 fn is_export(path: &Path) -> bool {
@@ -82,10 +94,11 @@ fn stage(
 impl Welcome {
     pub(super) fn new() -> Self {
         Self {
+            other_features: Vec::new(),
             step: Step::Devices,
             scan_started: false,
+            from_import: false,
             scan_since: None,
-            device_order: Vec::new(),
             manual: false,
             lookup: None,
             detected: None,
@@ -193,34 +206,227 @@ impl Welcome {
         }
     }
 
+    fn connected_features(&self, app: &App) -> Vec<Features> {
+        let mut features = self.other_features.clone();
+        app.collect_setup_features(&mut features);
+        features.sort_by_cached_key(|entry| {
+            let p = &crate::catalog::PRODUCTS[&entry.pid];
+            (device_order(p.family, p.name, p.model), p.pid, entry.number)
+        });
+        features
+    }
+
+    fn features(
+        ui: &mut Ui,
+        app: &mut App,
+        products: &[&crate::catalog::Product],
+        features: &[Features],
+    ) {
+        for entry in features {
+            let p = &crate::catalog::PRODUCTS[&entry.pid];
+            ui.add_space(6.);
+            let multiple = products
+                .iter()
+                .any(|other| other.model == p.model && other.pid != p.pid);
+            let name = entry
+                .number
+                .map_or_else(|| p.name.to_owned(), |n| format!("{} ({n})", p.name));
+            let name = if multiple || entry.receiver.is_some() {
+                let connection = entry
+                    .receiver
+                    .as_ref()
+                    .and_then(|radio| crate::catalog::PRODUCTS.get(radio))
+                    .map_or_else(|| tr(p.variant).to_owned(), |r| trf!("via {0}", r.name));
+                format!("{name} · {connection} ({:04X})", p.pid)
+            } else {
+                name
+            };
+            Frame::new()
+                .fill(BG)
+                .inner_margin(12)
+                .corner_radius(4)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        let (image, _) = ui.allocate_exact_size(vec2(82., 64.), Sense::hover());
+                        if !app.photos.draw(ui, p.model, image) {
+                            app.artwork.device_symbol(ui, p.family, image.center(), 44.);
+                        }
+                        ui.label(RichText::new(name).strong().color(GREEN));
+                    });
+                    for &(title, badge) in &entry.rows {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(tr(title)).color(INK).strong());
+                            badge.show(ui);
+                        });
+                        if let Some(help) = feature_description(
+                            title,
+                            badge == style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA,
+                        ) {
+                            caption(ui, tr(help));
+                        }
+                    }
+                });
+        }
+        if features.is_empty() {
+            caption(
+                ui,
+                tr("No experimental features are enabled by this setup."),
+            );
+        }
+    }
+
+    fn progress(&self, ui: &mut Ui, show_features: bool) {
+        let steps = [
+            (Step::Devices, "Connected hardware"),
+            (Step::Import, "Import"),
+            (Step::Features, "Experimental features"),
+        ];
+        let steps = if show_features {
+            &steps[..]
+        } else {
+            &steps[..2]
+        };
+        ui.horizontal_top(|ui| {
+            let count = steps.len() as f32;
+            let width = (ui.available_width() - (count - 1.) * ui.spacing().item_spacing.x) / count;
+            for (index, &(step, label)) in steps.iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    let (bar, _) = ui.allocate_exact_size(vec2(width, 3.), Sense::hover());
+                    let current = self.step as usize;
+                    ui.painter()
+                        .rect_filled(bar, 1., if index <= current { GREEN } else { EDGE });
+                    ui.label(
+                        RichText::new(tr(label))
+                            .size(12.)
+                            .color(if self.step == step { GREEN } else { INK }),
+                    );
+                });
+            }
+        });
+    }
+
+    fn hardware(
+        &mut self,
+        ui: &mut Ui,
+        app: &mut App,
+        products: &[&crate::catalog::Product],
+        scanning: bool,
+    ) {
+        // Group duplicate transport artwork only. Feature
+        // eligibility below stays per real connection.
+        let mut names = products.to_vec();
+        let mut seen = std::collections::BTreeSet::new();
+        names.retain(|p| seen.insert(p.model));
+        ui.horizontal_wrapped(|ui| {
+            heading(ui, tr("Connected hardware"));
+            ui.label(RichText::new(format!("({})", names.len())).color(Color32::GRAY));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !scanning
+                    && app.pending.is_none()
+                    && !app.stopped
+                    && command(ui, tr("Rescan USB")).clicked()
+                {
+                    self.scan_since = Some(std::time::Instant::now());
+                    app.discover();
+                }
+            });
+        });
+        let columns = if ui.available_width() >= 560. {
+            3
+        } else if ui.available_width() >= 350. {
+            2
+        } else {
+            1
+        };
+        let width = (ui.available_width() - (columns - 1) as f32 * 8.) / columns as f32;
+        let mut products: Vec<_> = names.iter().copied().map(Some).collect();
+        if scanning
+            && self
+                .scan_since
+                .is_some_and(|s| s.elapsed() < Duration::from_secs(15))
+        {
+            products.push(None);
+        }
+        for chunk in products.chunks(columns) {
+            ui.horizontal(|ui| {
+                for p in chunk {
+                    Frame::new()
+                        .fill(BG)
+                        .corner_radius(5)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.set_width((width - 16.).max(40.));
+                            ui.vertical_centered(|ui| {
+                                if let Some(p) = p {
+                                    let (image, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 80.),
+                                        Sense::hover(),
+                                    );
+                                    if !app.photos.draw(ui, p.model, image) {
+                                        app.artwork.device_symbol(
+                                            ui,
+                                            p.family,
+                                            image.center(),
+                                            44.,
+                                        );
+                                    }
+                                    ui.label(RichText::new(p.name).size(13.).color(INK));
+                                } else {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), 80.),
+                                        Layout::centered_and_justified(
+                                            eframe::egui::Direction::TopDown,
+                                        ),
+                                        |ui| {
+                                            ui.spinner();
+                                        },
+                                    );
+                                    ui.label(tr("Checking USB devices…"));
+                                }
+                            });
+                        });
+                }
+            });
+            ui.add_space(5.);
+        }
+        if products.is_empty() {
+            caption(
+                ui,
+                tr("No devices detected. Browse offline or reconnect a device."),
+            );
+        }
+    }
+
     fn show(&mut self, ctx: &Context, app: &mut App) -> Action {
         if self.step == Step::Devices && !self.scan_started {
             self.scan_started = true;
+            // Reuse the startup inventory. Never reconnect a live editor or
+            // start another scan just because setup reopened.
+            if app.scan.is_none()
+                && !app.hardware.inventory_current
+                && app.connected_products().is_empty()
+                && app.pending.is_none()
+                && !app.stopped
+                && !app.online
+            {
+                app.discover();
+            }
             self.scan_since = Some(std::time::Instant::now());
-            app.discover();
         }
         let scanning = app.scan.is_some();
-        let can_continue = !scanning
-            || self
-                .scan_since
-                .is_some_and(|start| start.elapsed() >= Duration::from_secs(15));
         if scanning {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        // Preserve discovery order, deduplicating connection variants by model.
-        let mut names = std::collections::BTreeMap::new();
-        for pid in app.hardware.connected_models() {
-            if let Some(p) = crate::catalog::PRODUCTS.get(&pid) {
-                names.entry(p.model).or_insert(p);
-                if !self.device_order.contains(&p.model) {
-                    self.device_order.push(p.model);
-                }
-            }
+        let mut products = app.connected_products();
+        products.sort_by_cached_key(|p| (device_order(p.family, p.name, p.model), p.pid));
+        let features = self.connected_features(app);
+        let show_features = self.step == Step::Features || !features.is_empty();
+        if self.step == Step::Import {
+            self.poll(ctx);
         }
-        if !scanning {
-            self.device_order.retain(|model| names.contains_key(model));
-        }
-        self.poll(ctx);
         if self.step == Step::Import && self.pending.is_none() && self.review.is_none() {
             ctx.input(|i| match i.raw.dropped_files.as_slice() {
                 [one] => self.drop_file(one.path()),
@@ -249,8 +455,7 @@ impl Welcome {
                 let (header, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
                 let icon = header.left_center() + vec2(19., 0.);
-                ui.painter().circle_filled(icon, 18., GREEN);
-                text(ui, icon, Align2::CENTER_CENTER, "US", 16., BLACK);
+                app.artwork.symbol(ui, "home", icon, 36.);
                 let picker = app.language_menu(ui, header.right_center());
                 let title = trf!("Welcome to {0}", crate::APP_NAME);
                 let start = header.left_center() + vec2(50., 0.);
@@ -261,121 +466,40 @@ impl Welcome {
                     .galley(start - vec2(0., galley.size().y / 2.), galley, INK);
                 let load_error = app.load_error.clone();
                 ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
-                    for (index, (step, label)) in [(Step::Devices, "Connected hardware"), (Step::Import, "Import"), (Step::Features, "Experimental features")].into_iter().enumerate() {
-                        ui.vertical(|ui| {
-                            ui.set_width(width);
-                            let (bar, _) = ui.allocate_exact_size(vec2(width, 3.), Sense::hover());
-                            let current = self.step as usize;
-                            ui.painter().rect_filled(bar, 1., if index <= current { GREEN } else { EDGE });
-                            ui.label(RichText::new(tr(label)).size(12.).color(if self.step == step { GREEN } else { INK }));
-                        });
-                    }
-                });
+                self.progress(ui, show_features);
                 ui.separator();
                 let mut allow = false;
                 ScrollArea::vertical()
                     .id_salt(("setup-body", self.step as usize, self.review.is_some()))
                     .max_height((available.height() - 250.).clamp(100., 520.))
                     .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        match self.step {
-                            Step::Devices => {
-                                ui.horizontal(|ui| {
-                                    heading(ui, tr("Connected hardware"));
-                                    ui.label(RichText::new(format!("({})", names.len())).color(Color32::GRAY));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if !scanning && command(ui, tr("Rescan USB")).clicked() {
-                                            self.scan_since = Some(std::time::Instant::now());
-                                            app.discover();
-                                        }
-                                    });
+                    .show(ui, |ui| match self.step {
+                        Step::Devices => self.hardware(ui, app, &products, scanning),
+                        Step::Import => allow = self.body(ui, load_error.as_deref()),
+                        Step::Features => {
+                            ui.horizontal_wrapped(|ui| {
+                                heading(ui, tr("Experimental features"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let id = Id::new("welcome-feature-about");
+                                    let open =
+                                        ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                                    if command(ui, tr("About feature labels")).clicked() {
+                                        ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+                                    }
                                 });
-                                let columns = if ui.available_width() >= 560. { 3 } else { 2 };
-                                let width = (ui.available_width() - (columns - 1) as f32 * 8.) / columns as f32;
-                                let mut products: Vec<_> = self.device_order.iter()
-                                    .filter_map(|model| names.get(model).copied().map(Some))
-                                    .collect();
-                                products.sort_by_key(|p| p.map(|p| device_order(p.family, p.name, p.model)));
-                                if scanning { products.push(None); }
-                                for chunk in products.chunks(columns) {
-                                    ui.horizontal(|ui| {
-                                        for p in chunk {
-                                            Frame::new().fill(BG).corner_radius(5).inner_margin(8).show(ui, |ui| {
-                                                ui.set_width((width - 16.).max(40.));
-                                                ui.vertical_centered(|ui| {
-                                                    if let Some(p) = p {
-                                                    let (image, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.), Sense::hover());
-                                                    if !app.photos.draw(ui, p.model, image) {
-                                                        app.artwork.device_symbol(ui, p.family, image.center(), 44.);
-                                                    }
-                                                    ui.label(RichText::new(p.name).size(13.).color(INK));
-                                                    } else {
-                                                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 80.), Layout::centered_and_justified(eframe::egui::Direction::TopDown), |ui| { ui.spinner(); });
-                                                        ui.label(tr("Checking USB devices…"));
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    });
-                                    ui.add_space(5.);
-                                }
-                                if names.is_empty() && app.scan.is_none() {
-                                    caption(ui, tr("No devices detected. Browse offline or reconnect a device."));
-                                }
+                            });
+                            if ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(Id::new("welcome-feature-about")))
+                                .unwrap_or(false)
+                            {
+                                feature_about(ui);
                             }
-                            Step::Import => allow = self.body(ui, load_error.as_deref()),
-                            Step::Features => {
-                                ui.horizontal(|ui| {
-                                    heading(ui, tr("Experimental features"));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let id = Id::new("welcome-feature-about");
-                                        let open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                                        if command(ui, tr("About feature labels")).clicked() {
-                                            ui.ctx().data_mut(|d| d.insert_temp(id, !open));
-                                        }
-                                    });
-                                });
-                                if ui.ctx().data(|d| d.get_temp::<bool>(Id::new("welcome-feature-about"))).unwrap_or(false) {
-                                    feature_about(ui);
-                                }
-                                caption(ui, tr("Available experimental features for your connected devices."));
-                                let devices = experimental(app);
-                                if devices.is_empty() {
-                                    caption(ui, tr("No experimental features are enabled by this setup."));
-                                }
-                                for (model, name, features) in devices {
-                                    ui.add_space(8.);
-                                    Frame::new().fill(BG).inner_margin(12).corner_radius(4).show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            let (image, _) = ui.allocate_exact_size(vec2(82., 64.), Sense::hover());
-                                            app.photos.draw(ui, model, image);
-                                            ui.label(RichText::new(name).strong().color(GREEN));
-                                        });
-                                        for (feature, native, official) in features {
-                                            ui.separator();
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(RichText::new(tr(feature)).color(INK).strong());
-                                                let disclosure = match (feature, native) {
-                                                    ("Advanced Shortcut Control", _) => crate::ui::style::FeatureDisclosure::hybrid_gaming(),
-                                                    ("On-the-fly Sensitivity", false) => crate::ui::style::FeatureDisclosure::fly(),
-                                                    ("Smart Dimming", false) => crate::ui::style::FeatureDisclosure::software_dimming(model),
-                                                    ("Sleep or Shutdown" | "Sleep" | "Shutdown", _) => crate::ui::style::FeatureDisclosure::software_with_origin(true, true),
-                                                    ("Dim lighting when idle", _) => crate::ui::style::FeatureDisclosure::software_with_origin(true, true),
-                                                    (_, true) => crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA,
-                                                    _ => crate::ui::style::FeatureDisclosure::software_with_origin(official, true),
-                                                };
-                                                disclosure.show(ui);
-                                            });
-                                            if let Some(description) = feature_description(feature, native) {
-                                                caption(ui, tr(description));
-                                            }
-                                        }
-                                    });
-                                }
-                            }
+                            caption(
+                                ui,
+                                tr("Available experimental features for your connected devices."),
+                            );
+                            Self::features(ui, app, &products, &features);
                         }
                     });
                 ui.add_space(14.);
@@ -385,12 +509,24 @@ impl Welcome {
                     Step::Import => self.buttons(ui, allow, load_error.is_none()),
                     step => {
                         let mut next = Action::None;
-                        ui.horizontal(|ui| {
-                            if step == Step::Features && command(ui, tr("Back")).clicked() { next = Action::Previous; }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if step == Step::Devices && primary(ui, tr("Get Started"), can_continue) { next = Action::Start; }
-                                if step == Step::Features && primary(ui, tr("Continue to Dashboard"), true) { next = Action::Finish; }
-                            });
+                        ui.horizontal_wrapped(|ui| {
+                            if step == Step::Devices
+                                && command(ui, tr("Import profiles and macros…")).clicked()
+                            {
+                                next = Action::Start;
+                            }
+                            if step == Step::Features && command(ui, tr("Back")).clicked() {
+                                next = Action::Previous;
+                            }
+                            if primary(ui, tr("Continue to Dashboard"), true) {
+                                next = Action::Finish;
+                            }
+                            if step == Step::Devices
+                                && show_features
+                                && command(ui, tr("Experimental features")).clicked()
+                            {
+                                next = Action::Features;
+                            }
                         });
                         next
                     }
@@ -605,13 +741,15 @@ fn feature_description(feature: &str, native: bool) -> Option<&'static str> {
         "Sensitivity Matcher" => {
             "Match the sensitivity of your mouse to a previously calibrated mouse."
         }
-        "Smart Dimming" if native => "Dim the mouse during wireless use with its onboard sensor.",
-        "Smart Dimming" => "Dim lighting during wireless use to save power.",
+        "Smart Dimming" if native => product_page::settings::EXPERIMENTAL_NATIVE_DIMMING,
+        "Smart Dimming" => product_page::settings::POINTER_DIMMING,
+        "Sensitivity Clutch" => {
+            "Hold the assigned mouse button to temporarily change DPI. Release it to restore your previous DPI."
+        }
+        "Gaming Mode" => product_page::settings::AUTO_GAMING_MODE,
         "Dim lighting when idle" => "Display and idle detection run while UnSynapsed is open.",
-        "Sleep" => "Turn off lighting before sleep. Brightness returns on wake.",
-        "Shutdown" => "Turn off lighting before shutdown.",
-        "Sleep or Shutdown" => {
-            "Turn off lighting before sleep or shutdown. Brightness returns on wake."
+        "Sleep" | "Shutdown" | "Sleep or Shutdown" => {
+            product_page::settings::power_description(feature)
         }
         "Advanced Shortcut Control" => {
             "Alt+Tab and Alt+F4 pass through unless selected for blocking. Uses the native Gaming Mode indicator; optional blocking affects all keyboards."
@@ -639,156 +777,76 @@ fn device_order(family: &str, name: &str, model: u16) -> (u8, String, u16) {
     (priority, name.to_lowercase(), model)
 }
 
+const FEATURE_LABELS: [(&str, &str); 5] = [
+    ("BETA", style::BETA_TOOLTIP),
+    ("Unofficial", style::UNOFFICIAL_TOOLTIP),
+    (
+        "Native feature",
+        "The device handles this feature. Availability depends on the connection.",
+    ),
+    ("Software-based", style::SOFTWARE_TOOLTIP),
+    (
+        "Software-based (Windows)",
+        "Requires UnSynapsed running on Windows.",
+    ),
+];
+
 fn feature_about(ui: &mut Ui) {
-    Frame::new().fill(BG).inner_margin(12).corner_radius(4).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(tr("Understanding experimental features")).strong().color(INK));
-        caption(ui, tr("UnSynapsed expands device functionality through hardware capabilities, software implementations and experimental integrations. These labels help you understand how each feature works, its requirements and potential limitations."));
-        for (label, detail) in [
-            ("BETA", "This feature is under active development. Behavior may vary depending on your device, firmware version, connection type and operating system. Unexpected behavior or temporary interruptions may occur. User feedback helps improve compatibility and reliability."),
-            ("Unofficial", "This feature extends your device beyond the functionality officially offered by Razer. Although the hardware may be capable of supporting it, the implementation has not been officially validated by the manufacturer. Compatibility may change with firmware updates."),
-            ("Native", "This feature communicates directly with capabilities provided by your device's hardware or firmware. Depending on the implementation, settings may continue to work without UnSynapsed running. Availability can vary between wired and wireless connections."),
-            ("Software-based", "This feature is implemented and managed by UnSynapsed rather than independently by the device firmware. The application must remain running, including in the system tray. Device disconnections, system sleep or another application controlling the device may temporarily interrupt its operation."),
-            ("Software-based (Windows)", "This implementation relies on Windows-specific system services or APIs, such as input monitoring, application detection or power events. It requires UnSynapsed to remain running and may not be available on other operating systems."),
-        ] {
-            ui.separator();
-            ui.label(RichText::new(tr(label)).strong().color(INK));
-            caption(ui, tr(detail));
-            ui.add_space(4.);
-        }
-        ui.separator();
-        caption(ui, tr("Multiple labels may appear together because they describe different aspects of a feature: its implementation, official support, platform requirements and development status."));
-    });
-}
-
-type ExperimentalFeature = (&'static str, bool, bool);
-type ExperimentalDevice = (u16, &'static str, Vec<ExperimentalFeature>);
-
-fn experimental(app: &App) -> Vec<ExperimentalDevice> {
-    let mut rows =
-        std::collections::BTreeMap::<u16, (&'static str, Vec<ExperimentalFeature>)>::new();
-    for pid in app.hardware.connected_models() {
-        // A dock-synthesized wired endpoint is not proof of other live capabilities.
-        if !app.hardware.connected.contains(&pid) {
-            if crate::catalog::smart_dimming::unofficial_native(pid)
-                && app.hardware.dock_route(pid).is_some()
-                && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
-            {
-                rows.entry(p.model)
-                    .or_insert((p.name, vec![("Smart Dimming", true, false)]));
+    Frame::new()
+        .fill(BG)
+        .inner_margin(12)
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (label, detail) in FEATURE_LABELS {
+                ui.label(RichText::new(tr(label)).strong().color(INK));
+                caption(ui, tr(detail));
+                ui.add_space(4.);
             }
-            continue;
-        }
-        let Some(p) = crate::catalog::PRODUCTS.get(&pid) else {
-            continue;
-        };
-        let mut features = Vec::new();
-        if p.software_switching() {
-            features.push((
-                "Smart Polling Rate Switcher",
-                false,
-                crate::ui::style::official_polling(p.model),
-            ));
-        }
-        if App::software_fly_card_available(p) {
-            features.push(("On-the-fly Sensitivity", false, false));
-        }
-        if App::software_clutch_card_available(p) {
-            features.push(("Sensitivity Clutch", false, false));
-        }
-        if crate::catalog::local_stages(pid) {
-            features.push((
-                "Sensitivity Stages",
-                false,
-                crate::ui::style::official_stages(p.model),
-            ));
-        }
-        if cfg!(windows)
-            && crate::catalog::gaming::hybrid::test_connection(pid)
-            && app
-                .hardware
-                .arrival(pid)
-                .is_some_and(|unit| unit.pid == pid && !unit.bluetooth)
-        {
-            features.push(("Advanced Shortcut Control", false, true));
-        }
-        if crate::game_keys::software_snap_tap(p) {
-            features.push(("Snap Tap", false, crate::game_keys::official_snap_tap(p)));
-        }
-        if crate::catalog::scenes::adaptive::unofficial_dimming(pid) {
-            features.push((
-                "Smart Dimming",
-                false,
-                crate::catalog::smart_dimming::official_model(p.model),
-            ));
-        }
-        if crate::catalog::smart_dimming::unofficial_native(pid)
-            && app.hardware.dock_route(pid).is_some()
-        {
-            features.retain(|(name, _, _)| *name != "Smart Dimming");
-            features.push(("Smart Dimming", true, false));
-        }
-        if crate::catalog::scenes::adaptive::idle_fallback(pid) {
-            features.push(("Dim lighting when idle", false, false));
-        }
-        // Match the shared Switch Off Lighting card, including OS capabilities.
-        let lighting = crate::catalog::scenes::adaptive::idle_range(pid).is_some()
-            || crate::panels::for_tab(p.model, "Lighting")
-                .iter()
-                .any(|panel| panel.title == "Switch Off Lighting");
-        if lighting && !crate::catalog::system::dual_power(pid) {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            if crate::catalog::scenes::adaptive::desktop_power_supported(
-                pid,
-                app.hardware.desktop_power_capabilities,
-            ) {
-                let caps = app.hardware.desktop_power_capabilities;
-                let label = match (caps.sleep, caps.shutdown) {
-                    (true, true) => "Sleep or Shutdown",
-                    (true, false) => "Sleep",
-                    (false, true) => "Shutdown",
-                    (false, false) => unreachable!(),
-                };
-                features.push((label, false, true));
-            }
-            #[cfg(target_os = "linux")]
-            if crate::catalog::scenes::adaptive::candidate(pid) {
-                features.push(("Sleep or Shutdown", false, true));
-            }
-        }
-        if product_page::settings::welcome_matcher(p) {
-            features.push(("Sensitivity Matcher", false, false));
-        }
-        if !features.is_empty() {
-            let row = rows.entry(p.model).or_insert((p.name, Vec::new()));
-            for feature in features {
-                if !row.1.contains(&feature) {
-                    row.1.push(feature);
-                }
-            }
-        }
-    }
-    let mut devices: Vec<_> = rows
-        .into_iter()
-        .map(|(model, (name, features))| (model, name, features))
-        .collect();
-    devices.sort_by_key(|(model, name, _)| {
-        let family = crate::catalog::PRODUCTS
-            .values()
-            .find(|p| p.model == *model)
-            .map_or("Other", |p| p.family);
-        device_order(family, name, *model)
-    });
-    devices
+        });
 }
 
 impl App {
+    pub(super) fn collect_setup_features(&self, features: &mut Vec<Features>) {
+        let mut seen = std::collections::BTreeSet::new();
+        for pid in self.local_endpoints().filter(|&pid| seen.insert(pid)) {
+            let Some(p) = crate::catalog::PRODUCTS.get(&pid) else {
+                continue;
+            };
+            let rows = product_page::settings::experimental(self, p);
+            if rows.is_empty() {
+                continue;
+            }
+            let receiver = self.hardware.radios.get(&pid).copied();
+            // Twins may have different rules or routes. Only coalesce cards
+            // whose disclosure and connection are actually identical.
+            if let Some(shared) = features
+                .iter_mut()
+                .find(|entry| entry.pid == pid && entry.receiver == receiver && entry.rows == rows)
+            {
+                shared.number = None;
+            } else {
+                features.push(Features {
+                    pid,
+                    receiver,
+                    number: self.devices.current.map(|(_, number)| number),
+                    rows,
+                });
+            }
+        }
+    }
+
     fn advance_welcome(&mut self, dialog: &mut Welcome) -> bool {
-        if experimental(self).is_empty() {
+        if dialog.connected_features(self).is_empty() {
             self.finish_welcome();
             self.go(Screen::Dashboard);
             return true;
         } else {
+            dialog.from_import = dialog.step == Step::Import;
+            dialog.pending = None;
+            // Skip can be reversed with Back. Retain the existing path lookup
+            // without running it twice or discarding the manual fallback.
+            dialog.review = None;
             dialog.step = Step::Features;
         }
         false
@@ -800,6 +858,9 @@ impl App {
             dialog.error = None;
             self.info("Import complete. Your selections were saved locally. Device settings are unchanged.");
             if !self.advance_welcome(&mut dialog) {
+                // The import has already been saved. Back returns to the
+                // device inventory, not the source we have just applied.
+                dialog.from_import = false;
                 self.welcome = Some(dialog);
             }
         }
@@ -816,7 +877,10 @@ impl App {
                 ctx.request_repaint();
             }
             Action::Previous => {
-                dialog.step = if dialog.step == Step::Features {
+                dialog.pending = None;
+                dialog.review = None;
+                dialog.error = None;
+                dialog.step = if dialog.step == Step::Features && dialog.from_import {
                     Step::Import
                 } else {
                     Step::Devices
@@ -853,7 +917,7 @@ impl App {
                 dialog.review = None;
                 dialog.error = None;
             }
-            Action::Done | Action::Skip => {
+            Action::Features | Action::Done | Action::Skip => {
                 if self.advance_welcome(&mut dialog) {
                     return;
                 }
@@ -875,6 +939,214 @@ impl App {
 mod tests {
     use super::*;
 
+    fn frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+        crate::ui::offscreen_frame(
+            ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 840., 560.)),
+                events,
+                ..Default::default()
+            },
+            |ui| app.import_screen(ui.ctx()),
+        )
+    }
+
+    fn click(ctx: &Context, app: &mut App, text: &str) {
+        // Allow the modal to settle after the step or language changes.
+        for _ in 0..4 {
+            frame(ctx, app, vec![]);
+        }
+        let output = frame(ctx, app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        assert!(pos.x > 0. && pos.x < 840. && pos.y > 40. && pos.y < 560.);
+        frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn feature_legend_is_localized_and_read_only_in_every_language() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let original = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            if language != Language::English {
+                for key in FEATURE_LABELS
+                    .iter()
+                    .map(|pair| pair.1)
+                    .chain(["About feature labels"])
+                {
+                    assert_ne!(tr(key), key, "{language:?} · {key}");
+                }
+            }
+            for width in [280., 560.] {
+                let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    feature_about(ui);
+                });
+                assert!(output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(t) if t.galley.text() == tr("Native feature"))
+                }));
+            }
+        }
+        original.activate();
+    }
+
+    #[test]
+    fn welcome_only_lists_eligible_features_on_the_connected_route() {
+        use crate::ui::style::FeatureDisclosure as Badge;
+        let mut app = App::workspace(&Context::default());
+        let features =
+            |a: &App, pid| product_page::settings::experimental(a, &crate::catalog::PRODUCTS[&pid]);
+        let dim = |a: &App, pid| {
+            features(a, pid)
+                .into_iter()
+                .find(|row| row.0 == "Smart Dimming")
+                .map(|row| row.1)
+        };
+        assert!(features(&app, 0xab).is_empty());
+        app.hardware.connected = vec![0xaa, 0xab, 0x10d];
+        assert_eq!(dim(&app, 0xaa), Some(Badge::UNOFFICIAL_NATIVE_BETA));
+        assert_eq!(dim(&app, 0xab), Some(Badge::software_dimming(0xaa)));
+        app.hardware.radios.insert(0xab, 0xa4);
+        assert_eq!(dim(&app, 0xab), Some(Badge::UNOFFICIAL_NATIVE_BETA));
+        app.hardware.lighting_disabled = true;
+        assert_eq!(dim(&app, 0xab), None);
+        assert_eq!(
+            features(&app, 0x10d).iter().any(|row| row.0 == "Snap Tap"),
+            product_page::settings::local_keyboard_session()
+        );
+        assert!(app.pending.is_none());
+        assert!(device_order("Mouse", "Z", 99) < device_order("Keyboard", "A", 1));
+        assert!(device_order("Keyboard", "Z", 99) < device_order("Accessory", "Mouse Dock Pro", 1));
+    }
+
+    #[test]
+    fn setup_displays_both_connected_routes_when_their_features_differ() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.hardware.connected = vec![0xaa, 0xab];
+        let products = app.connected_products();
+        let features = Welcome::new().connected_features(&app);
+        let output = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 900., 1200.)),
+                ..Default::default()
+            },
+            |ui| Welcome::features(ui, &mut app, &products, &features),
+        );
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        let name = crate::catalog::PRODUCTS[&0xaa].name;
+        for suffix in ["(00AA)", "(00AB)"] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|title| title.starts_with(name) && title.ends_with(suffix)),
+                "{labels:?}"
+            );
+        }
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|&&title| title == tr("Smart Dimming"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn setup_uses_existing_devices_and_can_go_straight_to_dashboard() -> Result<()> {
+        let ctx = Context::default();
+        configure(&ctx);
+        let dir = tempfile::tempdir()?;
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.page = Screen::Settings;
+        app.welcome = Some(Welcome::new());
+        app.hardware.connected = vec![WIRED, DONGLE, 0x022b];
+        let before = app.library.clone();
+        for language in [Language::German, Language::Japanese, Language::English] {
+            language.activate();
+            configure_fonts(&ctx);
+            frame(&ctx, &mut app, vec![]);
+            let output = frame(&ctx, &mut app, vec![]);
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|&&s| s == crate::catalog::PRODUCTS[&WIRED].name)
+                    .count(),
+                1
+            );
+            assert!(labels.contains(&crate::catalog::PRODUCTS[&0x022b].name));
+            assert!(labels.contains(&tr("Continue to Dashboard")));
+            assert!(labels.contains(&tr("Import profiles and macros…")));
+            assert!(!labels.contains(&tr("Looking for local macro libraries…")));
+            assert!(app.scan.is_none());
+            let setup = app.welcome.as_ref().unwrap();
+            assert!(setup.lookup.is_none() && setup.pending.is_none() && setup.detected.is_none());
+        }
+        click(&ctx, &mut app, tr("Continue to Dashboard"));
+        assert!(app.page == Screen::Dashboard && !app.import_modal());
+        assert_eq!(app.library, before);
+        assert!(app.scan.is_none());
+        assert!(app.start_desktop() && app.welcome.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_completed_inventory_does_not_rescan_or_advertise_a_missing_step() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.hardware.inventory_current = true;
+        app.welcome = Some(Welcome::new());
+        frame(&ctx, &mut app, vec![]);
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(app.scan.is_none());
+        assert!(!output.shapes.iter().any(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Experimental features"))
+        ));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Import profiles and macros…"))));
+    }
+
     #[test]
     fn database_lookup_is_lazy_and_does_not_override_manual_source() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -893,6 +1165,17 @@ mod tests {
             Some(worker_path)
         });
         setup.open_import(|| panic!("duplicate lookup"));
+        setup.other_features.push(Features {
+            pid: 0x0226,
+            receiver: None,
+            number: Some(2),
+            rows: vec![],
+        });
+        let mut app = App::workspace(&ctx);
+        assert!(!app.advance_welcome(&mut setup));
+        assert!(setup.from_import && setup.step == Step::Features);
+        assert!(setup.lookup.is_some());
+        setup.open_import(|| panic!("Back restarted a pending lookup"));
         let dropped = dir.path().join("Macro.xml");
         setup.drop_file(&dropped);
         tx.send(())?;
@@ -949,10 +1232,11 @@ mod tests {
         ]}"#;
         std::fs::write(&source, bytes)?;
         let mut setup = Welcome {
+            other_features: Vec::new(),
             step: Step::Import,
             scan_started: true,
+            from_import: false,
             scan_since: None,
-            device_order: Vec::new(),
             lookup: None,
             detected: None,
             libraries: Default::default(),
@@ -1062,10 +1346,11 @@ mod tests {
         );
         assert_eq!(preview.after.macros.len(), 2);
         let mut welcome = Welcome {
+            other_features: Vec::new(),
             step: Step::Import,
             scan_started: true,
+            from_import: false,
             scan_since: None,
-            device_order: Vec::new(),
             lookup: None,
             detected: None,
             libraries: Default::default(),

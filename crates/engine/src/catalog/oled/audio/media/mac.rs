@@ -16,7 +16,7 @@ if application id "com.apple.Music" is running then
 end if
 return ""
 "#;
-        let result = std::process::Command::new("/usr/bin/osascript")
+        let result = unsynapsed_base::launcher::child_command("/usr/bin/osascript")
             .args(["-e", QUERY])
             .output()?;
         anyhow::ensure!(

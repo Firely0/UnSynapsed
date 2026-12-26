@@ -206,6 +206,17 @@ impl std::fmt::Display for LivePollingUnsupported {
     }
 }
 impl std::error::Error for LivePollingUnsupported {}
+
+/// The device explicitly lacks a region table. A transport error or a
+/// malformed reply must never grant permission to use a fallback selector.
+#[derive(Debug)]
+pub(crate) struct RegionsUnavailable;
+impl std::fmt::Display for RegionsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("0F/80 unsupported")
+    }
+}
+impl std::error::Error for RegionsUnavailable {}
 impl Link {
     pub fn connect(pid: u16) -> Result<Self> {
         let r = ROUTES
@@ -461,6 +472,9 @@ impl Link {
                         && (b[5] == 0 || (b[5] == 2 && b[8] == 0)) =>
                     {
                         return Err(LivePollingUnsupported.into());
+                    }
+                    5 if (class, op, len) == (15, 0x80, 80) && args.is_empty() => {
+                        return Err(RegionsUnavailable.into());
                     }
                     5 => bail!("{class:02X}/{op:02X} unsupported"),
                     s => bail!("{class:02X}/{op:02X} device status {s}"),

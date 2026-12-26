@@ -3,6 +3,7 @@
 use super::*;
 use crate::link::{ReadOnly, Transport};
 use crate::simulation::PollingProfiles;
+mod polling_owner;
 use std::{cell::RefCell, rc::Rc};
 
 type Writes = Rc<RefCell<Vec<[u8; 2]>>>;
@@ -26,6 +27,7 @@ fn recording_session(mut link: Link) -> (Session, Writes) {
     let session = Session {
         rate: Some(link.polling().unwrap()),
         observed_slot: Some(link.slot().unwrap()),
+        observed_key: link.slot().and_then(|id| link.mouse_key(id)).ok(),
         link: Some(link),
         ..Default::default()
     };
@@ -426,7 +428,7 @@ fn editing_polling_rules_preserves_the_active_override_until_the_last_rule_is_of
         smart: true,
         ..Default::default()
     };
-    session.policy = Some(profile.clone());
+    session.policy = Some(RatePolicy::default_bank(profile.clone()));
     let fields = Fields {
         policy: true,
         ..Fields::default()
@@ -445,8 +447,8 @@ fn editing_polling_rules_preserves_the_active_override_until_the_last_rule_is_of
             .unwrap();
         assert!(matches!(result, Reply::Updated(..)));
         assert_eq!(session.rate.unwrap().hz, 125);
-        assert_eq!(session.policy.as_ref().unwrap().hz, base.hz);
-        assert_eq!(session.policy.as_ref().unwrap().smart, active);
+        assert_eq!(session.policy.as_ref().unwrap().profile.hz, base.hz);
+        assert_eq!(session.policy.as_ref().unwrap().profile.smart, active);
         assert!(writes.borrow().is_empty());
     }
     session.tick();
@@ -790,9 +792,10 @@ fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result
             &library.profiles[0].name,
         )
     };
-    let Reply::ActivationUpload(ticket) =
-        session.dispatch(Job::Activate(Box::new(request()?), false))?
-    else {
+    let activate = Job::Activate(Box::new(request()?), false);
+    // A later clutch release must not put the old DPI over a new profile.
+    assert!(activate.ends_clutch());
+    let Reply::ActivationUpload(ticket) = session.dispatch(activate)? else {
         panic!("Missing macro did not ask for approval");
     };
     let mut stale = request()?;
@@ -1102,13 +1105,13 @@ fn low_battery_session(device: &PollingProfiles) -> Session {
         rate: Some(rate),
         last_power: Some(Instant::now()),
         power: (Some(10), false),
-        policy: Some(Profile {
+        policy: Some(RatePolicy::default_bank(Profile {
             hz: rate.hz,
             low: 25,
             eco: true,
             eco_hz: 125,
             ..Profile::default()
-        }),
+        })),
         ..Default::default()
     };
     assert!(matches!(
@@ -1156,10 +1159,10 @@ fn dock_profile_switch_blocks_old_rate_on_both_tick_and_shutdown() {
     for shutdown in [false, true] {
         let device = PollingProfiles::new([500; 2]);
         let (mut s, writes) = recording_session(device.link(DOCK));
-        s.policy = Some(Profile {
+        s.policy = Some(RatePolicy::default_bank(Profile {
             hz: 500,
             ..Default::default()
-        });
+        }));
         assert_eq!(s.rate.unwrap().hz, 1000);
         device.slot.set(2);
         let mut draft = Profile::default();
@@ -1221,7 +1224,7 @@ fn confirmed_store_refreshes_even_the_same_slot_and_retries_an_unstable_scan() {
         slot: 1,
     });
     let (mut session, writes) = recording_session(l);
-    session.policy = Some(Profile::default());
+    session.policy = Some(RatePolicy::default_bank(Profile::default()));
     let request = OnboardRequest {
         expected: None,
         slot: 1,
@@ -1723,19 +1726,19 @@ fn dock_population_change_returns_live_lights_and_polling_before_sharing_changes
         let link = session.link.as_mut().unwrap();
         let inventory = crate::pairing::Inventory::read(link)?;
         let baseline = link.read_light_raw(DOCK_ZONE, 1)?;
-        session.policy = Some(Profile {
+        session.policy = Some(RatePolicy::default_bank(Profile {
             hz: 1000,
             smart: true,
             ..Default::default()
-        });
+        }));
         session.rate = Some(link.set_rate(session.rate.unwrap(), 500)?);
         writes.borrow_mut().clear();
         session.release_receiver(
             session.arrival(DOCK).unwrap(),
             inventory,
             remove,
-            &AtomicBool::new(false),
             &input_mode::Modes::default(),
+            &AtomicBool::new(false),
             &|_| {},
         )?;
         assert_eq!(*writes.borrow(), [[15, 2], [15, 4], [0, 0x40]]);
@@ -1786,9 +1789,9 @@ fn dock_population_change_rejects_other_units_and_unreviewed_origins() -> Result
                 replacement,
                 inventory,
                 Some(0x290),
-                &blocked,
                 &input_mode::Modes::default(),
-                &|_| {},
+                &blocked,
+                &|_| {}
             )
             .is_err()
     );
@@ -1800,9 +1803,9 @@ fn dock_population_change_rejects_other_units_and_unreviewed_origins() -> Result
                 unit,
                 ambiguous,
                 None,
-                &blocked,
                 &input_mode::Modes::default(),
-                &|_| {},
+                &blocked,
+                &|_| {}
             )
             .is_err()
     );
@@ -1814,9 +1817,9 @@ fn dock_population_change_rejects_other_units_and_unreviewed_origins() -> Result
                 unit,
                 other,
                 None,
-                &blocked,
                 &input_mode::Modes::default(),
-                &|_| {},
+                &blocked,
+                &|_| {}
             )
             .is_err()
     );
@@ -1859,9 +1862,9 @@ fn dock_population_change_leaves_a_foreign_color_alone_and_never_retries_a_faile
                     unit,
                     inventory,
                     None,
-                    &AtomicBool::new(false),
                     &input_mode::Modes::default(),
-                    &|reply| events.borrow_mut().push(reply),
+                    &AtomicBool::new(false),
+                    &|reply| { events.borrow_mut().push(reply) }
                 )
                 .is_err()
         );
@@ -1904,8 +1907,8 @@ fn dock_population_change_never_restores_on_opt_out_sleep_or_an_unrelated_connec
             session.arrival(DOCK).unwrap(),
             inventory,
             None,
-            &AtomicBool::new(fault == 0),
             &input_mode::Modes::default(),
+            &AtomicBool::new(fault == 0),
             &|_| {},
         )?;
         assert_eq!(session.scene_tokens().is_empty(), fault != 2);
@@ -1922,22 +1925,22 @@ fn dock_population_change_does_not_release_a_naga_on_its_own_receiver() -> Resul
     session.usb = vec![DOCK, DONGLE];
     let dock = crate::catalog::units::Unit::new(DOCK, b"dock", 1);
     session.arrivals.insert(DOCK, dock);
-    session.policy = Some(Profile {
+    session.policy = Some(RatePolicy::default_bank(Profile {
         smart: true,
         hz: 500,
         ..Default::default()
-    });
+    }));
     let inventory = crate::pairing::Inventory::read(&mut crate::simulation::dock(SHARED_NAGA))?;
     session.release_receiver(
         dock,
         inventory,
         Some(DONGLE),
-        &AtomicBool::new(false),
         &input_mode::Modes::default(),
+        &AtomicBool::new(false),
         &|_| {},
     )?;
     assert_eq!(session.link.as_ref().unwrap().pid, DONGLE);
-    assert!(session.policy.is_some_and(|p| p.smart));
+    assert!(session.policy.is_some_and(|p| p.profile.smart));
     assert!(writes.borrow().is_empty());
     Ok(())
 }
@@ -1946,10 +1949,10 @@ fn dock_population_change_does_not_release_a_naga_on_its_own_receiver() -> Resul
 fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock(false));
     session.power = (Some(90), false);
-    session.policy = Some(Profile {
+    session.policy = Some(RatePolicy::default_bank(Profile {
         smart: true,
         ..Profile::default()
-    });
+    }));
     let mut scan = Inventory {
         usb: vec![DOCK],
         ..Default::default()
@@ -2032,7 +2035,7 @@ fn shared_dock_profile_keeps_other_controls_and_never_arms_a_read_only_rate() ->
             smart,
             ..Default::default()
         };
-        session.policy = Some(rule.clone());
+        session.policy = Some(RatePolicy::default_bank(rule.clone()));
         let result = session.switch_profile(profiles::Switch {
             pid: DOCK,
             target: key.clone(),
@@ -2066,7 +2069,7 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
         smart: true,
         ..Default::default()
     };
-    session.policy = Some(rule.clone());
+    session.policy = Some(RatePolicy::default_bank(rule.clone()));
     for id in [2, 1] {
         active.set(id);
         assert!(matches!(session.tick(),Some(Reply::SlotChanged(s)) if s.slot==id));
@@ -2090,6 +2093,7 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
             .policy
             .as_ref()
             .unwrap()
+            .profile
             .desired(None, false, true, "game.exe"),
         8000
     );

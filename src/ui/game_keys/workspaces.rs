@@ -63,8 +63,8 @@ impl App {
     pub(in crate::ui) fn can_delegate_keys(&self) -> bool {
         self.linked_permitted()
             && !self.exit_after_io
-            && !self.linked_inputs_paused()
-            && self.game_keys.blocks.is_none()
+            && !self.local_links_paused()
+            && self.keyboard_block_status().is_none()
             && !self
                 .game_keys
                 .linked
@@ -82,12 +82,16 @@ impl App {
         if self.game_keys.access == next {
             return Ok(());
         }
+        let mut result = if next == DesktopAccess::Selected {
+            Ok(())
+        } else {
+            self.release_keyboard_blocks()
+        };
         let state = &mut self.game_keys;
         let games = self.desk.game_links();
         state.access = next;
         state.check = None;
         state.retry_link = None;
-        let mut result = Ok(());
         // Check every release even when an earlier one failed. A failed
         // worker must not be kept for the return trip to this workspace.
         let mut retain = |session: &mut Session, remembered: bool| {
@@ -116,6 +120,9 @@ impl App {
                 .is_some_and(|g| g.local_approval.is_some());
             retain(session, remembered)
         });
+        if let Err(error) = &result {
+            state.release_error = Some(format!("Local key playback stopped. {error:#}"));
+        }
         result
     }
 }
@@ -131,28 +138,17 @@ mod tests {
         std::fs::write(&path, [])?;
         let mut app = App::workspace(&Context::default());
         app.test_desktop(&dir);
-        let pid = 0x0203;
-        let mut set = crate::product::Profiles::default();
-        set.entries.get_mut(&set.selected).unwrap()[0].insert(
-            "KEY_A".into(),
-            crate::product::Assignment {
-                binding: crate::bindings::Binding::new(crate::bindings::ActionKind::Disabled),
-                name: None,
-            },
-        );
-        // Construct an idle session without probing X11 or installing a filter.
-        // This test exercises workspace ownership, not platform eligibility.
-        let config = Config::linked(&PRODUCTS[&pid], &set, &[], Default::default())?;
-        let mut session = Session::new(
+        let pid = 0x021b;
+        let mut config = Config::default();
+        config.pairs.push([4, 7]);
+        app.game_keys.armed = Some(Session::new(
             pid,
-            set.selected,
+            "Default".into(),
             "player.exe".into(),
             path,
             config,
             &app.worker,
-        )?;
-        session.config.pairs.push([4, 7]);
-        app.game_keys.armed = Some(session);
+        )?);
         assert!(app.foreground_inputs(pid));
         app.set_desktop_access(DesktopAccess::Hidden)?;
         assert!(!app.foreground_inputs(pid));

@@ -126,7 +126,7 @@ impl Guard {
             handle: Some(handle),
         })
     }
-    fn stop(&mut self) -> Result<()> {
+    pub(super) fn stop(&mut self) -> Result<()> {
         self.ping.take();
         if let Some(h) = self.handle.take() {
             h.thread().unpark();

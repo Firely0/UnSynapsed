@@ -355,6 +355,9 @@ impl App {
         }
     }
     fn set_library(&mut self, result: anyhow::Result<Library>) {
+        // Permissions to intercept desktop keys never follow library data.
+        self.stop_keyboard_blocks();
+        self.stop_native_taps();
         self.macro_library_changed();
         match result {
             Ok(l) => {
@@ -406,7 +409,17 @@ impl App {
     // physical arrival as an interactive edit.
     fn submit(&mut self, job: Job) -> anyhow::Result<RequestId> {
         self.studio.yield_startup(&job);
-        let arrival = job.arrival_pid().and_then(|pid| self.hardware.arrival(pid));
+        let arrival = match &job {
+            Job::LightingRule(rule) => self.hardware.lighting_arrival(rule.pid),
+            Job::Change(c) if c.control == crate::catalog::Control::SmartDimming => {
+                self.hardware.smart_dimming_arrival(c.pid)
+            }
+            _ => job.arrival_pid().and_then(|pid| self.hardware.arrival(pid)),
+        };
+        #[cfg(windows)]
+        if let Some(after) = self.hybrid_after(&job) {
+            return self.worker.submit_after_hybrid(job, arrival, after);
+        }
         self.worker.submit_on(job, arrival)
     }
     fn send(&mut self, job: Job) {
@@ -489,7 +502,7 @@ impl App {
             });
             return;
         }
-        if let Job::Button(t, Some(edit)) = &job
+        if let Job::Button(t, Some(edit), ..) = &job
             && edit.upload.is_some()
             && !self.current_button_upload(*t, edit)
         {
@@ -660,7 +673,7 @@ impl App {
                         temporary && change.pid == pid
                     }
                     Job::Boss(_) => temporary && pid == crate::product::boss::MODEL,
-                    Job::Button(target, _) => temporary && target.pid == pid,
+                    Job::Button(target, ..) => temporary && target.pid == pid,
                     Job::StoreButton(plan) => plan.target().pid == pid,
                     Job::Inspect(id) => *id == pid && session.blocks_inspect(),
                     Job::Pair(..) | Job::Unpair(..) => temporary,
@@ -674,7 +687,7 @@ impl App {
                 return;
             }
         }
-        if let Job::Button(target, Some(_)) = &job {
+        if let Job::Button(target, Some(_), ..) = &job {
             self.turns.retain(|s| s.target != *target);
         }
         if let Job::Oled(r) = &job
@@ -1006,14 +1019,11 @@ impl App {
                 Reply::DesktopPowerCapabilities(caps) => {
                     self.hardware.desktop_power_capabilities = caps;
                 }
-                #[cfg(windows)]
-                Reply::HybridPower {
+                #[cfg(any(windows, target_os = "macos"))]
+                Reply::InputPower {
                     blocked,
                     generation,
-                } => {
-                    self.stop_fly();
-                    self.hybrid_power_changed(blocked, generation);
-                }
+                } => self.hybrid_power_changed(blocked, generation),
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
@@ -1058,12 +1068,12 @@ impl App {
                 Reply::CalibrateKeys(pid, result) => self.switch_calibration_reply(pid, result),
                 Reply::Actuation(pid, result) => {
                     if result.as_ref().map_or(true, |s| !s.snap_tap_gated) {
-                        self.game_keys.native_tap.remove(&pid);
+                        self.retire_native_tap(pid);
                     }
                     self.product.switches.received(pid, result);
                 }
                 Reply::SnapTapGateStopped(pid) => {
-                    self.game_keys.native_tap.remove(&pid);
+                    self.retire_native_tap(pid);
                     self.product.switches.gate_stopped(pid);
                 }
                 Reply::GlobalBrightness(report) => {
@@ -1174,7 +1184,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_button_upload(t, &edit)
                     {
-                        self.confirmation = Some(Job::Button(t, Some(*edit)));
+                        self.confirmation = Some(Job::Button(t, Some(*edit), None));
                         self.hardware.message =
                             "Saved locally. The device needs a new macro.".into();
                     } else {
@@ -1330,6 +1340,7 @@ impl App {
                                     .is_ok_and(|r| !self.hardware.same_connection(*pid, r)))
                     });
                     self.hardware.refresh(result, detect);
+                    self.retain_wheel_sources();
                     if self.online {
                         self.hardware.arriving = None;
                     }
@@ -2460,8 +2471,6 @@ impl App {
                 self.desk.message = None;
             }
         }
-        #[cfg(windows)]
-        self.hybrid_exit_dialog(&ctx);
         let time = ctx.input(|i| i.time);
         if self.msg != self.desk.last_status {
             self.desk.last_status.clone_from(&self.msg);
@@ -2562,7 +2571,7 @@ impl App {
                     notice(next.label())
                 ),
                 Job::StoreButton(plan) => self.stored_button_message(plan),
-                Job::Button(t, Some(edit)) if edit.upload.is_some() => {
+                Job::Button(t, Some(edit), ..) if edit.upload.is_some() => {
                     let retained = edit.upload.as_ref().unwrap().earlier();
                     let name = edit
                         .sequence
@@ -2594,7 +2603,7 @@ impl App {
                         previous
                     )
                 }
-                Job::Button(t, Some(edit)) => trf!(
+                Job::Button(t, Some(edit), ..) => trf!(
                     "Change {0} button {1} on {2} (1532:{3}) from “{4}” to “{5}”? This replaces the current assignment and may persist.",
                     if t.shift {
                         "Hypershift"

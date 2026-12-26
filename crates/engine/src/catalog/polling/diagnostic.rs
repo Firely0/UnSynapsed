@@ -84,7 +84,7 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
     if receiver.is_none() && p.mouse_receiver() {
         lines.push(format!("Receiver firmware  {}", version(versions.receiver)));
     }
-    let (before, rows) = verified_controls(p, &mut link)?;
+    let (before, rows, _) = verified_controls(p, &mut link)?;
     // verified_controls already attempted the independent stored GET. Do
     // not probe a second time or mix values from different samples.
     if let Some((c, Ok(Value::Polling(live)))) = rows.iter().find(|(c, result)| {
@@ -118,7 +118,7 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
     // Report the same redacted checks on the existing read-only link.
     if matches!(p.pid, 0x00a7 | 0x00a8)
         && let Some(report) =
-            crate::catalog::Session(Some((link, vec![])), None, before).button_layer_diagnostic()
+            crate::catalog::Session::from_controls(link, vec![], before).button_layer_diagnostic()
     {
         lines.push(report);
     }

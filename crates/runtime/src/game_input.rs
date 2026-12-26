@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod assignments;
 pub mod blocking;
+mod claims;
 pub mod hybrid;
 mod pointer;
 pub mod quick;
@@ -135,16 +136,9 @@ impl Config {
                 });
             // A pair's conditional activation cannot grant permission to
             // block an older shortcut disabled in the linked profile.
-            result.block = if crate::catalog::gaming::software(p)
-                || crate::catalog::gaming::hybrid::test_connection(p.pid)
-            {
-                // The shared fallback or native/advanced shortcut path
-                // owns suppression. A linked profile must not re-block
-                // Alt+Tab or Alt+F4 on a registered advanced route.
-                windows::Block::default()
-            } else {
-                windows::Block::saved(prefs, enabled)
-            };
+            // Preserve the reviewed foreground policy even on a keyboard
+            // that offers an optional, separate desktop-wide session.
+            result.block = windows::Block::saved(prefs, enabled);
             result.fullscreen_shortcuts = result.block != windows::Block::default()
                 && enabled
                     .copied()
@@ -220,6 +214,7 @@ enum Change {
 #[derive(Default)]
 struct State {
     pairs: Vec<Pair>,
+    inherited: BTreeSet<u8>,
     suppressed: BTreeSet<u8>,
     routing: assignments::Routing,
     #[cfg(any(windows, target_os = "macos", test))]
@@ -235,6 +230,7 @@ impl State {
     fn new(config: &Config) -> Self {
         Self {
             routing: Default::default(),
+            inherited: BTreeSet::new(),
             #[cfg(any(windows, target_os = "macos", test))]
             residual: [0; 2],
             suppressed: config
@@ -258,6 +254,14 @@ impl State {
         Ok(state)
     }
     fn change(&mut self, usage: u8, down: bool) -> Change {
+        // The application received the press before this listener started.
+        // Never turn a repeat into a new pair or assignment, or swallow its up.
+        if self.inherited.contains(&usage) {
+            if !down {
+                self.inherited.remove(&usage);
+            }
+            return Change::Pass;
+        }
         if let Some(change) = self.routing.change(usage, down) {
             return change;
         }
@@ -299,6 +303,21 @@ impl State {
             .iter()
             .filter_map(|p| p.active.map(|i| p.keys[i]))
     }
+    fn finish_output(
+        &mut self,
+        uncertain: Option<u8>,
+        mut release: impl FnMut(u8) -> Result<()>,
+    ) -> Result<()> {
+        // A failed swap can leave either key down. Try both releases, then
+        // every other pair and the playback worker even on a declined retry.
+        let mut result = Ok(());
+        for key in uncertain.into_iter().chain(self.held()) {
+            result = result.and(release(key).or_else(|_| release(key)));
+        }
+        self.pairs.clear();
+        self.inherited.clear();
+        result.and(self.routing.finish())
+    }
 }
 
 /// A running input filter failed to shut down cleanly. Callers must not
@@ -326,6 +345,7 @@ pub struct Session {
     typing: bool,
     activation: Activation,
     active: Option<(Target, Option<platform::Guard>)>,
+    filter_claim: Option<claims::Claim>,
     legacy_host: Option<input_mode::Host>,
     legacy: Option<input_mode::legacy::Guard>,
     dpi_lease: Option<std::sync::Arc<()>>,
@@ -352,7 +372,7 @@ impl Session {
         // A software pair requires foreground identity. Check eligibility
         // before arming the link or entering a switch travel test.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if !config.pairs.is_empty() {
+        if !unsynapsed_engine::TEST_SUPPORT && !config.pairs.is_empty() {
             platform::preflight_pairs()?;
         }
         let stream = config
@@ -374,6 +394,7 @@ impl Session {
             legacy: None,
             config,
             active: None,
+            filter_claim: None,
             dpi_lease: None,
             button_lease: None,
         })
@@ -456,6 +477,7 @@ impl Session {
         filter.map(|_| ())
     }
     fn finish_filter(&mut self) -> Result<Option<Target>> {
+        let _claim = self.filter_claim.take();
         let Some((target, guard)) = self.active.take() else {
             return Ok(None);
         };
@@ -520,7 +542,7 @@ impl Session {
             trigger,
             expected,
             expected_key: None,
-            fly_profile: None,
+            power_generation: 0,
         })
     }
     pub fn local_buttons(&mut self) -> Option<crate::catalog::buttons::live::Request> {
@@ -626,10 +648,16 @@ impl Session {
         } else {
             effective.as_ref()
         };
-        let guard = keys
-            .needs_filter()
-            .then(|| platform::Guard::start(&target, keys))
-            .transpose()?;
+        let (guard, claim) = if keys.needs_filter() {
+            ensure!(
+                !unsynapsed_engine::TEST_SUPPORT,
+                "Local input is unavailable in test builds"
+            );
+            let claim = claims::Claim::foreground(keys)?;
+            (Some(platform::Guard::start(&target, keys)?), Some(claim))
+        } else {
+            (None, None)
+        };
         // hid-razer already exposes these switches on supported Linux
         // systems. Do not take over an interface the kernel has configured.
         #[cfg(target_os = "linux")]
@@ -641,6 +669,7 @@ impl Session {
         let legacy = keys.legacy_macros().filter(|_| !native).map(|(pid, _)| pid);
         // A failing listener or legacy-mode start also needs a checked release.
         self.active = Some((target.clone(), guard));
+        self.filter_claim = claim;
         if let Some(s) = &mut self.stream {
             s.poll(Some(&target), true)?;
         }
@@ -684,6 +713,7 @@ mod tests {
                 shortcuts: true,
             },
             active: None,
+            filter_claim: None,
             legacy_host: None,
             legacy: None,
             dpi_lease: Some(std::sync::Arc::new(())),
@@ -819,6 +849,54 @@ mod tests {
         session.reconcile_live_focus(Some(&target), None);
         assert!(session.dpi_lease.is_none() && session.button_lease.is_none());
     }
+    #[test]
+    fn inherited_repeats_and_their_releases_stay_with_the_original_application() {
+        let mut state = State::new(&Config {
+            pairs: vec![[4, 7]],
+            ..Default::default()
+        });
+        state.suppressed.insert(26);
+        state.inherited.extend([4, 26]);
+        for _ in 0..5 {
+            assert_eq!(state.change(4, true), Pass);
+            assert_eq!(state.change(26, true), Pass);
+            assert!(state.held().next().is_none());
+        }
+        assert_eq!(state.change(7, true), Pass);
+        assert_eq!(state.change(4, false), Pass);
+        assert_eq!(state.change(26, false), Pass);
+        assert_eq!(state.change(26, true), Consume);
+        assert_eq!(state.change(4, true), Swap { up: 7, down: 4 });
+        assert!(state.inherited.is_empty());
+    }
+
+    #[test]
+    fn uncertain_swap_releases_both_keys_and_the_other_pairs_only_once() {
+        let mut state = State::new(&Config {
+            pairs: vec![[4, 7], [26, 22]],
+            ..Default::default()
+        });
+        assert_eq!(state.change(4, true), Pass);
+        assert_eq!(state.change(7, true), Swap { up: 4, down: 7 });
+        assert_eq!(state.change(26, true), Pass);
+        let mut attempts = Vec::new();
+        assert!(
+            state
+                .finish_output(Some(4), |key| {
+                    attempts.push(key);
+                    ensure!(key != 4, "declined release");
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(attempts, [4, 4, 7, 26]);
+        assert!(
+            state
+                .finish_output(None, |_| panic!("duplicate release"))
+                .is_ok()
+        );
+    }
+
     #[test]
     fn repeats_do_not_revive_a_held_opposite_key() {
         let mut s = State::new(&Config {

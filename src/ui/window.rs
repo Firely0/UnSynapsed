@@ -103,6 +103,7 @@ impl App {
 
     fn hide_to_tray(&mut self) -> bool {
         if self.tray.as_ref().is_some_and(crate::tray::Tray::hide) {
+            self.updates.hiding_window();
             self.end_capture();
             return true;
         }
@@ -143,19 +144,13 @@ impl App {
                 return;
             }
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        } else if self.dirty()
-            || self.hybrid_exit_needs_check()
-            || self.assignment_pending()
-            || self.pending.is_some()
-            || self.recorder.is_some()
-            || self.wifi.hue.streaming()
-            || self.wifi.controlling_room()
-            || self.wifi.busy()
-            || self.studio_dirty()
-            || self.studio_writing()
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else {
+            // The absence of a foreground draft says nothing about other
+            // physical keyboards. Let the window check them before closing.
             self.request_exit(ctx);
+            if !self.closing {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
         }
     }
 
@@ -176,6 +171,8 @@ impl App {
 
     fn advance_exit(&mut self, ctx: &Context, exit: bool) {
         if exit {
+            // Tray Exit can wait for a worker reply before request_exit.
+            self.product.stop_previews();
             self.exit_after_io = true;
             // A receiver scan can otherwise wait for a choice until timeout.
             // Let confirmed requests finish their hardware verification.
@@ -207,12 +204,7 @@ impl App {
         // tick skips run_devices while exiting. Settle the last explicit click
         // here, then let replies finish any accepted write before teardown.
         self.flush_polling_edits(ctx);
-        if self.writing_import()
-            || self.wifi.busy()
-            || self.studio_writing()
-            || self.edits_pending()
-            || self.pending.is_some()
-        {
+        if self.exit_io_pending() {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
@@ -229,6 +221,16 @@ impl App {
         }
     }
 
+    // Native close (without a tray) and tray Exit must drain the same work.
+    // In particular import completions are consumed on the next visible frame.
+    fn exit_io_pending(&self) -> bool {
+        self.writing_import()
+            || self.wifi.busy()
+            || self.studio_writing()
+            || self.edits_pending()
+            || self.pending.is_some()
+    }
+
     pub(super) fn request_exit(&mut self, ctx: &Context) {
         self.shortcuts.revoke_launches();
         self.end_capture();
@@ -237,7 +239,7 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if self.studio_writing() || self.edits_pending() || self.pending.is_some() {
+        if self.exit_io_pending() {
             self.exit_after_io = true;
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
@@ -265,18 +267,10 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(90));
             return;
         }
-        // Restore Hybrid explicitly while the hardware worker and original
-        // scoped connection are still available, rather than relying on Drop.
-        #[cfg(windows)]
-        if !self.hybrid_exit_ready(ctx) {
-            self.exit_after_io = false;
-            return;
-        }
+        // Window owns all workers and the staged installer. Leave the tray
+        // intact until every editor has finished restoring temporary state.
         self.closing = true;
-        // Remove the icon before joining workers that restore live settings.
-        #[cfg(windows)]
-        self.tray.take();
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.request_repaint();
     }
 }
 
@@ -305,6 +299,13 @@ mod tests {
         input
     }
 
+    // Exercise the same handoff as Window::tick instead of assuming that
+    // one editor alone is allowed to close the whole process.
+    fn finish(app: App, ctx: &Context) {
+        assert!(app.closing);
+        assert!(Window::create(|| app).tick(ctx));
+    }
+
     #[test]
     fn no_tray_falls_back_to_normal_quit_and_protects_dirty_macros() {
         let ctx = Context::default();
@@ -317,7 +318,10 @@ mod tests {
         );
         assert!(!app.closing);
         app.seq.steps.clear();
-        let output = ctx.run_logic(&RawInput::default(), |ctx| app.close_window(ctx));
+        let output = ctx.run_logic(&RawInput::default(), |ctx| {
+            app.close_window(ctx);
+            finish(app, ctx);
+        });
         assert_eq!(
             output.viewport_commands[&ViewportId::ROOT].as_slice(),
             &[ViewportCommand::Close]
@@ -369,13 +373,19 @@ mod tests {
             let early = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
             assert!(early.viewport_commands.is_empty());
             assert!(!app.closing && !app.exit_after_io);
-            let out = ctx.run_logic(&close_event(), |ctx| app.poll_tray(ctx));
+            let out = ctx.run_logic(&close_event(), |ctx| {
+                app.poll_tray(ctx);
+                assert_eq!(app.closing, !dirty);
+                assert!(app.tray.is_some());
+                if !dirty {
+                    finish(app, ctx);
+                }
+            });
             let cmds = &out.viewport_commands[&ViewportId::ROOT];
             assert!(!cmds.contains(&ViewportCommand::Visible(false)));
             assert_eq!(cmds.contains(&ViewportCommand::Visible(true)), dirty);
             assert_eq!(cmds.contains(&ViewportCommand::CancelClose), dirty);
-            assert_eq!(app.closing, !dirty);
-            assert_eq!(app.tray.is_some(), dirty);
+            assert_eq!(cmds.contains(&ViewportCommand::Close), !dirty);
         }
     }
 
@@ -396,12 +406,15 @@ mod tests {
         );
         assert!(app.exit_after_io && !app.closing);
         app.pending = None;
-        let output = ctx.run_logic(&RawInput::default(), |ctx| app.tick(ctx));
+        let output = ctx.run_logic(&RawInput::default(), |ctx| {
+            app.tick(ctx);
+            assert!(app.tray.is_some());
+            finish(app, ctx);
+        });
         assert_eq!(
             output.viewport_commands[&ViewportId::ROOT],
             [ViewportCommand::Close]
         );
-        assert!(app.closing && app.tray.is_none());
     }
 
     #[test]
@@ -491,13 +504,16 @@ mod tests {
         assert!(!app.closing && app.dirty());
         app.seq.steps.clear();
         app.tray = Some(Tray::mock(&ctx, true, true));
-        let output = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+        let output = ctx.run_logic(&RawInput::default(), |ctx| {
+            app.poll_tray(ctx);
+            assert!(app.closing);
+            app.guard_window_close(ctx);
+            finish(app, ctx);
+        });
         assert_eq!(
             output.viewport_commands[&ViewportId::ROOT].as_slice(),
             &[ViewportCommand::Close]
         );
-        let output = ctx.run_logic(&close_event(), |ctx| app.guard_window_close(ctx));
-        assert!(output.viewport_commands.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -578,7 +594,7 @@ mod tests {
         app.seq.steps.clear();
         let out = ctx.run_logic(&close_event(), |ctx| app.guard_window_close(ctx));
         assert!(out.viewport_commands.is_empty());
-        let out = ctx.run_logic(&RawInput::default(), |ctx| app.close_window(ctx));
+        let out = ctx.run_logic(&RawInput::default(), |ctx| finish(app, ctx));
         assert_eq!(
             out.viewport_commands[&ViewportId::ROOT],
             [ViewportCommand::Close]

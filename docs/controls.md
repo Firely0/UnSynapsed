@@ -19,33 +19,63 @@ receivers. Scanning and pairing each require a separate action.
 
 ## On-the-fly sensitivity (DPI 0)
 
-On supported mice, open **Performance > On-the-fly Sensitivity** and read
-controls for the current connection. Enable the feature and choose a DPI step.
-Use the **DPI 0 · Live sensitivity** slider to adjust the current DPI without
+On Windows or macOS, select a supported mouse and open
+**Performance > On-the-fly Sensitivity**. Read controls for the current
+connection, enable the feature and choose a DPI step. Use the
+**DPI 0 · Live sensitivity** slider to adjust the current DPI without
 creating an additional stored hardware stage.
 
-For wheel adjustment, select a mouse button in **Customize**, choose
-**On-the-fly Sensitivity** under **Mouse Function**, and save the assignment.
-Hold the assigned button while scrolling. Keep UnSynapsed running. Wheel
-adjustment requires a verified mouse input source; if the source is ambiguous,
-use the live slider or supported DPI up/down controls instead. If prompted,
-read controls again on the same mouse and active profile. Support depends on
-the connection and sensor; independent X/Y settings can prevent live adjustment.
+For wheel adjustment, open **Customize**, select a mouse button, choose
+**On-the-fly Sensitivity** from the action list and save the assignment.
+If the mouse has no verified button mapping, open **App Shortcuts** and
+assign an unused function key without modifiers (F13–F24 on Windows,
+F13–F20 on macOS). Keep UnSynapsed running and hold the assigned button
+or key while scrolling.
+
+- **Windows** uses the selected mouse’s vertical wheel. When Windows can
+  identify it as the only source, holding the shortcut stops normal scrolling.
+  With other mouse inputs present, a temporary copy of UnSynapsed listens only
+  for this mouse’s wheel steps. Apps still scroll. Releasing the shortcut or
+  changing devices ends the adjustment. If a receiver combines wheel inputs,
+  use the live slider or supported DPI up/down controls instead.
+- **macOS** requires approval for each shortcut in the current session.
+  Select **Allow any mouse wheel for this shortcut in this session** only
+  if you want any mouse’s wheel to adjust the selected mouse’s DPI while
+  you hold the shortcut. Continuous and horizontal scrolling pass through.
+
+Releasing the shortcut or disabling the feature stops further adjustments.
+The last DPI stays live until another DPI change, a profile or stage switch,
+or the device itself replaces it. UnSynapsed does not write it to a saved
+stage. Whether it survives a restart or reconnect depends on the device.
+
+After restarting or reconnecting, read the assigned button again if
+prompted. Use the same mouse and active profile. Independent X/Y settings
+can prevent live adjustment.
 
 ## Advanced Shortcut Control (Beta)
 
-On supported BlackWidow V4 Pro 75% USB and receiver connections on Windows,
-open Gaming Mode and enable **Advanced Shortcut Control**. This optional
-profile preference is disabled by default. The native Gaming Mode indicator
-and firmware Windows-key behavior remain in use. Alt+Tab and Alt+F4 pass
-through unless selected for blocking; software blocking affects all keyboards.
+On Windows, connect a BlackWidow V4 Pro 75% by USB or its receiver. Read the
+active profile, open **Gaming Mode** and enable **Advanced Shortcut Control**.
+This feature is off by default. Enable it separately for USB and the
+receiver. UnSynapsed saves your choices automatically. Both connections share the profile’s shortcut
+selections. Review them before starting.
+The keyboard still controls the Gaming Mode indicator and Windows key.
+Alt+Tab and Alt+F4 pass through unless you select them for blocking.
+
+Review the warning before starting a session. If you selected shortcut
+blocking, choose **Start on all keyboards**. Blocking affects every keyboard
+on the computer. Otherwise, choose **Start**. The app changes the selected
+keyboard’s device mode while Gaming Mode is active.
 
 Keep UnSynapsed running. During activation or a profile transition, wait for
 **Loading…** to finish before changing Gaming Mode or shortcut choices. If
 activation fails, review the reported error and use **Retry** when offered.
-Close other controllers before retrying. UnSynapsed attempts to restore its
-own temporary Driver Mode session on stop or normal exit; it does not take
-over an unknown software-mode session. Closing to the tray is not a full exit.
+Close other controllers before retrying.
+
+Choose **Stop Advanced Shortcut Control** before changing the receiver.
+On stop or normal exit, UnSynapsed tries to restore the original mode only
+for a session it started. Closing to the tray keeps the app running.
+Reconnect the keyboard if the app stops unexpectedly.
 
 ## Polling rates
 
@@ -79,6 +109,12 @@ shows the configured rate. To measure reports reaching Windows, see
   leave the last rate on the device.
 
 ## Lighting and displays
+
+On the original **Basilisk V3 Pro (30K)**, native Smart Dimming is
+experimental. The owner [verified the setting](basilisk-v3-pro-smart-dimming.md)
+over USB and Mouse Dock Pro but saw the lights dim only through the dock.
+The stock receiver does not offer this native control. Software dimming
+uses desktop pointer movement and requires UnSynapsed to keep running.
 
 For RGB effects sent directly by compatible games, enable [game lighting](guide.md#game-lighting). To design your own scene, use the timeline.
 
@@ -123,6 +159,8 @@ On supported headsets, you can send playback or microphone audio through UnSynap
 | Mic EQ and effects | Choose the USB microphone under **Mic** and click **Start app mic** | Select **UnSynapsed Mic** as the input |
 
 You can run both at once. For stereo playback on headsets with spatial processing, turn off **Spatial Audio** under **Demo**. Apps using the physical headset directly hear only its hardware settings.
+
+If **Start app mic** times out, check that `pipewire` and `pipewire-pulse` are running in the same desktop session and that `/usr/bin/pw-cat --help` works. UnSynapsed selects raw audio automatically on both older and newer versions of `pw-cat`. Choose the connected USB microphone again, start processing and wait for **UnSynapsed Mic** to appear in your voice app.
 
 The temporary routes stop when you stop processing, change the device profile, disconnect the device or quit UnSynapsed. Closing the window to the tray also stops the microphone. Loading a profile never starts recording.
 

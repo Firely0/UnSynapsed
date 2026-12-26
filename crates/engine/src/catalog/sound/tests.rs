@@ -430,8 +430,12 @@ mod mxic_battery {
             for (cmd, value) in [(224, 1), (32, 1), (42, charge), (33, level), (32, 1)] {
                 io.reading(id, cmd, value);
             }
-            let mut session =
-                catalog::Session(None, Some(SpecialSession::Sound(io.editing(pid))), None);
+            let mut session = catalog::Session(
+                None,
+                Some(SpecialSession::Sound(io.editing(pid))),
+                None,
+                None,
+            );
             assert!(session.battery(pid, &Default::default()).is_err());
             assert_eq!(
                 session.battery(pid, &Default::default()).unwrap(),

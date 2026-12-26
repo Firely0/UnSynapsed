@@ -86,6 +86,16 @@ impl State {
         // The desktop can keep the registration when the action on a key
         // changes. A press from before Save belongs to the old assignment.
         self.registry.discard_pending();
+        self.sensitivity.retain(|key, _| {
+            previous.iter().find(|l| l.chord == *key) == next.iter().find(|l| l.chord == *key)
+        });
+        self.wheel_readings.retain_links(next);
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.fly.as_ref().is_some_and(|g| !g.saved(next)) {
+            self.fly = None;
+        }
+        #[cfg(target_os = "macos")]
+        self.wheel_access.retain_links(next);
         self.cancel_playback();
         if let Some(report) = &self.last_macro
             && previous.iter().find(|l| l.chord == report.key)

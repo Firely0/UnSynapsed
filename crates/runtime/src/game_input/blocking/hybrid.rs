@@ -1,11 +1,19 @@
 //! Scoped Hybrid software shortcut blocker. It does not own device mode.
 //! A saved preference alone never authorizes shortcut suppression.
-use super::{Keys, Session};
-use anyhow::{Result, ensure};
+use super::Keys;
+#[cfg(any(windows, test))]
+use super::Session;
+#[cfg(any(windows, test))]
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::ensure;
+#[cfg(windows)]
+use std::sync::{Arc, atomic::AtomicBool};
 
 /// Scope is supplied by the verified physical owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Scope {
+#[cfg(any(windows, test))]
+pub(in crate::game_input) struct Scope {
     pub pid: u16,
     pub profile: String,
     pub collection: String,
@@ -23,14 +31,24 @@ pub fn keys(tab: bool, close: bool) -> Keys {
 
 /// Owns only the shortcut blocker, not the device-mode lease.
 /// The physical owner verifies the lease and LED before enabling it.
-pub struct HybridBlocker {
+#[cfg(any(windows, test))]
+pub(in crate::game_input) struct HybridBlocker {
     scope: Scope,
     session: Option<Session>,
+    #[cfg(windows)]
+    live: Arc<AtomicBool>,
 }
 
+#[cfg(any(windows, test))]
 impl HybridBlocker {
-    pub fn prepare(scope: Scope, tab: bool, close: bool, in_game: bool) -> Result<Self> {
-        ensure!(cfg!(windows), "Advanced Shortcut Control requires Windows");
+    #[cfg(windows)]
+    pub fn prepare(
+        scope: Scope,
+        tab: bool,
+        close: bool,
+        in_game: bool,
+        live: Arc<AtomicBool>,
+    ) -> Result<Self> {
         ensure!(
             !scope.collection.is_empty() && !scope.profile.is_empty(),
             "Missing Advanced Shortcut Control scope"
@@ -39,16 +57,15 @@ impl HybridBlocker {
         let session = if selected == Keys::default() {
             None
         } else {
-            let session = Session::arm(scope.pid, scope.profile.clone(), selected, in_game)?;
-            #[cfg(windows)]
-            let session = {
-                let mut session = session;
-                session.enable_hybrid_backend();
-                session
-            };
+            let mut session = Session::arm(scope.pid, scope.profile.clone(), selected, in_game)?;
+            session.enable_hybrid_backend(live.clone());
             Some(session)
         };
-        Ok(Self { scope, session })
+        Ok(Self {
+            scope,
+            session,
+            live,
+        })
     }
 
     /// A mismatch or lost authorization closes the software input session.
@@ -68,7 +85,7 @@ impl HybridBlocker {
             return Ok(());
         };
         if led != Some(true) {
-            return session.stop_hook();
+            return session.stop();
         }
         if let Err(error) = session.poll(game) {
             return match self.finish() {
@@ -95,7 +112,8 @@ impl HybridBlocker {
             session.update_hybrid_keys(selected)?;
         } else {
             // Only the zero-to-nonzero transition prepares a new hook.
-            self.session = Self::prepare(scope.clone(), tab, close, false)?.session;
+            self.session =
+                Self::prepare(scope.clone(), tab, close, false, self.live.clone())?.session;
         }
         Ok(())
     }
@@ -104,14 +122,14 @@ impl HybridBlocker {
         self.session.as_ref().is_some_and(Session::active)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, debug_assertions))]
     pub(crate) fn debug_shortcut(&self) -> Option<Option<(&'static str, bool)>> {
         self.session.as_ref().and_then(Session::debug_shortcut)
     }
 
     pub fn finish(&mut self) -> Result<()> {
         if let Some(mut session) = self.session.take() {
-            session.stop_hook()?;
+            session.stop()?;
         }
         Ok(())
     }
@@ -147,7 +165,14 @@ mod tests {
             collection: "fixture".into(),
             generation: 1,
         };
-        let mut blocker = HybridBlocker::prepare(scope.clone(), true, false, false).unwrap();
+        let mut blocker = HybridBlocker::prepare(
+            scope.clone(),
+            true,
+            false,
+            false,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
         blocker.update_shortcuts(&scope, false, true).unwrap();
         assert_eq!(blocker.session.as_ref().unwrap().keys, keys(false, true));
         assert!(!blocker.active());
@@ -171,6 +196,8 @@ mod tests {
         let mut blocker = HybridBlocker {
             scope: scope.clone(),
             session: Some(session),
+            #[cfg(windows)]
+            live: Arc::new(AtomicBool::new(true)),
         };
         let mut changed = scope.clone();
         changed.generation += 1;

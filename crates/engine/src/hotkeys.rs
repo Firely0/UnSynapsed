@@ -44,6 +44,12 @@ impl Chord {
             && matches!(self.usage,4..=39|58..=68|104..=115)
             && (self.usage >= 58 || self.mods & 0b1101 != 0)
     }
+    /// Hotkey modifiers are side-independent. A blocker or linked profile
+    /// that intercepts either side can make the saved chord unreliable.
+    pub fn physical_usages(self) -> impl Iterator<Item = u8> {
+        std::iter::once(self.usage)
+            .chain((0xe0u8..=0xe7).filter(move |key| self.mods & (1 << (key & 3)) != 0))
+    }
     pub fn binding(self) -> Binding {
         Binding {
             kind: ActionKind::Shortcut,

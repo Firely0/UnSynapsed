@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::Duration,
 };
@@ -101,7 +101,7 @@ impl Staged {
             if sha256(&target)? != self.original {
                 return Err(error);
             }
-            let mut previous = Command::new(target);
+            let mut previous = unsynapsed_base::launcher::child_command(target);
             previous.arg("--update-failed");
             #[cfg(windows)]
             previous.spawn()?;
@@ -151,7 +151,7 @@ impl Staged {
     }
 
     fn launch(&self) -> Result<()> {
-        let mut command = Command::new(&self.target);
+        let mut command = unsynapsed_base::launcher::child_command(&self.target);
         #[cfg(windows)]
         command.env("UNSYNAPSED_RETIRED", self.dir.path().file_name().unwrap());
         let mut child = command

@@ -6,7 +6,10 @@ use crate::game_keys::pointer::Button;
 use crate::keycodes::code;
 use crate::mac::tap::Tap;
 use anyhow::Context;
-use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapOptions, CGEventTapProxy, CGEventType};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapOptions, CGEventTapProxy,
+    CGEventType,
+};
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut};
 
 pub(super) fn preflight_pairs() -> Result<()> {
@@ -28,7 +31,7 @@ pub(super) fn preflight_pairs() -> Result<()> {
 struct Filter {
     codes: Vec<(u16, u8)>,
     keys: State,
-    failed: bool,
+    failed_swap: Option<u8>,
 }
 fn pointer_action(state: &mut State, kind: CGEventType, event: &CGEvent) -> Change {
     let field = |key| CGEvent::integer_value_field(Some(event), key);
@@ -80,7 +83,7 @@ unsafe extern "C-unwind" fn priority(
     let Ok(mut filter) = filter.try_borrow_mut() else {
         return event;
     };
-    if filter.failed {
+    if filter.failed_swap.is_some() {
         return event;
     }
     let original = unsafe { &*event };
@@ -107,7 +110,7 @@ unsafe extern "C-unwind" fn priority(
         Change::Swap { up, down } => {
             let key = |usage, pressed| CGEvent::new_keyboard_event(None, code(usage)?, pressed);
             let (Some(release), Some(press)) = (key(up, false), key(down, true)) else {
-                filter.failed = true;
+                filter.failed_swap = Some(up);
                 return event;
             };
             let flags = CGEvent::flags(Some(original));
@@ -158,10 +161,15 @@ impl Guard {
                 mask |= 1u64 << k.0;
             }
         }
+        let mut keys = State::open(config, target)?;
+        keys.inherited
+            .extend(codes.iter().filter_map(|&(key, usage)| {
+                CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, key).then_some(usage)
+            }));
         let filter = Filter {
             codes,
-            keys: State::open(config, target)?,
-            failed: false,
+            keys,
+            failed_swap: None,
         };
         // SAFETY: priority handles nullable events and borrows RefCell<Filter>
         // only for the duration of one main-thread callback.
@@ -174,7 +182,7 @@ impl Guard {
             return Ok(false);
         }
         ensure!(
-            !self.tap.state.borrow().failed && self.tap.running(),
+            self.tap.state.borrow().failed_swap.is_none() && self.tap.running(),
             "macOS stopped local key playback"
         );
         Ok(true)
@@ -185,18 +193,16 @@ impl Guard {
     }
     fn release(&mut self) -> Result<()> {
         self.tap.disable();
-        let mut keys = std::mem::take(&mut self.tap.state.get_mut().keys);
-        let mut released = true;
-        for u in keys.held() {
-            if let Some(key) = code(u).and_then(|k| CGEvent::new_keyboard_event(None, k, false)) {
+        let filter = self.tap.state.get_mut();
+        filter
+            .keys
+            .finish_output(filter.failed_swap.take(), |usage| {
+                let key = code(usage)
+                    .and_then(|k| CGEvent::new_keyboard_event(None, k, false))
+                    .context("macOS stopped local key playback")?;
                 CGEvent::post_to_pid(self.pid, Some(&key));
-            } else {
-                released = false;
-            }
-        }
-        keys.routing.finish()?;
-        ensure!(released, "macOS stopped local key playback");
-        Ok(())
+                Ok(())
+            })
     }
 }
 impl Drop for Guard {

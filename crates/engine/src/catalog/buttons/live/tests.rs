@@ -167,13 +167,7 @@ fn reconnect_replays_only_confirmed_buttons_on_the_expected_layer_and_plate() ->
     assert_eq!(plan.key_count(), 1);
     assert!(plan.dpi.is_none());
     let dpi = buttons::mouse_dpi(p).unwrap();
-    let session = |link| {
-        Session(
-            Some((link, vec![(dpi, Value::Dpi(800, 800))])),
-            None,
-            Some(1),
-        )
-    };
+    let session = |link| Session::from_controls(link, vec![(dpi, Value::Dpi(800, 800))], Some(1));
     let another = || Link {
         pid: p.pid,
         io: Box::new(Mouse(device.clone(), [0; 90])),
@@ -310,11 +304,7 @@ fn manual_edits(active_name: &str, unrelated_name: &str) -> Result<()> {
         pid: 0xa7,
         io: Box::new(Mouse(device.clone(), [0; 90])),
     };
-    let mut editor = Session(
-        Some((edit_link, vec![(dpi, Value::Dpi(800, 800))])),
-        None,
-        Some(1),
-    );
+    let mut editor = Session::from_controls(edit_link, vec![(dpi, Value::Dpi(800, 800))], Some(1));
     for id in [81, 82] {
         let target = Target {
             pid: 0xa7,
@@ -337,7 +327,7 @@ fn manual_edits(active_name: &str, unrelated_name: &str) -> Result<()> {
         active
             .get_mut(&0xa7)
             .unwrap()
-            .edit(&mut editor, target, edit)?;
+            .edit(&mut editor, target, edit, None)?;
     }
     let set = Profiles::default();
     let plan = Plan::manual(

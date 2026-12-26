@@ -6,6 +6,7 @@ use crate::catalog::listening::{Field as Audio, Guarded as Latency};
 use crate::catalog::system::{self, banks::Supply, follow};
 use crate::catalog::{PRODUCTS, Session as Editor, onboard, polling::Guarded};
 use crate::catalog::{turn, units::Unit};
+use actuation::priority::{GamingGate, GateRequest, GateStatus};
 
 impl Session {
     pub(super) fn replace_turns(
@@ -31,14 +32,8 @@ pub(super) struct Devices {
     latency: BTreeMap<u16, Latency>,
     gaming: BTreeMap<u16, crate::catalog::gaming::Rule>,
     hybrid_deferred: BTreeMap<u16, crate::catalog::units::Unit>,
-    snap_tap: BTreeMap<
-        u16,
-        (
-            crate::catalog::units::Unit,
-            actuation::priority::GamingGate,
-            std::sync::Weak<()>,
-        ),
-    >,
+    snap_tap: BTreeMap<u16, GamingGate>,
+    snap_tap_power: Option<(Instant, bool)>,
     power: BTreeMap<u16, follow::Rule>,
     cooling: BTreeMap<u16, system::cooling::session::Rule>,
     fans: BTreeMap<u16, crate::catalog::vent::session::Rule>,
@@ -77,6 +72,27 @@ fn automatic_gate(
         };
     }
     protected.map_or(AutomaticGate::Ready, AutomaticGate::Wait)
+}
+
+#[test]
+fn sleeping_and_resumed_workers_reject_old_snap_tap_requests() {
+    let mut devices = Devices::default();
+    let send = |_| panic!("No gate is active");
+    let before = Instant::now();
+    assert!(devices.allows_snap_tap(before));
+    devices.pause_snap_tap(true, &send);
+    let during = Instant::now();
+    assert!(!devices.allows_snap_tap(before));
+    assert!(!devices.allows_snap_tap(during));
+    assert!(!devices.allows_snap_tap(during + Duration::from_secs(1)));
+    devices.pause_snap_tap(false, &send);
+    assert!(!devices.allows_snap_tap(before));
+    assert!(!devices.allows_snap_tap(during));
+    assert!(devices.allows_snap_tap(Instant::now() + Duration::from_secs(1)));
+    // Sleep and resume may coalesce into a single wake.
+    let before = Instant::now();
+    devices.pause_snap_tap(false, &send);
+    assert!(!devices.allows_snap_tap(before));
 }
 
 #[test]
@@ -143,42 +159,74 @@ impl Devices {
             &mut self.other
         }
     }
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn pause_snap_tap(&mut self, blocked: bool, send: &impl Fn(Reply)) {
+        // Never perform a table write during a power transition. A dirty
+        // table needs a fresh read and a gesture after resume.
+        self.snap_tap_power = Some((Instant::now(), blocked));
+        self.snap_tap.retain(|&pid, gate| {
+            if matches!(gate.status(), GateStatus::Running | GateStatus::Stopping) {
+                gate.pause();
+                send(Reply::SnapTapGateStopped(pid));
+            }
+            gate.retain()
+        });
+    }
+
+    fn allows_snap_tap(&self, requested: Instant) -> bool {
+        self.snap_tap_power
+            .is_none_or(|(changed, blocked)| !blocked && requested > changed)
+    }
+
     pub fn actuation(
         &mut self,
         mut request: actuation::Request,
         unit: Option<crate::catalog::units::Unit>,
         radios: &crate::pairing::radio::Routes,
     ) -> Result<Box<actuation::Snapshot>> {
-        use actuation::priority::{Feature, GamingGate};
+        use actuation::priority::Feature;
         let pid = request.pid;
-        if let Some((before, lease)) = request.gate.take() {
+        self.snap_tap.retain(|_, gate| gate.retain());
+        if let Some(command) = request.gate.take() {
             anyhow::ensure!(
-                request.edit.is_none() && before.pid == pid,
-                "Invalid Snap Tap request"
+                self.allows_snap_tap(command.requested_at()),
+                "Snap Tap session ended"
             );
+            anyhow::ensure!(request.edit.is_none(), "Invalid Snap Tap request");
             let unit = unit.context("Reconnect the keyboard and read switches")?;
-            if let Some(lease) = lease {
-                anyhow::ensure!(lease.strong_count() > 0, "Snap Tap profile changed");
-                anyhow::ensure!(
-                    !self.snap_tap.contains_key(&pid),
-                    "Snap Tap session already active"
-                );
-                let gate = GamingGate::start(*before, radios)?;
-                let snapshot = gate.view();
-                self.snap_tap.insert(pid, (unit, gate, lease));
-                return Ok(Box::new(snapshot));
-            }
-            let (owner, gate, _) = self.snap_tap.get(&pid).context("Snap Tap session ended")?;
             anyhow::ensure!(
-                *owner == unit && gate.matches(&before),
-                "Snap Tap profile changed"
+                pid == unit.pid && !radios.contains_key(&pid),
+                "Snap Tap connection changed"
             );
-            let (_, gate, _) = self.snap_tap.remove(&pid).unwrap();
-            gate.finish()?;
-            return request.run(radios);
+            match command {
+                GateRequest::Start(start) => {
+                    anyhow::ensure!(
+                        !self.snap_tap.contains_key(&pid),
+                        "Snap Tap session already active"
+                    );
+                    let mut gate = start.open(pid, unit, radios)?;
+                    let result = gate
+                        .tick()
+                        .and_then(|_| gate.view())
+                        .map_err(|e| Self::snap_tap_error(&mut gate, e));
+                    if gate.retain() {
+                        self.snap_tap.insert(pid, gate);
+                    }
+                    return result.map(Box::new);
+                }
+                GateRequest::Restore(recovery) => {
+                    let gate = self
+                        .snap_tap
+                        .get_mut(&pid)
+                        .context("Snap Tap session ended")?;
+                    gate.recover(recovery, unit)?;
+                    self.snap_tap.remove(&pid);
+                    return request.run(radios);
+                }
+            }
         }
-        if let Some((owner, _, _)) = self.snap_tap.get(&pid) {
-            anyhow::ensure!(Some(*owner) == unit, "Snap Tap connection changed");
+        if let Some(gate) = self.snap_tap.get(&pid) {
+            anyhow::ensure!(Some(gate.unit()) == unit, "Snap Tap connection changed");
             anyhow::ensure!(
                 request
                     .edit
@@ -187,25 +235,47 @@ impl Devices {
                 "Turn off the Gaming Mode condition before editing native Snap Tap"
             );
         }
-        let mut snapshot = request.run(radios)?;
-        if let Some((_, gate, _)) = self.snap_tap.get(&pid)
+        let mut snapshot = request.run(radios).inspect_err(|_| {
+            if let Some(gate) = self.snap_tap.get_mut(&pid)
+                && gate.status() == GateStatus::Running
+            {
+                // An unreadable table cannot keep running behind an
+                // editor showing only the local profile.
+                gate.pause();
+            }
+        })?;
+        if let Some(gate) = self.snap_tap.get_mut(&pid)
+            && gate.status() == GateStatus::Running
             && let Err(e) = gate.overlay(&mut snapshot)
         {
-            self.snap_tap.remove(&pid);
+            // Never discard the only trusted before-image on a conflicting read.
+            gate.pause();
             return Err(e);
         }
         Ok(snapshot)
     }
+    fn snap_tap_error(gate: &mut GamingGate, error: anyhow::Error) -> anyhow::Error {
+        match gate.finish() {
+            Ok(()) => error,
+            Err(restore) => error.context(format!(
+                "Could not safely restore native Snap Tap: {restore:#}"
+            )),
+        }
+    }
     fn snap_tap_stopped(&mut self, pid: u16, restore: bool, send: &impl Fn(Reply)) -> Result<()> {
-        if let Some((_, gate, _)) = self.snap_tap.remove(&pid) {
+        if let Some(gate) = self.snap_tap.get_mut(&pid)
+            && matches!(gate.status(), GateStatus::Running | GateStatus::Stopping)
+        {
             let result = if restore {
-                gate.finish().map(|_| ())
+                gate.finish()
             } else {
+                gate.pause();
                 Ok(())
             };
             send(Reply::SnapTapGateStopped(pid));
             result?;
         }
+        self.snap_tap.retain(|_, gate| gate.retain());
         Ok(())
     }
     pub fn tick_snap_tap(
@@ -214,30 +284,26 @@ impl Devices {
         radios: &crate::pairing::radio::Routes,
         send: &impl Fn(Reply),
     ) {
-        for (pid, (unit, mut gate, lease)) in std::mem::take(&mut self.snap_tap) {
-            let result = if arrivals.get(radios.get(&pid).unwrap_or(&pid)) != Some(&unit) {
-                Err(anyhow::anyhow!("Keyboard connection changed"))
-            } else if lease.strong_count() == 0 {
-                gate.finish().map(|_| ())
-            } else {
-                match gate.tick_running() {
-                    Ok(()) => {
-                        self.snap_tap.insert(pid, (unit, gate, lease));
-                        continue;
-                    }
-                    Err(e) => {
-                        // The connection still matches. Try to restore the original
-                        // table before discarding the gate. finish() revalidates
-                        // the profile, device and last verified raw table; it must
-                        // refuse restoration if any of those have changed.
-                        match gate.finish() {
-                            Ok(_) => Err(e.context("Original Snap Tap table restored")),
-                            Err(restore) => Err(e.context(format!(
-                                "Could not safely restore native Snap Tap: {restore:#}"
-                            ))),
-                        }
-                    }
-                }
+        self.snap_tap.retain(|&pid, gate| {
+            if !gate.retain() {
+                return false;
+            }
+            if radios.contains_key(&pid) || arrivals.get(&pid) != Some(&gate.unit()) {
+                // Dropping the owner records any possible unconfirmed write.
+                // Never open a replacement device for cleanup.
+                send(Reply::SnapTapGateStopped(pid));
+                send(Reply::Error("Snap Tap connection changed".into()));
+                return false;
+            }
+            let result = match gate.status() {
+                GateStatus::Running => match gate.tick() {
+                    Ok(()) => return true,
+                    Err(e) => Err(Self::snap_tap_error(gate, e)),
+                },
+                GateStatus::Stopping => gate.finish(),
+                // Physical returns never arm, poll or automatically restore
+                // a suspended table. Wait for the explicit recovery gesture.
+                _ => return gate.retain(),
             };
             send(Reply::SnapTapGateStopped(pid));
             if let Err(e) = result {
@@ -245,7 +311,8 @@ impl Devices {
                     "Native Snap Tap automation stopped. Read switches again. {e:#}"
                 )));
             }
-        }
+            gate.retain()
+        });
     }
     pub fn game_presets(
         &mut self,
@@ -373,7 +440,7 @@ impl Devices {
         let mut fresh = Editor::default();
         crate::catalog::units::Scope::Device(master).run(|| fresh.read_via(pid, radios))?;
         *self.get(pid) = fresh;
-        let previous = self.policies.remove(&key);
+        let mut previous = self.policies.remove(&key);
         let policy =
             crate::catalog::units::Scope::Device(master).run(|| -> Result<Option<Guarded>> {
                 let editor = self.get(pid);
@@ -385,25 +452,21 @@ impl Devices {
                         "The active slot no longer matches this profile"
                     );
                 }
-                if let Some(old) = &previous {
-                    old.verify_handover(editor)?;
-                }
                 if let Some(rule) = desired {
-                    let policy = Guarded::activate(
+                    let policy = Guarded::handover(
                         editor,
                         rule,
                         full,
                         rules.desktop_polling == Some(rule.desktop),
                         rules.slot.as_ref(),
+                        &mut previous,
                     );
                     match policy {
                         Ok(policy) => Ok(rules.polling.map(|_| policy)),
                         Err(error) => {
-                            // Never retry the write. Recover the old rule
-                            // only if a fresh read still proves ownership.
-                            if let Some(old) = previous
-                                && old.verify_handover(editor).is_ok()
-                            {
+                            // The engine returns an owner only after a
+                            // verified failure before any possible SET.
+                            if let Some(old) = previous {
                                 self.policies.insert(key, old);
                             }
                             Err(error)
@@ -413,6 +476,7 @@ impl Devices {
                     // No approved incoming rate: safely retire the old rule
                     // without granting writes to an unconfirmed local draft.
                     if let Some(old) = previous {
+                        old.verify_handover(editor)?;
                         old.finish(editor)?;
                     }
                     Ok(None)
@@ -772,9 +836,14 @@ impl Devices {
                 result = Err(e);
             }
         }
-        while let Some((pid, (_, gate, _))) = take_rule(&mut self.snap_tap, only) {
-            send(Reply::SnapTapGateStopped(pid));
-            if let Err(e) = gate.finish() {
+        let gates: Vec<_> = self
+            .snap_tap
+            .keys()
+            .copied()
+            .filter(|pid| only.is_none_or(|id| id == *pid))
+            .collect();
+        for pid in gates {
+            if let Err(e) = self.snap_tap_stopped(pid, true, send) {
                 result = Err(e.context("Could not restore native Snap Tap"));
             }
         }
@@ -831,18 +900,25 @@ impl Devices {
         };
         if let Some((pid, restore)) = tap_change {
             self.snap_tap_stopped(pid, restore, send)?;
+            // Allow navigation back to the old slot for recovery. A store,
+            // calibration or map change could erase its identity or table.
+            anyhow::ensure!(
+                !self.snap_tap.contains_key(&pid)
+                    || matches!(job, Job::Switch(_) | Job::Memory(R::Activate(..))),
+                "Check the original Snap Tap table before changing this keyboard."
+            );
         }
         let changed = match job {
             Job::Switch(t) if !t.mouse => Some(t.pid),
             Job::Memory(R::Activate(inv, ..)) => Some(inv.pid),
             Job::Memory(R::Store(plan)) => Some(plan.source.pid),
-            Job::Button(t, Some(_)) => Some(t.pid),
+            Job::Button(t, Some(_), ..) => Some(t.pid),
             Job::StoreButton(review) => Some(review.target().pid),
             _ => None,
         };
         if let Some(pid) = changed {
             let paused = self.pause_turns(Some(pid));
-            if let Job::Button(target, Some(_)) = job {
+            if let Job::Button(target, Some(_), ..) = job {
                 // The button editor supersedes the previous game rule. Wait
                 // for the UI's verified replacement, even on a failed write.
                 self.turns.retain(|(_, s)| s.rule.target != *target);
@@ -1005,7 +1081,10 @@ impl Devices {
             if let Some((pid, slot)) = session.physical_switch() {
                 self.local.remove(&pid);
                 self.gaming.remove(&pid);
-                if self.snap_tap.remove(&pid).is_some() {
+                if let Some(gate) = self.snap_tap.get_mut(&pid)
+                    && matches!(gate.status(), GateStatus::Running | GateStatus::Stopping)
+                {
+                    gate.pause();
                     send(Reply::SnapTapGateStopped(pid));
                 }
                 send(Reply::CatalogSlot(

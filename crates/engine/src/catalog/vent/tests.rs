@@ -225,7 +225,7 @@ fn board_with_pad(
         plans.channels.insert(n, p.clone());
     }
     (
-        Session(Some((l, allowed)), None, None),
+        Session::from_controls(l, allowed, None),
         session::Request {
             pid,
             profile: "Morning".into(),

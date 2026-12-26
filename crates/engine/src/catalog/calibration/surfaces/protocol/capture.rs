@@ -141,8 +141,10 @@ impl Request {
                     break;
                 }
                 if started && collecting && (input == FINISH || preset && at.elapsed() >= cutoff) {
-                    sensor.set(&mut l, 9, &[kind, 1])?;
+                    // Stop may have reached the sensor even on a lost
+                    // acknowledgement. Never send it again during cleanup.
                     started = false;
+                    sensor.set(&mut l, 9, &[kind, 1])?;
                     at = Instant::now();
                     cutoff = Duration::from_secs(5);
                     self.signals.phase.store(3, Release);
@@ -183,16 +185,31 @@ impl Request {
         } else {
             Ok(())
         };
-        let _disable = sensor.set(&mut l, 3, &[0]);
-        sensor
-            .confirm_active(&mut l, false)
-            .context("Could not verify the return to Default. Read the mouse again.")?;
-        // The readback, not the SET acknowledgement, proves Default was restored.
-        // A successful capture has already finished collection; preserve actual
-        // capture failures even if cleanup also lost its acknowledgement.
-        let sample = capture?;
-        stop?;
-        self.mat.sample = Some(sample);
+        // Some sensors report a clear bit throughout collection. A clear
+        // reading cannot excuse a rejected disable. Always attempt cleanup,
+        // then allow the applied configuration time to settle.
+        let disable = sensor.set(&mut l, 3, &[0]);
+        let restored = sensor.wait_stable(&mut l, false, 2).and_then(|stable| {
+            ensure!(
+                stable,
+                "The mouse did not confirm the calibration setting. Read controls again."
+            );
+            Ok(())
+        });
+        if let Some(failure) = [stop, disable, restored]
+            .into_iter()
+            .filter_map(Result::err)
+            .reduce(|first, next| first.context(format!("{next:#}")))
+        {
+            let error = match capture {
+                Ok(_) => failure,
+                Err(error) => error.context(format!("{failure:#}")),
+            };
+            return Err(
+                error.context("Could not verify the return to Default. Read the mouse again.")
+            );
+        }
+        self.mat.sample = Some(capture?);
         spec.setting(&self.mat)?;
         Ok(self.mat)
     }
@@ -290,4 +307,122 @@ pub fn thresholds(deviation: f64, strength: f64) -> [u16; 10] {
         };
         v as u16
     })
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use crate::catalog::calibration::surfaces::tests::measuring_sensor;
+    use crate::link::Transport;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        RejectedDisable,
+        LostDisable,
+        LostStop,
+        StaleClear,
+        DelayedClear,
+    }
+
+    struct Replies {
+        inner: Box<dyn Transport>,
+        fault: Fault,
+        checks: usize,
+    }
+
+    impl Transport for Replies {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            self.inner.send(packet)
+        }
+
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut frame = self.inner.recv()?;
+            match (frame[7], frame[10], frame[11], self.fault) {
+                (3, 0, _, Fault::RejectedDisable) => frame[0] = 3,
+                (3, 0, _, Fault::LostDisable) => bail!("Missing disable acknowledgement"),
+                (9, _, 1, Fault::LostStop) => bail!("Missing stop acknowledgement"),
+                (0x83, _, _, fault) => {
+                    // The first GET precedes capture and reports Default.
+                    self.checks += 1;
+                    frame[10] = u8::from(match fault {
+                        Fault::StaleClear => self.checks >= 3,
+                        Fault::DelayedClear => self.checks == 2 || self.checks == 3,
+                        _ => false,
+                    });
+                    frame[88] = frame[2..88].iter().fold(0, |a, b| a ^ b);
+                }
+                _ => {}
+            }
+            Ok(frame)
+        }
+    }
+
+    fn capture(fault: Fault, cancel: bool) -> Result<Mat> {
+        let (mut link, writes) = measuring_sensor(vec![12, 13, 2, 0, 0, 0, 0, 54]);
+        link.io = Box::new(Replies {
+            inner: link.io,
+            fault,
+            checks: 0,
+        });
+        let sensor = Sensor::open(&mut link)?;
+        let (handle, request) = Request::new(
+            link.pid,
+            Mat {
+                key: "Cloth".into(),
+                level: 2,
+                sample: None,
+            },
+        );
+        let result = request.capture(link, &sensor, false, |emit| {
+            match handle.phase() {
+                0 => {
+                    emit(SurfaceEvent::Status(0));
+                    if cancel {
+                        handle.cancel();
+                    } else {
+                        handle.finish();
+                    }
+                }
+                1 => {}
+                3 => emit(SurfaceEvent::Status(1)),
+                _ => unreachable!(),
+            }
+            Ok(())
+        });
+        assert_eq!(
+            writes.borrow().as_slice(),
+            &[(3, vec![1]), (9, vec![0, 0]), (9, vec![0, 1]), (3, vec![0])]
+        );
+        result
+    }
+
+    #[test]
+    fn a_clear_bit_does_not_mask_failed_cleanup() {
+        for (fault, cause) in [
+            (Fault::RejectedDisable, "device status 3"),
+            (Fault::LostDisable, "Missing disable acknowledgement"),
+            (Fault::StaleClear, "did not confirm"),
+        ] {
+            let error = format!("{:#}", capture(fault, false).unwrap_err());
+            assert!(
+                error.contains("return to Default") && error.contains(cause),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_deactivation_can_still_confirm_a_valid_capture() -> Result<()> {
+        assert!(capture(Fault::DelayedClear, false)?.sample.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_stop_is_not_retried_and_cancellation_is_preserved() {
+        for cancel in [false, true] {
+            let error = format!("{:#}", capture(Fault::LostStop, cancel).unwrap_err());
+            assert!(error.contains("Missing stop acknowledgement"));
+            assert_eq!(error.contains("Calibration canceled"), cancel);
+        }
+    }
 }

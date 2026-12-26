@@ -6,7 +6,7 @@ use crate::catalog::{
     Value,
     gaming::{self, CHOICES, ONLY},
 };
-use crate::game_input::blocking::{Keys, Session};
+use crate::game_input::blocking::{Keys, Origin, Session};
 
 // Keep the switch column identical for activation and shortcut rows.
 const ROW_FILL: Color32 = Color32::from_gray(41);
@@ -25,19 +25,11 @@ fn switch_row_disclosed(
     loading: bool,
 ) -> bool {
     let width = ui.available_width();
-    // Reserve space for the app's real BETA badge even on narrow rows.
-    // Other switch rows keep their existing width and spacing.
-    let reserve = if disclosure.is_some() {
-        let badge = crate::ui::style::beta_galley(ui);
-        crate::ui::style::beta_size(&badge).x + 7.
-    } else {
-        0.
-    };
     let label = ui.painter().layout(
         title.to_owned(),
         FontId::proportional(14.),
         INK,
-        (width - 2. * ROW_INSET - 44. - reserve).max(1.),
+        (width - 2. * ROW_INSET - 44.).max(1.),
     );
     let height = (label.size().y + 16.).max(40.);
     let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -54,7 +46,12 @@ fn switch_row_disclosed(
         // Optical alignment with the larger feature title (11 pt disclosure).
         let at = pos2(label_end + 7., r.center().y + 1.5);
         let room = (r.right() - ROW_INSET - 44. - at.x).max(0.);
-        disclosure.show_compact(ui, at, room, "gaming-hybrid-disclosure");
+        if !disclosure.try_inline(ui, at, room, "gaming-hybrid-disclosure") {
+            ui.horizontal(|ui| {
+                ui.add_space(ROW_INSET);
+                disclosure.show(ui);
+            });
+        }
     }
     let area = Rect::from_min_size(
         pos2(r.right() - ROW_INSET - 32., r.center().y - 13.),
@@ -124,15 +121,24 @@ fn activation_cards(ui: &mut Ui, fullscreen: &mut bool) {
         ("Linked Games", "Selected games only"),
         ("Fullscreen", "All fullscreen applications"),
     ];
-    let details = choices.map(|(_, detail)| {
-        ui.painter().layout(
-            tr(detail).to_owned(),
-            FontId::proportional(12.),
-            SOFT,
-            (w - 24.).max(1.),
+    // Both cards reserve enough room for the longer translated title.
+    let labels = choices.map(|(title, detail)| {
+        let wrap = |label: &str, size, color| {
+            ui.painter().layout(
+                tr(label).to_owned(),
+                FontId::proportional(size),
+                color,
+                (w - 24.).max(1.),
+            )
+        };
+        (
+            wrap(title, 14., Color32::PLACEHOLDER),
+            wrap(detail, 12., SOFT),
         )
     });
-    let h = (66. + details.iter().map(|g| g.size().y).fold(0_f32, f32::max)).max(90.);
+    let detail_y = 41. + labels.iter().map(|(g, _)| g.size().y).fold(0_f32, f32::max);
+    let h =
+        (detail_y + 10. + labels.iter().map(|(_, g)| g.size().y).fold(0_f32, f32::max)).max(90.);
     let (area, _) = ui.allocate_exact_size(
         vec2(width, if stacked { 2. * h + gap } else { h }),
         Sense::hover(),
@@ -153,7 +159,7 @@ fn activation_cards(ui: &mut Ui, fullscreen: &mut bool) {
             *fullscreen = i == 1;
         }
     }
-    for (i, (title, _)) in choices.into_iter().enumerate() {
+    for (i, (title, detail)) in labels.into_iter().enumerate() {
         let r = cards[i];
         let selected = *fullscreen == (i == 1);
         let color = if selected { GREEN } else { SOFT };
@@ -190,16 +196,13 @@ fn activation_cards(ui: &mut Ui, fullscreen: &mut bool) {
             line(ui, c + vec2(-4., 0.), c + vec2(-1., 3.), GREEN);
             line(ui, c + vec2(-1., 3.), c + vec2(4., -3.), GREEN);
         }
-        text(
-            ui,
-            r.min + vec2(12., 45.),
-            Align2::LEFT_CENTER,
-            tr(title),
-            14.,
+        ui.painter().galley(
+            r.min + vec2(12., 37.),
+            title,
             if selected { GREEN } else { INK },
         );
         ui.painter()
-            .galley(r.min + vec2(12., 59.), details[i].clone(), SOFT);
+            .galley(r.min + vec2(12., detail_y), detail, SOFT);
     }
 }
 
@@ -286,6 +289,18 @@ fn hybrid_toggle(ui: &mut Ui, form: &mut Form, pid: u16, loading: bool) -> bool 
     }
     enabled
 }
+#[cfg(windows)]
+fn hybrid_saved(form: &Form, pid: u16) -> bool {
+    gaming::hybrid::enabled_for(pid, &form.saved)
+        && ![
+            gaming::hybrid::opt_in_key(pid),
+            Some(gaming::hybrid::ALT_TAB),
+            Some(gaming::hybrid::ALT_F4),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|label| form.draft.contains_key(&key("Customize", TITLE, label)))
+}
 fn local_picker(ui: &mut Ui, form: &mut Form, software: bool, official: bool) {
     let initial = match (cached(form, "Enabled"), cached(form, ONLY)) {
         (Some(true), Some(true)) if cached(form, gaming::FULLSCREEN) == Some(true) => {
@@ -342,46 +357,69 @@ pub(super) fn software_fields() -> &'static [Field] {
     });
     &FIELDS
 }
+/// Preserve the model's own software shortcuts (including Menu and Sleep).
+/// Fill gaps only for models with no native Gaming Mode support.
+fn shortcut_labels(p: &Product) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    let mut add = |label: &'static str| {
+        if !on_board(p.pid, label) && Keys::default().set(label, false) && !labels.contains(&label)
+        {
+            labels.push(label);
+        }
+    };
+    for panel in panels::for_tab(p.model, "Customize") {
+        if panel.title.eq_ignore_ascii_case(TITLE) {
+            for field in &panel.fields {
+                if field.kind == "toggle" {
+                    add(&field.label);
+                }
+            }
+        }
+    }
+    if gaming::software(p) {
+        for label in [
+            "Disable Windows Key",
+            "Disable Alt + Tab",
+            "Disable Alt + F4",
+        ] {
+            add(label);
+        }
+    }
+    labels
+}
+
 fn current(p: &Product, profiles: Option<&crate::product::Profiles>, running: &Session) -> bool {
     let profile = profiles.map_or("Default", |s| s.selected.as_str());
-    if profile != running.profile {
+    if p.pid != running.pid
+        || profile != running.profile
+        || profiles.is_some_and(|s| !s.entries.contains_key(profile))
+    {
         return false;
     }
     let pref = profiles.and_then(|s| s.preferences.get(profile));
+    if cfg!(windows) && pref.is_some_and(|settings| gaming::hybrid::enabled_for(p.pid, settings)) {
+        return false;
+    }
+    let saved = |label| {
+        [TITLE, "Gaming mode"].into_iter().find_map(|name| {
+            match pref?.get(&key("Customize", name, label)) {
+                Some(Preference::Toggle(on)) => Some(*on),
+                _ => None,
+            }
+        })
+    };
     let mode = profiles
         .and_then(|s| s.settings.get(profile))
         .and_then(|v| v.get(&p.pid))
         .and_then(|c| c.get(&crate::catalog::saved::setting_key(gaming::control(p)?)))
         .copied()
         .or_else(|| pref.and_then(gaming::local));
-    if (gaming::software(p) && mode != Some(running_mode(running)))
-        || mode.is_some_and(|m| m != running_mode(running))
-    {
+    if (gaming::software(p) && mode.is_none()) || mode.is_some_and(|m| m != running_mode(running)) {
         return false;
     }
     let mut keys = Keys::default();
-    let fields: Vec<&Field> = if gaming::software(p) {
-        software_fields().iter().collect()
-    } else {
-        panels::for_tab(p.model, "Customize")
-            .iter()
-            .filter(|g| g.title.eq_ignore_ascii_case(TITLE))
-            .flat_map(|g| &g.fields)
-            .collect()
-    };
-    for field in fields {
-        let label = field.label.as_str();
-        if field.kind != "toggle" || on_board(p.pid, label) {
-            continue;
-        }
-        let on = label == "Disable Windows Key"
-            || [TITLE, "Gaming mode"]
-                .into_iter()
-                .find_map(|name| match pref?.get(&key("Customize", name, label)) {
-                    Some(Preference::Toggle(on)) => Some(*on),
-                    _ => None,
-                })
-                .unwrap_or(false);
+    for label in shortcut_labels(p) {
+        let on = saved(label).unwrap_or(label == "Disable Windows Key");
         keys.set(label, on);
     }
     keys == running.keys
@@ -402,37 +440,22 @@ fn hybrid_shortcut_preference(label: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn options(
-    ui: &mut Ui,
-    form: &mut Form,
-    g: &Group,
-    mode: Value,
-    model: u16,
-    pid: u16,
-    hybrid: bool,
-) -> Keys {
+fn options(ui: &mut Ui, form: &mut Form, p: &Product, mode: Value, hybrid: bool) -> Keys {
     let mut keys = Keys::default();
     let mut group = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.y = 8.;
         ui.spacing_mut().interact_size.y = 22.;
         let mut heading_shown = false;
-        // The shared rows represent the selected backend only. Onboard fields
-        // are normally filtered out of g.fields, so Hybrid uses the same
-        // three shortcut descriptors as the software card.
-        let fields: Vec<&Field> = if hybrid {
-            software_fields().iter().collect()
+        // Only Hybrid leaves the Windows key entirely to the keyboard.
+        // An ordinary host session respects a saved opt-out for that key.
+        let labels = if hybrid {
+            software_fields().iter().map(|f| f.label.as_str()).collect()
         } else {
-            g.fields.clone()
+            shortcut_labels(p)
         };
-        for field in fields {
-            let label = field.label.as_str();
-            if label == "Enabled" || label == ONLY {
-                continue;
-            }
-            if field.kind != "toggle" {
-                continue;
-            }
-            let mandatory = label == "Disable Windows Key";
+        let model = p.model;
+        for label in labels {
+            let mandatory = hybrid && label == "Disable Windows Key";
             let hybrid_label = if hybrid {
                 hybrid_shortcut_preference(label)
             } else {
@@ -445,13 +468,10 @@ fn options(
                         Some(Preference::Toggle(true))
                     )
                 } else {
-                    cached(form, label).unwrap_or(false)
+                    cached(form, label).unwrap_or(label == "Disable Windows Key")
                 };
-            if !hybrid && on_board(pid, label) && !mandatory {
-                continue;
-            }
-            if !hybrid && !mandatory && !keys.set(label, on) {
-                continue;
+            if !hybrid {
+                keys.set(label, on);
             }
             if !heading_shown {
                 ui.separator();
@@ -460,6 +480,7 @@ fn options(
             }
             let title = match label {
                 "Disable Windows Key" if cfg!(target_os = "macos") => "Command Key",
+                "Disable Copilot Key" => "Copilot",
                 "Disable FN + Z" => "Fn + Z (Sleep)",
                 "Disable FN + U" => "Fn + U (Sleep)",
                 _ => label.strip_prefix("Disable ").unwrap_or(label),
@@ -468,9 +489,6 @@ fn options(
                 ui.push_id((model, label), |ui| {
                     shortcut_row(ui, tr(title), &mut on, true)
                 });
-                if !hybrid && !on_board(pid, label) {
-                    keys.set(label, true);
-                }
                 continue;
             }
             if ui
@@ -494,10 +512,162 @@ fn options(
             }
         }
     };
-    ui.add_enabled_ui(mode != CHOICES[0], &mut group);
+    ui.add_enabled_ui(hybrid || mode != CHOICES[0], &mut group);
     keys
 }
 impl App {
+    fn shortcut_start_button(&self, ui: &mut Ui, p: &Product, keys: Keys, mode: Value) -> bool {
+        let start = (
+            "block-shortcuts",
+            self.input_generation(),
+            self.card_scope(p),
+            keys,
+            gaming::automatic(mode),
+            mode == Value::FullscreenOnly,
+        );
+        ui.push_id(start, |ui| command(ui, tr("Start on all keyboards")))
+            .inner
+            .clicked()
+    }
+
+    fn shortcut_origin(&self, pid: u16) -> Option<Origin> {
+        if self.hardware.inventory_failed()
+            || self
+                .hardware
+                .connected
+                .iter()
+                .filter(|&&id| id == pid)
+                .count()
+                != 1
+            || self.catalog_inactive(pid, false)
+            || self.switching_busy()
+        {
+            return None;
+        }
+        let unit = self.hardware.arrival(pid)?;
+        if unit.pid != self.hardware.radios.get(&pid).copied().unwrap_or(pid) {
+            return None;
+        }
+        let slot = if crate::catalog::onboard::spec(pid).is_some_and(|s| s.slots > 1) {
+            let observed = self.active_catalog_slot(pid)?;
+            let identity = self.switching.identities.get(&pid)?;
+            if identity.id != observed || !identity.identifies_bank() {
+                return None;
+            }
+            Some(identity.clone())
+        } else {
+            None
+        };
+        Some(Origin { unit, slot })
+    }
+
+    #[cfg(windows)]
+    fn hybrid_session_card(
+        &mut self,
+        ui: &mut Ui,
+        pid: u16,
+        profile: &str,
+        form: &Form,
+        ready: bool,
+    ) {
+        // Leave room for overhanging glyphs and accents on narrow cards.
+        Frame::new().inner_margin(4).show(ui, |ui| {
+            self.hybrid_session_controls(ui, pid, profile, form, ready);
+        });
+    }
+    #[cfg(windows)]
+    fn hybrid_session_controls(
+        &mut self,
+        ui: &mut Ui,
+        pid: u16,
+        profile: &str,
+        form: &Form,
+        ready: bool,
+    ) {
+        let (tab, close) = gaming::hybrid::shortcuts(&form.saved);
+        let keys = crate::game_input::blocking::hybrid::keys(tab, close);
+        let blocking = keys != Keys::default();
+        if self.hybrid_opted_in(pid) {
+            let running = self.game_keys.hybrid.running()
+                && self
+                    .game_keys
+                    .hybrid
+                    .active_unit()
+                    .is_some_and(|unit| unit.pid == pid);
+            caption(
+                ui,
+                tr(if !running {
+                    "Waiting for Gaming Mode"
+                } else if blocking {
+                    "Blocking"
+                } else {
+                    "On"
+                }),
+            );
+            if command(ui, tr("Stop Advanced Shortcut Control")).clicked() {
+                self.stop_keyboard_blocks();
+            }
+            return;
+        }
+        if !ready
+            || !self.shortcut_session_allowed()
+            || self.hardware.selected != Some(pid)
+            || self.pending.is_some()
+            || !self.switching.identities.contains_key(&pid)
+        {
+            caption(
+                ui,
+                tr("Connect the device and read the active profile to start shortcut blocking."),
+            );
+            return;
+        }
+        if self.keyboard_block_status().is_some() || !self.game_keys.hybrid.available() {
+            caption(
+                ui,
+                tr("Stop shortcut blocking in the title bar before starting it here."),
+            );
+            return;
+        }
+        if !hybrid_saved(form, pid) {
+            caption(
+                ui,
+                tr("Read or save the current Gaming Mode choices first."),
+            );
+            return;
+        }
+        caption(
+            ui,
+            tr(
+                "Starting changes the keyboard’s device mode while Gaming Mode is on. Reconnect the keyboard if the app stops unexpectedly.",
+            ),
+        );
+        if blocking {
+            caption(
+                ui,
+                trf!(
+                    "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {0}.",
+                    crate::ui::game_keys::labels::blocked(keys)
+                ),
+            );
+        }
+        let action = if blocking {
+            "Start on all keyboards"
+        } else {
+            "Start"
+        };
+        if ui
+            .push_id(self.hybrid_start_id(pid, profile, keys), |ui| {
+                command(ui, tr(action))
+            })
+            .inner
+            .clicked()
+        {
+            if let Err(e) = self.arm_hybrid(pid, profile, keys) {
+                self.info(format!("{e:#}"));
+            }
+            ui.ctx().request_repaint();
+        }
+    }
     pub(in crate::ui) fn verify_keyboard_blocks(
         &mut self,
         pid: u16,
@@ -514,7 +684,7 @@ impl App {
                 })
             })
         }) {
-            self.game_keys.blocks = None;
+            self.stop_keyboard_blocks();
         }
     }
     pub(in crate::ui) fn poll_keyboard_blocks(&mut self, ctx: &eframe::egui::Context) {
@@ -522,17 +692,17 @@ impl App {
             return;
         };
         let pid = active.pid;
-        if self.closing
-            || self.stopped
-            || self.recorder.is_some()
-            || self.editor.game_take.is_some()
+        if !local_keyboard_session()
+            || !self.shortcut_session_allowed()
+            || !active.matches_origin(self.shortcut_origin(pid).as_ref())
+            || self
+                .shortcut_using(|u| active.keys.sources().any(|key| key == u))
+                .is_some()
             || crate::catalog::PRODUCTS
                 .get(&pid)
                 .is_none_or(|p| !current(p, self.library.products.get(&p.model), active))
-            || !self.hardware.connected.contains(&pid)
-            || self.catalog_inactive(pid, false)
         {
-            self.game_keys.blocks = None;
+            self.stop_keyboard_blocks();
             return;
         }
         let game = if active.fullscreen {
@@ -543,7 +713,7 @@ impl App {
         if let Some(s) = self.game_keys.blocks.as_mut()
             && let Err(e) = s.poll(game)
         {
-            self.game_keys.blocks = None;
+            self.stop_keyboard_blocks();
             self.info(format!("Shortcut blocking stopped. {e:#}"));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -606,8 +776,6 @@ impl App {
                 .hardware
                 .arrival(pid)
                 .is_some_and(|unit| unit.pid == pid && !unit.bluetooth);
-        #[cfg(windows)]
-        let was_hybrid = hybrid_supported && gaming::hybrid::enabled_for(pid, &form.saved);
         let mut hybrid = false;
         self.local_gesture(ui, p, form, |ui, f| {
             if g.hardware.is_none() && control.is_none() {
@@ -634,27 +802,39 @@ impl App {
                 };
             }
             if hybrid_supported {
-                // Match the native Automatic activation row: preserve the
-                // saved choice, but allow edits only while Gaming Mode is on.
+                // Editing this preference never starts a session.
                 hybrid = ui
                     .add_enabled_ui(
-                        hybrid_available && !hybrid_busy && mode != CHOICES[0],
+                        hybrid_available
+                            && !hybrid_busy
+                            && (mode != CHOICES[0]
+                                || gaming::hybrid::opt_in_key(pid).is_some_and(|pref| {
+                                    matches!(
+                                        f.get(&key("Customize", TITLE, pref)),
+                                        Some(Preference::Toggle(true))
+                                    )
+                                })),
                         |ui| hybrid_toggle(ui, f, pid, hybrid_loading),
                     )
                     .inner;
             }
             keys = ui
                 .add_enabled_ui(!hybrid_busy && (!hybrid || hybrid_available), |ui| {
-                    options(ui, f, g, mode, p.model, pid, hybrid)
+                    options(ui, f, p, mode, hybrid)
                 })
                 .inner;
         });
         #[cfg(windows)]
-        if was_hybrid && !hybrid {
-            if gaming::hybrid::enabled_for(pid, &form.saved) {
-                return;
+        if hybrid_supported {
+            // An unsaved opt-out or mask change still revokes the live session.
+            if self.hybrid_opted_in(pid) && (!hybrid || !hybrid_saved(form, pid)) {
+                self.stop_keyboard_blocks();
             }
-            if !self.stop_hybrid_for_connection(pid) {
+            if !hybrid && gaming::hybrid::enabled_for(pid, &form.saved) {
+                caption(
+                    ui,
+                    tr("Read or save the current Gaming Mode choices first."),
+                );
                 return;
             }
         }
@@ -663,8 +843,8 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(125));
         }
-        #[cfg(windows)]
-        if cfg!(debug_assertions) && hybrid && !hybrid_loading {
+        #[cfg(all(windows, debug_assertions))]
+        if hybrid && !hybrid_loading {
             let sample = self
                 .hardware
                 .arrival(pid)
@@ -688,6 +868,20 @@ impl App {
                     .request_repaint_after(std::time::Duration::from_millis(125));
             }
         }
+        #[cfg(windows)]
+        if hybrid {
+            if self.game_keys.blocks.as_ref().is_some_and(|s| s.pid == pid) {
+                self.stop_keyboard_blocks();
+            }
+            self.hybrid_session_card(
+                ui,
+                pid,
+                &profile,
+                form,
+                hybrid_available && !hybrid_busy && observed.is_some(),
+            );
+            return;
+        }
         // The opt-out gesture can have just started its own transition.
         if hybrid_loading || self.hybrid_transition_busy(pid) {
             return;
@@ -701,7 +895,7 @@ impl App {
                 || running_mode(s) != mode
                 || s.profile != profile)
         {
-            self.game_keys.blocks = None;
+            self.stop_keyboard_blocks();
         }
         // A saved opt-in reserves this backend even while its physical
         // arrival or profile is temporarily unavailable. Do not expose a
@@ -710,7 +904,7 @@ impl App {
             hybrid || (hybrid_supported && gaming::hybrid::enabled_for(pid, &form.saved));
         if hybrid_reserved {
             if self.game_keys.blocks.as_ref().is_some_and(|s| s.pid == pid) {
-                self.game_keys.blocks = None;
+                self.stop_keyboard_blocks();
             }
             if !hybrid_available {
                 caption(ui, tr("Waiting for device…"));
@@ -733,10 +927,16 @@ impl App {
                 ),
             );
             if command(ui, tr("Stop shortcut blocking")).clicked() {
-                self.game_keys.blocks = None;
+                self.stop_keyboard_blocks();
             }
         } else if keys != Keys::default() && mode != CHOICES[0] {
-            if self.game_keys.blocks.is_some() {
+            // Wayland has no all-keyboard blocker. Keep native Gaming Mode
+            // available, without offering a session that can never activate.
+            if !local_keyboard_session() {
+                caption(ui, tr("Local shortcut blocking requires an X11 session."));
+                return;
+            }
+            if self.keyboard_block_status().is_some() {
                 caption(
                     ui,
                     tr("Stop shortcut blocking in the title bar before starting it here."),
@@ -751,24 +951,18 @@ impl App {
                 ),
             );
             if connected
-                && !self.catalog_inactive(pid, false)
+                && self.shortcut_session_allowed()
+                && self.hardware.selected == Some(pid)
                 && (control.is_none() || observed.is_some())
+                && let Some(origin) = self.shortcut_origin(pid)
             {
-                if command(ui, tr("Start on all keyboards")).clicked() {
-                    #[cfg(windows)]
-                    if self.hybrid_desired().is_some()
-                        || self
-                            .hardware
-                            .connected
-                            .iter()
-                            .any(|&pid| self.hybrid_opted_in(pid))
+                if self.shortcut_start_button(ui, p, keys, mode) {
+                    if let Some(label) = self.shortcut_using(|u| keys.sources().any(|key| key == u))
                     {
-                        self.info(
-                            "Disable Advanced Shortcut Control before starting shortcut blocking.",
-                        );
+                        self.info(format!("Disable the global shortcut {label} first"));
                         return;
                     }
-                    match Session::arm(pid, profile, keys, gaming::automatic(mode)) {
+                    match Session::arm_on(pid, profile, keys, gaming::automatic(mode), origin) {
                         Ok(mut s) => {
                             s.fullscreen = mode == Value::FullscreenOnly;
                             if !current(p, self.library.products.get(&p.model), &s) {
@@ -797,6 +991,207 @@ impl App {
 mod hybrid_ui_tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn shortcut_card(
+        ctx: &Context,
+        app: &mut App,
+        pid: u16,
+        form: &Form,
+        width: f32,
+        events: Vec<Event>,
+    ) -> FullOutput {
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+            ..Default::default()
+        };
+        crate::ui::offscreen_frame(ctx, input, |ui| {
+            app.hybrid_session_card(ui, pid, "Default", form, true);
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn translated_shortcut_warning_names_only_the_selected_chords() -> anyhow::Result<()> {
+        use crate::ui::game_keys::hybrid_transition_tests::keyboard;
+        let ctx = Context::default();
+        configure(&ctx);
+        let original = Language::current();
+        let width = 272.;
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for (pid, tab, close) in [
+                (0x02b3, false, false),
+                (0x02b3, true, false),
+                (0x02b4, false, true),
+                (0x02b4, true, true),
+            ] {
+                let blocking = tab || close;
+                let mut app = keyboard(pid);
+                let model = PRODUCTS[&pid].model;
+                let set = app.library.products.get_mut(&model).unwrap();
+                let saved = set.preferences.get_mut("Default").unwrap();
+                for (name, selected) in [
+                    (gaming::hybrid::ALT_TAB, tab),
+                    (gaming::hybrid::ALT_F4, close),
+                ] {
+                    saved.insert(key("Customize", TITLE, name), Preference::Toggle(selected));
+                }
+                let form = Form {
+                    saved: saved.clone(),
+                    ..Default::default()
+                };
+                let keys = crate::game_input::blocking::hybrid::keys(tab, close);
+                let visible = |app: &mut App| {
+                    let frame = shortcut_card(&ctx, app, pid, &form, width, vec![]);
+                    frame
+                        .shapes
+                        .into_iter()
+                        .filter_map(|item| match item.shape {
+                            Shape::Text(t) if !t.galley.text().is_empty() => {
+                                let area = t.visual_bounding_rect();
+                                assert!(
+                                    area.left() >= 0. && area.top() >= 0. && area.right() <= width,
+                                    "{language:?} {area:?} {:?}",
+                                    t.galley.text()
+                                );
+                                Some(t.galley.text().to_owned())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let before = visible(&mut app);
+                assert!(app.hybrid_desired().is_none());
+                assert_eq!(
+                    before.iter().any(|s| s == tr("Start on all keyboards")),
+                    blocking
+                );
+                assert_eq!(before.iter().any(|s| s == tr("Start")), !blocking);
+                let warning = trf!(
+                    "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {0}.",
+                    crate::ui::game_keys::labels::blocked(keys)
+                );
+                assert_eq!(before.contains(&warning), blocking);
+                app.arm_hybrid(pid, "Default", keys)?;
+                assert_eq!(app.hybrid_desired().unwrap().keys(), keys);
+                assert!(
+                    visible(&mut app)
+                        .iter()
+                        .any(|s| s == tr("Stop Advanced Shortcut Control"))
+                );
+                app.stop_keyboard_blocks();
+            }
+        }
+        original.activate();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_and_stop_require_a_click_on_the_current_warning() {
+        use crate::catalog::units::Unit;
+        use crate::ui::game_keys::hybrid_transition_tests::keyboard;
+        let ctx = Context::default();
+        configure(&ctx);
+        for pid in [0x02b3, 0x02b4] {
+            for change in ["mask", "identity", "arrival", "resume"] {
+                let mut app = keyboard(pid);
+                let model = PRODUCTS[&pid].model;
+                let mut form = Form {
+                    saved: app.library.products[&model].preferences["Default"].clone(),
+                    ..Default::default()
+                };
+                let draw = |app: &mut App, form: &Form, events| {
+                    shortcut_card(&ctx, app, pid, form, 640., events)
+                };
+                let center = |frame: FullOutput, label: &str| {
+                    frame
+                        .shapes
+                        .into_iter()
+                        .find_map(|s| match s.shape {
+                            Shape::Text(t) if t.galley.text() == tr(label) => {
+                                Some(t.pos + t.galley.size() * 0.5)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("Missing {label}"))
+                };
+                let click = |pos, pressed| {
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                };
+                let start = "Start on all keyboards";
+                let pos = center(draw(&mut app, &form, vec![]), start);
+                draw(&mut app, &form, click(pos, true));
+                assert!(app.hybrid_desired().is_none());
+                match change {
+                    "mask" => {
+                        for (name, on) in [
+                            (gaming::hybrid::ALT_TAB, false),
+                            (gaming::hybrid::ALT_F4, true),
+                        ] {
+                            form.saved
+                                .insert(key("Customize", TITLE, name), Preference::Toggle(on));
+                        }
+                        app.library
+                            .products
+                            .get_mut(&model)
+                            .unwrap()
+                            .preferences
+                            .insert("Default".into(), form.saved.clone());
+                    }
+                    "identity" => {
+                        app.switching.identities.get_mut(&pid).unwrap().identity = Some([2; 16])
+                    }
+                    "arrival" => {
+                        app.hardware
+                            .arrivals
+                            .insert(pid, Unit::new(pid, b"keyboard", 2));
+                    }
+                    "resume" => app.hybrid_power_changed(false, 2),
+                    _ => unreachable!(),
+                }
+                draw(&mut app, &form, click(pos, false));
+                assert!(app.hybrid_desired().is_none(), "{change}");
+                for action in [start, "Stop Advanced Shortcut Control"] {
+                    let pos = center(draw(&mut app, &form, vec![]), action);
+                    draw(&mut app, &form, click(pos, true));
+                    draw(&mut app, &form, click(pos, false));
+                    assert_eq!(app.hybrid_desired().is_some(), action == start);
+                    assert!(app.game_keys.hybrid.active_unit().is_none());
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsaved_changes_to_either_shortcut_or_this_connection_revoke_approval() {
+        for pid in [0x02b3, 0x02b4] {
+            let mut form = Form::default();
+            let enabled = gaming::hybrid::opt_in_key(pid).unwrap();
+            let label = |name| key("Customize", TITLE, name);
+            form.saved.insert(label(enabled), Preference::Toggle(true));
+            form.set(label("Disable Windows Key"), Preference::Toggle(true));
+            assert!(hybrid_saved(&form, pid));
+            for name in [enabled, gaming::hybrid::ALT_TAB, gaming::hybrid::ALT_F4] {
+                form.set(label(name), Preference::Toggle(name != enabled));
+                assert!(!hybrid_saved(&form, pid));
+                form.draft.remove(&label(name));
+                assert!(hybrid_saved(&form, pid));
+            }
+        }
+    }
+
     #[test]
     fn hybrid_shortcuts_use_only_their_saved_profile_keys() {
         assert_eq!(
@@ -810,5 +1205,308 @@ mod hybrid_ui_tests {
         assert_eq!(hybrid_shortcut_preference("Disable Windows Key"), None);
         assert_eq!(hybrid_shortcut_preference("Disable Menu Key"), None);
         assert_eq!(hybrid_shortcut_preference("Disable Alt + Space"), None);
+    }
+
+    #[test]
+    fn shortcut_disclosures_stay_visible_in_every_language() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let original = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for width in [232., 360., 520., 810.] {
+                let mut on = false;
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    switch_row_disclosed(
+                        ui,
+                        tr("Advanced Shortcut Control"),
+                        &mut on,
+                        false,
+                        Some(crate::ui::style::FeatureDisclosure::hybrid_gaming()),
+                        false,
+                    );
+                });
+                for key in [
+                    "Advanced Shortcut Control",
+                    "Unofficial",
+                    "Software-based (Windows)",
+                    "BETA",
+                ] {
+                    assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                        if t.galley.text() == tr(key) && t.visual_bounding_rect().right() <= width + 1.)),
+                        "{language:?} · {width} · {key}");
+                }
+                assert!(!on);
+            }
+        }
+        original.activate();
+    }
+
+    #[test]
+    fn translated_activation_cards_fit_at_the_stacking_threshold() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let original = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for width in [280., 320., 432.] {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.25);
+                let mut fullscreen = false;
+                let out = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    activation_cards(ui, &mut fullscreen);
+                });
+                assert!(!fullscreen);
+                let mut count = 0;
+                for shape in out.shapes {
+                    if let Shape::Text(t) = shape.shape {
+                        let area = t.visual_bounding_rect();
+                        assert!(
+                            area.left() >= 0. && area.right() <= width,
+                            "{language:?} {width} {area:?}"
+                        );
+                        if width >= 320. {
+                            assert!(
+                                area.right() < width / 2. || area.left() > width / 2.,
+                                "{language:?} {width} {area:?}"
+                            );
+                        }
+                        count += 1;
+                    }
+                }
+                assert_eq!(count, 4);
+            }
+        }
+        original.activate();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn ordinary_shortcut_consent_does_not_cross_sleep_or_resume() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&0x02b3];
+        let keys = Keys {
+            tab: true,
+            ..Default::default()
+        };
+        let draw = |app: &App, events| {
+            let mut clicked = false;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if app.shortcut_session_allowed() {
+                        clicked |= app.shortcut_start_button(ui, p, keys, Value::FullscreenOnly);
+                    }
+                },
+            );
+            let pos = frame.shapes.into_iter().find_map(|item| match item.shape {
+                Shape::Text(t) if t.galley.text() == tr("Start on all keyboards") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            });
+            (clicked, pos)
+        };
+        let pos = draw(&app, vec![]).1.expect("Start");
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        // Some platforms send only a wake event and never render a blocked frame.
+        assert!(!draw(&app, click(true)).0);
+        app.hybrid_power_changed(false, 1);
+        assert!(!draw(&app, click(false)).0);
+        app.hybrid_power_changed(true, 2);
+        assert_eq!(draw(&app, vec![]), (false, None));
+        app.hybrid_power_changed(false, 3);
+        assert!(draw(&app, vec![]).1.is_some());
+        assert!(!draw(&app, click(true)).0);
+        assert!(draw(&app, click(false)).0);
+    }
+
+    #[test]
+    fn a_named_keyboard_profile_cannot_reuse_a_blank_identity() {
+        use crate::{catalog::units::Unit, model::Slot};
+        let ctx = Context::default();
+        for pid in [0x02b3, 0x02b4] {
+            let mut app = App::workspace(&ctx);
+            app.hardware.connected = vec![pid];
+            app.hardware.selected = Some(pid);
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.arrivals.insert(pid, unit);
+            for (id, identity, valid) in [
+                (1, None, true),
+                (2, None, false),
+                (2, Some([0; 16]), false),
+                (2, Some([255; 16]), false),
+                (2, Some([7; 16]), true),
+            ] {
+                let slot = Slot {
+                    id,
+                    identity,
+                    label: "Player".into(),
+                };
+                app.switching.observe(pid, id, Some(slot.clone()));
+                assert_eq!(app.shortcut_origin(pid).is_some(), valid);
+                let keys = Keys {
+                    tab: true,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    Session::arm_on(
+                        pid,
+                        "Default".into(),
+                        keys,
+                        true,
+                        Origin {
+                            unit,
+                            slot: Some(slot)
+                        }
+                    )
+                    .is_ok(),
+                    valid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_sessions_end_on_replacement_profile_or_inventory_changes() -> anyhow::Result<()> {
+        use crate::catalog::units::Unit;
+        use crate::model::Slot;
+        let pid = 0x02b3;
+        for change in [
+            "identity",
+            "slot",
+            "arrival",
+            "duplicate",
+            "inventory",
+            "disconnect",
+        ] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.hardware.connected = vec![pid];
+            app.hardware.selected = Some(pid);
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.arrivals.insert(pid, unit);
+            assert!(app.shortcut_origin(pid).is_none());
+            let profile = Slot {
+                id: 1,
+                label: "Default".into(),
+                identity: Some([1; 16]),
+            };
+            app.switching.observe(pid, 1, Some(profile.clone()));
+            let origin = app.shortcut_origin(pid).expect("current keyboard");
+            assert_eq!(origin.unit, unit);
+            assert_eq!(origin.slot, Some(profile.clone()));
+            let keys = Keys {
+                tab: true,
+                ..Keys::default()
+            };
+            let session = Session::arm_on(pid, "Default".into(), keys, true, origin)?;
+            assert!(session.matches_origin(app.shortcut_origin(pid).as_ref()));
+            match change {
+                "identity" => {
+                    app.switching.observe(
+                        pid,
+                        1,
+                        Some(Slot {
+                            identity: Some([2; 16]),
+                            ..profile
+                        }),
+                    );
+                }
+                "slot" => {
+                    app.switching
+                        .observe(pid, 2, Some(Slot::named(2, "Second")));
+                }
+                "arrival" => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"keyboard", 2));
+                }
+                "duplicate" => app.hardware.connected.push(pid),
+                "inventory" => app
+                    .hardware
+                    .discovered(Err("Temporary inventory failure".into())),
+                "disconnect" => app.hardware.connected.clear(),
+                _ => unreachable!(),
+            }
+            assert!(
+                !session.matches_origin(app.shortcut_origin(pid).as_ref()),
+                "{change}"
+            );
+            app.game_keys.blocks = Some(session);
+            app.poll_keyboard_blocks(&ctx);
+            assert!(app.game_keys.blocks.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_options_preserve_model_keys_and_respect_an_explicit_opt_out() {
+        let mut checked = 0;
+        for p in crate::catalog::PRODUCTS
+            .values()
+            .filter(|p| gaming::software(p))
+        {
+            let labels = shortcut_labels(p);
+            assert!(labels.contains(&"Disable Windows Key"));
+            for panel in panels::for_tab(p.model, "Customize")
+                .iter()
+                .filter(|p| p.title.eq_ignore_ascii_case(TITLE))
+            {
+                for field in &panel.fields {
+                    if field.kind == "toggle" && Keys::default().set(&field.label, true) {
+                        assert!(labels.contains(&field.label.as_str()), "{:04X}", p.pid);
+                    }
+                }
+            }
+            let mut set = crate::product::Profiles::default();
+            let name = set.selected.clone();
+            let prefs = set.preferences.entry(name.clone()).or_default();
+            for (label, on) in [
+                ("Enabled", true),
+                ("Disable Windows Key", false),
+                ("Disable Alt + Tab", true),
+            ] {
+                prefs.insert(key("Customize", TITLE, label), Preference::Toggle(on));
+            }
+            let keys = Keys {
+                tab: true,
+                ..Keys::default()
+            };
+            let origin = Origin {
+                unit: crate::catalog::units::Unit::new(p.pid, b"keyboard", 1),
+                slot: None,
+            };
+            let session = Session::arm_on(p.pid, name, keys, false, origin).unwrap();
+            assert!(current(p, Some(&set), &session));
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 }

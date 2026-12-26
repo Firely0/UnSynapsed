@@ -14,6 +14,40 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// The local integration override belongs to this launch only. In
+/// particular, a program opened by a binding must not inherit its token.
+pub const API_ENV: [&str; 3] = [
+    "UNSYNAPSED_API",
+    "UNSYNAPSED_API_PORT",
+    "UNSYNAPSED_API_TOKEN",
+];
+
+pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut child = Command::new(program);
+    for name in API_ENV {
+        child.env_remove(name);
+    }
+    child
+}
+
+#[test]
+fn launched_programs_drop_only_the_integration_override() {
+    use std::ffi::OsStr;
+    let mut child = child_command("fixture");
+    child.env("LC_ALL", "C");
+    let env = child
+        .get_envs()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for key in [
+        "UNSYNAPSED_API",
+        "UNSYNAPSED_API_PORT",
+        "UNSYNAPSED_API_TOKEN",
+    ] {
+        assert_eq!(env.get(OsStr::new(key)), Some(&None));
+    }
+    assert_eq!(env[OsStr::new("LC_ALL")], Some(OsStr::new("C")));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Launch {
     Program { file: PathBuf, revision: [u8; 32] },
@@ -227,10 +261,10 @@ impl Launch {
             Self::Program { file, .. } => {
                 #[cfg(target_os = "macos")]
                 if file.extension().is_some_and(|e| e == "app") {
-                    return spawn(Command::new("/usr/bin/open").arg(file));
+                    return spawn(child_command("/usr/bin/open").arg(file));
                 }
                 spawn(
-                    Command::new(file)
+                    child_command(file)
                         .current_dir(file.parent().context("Missing application folder")?),
                 )
             }
@@ -276,7 +310,7 @@ fn open_url(url: &str) -> Result<()> {
     } else {
         "/usr/bin/xdg-open"
     };
-    spawn(Command::new(browser).arg(url))
+    spawn(child_command(browser).arg(url))
 }
 #[cfg(test)]
 mod tests {

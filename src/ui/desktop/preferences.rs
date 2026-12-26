@@ -2,7 +2,7 @@
 use super::*;
 use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
 use crate::ui::studio::Startup;
-use crate::ui::units::LightingPreference;
+use crate::ui::units::{LightingPreference, WindowOptions};
 mod timeline;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -597,7 +597,7 @@ impl App {
     }
 
     pub(in crate::ui) fn start_in_tray(&self) -> bool {
-        self.desk.prefs.data.start_in_tray
+        self.window_options().start_in_tray
     }
     #[cfg(test)]
     pub(in crate::ui) fn test_desktop(&mut self, dir: &tempfile::TempDir) {
@@ -663,9 +663,14 @@ impl App {
     pub(in crate::ui) fn save_language(&mut self, language: Language) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.language = Some(language.code().into());
+        self.store_preserving_status(next)
+    }
+
+    // First launch, language selection and version bookkeeping must not
+    // hide device status. Report save failures through the usual dialog.
+    fn store_preserving_status(&mut self, next: Preferences) -> bool {
         let status = self.msg.clone();
         let saved = self.store_preferences(next);
-        // A first launch or language change shouldn't hide device status.
         if saved {
             self.msg = status;
         }
@@ -1073,16 +1078,29 @@ impl App {
             self.store_preferences(next);
         }
     }
-    pub(in crate::ui) fn changelog_devices_expanded(&self) -> bool {
-        self.desk.prefs.data.changelog_devices_expanded
+    pub(in crate::ui) fn window_options(&self) -> WindowOptions {
+        if self.devices.current.is_some() {
+            return self.devices.window;
+        }
+        let prefs = &self.desk.prefs.data;
+        WindowOptions {
+            start_in_tray: prefs.start_in_tray,
+            show_changelog_after_updates: prefs.show_changelog_after_updates,
+            changelog_devices_expanded: prefs.changelog_devices_expanded,
+        }
     }
 
-    pub(in crate::ui) fn set_changelog_devices_expanded(&mut self, expanded: bool) {
-        if self.desk.prefs.data.changelog_devices_expanded != expanded {
-            let mut next = self.desk.prefs.data.clone();
-            next.changelog_devices_expanded = expanded;
-            self.store_preferences(next);
-        }
+    pub(in crate::ui) fn request_window_option(&mut self, change: impl FnOnce(&mut WindowOptions)) {
+        let current = self.window_options();
+        change(self.devices.window_request.get_or_insert(current));
+    }
+
+    pub(in crate::ui) fn save_window_options(&mut self, options: WindowOptions) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.start_in_tray = options.start_in_tray;
+        next.show_changelog_after_updates = options.show_changelog_after_updates;
+        next.changelog_devices_expanded = options.changelog_devices_expanded;
+        self.store_preferences(next)
     }
 
     pub(in crate::ui) fn changelog_startup(&mut self) -> bool {
@@ -1110,7 +1128,7 @@ impl App {
     pub(in crate::ui) fn changelog_seen(&mut self) {
         let mut next = self.desk.prefs.data.clone();
         next.last_changelog_version = Some(crate::update::CURRENT.into());
-        self.store_preferences(next);
+        self.store_preserving_status(next);
     }
 
     fn store_preferences(&mut self, data: Preferences) -> bool {
@@ -1216,16 +1234,17 @@ impl App {
     }
 
     fn configured_api(&self) -> &crate::local_api::Config {
-        static INITIAL: std::sync::OnceLock<crate::local_api::Config> = std::sync::OnceLock::new();
         self.desk
             .prefs
             .data
             .local_api
             .as_ref()
-            .unwrap_or_else(|| INITIAL.get_or_init(crate::local_api::Config::from_env))
+            .unwrap_or_else(|| crate::local_api::Config::initial())
     }
 
     fn save_api_config(&mut self, mut config: crate::local_api::Config, rotate: bool) {
+        // Retire the old listener even if generating or saving its replacement fails.
+        self.devices.api.revoke();
         if !config.enabled {
             config.token.clear();
         } else if (rotate || self.desk.prefs.data.local_api.is_none() || !config.valid_token())
@@ -1328,7 +1347,7 @@ impl App {
                 .horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            config.enabled && config.valid_token() && !changed,
+                            config.enabled && !changed && self.devices.api.serving(&config),
                             Button::new(tr("Copy API token")),
                         )
                         .clicked()
@@ -1356,8 +1375,8 @@ impl App {
                     tr("The API token is stored in desktop.json. Keep the file and token private."),
                 );
             }
-            if !self.devices.api_status.is_empty() {
-                caption(ui, tr(self.devices.api_status));
+            if let Some(status) = self.devices.api.status(self.devices.game_lighting) {
+                caption(ui, tr(status));
             }
         });
     }
@@ -1411,9 +1430,7 @@ impl App {
                 )
                 .changed()
             {
-                let mut next = self.desk.prefs.data.clone();
-                next.start_in_tray = tray;
-                self.store_preferences(next);
+                self.request_window_option(|options| options.start_in_tray = tray);
             }
             caption(
                 ui,
@@ -1529,14 +1546,12 @@ impl App {
                 tr("Progress indicators and hardware confirmations always appear."),
             );
         });
-        let mut show = self.desk.prefs.data.show_changelog_after_updates;
+        let mut show = self.window_options().show_changelog_after_updates;
         if let Some(url) = self.updates.card(left, &mut show) {
             self.open_website(url.into());
         }
-        if show != self.desk.prefs.data.show_changelog_after_updates {
-            let mut next = self.desk.prefs.data.clone();
-            next.show_changelog_after_updates = show;
-            self.store_preferences(next);
+        if show != self.window_options().show_changelog_after_updates {
+            self.request_window_option(|options| options.show_changelog_after_updates = show);
         }
         self.firmware_card(left);
         card(left, |ui| {
@@ -2344,12 +2359,15 @@ mod tests {
         next.port = 9124;
         let concurrent = br#"{"hide_notices":true}"#;
         fs::write(&path, concurrent)?;
+        app.devices.api.configure(saved.clone());
+        assert!(app.devices.api.status(false).is_some());
         app.save_api_config(next.clone(), false);
         assert!(!app.api_config().enabled && app.configured_api() == &saved);
 
         // Rendering the failure must not silently overwrite the other writer,
         // show a misleading Disabled status or reveal either token.
-        app.devices.api_status = "Disabled";
+        assert_eq!(app.devices.api.status(false), None);
+        app.devices.api.configure(Default::default());
         let frame = offscreen_frame(&ctx, RawInput::default(), |ui| app.local_api_settings(ui));
         let labels: Vec<_> = frame
             .shapes
@@ -2414,7 +2432,7 @@ mod tests {
             token: "synthetic_only".repeat(3),
         };
         app.desk.prefs.data.local_api = Some(config.clone());
-        app.devices.api_status = "API unavailable; check port or token";
+        app.devices.api.configure(config.clone());
         for &language in Language::ALL {
             language.activate();
             configure_fonts(&ctx);

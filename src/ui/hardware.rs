@@ -25,6 +25,8 @@ use crate::product::{Preference, StageOptions, preference_key};
 #[derive(Default)]
 pub(super) struct Browser {
     pub lighting_disabled: bool,
+    // A valid empty scan is different from startup or an inventory outage.
+    pub(super) inventory_current: bool,
     // Only for comparing the next successful scan with the worker's retained
     // sessions. Never expose these as connected devices during an outage.
     before_failure: Option<(Vec<u16>, crate::pairing::radio::Routes)>,
@@ -81,9 +83,6 @@ pub(super) struct Browser {
 }
 
 impl Browser {
-    pub(super) fn scan_failed(&self) -> bool {
-        self.inventory_failed()
-    }
     pub(super) fn inventory_failed(&self) -> bool {
         self.before_failure.is_some()
     }
@@ -216,6 +215,22 @@ impl Browser {
             .get(self.radios.get(&pid).unwrap_or(&pid))
             .copied()
     }
+    pub(super) fn lighting_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        #[cfg(target_os = "linux")]
+        if pid == crate::catalog::display::FAST {
+            return self.raptors.lighting_arrival(self.raptor.as_ref());
+        }
+        self.arrival(pid).filter(|unit| !unit.bluetooth)
+    }
+    pub(super) fn smart_dimming_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        // Unlike the worker's USB list, connected includes radio children.
+        // A duplicate child cannot authorize choosing one of its routes.
+        if !self.allows_lighting(pid) || self.connected.iter().filter(|&&id| id == pid).count() != 1
+        {
+            return None;
+        }
+        crate::worker::smart_dimming_arrival(pid, &self.connected, &self.radios, &self.arrivals)
+    }
     pub(super) fn route_charge(&self, id: u16) -> Option<(u8, bool)> {
         let r = route(id);
         if !self.connected.contains(&r.pid)
@@ -286,6 +301,7 @@ impl Browser {
         result: Result<crate::worker::Inventory, String>,
         explicit: bool,
     ) {
+        self.inventory_current = result.is_ok();
         match result {
             Ok(mut data) => {
                 let previous = self.editor_route().map(|r| r.id);
@@ -366,21 +382,20 @@ impl Browser {
                 }
             }
             Err(e) => {
+                // The arrival IDs and dock sharing flag already survive a
+                // failed scan. Keep the matching routes through repeated errors.
+                self.before_failure.get_or_insert_with(|| {
+                    (
+                        std::mem::take(&mut self.connected),
+                        std::mem::take(&mut self.radios),
+                    )
+                });
                 self.discovered(Err(e));
             }
         }
     }
     pub fn discovered(&mut self, result: Result<Vec<u16>, String>) {
-        if result.is_ok() {
-            self.before_failure = None;
-        } else {
-            // Retain only the last confirmed identities for replacement checks.
-            self.before_failure.get_or_insert_with(|| {
-                (
-                    std::mem::take(&mut self.connected),
-                    std::mem::take(&mut self.radios),
-                )
-            });
+        if result.is_err() {
             self.arriving = None;
         }
         self.batteries.clear();
@@ -1217,6 +1232,9 @@ impl App {
             caption(ui, tr("Read the device to check its current settings."));
             return;
         }
+        // Devices & Modules lists controls without the product page's
+        // group filter. Do not expose a second editor for the same motion rule.
+        let local_dim = self.prefer_local_dimming(p);
         let wheel_card = filter == Some(("Customize", "Scroll Wheel"));
         let power_card = matches!(
             filter,
@@ -1385,6 +1403,7 @@ impl App {
             for (i, c) in p.controls.iter().enumerate().filter(|(_, c)| {
                 c.tab_for(pid) == tab
                     && control_group(**c) == group
+                    && !(local_dim && **c == Control::SmartDimming)
                     && !camera::covers(pid, **c)
                     && (show_single || !matches!(c, Control::Dpi { .. }))
             }) {
@@ -1527,6 +1546,7 @@ impl App {
             && self.hardware.selected == Some(pid)
             && self.pending.is_none()
             && self.confirmation.is_none();
+        let dimming_ready = self.hardware.smart_dimming_arrival(pid).is_some();
         let active_polling = self.active_rate(pid);
         let owns_rule = active_polling.is_none_or(|s| self.editing_rate_owner(s));
         let shown_rule = active_polling.map(|s| self.shown_rule(s));
@@ -1559,6 +1579,9 @@ impl App {
         };
         let mut write = None;
         for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
+            if local_dim && *c == Control::SmartDimming && result.is_ok() {
+                continue;
+            }
             if !show_single && matches!(c, Control::Dpi { .. }) {
                 continue;
             }
@@ -1734,6 +1757,9 @@ impl App {
                 }
                 let ready = if matches!(c, Control::Threshold(_)) && let Some(warning) = threshold_warning {
                     caption(ui, notice(warning));
+                    false
+                } else if *c == Control::SmartDimming && !preview && !dimming_ready {
+                    caption(ui, tr("Could not verify the lighting controller. Refresh the device."));
                     false
                 } else {
                     ready
@@ -4499,6 +4525,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_inventory_requires_a_completed_scan() {
+        let mut b = Browser::default();
+        assert!(!b.inventory_current);
+        b.refresh(Ok(crate::worker::Inventory::default()), false);
+        assert!(b.inventory_current && b.connected_models().is_empty());
+        b.refresh(Err("Unavailable".into()), false);
+        assert!(!b.inventory_current);
+        b.refresh(Ok(crate::worker::Inventory::default()), false);
+        assert!(b.inventory_current);
+    }
+
+    #[test]
+    fn smart_dimming_does_not_commit_a_click_without_a_unique_usb_arrival() {
+        use crate::catalog::units::Unit;
+        for (pid, radio) in [(0xaa, None), (0xab, Some(crate::pairing::DOCK_PRO))] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let master = radio.unwrap_or(pid);
+            let unit = Unit::new(master, b"port", 1);
+            app.open_product(pid);
+            app.hardware.connected.push(master);
+            if let Some(receiver) = radio {
+                app.hardware.radios.insert(pid, receiver);
+                app.hardware.connected.push(pid);
+            }
+            let before = Value::SmartDimming(true, 25);
+            app.hardware
+                .received(pid, Ok(vec![(Control::SmartDimming, Ok(before))]));
+            let library = app.library.clone();
+            for filter in [Some(("Lighting", "Smart Dimming")), None] {
+                let frame = |app: &mut App, events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_width(560.);
+                            app.product_controls(ui, pid, filter);
+                        },
+                    )
+                };
+                let warning = |out: &FullOutput| {
+                    let text = tr("Could not verify the lighting controller. Refresh the device.");
+                    out.shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == text))
+                };
+                app.hardware.arrivals.remove(&master);
+                assert!(app.hardware.smart_dimming_arrival(pid).is_none());
+                let out = frame(&mut app, vec![]);
+                assert!(warning(&out));
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == "50%" => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("Dimming percentage");
+                frame(&mut app, vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(
+                        &mut app,
+                        vec![Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        }],
+                    );
+                }
+                assert_eq!(app.hardware.readings[0].2, Some(before));
+                app.hardware.arrivals.insert(master, unit);
+                assert_eq!(app.hardware.smart_dimming_arrival(pid), Some(unit));
+                assert!(!warning(&frame(&mut app, vec![])));
+                app.hardware.connected.push(pid);
+                assert!(app.hardware.smart_dimming_arrival(pid).is_none());
+                assert!(warning(&frame(&mut app, vec![])));
+                app.hardware.connected.pop();
+                assert!(app.pending.is_none() && app.confirmation.is_none());
+                assert!(!app.writes.in_progress() && app.library == library);
+            }
+        }
+    }
+
+    #[test]
     fn switching_pages_cannot_seed_a_different_devices_edit_buffer() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -4666,7 +4782,7 @@ mod tests {
         style::configure(&ctx);
         let original = Language::current();
         let rates = [125, 500, 1000, 2000, 4000, 8000];
-        let steps = [10, 25, 50, 100, 200, 500];
+        let steps = [1, 10, 25, 50, 100, 200, 500];
         for &language in Language::ALL {
             language.activate();
             for scale in [0.71875, 1., 1.25, 1.5, 1.75, 2., 2.5] {
@@ -5861,7 +5977,7 @@ mod tests {
         assert!(b.lost_connections(&next).is_empty());
         for _ in 0..2 {
             b.refresh(Err("Scan interrupted".into()), false);
-            assert!(b.scan_failed() && b.connected.is_empty() && b.radios.is_empty());
+            assert!(b.inventory_failed() && b.connected.is_empty() && b.radios.is_empty());
             assert!(b.arriving.is_none() && b.lost_connections(&next).is_empty());
         }
         next.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 3));
@@ -5869,7 +5985,7 @@ mod tests {
         next.arrivals.insert(WIRED, Unit::new(WIRED, b"other", 4));
         assert_eq!(b.lost_connections(&next), [DOCK, WIRED, 0xa8]);
         b.refresh(Ok(next.clone()), false);
-        assert!(!b.scan_failed() && b.lost_connections(&next).is_empty());
+        assert!(!b.inventory_failed() && b.lost_connections(&next).is_empty());
         assert_eq!(b.connected, [DOCK, WIRED, 0xa8]);
     }
 

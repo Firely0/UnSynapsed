@@ -59,6 +59,9 @@ impl<L: Lease, B: Backend> Coordinator<L, B> {
                 self.finish()?;
                 return Ok(false);
             }
+            // The worker may have detected a disconnect or lost mode
+            // while the independent LED read was in flight.
+            self.session.check(scope, authorized)?;
             update(&mut self.backend)?;
             self.backend.blocker(true)?;
             Ok(true)
@@ -122,10 +125,14 @@ mod tests {
         log: Log,
         led: bool,
         fail_read: bool,
+        lose_on_read: Option<Rc<RefCell<bool>>>,
     }
     impl Backend for TestBackend {
         fn led(&mut self) -> Result<bool> {
             ensure!(!self.fail_read, "LED read failed");
+            if let Some(lost) = &self.lose_on_read {
+                *lost.borrow_mut() = true;
+            }
             Ok(self.led)
         }
         fn blocker(&mut self, enabled: bool) -> Result<()> {
@@ -156,6 +163,7 @@ mod tests {
             log: log.clone(),
             led: true,
             fail_read,
+            lose_on_read: None,
         };
         (
             Coordinator::new(session, backend, scope.clone()),
@@ -183,6 +191,7 @@ mod tests {
             log,
             led: false,
             fail_read: false,
+            lose_on_read: None,
         };
         let mut c = Coordinator::new(session, backend, scope.clone());
         assert!(c.poll(&scope, true).is_err());
@@ -251,18 +260,21 @@ mod tests {
             profile: "test".into(),
             slot: Some(1),
         };
-        let log = Log::default();
-        let lost = Rc::new(RefCell::new(false));
-        let session =
-            Session::adopt(scope.clone(), TestLease(log.clone(), lost.clone()), true).unwrap();
-        let backend = TestBackend {
-            log: log.clone(),
-            led: true,
-            fail_read: false,
-        };
-        let mut c = Coordinator::new(session, backend, scope.clone());
-        *lost.borrow_mut() = true;
-        assert!(c.poll(&scope, true).is_err());
-        assert_eq!(&*log.borrow(), &["close", "release", "restore"]);
+        for during_read in [true, false] {
+            let log = Log::default();
+            let lost = Rc::new(RefCell::new(false));
+            let session =
+                Session::adopt(scope.clone(), TestLease(log.clone(), lost.clone()), true).unwrap();
+            let backend = TestBackend {
+                log: log.clone(),
+                led: true,
+                fail_read: false,
+                lose_on_read: during_read.then(|| lost.clone()),
+            };
+            let mut c = Coordinator::new(session, backend, scope.clone());
+            *lost.borrow_mut() = !during_read;
+            assert!(c.poll(&scope, true).is_err());
+            assert_eq!(&*log.borrow(), &["close", "release", "restore"]);
+        }
     }
 }

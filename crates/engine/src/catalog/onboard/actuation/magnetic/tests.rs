@@ -93,7 +93,7 @@ fn fixture(pid: u16) -> (Session, Rc<RefCell<Board>>) {
             data: data.clone(),
         }),
     };
-    (Session(Some((link, vec![])), None, None), data)
+    (Session::from_controls(link, vec![], None), data)
 }
 #[test]
 fn switch_ids_include_locked_modifiers_and_exclude_volume_controls() -> Result<()> {

@@ -67,8 +67,13 @@ struct TestState {
     writes: RefCell<Vec<Vec<u8>>>,
     queries: RefCell<Vec<u8>>,
     switch_during: Cell<u8>,
+    switch_after_write: Cell<bool>,
+    profile_marker: Cell<u8>,
     corrupt: Cell<bool>,
     lost: Cell<u8>,
+    ignore_set_once: Cell<u8>,
+    game_indicator: Cell<u8>,
+    live_indicator: Cell<bool>,
 }
 struct Board {
     state: Rc<TestState>,
@@ -83,8 +88,16 @@ impl Transport for Board {
         let out = &mut self.reply[8..8 + n];
         let op = q[7] & 127;
         let get = q[7] & 128 != 0;
-        assert_eq!(q[1], state.expected_tx.get());
+        if (q[6], q[7]) != (3, 0x80) {
+            assert_eq!(q[1], state.expected_tx.get());
+        }
         match (q[6], q[7]) {
+            (3, 0x80) => {
+                let live = state.live_indicator.get();
+                assert_eq!(q[1], if live { 0x1f } else { 0xff });
+                assert_eq!(out, &[u8::from(!live), 8, 0]);
+                out[2] = state.game_indicator.get();
+            }
             (0, 0x82) => out.copy_from_slice(&state.data.borrow()[&(op, 0)]),
             (0, 0x5a | 0xda | 0x5d | 0xdd) => {
                 let mut data = state.data.borrow_mut();
@@ -98,17 +111,19 @@ impl Transport for Board {
                 }
             }
             (5, 0x84) => out[0] = state.slot.get(),
+            (5, 0x88) if out[1..3] == [0, 0] => out[5] = state.profile_marker.get(),
             (5, 0x88) | (0, 0x84) => {}
             (
                 2,
-                0x27 | 0xa7 | 0x2c | 0xac | 0x31 | 0xb1 | 0x28 | 0xa8 | 0x2d | 0xad | 0x2e | 0xae,
+                0x21 | 0xa1 | 0x27 | 0xa7 | 0x2c | 0xac | 0x31 | 0xb1 | 0x28 | 0xa8 | 0x2d | 0xad
+                | 0x2e | 0xae,
             ) => {
                 let mut stored = state.data.borrow_mut();
                 if get {
                     if let Some(data) = stored.get(&(op, 0)) {
                         out.copy_from_slice(data);
                     }
-                } else {
+                } else if state.ignore_set_once.replace(0) != q[7] {
                     stored.insert((op, 0), out.to_vec());
                 }
             }
@@ -174,6 +189,9 @@ impl Transport for Board {
             }
         } else {
             state.writes.borrow_mut().push(q[7..8 + n].to_vec());
+            if state.switch_after_write.replace(false) {
+                state.slot.set(2);
+            }
         }
         self.reply[88] = self.reply[2..88].iter().fold(0, |a, b| a ^ b);
         Ok(())
@@ -261,7 +279,7 @@ fn wired_keyboard_diagnostics_check_all_switch_batches_and_only_publish_counts()
     let mut checked = 0;
     for (pid, count) in BOARDS {
         let (link, s) = board(pid);
-        let session = crate::catalog::Session(Some((link, vec![])), None, Some(1));
+        let session = crate::catalog::Session::from_controls(link, vec![], Some(1));
         let summary = session.input_diagnostic();
         if !rapid(pid) || pid == 0x02eb {
             assert!(summary.is_none() && s.queries.borrow().is_empty());
@@ -813,27 +831,48 @@ fn arrow_layer_checks_slot_and_physical_down_key_then_changes_enabled_flags_only
 
 #[test]
 fn native_snap_tap_gaming_gate_preserves_rows_and_rejects_stale_slots() -> Result<()> {
-    use priority::GamingGate;
+    use priority::{GamingGate, GateRequest, GateStatus};
     let (mut link, state) = board(724);
+    state.profile_marker.set(1);
     let on = vec![1, 1, 1, 31, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut off = on.clone();
     off[2] = 0;
     state.data.borrow_mut().insert((0x27, 0), on.clone());
     let before = Snapshot::load(&mut link)?;
-    let mut gate = GamingGate::from_link(before, link)?;
+    let unit = crate::catalog::units::Unit::new(724, b"first", 1);
+    let (lease, mut gate) = GamingGate::simulated(unit, before.clone(), link)?;
     assert!(state.writes.borrow().is_empty());
     gate.step_to(false)?;
     assert_eq!(state.data.borrow()[&(0x27, 0)], off);
-    assert!(gate.view().snap_tap_gated);
-    assert!(gate.view().values.priority[&priority::Feature::Tap].enabled);
+    assert!(gate.view()?.snap_tap_gated);
+    assert!(gate.view()?.values.priority[&priority::Feature::Tap].enabled);
     gate.step_to(false)?;
     assert_eq!(state.writes.borrow().len(), 1);
-    gate.step_to(true)?;
-    assert_eq!(state.data.borrow()[&(0x27, 0)], on);
     let count = state.writes.borrow().len();
     state.slot.set(2);
     assert!(gate.step_to(false).is_err());
+    assert!(gate.finish().is_err());
+    assert_eq!(lease.status(), GateStatus::Recovery);
     assert_eq!(state.writes.borrow().len(), count);
+    state.slot.set(1);
+    assert!(gate.tick().is_err());
+    assert!(gate.finish().is_err());
+    assert_eq!(state.writes.borrow().len(), count);
+    let mut snapshot = before;
+    snapshot.raw.insert((0x27, 0, 0), off);
+    snapshot
+        .values
+        .priority
+        .get_mut(&priority::Feature::Tap)
+        .unwrap()
+        .enabled = false;
+    let GateRequest::Restore(request) = lease.restore(Some(unit), Box::new(snapshot))? else {
+        unreachable!()
+    };
+    gate.recover(request, unit)?;
+    assert_eq!(lease.status(), GateStatus::Done);
+    assert_eq!(state.data.borrow()[&(0x27, 0)], on);
+    assert_eq!(state.writes.borrow().len(), count + 1);
     Ok(())
 }
 
@@ -841,17 +880,289 @@ fn native_snap_tap_gaming_gate_preserves_rows_and_rejects_stale_slots() -> Resul
 fn native_snap_tap_gaming_gate_does_not_overwrite_external_edit() -> Result<()> {
     use priority::GamingGate;
     let (mut link, state) = board(724);
+    state.profile_marker.set(1);
     let mut table = vec![1, 1, 1, 31, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     state.data.borrow_mut().insert((0x27, 0), table.clone());
     let before = Snapshot::load(&mut link)?;
-    let mut gate = GamingGate::from_link(before, link)?;
+    let unit = crate::catalog::units::Unit::new(724, b"first", 1);
+    let (lease, mut gate) = GamingGate::simulated(unit, before, link)?;
     gate.step_to(false)?;
     table[5] = 1; // external priority change
     table[2] = 0;
     state.data.borrow_mut().insert((0x27, 0), table.clone());
     let count = state.writes.borrow().len();
     assert!(gate.finish().is_err());
+    assert_eq!(lease.status(), priority::GateStatus::Recovery);
     assert_eq!(state.writes.borrow().len(), count);
     assert_eq!(state.data.borrow()[&(0x27, 0)], table);
     Ok(())
+}
+
+#[cfg(test)]
+mod native_snap_tap_recovery {
+    use super::*;
+    use crate::catalog::units::Unit;
+    use priority::{GamingGate, GateLease, GateRequest, GateStatus};
+
+    const PID: u16 = 724;
+
+    #[test]
+    fn every_eligible_connection_changes_only_the_approved_enable_bit() -> Result<()> {
+        use crate::catalog::Control;
+        let mut tested = Vec::new();
+        for p in PRODUCTS.values() {
+            let pid = p.pid;
+            if !GamingGate::supported(pid) {
+                continue;
+            }
+            assert!(matches!(p.variant, "Main" | "USB") && !p.bluetooth);
+            let Some(Control::GameMode { live }) = crate::catalog::gaming::control(p) else {
+                panic!("No keyboard Gaming Mode on {pid:04x}")
+            };
+            let (mut link, state) = board(pid);
+            state.profile_marker.set(1);
+            state.live_indicator.set(live);
+            let feature = priority::Feature::Tap;
+            let on = if feature.single(pid) {
+                vec![1, 1, 31, 33]
+            } else {
+                vec![1, 1, 1, 31, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            };
+            let mut off = on.clone();
+            off[if feature.single(pid) { 1 } else { 2 }] = 0;
+            let op = if feature.single(pid) { 0x21 } else { 0x27 };
+            state.data.borrow_mut().insert((op, 0), on.clone());
+            let before = Snapshot::load(&mut link).with_context(|| format!("Read {pid:04x}"))?;
+            let unit = Unit::new(pid, b"keyboard", 1);
+            assert!(GamingGate::available(Some(unit), &before), "{pid:04x}");
+            let (lease, mut gate) = GamingGate::simulated(unit, before, link)?;
+            for value in [1, 0, 0, 1, 1] {
+                state.game_indicator.set(value);
+                gate.tick()?;
+                assert_eq!(
+                    &state.data.borrow()[&(op, 0)],
+                    if value == 1 { &on } else { &off }
+                );
+            }
+            let writes = state.writes.borrow();
+            assert_eq!(writes.len(), 2, "{pid:04x}");
+            assert_eq!(writes[0][0], op);
+            assert_eq!(writes[0][1..], off);
+            assert_eq!(writes[1][0], op);
+            assert_eq!(writes[1][1..], on);
+            drop(writes);
+            gate.finish()?;
+            assert_eq!(lease.status(), GateStatus::Done);
+            assert_eq!(state.writes.borrow().len(), 2);
+            tested.push(pid);
+        }
+        for pid in [0x02a6, 0x02b0, 0x02d1, 0x02d4, 0x02e3, 0x02f4] {
+            assert!(tested.contains(&pid), "{pid:04X}: {tested:x?}");
+        }
+        for pid in [0x02d2, 0x02d3, 0x02d5, 0x02d6, 0x02b3, 0x02b4] {
+            assert!(!GamingGate::supported(pid), "{pid:04X}");
+        }
+        Ok(())
+    }
+
+    fn keyboard() -> Result<(Rc<TestState>, GateLease, GamingGate)> {
+        let (mut link, state) = board(PID);
+        state.profile_marker.set(1);
+        let on = vec![1, 1, 1, 31, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        state.data.borrow_mut().insert((0x27, 0), on);
+        let before = Snapshot::load(&mut link)?;
+        let (lease, gate) = GamingGate::simulated(Unit::new(PID, b"original", 1), before, link)?;
+        Ok((state, lease, gate))
+    }
+    fn read(state: &Rc<TestState>) -> Result<Box<Snapshot>> {
+        let io = Box::new(Board {
+            state: state.clone(),
+            reply: [0; 90],
+        });
+        Ok(Box::new(Snapshot::load(&mut Link { pid: PID, io })?))
+    }
+    fn recover(
+        gate: &mut GamingGate,
+        lease: &GateLease,
+        before: Box<Snapshot>,
+        unit: Unit,
+    ) -> Result<()> {
+        let GateRequest::Restore(request) = lease.restore(Some(lease.unit()), before)? else {
+            unreachable!()
+        };
+        assert_eq!(lease.status(), GateStatus::Restoring);
+        gate.recover(request, unit)
+    }
+
+    #[test]
+    fn no_automatic_write_from_a_stale_or_unverified_start() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        let current = read(&state)?;
+        let unit = lease.unit();
+        for invalid in [
+            unit.persistent(),
+            Unit::paired(PID, b"paired"),
+            Unit::new(725, b"receiver", 1),
+        ] {
+            assert!(GateRequest::start(invalid, current.clone()).is_err());
+        }
+        for identity in [None, Some([0; 16]), Some([u8::MAX; 16])] {
+            let mut invalid = current.clone();
+            invalid.slot.identity = identity;
+            assert!(!GamingGate::available(Some(unit), &invalid));
+            assert!(GateRequest::start(unit, invalid).is_err());
+        }
+        let mut forged = current.clone();
+        forged
+            .values
+            .priority
+            .get_mut(&priority::Feature::Tap)
+            .unwrap()
+            .rows[0]
+            .first = 32;
+        assert!(GateRequest::start(unit, forged).is_err());
+        let (pending, request) = GateRequest::start(unit, current)?;
+        assert_eq!(pending.status(), GateStatus::Starting);
+        pending.stop();
+        assert_eq!(pending.status(), GateStatus::Stopping);
+        drop(request);
+        assert_eq!(pending.status(), GateStatus::Done);
+        lease.stop();
+        assert!(gate.tick().is_err());
+        assert!(gate.step_to(false).is_err());
+        gate.finish()?;
+        assert_eq!(lease.status(), GateStatus::Done);
+        assert!(state.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn physical_return_needs_the_original_unit_identity_and_table() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        let original = read(&state)?;
+        gate.step_to(false)?;
+        gate.pause();
+        let before = read(&state)?;
+        let unit = lease.unit();
+        assert!(lease.can_restore(Some(unit), &before));
+        assert!(!lease.can_restore(None, &before));
+        for replacement in [Unit::new(PID, b"original", 2), Unit::new(PID, b"other", 1)] {
+            assert!(!lease.can_restore(Some(replacement), &before));
+            assert!(recover(&mut gate, &lease, before.clone(), replacement).is_err());
+            assert_eq!(lease.status(), GateStatus::Recovery);
+        }
+        let mut other = before.clone();
+        other.slot.id = 2;
+        assert!(!lease.can_restore(Some(unit), &other));
+        let mut other = before.clone();
+        other.driver = !before.driver;
+        assert!(!lease.can_restore(Some(unit), &other));
+        let mut other = before.clone();
+        other.slot.identity = Some([7; 16]);
+        assert!(!lease.can_restore(Some(unit), &other));
+        let mut other = before.clone();
+        other.raw.get_mut(&(0x27, 0, 0)).unwrap()[5] = 1;
+        assert!(!lease.can_restore(Some(unit), &other));
+        // A change after the UI read must be rejected by the transport
+        // too, even for the original numeric slot and same local name.
+        state.profile_marker.set(9);
+        assert!(recover(&mut gate, &lease, before.clone(), unit).is_err());
+        state.profile_marker.set(1);
+        state.data.borrow_mut().get_mut(&(0x27, 0)).unwrap()[5] = 1;
+        assert!(recover(&mut gate, &lease, before.clone(), unit).is_err());
+        state.data.borrow_mut().get_mut(&(0x27, 0)).unwrap()[5] = 0;
+        assert!(recover(&mut gate, &lease, original, unit).is_err());
+        assert_eq!(state.writes.borrow().len(), 1);
+        let queued = lease.restore(Some(unit), before.clone())?;
+        drop(queued);
+        assert_eq!(lease.status(), GateStatus::Recovery);
+        let GateRequest::Restore(queued) = lease.restore(Some(unit), before.clone())? else {
+            unreachable!()
+        };
+        lease.stop();
+        assert!(gate.recover(queued, unit).is_err());
+        assert_eq!(lease.status(), GateStatus::Recovery);
+        assert_eq!(state.writes.borrow().len(), 1);
+        recover(&mut gate, &lease, before, unit)?;
+        assert_eq!(lease.status(), GateStatus::Done);
+        assert_eq!(state.writes.borrow().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_keeps_a_warning_and_does_not_reopen_a_new_arrival() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        gate.step_to(false)?;
+        let before = read(&state)?;
+        drop(gate);
+        assert_eq!(lease.status(), GateStatus::Detached);
+        assert!(!lease.can_restore(Some(lease.unit()), &before));
+        assert_eq!(state.writes.borrow().len(), 1);
+        let (state, clean, gate) = keyboard()?;
+        drop(gate);
+        assert_eq!(clean.status(), GateStatus::Done);
+        assert!(state.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn lost_restore_ack_confirms_original_bytes_without_disabling_again() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        gate.step_to(false)?;
+        state.lost.set(0x27);
+        gate.finish()?;
+        assert_eq!(lease.status(), GateStatus::Done);
+        assert_eq!(state.writes.borrow().len(), 2);
+        assert_eq!(state.data.borrow()[&(0x27, 0)][2], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unconfirmed_restore_waits_for_manual_confirmation_before_retry() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        gate.step_to(false)?;
+        state.ignore_set_once.set(0x27);
+        state.lost.set(0x27);
+        assert!(gate.finish().is_err());
+        assert_eq!(lease.status(), GateStatus::Recovery);
+        assert_eq!(state.writes.borrow().len(), 2);
+        assert_eq!(state.data.borrow()[&(0x27, 0)][2], 0);
+        assert!(gate.finish().is_err());
+        assert!(gate.tick().is_err());
+        assert_eq!(state.writes.borrow().len(), 2);
+        recover(&mut gate, &lease, read(&state)?, lease.unit())?;
+        assert_eq!(state.writes.borrow().len(), 3);
+        assert_eq!(state.data.borrow()[&(0x27, 0)][2], 1);
+        assert_eq!(lease.status(), GateStatus::Done);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_ack_and_switch_are_not_permission_to_repeat_a_set() -> Result<()> {
+        for restoring in [false, true] {
+            let (state, lease, mut gate) = keyboard()?;
+            if restoring {
+                gate.step_to(false)?;
+            }
+            state.switch_after_write.set(true);
+            state.lost.set(0x27);
+            if !restoring {
+                assert!(gate.step_to(false).is_err());
+            }
+            assert!(gate.finish().is_err());
+            assert_eq!(lease.status(), GateStatus::Recovery);
+            assert_eq!(state.slot.get(), 2);
+            let count = if restoring { 2 } else { 1 };
+            assert_eq!(state.writes.borrow().len(), count);
+            state.slot.set(1);
+            assert!(gate.finish().is_err());
+            assert!(gate.tick().is_err());
+            assert_eq!(state.writes.borrow().len(), count);
+            recover(&mut gate, &lease, read(&state)?, lease.unit())?;
+            assert_eq!(state.writes.borrow().len(), 2);
+            assert_eq!(state.data.borrow()[&(0x27, 0)][2], 1);
+            assert_eq!(lease.status(), GateStatus::Done);
+        }
+        Ok(())
+    }
 }

@@ -42,11 +42,11 @@ cargo run --release --locked
 
 ## Import profiles and macros
 
-On first launch, bring over device profiles from Synapse 4 or pick a local macro library. [Macro import](docs/guide.md#importing-macros) supports Synapse 2, 3 and 4, Logitech, Corsair, SteelSeries, ROCCAT, Turtle Beach Swarm II and Glorious CORE.
+On first launch, review **Connected hardware** and choose **Import profiles and macros…** to bring over device profiles from Synapse 4 or pick a local macro library. [Macro import](docs/guide.md#importing-macros) supports Synapse 2, 3 and 4, Logitech, Corsair, SteelSeries, ROCCAT, Turtle Beach Swarm II and Glorious CORE.
 
 Choose **Review import** to see what will be added or skipped. You can select individual macros from a detected library without exporting them first, or open an export file. Your original files and device settings stay unchanged.
 
-Prefer to start fresh? Choose **Skip for now**. You can [reopen setup](docs/guide.md#first-launch) anytime under **Settings → UnSynapsed → Open setup**.
+Prefer to start fresh? Choose **Continue to Dashboard** on the hardware page. You can [reopen setup](docs/guide.md#first-launch) anytime under **Settings → UnSynapsed → Open setup**.
 
 ## Supported languages
 

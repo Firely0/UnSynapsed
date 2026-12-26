@@ -158,7 +158,7 @@ fn setting(operation: &str, value: Option<&str>) -> Result<String> {
             .any(|d| d.eq_ignore_ascii_case("gnome") || d.eq_ignore_ascii_case("unity")),
         "The touchpad switch requires a GNOME desktop session"
     );
-    let output = std::process::Command::new("/usr/bin/gsettings")
+    let output = unsynapsed_base::launcher::child_command("/usr/bin/gsettings")
         .args([
             operation,
             "org.gnome.desktop.peripherals.touchpad",

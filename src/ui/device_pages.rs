@@ -942,6 +942,26 @@ impl App {
 }
 
 #[test]
+fn shared_dock_polling_without_inventory_distinguishes_live_reads_from_local_edits() {
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.pid = DOCK;
+    app.online = true;
+    app.snap.slot = 1;
+    app.snap
+        .update_polling(Some(crate::device::PollingReading::SharedDock(1000)));
+    assert!(app.shared_polling_read_only());
+    assert!(app.reported_rate().contains("1000 Hz"));
+    assert!(app.reported_rate().contains(tr("Read only")));
+    app.preview_mouse = true;
+    assert!(!app.shared_polling_read_only());
+    app.preview_mouse = false;
+    app.snap.update_polling(None);
+    assert!(!app.shared_polling_read_only());
+    assert!(!app.reported_rate().contains("1000 Hz"));
+}
+
+#[test]
 fn shared_dock_polling_distinguishes_live_reads_from_local_edits() {
     let ctx = Context::default();
     let mut app = App::workspace(&ctx);
@@ -1208,24 +1228,4 @@ fn mouse_settings_refresh_on_entry_or_return_without_polling_or_overlapping_read
     );
     assert!(state.visit(502, true).is_some());
     assert!(status_rows(&MouseStatus::default()).is_empty());
-}
-
-#[test]
-fn shared_dock_polling_without_inventory_distinguishes_live_reads_from_local_edits() {
-    let ctx = Context::default();
-    let mut app = App::workspace(&ctx);
-    app.pid = DOCK;
-    app.online = true;
-    app.snap.slot = 1;
-    app.snap
-        .update_polling(Some(crate::device::PollingReading::SharedDock(1000)));
-    assert!(app.shared_polling_read_only());
-    assert!(app.reported_rate().contains("1000 Hz"));
-    assert!(app.reported_rate().contains(tr("Read only")));
-    app.preview_mouse = true;
-    assert!(!app.shared_polling_read_only());
-    app.preview_mouse = false;
-    app.snap.update_polling(None);
-    assert!(!app.shared_polling_read_only());
-    assert!(!app.reported_rate().contains("1000 Hz"));
 }

@@ -19,14 +19,55 @@ use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{VK_APPS, VK_F4, VK_LWIN, VK_RWIN, VK_SPACE, VK_TAB},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_APPS, VK_F4, VK_LWIN, VK_RWIN, VK_SPACE, VK_TAB,
+        },
         WindowsAndMessaging::*,
     },
 };
 
+/// All Windows filter entry points use the same refusal path. Keep the
+/// desktop query lazy so a test build never touches the real desktop.
+fn on_desktop<T>(
+    test_build: bool,
+    interactive: impl FnOnce() -> bool,
+    begin: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    ensure!(
+        !test_build,
+        "Windows did not enable the selected shortcuts."
+    );
+    ensure!(interactive(), "The active desktop changed.");
+    begin()
+}
+
+pub(super) fn on_user_desktop<T>(begin: impl FnOnce() -> Result<T>) -> Result<T> {
+    on_desktop(
+        unsynapsed_engine::TEST_SUPPORT,
+        crate::foreground::interactive,
+        begin,
+    )
+}
+
+pub(super) fn down(vk: u16) -> bool {
+    // SAFETY: only the current state of a selected physical control is needed.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Block(u8);
 impl Block {
+    pub(super) fn keys(self) -> blocking::Keys {
+        blocking::Keys {
+            meta: self.0 & 3 != 0,
+            menu: self.0 & 4 != 0,
+            tab: self.0 & 8 != 0,
+            close: self.0 & 16 != 0,
+            space: self.0 & 32 != 0,
+            ..Default::default()
+        }
+    }
+
     fn field(prefs: &Preferences, name: &str) -> Option<bool> {
         ["Gaming Mode", "Gaming mode"]
             .into_iter()
@@ -77,7 +118,9 @@ impl Block {
 #[derive(Debug, PartialEq, Eq)]
 enum Exit {
     LostFocus,
-    OutputFailed,
+    // A failed pair swap may have sent neither event. Remember the
+    // previous active key as well as the new key tracked by State.
+    OutputFailed(u8),
 }
 struct Filter {
     target: Target,
@@ -103,7 +146,11 @@ impl Filter {
     }
     fn active(&mut self) -> bool {
         self.exit.is_none()
-            && self.observe(self.target.focused() && owner(self.target.window) == self.process)
+            && self.observe(
+                crate::foreground::interactive()
+                    && self.target.focused()
+                    && owner(self.target.window) == self.process,
+            )
     }
     fn observe(&mut self, focused: bool) -> bool {
         // A callback may pass a release to an overlay that is gone by
@@ -143,6 +190,13 @@ impl Filter {
             None => Change::Pass,
         }
     }
+    fn inherit_pressed(&mut self, pressed: impl Fn(u8) -> bool) {
+        self.keys.inherited.extend(
+            self.codes
+                .iter()
+                .filter_map(|&(_, usage)| pressed(usage).then_some(usage)),
+        );
+    }
 }
 thread_local! {
     static FILTER:RefCell<Option<Filter>>=const {RefCell::new(None)};
@@ -169,7 +223,7 @@ unsafe extern "system" fn priority(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     FILTER.with(|state| {
                         if let Some(f) = state.borrow_mut().as_mut() {
-                            f.stop(Exit::OutputFailed);
+                            f.stop(Exit::OutputFailed(up));
                         }
                     });
                 }
@@ -237,14 +291,35 @@ pub(super) struct Guard {
     ping: Option<mpsc::SyncSender<()>>,
     join: Option<thread::JoinHandle<Result<()>>>,
 }
-fn finish_keys(keys: &mut State, mut release: impl FnMut(u8) -> Result<()>) -> Result<()> {
-    // One declined release must not skip the other pairs or the playback worker.
-    let mut result = Ok(());
-    for key in keys.held() {
-        let up = release(key).or_else(|_| release(key));
-        result = result.and(up);
+fn finish_keys(filter: &mut Filter, release: impl FnMut(u8) -> Result<()>) -> Result<()> {
+    let uncertain = match filter.exit {
+        Some(Exit::OutputFailed(up)) => Some(up),
+        _ => None,
+    };
+    filter.keys.finish_output(uncertain, release)
+}
+
+fn uninstall(hooks: Vec<HHOOK>) -> Result<()> {
+    // Relinquish the policy first. Even a callback delivered during
+    // uninstallation can no longer consume a new press.
+    let filter = FILTER.with(|s| s.take());
+    let mut unhooked = Ok(());
+    for hook in hooks {
+        // SAFETY: each handle was installed on this same thread.
+        if unsafe { UnhookWindowsHookEx(hook) } == 0 {
+            unhooked = unhooked.and(Err(std::io::Error::last_os_error()));
+        }
     }
-    result.and(keys.routing.finish())
+    if let Some(mut filter) = filter {
+        finish_keys(&mut filter, |key| {
+            Output::open(false, false)?.key(key, false)
+        })?;
+        if matches!(filter.exit, Some(Exit::OutputFailed(_))) {
+            bail!("Windows declined the key change. Local key playback stopped.");
+        }
+    }
+    unhooked?;
+    Ok(())
 }
 #[cfg(test)]
 pub(super) fn declining_guard() -> Guard {
@@ -259,6 +334,9 @@ pub(super) fn declining_guard() -> Guard {
 }
 impl Guard {
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
+        on_user_desktop(|| Self::install(target, config))
+    }
+    fn install(target: &Target, config: &Config) -> Result<Self> {
         let mouse = config.sources().any(|&k| Button::source(k));
         let codes = config
             .sources()
@@ -285,7 +363,7 @@ impl Guard {
         let thread = thread::Builder::new().name("game-keys".into()).spawn(
             crate::catalog::units::scoped(move || {
                 if !filter.active() {
-                    return Ok(());
+                    return filter.keys.routing.finish();
                 }
                 FILTER.with(|f| f.replace(Some(filter)));
                 // SAFETY: current executable's module, callback and message pump
@@ -314,15 +392,24 @@ impl Guard {
                     };
                     if hook.is_null() {
                         let e = std::io::Error::last_os_error();
-                        for h in hooks {
-                            // SAFETY: each handle was installed on this same thread.
-                            unsafe {
-                                UnhookWindowsHookEx(h);
-                            }
-                        }
+                        uninstall(hooks)?;
                         return Err(e.into());
                     }
                     hooks.push(hook);
+                }
+                // Seed only selected inputs, after installation and before
+                // pumping messages. Do not acquire an already held press.
+                if keyboard {
+                    FILTER.with(|state| {
+                        let mut state = state.borrow_mut();
+                        let filter = state.as_mut().unwrap();
+                        filter.inherit_pressed(|usage| {
+                            crate::controls::virtual_key(usage)
+                                .and_then(|vk| u16::try_from(vk).ok())
+                                .is_some_and(down)
+                        });
+                        filter.stopped = blocking::pressed_shortcuts(filter.block.keys(), down);
+                    });
                 }
                 let _ = start.send(());
                 let mut heartbeat = Instant::now();
@@ -361,20 +448,7 @@ impl Guard {
                         );
                     }
                 }
-                // SAFETY: this handle belongs to the current thread.
-                for h in hooks {
-                    unsafe {
-                        UnhookWindowsHookEx(h);
-                    }
-                }
-                if let Some(mut f) = FILTER.with(|s| s.take()) {
-                    let mut out = Output::open(false, false)?;
-                    finish_keys(&mut f.keys, |key| out.key(key, false))?;
-                    if f.exit == Some(Exit::OutputFailed) {
-                        bail!("Windows declined the key change. Local key playback stopped.");
-                    }
-                }
-                Ok(())
+                uninstall(hooks)
             }),
         )?;
         let mut guard = Self {
@@ -439,6 +513,37 @@ impl Config {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn no_installation_on_inactive_desktops_or_in_tests() {
+        let mut installs = 0;
+        for (test, active) in [(true, true), (true, false), (false, false)] {
+            assert!(
+                on_desktop(
+                    test,
+                    || active,
+                    || {
+                        installs += 1;
+                        Ok(())
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(installs, 0);
+        assert!(on_user_desktop(|| -> Result<()> { panic!("test filter installed") }).is_err());
+        assert!(
+            on_desktop(
+                false,
+                || true,
+                || {
+                    installs += 1;
+                    Ok(())
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(installs, 1);
+    }
+    #[test]
     fn a_saved_off_switch_disables_shortcuts_even_if_the_profile_has_older_flags() {
         let prefs = Preferences::from([(
             preference_key("Customize", "Gaming Mode", "Disable Alt + Tab"),
@@ -453,7 +558,7 @@ mod tests {
     use super::*;
     use crate::game_keys::{PANEL, field, section};
     #[test]
-    fn linked_snap_tap_never_reblocks_advanced_shortcut_routes() -> Result<()> {
+    fn reviewed_foreground_shortcuts_are_independent_of_hybrid_choices() -> Result<()> {
         for pid in [0x02b3, 0x02b4] {
             let p = &crate::catalog::PRODUCTS[&pid];
             let mut set = Profiles::default();
@@ -474,11 +579,81 @@ mod tests {
                 Preference::Toggle(true),
             );
             let config = Config::saved(p, Some(&set))?;
-            assert_eq!(config.block, Block::default());
+            assert_eq!(config.block, Block(8 | 16));
             assert!(!config.pairs.is_empty());
+            let prefs = set.preferences.get_mut(&set.selected).unwrap();
+            for label in ["Disable Alt + Tab", "Disable Alt + F4"] {
+                prefs.remove(&preference_key("Customize", "Gaming Mode", label));
+            }
+            for label in [
+                crate::catalog::gaming::hybrid::opt_in_key(pid).unwrap(),
+                crate::catalog::gaming::hybrid::ALT_TAB,
+                crate::catalog::gaming::hybrid::ALT_F4,
+            ] {
+                prefs.insert(
+                    preference_key("Customize", "Gaming Mode", label),
+                    Preference::Toggle(true),
+                );
+            }
+            assert_eq!(Config::saved(p, Some(&set))?.block, Block::default());
         }
         Ok(())
     }
+    #[test]
+    fn fallback_preserves_reviewed_shortcuts_and_only_gates_the_selected_actions() -> Result<()> {
+        use crate::catalog::{PRODUCTS, Value, gaming};
+        let p = PRODUCTS
+            .values()
+            .find(|p| gaming::software(p) && section(p).is_some())
+            .unwrap();
+        let tab = section(p).unwrap();
+        let mut set = Profiles::default();
+        let name = set.selected.clone();
+        let prefs = set.preferences.entry(name.clone()).or_default();
+        for label in ["Enabled", "Disable Alt + Tab"] {
+            prefs.insert(
+                preference_key("Customize", gaming::TITLE, label),
+                Preference::Toggle(true),
+            );
+        }
+        prefs.insert(field(tab), Preference::KeyPairs(Pairs(vec![[4, 7]])));
+        prefs.insert(
+            preference_key(tab, PANEL, "Enabled"),
+            Preference::Toggle(true),
+        );
+        let old = Config::saved(p, Some(&set))?;
+        assert_eq!(old.block, Block(8));
+        assert!(old.activation(false, false).shortcuts);
+        assert_eq!(old.local_gaming, None);
+        let prefs = set.preferences.get_mut(&name).unwrap();
+        for label in [gaming::ONLY, gaming::FULLSCREEN] {
+            prefs.insert(
+                preference_key("Customize", gaming::TITLE, label),
+                Preference::Toggle(true),
+            );
+        }
+        let full = Config::saved(p, Some(&set))?;
+        assert!(full.fullscreen_shortcuts);
+        assert_eq!(full.local_gaming, None);
+        assert_eq!(full.block, Block(8));
+        let inactive = full.effective(full.activation(false, false));
+        assert_eq!(inactive.pairs, old.pairs);
+        assert_eq!(inactive.block, Block::default());
+        set.preferences.get_mut(&name).unwrap().insert(
+            crate::game_keys::gaming_only_field(),
+            Preference::Toggle(true),
+        );
+        let both = Config::saved(p, Some(&set))?;
+        assert!(both.fullscreen_shortcuts);
+        assert_eq!(both.local_gaming, Some(Value::FullscreenOnly));
+        for (gaming, fullscreen) in [(false, false), (true, true), (false, true), (true, false)] {
+            let current = both.effective(both.activation(gaming, fullscreen));
+            assert_eq!(!current.pairs.is_empty(), gaming);
+            assert_eq!(current.block != Block::default(), fullscreen);
+        }
+        Ok(())
+    }
+
     #[test]
     fn gaming_gate_does_not_revive_disabled_shortcuts() -> Result<()> {
         use crate::catalog::PRODUCTS;
@@ -549,6 +724,23 @@ mod tests {
         }
     }
     #[test]
+    fn a_held_key_cannot_start_a_new_game_or_switch_on_a_repeat() {
+        let mut f = listener();
+        f.inherit_pressed(|usage| usage == 4);
+        let event = |flags| KBDLLHOOKSTRUCT {
+            vkCode: u32::from(b'A'),
+            scanCode: 0x1e,
+            flags,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        assert_eq!(f.handle_focused(&event(0)), Change::Pass);
+        assert!(f.keys.held().next().is_none());
+        assert_eq!(f.handle_focused(&event(LLKHF_UP)), Change::Pass);
+        assert_eq!(f.handle_focused(&event(0)), Change::Pass);
+        assert_eq!(f.keys.held().collect::<Vec<_>>(), [4]);
+    }
+    #[test]
     fn missed_release_during_a_brief_overlay_ends_the_listener() {
         let mut filter = listener();
         assert!(filter.observe(true));
@@ -563,7 +755,7 @@ mod tests {
         );
         assert_eq!(filter.exit, Some(Exit::LostFocus));
         let mut released = Vec::new();
-        finish_keys(&mut filter.keys, |key| {
+        finish_keys(&mut filter, |key| {
             released.push(key);
             Ok(())
         })
@@ -571,9 +763,9 @@ mod tests {
         assert_eq!(released, [7]);
         let mut fresh = listener();
         assert!(fresh.observe(true));
-        fresh.stop(Exit::OutputFailed);
+        fresh.stop(Exit::OutputFailed(4));
         assert!(!fresh.observe(false));
-        assert_eq!(fresh.exit, Some(Exit::OutputFailed));
+        assert_eq!(fresh.exit, Some(Exit::OutputFailed(4)));
     }
     #[test]
     fn chroma_never_consumes_strategy_game_modifier_clicks() {
@@ -654,16 +846,48 @@ mod tests {
         assert_eq!(held, Held::default());
     }
     #[test]
+    fn an_unconfirmed_swap_releases_both_sides_even_on_a_declined_retry() {
+        for direction in [true, false] {
+            let mut f = listener();
+            assert_eq!(f.keys.change(4, true), Change::Pass);
+            let change = f.keys.change(7, true);
+            let change = if direction {
+                change
+            } else {
+                f.keys.change(7, false)
+            };
+            let Change::Swap { up, down } = change else {
+                panic!("expected a pair swap")
+            };
+            // The OS may have declined the old release or accepted only
+            // that event. Never replay a press to compensate for an error.
+            f.stop(Exit::OutputFailed(up));
+            assert!(!f.observe(true));
+            let mut attempts = Vec::new();
+            assert!(
+                finish_keys(&mut f, |key| {
+                    attempts.push(key);
+                    ensure!(key != up, "declined release");
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert_eq!(attempts, [up, up, down]);
+        }
+    }
+
+    #[test]
     fn cleanup_attempts_every_active_pair_after_a_declined_release() {
-        let mut keys = State::new(&Config {
+        let mut f = listener();
+        f.keys = State::new(&Config {
             pairs: vec![[4, 7], [26, 22]],
             ..Default::default()
         });
-        keys.change(4, true);
-        keys.change(7, true);
-        keys.change(26, true);
+        f.keys.change(4, true);
+        f.keys.change(7, true);
+        f.keys.change(26, true);
         let mut attempts = Vec::new();
-        let result = finish_keys(&mut keys, |key| {
+        let result = finish_keys(&mut f, |key| {
             attempts.push(key);
             ensure!(key != 7, "declined release");
             Ok(())

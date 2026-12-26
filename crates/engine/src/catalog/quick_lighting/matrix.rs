@@ -244,7 +244,7 @@ mod tests {
                 reply: [0; 90],
             }),
         };
-        let mut session = Session(Some((link, rows)), None, None);
+        let mut session = Session::from_controls(link, rows, None);
         assert_eq!(
             session.apply_quick_lighting(plan).is_ok(),
             !reject && !paired && level == 101

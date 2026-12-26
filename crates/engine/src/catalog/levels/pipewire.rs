@@ -9,7 +9,11 @@ pub(super) fn needed() -> bool {
 
 fn run(tool: &str, args: &[&str]) -> Result<Vec<u8>> {
     let remote = local_socket("pipewire-0")?;
-    run_mixer(Command::new(tool).env("PIPEWIRE_REMOTE", remote).args(args))
+    run_mixer(
+        unsynapsed_base::launcher::child_command(tool)
+            .env("PIPEWIRE_REMOTE", remote)
+            .args(args),
+    )
 }
 
 fn graph() -> Result<Vec<Value>> {

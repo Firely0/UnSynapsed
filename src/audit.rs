@@ -173,31 +173,41 @@ fn connection(p: &Product) -> Value {
         "windows_filter_inputs": windows_filter,
         "report4_codes": codes,
         "onboard_tuning": tuning,
-        "snap_tap": if catalog::onboard::actuation::priority::Feature::Tap.available(p.pid) {
-            Some("firmware")
-        } else if crate::game_keys::software_snap_tap(p) {
-            Some("software")
-        } else { None },
-        "keymap_selection": p.pid == catalog::onboard::joystick::PID
+        "keymap_selection": p.pid == catalog::onboard::joystick::PID,
+        "naga_v2_wheel": crate::wheel::supports_haptics(p.pid),
+        "dedicated_mouse": dedicated.map(|r| r.model.name),
+        "requires_paired_id": dedicated.and_then(|r| r.paired()).map(|id| format!("{id:04X}")),
+        "dedicated_mappings": mappings,
+        "dedicated_lighting_zones": zones,
+        "resizable_dpi_stages": dedicated.is_some() || catalog::can_resize_stages(p.pid),
+        "automatic_polling": fast || dedicated.is_some(),
+        "registered_fields": matched,
+        "profile_fields": local,
+        "panels_without_generic_fields": empty,
+        "tabs_outside_generic_editor": unreachable,
+        "polling_rates": rates,
+        "dpi_limit": limit
     });
-    result["naga_v2_wheel"] = json!(crate::wheel::supports_haptics(p.pid));
-    result["dedicated_mouse"] = json!(dedicated.map(|r| r.model.name));
-    result["requires_paired_id"] = json!(
-        dedicated
-            .and_then(|r| r.paired())
-            .map(|id| format!("{id:04X}"))
-    );
-    result["dedicated_mappings"] = json!(mappings);
-    result["dedicated_lighting_zones"] = json!(zones);
-    result["resizable_dpi_stages"] =
-        json!(dedicated.is_some() || catalog::can_resize_stages(p.pid));
-    result["automatic_polling"] = json!(fast || dedicated.is_some());
-    result["registered_fields"] = json!(matched);
-    result["profile_fields"] = json!(local);
-    result["panels_without_generic_fields"] = json!(empty);
-    result["tabs_outside_generic_editor"] = json!(unreachable);
-    result["polling_rates"] = json!(rates);
-    result["dpi_limit"] = json!(limit);
+    result["snap_tap"] = json!(if catalog::onboard::actuation::priority::Feature::Tap
+        .available(p.pid)
+    {
+        Some("firmware")
+    } else if crate::game_keys::software_snap_tap(p) {
+        Some("software")
+    } else {
+        None
+    });
+    if p.controls.contains(&catalog::Control::SmartDimming)
+        && let Some(route) = catalog::smart_dimming::experimental_route(p.pid)
+    {
+        use catalog::smart_dimming::ExperimentalRoute;
+        result["experimental_smart_dimming"] = match route {
+            ExperimentalRoute::UsbConfiguration => json!({"route": "usb-configuration"}),
+            ExperimentalRoute::Dock(id) => json!({
+                "route": "dock", "receiver": format!("{id:04X}"), "name": PRODUCTS[&id].name
+            }),
+        };
+    }
     let components = catalog::components::related(p.pid);
     if !components.is_empty() {
         result["component_ids"] = json!(
@@ -392,6 +402,32 @@ pub fn report() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn experimental_dimming_follows_the_writer_and_distinguishes_usb_from_the_dock() {
+        use crate::catalog::smart_dimming::available;
+        let usb = connection(&PRODUCTS[&0x00aa]);
+        let wireless = connection(&PRODUCTS[&0x00ab]);
+        assert_eq!(
+            usb["experimental_smart_dimming"],
+            json!({"route":"usb-configuration"})
+        );
+        assert!(available(0x00aa, None) && !available(0x00aa, Some(0x00a4)));
+        assert_eq!(
+            wireless["experimental_smart_dimming"],
+            json!({
+                "route":"dock", "receiver":"00A4", "name":"Mouse Dock Pro"
+            })
+        );
+        assert!(available(0x00ab, Some(0x00a4)));
+        assert!(!available(0x00ab, None));
+        assert!(!available(0x00ab, Some(0x00cf)));
+        assert!(
+            connection(&PRODUCTS[&0x00af])
+                .get("experimental_smart_dimming")
+                .is_none()
+        );
+    }
+
     #[test]
     fn snap_tap_follows_the_connection_including_legacy_ids() {
         let audit = report();

@@ -10,40 +10,59 @@ use unsynapsed_base::{
 
 use std::sync::{Arc, Mutex, Weak};
 
-#[derive(Default, Clone, Copy)]
-struct Pending {
-    sleeping: bool,
-    shutting_down: bool,
-    generation: u64,
-    resume_seen: bool,
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pending {
+    pub(super) sleeping: bool,
+    pub(super) shutting_down: bool,
+    pub(super) generation: u64,
+    pub(super) capabilities: Capabilities,
 }
 
 impl Pending {
-    fn apply(&mut self, event: Event) {
-        match event {
-            Event::Prepare(Transition::Sleep) => {
-                if !self.sleeping {
-                    self.generation = self.generation.saturating_add(1);
+    fn receive(&mut self, events: impl IntoIterator<Item = Event>) {
+        // Collapse duplicate resumes in this batch only. After a worker
+        // observes the result, it can authorize new work. A later resume
+        // must revoke that work even if the OS skipped the prepare signal.
+        let mut resumed = false;
+        for event in events {
+            match event {
+                Event::Prepare(Transition::Sleep) => {
+                    if !self.sleeping {
+                        self.generation = self.generation.saturating_add(1);
+                    }
+                    self.sleeping = true;
+                    resumed = false;
                 }
-                self.sleeping = true;
-                self.resume_seen = false;
-            }
-            Event::Prepare(Transition::Shutdown) => {
-                if !self.shutting_down {
-                    self.generation = self.generation.saturating_add(1);
+                Event::Prepare(Transition::Shutdown) => {
+                    if !self.shutting_down {
+                        self.generation = self.generation.saturating_add(1);
+                    }
+                    self.shutting_down = true;
                 }
-                self.shutting_down = true;
-            }
-            Event::Resume => {
-                if self.sleeping || !self.resume_seen {
-                    self.generation = self.generation.saturating_add(1);
+                Event::Resume => {
+                    if !resumed {
+                        self.generation = self.generation.saturating_add(1);
+                    }
+                    self.sleeping = false;
+                    resumed = true;
                 }
-                self.sleeping = false;
-                self.resume_seen = true;
+                Event::Cancel(Transition::Sleep) => self.sleeping = false,
+                Event::Cancel(Transition::Shutdown) => self.shutting_down = false,
             }
-            Event::Cancel(Transition::Sleep) => self.sleeping = false,
-            Event::Cancel(Transition::Shutdown) => self.shutting_down = false,
         }
+    }
+
+    fn observe(&mut self, caps: Capabilities) {
+        // A lost listener cannot prove that no transition occurred. Revoke
+        // earlier approvals once, including when the machine appeared awake.
+        if (self.capabilities.sleep && !caps.sleep)
+            || (self.capabilities.shutdown && !caps.shutdown)
+        {
+            self.generation = self.generation.saturating_add(1);
+        }
+        self.sleeping &= caps.sleep;
+        self.shutting_down &= caps.shutdown;
+        self.capabilities = caps;
     }
 }
 
@@ -86,9 +105,16 @@ impl Shared {
         } else {
             Monitor::start_with_wake(Wake::new(move || events.notify())).ok()
         };
+        let capabilities = monitor
+            .as_ref()
+            .map(Monitor::capabilities)
+            .unwrap_or_default();
         Self {
             monitor,
-            pending: Pending::default(),
+            pending: Pending {
+                capabilities,
+                ..Pending::default()
+            },
             subscribers,
         }
     }
@@ -130,24 +156,16 @@ impl Listener {
             .unwrap_or_default()
     }
 
-    pub(super) fn drain(&self) -> (bool, bool, u64) {
+    pub(super) fn drain(&self) -> Pending {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Shared {
             monitor, pending, ..
         } = &mut *guard;
         if let Some(monitor) = monitor {
-            while let Ok(event) = monitor.try_recv() {
-                pending.apply(event);
-            }
-            let capabilities = monitor.capabilities();
-            if !capabilities.sleep {
-                pending.sleeping = false;
-            }
-            if !capabilities.shutdown {
-                pending.shutting_down = false;
-            }
+            pending.receive(std::iter::from_fn(|| monitor.try_recv().ok()));
+            pending.observe(monitor.capabilities());
         }
-        (pending.sleeping, pending.shutting_down, pending.generation)
+        *pending
     }
 }
 
@@ -180,30 +198,109 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_resume_invalidates_once_and_a_new_sleep_starts_a_generation() {
+    fn unmatched_resume_invalidates_each_new_batch_even_after_a_matched_cycle() {
         let mut pending = Pending::default();
-        pending.apply(Event::Resume);
-        pending.apply(Event::Resume);
+        pending.receive([Event::Resume, Event::Resume]);
         assert_eq!(pending.generation, 1);
-        pending.apply(Event::Prepare(Transition::Sleep));
-        pending.apply(Event::Resume);
-        pending.apply(Event::Resume);
+        pending.receive([
+            Event::Prepare(Transition::Sleep),
+            Event::Resume,
+            Event::Resume,
+        ]);
         assert_eq!(pending.generation, 3);
+        let approved_after_wake = pending.generation;
+        pending.receive([]);
+        assert_eq!(pending.generation, approved_after_wake);
+        pending.receive([Event::Resume, Event::Resume]);
+        assert_eq!(pending.generation, approved_after_wake + 1);
+        pending.receive([
+            Event::Resume,
+            Event::Prepare(Transition::Sleep),
+            Event::Resume,
+        ]);
+        assert_eq!(pending.generation, approved_after_wake + 4);
     }
 
     #[test]
     fn power_events_track_independent_transitions() {
         let mut pending = Pending::default();
-        pending.apply(Event::Prepare(Transition::Sleep));
-        pending.apply(Event::Prepare(Transition::Sleep));
-        pending.apply(Event::Prepare(Transition::Shutdown));
+        pending.receive([
+            Event::Prepare(Transition::Sleep),
+            Event::Prepare(Transition::Sleep),
+            Event::Prepare(Transition::Shutdown),
+        ]);
         assert!(pending.sleeping && pending.shutting_down);
         assert_eq!(pending.generation, 2);
-        pending.apply(Event::Cancel(Transition::Shutdown));
+        pending.receive([Event::Cancel(Transition::Shutdown)]);
         assert!(pending.sleeping && !pending.shutting_down);
-        pending.apply(Event::Resume);
-        pending.apply(Event::Resume);
+        pending.receive([Event::Resume, Event::Resume]);
         assert!(!pending.sleeping && !pending.shutting_down);
         assert_eq!(pending.generation, 3);
+    }
+
+    #[test]
+    fn losing_a_listener_invalidates_once_and_clears_only_lost_transitions() {
+        let both = Capabilities {
+            sleep: true,
+            shutdown: true,
+        };
+        let sleep = Capabilities {
+            sleep: true,
+            shutdown: false,
+        };
+        let mut pending = Pending::default();
+        pending.observe(Capabilities::default());
+        assert_eq!(pending, Pending::default());
+        pending.observe(both);
+        assert_eq!(pending.generation, 0);
+        pending.receive([
+            Event::Prepare(Transition::Sleep),
+            Event::Prepare(Transition::Shutdown),
+        ]);
+        pending.observe(sleep);
+        assert!(pending.sleeping && !pending.shutting_down);
+        assert_eq!(pending.generation, 3);
+        pending.observe(Capabilities::default());
+        assert!(!pending.sleeping && !pending.shutting_down);
+        assert_eq!(pending.generation, 4);
+        pending.observe(Capabilities::default());
+        assert_eq!(pending.generation, 4);
+    }
+
+    #[test]
+    fn another_worker_sees_the_same_generation_after_wake_and_listener_loss() {
+        // Isolate this fixture from the real workspace singleton and from
+        // other tests. No OS monitor is registered.
+        let shared = Arc::new(Mutex::new(Shared {
+            monitor: None,
+            pending: Pending {
+                capabilities: Capabilities {
+                    sleep: true,
+                    shutdown: true,
+                },
+                ..Pending::default()
+            },
+            subscribers: Arc::default(),
+        }));
+        let listener = || Listener {
+            shared: shared.clone(),
+            _wake: Arc::default(),
+        };
+        let (a, b) = (listener(), listener());
+        let deliver = |event| shared.lock().unwrap().pending.receive([event]);
+        deliver(Event::Resume);
+        assert_eq!(a.drain().generation, 1);
+        assert_eq!(b.drain(), a.drain());
+        deliver(Event::Resume);
+        assert_eq!(b.drain().generation, 2);
+        shared
+            .lock()
+            .unwrap()
+            .pending
+            .observe(Capabilities::default());
+        let lost = a.drain();
+        assert_eq!(lost.generation, 3);
+        assert_eq!(lost.capabilities, Capabilities::default());
+        assert_eq!(b.drain(), lost);
     }
 }

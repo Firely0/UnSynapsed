@@ -44,17 +44,7 @@ impl App {
                     continue;
                 }
                 seen.insert(model, pid);
-                let arrival = self.hardware.arrival(pid);
-                #[cfg(target_os = "linux")]
-                let arrival = if pid == crate::catalog::display::FAST
-                    && self.hardware.raptors.usb.len() > 1
-                {
-                    self.hardware
-                        .raptors
-                        .lighting_arrival(self.hardware.raptor.as_ref())
-                } else {
-                    arrival
-                };
+                let arrival = self.hardware.lighting_arrival(pid);
                 if let Some(unit) = arrival {
                     products.insert(pid, (unit, self.active_catalog_slot(pid)));
                 }
@@ -153,5 +143,12 @@ mod tests {
         assert!(before.products.contains_key(&FAST));
         app.hardware.raptor = Some(second);
         assert_ne!(app.brightness_targets(), before);
+        // An unplug may leave a single stand, or a video-only discovery.
+        // Neither allows a shortcut approved for the missing stand.
+        app.hardware.raptors.usb.pop();
+        app.hardware.arrivals.insert(FAST, before.products[&FAST].0);
+        assert!(!app.brightness_targets().products.contains_key(&FAST));
+        app.hardware.raptors.usb.clear();
+        assert!(!app.brightness_targets().products.contains_key(&FAST));
     }
 }

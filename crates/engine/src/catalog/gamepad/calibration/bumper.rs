@@ -16,6 +16,14 @@ pub enum Event {
 }
 pub struct Listener(Arc<Mutex<Event>>);
 impl Listener {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulated() -> (Self, impl Fn() -> bool) {
+        // Mirror the input thread's weak handle without opening a collection.
+        let listener = Self(Arc::new(Mutex::new(Event::Idle)));
+        let handle = Arc::downgrade(&listener.0);
+        (listener, move || handle.strong_count() > 0)
+    }
+
     pub fn start(unit: Unit) -> Result<Option<Self>> {
         if unit.bluetooth || super::spec(unit.pid).is_none() || crate::TEST_SUPPORT {
             return Ok(None);

@@ -338,7 +338,7 @@ fn live_quick_edits_recheck_each_controller_before_writing() -> Result<()> {
                 Some(42),
                 Some(Value::Effect(1, [9, 8, 7])),
             )?;
-            let mut session = Session(Some((link, rows)), None, None);
+            let mut session = Session::from_controls(link, rows, None);
             if stale {
                 s.borrow_mut().regions[4] = 4;
             }

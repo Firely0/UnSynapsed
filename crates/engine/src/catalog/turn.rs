@@ -653,10 +653,58 @@ mod tests {
         };
         (
             s,
-            Session(Some((link, vec![])), None, Some(1)),
+            Session::from_controls(link, vec![], Some(1)),
             Switch::new(rule()),
         )
     }
+    #[test]
+    fn a_wheel_shortcut_cannot_replace_a_stored_turn_but_manual_remapping_can() -> Result<()> {
+        use crate::catalog::{Control, Value};
+        let (state, mut editor, _) = editor();
+        let target = rule().target;
+        let dpi = PRODUCTS[&target.pid]
+            .controls
+            .iter()
+            .copied()
+            .find(|c| matches!(c, Control::Dpi { tx: MOUSE, .. }))
+            .unwrap();
+        editor
+            .0
+            .as_mut()
+            .unwrap()
+            .1
+            .push((dpi, Value::Dpi(800, 800)));
+        let edit = || {
+            Some(buttons::Edit {
+                old: rule().inactive,
+                binding: Binding {
+                    value: 104,
+                    ..Default::default()
+                },
+                sequence: None,
+                upload: None,
+                profile: "Default".into(),
+                overlay: None,
+            })
+        };
+        let wheel = buttons::WheelReview {
+            key: Some(crate::model::Slot::named(1, "Default")),
+            power_generation: 0,
+        };
+        assert_eq!(
+            editor
+                .checked_button(target, edit(), Some(&wheel))
+                .unwrap_err()
+                .to_string(),
+            buttons::WHEEL_REPLACES_TURN
+        );
+        assert_eq!(state.writes.get(), 0);
+        assert_eq!(state.bytes.get(), rule().inactive);
+        assert_eq!(editor.button(target, edit())?, [2, 2, 0, 104, 0, 0, 0]);
+        assert_eq!(state.writes.get(), 1);
+        Ok(())
+    }
+
     #[test]
     fn gates_only_on_transitions_and_restores_when_game_stops() {
         let (s, mut e, mut switch) = editor();

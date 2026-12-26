@@ -51,13 +51,14 @@ impl Applied {
         editor: &mut crate::catalog::Session,
         target: Target,
         edit: super::super::Edit,
+        wheel: Option<&super::super::WheelReview>,
     ) -> Result<[u8; 7]> {
         if self.slot != editor.observed().map(|(_, s)| s)
             || edit.overlay.as_deref() != Some(self.name.as_str())
             || edit.old[0] == 22
             || edit.binding.kind == ActionKind::Perfect180
         {
-            return editor.button(target, Some(edit));
+            return editor.checked_button(target, Some(edit), wheel);
         }
         let old = edit.old;
         let mut change = match self
@@ -75,7 +76,7 @@ impl Applied {
                 Change::capture(link, target, old, old)?
             }
         };
-        change.new = editor.button(target, Some(edit))?;
+        change.new = editor.checked_button(target, Some(edit), wheel)?;
         self.buttons.retain(|c| c.target != target);
         if let Some(count) = side_plate(target.pid, target.id)
             && self.plate.replace(count) != Some(count)

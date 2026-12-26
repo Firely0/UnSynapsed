@@ -7,6 +7,17 @@ import unittest
 from website import build
 
 
+class DimmingTests(unittest.TestCase):
+    def test_audit_restrictions_do_not_promote_the_whole_receiver(self):
+        self.assertEqual(build.dimming_label({}), "Smart Dimming")
+        usb = dict(experimental_smart_dimming=dict(route="usb-configuration"))
+        self.assertIn("no visible dimming observed over USB", build.dimming_label(usb))
+        dock = dict(experimental_smart_dimming=dict(route="dock", receiver="00A4", name="Mouse Dock Pro"))
+        self.assertIn("Mouse Dock Pro 00A4 only", build.dimming_label(dock))
+        with self.assertRaises(ValueError):
+            build.dimming_label(dict(experimental_smart_dimming=dict(route="unknown")))
+
+
 class SnapTapTests(unittest.TestCase):
     def test_backend_labels_preserve_hardware_access(self):
         old = ["Lighting", "Snap Tap"]
@@ -57,7 +68,6 @@ class SnapTapTests(unittest.TestCase):
                         ["0113", "0113"], [None], [{}]]:
             with self.assertRaises(ValueError):
                 self.legacy(legacy_software_snap_tap=invalid)
-
 
     def test_structured_legacy_inventory_keeps_snap_tap_and_input_access(self):
         rows = [

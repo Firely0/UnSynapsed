@@ -423,7 +423,7 @@ fn pro_pod_recall_from_default_allows_the_next_editor_change() -> Result<()> {
     s.borrow_mut().bands = CURVE.map(|n| (n + 12) as u8);
     let before = EQ.read(&mut link)?;
     assert_eq!(before, value(Bank::Default, CURVE));
-    let mut editor = Session(Some((link, vec![(EQ, before)])), None, None);
+    let mut editor = Session::from_controls(link, vec![(EQ, before)], None);
     let action = Action {
         target: Speaker {
             pid: PRO,
@@ -457,7 +457,7 @@ fn failed_pod_recall_invalidates_only_the_matching_eq() -> Result<()> {
         let (mut link, s) = fake(pid);
         let eq = (EQ, EQ.read(&mut link)?);
         let timeout = (Control::SilenceTimeout, Value::Sleep(900));
-        let mut editor = Session(Some((link, vec![eq, timeout])), None, None);
+        let mut editor = Session::from_controls(link, vec![eq, timeout], None);
         let error = Err("Speaker disconnected.".to_string());
         assert_eq!(action.finish(&mut editor, error.clone()), error);
         let (_, allowed) = editor.0.unwrap();

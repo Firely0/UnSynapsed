@@ -1,5 +1,12 @@
 use super::*;
+use crate::catalog::sensitivity::shared_wheel_source;
+use std::sync::Arc;
 use std::time::Instant;
+mod wheel;
+#[cfg(target_os = "macos")]
+pub(super) use wheel::WheelAccess;
+pub(in crate::ui) use wheel::WheelButton;
+pub(super) use wheel::WheelReadings;
 pub(super) const WHEEL_KEYS: &str = if cfg!(target_os = "macos") {
     "Choose F13–F20 without modifiers."
 } else {
@@ -34,6 +41,7 @@ pub(super) fn valid(model: u16, action: Adjustment, key: Chord) -> bool {
 }
 pub(super) fn can_bind(d: &Destination, key: Chord) -> bool {
     match d {
+        Destination::WheelButton(button) => button.valid(key) && held_key(key),
         Destination::Sensitivity { model, action } => {
             valid(*model, *action, key)
                 && (!matches!(action, Adjustment::Clutch(_) | Adjustment::OnTheFly)
@@ -43,12 +51,14 @@ pub(super) fn can_bind(d: &Destination, key: Chord) -> bool {
     }
 }
 
-/// Pin a held shortcut or an in-progress DPI edit to one active profile.
-/// A different profile can replace a slot without changing its number.
+/// Pin every sensitivity press and edit to one active profile. The sensor
+/// includes the selected software stage table, including its active row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
-    pub pid: u16,
+    pub sensor: Sensor,
+    pub generation: u64,
     pub unit: crate::catalog::units::Unit,
+    pub plate: Option<u8>,
     pub slot: u8,
     pub key: Option<Slot>,
     pub profile: String,
@@ -59,36 +69,69 @@ pub(super) struct Scope {
 pub(super) struct Registration {
     scope: Scope,
     action: Adjustment,
+    lease: Arc<()>,
     pub since: Instant,
 }
 impl Registration {
     pub fn bind(scope: Scope, action: Adjustment, previous: Option<&Self>) -> Self {
-        let since = previous
-            .filter(|p| p.scope == scope && p.action == action)
-            .map_or_else(Instant::now, |p| p.since);
+        let prior = previous.filter(|p| p.scope == scope && p.action == action);
         Self {
             scope,
             action,
-            since,
+            lease: prior.map(|p| p.lease.clone()).unwrap_or_default(),
+            since: prior.map_or_else(Instant::now, |p| p.since),
         }
+    }
+    pub fn current(&self, scope: &Scope, action: Adjustment, at: Instant) -> bool {
+        at >= self.since && self.scope == *scope && self.action == action
+    }
+    pub fn trigger(&self, usage: u8) -> crate::catalog::sensitivity::Trigger {
+        crate::catalog::sensitivity::Trigger::Registered(usage, Arc::downgrade(&self.lease))
     }
 }
 
-// A receiver can multiplex a keyboard or another mouse's wheel onto the
-// same Windows mouse collection. Neither input backend can distinguish those children.
-fn shared_wheel_source(
-    pid: u16,
-    receiver: u16,
-    shared_dock: bool,
-    radios: &crate::pairing::radio::Routes,
-) -> bool {
-    (shared_dock && receiver == crate::model::DOCK)
-        || radios
-            .iter()
-            .any(|(&child, &master)| master == receiver && child != pid)
-}
-
 impl App {
+    fn registered_press(&self, link: &Link, at: Instant) -> Option<Scope> {
+        let (_, action) = link.action.sensitivity()?;
+        let registration = self.shortcuts.sensitivity.get(&link.chord)?;
+        let scope = self.registration_scope(link)?;
+        registration.current(&scope, action, at).then_some(scope)
+    }
+
+    pub(super) fn run_sensitivity_press(
+        &mut self,
+        key: Chord,
+        destination: Destination,
+        at: Instant,
+    ) {
+        let Some(link) = self
+            .global_links()
+            .iter()
+            .find(|link| link.enabled && link.chord == key && link.action == destination)
+        else {
+            return;
+        };
+        let Some(scope) = self.registered_press(link, at) else {
+            return;
+        };
+        let Some((_, action)) = destination.sensitivity() else {
+            return;
+        };
+        if action == Adjustment::OnTheFly {
+            #[cfg(any(windows, target_os = "macos"))]
+            self.start_fly(link.clone(), scope);
+            return;
+        }
+        self.send(Job::Sensitivity(crate::catalog::sensitivity::Request {
+            sensor: scope.sensor,
+            action,
+            trigger: self.shortcuts.sensitivity[&key].trigger(key.usage),
+            expected: Some(scope.slot),
+            expected_key: scope.key,
+            power_generation: scope.generation,
+        }));
+    }
+
     pub(super) fn fly_shared_source(&self, sensor: Sensor) -> bool {
         self.hardware.arrival(sensor.pid).is_some_and(|unit| {
             shared_wheel_source(
@@ -96,50 +139,43 @@ impl App {
                 unit.pid,
                 self.hardware.shared_dock,
                 &self.hardware.radios,
+                self.hardware.receiver_slots.get(&unit.pid),
             )
         })
     }
 
     pub(super) fn sensitivity_scope(&self, sensor: Sensor) -> Option<Scope> {
-        self.sensitivity_scope_checked(sensor).ok()
-    }
-
-    pub(super) fn sensitivity_scope_checked(&self, sensor: Sensor) -> Result<Scope, &'static str> {
+        let generation = self.input_generation()?;
         let pid = sensor.pid;
-        let unit = self
-            .hardware
-            .arrival(pid)
-            .ok_or("Device arrival unavailable")?;
-        if self.switching_busy() {
-            return Err("Profile switch pending");
-        }
-        if unit.bluetooth {
-            return Err("Bluetooth route unsupported");
-        }
-        if unit.pid != self.hardware.radios.get(&pid).copied().unwrap_or(pid) {
-            return Err("Receiver route mismatch");
-        }
-        if self.shortcut_sensor(sensor.model).map(|s| s.pid) != Some(pid) {
-            return Err("Mouse route missing or ambiguous");
+        let unit = self.hardware.arrival(pid)?;
+        let sensor = self.shortcut_sensor(sensor.model)?;
+        if self.switching_busy()
+            || self.load_error.is_some()
+            || self.hardware.inventory_failed()
+            || self.closing
+            || self.stopped
+            || self.exit_after_io
+            || unit.bluetooth
+            || unit.pid != self.hardware.radios.get(&pid).copied().unwrap_or(pid)
+            || sensor.pid != pid
+        {
+            return None;
         }
         let (slot, key, profile) = if sensor.model == WIRED {
             if self.mouse_preview() && !self.live_mouse() {
-                return Err("Profile preview or inactive profile");
+                return None;
             }
-            let key = self
-                .current_mouse_slot()
-                .ok_or("Active mouse slot unavailable")?;
+            let key = self.current_mouse_slot()?;
             (
                 key.id,
                 Some(key),
                 self.profile_label(crate::model::Target::Mouse).to_owned(),
             )
         } else {
-            if self.catalog_inactive(pid, false) {
-                return Err("Selected profile is not the verified active profile");
-            }
-            if self.product.opened(pid) && self.product.preview && !self.live_catalog_profile(pid) {
-                return Err("Profile preview is open");
+            if self.catalog_inactive(pid, false)
+                || (self.product.opened(pid) && self.product.preview)
+            {
+                return None;
             }
             let profile = self
                 .library
@@ -148,23 +184,16 @@ impl App {
                 .map_or("Default", |p| p.selected.as_str())
                 .to_owned();
             if sensor.banked() {
-                let id = self
-                    .active_catalog_slot(pid)
-                    .ok_or("Active catalog slot unavailable")?;
-                if !(1..=crate::catalog::onboard::spec(pid)
-                    .ok_or("Profile specification unavailable")?
-                    .slots)
-                    .contains(&id)
-                {
-                    return Err("Active slot outside supported range");
+                let id = self.active_catalog_slot(pid)?;
+                if !(1..=crate::catalog::onboard::spec(pid)?.slots).contains(&id) {
+                    return None;
                 }
                 let key = self
                     .switching
                     .identities
                     .get(&pid)
                     .cloned()
-                    .or_else(|| (id == 1).then(|| Slot::named(1, "Default")))
-                    .ok_or("Active slot identity unavailable")?;
+                    .or_else(|| (id == 1).then(|| Slot::named(1, "Default")))?;
                 (id, Some(key), profile)
             } else {
                 (1, None, profile)
@@ -172,13 +201,15 @@ impl App {
         };
         if key
             .as_ref()
-            .is_some_and(|key| key.id != slot || (slot > 1 && key.identity.is_none()))
+            .is_some_and(|key| key.id != slot || !key.identifies_bank())
         {
-            return Err("Active slot identity mismatch or missing identity");
+            return None;
         }
-        Ok(Scope {
-            pid,
+        Some(Scope {
+            sensor,
+            generation,
             unit,
+            plate: self.hardware.plates.get(&pid).copied(),
             slot,
             key,
             profile,
@@ -207,6 +238,8 @@ impl App {
     pub(super) fn shortcut_sensor(&self, model: u16) -> Option<Sensor> {
         let sensor = self.sensors().into_iter().find(|s| s.model == model)?;
         if crate::catalog::local_stages(sensor.pid)
+            && !self.catalog_inactive(sensor.pid, false)
+            && !(self.product.opened(sensor.pid) && self.product.preview)
             && let Some(group) = self.library.products.get(&model)
             && let Some(name) = self
                 .active_catalog_slot(sensor.pid)
@@ -237,14 +270,7 @@ fn editor_layout(ui: &mut Ui, d: &mut Destination, key: Chord, card: bool) -> bo
     } = d
     {
         ui.horizontal_wrapped(|ui| crate::ui::style::FeatureDisclosure::fly().show(ui));
-        caption(
-            ui,
-            if cfg!(target_os = "macos") {
-                tr("Hold F13–F20 and scroll to change DPI.")
-            } else {
-                tr("Hold F13–F24 and scroll to change DPI.")
-            },
-        );
+        caption(ui, tr(HOLD_KEY));
         caption(ui, tr(WHEEL_SCOPE));
         if !valid(*model, Adjustment::OnTheFly, key) || !held_key(key) {
             caption(ui, tr(WHEEL_KEYS));
@@ -349,21 +375,28 @@ fn editor_layout(ui: &mut Ui, d: &mut Destination, key: Chord, card: bool) -> bo
 // Software-only preferences, scoped to the selected local profile.
 pub(super) const FLY_STEP: &str = "on-the-fly-dpi-step";
 pub(super) const FLY_ENABLED: &str = "on-the-fly-enabled";
+pub(super) const HOLD_KEY: &str = if cfg!(target_os = "macos") {
+    "Hold F13–F20 and scroll to change DPI."
+} else {
+    "Hold F13–F24 and scroll to change DPI."
+};
 pub(in crate::ui) const WHEEL_SCOPE: &str = if cfg!(target_os = "macos") {
     "While held, any mouse wheel can adjust this mouse’s DPI. Continuous and horizontal scrolling pass through."
 } else {
-    "Hold the shortcut and scroll the selected mouse. With other mouse sources, normal scrolling also works."
+    "Hold the shortcut and turn this mouse’s wheel. With multiple mice, apps also scroll."
 };
-pub(super) fn fly_steps(model: u16) -> Vec<u16> {
-    let Some(f) = crate::panels::sensitivity(model) else {
-        return vec![];
-    };
+fn wheel_choices(f: &crate::panels::Field) -> impl Iterator<Item = u16> {
     let grid = f.input_step.map(i32::from).unwrap_or(f.step);
-    [10u16, 25, 50, 100, 200, 500]
+    [1u16, 10, 25, 50, 100, 200, 500]
         .into_iter()
-        .filter(|step| {
+        .filter(move |step| {
             grid > 0 && i32::from(*step) % grid == 0 && i32::from(*step) <= f.max - f.min
         })
+}
+pub(super) fn fly_steps(model: u16) -> Vec<u16> {
+    crate::panels::sensitivity(model)
+        .into_iter()
+        .flat_map(wheel_choices)
         .collect()
 }
 pub(in crate::ui) fn fly_enabled(app: &App, model: u16) -> bool {
@@ -373,39 +406,41 @@ pub(in crate::ui) fn fly_enabled(app: &App, model: u16) -> bool {
         .get(&model)
         .and_then(|p| p.preferences.get(&p.selected))
         .and_then(|p| p.get(FLY_ENABLED));
-    // Legacy assignments may have been saved before the toggle existed.
-    // Only a binding in this profile can opt that profile in implicitly.
+    // An explicitly saved global link is sufficient on a mouse with no
+    // per-profile switch. Respect a subsequent local opt-out.
     match saved {
         Some(crate::product::Preference::Toggle(on)) => *on,
-        None => app.library.products.get(&model).is_some_and(|set| {
-            set.entries.get(&set.selected).is_some_and(|layers| {
-                app.global_links().iter().any(|link| {
-                    App::fly_link(model, link)
-                        && layers
-                            .iter()
-                            .any(|layer| layer.values().any(|a| a.binding == link.chord.binding()))
-                })
-            })
-        }),
+        None => app
+            .global_links()
+            .iter()
+            .any(|link| app.fly_link(model, link)),
         _ => false,
     }
 }
 pub(super) fn fly_step(app: &App, model: u16) -> i32 {
+    let Some(f) = crate::panels::sensitivity(model) else {
+        return 0;
+    };
     let saved = app
         .library
         .products
         .get(&model)
         .and_then(|p| p.preferences.get(&p.selected))
         .and_then(|p| p.get(FLY_STEP));
-    let steps = fly_steps(model);
+    let offered = |n| wheel_choices(f).any(|step| i32::from(step) == n);
+    let default = f.wheel_step.map(i32::from).unwrap_or(f.step);
     match saved {
-        Some(crate::product::Preference::Number(n))
-            if steps.iter().any(|v| i32::from(*v) == *n) =>
-        {
-            *n
-        }
-        _ => steps.last().copied().map(i32::from).unwrap_or(0),
+        Some(crate::product::Preference::Number(n)) if offered(*n) => *n,
+        _ if offered(default) => default,
+        _ => 0,
     }
+}
+
+#[cfg(test)]
+fn wheel_slots(receiver: u16, data: [u8; 7]) -> crate::pairing::Inventory {
+    let mut link = unsynapsed_engine::simulation::dock(data);
+    link.pid = receiver;
+    crate::pairing::Inventory::read(&mut link).unwrap()
 }
 
 #[cfg(test)]
@@ -413,15 +448,52 @@ mod tests {
     use super::*;
     #[test]
     fn a_shared_receiver_does_not_prove_wheel_ownership() {
-        let mouse = 0xcd;
-        let keyboard = 0x2b4;
+        let mouse = 0xa8;
+        let keyboard = 0x25c;
         let dock = crate::model::DOCK;
-        let mut radios = crate::pairing::radio::Routes::from([(mouse, dock)]);
-        assert!(!shared_wheel_source(mouse, dock, false, &radios));
-        assert!(shared_wheel_source(mouse, dock, true, &radios));
-        radios.insert(keyboard, dock);
-        assert!(shared_wheel_source(mouse, dock, false, &radios));
-        assert!(!shared_wheel_source(mouse, mouse, true, &radios));
+        for receiver in [dock, 0xcf] {
+            let mut radios = crate::pairing::radio::Routes::from([(mouse, receiver)]);
+            let single = wheel_slots(receiver, [2, 1, 0, 0xa8, 0, 255, 255]);
+            let blocked = |slots: Option<&crate::pairing::Inventory>| {
+                shared_wheel_source(mouse, receiver, false, &radios, slots)
+            };
+            assert!(!blocked(Some(&single)));
+            assert!(blocked(None));
+            for data in [
+                [2, 1, 0, 0xa8, 0, 2, 0x5c],  // sleeping keyboard
+                [2, 1, 0, 0xa8, 1, 2, 0x5c],  // filtered keyboard
+                [2, 0, 0, 0xa8, 0, 255, 255], // sleeping mouse
+                [2, 1, 0, 0xab, 0, 255, 255], // different child
+            ] {
+                assert!(blocked(Some(&wheel_slots(receiver, data))));
+            }
+            radios.insert(keyboard, receiver);
+            assert!(shared_wheel_source(
+                mouse,
+                receiver,
+                false,
+                &radios,
+                Some(&single)
+            ));
+            assert!(!shared_wheel_source(mouse, mouse, true, &radios, None));
+        }
+        let radios = crate::pairing::radio::Routes::new();
+        let single = wheel_slots(dock, [2, 1, 0, 0xe8, 0, 255, 255]);
+        assert!(!shared_wheel_source(
+            dock,
+            dock,
+            false,
+            &radios,
+            Some(&single)
+        ));
+        assert!(shared_wheel_source(
+            dock,
+            dock,
+            true,
+            &radios,
+            Some(&single)
+        ));
+        assert!(shared_wheel_source(dock, dock, false, &radios, None));
     }
 
     #[test]
@@ -429,8 +501,10 @@ mod tests {
         use crate::catalog::units::Unit;
         let pid = 0x67;
         let scope = Scope {
-            pid,
+            sensor: Sensor::new(pid).unwrap(),
+            generation: 0,
             unit: Unit::new(pid, b"mouse", 1),
+            plate: None,
             slot: 1,
             key: Some(Slot::named(1, "Default")),
             profile: "Default".into(),
@@ -441,6 +515,7 @@ mod tests {
             scope: scope.clone(),
             action,
             since: queued,
+            lease: Arc::new(()),
         };
         let bind = |s, a| Registration::bind(s, a, Some(&prior)).since;
         assert_eq!(bind(scope.clone(), action), queued);
@@ -451,6 +526,173 @@ mod tests {
         let mut updated = scope.clone();
         updated.unit = Unit::new(pid, b"mouse", 2);
         assert!(bind(updated, action) > queued);
+    }
+
+    #[test]
+    fn every_stage_and_step_press_expires_on_bank_replacement_or_reconnect() {
+        use crate::catalog::units::Unit;
+        let dir = tempfile::tempdir().unwrap();
+        let pid = 0xa8;
+        let model = PRODUCTS[&pid].model;
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        app.open_product(pid);
+        app.hardware.connected.push(pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"mouse", 1));
+        app.switching.observed.insert(pid, 2);
+        let links = [
+            Adjustment::Next,
+            Adjustment::Previous,
+            Adjustment::CycleUp,
+            Adjustment::CycleDown,
+            Adjustment::Increase,
+            Adjustment::Decrease,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| Link {
+            enabled: true,
+            chord: Chord {
+                usage: 104 + i as u8,
+                mods: 0,
+            },
+            action: Destination::Sensitivity { model, action },
+        })
+        .collect::<Vec<_>>();
+        assert!(app.save_global_links(links.clone()));
+        assert!(app.available_chords().is_empty());
+        for identity in [None, Some([0; 16]), Some([255; 16])] {
+            app.switching.identities.insert(
+                pid,
+                Slot {
+                    id: 2,
+                    label: "A".into(),
+                    identity,
+                },
+            );
+            assert!(app.available_chords().is_empty());
+            assert!(app.sensitivity_scope(Sensor::new(pid).unwrap()).is_none());
+        }
+        app.switching.identities.insert(
+            pid,
+            Slot {
+                id: 2,
+                label: "A".into(),
+                identity: Some([1; 16]),
+            },
+        );
+        app.shortcuts.sensitivity = app.active_shortcuts().1;
+        let queued = Instant::now();
+        assert!(
+            links
+                .iter()
+                .all(|l| app.registered_press(l, queued).is_some())
+        );
+        app.switching.identities.get_mut(&pid).unwrap().identity = Some([2; 16]);
+        assert!(
+            links
+                .iter()
+                .all(|l| app.registered_press(l, queued).is_none())
+        );
+        app.shortcuts.sensitivity = app.active_shortcuts().1;
+        assert!(
+            links
+                .iter()
+                .all(|l| app.registered_press(l, queued).is_none())
+        );
+        let queued = Instant::now();
+        assert!(
+            links
+                .iter()
+                .all(|l| app.registered_press(l, queued).is_some())
+        );
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"mouse", 2));
+        assert!(
+            links
+                .iter()
+                .all(|l| app.registered_press(l, queued).is_none())
+        );
+        app.shortcuts.sensitivity = app.active_shortcuts().1;
+        assert!(
+            links
+                .iter()
+                .all(|l| app.registered_press(l, queued).is_none())
+        );
+        app.product.preview = true;
+        assert!(app.available_chords().is_empty());
+        app.product.preview = false;
+        app.load_error = Some("test".into());
+        assert!(app.available_chords().is_empty());
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn software_stage_preview_and_a_changed_table_cannot_consume_a_queued_press() {
+        use crate::catalog::{sensitivity::Trigger, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let pid = 0x46;
+        let model = PRODUCTS[&pid].model;
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        app.hardware.connected.push(pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"mouse", 1));
+        app.open_product(pid);
+        let set = app.library.products.entry(model).or_default();
+        let name = set.selected.clone();
+        set.stage_options.entry(name.clone()).or_default().insert(
+            pid,
+            crate::product::StageOptions {
+                local: vec![[800; 2], [1600; 2]],
+                active: 0,
+                ..Default::default()
+            },
+        );
+        let link = Link {
+            enabled: true,
+            chord: Chord {
+                usage: 104,
+                mods: 0,
+            },
+            action: Destination::Sensitivity {
+                model,
+                action: Adjustment::Next,
+            },
+        };
+        assert!(app.save_global_links(vec![link.clone()]));
+        assert_ne!(app.shortcut_sensor(model), Sensor::new(pid));
+        app.shortcuts.sensitivity = app.active_shortcuts().1;
+        let queued = Instant::now();
+        assert!(app.registered_press(&link, queued).is_some());
+        let Trigger::Registered(_, lease) =
+            app.shortcuts.sensitivity[&link.chord].trigger(link.chord.usage)
+        else {
+            panic!("Expected a scoped trigger");
+        };
+        app.shortcuts.sensitivity = app.active_shortcuts().1;
+        assert!(lease.upgrade().is_some());
+        app.library
+            .products
+            .get_mut(&model)
+            .unwrap()
+            .stage_options
+            .get_mut(&name)
+            .unwrap()
+            .get_mut(&pid)
+            .unwrap()
+            .active = 1;
+        assert!(app.registered_press(&link, queued).is_none());
+        app.shortcuts.sensitivity = app.active_shortcuts().1;
+        assert!(lease.upgrade().is_none());
+        app.product.preview = true;
+        assert!(app.available_chords().is_empty());
+        assert_eq!(app.shortcut_sensor(model), Sensor::new(pid));
+        assert!(app.pending.is_none());
     }
 
     #[test]
@@ -473,13 +715,10 @@ mod tests {
     #[test]
     fn a_wheel_draft_never_activates_a_shortcut_and_settings_follow_the_profile() {
         use crate::product::Preference;
-        let dir = tempfile::tempdir().unwrap();
         let mut app = App::workspace(&Context::default());
-        app.test_desktop(&dir);
         let p = &PRODUCTS[&0x67];
         let model = p.model;
-        let steps = fly_steps(model);
-        assert!(steps.len() > 1);
+        assert_eq!(fly_steps(model), [50, 100, 200, 500]);
         let draft = Link {
             chord: Chord {
                 usage: 104,
@@ -491,9 +730,7 @@ mod tests {
             },
             enabled: true,
         };
-        app.shortcuts.inline.link = Some(draft.clone());
-        assert!(!fly_enabled(&app, model));
-        assert!(app.save_global_links(vec![draft]));
+        app.shortcuts.inline.link = Some(draft);
         assert!(!fly_enabled(&app, model));
         let profiles = app.library.products.entry(model).or_default();
         profiles
@@ -502,18 +739,46 @@ mod tests {
             .or_default()
             .extend([
                 (FLY_ENABLED.into(), Preference::Toggle(true)),
-                (FLY_STEP.into(), Preference::Number(steps[0].into())),
+                (FLY_STEP.into(), Preference::Number(500)),
             ]);
         assert!(!fly_enabled(&app, model));
-        assert_eq!(fly_step(&app, model), i32::from(*steps.last().unwrap()));
+        assert_eq!(fly_step(&app, model), 50);
         app.library.products.get_mut(&model).unwrap().selected = "Other".into();
         assert!(fly_enabled(&app, model));
-        assert_eq!(fly_step(&app, model), i32::from(steps[0]));
+        assert_eq!(fly_step(&app, model), 500);
+        assert!(app.pending.is_none());
+    }
+
+    fn set_test_step(app: &mut App, model: u16, value: crate::product::Preference) {
+        let profiles = app.library.products.entry(model).or_default();
+        profiles
+            .preferences
+            .entry(profiles.selected.clone())
+            .or_default()
+            .insert(FLY_STEP.into(), value);
+    }
+
+    #[test]
+    fn invalid_wheel_choices_use_the_model_default_without_rewriting_the_profile() {
+        use crate::product::Preference::{Number, Toggle};
+        let mut app = App::workspace(&Context::default());
+        let model = 0x62;
+        assert_eq!(fly_steps(model), [100, 200, 500]);
+        let invalid = [-1, 0, 50, 65_536 + 100].map(Number);
+        for value in invalid.into_iter().chain([Toggle(true)]) {
+            set_test_step(&mut app, model, value.clone());
+            assert_eq!(fly_step(&app, model), 200);
+            let profiles = &app.library.products[&model];
+            assert_eq!(profiles.preferences[&profiles.selected][FLY_STEP], value);
+        }
         assert!(app.pending.is_none());
     }
 
     #[test]
     fn wheel_choices_follow_the_sensor_grid_for_every_route() {
+        use crate::product::Preference::Number;
+        let mut app = App::workspace(&Context::default());
+        let mut models = BTreeSet::new();
         for pid in PRODUCTS.keys() {
             let Some(s) = Sensor::new(*pid).filter(|s| s.accepts(Adjustment::OnTheFly)) else {
                 continue;
@@ -521,8 +786,38 @@ mod tests {
             let f = crate::panels::sensitivity(s.model).unwrap();
             let grid = f.input_step.map(i32::from).unwrap_or(f.step);
             let steps = fly_steps(s.model);
-            assert!(!steps.is_empty(), "{pid:04x}");
-            assert!(steps.into_iter().all(|n| i32::from(n) % grid == 0));
+            let expected: &[u16] = match grid {
+                1 => &[1, 10, 25, 50, 100, 200, 500],
+                50 => &[50, 100, 200, 500],
+                100 => &[100, 200, 500],
+                _ => panic!("Unreviewed DPI grid for {pid:04x}"),
+            };
+            assert_eq!(steps, expected, "{pid:04x}");
+            assert!(steps.iter().all(|&n| i32::from(n) <= f.max - f.min));
+            if !models.insert(s.model) {
+                continue;
+            }
+            // Synapse 4 DeviceInfo.dpiStep differs from the slider on these
+            // models. Naga X (0096) cannot use 50 with its 100-DPI grid.
+            let expected = match s.model {
+                0x46 | 0x59 | 0xbe | 0xc0 | 0xcc | 0xd6 | 0xe5 | 0xe7 | 0xef | 0xb005 | 0xb00a => {
+                    50
+                }
+                0x73 | 0x96 | 0xa3 => 100,
+                0x62 => 200,
+                0xb007 => 10,
+                _ => f.step,
+            };
+            assert_eq!(fly_step(&app, s.model), expected, "{pid:04x}");
+            assert!(steps.contains(&(expected as u16)), "{pid:04x}");
+            for step in steps {
+                set_test_step(&mut app, s.model, Number(step.into()));
+                assert_eq!(fly_step(&app, s.model), i32::from(step), "{pid:04x}");
+            }
         }
+        assert_eq!(models.len(), 77);
+        assert!(fly_steps(0).is_empty());
+        assert_eq!(fly_step(&app, 0), 0);
+        assert!(app.pending.is_none());
     }
 }

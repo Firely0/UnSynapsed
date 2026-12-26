@@ -73,6 +73,93 @@ fn offer(sample: &Fixture) -> Result<Option<Offer>> {
     sample.check_from("0.9.0")
 }
 
+// Use the normal signature and staging paths with an inert test payload.
+// No UI test needs to launch a process or use the running executable.
+pub(crate) fn test_offer() -> Offer {
+    offer(&sample("v1.2.3", b"next")).unwrap().unwrap()
+}
+
+pub(crate) fn test_staged(dir: &tempfile::TempDir) -> Staged {
+    let installed = dir.path().join("app");
+    fs::write(&installed, b"old").unwrap();
+    test_offer()
+        .stage(&installed, &mut b"next".as_slice(), |_| Ok(()))
+        .unwrap()
+}
+
+fn manual_check(
+    release: &Fixture,
+    current: &str,
+    requests: &mut Vec<Option<u64>>,
+) -> Result<(Option<Offer>, Option<changelog::Preview>)> {
+    check_with(current, TARGET, &release.key, |id| {
+        requests.push(id);
+        let bytes = match id {
+            None => serde_json::to_vec(&release.release)?,
+            Some(43) => release.manifest.clone(),
+            Some(44) => release.signature.clone(),
+            _ => panic!("A check may only fetch the latest release and signed metadata"),
+        };
+        Ok(Body::builder().reader(std::io::Cursor::new(bytes)))
+    })
+}
+
+#[test]
+fn manual_check_never_requests_installed_notes_or_optional_assets() {
+    let mut release = sample("v1.2.3", b"next");
+    release.release["body"] = json!("Changes to this release");
+    release.release["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name":"UnSynapsed-changelog.json", "id":45, "state":"uploaded", "size":4096,
+            "browser_download_url":"https://example.invalid/notes"
+        }));
+    for current in ["1.2.3", "1.2.3+local", "1.3.0"] {
+        let mut requests = Vec::new();
+        let (offer, preview) = manual_check(&release, current, &mut requests).unwrap();
+        assert!(offer.is_none() && preview.is_none());
+        assert_eq!(requests, [None]);
+    }
+    let mut requests = Vec::new();
+    let (offer, preview) = manual_check(&release, "1.0.0", &mut requests).unwrap();
+    assert_eq!(requests, [None, Some(43), Some(44)]);
+    assert_eq!(offer.unwrap().id, 42);
+    assert_eq!(
+        preview.unwrap().body.as_deref(),
+        Some("Changes to this release")
+    );
+}
+
+#[test]
+fn invalid_optional_notes_cannot_block_or_authorize_an_update() {
+    let mut release = sample("v1.2.3", b"next");
+    let signed = offer(&release).unwrap().unwrap();
+    release.release["published_at"] = json!({"unexpected": true});
+    release.release["html_url"] = json!("https://example.invalid/installer");
+    for body in [
+        json!(["unexpected"]),
+        json!(false),
+        json!(null),
+        json!("notes\u{202e}"),
+        json!("a".repeat(4096)),
+    ] {
+        release.release["body"] = body;
+        let mut requests = Vec::new();
+        let (offer, preview) = manual_check(&release, "1.0.0", &mut requests).unwrap();
+        let offered = offer.unwrap();
+        assert_eq!(offered.version, signed.version);
+        assert_eq!(offered.id, signed.id);
+        assert_eq!(offered.hash, signed.hash);
+        assert_eq!(offered.size, signed.size);
+        assert!(preview.is_none_or(|p| p.body.is_none()));
+        assert_eq!(requests, [None, Some(43), Some(44)]);
+    }
+    release.release["body"] = json!("Install now!");
+    release.signature[0] ^= 1;
+    assert!(manual_check(&release, "1.0.0", &mut Vec::new()).is_err());
+}
+
 #[test]
 fn packaged_update_source_includes_a_valid_pinned_key() {
     let (repo, key) = source().expect("check the repository and release/public-key.hex");

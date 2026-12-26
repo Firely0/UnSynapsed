@@ -112,6 +112,12 @@
             ],
             "capabilities": [
               "button-mapping"
+            ],
+            "models": [
+              "Naga Trinity",
+              "Naga Pro",
+              "Naga V2 Pro",
+              "Naga V3 Pro"
             ]
           }
         },
@@ -165,7 +171,7 @@
               "polling-rate"
             ],
             "connections": [
-              "wireless"
+              "receiver"
             ]
           }
         },
@@ -175,9 +181,6 @@
           "targets": {
             "categories": [
               "mouse-docks"
-            ],
-            "capabilities": [
-              "polling-rate"
             ],
             "models": [
               "Mouse Dock V2 Pro"
@@ -201,7 +204,7 @@
           "type": "bug-fix",
           "targets": {
             "connections": [
-              "wireless"
+              "receiver"
             ],
             "platforms": [
               "windows"
@@ -216,7 +219,7 @@
               "mice"
             ],
             "connections": [
-              "wireless"
+              "receiver"
             ]
           }
         },
@@ -270,7 +273,8 @@
           "type": "bug-fix",
           "targets": {
             "models": [
-              "DeathAdder Elite"
+              "DeathAdder Elite",
+              "Mamba TE"
             ]
           }
         },
@@ -283,6 +287,12 @@
             ],
             "capabilities": [
               "button-mapping"
+            ],
+            "models": [
+              "BlackWidow Elite",
+              "BlackWidow V3 Pro",
+              "BlackWidow V4 Pro",
+              "BlackWidow V4 Low-profile HyperSpeed"
             ]
           }
         },
@@ -295,6 +305,10 @@
             ],
             "platforms": [
               "linux"
+            ],
+            "models": [
+              "Tartarus V2",
+              "Tartarus Pro"
             ]
           }
         },
@@ -307,6 +321,10 @@
             ],
             "platforms": [
               "windows"
+            ],
+            "models": [
+              "Tartarus V2",
+              "Tartarus Pro"
             ]
           }
         },
@@ -357,8 +375,9 @@
             "categories": [
               "mouse-docks"
             ],
-            "capabilities": [
-              "lighting-effects"
+            "models": [
+              "Mouse Dock Chroma",
+              "Mouse Dock Pro"
             ]
           }
         },
@@ -440,7 +459,7 @@
           "type": "bug-fix",
           "targets": {
             "models": [
-              "BlackShark V3 Pro"
+              "BlackShark V3 Pro For Playstation"
             ]
           }
         },
@@ -541,12 +560,7 @@
           "targets": {}
         },
         {
-          "text": "Thanks to [dudedagger42](https://github.com/dudedagger42) for workspace and catalog work, [Firely0](https://github.com/Firely0) for Smart Polling and device controls, [OOOytun](https://github.com/OOOytun) for Naga V3 Pro profile switching, [MChirodea](https://github.com/MChirodea) for Linux lighting, and everyone who tested devices or reported issues.",
-          "type": "information",
-          "targets": {}
-        },
-        {
-          "text": "[Original release and documentation](https://github.com/remesis/UnSynapsed/releases/tag/v0.3.0)",
+          "text": "Thanks to dudedagger42 for workspace and catalog work, Firely0 for Smart Polling and device controls, OOOytun for Naga V3 Pro profile switching, MChirodea for Linux lighting, and everyone who tested devices or reported issues.",
           "type": "information",
           "targets": {}
         }

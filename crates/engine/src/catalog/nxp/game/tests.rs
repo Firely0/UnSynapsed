@@ -353,6 +353,7 @@ fn overlay_only_substitutes_the_owned_color_without_changing_slots_or_status() -
                 mic: None,
             })),
             slot,
+            None,
         );
         let old = rows.clone();
         game.overlay(pid, &mut session, &mut rows);

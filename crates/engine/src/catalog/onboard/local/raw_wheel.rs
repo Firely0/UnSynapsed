@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     io::{Read, Write},
     os::windows::{io::AsRawHandle, process::CommandExt},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     ptr::{null, null_mut},
     thread,
     time::{Duration, Instant},
@@ -54,7 +54,7 @@ impl Wheel {
     pub(super) fn open(pid: u16) -> Result<Self> {
         ensure!(supported(pid), "Unsupported keyboard wheel");
         let mut worker = Self(
-            Command::new(std::env::current_exe()?)
+            unsynapsed_base::launcher::child_command(std::env::current_exe()?)
                 .args(["--wheel-input", &pid.to_string()])
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::piped())
@@ -148,7 +148,10 @@ pub(crate) fn mouse_paths() -> Result<Vec<(HANDLE, String)>> {
     let mut count = 0;
     let size = size_of::<RAWINPUTDEVICELIST>() as u32;
     let rc = unsafe { GetRawInputDeviceList(null_mut(), &mut count, size) };
-    ensure!(rc == 0 && count > 0, "Cannot enumerate raw input");
+    ensure!(
+        rc == 0 && (1..=16_384).contains(&count),
+        "Cannot enumerate raw input"
+    );
     let mut devices = vec![RAWINPUTDEVICELIST::default(); count as usize];
     let n = unsafe { GetRawInputDeviceList(devices.as_mut_ptr(), &mut count, size) };
     let devices = devices.get(..n as usize).context("Input devices changed")?;

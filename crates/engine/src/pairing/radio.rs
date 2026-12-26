@@ -118,6 +118,7 @@ struct Radio {
     receiver: Link,
     pid: u16,
     checked: Instant,
+    attached: Inventory,
     shared: bool,
 }
 impl Radio {
@@ -136,11 +137,12 @@ impl Radio {
                 receiver,
                 pid,
                 checked: Instant::now(),
+                attached: slots,
                 shared: slots.devices().count() > 1,
             }),
         })
     }
-    fn verify(&mut self) -> Result<()> {
+    fn verify(&mut self) -> Result<Inventory> {
         let list = Inventory::read(&mut self.receiver)?;
         ensure!(
             list.status(self.pid) == Status::Awake,
@@ -148,7 +150,7 @@ impl Radio {
         );
         self.shared = list.devices().count() > 1;
         self.checked = Instant::now();
-        Ok(())
+        Ok(list)
     }
 
     // 00:40 sits between the pairing commands. Check the report against
@@ -259,7 +261,12 @@ impl Transport for Radio {
             || report[6..8] == [0, 0xc0] && self.pid != DONGLE && !keyboard(self.pid)
             || self.checked.elapsed() >= Duration::from_millis(250)
         {
-            self.verify()?;
+            let current = self.verify()?;
+            // Smart Dimming stores a profile setting. Compare with the
+            // session's original pair even when a GET refreshed the cache.
+            if report[6..8] == [7, 0x13] {
+                self.attached.unchanged(&current)?;
+            }
         }
         if report[6] == 0 && report[7] & 0x7f == 0x40 {
             self.check_polling(report)?;
@@ -421,6 +428,52 @@ mod tests {
         fn recv(&mut self) -> Result<[u8; 90]> {
             Ok(self.1)
         }
+    }
+
+    #[test]
+    fn smart_dimming_rechecks_the_pairing_before_forwarding_a_stored_write() -> Result<()> {
+        let alone = [2, 1, 0, 0xcd, 0, 255, 255];
+        let shared = [2, 1, 0, 0xcd, 1, 2, 0x5c];
+        for (before, after, allowed) in [
+            (alone, alone, true),
+            (shared, shared, true),
+            (shared, [2, 1, 0, 0xcd, 0, 2, 0x5c], true), // Same keyboard asleep.
+            (alone, shared, false),
+            (shared, alone, false),
+            (shared, [2, 1, 0, 0xcd, 1, 2, 0x90], false),
+            (alone, [2, 0, 0, 0xcd, 0, 255, 255], false),
+            (alone, [2, 1, 0, 0xcd, 1, 0, 0xcd], false),
+            (alone, [2, 1, 0, 0xab, 0, 255, 255], false),
+        ] {
+            let device = Rc::new(RefCell::new(Device {
+                slots: before,
+                ..Default::default()
+            }));
+            let mut mouse = Radio::attach(
+                Link {
+                    pid: DOCK,
+                    io: Box::new(Fake(device.clone(), [0; 90])),
+                },
+                0xcd,
+            )?;
+            device.borrow_mut().slots = after;
+            if before == shared && after[6] == 0x90 {
+                // A GET can refresh the radio while the editor is open.
+                // Replacing one keyboard with another still looks shared.
+                mouse.request(MOUSE, 7, 0x81, 1, &[])?;
+                assert_eq!(device.borrow().forwarded, &[(MOUSE, 7, 0x81)]);
+                device.borrow_mut().forwarded.clear();
+            }
+            let result = crate::link::commands::SMART_DIMMING.write(&mut mouse, 3, &[1, 1, 1]);
+            assert_eq!(result.is_ok(), allowed, "{before:?} → {after:?}");
+            let forwarded = &device.borrow().forwarded;
+            if allowed {
+                assert_eq!(forwarded, &[(MOUSE, 7, 0x13)]);
+            } else {
+                assert!(forwarded.is_empty(), "{before:?} → {after:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

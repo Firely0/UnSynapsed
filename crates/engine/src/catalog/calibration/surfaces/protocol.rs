@@ -67,12 +67,21 @@ impl Sensor {
     // The enable bit describes the applied configuration. It can lag a
     // successful SET and is not a readiness signal during measurement.
     fn wait_active(&self, l: &mut Link, expected: bool) -> Result<bool> {
+        self.wait_stable(l, expected, 1)
+    }
+    fn wait_stable(&self, l: &mut Link, expected: bool, samples: u8) -> Result<bool> {
+        let mut consecutive = 0;
         for attempt in 0..5 {
             if attempt != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             if self.active(l)? == expected {
-                return Ok(true);
+                consecutive += 1;
+                if consecutive >= samples {
+                    return Ok(true);
+                }
+            } else {
+                consecutive = 0;
             }
         }
         Ok(false)

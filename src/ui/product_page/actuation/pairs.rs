@@ -208,34 +208,29 @@ impl Capture {
         let mut cancel = false;
         ui.add_space(4.);
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("Key pairs")).size(14.).color(INK));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let allowed = ui.is_enabled() && !self.active() && rule.rows.len() < limit;
-                let (r, response) = ui.allocate_exact_size(vec2(108., 32.), Sense::click());
-                let color = if allowed { GREEN } else { SOFT };
-                ui.painter().rect_filled(
-                    r,
-                    5,
-                    if allowed && response.hovered() {
-                        Color32::from_gray(47)
-                    } else {
-                        Color32::from_gray(41)
-                    },
-                );
-                border(ui, r, 5, color);
-                text(
-                    ui,
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    tr("+ Add pair"),
-                    14.,
-                    color,
-                );
-                if allowed && response.clicked() {
-                    self.start(rule.rows.len(), None);
-                }
-            });
+        let title = tr("Key pairs");
+        let add = tr("+ Add pair");
+        let available = ui.available_width().max(1.);
+        let button_width = (text_width(ui, add, 14.) + 24.).max(108.).min(available);
+        let allowed = ui.is_enabled() && !self.active() && rule.rows.len() < limit;
+        let color = if allowed { GREEN } else { SOFT };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(title).size(14.).color(INK));
+            let gap = ui.available_width() - button_width;
+            if gap > 0. {
+                ui.add_space(gap);
+            }
+            let response = ui.add_enabled(
+                allowed,
+                Button::new(RichText::new(add).size(14.).color(color))
+                    .min_size(vec2(button_width, 32.))
+                    .stroke(Stroke::new(1., color))
+                    .corner_radius(5)
+                    .wrap(),
+            );
+            if response.clicked() {
+                self.start(rule.rows.len(), None);
+            }
         });
         ui.add_space(8.);
         let count = rule.rows.len();
@@ -329,18 +324,20 @@ impl Capture {
                                 Some(k)
                             };
                             let name = if active {
-                                tr("Press a key")
+                                tr("Press a key").to_owned()
                             } else {
-                                shown.and_then(|id| keys.get(&id).copied()).unwrap_or("—")
+                                input_caption(
+                                    shown.and_then(|id| keys.get(&id).copied()).unwrap_or("—"),
+                                )
                             };
-                            let label = ui.painter().layout(
-                                name.to_owned(),
-                                FontId::proportional(if active { 14. } else { 18. }),
+                            fit_label(
+                                ui,
+                                key_rect.shrink(6.),
+                                Align::Center,
+                                &name,
+                                if active { 14. } else { 18. },
                                 if active { GREEN } else { INK },
-                                (w - 12.).max(1.),
                             );
-                            ui.painter()
-                                .galley(key_rect.center() - label.size() / 2., label, INK);
                             if !self.active()
                                 && ui.is_enabled()
                                 && response
@@ -360,14 +357,26 @@ impl Capture {
                         line(ui, c + vec2(-8., 4.), c + vec2(-4., 8.), SOFT);
                         if recording {
                             ui.add_space(8.);
-                            ui.horizontal(|ui| {
-                                let width = (ui.available_width() - 76.).max(60.);
+                            ui.horizontal_wrapped(|ui| {
+                                let room = ui.available_width();
+                                let cancel_width = text_width(ui, tr("Cancel"), 14.)
+                                    + 2. * ui.spacing().button_padding.x
+                                    + ui.spacing().item_spacing.x
+                                    + 4.;
+                                let picker_width = text_width(ui, tr("Select key"), 14.)
+                                    + ui.spacing().icon_width
+                                    + ui.spacing().item_spacing.x
+                                    + 2. * ui.spacing().button_padding.x;
+                                let width = (room - cancel_width).max(picker_width).min(room);
                                 ComboBox::from_id_salt("choose-pair-key")
                                     .width(width)
                                     .selected_text(tr("Select key"))
                                     .show_ui(ui, |ui| {
                                         for (&id, &label) in keys {
-                                            if ui.selectable_label(false, label).clicked() {
+                                            if ui
+                                                .selectable_label(false, input_caption(label))
+                                                .clicked()
+                                            {
                                                 manual = Some(id);
                                                 ui.close();
                                             }
@@ -419,6 +428,53 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn localized_recording_controls_stay_inside_the_card() {
+        let language = Language::current();
+        let ctx = Context::default();
+        configure(&ctx);
+        let keys = BTreeMap::from([(31, "Key 14"), (33, "Num 2")]);
+        let mut rule = Rule {
+            enabled: true,
+            rows: vec![Row {
+                first: 31,
+                second: 33,
+                mode: 0,
+            }],
+        };
+        for &lang in Language::ALL {
+            lang.activate();
+            configure_fonts(&ctx);
+            for width in [232., 365.] {
+                let mut capture = Capture::default();
+                capture.start(1, None);
+                let mut bounds = Rect::NOTHING;
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    bounds = ui.max_rect();
+                    capture.show(ui, &mut rule, &keys, &[], 3, Some);
+                    assert!(
+                        ui.min_rect().width() <= width + 1.,
+                        "{lang:?} · {width} · {:?}",
+                        ui.min_rect()
+                    );
+                });
+                for label in [
+                    tr("+ Add pair").to_owned(),
+                    tr("Cancel").to_owned(),
+                    input_caption("Key 14"),
+                    input_caption("Num 2"),
+                ] {
+                    assert!(frame.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Text(t) if t.galley.text() == label
+                            && bounds.expand(1.).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+                    }), "{lang:?} · {width} · {label}");
+                }
+            }
+        }
+        language.activate();
+    }
+
     #[test]
     fn capture_waits_for_the_second_release_and_preserves_the_previous_pair() {
         let mut rule = Rule {

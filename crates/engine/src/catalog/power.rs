@@ -563,7 +563,7 @@ mod tests {
             if let Some(query) = query {
                 readings.push((polling(query), Value::Polling(before)));
             }
-            let mut session = Session(Some((mouse.link(pid), readings)), None, Some(1));
+            let mut session = Session::from_controls(mouse.link(pid), readings, Some(1));
             let result = session.apply(change);
             if let Some(message) = warning {
                 assert_eq!(result.unwrap_err().to_string(), message);
@@ -598,7 +598,7 @@ mod tests {
                 (change.control, change.previous),
                 (rate, Value::Polling(1000)),
             ];
-            let mut session = Session(Some((mouse.link(pid), readings)), None, None);
+            let mut session = Session::from_controls(mouse.link(pid), readings, None);
             let result = session.apply(change);
             if code == 0 {
                 assert_eq!(result.unwrap_err().to_string(), RATE_UNKNOWN);
@@ -645,7 +645,7 @@ mod tests {
             let packets = mouse.packets.clone();
             let mut link = mouse.link(pid);
             let slot = crate::catalog::onboard::baseline(&mut link).unwrap();
-            let mut session = Session(Some((link, vec![(c, change.previous)])), None, slot);
+            let mut session = Session::from_controls(link, vec![(c, change.previous)], slot);
             let result = session.apply(change);
             if blocked {
                 assert_eq!(result.unwrap_err().to_string(), RATE_UNKNOWN);

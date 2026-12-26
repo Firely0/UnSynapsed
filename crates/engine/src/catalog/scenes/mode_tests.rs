@@ -4,22 +4,23 @@ use super::*;
 use crate::{catalog::tests::fake, link::Transport};
 use std::{cell::RefCell, rc::Rc};
 
-struct State {
-    mode: Vec<u8>,
+pub(super) struct State {
+    pub(super) mode: Vec<u8>,
     // Get Edition Information carries the regional layout first,
     // followed by the product variant and then the firmware ID.
     edition: u8,
     variant: u8,
-    regions: Vec<u8>,
+    pub(super) regions: Vec<u8>,
     frames: bool,
     custom_echo: Option<Vec<u8>>,
     paired: bool,
     drop_row: Option<u8>,
     slot: u8,
-    identity: u8,
+    pub(super) identity: u8,
     reject_default_name: bool,
     lose_ack: bool,
-    writes: Vec<Vec<u8>>,
+    pub(super) fail_lighting: Option<(u8, u8)>,
+    pub(super) writes: Vec<Vec<u8>>,
 }
 struct Device {
     lights: Link,
@@ -32,6 +33,14 @@ impl Transport for Device {
     }
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         self.request = *b;
+        if b[6] == 15
+            && let Some((op, remaining)) = &mut self.state.borrow_mut().fail_lighting
+            && b[7] == *op
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            ensure!(*remaining != 0, "Simulated interrupted lighting report");
+        }
         let tx = match self.lights.pid {
             0x290 | 0x296 => 0x80,
             0xa4 => 0xff,
@@ -124,7 +133,7 @@ impl Transport for Device {
         Ok(b)
     }
 }
-fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
+pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
     let state = Rc::new(RefCell::new(State {
         mode: mode.to_vec(),
         edition: 1,
@@ -138,6 +147,7 @@ fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         identity: 7,
         reject_default_name: false,
         lose_ack: false,
+        fail_lighting: None,
         writes: Vec::new(),
     }));
     let io = Box::new(Device {
@@ -614,7 +624,7 @@ fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()>
     Ok(())
 }
 
-fn keyboard_player(
+pub(super) fn keyboard_player(
     pid: u16,
     nrows: u8,
     cols: u8,

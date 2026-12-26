@@ -1,17 +1,13 @@
 {
   "schema_version": 1,
   "version": "0.4.0",
+  "published_at": "2026-12-26",
   "contributors": [
-    "remesis",
-    "MChirodea",
-    "dudedagger42",
-    "ipsi",
-    "OOOytun",
-    "Firely0",
-    "appletechadmin89",
     "theantihero",
     "AnuragSakharkar",
-    "MDecru"
+    "MDecru",
+    "Firely0",
+    "appletechadmin89"
   ],
   "sections": [
     {
@@ -20,148 +16,48 @@
       "icon": "sparkles",
       "changes": [
         {
-          "text": "First-run setup wizard with optional profile and macro import.",
-          "type": "new-feature",
-          "targets": {}
+          "text": "In Gamer Room > Studio > Ambient, arrange your devices, choose a screen area and turn on Map colors to LEDs. Compatible devices can show different colors on individual LEDs or use an average color.",
+          "type": "new-feature"
         },
         {
-          "text": "Advanced Shortcut Control (Beta) for supported BlackWidow V4 Pro 75% USB and receiver connections on Windows.",
-          "type": "new-feature",
-          "targets": {
-            "models": [
-              "BlackWidow V4 Pro 75%"
-            ],
-            "platforms": [
-              "windows"
-            ],
-            "connections": [
-              "wired",
-              "wireless"
-            ]
-          }
+          "text": "The catalog grew from 557 to 663 connection IDs. Of the 106 additions, 65 offer controls or local assignments, 18 have input tests and 23 identify devices only. Search by model or ID to check your connection.",
+          "type": "compatibility"
         },
         {
-          "text": "Structured in-app changelogs with connected-device highlights, collapsible sections and optional post-update display.",
-          "type": "new-feature",
-          "targets": {}
-        },
-        {
-          "text": "Optional read-only local integration API, disabled by default.",
-          "type": "new-feature",
-          "targets": {}
+          "text": "If a macro works on the desktop but a game ignores it, open App Shortcuts. The last attempt shows whether UnSynapsed received the press and where playback stopped. A completed attempt cannot confirm that the game accepted the input.",
+          "type": "new-feature"
         }
       ]
     },
     {
-      "id": "input-controls",
-      "title": "Input controls",
+      "id": "macros-and-shortcuts",
+      "title": "Macros, recording and App Shortcuts",
       "icon": "keyboard",
       "changes": [
         {
-          "text": "Advanced Shortcut Control keeps the native Gaming Mode indicator and firmware Windows-key behavior; Alt+Tab and Alt+F4 pass through unless selected for blocking, which affects all keyboards. Disabled by default.",
-          "type": "new-feature",
+          "text": "Each desktop macro attempt gets a number so you can tell which result came from your latest press.",
+          "type": "improvement"
+        },
+        {
+          "text": "Shortcut setup avoids suggesting assigned function keys. Recording and playback check for conflicts before using a key.",
+          "type": "improvement"
+        },
+        {
+          "text": "Windows recording keeps the number pad separate from the number row and distinguishes left and right modifiers, including keys held during a click or scroll.",
+          "type": "bug-fix",
           "targets": {
-            "models": [
-              "BlackWidow V4 Pro 75%"
-            ],
             "platforms": [
               "windows"
             ]
           }
         },
         {
-          "text": "Protect temporary driver-mode sessions against profile changes, device replacement and conflicting shortcut owners; retain owned recovery state when restoration fails.",
-          "type": "improvement",
-          "targets": {}
+          "text": "Recording starts after the countdown. The stop key stays out of the recording, and global actions pause while the editor listens.",
+          "type": "bug-fix"
         },
         {
-          "text": "Configurable on-the-fly sensitivity with a DPI 0 live slider, profile-scoped validation and improved sensitivity restoration on supported mice.",
-          "type": "improvement",
-          "targets": {
-            "capabilities": [
-              "on-the-fly-sensitivity"
-            ]
-          }
-        },
-        {
-          "text": "Improved Gaming Mode, native and local Snap Tap, linked-game input and shortcut controls on supported devices.",
-          "type": "improvement",
-          "targets": {}
-        },
-        {
-          "text": "Add Tartarus V2 key remapping and lighting support on Windows.",
-          "type": "new-feature",
-          "targets": {
-            "models": [
-              "Tartarus V2"
-            ],
-            "platforms": [
-              "windows"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "polling-and-docks",
-      "title": "Polling and docks",
-      "icon": "polling",
-      "changes": [
-        {
-          "text": "Validate replacement Smart Polling rules before discarding the previous rule; verify the target rate during profile activation and preserve device and profile scope.",
+          "text": "Windows checks the registered function key when a held shortcut ends. macOS distinguishes fast taps from repeats and preserves modifiers.",
           "type": "bug-fix",
-          "targets": {
-            "capabilities": [
-              "smart-polling"
-            ]
-          }
-        },
-        {
-          "text": "Correct Mouse Dock V2 Pro mouse and keyboard pairing routing and dashboard connection status.",
-          "type": "bug-fix",
-          "targets": {
-            "models": [
-              "Mouse Dock V2 Pro"
-            ]
-          }
-        },
-        {
-          "text": "Handle shared Mouse Dock V2 Pro polling read fallback and prevent unsafe rate writes when the dock is shared.",
-          "type": "compatibility",
-          "targets": {
-            "models": [
-              "Mouse Dock V2 Pro"
-            ]
-          }
-        },
-        {
-          "text": "Independent stored dock lighting controls for compatible Mouse Dock V2 Pro configurations.",
-          "type": "new-feature",
-          "targets": {
-            "models": [
-              "Mouse Dock V2 Pro"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "lighting-and-power",
-      "title": "Lighting and power",
-      "icon": "lighting",
-      "changes": [
-        {
-          "text": "Experimental Smart Dimming and adaptive lighting on supported devices.",
-          "type": "new-feature",
-          "targets": {
-            "capabilities": [
-              "rgb-lighting"
-            ]
-          }
-        },
-        {
-          "text": "Windows and macOS power-event handling improves sleep, shutdown and wake coordination.",
-          "type": "improvement",
           "targets": {
             "platforms": [
               "windows",
@@ -170,69 +66,482 @@
           }
         },
         {
-          "text": "Improve lighting ownership, manual brightness priority and restoration safety during reconnects and power transitions.",
-          "type": "bug-fix",
-          "targets": {
-            "capabilities": [
-              "rgb-lighting"
-            ]
-          }
+          "text": "On Windows, macOS and X11, queued playback stays in the original window. A delayed press can stop a toggle or recording without starting a new action.",
+          "type": "bug-fix"
         },
         {
-          "text": "Add Wayland ambient lighting screen capture through ScreenCast on Linux.",
+          "text": "Changing an active assignment, losing a shortcut or overflowing the queue stops playback and clears pending requests. Release failures stay visible. An interrupted sequence stays on the unfinished command.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Local playback on Windows uses SendInput. This release requires no new input driver. Onboard playback depends on the device and the macro. Check the rules for your game before using automation.",
+          "type": "information"
+        }
+      ]
+    },
+    {
+      "id": "profiles-and-linked-games",
+      "title": "Profiles and Linked Games",
+      "icon": "gamepad",
+      "changes": [
+        {
+          "text": "On Sway, Hyprland and niri, While focused can follow the active application for onboard slots, audio and lighting.",
           "type": "new-feature",
           "targets": {
             "platforms": [
               "linux"
             ]
           }
+        },
+        {
+          "text": "Wayland separates shortcut approval from permission to play it. You can retry an unsaved assignment if the desktop rejects a key.",
+          "type": "improvement",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Manual profile activation shows missing onboard macros for review. Linked Games leaves uploads to you. Confirming an upload or resuming a delayed switch checks the original device and receiver.",
+          "type": "improvement"
+        },
+        {
+          "text": "Switching or pausing linked input profiles reports keys the app could not release. Only the active device workspace handles global desktop shortcuts.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Linked Games can take over after a lighting preview. A confirmed receiver arrival or wake restores the selected settings once.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Saving to a new onboard slot checks the approved fields and keeps existing slots intact. Clear the lighting option to leave lighting out of the save.",
+          "type": "improvement"
+        },
+        {
+          "text": "Switching Manage device lighting off and on quickly can no longer revive an earlier request.",
+          "type": "bug-fix"
         }
       ]
     },
     {
-      "id": "profiles-and-import",
-      "title": "Profiles and import",
-      "icon": "library",
+      "id": "mice-and-docks",
+      "title": "Mice, receivers and docks",
+      "icon": "polling",
       "changes": [
         {
-          "text": "Strengthen profile activation and restoration checks against stale slots, replaced devices and active input sessions.",
+          "text": "Mouse Dock V2 Pro uses the right scan and pairing requests for each radio. Scan for keyboard appears only when the receiver has a compatible keyboard radio.",
           "type": "bug-fix",
-          "targets": {}
+          "targets": {
+            "models": [
+              "Mouse Dock V2 Pro"
+            ],
+            "categories": [
+              "mouse-docks"
+            ]
+          }
         },
         {
-          "text": "Improve import cancellation and distinguish inaccessible source folders from empty libraries.",
+          "text": "Naga V3 Pro on a dock shared with a keyboard can show a confirmed standard polling rate when a high-speed read is unavailable. The app checks firmware and the live rate before accepting 2,000 Hz.",
           "type": "bug-fix",
-          "targets": {}
+          "targets": {
+            "pids": [
+              "00E8",
+              "00F1"
+            ]
+          }
         },
         {
-          "text": "Improve firmware operation identity checks and calibration cleanup.",
+          "text": "Mouse Dock V2 Pro can show Connected with another mouse paired or no mouse awake. Open the dock on its own to read and apply its lighting.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Mouse Dock V2 Pro"
+            ]
+          }
+        },
+        {
+          "text": "Receiver pages distinguish an empty slot, a sleeping device, an unreadable slot and a mouse connected another way. Changing the paired mouse ends the previous editing session, releases temporary overrides and keeps restoration warnings visible after a rescan.",
+          "type": "improvement"
+        },
+        {
+          "text": "Naga V2 Pro can report Standard for both layers. UnSynapsed verifies Standard and HyperShift separately before a change and blocks new onboard macro uploads when replies are ambiguous.",
           "type": "bug-fix",
-          "targets": {}
+          "targets": {
+            "models": [
+              "Naga V2 Pro"
+            ],
+            "pids": [
+              "00A7",
+              "00A8"
+            ]
+          }
+        },
+        {
+          "text": "Supported dual-device receivers can restore static lighting after wake when the app can identify the intended mouse.",
+          "type": "improvement"
+        },
+        {
+          "text": "Mouse Dock Chroma can resume approved battery lighting after a fresh reading from one compatible mouse.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "Mouse Dock Chroma"
+            ]
+          }
+        },
+        {
+          "text": "If an assigned tilt does not scroll, choose Mouse Function > Scroll left (local) or Scroll right (local) and review the trigger. UnSynapsed checks the button assignment before adding the shortcut.",
+          "type": "improvement"
+        },
+        {
+          "text": "Customize shows each saved DPI button assignment on the DeathAdder Elite and Mamba Tournament Edition and whether it is active. Keep UnSynapsed running for these buttons. Windows accepts zero padding on their verified reports.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "DeathAdder Elite",
+              "Mamba TE"
+            ]
+          }
         }
       ]
     },
     {
-      "id": "updates-and-interface",
-      "title": "Updates and interface",
-      "icon": "download",
+      "id": "keyboards-and-keypads",
+      "title": "Keyboards, Tartarus and older USB devices",
+      "icon": "keyboard",
       "changes": [
         {
-          "text": "Separate installed Changelog from upcoming What’s New; support versioned JSON, device targeting, contributor links and Markdown fallback.",
-          "type": "improvement",
-          "targets": {}
+          "text": "Classic USB mice, keyboards, keypads, older Blades and the Edge keyboard dock gained local assignments. Ordinary keys stay separate from model-specific Fn controls.",
+          "type": "compatibility"
         },
         {
-          "text": "Shared device controls, feature disclosures and updated translations; show Advanced Shortcut Control loading state during activation and keep shortcut diagnostics in debug builds.",
-          "type": "improvement",
-          "targets": {}
-        },
-        {
-          "text": "Improve update installation coordination with active sessions and pending edits.",
+          "text": "On Tartarus V2, the Windows filter check uses the extended keyboard interface. The keys and wheel can report different results.",
           "type": "bug-fix",
-          "targets": {}
+          "targets": {
+            "models": [
+              "Tartarus V2"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
         },
         {
-          "text": "Add macOS temperature monitoring and Cooling Pad widgets.",
+          "text": "Customize > Check Windows support lists the controls the current installation can replace and what stays active if a filter is missing. Media keys can start without the wheel. Local playback shows skipped controls and lets you retry.",
+          "type": "improvement",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Tartarus Pro warns before a switch travel test can temporarily change all 20 main keys.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Tartarus Pro"
+            ]
+          }
+        },
+        {
+          "text": "The wired Ornata Chroma, BlackWidow Essential, Cynosa V2 and BlackWidow Lite use the documented Windows control interface where applicable.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "windows"
+            ],
+            "models": [
+              "Ornata Chroma",
+              "BlackWidow Essential",
+              "Cynosa V2",
+              "BlackWidow Lite"
+            ]
+          }
+        },
+        {
+          "text": "BlackWidow Elite and DeathStalker V2 accept a verified one-byte mode reply for onboard profiles and local controls.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "BlackWidow Elite",
+              "DeathStalker V2"
+            ]
+          }
+        },
+        {
+          "text": "BlackWidow V4 Pro checks padded onboard profile lists before saving a program shortcut.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "BlackWidow V4 Pro"
+            ]
+          }
+        },
+        {
+          "text": "Seven BlackWidow Low-Profile, Turret and Joro connections gained battery readings.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "0075",
+              "023E",
+              "02C9",
+              "02CC",
+              "02DA",
+              "0A22",
+              "0A23"
+            ]
+          }
+        },
+        {
+          "text": "The read-only device check reports actuation, Rapid Trigger and Continuous Rapid Trigger on supported wired analog keyboards.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "ambient-and-lighting",
+      "title": "Ambient, Studio and lighting",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Drag a sampling box, choose a preset or enter percentages. Set Ambient to 2, 5 or 10 frames per second. Dimming the effect preserves stored brightness.",
+          "type": "improvement"
+        },
+        {
+          "text": "On Wayland, choose a screen through the desktop picker. Stopping the last effect ends sharing, including a pending request. UnSynapsed keeps temporary color samples in memory and saves no screenshots.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Studio recognizes 491 multi-row keyboard layouts across 47 models. Ornata Chroma, Ornata V2, Cynosa V2 and Huntsman V3 HE Magnetic Tenkeyless 8KHz gained per-key maps.",
+          "type": "compatibility",
+          "targets": {
+            "models": [
+              "Ornata Chroma",
+              "Ornata V2",
+              "Cynosa V2",
+              "Huntsman V3 HE Magnetic Tenkeyless 8KHz"
+            ]
+          }
+        },
+        {
+          "text": "Studio fixes Enter key selection on regional Cynosa V2 diagrams, checks the product edition and accepts supported keyboard grids in either order.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "Cynosa V2"
+            ]
+          }
+        },
+        {
+          "text": "Reclusa X Mini 65% has whole-backlight controls. Conflicting product IDs in the per-key definitions keep custom frames off.",
+          "type": "compatibility",
+          "targets": {
+            "models": [
+              "Reclusa X Mini 65%"
+            ]
+          }
+        },
+        {
+          "text": "Chroma PC Case Lighting Kit can address both 16-LED strips. NZXT S340 Elite is identification only.",
+          "type": "compatibility",
+          "targets": {
+            "models": [
+              "Chroma PC Case Lighting Kit",
+              "NZXT S340 Elite"
+            ]
+          }
+        },
+        {
+          "text": "Mamba Tournament Edition, Firefly Hard, Naga Hex V2 and Naga Chroma gained manual whole-device presets. Review each change because the firmware cannot confirm the selected effect.",
+          "type": "compatibility",
+          "targets": {
+            "models": [
+              "Mamba TE",
+              "Firefly Hard Edition",
+              "Naga Hex V2",
+              "Naga Chroma"
+            ]
+          }
+        },
+        {
+          "text": "DeathAdder Elite checks the wheel and logo before offering separate live effects. These changes stay out of onboard profiles.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "DeathAdder Elite"
+            ]
+          }
+        },
+        {
+          "text": "In PC mode, Kitsune brightness changes require a matching 32-LED strip and a fresh reading.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "1013"
+            ]
+          }
+        },
+        {
+          "text": "Windows Dynamic Lighting checks the physical connection before handing off control. Handoff now covers Kitsune and additional Kraken USB connections.",
+          "type": "compatibility",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "audio",
+      "title": "Headsets, microphones and speakers",
+      "icon": "headphones",
+      "changes": [
+        {
+          "text": "The catalog adds 31 USB audio IDs and separates audio controls from display interfaces. Seiren Emote has distinct display and microphone entries. Repeated listings of one headset interface no longer appear as separate control paths.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "0524",
+              "0F1B"
+            ]
+          }
+        },
+        {
+          "text": "Linux checks microphone mute and volume against the selected capture mixer and leaves playback alone.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Barracuda and Barracuda Pro gained receiver controls.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "053A",
+              "053C"
+            ],
+            "connections": [
+              "receiver"
+            ]
+          }
+        },
+        {
+          "text": "More headset connections report battery status, including Nari Ultimate and BlackShark V2 Pro.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "051A",
+              "0528",
+              "0555"
+            ]
+          }
+        },
+        {
+          "text": "Hammerhead V3 HyperSpeed and Hammerhead V3 X HyperSpeed show left and right battery levels separately. A failed read stays visible even if the header still has a recent percentage.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "0A61",
+              "0A64",
+              "0A68",
+              "0A6C",
+              "0A81"
+            ]
+          }
+        },
+        {
+          "text": "Kraken V4 Pro can play headset colors through its OLED hub. The hub’s CPU and memory display setup is easier to find.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "0568"
+            ]
+          }
+        },
+        {
+          "text": "The original Kraken Kitty Edition addresses its Chroma controller separately from its audio interface.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0521",
+              "0F19"
+            ]
+          }
+        },
+        {
+          "text": "Leviathan V2 Pro matches the soundbar’s reply sequence for audio and lighting commands.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0548"
+            ]
+          }
+        },
+        {
+          "text": "Nommo V2 Pro requests both full EQ replies and waits for the final result. Use the linked Wireless Control Pod to switch inputs. The speakers echoed the USB input query without confirming the active source.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "055A"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cooling",
+      "title": "Cooling Pad and temperature readings",
+      "icon": "monitor",
+      "changes": [
+        {
+          "text": "After a valid read, select a Laptop Cooling Pad preset or Fan off to apply it immediately. An unknown mode still requires review on the first change.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Laptop Cooling Pad"
+            ]
+          }
+        },
+        {
+          "text": "Drag Fixed RPM and release to apply, step by 50 RPM with − or +, or choose Reset speed. Switch between RPM and percent without changing the setting.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Laptop Cooling Pad"
+            ]
+          }
+        },
+        {
+          "text": "The gauge shows requested speed. A stored Off preset alone cannot confirm that the fan has stopped. The pad does not report actual fan RPM. Smart Fan Curve requires review and a verified setting it can restore.",
+          "type": "information",
+          "targets": {
+            "models": [
+              "Laptop Cooling Pad"
+            ]
+          }
+        },
+        {
+          "text": "The chart shows up to two minutes of available CPU and GPU temperatures. Switching between °C and °F updates the curve and the current reading.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Laptop Cooling Pad"
+            ]
+          }
+        },
+        {
+          "text": "On Apple Silicon, opt into CPU and GPU temperatures in the menu bar under Settings > UnSynapsed > Notifications.",
           "type": "new-feature",
           "targets": {
             "platforms": [
@@ -243,19 +552,172 @@
       ]
     },
     {
-      "id": "verification",
-      "title": "Development and verification",
+      "id": "catalog-and-controllers",
+      "title": "Catalog, displays and controllers",
+      "icon": "gamepad",
+      "changes": [
+        {
+          "text": "Search the app or online catalog for older device names, component IDs and individual monitor inputs. Listings distinguish local assignments, input tests and identification.",
+          "type": "improvement"
+        },
+        {
+          "text": "Both Raptor 27 generations match HDMI, DisplayPort and USB-C inputs to the panel. Stand lighting still needs the matching USB connection.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Raptor 27",
+              "Raptor 27 (165Hz)"
+            ]
+          }
+        },
+        {
+          "text": "Classic Raiju, Wolverine, Panthera, Serval and arcade controllers gained identification. When the operating system reports one supported match, you can test buttons and axes without changing assignments.",
+          "type": "compatibility"
+        },
+        {
+          "text": "Wolverine V2 Pro lists wired and receiver PC modes separately. These two new entries identify the connection only.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "1010",
+              "1011"
+            ]
+          }
+        },
+        {
+          "text": "The catalog includes older portable gaming devices, OSVR hardware, Lenovo Razer Edition systems and USB components. Check each ID for the available functions.",
+          "type": "compatibility"
+        },
+        {
+          "text": "On Linux, DeathAdder Elite and Mamba Tournament Edition explain when OpenRazer converts their DPI button reports. If access to the original reports is denied, Settings > General > Linux device permissions offers a separate optional rule and explains what it shares with other apps.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "DeathAdder Elite",
+              "Mamba TE"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "firmware",
+      "title": "Firmware and device discovery",
       "icon": "code",
       "changes": [
         {
-          "text": "Add regression coverage for input-mode ownership, device identity and runtime delivery.",
-          "type": "improvement",
-          "targets": {}
+          "text": "On Windows and Linux, Settings > UnSynapsed > Device firmware can read installed versions on 339 direct connections across 283 models.",
+          "type": "compatibility",
+          "targets": {
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
         },
         {
-          "text": "Hardware behavior varies by model, connection, firmware and operating system. New shortcut control and dock paths require device-specific verification.",
+          "text": "A shared receiver’s firmware stays separate from the connected device. Reconnecting clears the previous result.",
+          "type": "improvement"
+        },
+        {
+          "text": "On supported Windows and Linux systems, camera firmware checks can run without starting a video stream.",
+          "type": "improvement",
+          "targets": {
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Stream Controller and Stream Controller X display three-part versions without comparing them with incompatible four-part numbers.",
+          "type": "bug-fix",
+          "targets": {
+            "models": [
+              "Stream Controller",
+              "Stream Controller X"
+            ]
+          }
+        },
+        {
+          "text": "Firmware links check the model against verified Razer Support pages. Ambiguous listings leave the version comparison open. Use Razer’s own updater for firmware installation.",
+          "type": "information"
+        },
+        {
+          "text": "Contributors can compare local copies of Razer’s manifests with the app’s device, firmware and lighting data offline.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "platforms-and-installation",
+      "title": "Windows, macOS and installation",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "On Windows, if other windows stutter when UnSynapsed takes focus on a variable refresh rate display, try Settings > UnSynapsed > Display > Use Windows desktop composition. Restart for DirectX 12. OpenGL remains the default and fallback.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "On macOS, UnSynapsed checks separately for permission to monitor and send input, then shows which permission the current action needs.",
+          "type": "improvement",
+          "targets": {
+            "platforms": [
+              "macos"
+            ]
+          }
+        },
+        {
+          "text": "To update from 0.1.0, 0.2.0 or 0.3.0, open Settings > UnSynapsed > Updates > Check for updates. Exit UnSynapsed before replacing files yourself. Profiles and macros live outside the app folder.",
+          "type": "information"
+        },
+        {
+          "text": "The Linux archive includes updated device and pairing rules. Updating the app leaves installed rules alone. If an added device reports a permission error, open Settings > General > Linux device permissions.",
           "type": "information",
-          "targets": {}
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "For a fresh install, verify the download and extract the archive into a writable folder. Keep the original app filename for in-app updates. Each archive and standalone executable has a project Ed25519 signature. Windows and macOS may still show a publisher warning.",
+          "type": "information"
+        },
+        {
+          "text": "| Platform | Portable archive |\n| --- | --- |\n| Windows x64 | `UnSynapsed-Windows-x64.zip` |\n| Linux x64 | `UnSynapsed-Linux-x64.tar.gz` |\n| macOS Apple Silicon | `UnSynapsed-macOS-arm64.tar.gz` |\n| macOS Intel | `UnSynapsed-macOS-x64.tar.gz` |",
+          "type": "information"
+        }
+      ]
+    },
+    {
+      "id": "testing-and-credits",
+      "title": "Testing and credits",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "The contributor guide explains how to keep interface text consistent across all 15 languages.",
+          "type": "improvement"
+        },
+        {
+          "text": "The 0.4.0 release passed 7,472 CI tests across Windows, Linux and macOS. Some changes used recorded replies or simulated devices. Support depends on the device, firmware, connection and operating system.",
+          "type": "information"
+        },
+        {
+          "text": "Thanks to theantihero for Cooling Pad controls and Mac temperatures, AnuragSakharkar for Wayland screen sharing, MDecru for Tartarus V2 work, Firely0 for Mouse Dock V2 Pro fixes and appletechadmin89 for Nommo and dock captures.",
+          "type": "information"
+        },
+        {
+          "text": "Thanks to u/EvilEternalDarkness for pointing the project toward Razer’s device manifests, and to everyone who tried builds, tested devices and reported results.",
+          "type": "information"
         }
       ]
     }

@@ -85,7 +85,7 @@ impl Node {
             "{{ media.class=Audio/{class} node.name={name} node.description=\"{label}\" \
              node.virtual=true node.always-process=true priority.session=0 }}"
         );
-        let mut cmd = Command::new(TOOL);
+        let mut cmd = unsynapsed_base::launcher::child_command(TOOL);
         // Older pw-cat treats "-" as raw PCM. Newer versions expect a file
         // header on stdin before publishing the mic and write one on stdout.
         // We only open the selected headset after the node is published.
@@ -124,7 +124,7 @@ impl Node {
         let directory = Path::new(&pipe)
             .parent()
             .context("Missing PipeWire socket directory")?;
-        let help = backend::run_mixer(Command::new(TOOL).arg("--help"))
+        let help = backend::run_mixer(unsynapsed_base::launcher::child_command(TOOL).arg("--help"))
             .context("Could not start pw-cat. Check the PipeWire command-line tools.")?;
         let mut cmd = Self::command(mic, name, directory, &help);
         let parent = std::process::id() as libc::pid_t;

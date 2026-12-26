@@ -20,6 +20,9 @@ struct State {
     report: u8,
     mapping: u8,
     keyboard_slot: u8,
+    profile_marker: u8,
+    game_led: u8,
+    revoke_on_led: Option<Arc<AtomicBool>>,
     keyboard_usage: u8,
     changes: Vec<(u8, u8)>,
     fail: u8,
@@ -56,8 +59,20 @@ impl Transport for Keyboard {
         if command[6] == 5 {
             match command[7] {
                 0x84 => self.reply[8] = state.keyboard_slot,
-                0x88 => {}
+                0x88 => {
+                    if command[9..11] == [0, 0] {
+                        self.reply[13] = state.profile_marker;
+                    }
+                }
                 _ => panic!("Profile write in temporary session"),
+            }
+        } else if command[6] == 3 {
+            assert!(matches!(self.pid, 0x02b3 | 0x02b4));
+            assert_eq!(command[1], 0x1f);
+            assert_eq!(&command[5..10], &[3, 3, 0x80, 0, 8]);
+            self.reply[10] = state.game_led;
+            if let Some(live) = &state.revoke_on_led {
+                live.store(false, Ordering::Release);
             }
         } else if command[6] == 2 {
             let op = command[7];
@@ -108,7 +123,6 @@ impl Transport for Keyboard {
             match command[7] {
                 0x84 => {
                     ensure!(state.fail != 0x84, "Missing mode reply");
-                    self.reply[5] = if state.short { 1 } else { 2 };
                     if std::mem::take(&mut state.lose_next_mode_read) {
                         bail!("Transient missing mode reply");
                     }
@@ -118,6 +132,7 @@ impl Transport for Keyboard {
                     } else {
                         self.reply[8] = state.mode;
                     }
+                    self.reply[5] = if state.short { 1 } else { 2 };
                     self.reply[9] = state.mode_param;
                 }
                 4 => {
@@ -676,11 +691,247 @@ fn hybrid_wired_and_receiver_mode_is_owned_and_restored() -> Result<()> {
 }
 
 #[test]
-fn uncertain_restoration_is_distinct_from_clean_rejection() {
-    let rejected = ModeFailure::from_error(anyhow::anyhow!("Input setup request expired"));
-    assert!(!restoration_uncertain(&rejected.into_error()));
-    let failed = ModeFailure::from_error(ModeUncertain("restore failed".into()).into());
-    assert!(restoration_uncertain(&failed.into_error()));
+fn hybrid_start_requires_the_same_profile_and_a_fresh_live_indicator() -> Result<()> {
+    for pid in [0x02b3, 0x02b4] {
+        let expected = Unit::new(pid, b"keyboard", 1);
+        for scenario in [
+            "on", "off", "invalid", "slot", "identity", "removed", "cancel", "expired",
+        ] {
+            let (mut device, state) = link(pid, 0);
+            let live = Arc::new(AtomicBool::new(true));
+            let approval = HybridStart {
+                unit: expected,
+                power_generation: 0,
+                identity: crate::model::Slot {
+                    id: 1,
+                    label: "Default".into(),
+                    identity: Some([0; 16]),
+                },
+                live: live.clone(),
+            };
+            {
+                let mut state = state.borrow_mut();
+                state.game_led = match scenario {
+                    "off" => 0,
+                    "invalid" => 2,
+                    _ => 1,
+                };
+                state.keyboard_slot = if scenario == "slot" { 2 } else { 1 };
+                state.profile_marker = u8::from(scenario == "identity");
+                if scenario == "cancel" {
+                    state.revoke_on_led = Some(live.clone());
+                }
+            }
+            let deadline = if scenario == "expired" {
+                Instant::now()
+            } else {
+                deadline()
+            };
+            let mut checks = 0;
+            let result = approval.preflight(&mut device, deadline, || {
+                checks += 1;
+                ensure!(
+                    scenario != "removed" || checks == 1,
+                    "Input connection changed"
+                );
+                Ok(())
+            });
+            assert_eq!(
+                result.is_ok(),
+                scenario == "on",
+                "{pid:#x} {scenario}: {result:?}"
+            );
+            assert_eq!(
+                live.load(Ordering::Acquire),
+                !matches!(scenario, "cancel" | "off")
+            );
+            assert!(state.borrow().writes.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hybrid_keeps_short_and_long_mode_replies_bound_to_the_original_shape() -> Result<()> {
+    for pid in [0x02b3, 0x02b4] {
+        for short in [false, true] {
+            let (device, state) = link(pid, 0);
+            state.borrow_mut().keyboard_slot = 1;
+            state.borrow_mut().short = short;
+            let mut session = Temporary::enter(device, Mode::Hybrid { slot: Some(1) }, deadline())?;
+            session.verify()?;
+            state.borrow_mut().short = !short;
+            assert!(session.verify().is_err());
+            state.borrow_mut().short = short;
+            assert!(session.finish_reported().is_err());
+            drop(session);
+            assert_eq!(state.borrow().writes, [3]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hybrid_power_change_revokes_live_and_queued_permissions_without_taking_the_lease() -> Result<()>
+{
+    for pid in [0x02b3, 0x02b4] {
+        for event in [(true, 4), (false, 5)] {
+            let unit = Unit::new(pid, b"keyboard", 1);
+            let (device, state) = link(pid, 0);
+            state.borrow_mut().keyboard_slot = 1;
+            let mut lease = Temporary::enter(device, Mode::Hybrid { slot: Some(1) }, deadline())?;
+            let Temporary::Device(driver) = &mut lease else {
+                unreachable!()
+            };
+            // This fixture never enumerates a real device, including on panic.
+            driver.cleanup_reported = true;
+            let live = Arc::new(AtomicBool::new(true));
+            let approval = || HybridStart {
+                unit,
+                identity: crate::model::Slot::named(1, "Default"),
+                live: live.clone(),
+                power_generation: 3,
+            };
+            driver.hybrid = Some(approval());
+            let health = Arc::new(Mutex::new(Ok(Instant::now())));
+            let mut modes = Modes::default();
+            modes.0.insert(pid, (lease, health.clone()));
+            modes.1.insert(unit);
+            modes.set_hybrid_power_blocked(false, 3);
+            assert!(modes.2.permits(&approval()));
+            check_health(&health)?;
+            assert!(live.load(Ordering::Acquire));
+            modes.set_hybrid_power_blocked(event.0, event.1);
+            assert!(!live.load(Ordering::Acquire));
+            assert!(check_health(&health).is_err());
+            assert!(!modes.2.permits(&approval()));
+            modes.set_hybrid_power_blocked(false, 5);
+            assert!(!modes.2.permits(&approval()));
+            assert!(modes.2.permits(&HybridStart {
+                power_generation: 5,
+                ..approval()
+            }));
+            assert!(modes.hybrid_protected(unit));
+            assert_eq!(state.borrow().writes, [3]);
+            // Simulate the original transport after the owner closes its hook.
+            let Temporary::Device(driver) = &mut modes.0.get_mut(&pid).unwrap().0 else {
+                unreachable!()
+            };
+            driver.hybrid = None;
+            let (reply, rx) = sync_channel(1);
+            modes.process(
+                Command::Change(Change {
+                    pid,
+                    start: None,
+                    owner: health,
+                    unit: Some(unit),
+                    stop_receipt: None,
+                    deadline: deadline(),
+                    reply,
+                }),
+                false,
+            );
+            assert!(rx.try_recv()?.is_ok());
+            assert!(!modes.hybrid_protected(unit));
+            assert_eq!(state.borrow().writes, [3, 0]);
+
+            let (reply, rx) = sync_channel(1);
+            let owner = Arc::new(Mutex::new(Ok(Instant::now())));
+            let before_sleep = HybridStart {
+                live: Arc::new(AtomicBool::new(true)),
+                ..approval()
+            };
+            modes.process(
+                Command::Change(Change {
+                    pid,
+                    start: Some((
+                        Mode::Hybrid { slot: Some(1) },
+                        owner.clone(),
+                        Some(before_sleep),
+                    )),
+                    owner,
+                    unit: Some(unit),
+                    stop_receipt: None,
+                    deadline: deadline(),
+                    reply,
+                }),
+                false,
+            );
+            let error = rx.try_recv()?.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Advanced Shortcut Control input not authorized"
+            );
+            assert!(!restoration_uncertain(&error));
+            assert!(!modes.hybrid_protected(unit));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_hybrid_stop_cannot_authorize_the_next_profile_change() -> Result<()> {
+    let unit = Unit::new(0x02b3, b"keyboard", 1);
+    let mut modes = Modes::default();
+    modes.1.insert(unit);
+    let (reply, rx) = sync_channel(1);
+    modes.process(
+        Command::Change(Change {
+            pid: unit.pid,
+            start: None,
+            owner: Arc::new(Mutex::new(Ok(Instant::now()))),
+            unit: Some(unit),
+            stop_receipt: None,
+            deadline: deadline(),
+            reply,
+        }),
+        false,
+    );
+    assert!(restoration_uncertain(&rx.try_recv()?.unwrap_err()));
+    assert!(modes.hybrid_protected(unit));
+    Ok(())
+}
+
+#[test]
+fn mode_reply_preserves_typed_interruptions_and_restoration_state() {
+    use std::io::{Error, ErrorKind};
+    // The listener distinguishes typed interruptions from driver failures
+    // with identical text. Cross the real zero-capacity reply channel.
+    let receive = |error: anyhow::Error| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = Host::new(move |cmd| tx.send(cmd).is_ok());
+        let worker = std::thread::spawn(move || {
+            let Command::Change(change) = rx.recv().unwrap() else {
+                panic!("mode change")
+            };
+            change.reply.send(Err(error)).unwrap();
+        });
+        #[cfg(windows)]
+        let mode = Mode::Keypad(Unit::new(0x022b, b"keypad", 1));
+        #[cfg(not(windows))]
+        let mode = Mode::Buttons {
+            special: true,
+            media_wheel: false,
+        };
+        let error = host.enter(0x022b, mode).err().expect("rejected");
+        worker.join().unwrap();
+        error
+    };
+    let typed = anyhow::Error::new(Error::new(ErrorKind::Interrupted, "desktop changed"))
+        .context("temporarily unavailable");
+    let text = format!("{typed:#}");
+    let error = receive(typed);
+    assert_eq!(format!("{error:#}"), text);
+    assert_eq!(
+        error.downcast_ref::<Error>().unwrap().kind(),
+        ErrorKind::Interrupted
+    );
+    assert!(!restoration_uncertain(&error));
+    let rejected = receive(anyhow::Error::msg(text));
+    assert!(!rejected.is::<Error>());
+    assert!(!restoration_uncertain(&rejected));
+    let failed = receive(uncertain_restoration("restore failed".into()));
+    assert!(restoration_uncertain(&failed));
 }
 
 #[test]
@@ -715,6 +966,36 @@ fn hybrid_native_recovery_only_reads_both_validated_routes() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn hybrid_worker_rejects_blank_identity_in_a_replaceable_bank() {
+    for pid in [0x02b3, 0x02b4] {
+        let unit = Unit::new(pid, b"keyboard", 1);
+        for (id, identity, allowed) in [
+            (1, None, true),
+            (2, None, false),
+            (2, Some([0; 16]), false),
+            (2, Some([0xff; 16]), false),
+            (2, Some([7; 16]), true),
+        ] {
+            let approved = HybridStart {
+                unit,
+                identity: crate::model::Slot {
+                    id,
+                    label: "Player".into(),
+                    identity,
+                },
+                live: Arc::new(AtomicBool::new(true)),
+                power_generation: 4,
+            };
+            assert_eq!(
+                approved.authorized().is_ok(),
+                allowed,
+                "{pid:04X} slot {id}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -807,7 +1088,7 @@ fn failed_stop_receipt_cannot_be_replayed_as_success() -> Result<()> {
     );
     let result = rx.try_recv()?;
     assert!(result.is_err());
-    assert!(result.unwrap_err().uncertain);
+    assert!(restoration_uncertain(&result.unwrap_err()));
     Ok(())
 }
 

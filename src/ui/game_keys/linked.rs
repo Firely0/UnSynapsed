@@ -289,7 +289,7 @@ impl App {
             && p.family == "Keypad"
             && crate::catalog::onboard::keypad::supported(pid)
             && self.linked_permitted()
-            && !self.linked_inputs_paused()
+            && !self.local_links_paused()
             && !self.hardware.radios.contains_key(&pid)
             && let Some(set) = self.library.products.get(&p.model)
             && let Ok((connection, config)) = self.input_plan(
@@ -394,7 +394,17 @@ impl App {
                 .linked_plan(g)
                 .is_ok_and(|(pid, c)| pid == s.pid && s.config == c)
     }
-    fn retain_input_links(&mut self, keep: impl Fn(&Self, &Session) -> bool) {
+    pub(in crate::ui) fn review_changed_links(&mut self) {
+        #[cfg(windows)]
+        self.review_hybrid_approval();
+        self.game_keys.retry_link = None;
+        self.game_keys.failed_link = None;
+        if self.game_keys.linked.is_empty() {
+            return;
+        }
+        self.retain_linked_inputs(|app, s| app.armed_key_link(s, true));
+    }
+    fn retain_linked_inputs(&mut self, keep: impl Fn(&Self, &Session) -> bool) {
         let mut sessions = std::mem::take(&mut self.game_keys.linked);
         sessions.retain_mut(|s| {
             if keep(self, s) {
@@ -407,21 +417,26 @@ impl App {
         });
         self.game_keys.linked = sessions;
     }
-    pub(in crate::ui) fn review_changed_links(&mut self) {
-        self.game_keys.retry_link = None;
-        self.game_keys.failed_link = None;
-        self.retain_input_links(|app, s| app.armed_key_link(s, true));
-    }
     pub(super) fn linked_permitted(&self) -> bool {
-        self.game_keys.release_error.is_none()
-            && self.game_keys.armed.is_none()
+        self.game_keys.armed.is_none()
             && self.game_keys.tester.is_none()
             && self.recorder.is_none()
             && self.editor.game_take.is_none()
             && self.load_error.is_none()
             && self.welcome.is_none()
             && !self.closing
+            && !self.exit_after_io
+            && !self.hardware.inventory_failed()
             && !self.stopped
+    }
+    /// End every foreground listener before the window can exit or start
+    /// an installer. A second check must not turn a failed release into
+    /// success merely because the owner's handle was already consumed.
+    pub(in crate::ui) fn stop_foreground_inputs_for_exit(&mut self) -> bool {
+        self.stop_local_keys();
+        self.end_pad_test();
+        self.retain_linked_inputs(|_, _| false);
+        self.game_keys.release_error.is_none()
     }
     // Start on the first matching focus, including a program that was already
     // open at startup. Do not install hooks or probe background executables.
@@ -497,6 +512,14 @@ impl App {
         }
     }
     pub(in crate::ui) fn disconnect_linked_inputs(&mut self, pid: u16) {
+        if self
+            .game_keys
+            .blocks
+            .as_ref()
+            .is_some_and(|session| session.pid == pid)
+        {
+            self.stop_keyboard_blocks();
+        }
         // The next inventory may already contain a replacement with the same
         // PID. End the old session before checking any remembered link again.
         let belongs = |s: &Session| s.pid == pid || s.config.includes(pid);
@@ -506,7 +529,7 @@ impl App {
         if self.game_keys.tester.as_ref().is_some_and(|t| t.pid == pid) {
             self.end_pad_test();
         }
-        self.retain_input_links(|_, s| !belongs(s));
+        self.retain_linked_inputs(|_, s| !belongs(s));
     }
     fn release_linked_focus(&mut self) {
         if let Err(e) = Session::select_link(&mut self.game_keys.linked, None) {
@@ -558,13 +581,9 @@ impl App {
         }
         self.game_keys.check = Some(Instant::now());
         let mut sessions = std::mem::take(&mut self.game_keys.linked);
-        let selected = if enabled {
-            self.select_owned_link(&mut sessions)
-        } else {
-            Session::select_link(&mut sessions, None)
-        };
+        let selection = self.select_owned_link(&mut sessions);
         self.game_keys.linked = sessions;
-        let mut active = match selected {
+        let mut active = match selection {
             Ok(active) => active,
             Err(e) => {
                 self.key_release_failed(format!("Local key playback stopped. {e:#}"));
@@ -654,7 +673,7 @@ impl App {
         {
             return;
         }
-        self.retain_input_links(|_, s| s.game != id);
+        self.retain_linked_inputs(|_, s| s.game != id);
         self.game_keys.retry_link = None;
         self.game_keys.failed_link = None;
     }
@@ -912,6 +931,33 @@ mod tests {
     }
 
     #[test]
+    fn exit_closes_all_manual_and_linked_sessions_and_keeps_failed_releases_visible() -> Result<()>
+    {
+        for failed in [false, true] {
+            let mut app = App::workspace(&Context::default());
+            let session = idle_keyboard_session(&app)?;
+            let pid = session.pid;
+            app.game_keys.armed = Some(session);
+            for _ in 0..2 {
+                let session = idle_keyboard_session(&app)?;
+                app.game_keys.linked.push(session);
+            }
+            if failed {
+                app.key_release_failed("Failed release".into());
+            }
+            app.exit_after_io = true;
+            for _ in 0..2 {
+                assert_eq!(app.stop_foreground_inputs_for_exit(), !failed);
+                assert!(app.game_keys.armed.is_none() && app.game_keys.linked.is_empty());
+                assert!(!app.foreground_inputs(pid));
+                assert!(!app.linked_permitted());
+                assert_eq!(app.local_links_paused(), failed);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_key_release_stays_visible_and_blocks_automatic_links_until_resume() -> Result<()> {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -993,10 +1039,12 @@ mod tests {
         use crate::game_keys::{self, Pairs};
         use crate::product::{Preference, preference_key};
         let mut app = App::workspace(&Context::default());
-        // The classic BlackWidow now has a desktop keymap. Use the
-        // Switchblade keyboard, whose dynamic keys have no ordinary keymap.
-        let p = &PRODUCTS[&0x0114];
-        assert!(!assignments::linkable(p, false));
+        // Several legacy keyboards, including 010D, now have a layout.
+        // Exercise a route that still needs an enabled pair for discovery.
+        let p = PRODUCTS
+            .values()
+            .find(|p| game_keys::section(p).is_some() && !assignments::linkable(p, false))
+            .expect("software pair route without a programmable layout");
         app.hardware.connected = vec![p.pid];
         let name = "Player";
         let model = p.model;
@@ -1072,15 +1120,12 @@ mod tests {
         game.local_approval = Some(approval);
         app.games.focus = Some(path);
         app.set_desktop_access(DesktopAccess::Hidden)?;
-        if let Some(session) = app.restore_focused_link() {
-            app.game_keys.linked.push(session);
-        }
+        assert!(app.restore_focused_link().is_none());
         assert!(app.game_keys.linked.is_empty());
         assert!(!app.linked_claims(id, &game, pid));
         app.set_desktop_access(DesktopAccess::Retained(Default::default()))?;
-        if let Some(session) = app.restore_focused_link() {
-            app.game_keys.linked.push(session);
-        }
+        let session = app.restore_focused_link().expect("approved desktop link");
+        app.game_keys.linked.push(session);
         assert_eq!(app.game_keys.linked.len(), 1);
         assert!(app.linked_claims(id, &game, pid));
         let selected = |app: &mut App| {
@@ -1108,9 +1153,7 @@ mod tests {
         bank.insert("Button5".into(), assignment);
         app.review_changed_links();
         app.game_keys.select_workspace();
-        if let Some(session) = app.restore_focused_link() {
-            app.game_keys.linked.push(session);
-        }
+        assert!(app.restore_focused_link().is_none());
         assert!(app.game_keys.linked.is_empty());
         assert_eq!(app.game_links()[id].local_approval, Some(approval));
         Ok(())

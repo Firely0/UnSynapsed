@@ -94,6 +94,18 @@ def snap_tap(names, access, backend=UNREPORTED):
     return names, access
 
 
+def dimming_label(connection):
+    """Qualify experimental controls without guessing from product names or PIDs."""
+    setting = connection.get("experimental_smart_dimming")
+    if setting is None:
+        return "Smart Dimming"
+    if setting["route"] == "usb-configuration":
+        return "Smart Dimming (experimental USB setup, no visible dimming observed over USB)"
+    if setting["route"] == "dock":
+        return f"Smart Dimming (experimental, {setting['name']} {setting['receiver']} only)"
+    raise ValueError("Unknown experimental Smart Dimming route")
+
+
 def route(c, model, notes):
     kind = transport(c)
     pid = c["pid"]
@@ -164,7 +176,8 @@ def route(c, model, notes):
     names, access = snap_tap(names, access, c.get("snap_tap", UNREPORTED))
     if not names and ready:
         raise ValueError(f"Missing control descriptions on {pid}")
-    functions = [name + (" (read only)" if name in c["read_only"] else "")
+    functions = [(dimming_label(c) if name == "Smart Dimming" else name)
+                 + (" (read only)" if name in c["read_only"] else "")
                  for name in dict.fromkeys(names)]
     result = dict(pid=pid, kind=kind, access=access, features=functions)
     if c.get("component_ids"):
@@ -238,6 +251,10 @@ def load(source, platform, records, art, notes):
     # releases describe those records only in the CLI listing.
     lines = (source / f"{platform}.txt").read_text(encoding="utf8").splitlines()
     extras = [r for r in records if r[2] in ("Other", "Shared")]
+    additional = {c["pid"]: c for c in doc.get("additional_connections", [])}
+    if "additional_connections" in doc and (len(additional) != len(doc["additional_connections"])
+            or set(additional) != {row[0] for row in extras}):
+        raise ValueError(f"Additional connection mismatch for {platform}")
     legacy_pairs = doc.get("legacy_software_snap_tap", [])
     legacy_ids = {pid for pid, _, flavor, family, *_ in extras
                   if flavor == "Other" and family in ("Keyboard", "Keypad", "Laptop")}
@@ -246,10 +263,6 @@ def load(source, platform, records, art, notes):
             or len(set(legacy_pairs)) != len(legacy_pairs)):
         raise ValueError(f"Invalid legacy Snap Tap inventory for {platform}")
     legacy_pairs = set(legacy_pairs)
-    additional = {c["pid"]: c for c in doc.get("additional_connections", [])}
-    if "additional_connections" in doc and (len(additional) != len(doc["additional_connections"])
-            or set(additional) != {row[0] for row in extras}):
-        raise ValueError(f"Additional connection mismatch for {platform}")
     for pid, model_id, flavor, family, *_, name in extras:
         # --catalog prints the connection address first and the model ID
         # second. Multiple USB modes can have the same model and name.
@@ -264,8 +277,7 @@ def load(source, platform, records, art, notes):
         shared = flavor == "Shared"
         path = extra_route(pid, shared, desc, record)
         if pid in legacy_pairs:
-            path["features"], path["access"] = snap_tap(
-                path["features"], path["access"], "software")
+            path["features"], path["access"] = snap_tap(path["features"], path["access"], "software")
         models.append(dict(id=pid, name=name, family=family, art=pid in art,
                            extra="Shared ID" if shared else "Legacy", paths=[path]))
     pids = [p["pid"] for m in models for p in m["paths"]]

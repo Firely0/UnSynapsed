@@ -1,5 +1,4 @@
-//! Platform-neutral power notification vocabulary for future desktop listeners.
-//! Listeners are opt-in and never access devices or profiles.
+//! Desktop power notifications. Platform listeners never access devices or profiles.
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -36,6 +35,76 @@ impl Capabilities {
             Transition::Sleep => self.sleep,
             Transition::Shutdown => self.shutdown,
         }
+    }
+}
+
+/// Keep liveness separate from the OS thread handle. A window or run loop
+/// can disappear before the thread exits. Publish that loss before waking
+/// any worker, even if no further power event arrives.
+#[cfg(any(windows, target_os = "macos", test))]
+mod notifications {
+    use super::Event;
+    use crate::wake::Wake;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    pub(super) struct Source {
+        sender: mpsc::Sender<Event>,
+        live: Arc<AtomicBool>,
+        wake: Wake,
+    }
+    pub(super) struct Events {
+        receiver: mpsc::Receiver<Event>,
+        live: Arc<AtomicBool>,
+    }
+    pub(super) fn channel(wake: Wake) -> (Source, Events) {
+        let (sender, receiver) = mpsc::channel();
+        let live = Arc::new(AtomicBool::new(true));
+        (
+            Source {
+                sender,
+                live: live.clone(),
+                wake,
+            },
+            Events { receiver, live },
+        )
+    }
+    impl Source {
+        pub(super) fn send(&self, event: Event) {
+            if self.sender.send(event).is_ok() {
+                self.wake.now();
+            }
+        }
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.live.store(false, Ordering::Release);
+            self.wake.now();
+        }
+    }
+    impl Events {
+        pub(super) fn live(&self) -> bool {
+            self.live.load(Ordering::Acquire)
+        }
+        pub(super) fn try_recv(&self) -> Result<Event, mpsc::TryRecvError> {
+            self.receiver.try_recv()
+        }
+    }
+
+    #[test]
+    fn loss_wakes_the_worker_with_the_listener_already_inactive() {
+        let (tx, rx) = mpsc::channel();
+        let (mut source, events) = channel(Wake::default());
+        let live = events.live.clone();
+        source.wake = Wake::new(move || tx.send(live.load(Ordering::Acquire)).unwrap());
+        assert!(events.live());
+        source.send(Event::Resume);
+        assert!(rx.try_recv().unwrap());
+        assert_eq!(events.try_recv().unwrap(), Event::Resume);
+        drop(source);
+        assert!(!rx.try_recv().unwrap());
+        assert!(!events.live());
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 }
 

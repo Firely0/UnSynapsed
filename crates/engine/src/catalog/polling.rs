@@ -837,6 +837,25 @@ impl Control {
         ) || matches!(self, Self::Gamepad(s) if s.is_polling())
     }
 
+    /// Whether the editor read the live rate, independently of saved defaults.
+    pub fn reads_live_polling(self, pid: u16) -> bool {
+        self.live_polling_selector(pid, false)
+    }
+
+    fn live_polling_selector(self, pid: u16, switching: bool) -> bool {
+        match self {
+            Self::Polling(_) => true,
+            // The keyboard editor reads the active slot. Switcher::live
+            // independently verifies selector zero during an override.
+            Self::FastPolling { .. } => {
+                self.profile_polling_slot().is_none() && (switching || !profile_keyboard(pid))
+            }
+            // Kitsune has no controller profile selector.
+            Self::Gamepad(s) => pid == 0x1013 && s.is_polling(),
+            _ => false,
+        }
+    }
+
     pub fn editor_rate(self, rule: Rule, live: u16) -> u16 {
         if matches!(self, Self::FastPolling { .. }) && profile_keyboard(rule.pid) {
             rule.desktop
@@ -862,16 +881,27 @@ impl std::fmt::Display for UnconfirmedRate {
     }
 }
 
-struct ManualTransport {
+struct PollingTransport {
     inner: Box<dyn crate::link::Transport>,
     written: std::rc::Rc<std::cell::Cell<bool>>,
 }
-impl crate::link::Transport for ManualTransport {
+impl crate::link::Transport for PollingTransport {
+    fn mixer_effect(
+        &mut self,
+        effect: crate::catalog::mixer::Effect,
+        dial: Option<(bool, bool)>,
+    ) -> Result<bool> {
+        self.inner.mixer_effect(effect, dial)
+    }
     fn paired_receiver(&self) -> Option<(u16, bool)> {
         self.inner.paired_receiver()
     }
     fn send(&mut self, data: &[u8; 90]) -> Result<()> {
         self.inner.send_observed(data, &self.written)
+    }
+    fn send_observed(&mut self, data: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        // A later manual edit on this editor needs its own write receipt.
+        self.inner.send_observed(data, written)
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.inner.recv()
@@ -879,6 +909,19 @@ impl crate::link::Transport for ManualTransport {
 }
 
 impl Session {
+    // Wrap a freshly read editor or a one-shot manual edit. Receiver
+    // preflight can still reject a SET before sending it to the device.
+    fn observe_polling_writes(&mut self) -> Result<std::rc::Rc<std::cell::Cell<bool>>> {
+        let (mut link, allowed) = self.0.take().context("Read controls first")?;
+        let written = std::rc::Rc::new(std::cell::Cell::new(false));
+        link.io = Box::new(PollingTransport {
+            inner: link.io,
+            written: written.clone(),
+        });
+        self.0 = Some((link, allowed));
+        Ok(written)
+    }
+
     /// The polling editor can outlive the profile it displayed. A slot
     /// number and a matching divisor do not identify a replacement bank.
     fn check_polling_profile(
@@ -916,13 +959,7 @@ impl Session {
         self.check_polling_profile(change.pid, reviewed)?;
         // apply consumes this one-shot authorization. Observe actual SETs,
         // including partial live/stored changes, without resending any report.
-        let (mut link, allowed) = self.0.take().context("Read controls first")?;
-        let written = std::rc::Rc::new(std::cell::Cell::new(false));
-        link.io = Box::new(ManualTransport {
-            inner: link.io,
-            written: written.clone(),
-        });
-        self.0 = Some((link, allowed));
+        let written = self.observe_polling_writes()?;
         let result = self.apply(change);
         if written.get() {
             result.context(UnconfirmedRate)
@@ -1255,6 +1292,8 @@ pub struct Status {
     pub rule: Rule,
     pub slot: u8,
     pub rate: Option<u16>,
+    /// A verified active profile setting can still differ from the live rate.
+    pub live_selector: bool,
 }
 // Require a stable foreground state on ordinary/profile polling paths.
 // Some devices save these changes, so short Alt+Tab/focus interruptions
@@ -1307,6 +1346,10 @@ impl Guarded {
 
     fn guard(session: &mut Session, policy: Switcher) -> Result<Self> {
         let key = Self::identity(session, policy.slot, policy.rule.pid)?;
+        ensure!(
+            key.as_ref().is_none_or(|(slot, _)| slot.identifies_bank()),
+            "The active profile changed or could not be verified"
+        );
         Ok(Self {
             policy,
             key,
@@ -1315,6 +1358,31 @@ impl Guarded {
             fullscreen: false,
         })
     }
+    /// Replace an automatic rule on a freshly read editor. A failure leaves
+    /// the old owner in `previous` only while both the editor and the live
+    /// device still confirm it and no incoming write could have started.
+    pub fn handover(
+        session: &mut Session,
+        rule: Rule,
+        full: bool,
+        restore_saved: bool,
+        expected: Option<&crate::model::Slot>,
+        previous: &mut Option<Self>,
+    ) -> Result<Self> {
+        let Some(old) = previous.take() else {
+            return Self::activate(session, rule, full, restore_saved, expected);
+        };
+        old.verify_handover(session)?;
+        let written = session.observe_polling_writes()?;
+        let result = Self::activate(session, rule, full, restore_saved, expected);
+        // A lost SET reply can precede a delayed change. Even a fresh
+        // read of the old rate cannot reauthorize that writer in this case.
+        if result.is_err() && !written.get() && old.verify_handover(session).is_ok() {
+            *previous = Some(old);
+        }
+        result
+    }
+
     /// Explicit, approved profile activation. Never first restore the old
     /// desktop rate: the initial target follows the current foreground.
     /// Equal targets represent a one-shot ordinary polling selection.
@@ -1384,7 +1452,7 @@ impl Guarded {
         guarded.step(session, Some(full))?;
         // step skips a write when already at target; verify ownership even
         // in that case, without manufacturing a new device read baseline.
-        guarded.verify_handover(session)?;
+        guarded.verify_live(session)?;
         let p = &mut guarded.policy;
         if let Some((_, rows)) = session.0.as_mut() {
             for (c, value) in rows {
@@ -1400,6 +1468,13 @@ impl Guarded {
     // An old rule may be replaced only while its exact device/profile and
     // last written rate still match. This never writes or restores anything.
     pub fn verify_handover(&self, session: &mut Session) -> Result<()> {
+        // read_via can succeed with a partial panel. A direct probe through
+        // the old selector alone cannot authorize a missing or changed row.
+        self.check_readings(session)?;
+        self.verify_live(session)
+    }
+
+    fn verify_live(&self, session: &mut Session) -> Result<()> {
         let p = &self.policy;
         ensure!(session.2 == p.slot, "Polling profile changed");
         ensure!(
@@ -1439,6 +1514,10 @@ impl Guarded {
             rule: self.policy.rule,
             slot: self.policy.slot.unwrap_or(0),
             rate: (!self.paused).then_some(self.policy.current),
+            live_selector: self
+                .policy
+                .control
+                .live_polling_selector(self.policy.rule.pid, true),
         }
     }
 
@@ -2031,11 +2110,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut session = Session(
-            Some((link, vec![(control(pid), Value::Polling(1000))])),
-            None,
-            None,
-        );
+        let mut session =
+            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], None);
         let rule = Rule {
             pid,
             desktop: 1000,
@@ -2050,6 +2126,13 @@ mod tests {
         let (mut session, policy, device) = ordinary_switcher()?;
         // The mock transport needs a mutable borrow for every GET or SET.
         let _no_io = device.borrow();
+        assert!(policy.status().live_selector);
+        assert!(
+            policy
+                .policy
+                .control
+                .reads_live_polling(policy.status().rule.pid)
+        );
         policy.check_inspection(&session, None)?;
         policy.check_readings(&session)?;
         session.0.as_mut().unwrap().1[0].1 = Value::Polling(500);
@@ -2069,6 +2152,79 @@ mod tests {
         assert!(policy.check_inspection(&session, None).is_err());
         session.2 = Some(3);
         policy.check_inspection(&session, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn handover_preserves_ownership_only_after_verified_read_only_failure() -> Result<()> {
+        let (mut session, policy, device) = ordinary_switcher()?;
+        let original = policy.status().rule;
+        let mut previous = Some(policy);
+        // Unsupported incoming settings fail without a SET. The outgoing
+        // selector and rate are still confirmed by an independent read.
+        let invalid = Rule {
+            fullscreen: 123,
+            ..original
+        };
+        assert!(
+            Guarded::handover(&mut session, invalid, true, false, None, &mut previous).is_err()
+        );
+        assert_eq!(previous.as_ref().unwrap().status().rule, original);
+        assert!(device.borrow().writes.is_empty());
+
+        // An editor can successfully return other controls after losing its
+        // polling row, even when probing the old selector would still work.
+        session.0.as_mut().unwrap().1.clear();
+        assert!(
+            Guarded::handover(&mut session, original, true, false, None, &mut previous).is_err()
+        );
+        assert!(previous.is_none() && device.borrow().writes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn handover_does_not_rearm_after_a_possible_live_write() -> Result<()> {
+        let (mut session, policy, device) = ordinary_switcher()?;
+        let rule = policy.status().rule;
+        let mut previous = Some(policy);
+        // The first read after an uncertain SET still returns 1000 Hz.
+        // A delayed change could arrive after recovery of the old writer.
+        device.borrow_mut().ignore_standard_write = true;
+        device.borrow_mut().missing_ack = Some(0);
+        assert!(Guarded::handover(&mut session, rule, true, false, None, &mut previous).is_err());
+        let d = device.borrow();
+        assert_eq!(d.divisor, 1);
+        assert_eq!(d.writes, [(0, 2)]);
+        assert!(previous.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn handover_does_not_rearm_after_a_possible_saved_write() -> Result<()> {
+        let pid = 0xc1;
+        let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
+        let reading = read_mouse(&mut link).context("Missing polling reading")?;
+        let mut session = Session::from_controls(link, vec![reading], None);
+        let original = Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let mut previous = Some(Guarded::start(&mut session, original)?);
+        device.borrow_mut().ignore_slot_write = true;
+        device.borrow_mut().missing_ack = Some(1);
+        let incoming = Rule {
+            desktop: 4000,
+            fullscreen: 2000,
+            ..original
+        };
+        assert!(
+            Guarded::handover(&mut session, incoming, true, true, None, &mut previous).is_err()
+        );
+        let d = device.borrow();
+        assert_eq!(&d.fast[..2], &[8, 8]);
+        assert_eq!(d.writes, [(1, 2)]);
+        assert!(previous.is_none());
         Ok(())
     }
 
@@ -2126,7 +2282,10 @@ mod tests {
     fn preparing_a_profile_switch_publishes_the_desktop_rate_once() -> Result<()> {
         let (mut session, mut policy, device) = setup()?;
         let before = policy.status();
+        assert!(!before.live_selector);
+        assert!(!policy.policy.control.reads_live_polling(before.rule.pid));
         assert!(policy.step(&mut session, Some(true))?);
+        assert!(!policy.status().live_selector);
         assert_ne!(policy.status().rate, before.rate);
         assert!(policy.step(&mut session, Some(false))?);
         assert_eq!(policy.status(), before);
@@ -2159,7 +2318,7 @@ mod tests {
         let pid = 0xc1;
         let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
         let reading = read_mouse(&mut link).unwrap();
-        let mut session = Session(Some((link, vec![reading])), None, None);
+        let mut session = Session::from_controls(link, vec![reading], None);
         let original = Rule {
             pid,
             desktop: 1000,
@@ -2188,7 +2347,7 @@ mod tests {
         let pid = 0xc1;
         let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
         let reading = read_mouse(&mut link).unwrap();
-        let mut session = Session(Some((link, vec![reading])), None, None);
+        let mut session = Session::from_controls(link, vec![reading], None);
         let rule = Rule {
             pid,
             desktop: 1000,
@@ -2433,6 +2592,7 @@ mod tests {
             );
             let fast = for_link(&mut link, control(pid));
             assert_eq!(fast.profile_polling_slot(), Some(slot));
+            assert!(!fast.reads_live_polling(pid));
             assert_eq!(fast.rates_for(pid).last(), Some(&8000));
             assert!(fast.read_at(&mut link, 0).is_err());
             assert!(
@@ -2442,11 +2602,8 @@ mod tests {
             );
             let old = fast.read(&mut link)?;
             assert!(device.borrow().writes.is_empty());
-            let mut session = Session(
-                Some((link, vec![(fast, old)])),
-                None,
-                (slot > 1).then_some(slot),
-            );
+            let mut session =
+                Session::from_controls(link, vec![(fast, old)], (slot > 1).then_some(slot));
             assert!(
                 Switcher::start(
                     &mut session,
@@ -2662,7 +2819,7 @@ mod tests {
             );
             let reading = read_mouse(&mut link).unwrap();
             assert_eq!(device.borrow().queries, [(1, 0), (2, 0)]);
-            let mut session = Session(Some((link, vec![reading])), None, None);
+            let mut session = Session::from_controls(link, vec![reading], None);
             let rule = Rule {
                 pid,
                 desktop: 1000,
@@ -2698,7 +2855,8 @@ mod tests {
         for (pid, firmware, tx) in BUNDLES {
             let (mut link, device) = fixture(pid, bundle(firmware, tx));
             let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
-            let mut session = Session(Some((link, vec![(fast, Value::Polling(1000))])), None, None);
+            let mut session =
+                Session::from_controls(link, vec![(fast, Value::Polling(1000))], None);
             let policy = Guarded::start(
                 &mut session,
                 Rule {
@@ -2715,6 +2873,9 @@ mod tests {
             assert_eq!(rows[0].1, Value::Polling(1000));
             let no_io = device.borrow();
             assert!(policy.check_inspection(&session, None).is_err());
+            // Even if the old live selector starts replying again, a saved-
+            // only panel is insufficient to authorize its use on handover.
+            assert!(policy.verify_handover(&mut session).is_err());
             assert!(no_io.writes.is_empty());
         }
         Ok(())
@@ -2727,7 +2888,8 @@ mod tests {
             // The verified desktop and installed profile can differ on reconnect.
             device.borrow_mut().fast[1] = 16;
             let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
-            let mut session = Session(Some((link, vec![(fast, Value::Polling(1000))])), None, None);
+            let mut session =
+                Session::from_controls(link, vec![(fast, Value::Polling(1000))], None);
             let mut rule = Rule {
                 pid,
                 desktop: 1000,
@@ -2756,7 +2918,8 @@ mod tests {
             let pid = 0xc1;
             let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
             let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
-            let mut session = Session(Some((link, vec![(fast, Value::Polling(1000))])), None, None);
+            let mut session =
+                Session::from_controls(link, vec![(fast, Value::Polling(1000))], None);
             let rule = Rule {
                 pid,
                 desktop: 1000,
@@ -3129,19 +3292,17 @@ mod tests {
         let review = |l: &mut Link| super::super::onboard_settings::review(l, 2, &settings);
         assert_eq!(review(&mut link)?.len(), 1);
         let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
-        let mut session = Session(
-            Some((link, vec![(fast, Value::Polling(1000))])),
-            None,
-            Some(2),
-        );
-        let mut rule = Guarded::start(
-            &mut session,
-            Rule {
-                pid,
-                desktop: 1000,
-                fullscreen: 2000,
-            },
-        )?;
+        let mut session = Session::from_controls(link, vec![(fast, Value::Polling(1000))], Some(2));
+        let config = Rule {
+            pid,
+            desktop: 1000,
+            fullscreen: 2000,
+        };
+        // The receiver and high-speed selector can both answer even
+        // when the named bank still carries the empty UUID.
+        assert!(Guarded::start(&mut session, config).is_err());
+        d.borrow_mut().identity = 1;
+        let mut rule = Guarded::start(&mut session, config)?;
         assert!(d.borrow().writes.is_empty());
         let now = Instant::now();
         rule.tick(&mut session, Some(true), now)?;
@@ -3296,11 +3457,8 @@ mod tests {
         assert_eq!(review(&mut link)?.len(), 1);
         assert!(d.borrow().writes.is_empty());
         let control = paired_mouse(pid, 0xb3, false, Some(d.borrow().firmware)).unwrap();
-        let mut session = Session(
-            Some((link, vec![(control, Value::Polling(1000))])),
-            None,
-            Some(2),
-        );
+        let mut session =
+            Session::from_controls(link, vec![(control, Value::Polling(1000))], Some(2));
         let mut switcher = Switcher::start(
             &mut session,
             Rule {
@@ -3359,12 +3517,27 @@ mod tests {
             })
             .unwrap();
         let control = Control::ProfilePolling(profile.bind(&mut l)?);
-        let s = Session(
-            Some((l, vec![(control, Value::Polling(1000))])),
-            None,
-            Some(2),
-        );
+        let s = Session::from_controls(l, vec![(control, Value::Polling(1000))], Some(2));
         Ok((s, device))
+    }
+
+    #[test]
+    fn an_empty_identifier_cannot_arm_a_named_automatic_rule() -> Result<()> {
+        let (mut session, device) = profile_fixture(0xcc, false)?;
+        device.borrow_mut().identity = 0;
+        assert!(
+            Guarded::start(
+                &mut session,
+                Rule {
+                    pid: 0xcc,
+                    desktop: 1000,
+                    fullscreen: 500
+                }
+            )
+            .is_err()
+        );
+        assert!(device.borrow().writes.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -3523,7 +3696,8 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let mut session = Session(Some((link, vec![(c, Value::Polling(1000))])), None, Some(2));
+            let mut session =
+                Session::from_controls(link, vec![(c, Value::Polling(1000))], Some(2));
             let rule = Rule {
                 pid,
                 desktop: 1000,
@@ -3572,11 +3746,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut session = Session(
-            Some((link, vec![(control(pid), Value::Polling(1000))])),
-            None,
-            Some(2),
-        );
+        let mut session =
+            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(2));
         let mut policy = Guarded::start(
             &mut session,
             Rule {
@@ -3589,6 +3760,8 @@ mod tests {
         let key = session.observed_key().unwrap();
         let no_io = device.borrow();
         assert_eq!(policy.status().rate, Some(4000));
+        assert!(policy.status().live_selector);
+        assert!(!control(pid).reads_live_polling(pid));
         policy.check_inspection(&session, Some(&key))?;
         session.0.as_mut().unwrap().1[0].1 = Value::Polling(4000);
         assert!(policy.check_inspection(&session, Some(&key)).is_err());
@@ -3610,7 +3783,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut session = Session(Some((link, vec![(c, Value::Polling(1000))])), None, Some(2));
+        let mut session = Session::from_controls(link, vec![(c, Value::Polling(1000))], Some(2));
         let original = Rule {
             pid,
             desktop: 1000,
@@ -3645,11 +3818,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut session = Session(
-            Some((link, vec![(control(pid), Value::Polling(1000))])),
-            None,
-            Some(2),
-        );
+        let mut session =
+            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(2));
         let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
         let mut old = Guarded::start(
             &mut session,
@@ -3667,9 +3837,15 @@ mod tests {
             fullscreen: 2000,
         };
         // The rule by itself does not approve a different saved selector.
-        assert!(Guarded::activate(&mut session, next, true, false, Some(&key)).is_err());
+        // Its last read-only check fails inside step, before the live SET.
+        let mut previous = Some(old);
+        assert!(
+            Guarded::handover(&mut session, next, true, false, Some(&key), &mut previous).is_err()
+        );
+        assert_eq!(previous.as_ref().unwrap().status().rate, Some(4000));
         assert_eq!(device.borrow().writes, [(0, 2)]);
-        let policy = Guarded::activate(&mut session, next, true, true, Some(&key))?;
+        let policy = Guarded::handover(&mut session, next, true, true, Some(&key), &mut previous)?;
+        assert!(previous.is_none());
         assert_eq!(policy.status().rate, Some(2000));
         assert_eq!(device.borrow().writes, [(0, 2), (2, 16), (0, 4)]);
         policy.verify_handover(&mut session)?;
@@ -3698,7 +3874,7 @@ mod tests {
         let pid = 0xc1;
         let (mut link, device) = fixture(pid, bundle([1, 10, 5, 0], MOUSE));
         let reading = read_mouse(&mut link).context("Missing polling reading")?;
-        let mut session = Session(Some((link, vec![reading])), None, None);
+        let mut session = Session::from_controls(link, vec![reading], None);
         let original = Rule {
             pid,
             desktop: 1000,
@@ -3738,11 +3914,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut session = Session(
-            Some((link, vec![(control(pid), Value::Polling(1000))])),
-            None,
-            Some(2),
-        );
+        let mut session =
+            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(2));
         let key = onboard::polling_key(&mut session.0.as_mut().unwrap().0, 2)?;
         device.borrow_mut().identity = 2;
         assert!(
@@ -3834,11 +4007,8 @@ mod tests {
                 ..Device::default()
             },
         );
-        let mut session = Session(
-            Some((link, vec![(control(pid), Value::Polling(1000))])),
-            None,
-            Some(1),
-        );
+        let mut session =
+            Session::from_controls(link, vec![(control(pid), Value::Polling(1000))], Some(1));
         let mut rule = Guarded::start(
             &mut session,
             Rule {

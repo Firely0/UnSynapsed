@@ -1,5 +1,6 @@
 //! Opt-in IOKit sleep notifications. No device access or profile changes.
 //! Sleep is acknowledged immediately; delivery before suspend is best effort.
+use super::notifications::{self, Events, Source};
 use super::{Capabilities, Event, Transition};
 use crate::wake::Wake;
 use std::ffi::c_void;
@@ -7,7 +8,7 @@ use std::io;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 type Ref = *mut c_void;
@@ -49,8 +50,7 @@ fn sleep_event(message: u32) -> Option<Event> {
 }
 
 struct Context {
-    sender: Sender<Event>,
-    wake: Wake,
+    events: Source,
     connection: u32,
 }
 
@@ -58,10 +58,8 @@ unsafe extern "C" fn callback(context: Ref, _: u32, message: u32, argument: Ref)
     // SAFETY: registration and callbacks are confined to the owning run loop;
     // the boxed context outlives registration and is never moved.
     let context = unsafe { &*context.cast::<Context>() };
-    if let Some(event) = sleep_event(message)
-        && context.sender.send(event).is_ok()
-    {
-        context.wake.now();
+    if let Some(event) = sleep_event(message) {
+        context.events.send(event);
     }
     if matches!(message, CAN_SLEEP | WILL_SLEEP) {
         // Never veto or hold sleep while waiting for a device or consumer.
@@ -70,7 +68,7 @@ unsafe extern "C" fn callback(context: Ref, _: u32, message: u32, argument: Ref)
 }
 
 pub struct Monitor {
-    events: Receiver<Event>,
+    events: Events,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -81,13 +79,13 @@ impl Monitor {
     }
 
     pub fn start_with_wake(wake: Wake) -> io::Result<Self> {
-        let (sender, events) = mpsc::channel();
+        let (source, events) = notifications::channel(wake);
         let (ready, started) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("power-events".into())
-            .spawn(move || run(sender, ready, worker_stop, wake))?;
+            .spawn(move || run(source, ready, worker_stop))?;
         match started.recv() {
             Ok(Ok(())) => Ok(Self {
                 events,
@@ -106,7 +104,7 @@ impl Monitor {
 
     pub fn capabilities(&self) -> Capabilities {
         Capabilities {
-            sleep: self.thread.as_ref().is_some_and(|t| !t.is_finished()),
+            sleep: self.events.live(),
             shutdown: false,
         }
     }
@@ -125,15 +123,9 @@ impl Drop for Monitor {
     }
 }
 
-fn run(
-    sender: Sender<Event>,
-    ready: mpsc::SyncSender<io::Result<()>>,
-    stop: Arc<AtomicBool>,
-    wake: Wake,
-) {
+fn run(events: Source, ready: mpsc::SyncSender<io::Result<()>>, stop: Arc<AtomicBool>) {
     let mut context = Box::new(Context {
-        sender,
-        wake,
+        events,
         connection: 0,
     });
     let mut port = null_mut();

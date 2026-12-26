@@ -43,10 +43,10 @@ pub fn read() -> MouseStatus {
 fn query(program: &str, args: &[&str]) -> Option<String> {
     use std::{
         io::Read,
-        process::{Command, Stdio},
+        process::Stdio,
         time::{Duration, Instant},
     };
-    let mut child = Command::new(program)
+    let mut child = crate::launcher::child_command(program)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -88,10 +88,19 @@ pub fn read() -> MouseStatus {
     // X11 exposes a session-wide core pointer acceleration setting. Do not
     // mistake it for a per-device libinput profile or query Xwayland.
     if desktop.split(':').any(|d| d == "kde" || d == "plasma") {
-        if std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11") {
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        if std::env::var("XDG_SESSION_TYPE").ok().as_deref() != Some("x11")
+            || !crate::foreground::x11::local_display(&display)
+        {
             return MouseStatus::default();
         }
-        let value = query("/usr/bin/xset", &["q"]).and_then(|s| {
+        // Pin the validated Unix socket. Never let the utility follow a
+        // forwarded DISPLAY or fall back to another transport.
+        let value = query(
+            "/usr/bin/xset",
+            &["-display", &format!("unix/{display}"), "q"],
+        )
+        .and_then(|s| {
             s.lines().find_map(|line| {
                 let (_, tail) = line.split_once("acceleration:")?;
                 let ratio = tail.split_whitespace().next()?;

@@ -4,6 +4,9 @@ pub(super) mod labels;
 mod linked;
 mod workspaces;
 use super::*;
+use crate::catalog::onboard::actuation::priority::{GateLease, GateStatus};
+#[cfg(windows)]
+use crate::game_input::hybrid::physical::Approval;
 use crate::{
     catalog::{PRODUCTS, Product},
     game_input::{Config, Session},
@@ -149,16 +152,14 @@ pub(super) struct State {
     hybrid_transition: std::collections::BTreeMap<crate::catalog::units::Unit, HybridTransition>,
     #[cfg(windows)]
     hybrid_recovery: std::collections::BTreeMap<crate::catalog::units::Unit, HybridRecovery>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hybrid_power_blocked: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hybrid_power_generation: u64,
     #[cfg(windows)]
-    hybrid_exit_prompt: bool,
-    #[cfg(windows)]
-    hybrid_exit_override: bool,
-    pub(super) native_tap:
-        std::collections::BTreeMap<u16, (String, crate::catalog::units::Unit, std::sync::Arc<()>)>,
+    hybrid_approval: Option<Approval>,
+    pub(super) native_tap: std::collections::BTreeMap<u16, (String, GateLease)>,
+    native_exit_started: Option<Instant>,
 }
 impl App {
     pub(in crate::ui) fn foreground_inputs(&self, pid: u16) -> bool {
@@ -193,6 +194,10 @@ impl App {
         self.game_keys.release_error = Some(message.clone());
         self.info(message);
     }
+    #[cfg(test)]
+    pub(super) fn simulate_failed_key_release(&mut self) {
+        self.key_release_failed("Failed release".into());
+    }
     fn key_session_failed(&mut self, error: anyhow::Error) {
         let message = format!("Local key playback stopped. {error:#}");
         if error.is::<crate::game_input::ReleaseError>() {
@@ -206,6 +211,8 @@ impl App {
     }
     fn applicable(&self, session: &Session) -> bool {
         if self.closing
+            || self.exit_after_io
+            || self.hardware.inventory_failed()
             || self.game_keys.release_error.is_some()
             || self.conflicting_shortcut(&session.config).is_some()
             || self.stopped
@@ -270,24 +277,269 @@ impl App {
         };
         gaming::desired(mode, game) == Some(true)
     }
-    /// Resolve the saved opt-in against the current physical arrival and
-    /// active profile. Never authorize a preview or a pending profile switch.
-    #[cfg(windows)]
-    pub(super) fn hybrid_desired(
+    pub(super) fn shortcut_session_allowed(&self) -> bool {
+        self.input_generation().is_some()
+            && self.game_keys.access == DesktopAccess::Selected
+            && !self.closing
+            && !self.stopped
+            && !self.exit_after_io
+            && self.game_keys.release_error.is_none()
+            && !self.hardware.inventory_failed()
+            && self.load_error.is_none()
+            && self.recorder.is_none()
+            && self.editor.game_take.is_none()
+    }
+
+    pub(super) fn keyboard_block_status(&self) -> Option<(&'static str, String)> {
+        let blocked = |active, keys| {
+            let label = if active {
+                tr("Key blocking")
+            } else {
+                tr("Waiting")
+            };
+            (
+                label,
+                trf!(
+                    "Stop blocking shortcuts on all keyboards · {0}",
+                    labels::blocked(keys)
+                ),
+            )
+        };
+        #[cfg(windows)]
+        if let Some(approval) = &self.game_keys.hybrid_approval {
+            if approval.keys() == crate::game_input::blocking::Keys::default() {
+                return Some((
+                    tr("Gaming Mode"),
+                    tr("Stop Advanced Shortcut Control").to_owned(),
+                ));
+            }
+            return Some(blocked(
+                self.game_keys.hybrid.running()
+                    && self.game_keys.hybrid.owns_scope(approval.scope()),
+                approval.keys(),
+            ));
+        }
+        self.game_keys
+            .blocks
+            .as_ref()
+            .map(|s| blocked(s.active(), s.keys))
+    }
+
+    pub(super) fn stop_keyboard_blocks(&mut self) {
+        let _ = self.release_keyboard_blocks();
+    }
+
+    fn release_keyboard_blocks(&mut self) -> anyhow::Result<()> {
+        let result = self
+            .game_keys
+            .blocks
+            .take()
+            .map_or(Ok(()), |mut session| session.stop());
+        if let Err(error) = &result {
+            self.key_release_failed(format!("Shortcut blocking stopped. {error:#}"));
+        }
+        #[cfg(windows)]
+        {
+            self.game_keys.hybrid_approval = None;
+            self.game_keys.hybrid.cancel_deferred();
+            self.stop_hybrid();
+        }
+        result
+    }
+
+    pub(super) fn retire_native_tap(&mut self, pid: u16) {
+        if self
+            .game_keys
+            .native_tap
+            .get(&pid)
+            .is_some_and(|(_, lease)| lease.status() == GateStatus::Done)
+        {
+            self.game_keys.native_tap.remove(&pid);
+        }
+    }
+
+    pub(super) fn stop_native_taps(&self) {
+        for (_, lease) in self.game_keys.native_tap.values() {
+            lease.stop();
+        }
+    }
+
+    pub(super) fn native_tap_current(
         &self,
-    ) -> Option<(crate::catalog::gaming::hybrid::session::Scope, bool, bool)> {
-        use crate::catalog::gaming::hybrid::test_connection;
-        // The Windows shortcut hook is shared. Refuse ambiguous simultaneous
-        // opt-ins rather than choosing a keyboard merely by its PID.
-        let mut candidates = self
-            .hardware
-            .connected
-            .iter()
-            .copied()
-            .filter(|pid| test_connection(*pid))
-            .filter_map(|pid| self.hybrid_for_connection(pid));
-        let result = candidates.next()?;
-        candidates.next().is_none().then_some(result)
+        unit: crate::catalog::units::Unit,
+        slot: &crate::model::Slot,
+        profile: &str,
+    ) -> bool {
+        let pid = unit.pid;
+        !self.closing
+            && !self.exit_after_io
+            && !self.stopped
+            && !self.hardware.inventory_failed()
+            && !self.hardware.radios.contains_key(&pid)
+            && self.hardware.arrival(pid) == Some(unit)
+            && self.hardware.connected.iter().filter(|&&id| id == pid).count() == 1
+            && !self.catalog_inactive(pid, false)
+            && self.active_catalog_slot(pid).is_none_or(|id| id == slot.id)
+            // A switch snapshot can precede the first profile observation.
+            // Once the worker has reported a bank, a lost identity or a
+            // replacement with the same bank number revokes the session.
+            && (!self.switching.observed.contains_key(&pid)
+                || self.switching.identities.get(&pid) == Some(slot))
+            && PRODUCTS
+                .get(&pid)
+                .and_then(|p| self.library.products.get(&p.model))
+                .map_or(profile == "Default", |set| {
+                    set.selected == profile && set.entries.contains_key(profile)
+                })
+    }
+
+    pub(super) fn native_exit_needs_check(&self) -> bool {
+        self.game_keys
+            .native_tap
+            .values()
+            .any(|(_, lease)| lease.status() != GateStatus::Done)
+    }
+
+    pub(super) fn native_exit_status(&mut self) -> Option<bool> {
+        self.stop_native_taps();
+        let pending = self.game_keys.native_tap.values().any(|(_, lease)| {
+            matches!(
+                lease.status(),
+                GateStatus::Starting
+                    | GateStatus::Running
+                    | GateStatus::Stopping
+                    | GateStatus::Restoring
+            )
+        });
+        // The worker owns HID and can still be finishing a verified write.
+        // Keep painting the window until its reply, even during tray exit.
+        if pending
+            && !self.stopped
+            && self
+                .game_keys
+                .native_exit_started
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < Duration::from_secs(8)
+        {
+            return None;
+        }
+        self.game_keys.native_exit_started = None;
+        Some(!self.native_exit_needs_check())
+    }
+
+    /// A press and release must agree even across a profile, choice or
+    /// power change between two UI frames.
+    #[cfg(windows)]
+    pub(super) fn hybrid_start_id(
+        &self,
+        pid: u16,
+        profile: &str,
+        keys: crate::game_input::blocking::Keys,
+    ) -> Id {
+        let identity = self
+            .switching
+            .identities
+            .get(&pid)
+            .map(|s| (s.id, s.label.as_str(), s.identity));
+        Id::new((
+            "hybrid-start",
+            pid,
+            self.hardware.arrival(pid),
+            profile,
+            identity,
+            keys,
+            self.game_keys.hybrid_power_generation,
+        ))
+    }
+
+    /// A preference selects the controls shown on the card. Only the
+    /// explicit Start button grants this process a live authorization.
+    #[cfg(windows)]
+    pub(super) fn arm_hybrid(
+        &mut self,
+        pid: u16,
+        shown_profile: &str,
+        shown_keys: crate::game_input::blocking::Keys,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        ensure!(
+            self.keyboard_block_status().is_none()
+                && self.pending.is_none()
+                && self.hardware.selected == Some(pid)
+                && !self.hybrid_transition_busy(pid)
+                && self.game_keys.hybrid.active_unit().is_none()
+                && self.game_keys.hybrid.available()
+                && !self.game_keys.hybrid.restoration_uncertain(),
+            "Stop the other input session first"
+        );
+        let (scope, tab, close) = self
+            .hybrid_for_connection(pid)
+            .context("Read or save the current Gaming Mode choices first.")?;
+        let identity = self.switching.identities.get(&pid).context(
+            "Connect the device and read the active profile to start shortcut blocking.",
+        )?;
+        let approval = Approval::arm(
+            scope,
+            identity.clone(),
+            tab,
+            close,
+            self.game_keys.hybrid_power_generation,
+        )?;
+        ensure!(
+            approval.keys() == shown_keys && approval.scope().profile == shown_profile,
+            "Read or save the current Gaming Mode choices first."
+        );
+        if let Some(label) = self.shortcut_using(|u| approval.keys().sources().any(|key| key == u))
+        {
+            anyhow::bail!("Disable the global shortcut {label} first");
+        }
+        self.game_keys.hybrid_approval = Some(approval);
+        self.game_keys.hybrid_poll = None;
+        self.hardware.queue_read(pid);
+        Ok(())
+    }
+
+    /// Resolve a local authorization against the current physical arrival,
+    /// bank identity, local profile and exact mask on every poll.
+    #[cfg(windows)]
+    pub(super) fn hybrid_desired(&self) -> Option<Approval> {
+        let approval = self.game_keys.hybrid_approval.as_ref()?;
+        let pid = approval.scope().unit.pid;
+        let (scope, tab, close) = self.hybrid_for_connection(pid)?;
+        let key = self.switching.identities.get(&pid);
+        (approval.matches(
+            &scope,
+            key,
+            tab,
+            close,
+            self.game_keys.hybrid_power_generation,
+        ) && self
+            .shortcut_using(|u| approval.keys().sources().any(|key| key == u))
+            .is_none())
+        .then(|| approval.clone())
+    }
+    #[cfg(windows)]
+    fn review_hybrid_approval(&mut self) {
+        if self.game_keys.hybrid_approval.is_some() && self.hybrid_desired().is_none() {
+            // A deliberately requested profile switch can itself make the
+            // old scope ineligible. Revoke the old approval, leaving that
+            // single transition to the worker's checked handover.
+            let switching = self.game_keys.hybrid.active_unit().is_some_and(|unit| {
+                self.hybrid_present(unit)
+                    && self.shortcut_session_allowed()
+                    && matches!(
+                        self.game_keys.hybrid_transition.get(&unit),
+                        Some(HybridTransition::AwaitAck { .. })
+                    )
+            });
+            if switching {
+                self.game_keys.hybrid_approval = None;
+                self.stop_hybrid();
+            } else {
+                self.stop_keyboard_blocks();
+            }
+        }
     }
     #[cfg(windows)]
     fn hybrid_for_connection(
@@ -295,16 +547,18 @@ impl App {
         pid: u16,
     ) -> Option<(crate::catalog::gaming::hybrid::session::Scope, bool, bool)> {
         use crate::catalog::gaming::hybrid::{self, session::Scope};
-        if self.game_keys.hybrid_power_blocked
-            || self.game_keys.hybrid_exit_prompt
-            || self.game_keys.hybrid_exit_override
-            || self.closing
-            || self.stopped
+        if !self.shortcut_session_allowed()
+            || self.game_keys.hybrid_power_blocked
             || self.switching_busy()
-            || self.recorder.is_some()
-            || self.editor.game_take.is_some()
             || self.playback.contains_key(&pid)
-            || !self.hardware.connected.contains(&pid)
+            || self.hardware.radios.contains_key(&pid)
+            || self
+                .hardware
+                .connected
+                .iter()
+                .filter(|&&id| id == pid)
+                .count()
+                != 1
             || self.catalog_inactive(pid, false)
             || (self.product.opened(pid) && self.catalog_preview(pid))
         {
@@ -341,11 +595,10 @@ impl App {
     }
     #[cfg(windows)]
     pub(super) fn hybrid_opted_in(&self, pid: u16) -> bool {
-        PRODUCTS
-            .get(&pid)
-            .and_then(|product| self.library.products.get(&product.model))
-            .and_then(|set| set.preferences.get(&set.selected))
-            .is_some_and(|prefs| crate::catalog::gaming::hybrid::enabled_for(pid, prefs))
+        self.game_keys
+            .hybrid_approval
+            .as_ref()
+            .is_some_and(|a| a.scope().unit.pid == pid)
     }
 
     #[cfg(windows)]
@@ -401,12 +654,12 @@ impl App {
             if self.game_keys.hybrid_transition.contains_key(&unit) {
                 return false;
             }
-            self.hybrid_desired().is_some_and(|(scope, _, _)| {
-                scope.unit == unit
+            self.hybrid_desired().is_some_and(|approval| {
+                approval.scope().unit == unit
                     && self.game_keys.blocks.is_none()
                     && self.game_keys.hybrid.available()
-                    && !self.game_keys.hybrid.owns_scope(&scope)
-                    && self.hybrid_sample(unit).is_some_and(|(_, active)| active)
+                    && !self.game_keys.hybrid.owns_scope(approval.scope())
+                    && approval.indicator_on(self.hybrid_sample(unit))
             })
         }
         #[cfg(not(windows))]
@@ -419,10 +672,17 @@ impl App {
     pub(super) fn hybrid_transition_busy(&self, pid: u16) -> bool {
         #[cfg(windows)]
         {
-            self.hardware
-                .arrival(pid)
-                .and_then(|unit| self.game_keys.hybrid_transition.get(&unit))
-                .is_some_and(|transition| transition.blocks_controls())
+            self.game_keys.hybrid.stopping()
+                && self
+                    .game_keys
+                    .hybrid
+                    .active_unit()
+                    .is_some_and(|unit| unit.pid == pid)
+                || self
+                    .hardware
+                    .arrival(pid)
+                    .and_then(|unit| self.game_keys.hybrid_transition.get(&unit))
+                    .is_some_and(|transition| transition.blocks_controls())
         }
         #[cfg(not(windows))]
         {
@@ -434,6 +694,11 @@ impl App {
         #[cfg(windows)]
         {
             self.hardware.arrival(pid).is_some_and(|unit| {
+                if self.game_keys.hybrid.active_unit() == Some(unit)
+                    && !self.game_keys.hybrid.running()
+                {
+                    return true;
+                }
                 matches!(
                     self.game_keys.hybrid_transition.get(&unit),
                     Some(HybridTransition::AwaitAck { .. } | HybridTransition::Settling { .. })
@@ -454,7 +719,9 @@ impl App {
             return Some("Waiting for device…");
         }
         match self.game_keys.hybrid_transition.get(&unit)? {
-            HybridTransition::RestoreFailed => Some("Verify native mode or reconnect the device."),
+            HybridTransition::RestoreFailed => Some(
+                "Retry checks the original keyboard and restores its native mode if the app still owns it. You can also reconnect the keyboard.",
+            ),
             HybridTransition::ReadUnavailable { .. } => {
                 Some("Gaming Mode readback unavailable. Retry to refresh.")
             }
@@ -564,17 +831,32 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn hybrid_power_changed(&mut self, blocked: bool, generation: u64) {
-        let changed = self.game_keys.hybrid_power_generation != generation
-            || self.game_keys.hybrid_power_blocked != blocked;
+        let new_generation = self.game_keys.hybrid_power_generation != generation;
+        let changed = new_generation || self.game_keys.hybrid_power_blocked != blocked;
         self.game_keys.hybrid_power_generation = generation;
         self.game_keys.hybrid_power_blocked = blocked;
         if changed {
-            self.game_keys.hybrid_poll = None;
+            self.shortcuts.sensitivity_power_changed();
+            #[cfg(windows)]
+            {
+                self.game_keys.hybrid_poll = None;
+            }
             // Release the software hook first; the original worker-owned
             // lease handles restoration. Never wait for UI from the worker.
-            self.stop_hybrid();
+            self.stop_keyboard_blocks();
+        }
+    }
+
+    pub(super) fn input_generation(&self) -> Option<u64> {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            (!self.game_keys.hybrid_power_blocked).then_some(self.game_keys.hybrid_power_generation)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            Some(0)
         }
     }
 
@@ -582,6 +864,17 @@ impl App {
     pub(super) fn retire_hybrid_arrival(&mut self, unit: crate::catalog::units::Unit) {
         // Called only when the main inventory removed this exact split
         // arrival. Close input first; never restore to a replacement.
+        if self
+            .game_keys
+            .hybrid_approval
+            .as_ref()
+            .is_some_and(|a| a.scope().unit == unit)
+        {
+            self.game_keys.hybrid_approval = None;
+        }
+        if self.game_keys.hybrid.deferred_unit() == Some(unit) {
+            self.game_keys.hybrid.cancel_deferred();
+        }
         if self.game_keys.hybrid.active_unit() == Some(unit) {
             let _ = self.game_keys.hybrid.finish();
             self.game_keys.hybrid_poll = None;
@@ -594,8 +887,19 @@ impl App {
 
     #[cfg(windows)]
     pub(super) fn disconnect_hybrid(&mut self, pid: u16) {
+        if self.hybrid_opted_in(pid) {
+            self.game_keys.hybrid_approval = None;
+        }
         // Inventory has already proved this old connection is gone or
         // replaced, even though the editor still contains its old arrival.
+        if self
+            .game_keys
+            .hybrid
+            .deferred_unit()
+            .is_some_and(|unit| unit.pid == pid)
+        {
+            self.game_keys.hybrid.cancel_deferred();
+        }
         if let Some(unit) = self
             .game_keys
             .hybrid
@@ -619,65 +923,29 @@ impl App {
 
     // Check unresolved restorations as well as a live owner. Normal window
     // close and tray exit must use the same confirmation.
+    #[cfg(windows)]
     pub(super) fn hybrid_exit_needs_check(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.game_keys.hybrid.active_unit().is_some()
-                || self.game_keys.hybrid.unresolved_unit().is_some()
-                || self
-                    .game_keys
-                    .hybrid_transition
-                    .iter()
-                    .any(|(unit, state)| {
-                        self.hybrid_present(*unit) && *state == HybridTransition::RestoreFailed
-                    })
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.game_keys.hybrid_approval.is_some()
+            || self.game_keys.hybrid.active_unit().is_some()
+            || self.game_keys.hybrid.unresolved_unit().is_some()
+            || self
+                .game_keys
+                .hybrid_transition
+                .iter()
+                .any(|(unit, state)| {
+                    self.hybrid_present(*unit) && *state == HybridTransition::RestoreFailed
+                })
     }
 
     #[cfg(windows)]
-    pub(super) fn hybrid_exit_ready(&mut self, ctx: &Context) -> bool {
-        let restored = self.stop_hybrid();
-        let unresolved = self.hybrid_exit_needs_check();
-        if self.game_keys.hybrid_exit_override || restored && !unresolved {
-            self.game_keys.hybrid_exit_prompt = false;
-            return true;
+    pub(super) fn hybrid_exit_ready(&mut self, ctx: &Context) -> Option<bool> {
+        self.stop_keyboard_blocks();
+        self.advance_hybrid_recovery(ctx);
+        if self.game_keys.hybrid.stopping() || !self.game_keys.hybrid_recovery.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+            return None;
         }
-        self.game_keys.hybrid_exit_prompt = true;
-        self.desk.message = None;
-        ctx.request_repaint();
-        false
-    }
-
-    #[cfg(windows)]
-    pub(super) fn hybrid_exit_dialog(&mut self, ctx: &Context) {
-        if !self.game_keys.hybrid_exit_prompt {
-            return;
-        }
-        let mut exit = false;
-        let mut cancel = false;
-        let modal = Modal::new(Id::new("hybrid-exit-recovery")).show(ctx, |ui| {
-            ui.set_width(420.);
-            heading(ui, tr("Gaming Mode"));
-            ui.label(tr(
-                "Advanced Shortcut Control restoration unconfirmed. Reconnect the device.",
-            ));
-            ui.horizontal(|ui| {
-                cancel = primary(ui, tr("Cancel"), true);
-                exit = command(ui, tr("Exit")).clicked();
-            });
-        });
-        if exit {
-            self.game_keys.hybrid_exit_prompt = false;
-            self.game_keys.hybrid_exit_override = true;
-            self.finish_exit(ctx);
-        } else if cancel || modal.should_close() {
-            self.game_keys.hybrid_exit_prompt = false;
-            self.game_keys.hybrid_exit_override = false;
-        }
+        Some(!self.hybrid_exit_needs_check())
     }
 
     #[cfg(windows)]
@@ -707,7 +975,7 @@ impl App {
         pid: u16,
         next: crate::catalog::Value,
     ) -> bool {
-        if !self.stop_hybrid_for_connection(pid) {
+        if !self.stop_hybrid_for_connection(pid) && !self.game_keys.hybrid.stopping() {
             return false;
         }
         if let Some(unit) = self.hardware.arrival(pid) {
@@ -720,6 +988,29 @@ impl App {
             );
         }
         true
+    }
+
+    /// Only the job that requested this stop may take the barrier. Other
+    /// requests follow their ordinary checked route.
+    #[cfg(windows)]
+    pub(super) fn hybrid_after(
+        &mut self,
+        job: &crate::worker::Job,
+    ) -> Option<crate::game_input::hybrid::physical::AfterHybrid> {
+        let unit = self.game_keys.hybrid.active_unit()?;
+        if job.profile_pid() == Some(unit.pid)
+            && matches!(
+                self.game_keys.hybrid_transition.get(&unit),
+                Some(HybridTransition::AwaitAck { request: None, .. })
+            )
+        {
+            if job.hybrid_profile_change_pid().is_some() {
+                self.game_keys.hybrid_approval = None;
+            }
+            self.game_keys.hybrid.after()
+        } else {
+            None
+        }
     }
 
     #[cfg(windows)]
@@ -740,7 +1031,7 @@ impl App {
     #[cfg(windows)]
     fn hybrid_gone(&self, unit: crate::catalog::units::Unit) -> bool {
         // A failed enumeration or an ambiguous arrival is not removal.
-        !self.hardware.scan_failed()
+        !self.hardware.inventory_failed()
             && (self
                 .hardware
                 .arrival(unit.pid)
@@ -757,6 +1048,9 @@ impl App {
         }
         self.game_keys.hybrid_poll = None;
         let result = self.game_keys.hybrid.finish();
+        if matches!(result, Ok(false)) {
+            return false;
+        }
         if self.hybrid_gone(unit) {
             // The original arrival disappeared; do not issue restoration
             // writes to its replacement or claim the mode was restored.
@@ -766,10 +1060,11 @@ impl App {
             return true;
         }
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 self.game_keys
                     .hybrid_transition
-                    .insert(unit, HybridTransition::settle(Instant::now(), false));
+                    .entry(unit)
+                    .or_insert_with(|| HybridTransition::settle(Instant::now(), false));
                 self.hardware.queue_read(unit.pid);
                 true
             }
@@ -855,6 +1150,19 @@ impl App {
 
     #[cfg(windows)]
     fn poll_hybrid(&mut self, ctx: &Context) {
+        self.review_hybrid_approval();
+        if let Some(unit) = self.game_keys.hybrid.deferred_unit()
+            && (!self.hybrid_present(unit)
+                || !self.shortcut_session_allowed()
+                || self.hardware.radios.contains_key(&unit.pid))
+        {
+            self.game_keys.hybrid.cancel_deferred();
+        }
+        if self.game_keys.hybrid.stopping() {
+            self.stop_hybrid();
+            ctx.request_repaint_after(Duration::from_millis(30));
+            return;
+        }
         // A split workspace may have disappeared during uncertain cleanup.
         // Reattach its quarantine only to an inventory-confirmed identity.
         for &pid in &self.hardware.connected {
@@ -894,10 +1202,11 @@ impl App {
         let desired = self
             .hybrid_desired()
             .filter(|_| self.game_keys.blocks.is_none());
-        let Some((scope, _, _)) = desired.as_ref() else {
+        let Some(approval) = desired.as_ref() else {
             self.stop_hybrid();
             return;
         };
+        let scope = approval.scope();
         ctx.request_repaint_after(interval);
         let unit = scope.unit;
         let active_unit = self.game_keys.hybrid.active_unit();
@@ -917,7 +1226,7 @@ impl App {
             && (!self.game_keys.hybrid.available()
                 || self.pending.is_some()
                 || self.hardware.pending_read(unit.pid)
-                || !self.hybrid_sample(unit).is_some_and(|(_, active)| active))
+                || !approval.indicator_on(self.hybrid_sample(unit)))
         {
             return;
         }
@@ -929,7 +1238,7 @@ impl App {
         }
         self.game_keys.hybrid_poll = Some((unit, now));
         let host = self.worker.input_mode();
-        match self.game_keys.hybrid.reconcile(&host, desired) {
+        match self.game_keys.hybrid.reconcile(&host, Some(approval)) {
             Ok(true) => {
                 // The existing control refresh path carries the actual LED
                 // into the card; do not mutate the stored profile preference.
@@ -948,6 +1257,7 @@ impl App {
                 self.hardware.queue_read(unit.pid);
             }
             Err(e) => {
+                self.game_keys.hybrid_approval = None;
                 self.game_keys.hybrid_poll = None;
                 if self.hybrid_gone(unit) {
                     self.game_keys.hybrid.resolve_restoration(unit);
@@ -979,22 +1289,29 @@ impl App {
         #[cfg(windows)]
         self.poll_hybrid(ctx);
         let mut native = std::mem::take(&mut self.game_keys.native_tap);
-        native.retain(|&pid, (profile, unit, _)| {
-            !self.closing
-                && !self.stopped
-                && self.hardware.arrival(pid) == Some(*unit)
-                && self.hardware.connected.contains(&pid)
-                && !self.catalog_inactive(pid, false)
-                && PRODUCTS
-                    .get(&pid)
-                    .and_then(|p| self.library.products.get(&p.model))
-                    .map_or(profile.as_str() == "Default", |set| {
-                        set.selected.as_str() == profile.as_str()
-                    })
+        native.retain(|&pid, (profile, lease)| {
+            if lease.status() == GateStatus::Done {
+                self.product.switches.gate_stopped(pid);
+                return false;
+            }
+            if !self.native_tap_current(lease.unit(), lease.slot(), profile) {
+                lease.stop();
+            }
+            match lease.status() {
+                GateStatus::Detached | GateStatus::Recovery => {
+                    self.product.switches.gate_stopped(pid);
+                }
+                GateStatus::Starting | GateStatus::Stopping | GateStatus::Restoring => {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+                // Running checks and their wake-ups belong to the device worker.
+                GateStatus::Running | GateStatus::Done => {}
+            }
+            true
         });
         self.game_keys.native_tap = native;
-        if !self.game_keys.native_tap.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(120));
+        if self.game_keys.native_tap.is_empty() {
+            self.game_keys.native_exit_started = None;
         }
         self.poll_keyboard_blocks(ctx);
         self.poll_pad_test(ctx);
@@ -1047,7 +1364,7 @@ impl App {
                 && let Err(e) = s.set_typing(typing)
             {
                 self.stop_local_keys();
-                self.key_release_failed(format!("Keyboard session ended. {e:#}"));
+                self.key_release_failed(format!("Local key playback stopped. {e:#}"));
                 return;
             }
         }
@@ -1400,7 +1717,7 @@ impl App {
         if let Some(mut test) = self.game_keys.tester.take()
             && let Err(e) = test.sensor.stop()
         {
-            self.info(format!("Controller test stopped. {e:#}"));
+            self.key_release_failed(format!("Controller test stopped. {e:#}"));
         }
     }
 
@@ -1414,6 +1731,9 @@ impl App {
             && self.product.shows_controller(pid)
             && !self.stopped
             && !self.closing
+            && !self.exit_after_io
+            && !self.hardware.inventory_failed()
+            && self.game_keys.release_error.is_none()
             && self.game_keys.armed.is_none()
             && self.game_keys.linked.is_empty()
             && self.recorder.is_none()
@@ -1543,12 +1863,213 @@ impl App {
 }
 
 #[cfg(all(test, windows))]
-mod hybrid_transition_tests {
+pub(in crate::ui) mod hybrid_transition_tests {
     use super::*;
+    use crate::catalog::{gaming, units::Unit};
+    use crate::model::Slot;
+    use crate::product::{Preference, preference_key};
+
+    pub(in crate::ui) fn keyboard(pid: u16) -> App {
+        let mut app = App::workspace(&Context::default());
+        app.hardware.connected = vec![pid];
+        app.hardware.selected = Some(pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"keyboard", 1));
+        app.switching.observe(
+            pid,
+            1,
+            Some(Slot {
+                id: 1,
+                label: "Default".into(),
+                identity: Some([1; 16]),
+            }),
+        );
+        let set = app
+            .library
+            .products
+            .entry(PRODUCTS[&pid].model)
+            .or_default();
+        let prefs = set.preferences.entry(set.selected.clone()).or_default();
+        for label in [
+            gaming::hybrid::opt_in_key(pid).unwrap(),
+            gaming::hybrid::ALT_TAB,
+        ] {
+            prefs.insert(
+                preference_key("Customize", gaming::TITLE, label),
+                Preference::Toggle(true),
+            );
+        }
+        app
+    }
+
+    fn inactive(app: &mut App, pid: u16) {
+        app.poll_hybrid(&Context::default());
+        assert!(!app.hybrid_opted_in(pid));
+        assert!(app.hybrid_desired().is_none());
+        assert!(app.game_keys.hybrid.active_unit().is_none());
+        assert!(app.keyboard_block_status().is_none());
+        assert!(app.pending.is_none());
+    }
+
+    fn start(app: &mut App, pid: u16) -> anyhow::Result<()> {
+        app.arm_hybrid(
+            pid,
+            "Default",
+            crate::game_input::blocking::hybrid::keys(true, false),
+        )
+    }
+
+    #[test]
+    fn stale_profile_or_shortcut_warning_cannot_authorize_different_choices() {
+        use crate::game_input::blocking::hybrid::keys;
+        for pid in [0x02b3, 0x02b4] {
+            let mut app = keyboard(pid);
+            assert!(app.arm_hybrid(pid, "Old", keys(true, false)).is_err());
+            assert!(app.arm_hybrid(pid, "Default", keys(false, false)).is_err());
+            assert!(app.arm_hybrid(pid, "Default", keys(false, true)).is_err());
+            assert!(app.arm_hybrid(pid, "Default", keys(true, true)).is_err());
+            inactive(&mut app, pid);
+        }
+    }
+
+    #[test]
+    fn imported_or_copied_shortcut_choices_never_authorize_a_session() -> anyhow::Result<()> {
+        for pid in [0x02b3, 0x02b4] {
+            let mut app = keyboard(pid);
+            let model = PRODUCTS[&pid].model;
+            let portable = app.library.products[&model].clone();
+            let other = if pid == 0x02b3 { 0x02b4 } else { 0x02b3 };
+            inactive(&mut app, pid);
+            start(&mut app, pid)?;
+            let approval = app
+                .hybrid_desired()
+                .expect("activation for this exact route");
+            assert!(approval.keys().tab && !approval.keys().close && !approval.keys().meta);
+            assert!(app.keyboard_block_status().is_some());
+            assert!(app.game_keys.hybrid.active_unit().is_none());
+            // Rechecking an unchanged profile can retain this local gesture.
+            app.review_changed_links();
+            assert!(app.hybrid_opted_in(pid));
+            assert!(!app.hybrid_opted_in(other));
+            let mut imported = keyboard(pid);
+            imported.library.products.insert(model, portable.clone());
+            inactive(&mut imported, pid);
+            let mut receiver = keyboard(other);
+            receiver.library.products.insert(model, portable);
+            assert!(start(&mut receiver, other).is_err());
+            inactive(&mut receiver, other);
+            let set = app.library.products.get_mut(&model).unwrap();
+            set.copy_active("Copied".into(), false);
+            assert!(gaming::hybrid::enabled_for(pid, &set.preferences["Copied"]));
+            app.review_changed_links();
+            inactive(&mut app, pid);
+            assert!(!app.hybrid_exit_needs_check());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_an_approved_scope_requires_another_local_gesture() -> anyhow::Result<()> {
+        let pid = 0x02b3;
+        let model = PRODUCTS[&pid].model;
+        for change in [
+            "mask",
+            "slot",
+            "identity",
+            "arrival",
+            "receiver",
+            "split",
+            "power",
+            "inventory",
+            "disconnect",
+            "release",
+            "exit",
+        ] {
+            let mut app = keyboard(pid);
+            start(&mut app, pid)?;
+            assert!(app.hybrid_exit_needs_check());
+            match change {
+                "mask" => {
+                    let prefs = app
+                        .library
+                        .products
+                        .get_mut(&model)
+                        .unwrap()
+                        .preferences
+                        .get_mut("Default")
+                        .unwrap();
+                    prefs.insert(
+                        preference_key("Customize", gaming::TITLE, gaming::hybrid::ALT_F4),
+                        Preference::Toggle(true),
+                    );
+                }
+                "slot" => {
+                    app.switching
+                        .observe(pid, 2, Some(Slot::named(2, "Player")));
+                }
+                "identity" => {
+                    app.switching
+                        .observe(pid, 1, Some(Slot::named(1, "Default")));
+                }
+                "arrival" => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"keyboard", 2));
+                }
+                "receiver" => {
+                    app.hardware.radios.insert(pid, 0x02b4);
+                }
+                "split" => {
+                    app.set_desktop_access(DesktopAccess::Hidden)?;
+                    app.game_keys.select_workspace();
+                }
+                "power" => {
+                    app.hybrid_power_changed(true, 1);
+                    app.hybrid_power_changed(false, 2);
+                }
+                "inventory" => app
+                    .hardware
+                    .discovered(Err("Temporary inventory failure".into())),
+                "disconnect" => app.disconnect_hybrid(pid),
+                "release" => app.game_keys.release_error = Some("Release failed".into()),
+                "exit" => assert_eq!(app.hybrid_exit_ready(&Context::default()), Some(true)),
+                _ => unreachable!(),
+            }
+            app.review_changed_links();
+            assert!(!app.hybrid_opted_in(pid), "{change}");
+            inactive(&mut app, pid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_resume_notification_cancels_an_approval_and_allows_a_fresh_start()
+    -> anyhow::Result<()> {
+        for pid in [0x02b3, 0x02b4] {
+            let mut app = keyboard(pid);
+            start(&mut app, pid)?;
+            let stale = app.hybrid_desired().unwrap();
+            app.hybrid_power_changed(false, 2);
+            inactive(&mut app, pid);
+            // Even an earlier queued copy cannot authorize current settings.
+            app.game_keys.hybrid_approval = Some(stale);
+            assert!(app.hybrid_desired().is_none());
+            app.review_changed_links();
+            inactive(&mut app, pid);
+            start(&mut app, pid)?;
+            app.hybrid_power_changed(false, 2);
+            assert!(app.hybrid_desired().is_some());
+            app.hybrid_power_changed(true, 3);
+            assert!(start(&mut app, pid).is_err());
+            app.hybrid_power_changed(false, 4);
+            inactive(&mut app, pid);
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_inventory_does_not_prove_hybrid_arrival_removed() {
-        use crate::catalog::units::Unit;
         let mut app = App::workspace(&Context::default());
         let unit = Unit::new(0x02b3, b"keyboard", 1);
         app.hardware.connected.push(unit.pid);
@@ -1678,6 +2199,49 @@ mod hybrid_transition_tests {
 mod tests {
     use super::*;
     use crate::game_input::quick::Quick;
+
+    #[test]
+    fn native_snap_tap_needs_the_same_profile_and_physical_connection() {
+        use crate::{catalog::units::Unit, model::Slot};
+        let pid = 0x02d4;
+        let unit = Unit::new(pid, b"keyboard", 1);
+        let slot = Slot {
+            id: 1,
+            label: "Player".into(),
+            identity: Some([1; 16]),
+        };
+        let mut app = App::workspace(&Context::default());
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        let current = |app: &App| app.native_tap_current(unit, &slot, "Default");
+        assert!(current(&app));
+        app.switching.observe(pid, 1, Some(slot.clone()));
+        assert!(current(&app));
+        app.switching.observe(pid, 1, None);
+        assert!(!current(&app));
+        app.switching.observe(
+            pid,
+            1,
+            Some(Slot {
+                identity: Some([2; 16]),
+                ..slot.clone()
+            }),
+        );
+        assert!(!current(&app));
+        app.switching.observe(pid, 1, Some(slot.clone()));
+        assert!(!app.native_tap_current(unit, &slot, "Copied"));
+        app.hardware.radios.insert(pid, 0x02d2);
+        assert!(!current(&app));
+        app.hardware.radios.remove(&pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"keyboard", 2));
+        assert!(!current(&app));
+        app.hardware.arrivals.insert(pid, unit);
+        assert!(current(&app));
+        app.exit_after_io = true;
+        assert!(!current(&app));
+    }
 
     #[test]
     fn tartarus_grid_warning_is_visible_before_both_travel_tests() -> anyhow::Result<()> {

@@ -61,7 +61,7 @@ impl App {
             Job::StoreButton(plan) => plan.target().pid,
             // Regular button edits use bank zero. Perfect 180 transitions
             // also touch a stored assignment and need the linked slot.
-            Job::Button(target, Some(edit)) => {
+            Job::Button(target, Some(edit), ..) => {
                 if self.live_catalog_profile(target.pid)
                     && edit.old[0] != 22
                     && edit.binding.kind != ActionKind::Perfect180

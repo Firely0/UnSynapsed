@@ -1,26 +1,16 @@
 //! One window and tray. Each duplicate USB device gets its own editor,
 //! worker queue, readback cache and local playback state. There is no mutable
 //! process-wide "currently selected" hardware target.
+mod api;
+mod exit;
 use super::game_keys::DesktopAccess;
 use super::*;
 use crate::catalog::{
     PRODUCTS,
     units::{Scope, Unit},
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
-
-type InventoryEntry = (u16, usize, Option<Unit>, Option<(u8, bool)>);
-
-const API_RETRY_DELAY: Duration = Duration::from_secs(5);
-
-fn api_retry_wait(retry_at: Option<Instant>, now: Instant) -> Duration {
-    retry_at.map_or(Duration::ZERO, |deadline| {
-        deadline.saturating_duration_since(now)
-    })
-}
+use exit::Exit;
+use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Destination {
@@ -60,6 +50,15 @@ impl LightingPreference {
     }
 }
 
+// The tray and updater move with the visible editor. Their settings only
+// belong to the primary desktop file, even when a numbered device is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WindowOptions {
+    pub start_in_tray: bool,
+    pub show_changelog_after_updates: bool,
+    pub changelog_devices_expanded: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
@@ -70,11 +69,17 @@ pub(super) struct Navigation {
     #[cfg(target_os = "macos")]
     pub menu_temperatures_request: Option<bool>,
     pub cards: Vec<Card>,
+    // Actual endpoints, before dashboard display aliases.
+    endpoints: Vec<u16>,
+    // An editor can outlive its USB arrival while a draft is still open.
+    detached: bool,
     pub lighting_request: Option<(LightingPreference, bool)>,
     pub lighting_retry: Option<LightingPreference>,
     pub language_request: Option<Language>,
     pub game_lighting: bool,
-    pub api_status: &'static str,
+    pub window: WindowOptions,
+    pub window_request: Option<WindowOptions>,
+    pub api: api::Host,
     #[cfg(windows)]
     pub presentation: Presentation,
     next: Option<Destination>,
@@ -115,8 +120,15 @@ impl App {
             self.hardware.power_rules.clear();
         }
     }
+    pub(super) fn navigation_blocked(&self) -> bool {
+        self.welcome.is_some()
+            || self.updates.modal()
+            || self.import_modal()
+            || self.onboard.is_some()
+    }
+
     pub(super) fn change_device(&mut self, dest: Destination) {
-        if self.defer_assignment(assignment::Leave::Physical(dest)) {
+        if self.navigation_blocked() || self.defer_assignment(assignment::Leave::Physical(dest)) {
             return;
         }
         if self.game_keys.blocks.is_some()
@@ -196,16 +208,53 @@ impl App {
     }
 }
 
+impl App {
+    // A paired receiver can synthesize a cable card for display. Match
+    // release notes and feature badges to the real connection instead.
+    fn inventory_available(&self) -> bool {
+        !self.stopped && !self.hardware.inventory_failed() && !self.devices.detached
+    }
+
+    pub(super) fn local_endpoints(&self) -> impl Iterator<Item = u16> + '_ {
+        let available = self.inventory_available();
+        self.hardware
+            .connected
+            .iter()
+            .copied()
+            .chain(self.hardware.paired_routes.iter().filter_map(|&id| {
+                let route = crate::model::route(id);
+                self.hardware
+                    .connected
+                    .contains(&route.pid)
+                    .then(|| route.paired())
+                    .flatten()
+            }))
+            .filter(move |_| available)
+    }
+
+    pub(super) fn connected_products(&self) -> Vec<&'static crate::catalog::Product> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.local_endpoints()
+            .chain(self.devices.endpoints.iter().copied())
+            .filter(|&pid| seen.insert(pid))
+            .filter_map(|pid| PRODUCTS.get(&pid))
+            .collect()
+    }
+}
+
 pub(crate) struct Window {
-    api: Option<crate::local_api::Server>,
-    api_applied: Option<crate::local_api::Config>,
-    api_retry_at: Option<Instant>,
-    api_next_publish: Option<Instant>,
+    exit: Exit,
     chroma: crate::chroma::Host,
     primary: Scope,
     main: Box<App>,
     peers: BTreeMap<Unit, Box<App>>,
     numbers: BTreeMap<Unit, usize>,
+    // A detached secondary editor cannot keep a recovery notice on screen.
+    // Hold only product + display number, never a hardware identifier.
+    check_taps: std::collections::BTreeSet<(u16, usize)>,
+    // A dropped worker or editor cannot subsequently verify a failed
+    // release. A new connection carries no evidence about the old one.
+    release_failed: bool,
     active: Option<Unit>,
     // A global opt-out also disarms numbered devices first seen later.
     allow_startup_lighting: bool,
@@ -221,16 +270,15 @@ impl Window {
         let chroma = crate::chroma::Host::default();
         let _ = main.worker.chroma.set(chroma.feed());
         Self {
-            api: None,
-            api_applied: None,
-            api_retry_at: None,
-            api_next_publish: None,
+            exit: Exit::Open,
             chroma,
             primary,
             allow_startup_lighting: !main.hardware.lighting_disabled,
             main,
             peers: Default::default(),
             numbers: Default::default(),
+            check_taps: Default::default(),
+            release_failed: false,
             active: None,
             allow_retained: true,
         }
@@ -279,6 +327,24 @@ impl Window {
             self.foreground(|app| app.info(preference.failure()));
         }
     }
+    fn show_detached_taps(&mut self) {
+        if self.check_taps.is_empty() || self.foreground(|app| app.desk.message.is_some()) {
+            return;
+        }
+        let devices = std::mem::take(&mut self.check_taps)
+            .into_iter()
+            .map(|(pid, number)| {
+                let name = PRODUCTS
+                    .get(&pid)
+                    .map_or_else(|| format!("{pid:04X}"), |p| p.name.to_owned());
+                format!("{name} ({number})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.foreground(|app| app.info(format!("{} · {devices}\n\n{}",
+            tr("Check Snap Tap"), tr("The original connection or profile is no longer selected. Check the table manually."))));
+    }
+
     fn synchronize(&mut self, ctx: &Context) {
         #[cfg(target_os = "macos")]
         {
@@ -298,25 +364,54 @@ impl Window {
         }
         let game_lighting = self.main.game_lighting_enabled();
         self.main.devices.game_lighting = game_lighting;
+        if game_lighting {
+            self.main.devices.api.reserve_chroma_port();
+        }
         if !cfg!(test) {
             self.chroma.set(game_lighting);
         }
+        // Collect badges only while setup is open. Each editor knows its own
+        // physical route, selected profile and available desktop features.
+        let setup = self.foreground(|app| app.welcome.is_some());
+        let mut other_features = Vec::new();
+        let root_available = self.main.inventory_available();
         let units = &self.main.hardware.units;
         let active = self.active;
+        let mut retired_taps = Vec::new();
         self.peers.retain(|unit, app| {
             let keep = Some(*unit) == active || units.contains(unit);
-            #[cfg(windows)]
             if !keep {
-                // The main inventory no longer contains this exact split
-                // arrival. Retire its quarantine before dropping the editor.
-                Scope::Device(*unit).run(|| app.retire_hybrid_arrival(*unit));
+                Scope::Device(*unit).run(|| {
+                    #[cfg(windows)]
+                    app.retire_hybrid_arrival(*unit);
+                    app.stop_keyboard_blocks();
+                    self.release_failed |= !app.stop_foreground_inputs_for_exit();
+                    self.release_failed |= !app.stop_playback_for_exit();
+                    // Revoke now, then inspect the result after Worker::drop
+                    // has joined the original worker. Never use a replacement.
+                    app.stop_native_taps();
+                    let number = app.devices.current.map(|(_, n)| n);
+                    for (_, lease) in std::mem::take(&mut app.game_keys.native_tap).into_values() {
+                        retired_taps.push((number, lease));
+                    }
+                });
             }
-            #[cfg(not(windows))]
-            let _ = app;
             keep
         });
+        for (number, lease) in retired_taps {
+            if lease.status() != crate::catalog::onboard::actuation::priority::GateStatus::Done {
+                self.release_failed = true;
+                if let Some(number) = number {
+                    self.check_taps.insert((lease.unit().pid, number));
+                }
+            }
+        }
+        self.main.devices.endpoints.clear();
         if units.is_empty() && self.peers.is_empty() {
             self.main.devices.cards.clear();
+            if let Some(welcome) = &mut self.main.welcome {
+                welcome.other_features.clear();
+            }
             return;
         }
         let mut cards = Vec::new();
@@ -341,6 +436,18 @@ impl Window {
             if Some(unit) != active {
                 Scope::Device(unit).run(|| app.background(ctx));
             }
+            app.devices.detached = !root_available;
+            if app.inventory_available() {
+                if app.hardware.connected.is_empty() && !app.hardware.inventory_current {
+                    // The primary saw this arrival before its first editor scan.
+                    self.main.devices.endpoints.push(unit.pid);
+                } else {
+                    self.main.devices.endpoints.extend(app.local_endpoints());
+                }
+                if setup && Some(unit) != active {
+                    Scope::Device(unit).run(|| app.collect_setup_features(&mut other_features));
+                }
+            }
             let mut pids = desktop::device_pids(&app.hardware);
             if pids.is_empty() && PRODUCTS[&unit.pid].variant != "Shared" {
                 pids.push(unit.pid);
@@ -361,12 +468,28 @@ impl Window {
         let primary = desktop::device_pids(&self.main.hardware);
         if let Some(unit) = active {
             let app = self.peers.get_mut(&unit).unwrap();
+            app.devices.detached = !root_available || !units.contains(&unit);
+            app.devices
+                .endpoints
+                .clone_from(&self.main.devices.endpoints);
+            app.devices.endpoints.extend(self.main.local_endpoints());
+            if let Some(welcome) = &mut app.welcome {
+                self.primary
+                    .run(|| self.main.collect_setup_features(&mut other_features));
+                welcome.other_features = other_features;
+            }
             app.devices.primary = primary;
             app.devices.cards.clone_from(&cards);
+        } else if let Some(welcome) = &mut self.main.welcome {
+            welcome.other_features = other_features;
         }
         self.main.devices.cards = cards;
     }
     fn navigate(&mut self, dest: Destination) {
+        // An update prompt can open after a tab click in the same frame.
+        if self.foreground(|a| a.navigation_blocked()) {
+            return;
+        }
         let (next, pid) = match dest {
             Destination::Device(unit, pid) => {
                 if self.main.devices.card(unit, pid).is_none() {
@@ -487,6 +610,11 @@ impl Window {
         true
     }
     fn tray_choice(&mut self, item: crate::tray::Item) {
+        // Open bypasses the profile switch checks, so guard even when the
+        // menu points at the current editor. Show the existing dialog.
+        if self.foreground(|a| a.navigation_blocked()) {
+            return;
+        }
         if item.unit.is_some_and(|unit| {
             !self.main.hardware.units.contains(&unit) || !self.peers.contains_key(&unit)
         }) {
@@ -545,7 +673,7 @@ impl Window {
         app.hardware.dock_route(pid).map_or(pid, |r| r.id)
     }
     fn cached_charge(app: &App, pid: u16) -> Option<(u8, bool)> {
-        if app.stopped || app.hardware.scan_failed() {
+        if app.stopped || app.hardware.inventory_failed() {
             return None;
         }
         match Screen::dedicated(pid) {
@@ -562,181 +690,46 @@ impl Window {
         }
     }
 
-    // Cached readings only. Never open a device for the API.
-    fn cached_inventory(&self) -> Vec<InventoryEntry> {
-        let mut rows = Vec::new();
-        for pid in desktop::device_pids(&self.main.hardware) {
-            let charge = Self::cached_charge(&self.main, pid);
-            rows.push((pid, 0, None, charge));
-        }
-        for card in &self.main.devices.cards {
-            rows.push((card.pid, card.number, Some(card.unit), card.charge));
-        }
-        rows
-    }
-
-    fn cached_performance(&self, pid: u16, unit: Option<Unit>) -> (Option<u16>, Option<[u16; 2]>) {
-        use crate::catalog::Value;
-        let app = match unit {
-            Some(unit) => match self.peers.get(&unit) {
-                Some(app) => app,
-                None => return (None, None),
-            },
-            None => &self.main,
-        };
-        if app.stopped || app.hardware.scan_failed() {
-            return (None, None);
-        }
-        if matches!(Screen::dedicated(pid), Some(screen) if screen != Screen::Pairing) {
-            return if app.online && app.pid == Self::mouse_route(app, pid) {
-                (
-                    app.snap.hz.or(app.snap.shared_hz),
-                    (app.snap.complete(Section::Sensor) && !app.snap.dpi.contains(&0))
-                        .then_some(app.snap.dpi),
-                )
-            } else {
-                (None, None)
-            };
-        }
-        let selected = app.hardware.selected == Some(pid);
-        let rate = if let Some(rows) = app.hardware.polling.get(&pid) {
-            let slot = app.active_catalog_slot(pid);
-            rows.iter()
-                .find(|s| s.slot == 0 || Some(s.slot) == slot)
-                .and_then(|s| s.rate)
-        } else if selected {
-            app.hardware
-                .readings
-                .iter()
-                .find_map(|(c, value, _)| match value {
-                    Ok(Value::Polling(hz)) if c.polling_control() => Some(*hz),
-                    _ => None,
-                })
-        } else {
-            None
-        };
-        let dpi = if selected && PRODUCTS.get(&pid).is_some_and(|p| p.family == "Mouse") {
-            app.hardware
-                .readings
-                .iter()
-                .find_map(|(_, value, _)| match value {
-                    Ok(Value::Dpi(x, y)) => Some([*x, *y]),
-                    _ => None,
-                })
-        } else {
-            None
-        };
-        (rate, dpi)
-    }
-
-    fn synchronize_api(&mut self, ctx: &Context) {
-        if cfg!(test) {
-            return;
-        }
-        let config = self.main.api_config();
-        if self.api_applied.as_ref() != Some(config) {
-            self.api.take();
-            self.api_retry_at = None;
-            self.api_applied = Some(config.clone());
-        }
-        if !config.enabled {
-            self.main.devices.api_status = "Disabled";
-            return;
-        }
-        if !config.valid_token() || config.port == 0 {
-            self.main.devices.api_status = "API unavailable; check port or token";
-            return;
-        }
-        if self.api.as_ref().is_some_and(|server| !server.running()) {
-            self.api.take();
-            self.api_retry_at = Some(Instant::now() + API_RETRY_DELAY);
-            self.main.devices.api_status = "API unavailable; check port or token";
-            ctx.request_repaint_after(API_RETRY_DELAY);
-            return;
-        }
-        if self.api.is_some() {
-            return;
-        }
-        let wait = api_retry_wait(self.api_retry_at, Instant::now());
-        if !wait.is_zero() {
-            ctx.request_repaint_after(wait);
-            return;
-        }
-        match crate::local_api::Server::start(config) {
-            Ok(server) => {
-                self.api = Some(server);
-                self.api_next_publish = None;
-                self.api_retry_at = None;
-                self.main.devices.api_status = "Running";
-            }
-            Err(e) => {
-                eprintln!("Local API unavailable: {e}");
-                self.main.devices.api_status = "API unavailable; check port or token";
-                self.api_retry_at = Some(Instant::now() + API_RETRY_DELAY);
-                ctx.request_repaint_after(API_RETRY_DELAY);
-            }
-        }
-    }
-
-    fn publish_api(&mut self, ctx: &Context) {
-        let Some(api) = &self.api else {
-            return;
-        };
-        let now = Instant::now();
-        if let Some(next) = self.api_next_publish
-            && next > now
-        {
-            ctx.request_repaint_after(next - now);
-            return;
-        }
-        self.api_next_publish = Some(now + Duration::from_millis(200));
-        let rows: Vec<_> = self
-            .cached_inventory()
-            .into_iter()
-            .filter_map(|(pid, number, unit, charge)| {
-                let p = PRODUCTS.get(&pid)?;
-                let (rate, dpi) = self.cached_performance(pid, unit);
-                Some(serde_json::json!({
-                    "pid": format!("{pid:04X}"), "instance": number,
-                    "name": p.name, "family": p.family, "variant": p.variant,
-                    "battery_percent": charge.map(|(level, _)| level),
-                    "charging": charge.map(|(_, charging)| charging),
-                    "polling_hz": rate, "dpi": dpi,
-                }))
-            })
-            .collect();
-        api.publish(serde_json::Value::Array(rows));
-    }
-
-    // The Wayland tray can own this session without a native window or GL frame.
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
+        if self.foreground(|app| app.closing) {
+            return self.finish_exit(ctx);
+        }
         // Revoke a retained mapping before recording or dispatching any
         // newly enabled shortcuts. Recheck after inventory before peers run.
         if !self.sync_desktop_access() {
+            // A stalled keyboard handoff must not leave a revoked API
+            // token active even for one frame.
+            self.main.devices.api.revoke();
             ctx.request_repaint();
-            return self.main.closing;
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            return false;
         }
         let (closing, waiting) = self.foreground(|a| {
             a.tick(ctx);
             (a.closing, a.exit_after_io)
         });
-        if !closing && !waiting {
+        if closing {
+            return self.finish_exit(ctx);
+        }
+        if !waiting {
             if self.active.is_some() {
                 self.primary.run(|| self.main.background(ctx));
             }
             if !self.sync_desktop_access() {
+                self.main.devices.api.revoke();
                 ctx.request_repaint();
-                return closing;
+                return false;
             }
             self.synchronize(ctx);
             self.synchronize_api(ctx);
             self.publish_api(ctx);
             self.tray_choices();
+        } else {
+            self.main.devices.api.revoke();
         }
-        if closing || waiting {
-            self.api.take();
-        }
-        closing
+        false
     }
 }
 impl eframe::App for Window {
@@ -744,9 +737,15 @@ impl eframe::App for Window {
         self.tick(ctx);
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
+        if self.exit_dialog(root.ctx()) {
+            return;
+        }
+        self.show_detached_taps();
         #[cfg(windows)]
         let preferred = self.main.desktop_composition();
-        let (next, lighting, tabs, language) = self.foreground(|a| {
+        let options = self.main.window_options();
+        let (next, lighting, tabs, language, request) = self.foreground(|a| {
+            a.devices.window = options;
             #[cfg(windows)]
             {
                 a.devices.presentation.preferred = preferred;
@@ -762,8 +761,13 @@ impl eframe::App for Window {
                 a.devices.lighting_request.take(),
                 a.desk.tabs.take_changes(),
                 a.devices.language_request.take(),
+                a.devices.window_request.take(),
             )
         });
+        if self.foreground(|app| app.closing) {
+            root.ctx().request_repaint();
+            return;
+        }
         if let Some(language) = language {
             if self.primary.run(|| self.main.save_language(language)) {
                 self.main.translate_empty_macro(language);
@@ -815,6 +819,15 @@ impl eframe::App for Window {
             }
             root.ctx().request_repaint();
         }
+        if let Some(options) = request {
+            if !self.primary.run(|| self.main.save_window_options(options))
+                && self.active.is_some()
+                && let Some(error) = self.main.desk.message.take()
+            {
+                self.foreground(|app| app.info(error));
+            }
+            root.ctx().request_repaint();
+        }
         if let Some(dest) = next {
             self.navigate(dest);
             root.ctx().request_repaint();
@@ -826,6 +839,71 @@ impl eframe::App for Window {
 mod tests {
     use super::*;
     mod desktop_inputs;
+
+    #[test]
+    fn detached_keyboard_warning_survives_an_existing_dialog_and_is_delivered_once() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window.main.info("previous");
+        window.check_taps.insert((0x02A6, 2));
+        window.show_detached_taps();
+        assert_eq!(window.main.desk.message.take().as_deref(), Some("previous"));
+        window.show_detached_taps();
+        let message = window.main.desk.message.take().unwrap();
+        assert!(message.contains(PRODUCTS[&0x02A6].name));
+        assert!(message.contains("(2)"));
+        assert!(message.contains(tr("Check Snap Tap")));
+        window.show_detached_taps();
+        assert!(window.main.desk.message.is_none());
+    }
+
+    #[test]
+    fn window_preferences_from_a_second_editor_are_saved_on_the_primary() {
+        use eframe::App as _;
+
+        let ctx = Context::default();
+        configure(&ctx);
+        let main = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let unit = Unit::new(0xc4, b"second", 1);
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window.main.test_desktop(&main);
+        let mut secondary = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        secondary.devices.current = Some((unit, 2));
+        secondary.test_desktop(&other);
+        window.peers.insert(unit, secondary);
+        window.focus_workspace(Some(unit));
+        let mut frame = eframe::Frame::_new_kittest();
+        for show in [false, true] {
+            let options = WindowOptions {
+                start_in_tray: !show,
+                show_changelog_after_updates: show,
+                changelog_devices_expanded: show,
+            };
+            window.foreground(|app| app.devices.window_request = Some(options));
+            offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+            assert!(!other.path().join("desktop.json").exists());
+            window.main.test_desktop(&main);
+            assert_eq!(window.main.window_options(), options);
+            offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+            window.foreground(|app| {
+                assert_eq!(app.window_options(), options);
+                assert!(app.devices.window_request.is_none());
+            });
+        }
+        let path = main.path().join("desktop.json");
+        let concurrent = br#"{"hide_notices":true}"#;
+        std::fs::write(&path, concurrent).unwrap();
+        window.foreground(|app| {
+            app.desk.message = None;
+            app.devices.window_request = Some(WindowOptions::default());
+        });
+        offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+        assert!(window.peers[&unit].desk.message.is_some());
+        assert!(window.main.window_options().show_changelog_after_updates);
+        assert!(!other.path().join("desktop.json").exists());
+        assert_eq!(std::fs::read(path).unwrap(), concurrent);
+    }
 
     #[test]
     fn a_locked_desktop_cannot_keep_lighting_running_and_save_can_be_retried() {
@@ -950,66 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn api_keeps_mouse_readings_on_the_current_connection_and_unit() {
-        let ctx = Context::default();
-        let mut window = Window::create(|| App::workspace(&ctx));
-        let pid = WIRED;
-        let app = &mut window.main;
-        app.pid = DOCK;
-        app.online = true;
-        app.hardware.connected = vec![DOCK];
-        app.hardware.paired_routes.insert(DOCK);
-        app.snap.hz = Some(8000);
-        app.snap.dpi = [3200, 3200];
-        app.snap.battery = Some(78);
-        app.snap.charging = true;
-        assert_eq!(Window::cached_charge(app, DOCK), None);
-        assert_eq!(Window::cached_charge(app, pid), Some((78, true)));
-        assert_eq!(
-            window.cached_performance(pid, None),
-            (Some(8000), Some([3200; 2]))
-        );
-        assert_eq!(
-            window.cached_performance(pid, Some(Unit::new(DOCK, b"other", 1))),
-            (None, None)
-        );
-        window.main.hardware.paired_routes.clear();
-        window.main.hardware.connected.push(pid);
-        assert_eq!(Window::cached_charge(&window.main, pid), None);
-        assert_eq!(window.cached_performance(pid, None), (None, None));
-        window.main.pid = pid;
-        window.main.snap.dpi = [0, 0];
-        assert_eq!(window.cached_performance(pid, None), (Some(8000), None));
-        window.main.stopped = true;
-        assert_eq!(Window::cached_charge(&window.main, pid), None);
-        assert_eq!(window.cached_performance(pid, None), (None, None));
-        window.main.stopped = false;
-        window
-            .main
-            .hardware
-            .refresh(Err("Scan failed".into()), false);
-        assert_eq!(Window::cached_charge(&window.main, pid), None);
-        assert_eq!(window.cached_performance(pid, None), (None, None));
-    }
-
-    #[test]
-    fn api_retry_wait_is_bounded_and_expires() {
-        let now = Instant::now();
-        let deadline = now + API_RETRY_DELAY;
-        assert_eq!(api_retry_wait(None, now), Duration::ZERO);
-        assert_eq!(api_retry_wait(Some(deadline), now), API_RETRY_DELAY);
-        assert_eq!(
-            api_retry_wait(Some(deadline), now + Duration::from_secs(2)),
-            Duration::from_secs(3)
-        );
-        assert_eq!(api_retry_wait(Some(deadline), deadline), Duration::ZERO);
-        assert_eq!(
-            api_retry_wait(Some(deadline), deadline + Duration::from_secs(1)),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
     fn changing_language_from_a_second_device_only_updates_the_main_preferences() {
         use eframe::App as _;
 
@@ -1120,6 +1138,10 @@ mod tests {
         };
         let (a, b) = (choice(first), choice(second));
         assert!(!a.same_device(&b));
+        window.main.welcome = Some(crate::ui::welcome::Welcome::new());
+        window.tray_choice(b.clone());
+        assert_eq!(window.active, None);
+        assert!(window.main.welcome.take().is_some());
         window.tray_choice(b);
         assert_eq!(window.active, Some(second));
         assert!(window.peers[&second].live_catalog_profile(pid));
@@ -1128,6 +1150,139 @@ mod tests {
         window.tray_choice(a);
         assert_eq!(window.active, Some(second));
         assert!(window.peers[&second].desk.message.is_some());
+    }
+
+    #[test]
+    fn setup_uses_each_editors_route_and_forgets_failed_or_detached_arrivals() {
+        use crate::ui::style::FeatureDisclosure as Badge;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let cable = Unit::new(0xaa, b"cable", 1);
+        let dock = Unit::new(0xa4, b"dock", 2);
+        let direct = Unit::new(0xab, b"radio", 3);
+        let twin = Unit::new(0xab, b"twin", 4);
+        for (unit, number) in [(cable, 1), (dock, 1), (direct, 2), (twin, 3)] {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, number));
+            app.hardware.discovered(Ok(if unit == dock {
+                vec![dock.pid, direct.pid]
+            } else {
+                vec![unit.pid]
+            }));
+            app.hardware.inventory_current = true;
+            if unit == dock {
+                app.hardware.radios.insert(direct.pid, dock.pid);
+            }
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![cable, dock, direct, twin];
+        window.main.welcome = Some(welcome::Welcome::new());
+        window.synchronize(&ctx);
+        let features = &window.main.welcome.as_ref().unwrap().other_features;
+        let dimming = |pid, receiver, badge| {
+            features
+                .iter()
+                .find(|entry| {
+                    entry.pid == pid
+                        && entry.receiver == receiver
+                        && entry.rows.contains(&("Smart Dimming", badge))
+                })
+                .unwrap()
+                .number
+        };
+        assert_eq!(
+            dimming(cable.pid, None, Badge::UNOFFICIAL_NATIVE_BETA),
+            Some(1)
+        );
+        assert_eq!(
+            dimming(direct.pid, Some(dock.pid), Badge::UNOFFICIAL_NATIVE_BETA),
+            Some(1)
+        );
+        // Both USB dongles expose the same software fallback.
+        assert_eq!(
+            dimming(direct.pid, None, Badge::software_dimming(0xaa)),
+            None
+        );
+        assert_eq!(features.iter().filter(|e| e.pid == direct.pid).count(), 2);
+        assert_eq!(
+            window
+                .main
+                .connected_products()
+                .iter()
+                .filter(|p| p.pid == direct.pid)
+                .count(),
+            1
+        );
+        assert!(window.peers.values().all(|app| app.pending.is_none()));
+
+        // A failed peer scan must not be mistaken for a pending first scan.
+        window
+            .peers
+            .get_mut(&cable)
+            .unwrap()
+            .hardware
+            .refresh(Err("offline".into()), false);
+        window.synchronize(&ctx);
+        assert!(
+            !window
+                .main
+                .connected_products()
+                .iter()
+                .any(|p| p.pid == cable.pid)
+        );
+        assert!(
+            !window
+                .main
+                .welcome
+                .as_ref()
+                .unwrap()
+                .other_features
+                .iter()
+                .any(|e| e.pid == cable.pid)
+        );
+        // Retain editors on a root scan error without claiming their endpoints.
+        window.main.hardware.refresh(Err("offline".into()), false);
+        window.synchronize(&ctx);
+        assert!(window.main.connected_products().is_empty());
+        assert!(
+            window
+                .main
+                .welcome
+                .as_ref()
+                .unwrap()
+                .other_features
+                .is_empty()
+        );
+        assert_eq!(window.peers.len(), 4);
+    }
+
+    #[test]
+    fn setup_in_a_retained_editor_uses_the_primary_route_after_unplug() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let unit = Unit::new(0xab, b"detached", 1);
+        let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        app.devices.current = Some((unit, 1));
+        app.hardware.discovered(Ok(vec![unit.pid]));
+        app.welcome = Some(welcome::Welcome::new());
+        window.peers.insert(unit, app);
+        window.active = Some(unit);
+        window.main.hardware.discovered(Ok(vec![0xaa]));
+        window.synchronize(&ctx);
+        let app = &window.peers[&unit];
+        assert!(app.local_endpoints().next().is_none());
+        assert_eq!(
+            app.connected_products()
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>(),
+            [0xaa]
+        );
+        let features = &app.welcome.as_ref().unwrap().other_features;
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].pid, 0xaa);
+        assert_eq!(features[0].number, None);
+        assert!(app.pending.is_none() && window.main.pending.is_none());
     }
 
     #[test]
@@ -1156,6 +1311,10 @@ mod tests {
         window.synchronize(&ctx);
         assert!(window.peers.values().all(|a| !a.hardware.lighting_disabled));
         assert_eq!(window.main.devices.cards.len(), 2);
+        // Each unit has a card, but shared setup and release notes list
+        // this product once, even when no primary device owns its PID.
+        let products = window.main.connected_products();
+        assert_eq!(products.iter().map(|p| p.pid).collect::<Vec<_>>(), [pid]);
         for (unit, profile) in [
             (first, "profile 0"),
             (second, "profile 1"),

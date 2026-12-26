@@ -1,9 +1,10 @@
 //! Opt-in Windows sleep and shutdown notifications. No device access or profile changes.
+use super::notifications::{self, Events, Source};
 use super::{Capabilities, Event, Transition};
 use crate::wake::Wake;
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -11,7 +12,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 thread_local! {
-    static EVENTS: std::cell::RefCell<Option<(Sender<Event>, Wake)>> = const { std::cell::RefCell::new(None) };
+    static EVENTS: std::cell::RefCell<Option<Source>> = const { std::cell::RefCell::new(None) };
 }
 
 fn sleep_event(message: u32, code: WPARAM) -> Option<Event> {
@@ -49,14 +50,19 @@ unsafe extern "system" fn window_proc(
     if message == WM_QUERYENDSESSION {
         return 1; // Never veto or block a session-end query.
     }
+    if message == WM_DESTROY {
+        // DefWindowProc may destroy this window in response to WM_CLOSE.
+        // End the queue as well, even when the monitor did not request it.
+        drop(EVENTS.with_borrow_mut(Option::take));
+        unsafe { PostQuitMessage(0) };
+        return 0;
+    }
     if let Some(event) =
         sleep_event(message, wparam).or_else(|| shutdown_event(message, wparam, lparam))
     {
-        EVENTS.with(|events| {
-            if let Some((sender, wake)) = events.borrow().as_ref()
-                && sender.send(event).is_ok()
-            {
-                wake.now();
+        EVENTS.with_borrow(|events| {
+            if let Some(source) = events {
+                source.send(event);
             }
         });
         return 1;
@@ -68,7 +74,7 @@ unsafe extern "system" fn window_proc(
 /// A message-only window would not receive broadcast power notifications.
 /// Dropping the monitor stops the thread and destroys its window.
 pub struct Monitor {
-    events: Receiver<Event>,
+    events: Events,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
@@ -79,11 +85,11 @@ impl Monitor {
     }
 
     pub fn start_with_wake(wake: Wake) -> io::Result<Self> {
-        let (sender, events) = mpsc::channel();
+        let (source, events) = notifications::channel(wake);
         let (ready, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("power-events".into())
-            .spawn(move || run(sender, ready, wake))?;
+            .spawn(move || run(source, ready))?;
         match started.recv() {
             Ok(Ok(thread_id)) => Ok(Self {
                 events,
@@ -101,9 +107,10 @@ impl Monitor {
     }
 
     pub fn capabilities(&self) -> Capabilities {
+        let live = self.events.live();
         Capabilities {
-            sleep: self.thread.as_ref().is_some_and(|t| !t.is_finished()),
-            shutdown: self.thread.as_ref().is_some_and(|t| !t.is_finished()),
+            sleep: live,
+            shutdown: live,
         }
     }
 
@@ -115,7 +122,7 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            if !thread.is_finished() {
+            if self.events.live() && !thread.is_finished() {
                 // The startup handshake guarantees that the message queue exists.
                 let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
                 if posted == 0 && !thread.is_finished() {
@@ -128,7 +135,7 @@ impl Drop for Monitor {
     }
 }
 
-fn run(sender: Sender<Event>, ready: mpsc::SyncSender<io::Result<u32>>, wake: Wake) {
+fn run(source: Source, ready: mpsc::SyncSender<io::Result<u32>>) {
     unsafe {
         let id = GetCurrentThreadId();
         let name: Vec<u16> = format!("UnSynapsedPowerEvents-{id}\0")
@@ -149,7 +156,7 @@ fn run(sender: Sender<Event>, ready: mpsc::SyncSender<io::Result<u32>>, wake: Wa
             let _ = ready.send(Err(io::Error::last_os_error()));
             return;
         }
-        EVENTS.with(|events| *events.borrow_mut() = Some((sender, wake)));
+        EVENTS.set(Some(source));
         let hwnd = CreateWindowExW(
             0,
             name.as_ptr(),
@@ -177,7 +184,9 @@ fn run(sender: Sender<Event>, ready: mpsc::SyncSender<io::Result<u32>>, wake: Wa
                 DispatchMessageW(&message);
             }
         }
-        DestroyWindow(hwnd);
+        if EVENTS.with_borrow(Option::is_some) {
+            DestroyWindow(hwnd);
+        }
         UnregisterClassW(name.as_ptr(), instance);
     }
 }

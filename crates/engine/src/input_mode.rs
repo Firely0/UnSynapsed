@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     time::{Duration, Instant},
@@ -64,12 +65,67 @@ pub struct VerifyHybridNative {
 }
 pub struct Change {
     pid: u16,
-    start: Option<(Mode, Health)>,
+    start: Option<(Mode, Health, Option<HybridStart>)>,
     owner: Health,
     unit: Option<Unit>,
     stop_receipt: Option<StopReceipt>,
     deadline: Instant,
-    reply: SyncSender<Result<(), ModeFailure>>,
+    // Keep typed interruptions intact. Only a verified desktop change
+    // can resume automatic playback after a clean release.
+    reply: SyncSender<Result<()>>,
+}
+
+struct HybridStart {
+    unit: Unit,
+    identity: crate::model::Slot,
+    live: Arc<AtomicBool>,
+    power_generation: u64,
+}
+
+impl HybridStart {
+    fn authorized(&self) -> Result<()> {
+        ensure!(
+            self.live.load(Ordering::Acquire)
+                && crate::catalog::gaming::hybrid::test_connection(self.unit.pid)
+                && !self.unit.bluetooth
+                && self.unit != self.unit.persistent()
+                && self.identity.identifies_bank()
+                && onboard::spec(self.unit.pid)
+                    .is_some_and(|spec| (1..=spec.slots).contains(&self.identity.id)),
+            "Advanced Shortcut Control input not authorized"
+        );
+        Ok(())
+    }
+    fn check_unit(&self) -> Result<()> {
+        ensure!(
+            units::unique_usb(self.unit.pid)? == self.unit,
+            "Input connection changed"
+        );
+        Ok(())
+    }
+    fn preflight(
+        &self,
+        link: &mut Link,
+        deadline: Instant,
+        mut current: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.authorized()?;
+        current()?;
+        ensure!(link.pid == self.unit.pid, "Input connection changed");
+        crate::catalog::gaming::hybrid_identity(link, &self.identity)?;
+        if !crate::catalog::gaming::active_on(link)? {
+            // A real Fn toggle after the UI sample ends this attempt
+            // without revoking the independently approved UI session.
+            self.live.store(false, Ordering::Release);
+            bail!("Waiting for Gaming Mode");
+        }
+        onboard::guard(link, Some(self.identity.id))?;
+        current()?;
+        // Cancellation or another physical switch can race the LED GET.
+        self.authorized()?;
+        ensure!(Instant::now() < deadline, "Input setup request expired");
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -90,27 +146,6 @@ pub(crate) fn uncertain_restoration(message: String) -> anyhow::Error {
     ModeUncertain(message).into()
 }
 
-#[derive(Debug)]
-struct ModeFailure {
-    message: String,
-    uncertain: bool,
-}
-impl ModeFailure {
-    fn from_error(error: anyhow::Error) -> Self {
-        Self {
-            uncertain: restoration_uncertain(&error),
-            message: format!("{error:#}"),
-        }
-    }
-    fn into_error(self) -> anyhow::Error {
-        if self.uncertain {
-            ModeUncertain(self.message).into()
-        } else {
-            anyhow::Error::msg(self.message)
-        }
-    }
-}
-
 /// Queues a command on the thread that owns the device links. The sender
 /// returns false once that thread has stopped.
 #[derive(Clone)]
@@ -126,7 +161,7 @@ impl Host {
     fn change(
         &self,
         pid: u16,
-        start: Option<(Mode, Health)>,
+        start: Option<(Mode, Health, Option<HybridStart>)>,
         owner: Health,
         unit: Option<Unit>,
         stop_receipt: Option<StopReceipt>,
@@ -144,9 +179,9 @@ impl Host {
         }))?;
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| ModeUncertain(format!("Device mode did not respond: {e}")))?
-            .map_err(ModeFailure::into_error)
     }
-    /// Read-only recovery. The original scoped unit must still be present.
+    /// Explicit recovery on the original scoped unit. A retained owned
+    /// lease may restore its mode. Unknown modes are only ever read.
     /// The caller polls this reply without blocking the UI.
     pub fn verify_hybrid_native(
         &self,
@@ -169,32 +204,45 @@ impl Host {
             !matches!(mode, Mode::Hybrid { .. }),
             "Advanced Shortcut Control requires a physical scope"
         );
-        self.enter_inner(pid, mode, None)
+        self.enter_inner(pid, mode, None, None)
     }
-    /// Explicit physical arrival; never fall back to an unscoped PID open.
-    /// This is an acquisition primitive, not permission to activate Hybrid.
-    pub fn enter_scoped(&self, unit: Unit, mode: Mode) -> Result<Guard> {
+    /// Only a locally approved, live session can request the scoped lease.
+    /// The worker checks that permission again immediately before SET.
+    #[cfg(windows)]
+    pub fn enter_hybrid(
+        &self,
+        unit: Unit,
+        identity: crate::model::Slot,
+        live: Arc<AtomicBool>,
+        power_generation: u64,
+    ) -> Result<Guard> {
         ensure!(
-            !unit.bluetooth
-                && match mode {
-                    Mode::Buttons { .. } => unit.pid == 0x02b3,
-                    Mode::Hybrid { .. } =>
-                        crate::catalog::gaming::hybrid::test_connection(unit.pid),
-                    _ => false,
-                },
-            "Unvalidated Advanced Shortcut Control interface"
+            !crate::TEST_SUPPORT,
+            "Local input is unavailable in test builds"
         );
-        ensure!(
-            matches!(mode, Mode::Buttons { .. } | Mode::Hybrid { .. }),
-            "Unvalidated Advanced Shortcut Control mode"
-        );
-        self.enter_inner(unit.pid, mode, Some(unit))
+        let mode = Mode::Hybrid {
+            slot: Some(identity.id),
+        };
+        let approved = HybridStart {
+            unit,
+            identity,
+            live,
+            power_generation,
+        };
+        approved.authorized()?;
+        self.enter_inner(unit.pid, mode, Some(unit), Some(approved))
     }
-    fn enter_inner(&self, pid: u16, mode: Mode, unit: Option<Unit>) -> Result<Guard> {
+    fn enter_inner(
+        &self,
+        pid: u16,
+        mode: Mode,
+        unit: Option<Unit>,
+        hybrid: Option<HybridStart>,
+    ) -> Result<Guard> {
         let health = Arc::new(Mutex::new(Ok(Instant::now())));
         self.change(
             pid,
-            Some((mode, health.clone())),
+            Some((mode, health.clone(), hybrid)),
             health.clone(),
             unit,
             None,
@@ -309,7 +357,7 @@ impl Temporary {
                 changed,
             })
         } else {
-            Driver::enter(link, mode, deadline).map(Self::Device)
+            Driver::enter(link, mode, deadline, None).map(Self::Device)
         }
     }
     fn verify(&mut self) -> Result<()> {
@@ -369,13 +417,19 @@ struct Driver {
     restore_driver: bool,
     cleanup_reported: bool,
     hybrid_slot: Option<Option<u8>>,
+    hybrid: Option<HybridStart>,
     travel: Option<travel::Source>,
     // (original state, tested state). An existing digital mapping can
     // be borrowed, but a later change by another controller is never undone.
     stick: Option<(joystick::State, joystick::State)>,
 }
 impl Driver {
-    fn enter(mut link: Link, mode: Mode, deadline: Instant) -> Result<Self> {
+    fn enter(
+        mut link: Link,
+        mode: Mode,
+        deadline: Instant,
+        hybrid: Option<HybridStart>,
+    ) -> Result<Self> {
         let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
         let tx = match mode {
             Mode::Travel(_) if link.pid == 0x244 => 1,
@@ -432,18 +486,13 @@ impl Driver {
             // A receiver can still report the previous mode immediately
             // after a profile transition. Wait for native mode without
             // writing anything or adopting an unknown software-mode owner.
-            await_hybrid_native(&mut link, tx, deadline)?;
-            (false, ModeReply::Standard)
+            (false, await_hybrid_native(&mut link, tx, deadline)?)
         } else if matches!(mode, Mode::Buttons { .. }) {
             let (driver, short) = onboard::button_mode(&mut link, tx)?;
             (driver, ModeReply::Buttons { short })
         } else {
             (onboard::driver_mode(&mut link, tx)?, ModeReply::Standard)
         };
-        // Hybrid must acquire its own transition from confirmed native
-        // mode, on wired and receiver routes alike. Borrowing an existing
-        // Driver Mode would leave restore_driver false at Gaming Mode OFF.
-        // Never force another feature's pre-existing mode back to native.
         ensure!(
             !(driver
                 && matches!(
@@ -472,6 +521,7 @@ impl Driver {
                 Mode::Hybrid { slot } => Some(slot),
                 _ => None,
             },
+            hybrid,
             stick: None,
         };
         let stick = if let Mode::Stick { eight } = mode {
@@ -492,10 +542,27 @@ impl Driver {
             if let Some(slot) = lease.hybrid_slot {
                 onboard::guard(&mut lease.link, slot)?;
             }
+            if let Some(approval) = &lease.hybrid {
+                approval.preflight(&mut lease.link, deadline, || {
+                    #[cfg(windows)]
+                    onboard::local::check_desktop()?;
+                    approval.check_unit()
+                })?;
+                ensure!(
+                    !lease.reply.read(&mut lease.link, tx)?,
+                    "The keyboard is already in software mode"
+                );
+                onboard::guard(&mut lease.link, Some(approval.identity.id))?;
+                approval.authorized()?;
+                ensure!(Instant::now() < deadline, "Input setup request expired");
+            }
             if !driver {
                 // A lost acknowledgement can still mean the mode changed.
                 lease.restore_driver = true;
                 lease.set(true)?;
+                if let Some(approval) = &lease.hybrid {
+                    approval.authorized()?;
+                }
             }
             if let Some((original, target)) = stick {
                 ensure!(Instant::now() < deadline, "Thumbstick setup timed out");
@@ -532,6 +599,10 @@ impl Driver {
             .confirm(|l| Ok(self.reply.read(l, tx)? == driver), "Device mode")
     }
     fn verify(&mut self) -> Result<()> {
+        if let Some(approval) = &self.hybrid {
+            approval.check_unit()?;
+            crate::catalog::gaming::hybrid_identity(&mut self.link, &approval.identity)?;
+        }
         if let Some(slot) = self.hybrid_slot {
             onboard::guard(&mut self.link, slot)?;
         }
@@ -575,6 +646,9 @@ impl Driver {
         // Drop is a fallback for abandoned leases. Explicit Hybrid recovery
         // retains ownership on failure; other modes remain single-attempt.
         if self.restore_driver {
+            if let Some(approval) = &self.hybrid {
+                approval.check_unit()?;
+            }
             // Only Hybrid retains a failed restoration for explicit, scoped recovery.
             if self.hybrid_slot.is_none() {
                 self.restore_driver = false;
@@ -588,6 +662,9 @@ impl Driver {
                 mode = self.reply.read(&mut self.link, self.tx);
             }
             if mode? {
+                if let Some(approval) = &self.hybrid {
+                    approval.check_unit()?;
+                }
                 self.set(false)?;
             }
             self.restore_driver = false;
@@ -630,16 +707,44 @@ fn keypad_link(
     Ok(link)
 }
 
+/// A single worker wake can observe an entire suspend and resume. An
+/// approval from before sleep stays invalid even when power is back.
+#[derive(Default, PartialEq, Eq)]
+struct HybridPower {
+    blocked: bool,
+    generation: u64,
+}
+impl HybridPower {
+    fn permits(&self, approval: &HybridStart) -> bool {
+        !self.blocked && self.generation == approval.power_generation
+    }
+}
+
 #[derive(Default)]
 pub struct Modes(
     BTreeMap<u16, (Temporary, Health)>,
     BTreeSet<Unit>,
-    bool,
+    HybridPower,
     BTreeMap<Unit, Temporary>,
 );
 impl Modes {
-    pub fn set_hybrid_power_blocked(&mut self, blocked: bool) {
-        self.2 = blocked;
+    pub fn set_hybrid_power_blocked(&mut self, blocked: bool, generation: u64) {
+        self.2 = HybridPower {
+            blocked,
+            generation,
+        };
+        for (lease, health) in self.0.values() {
+            if let Temporary::Device(driver) = lease
+                && let Some(approval) = &driver.hybrid
+                && !self.2.permits(approval)
+            {
+                // Revoke without waiting for the UI to process its wake.
+                // Only the owner releases the mode, after closing input.
+                approval.live.store(false, Ordering::Release);
+                *health.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Err("Advanced Shortcut Control input closed".into());
+            }
+        }
     }
     /// True while this exact Hybrid arrival is in temporary mode or its
     /// restoration is unknown. Only confirmed native mode clears the lock.
@@ -740,7 +845,7 @@ impl Modes {
             }
         };
         let pid = cmd.pid;
-        if let Some((mode, health)) = cmd.start {
+        if let Some((mode, health, hybrid)) = cmd.start {
             let hybrid_unit = if matches!(mode, Mode::Hybrid { .. }) {
                 cmd.unit
             } else {
@@ -753,15 +858,24 @@ impl Modes {
                     !self.0.contains_key(&pid),
                     "Stop the other replacement test first"
                 );
-                if matches!(mode, Mode::Hybrid { .. }) {
-                    ensure!(!self.2, "Advanced Shortcut Control input not authorized");
+                if let Mode::Hybrid { slot } = mode {
                     let unit = hybrid_unit
                         .context("Advanced Shortcut Control requires a validated physical scope")?;
+                    let approval = hybrid
+                        .as_ref()
+                        .context("Advanced Shortcut Control input not authorized")?;
                     ensure!(
-                        crate::catalog::gaming::hybrid::test_connection(unit.pid)
-                            && !unit.bluetooth,
+                        self.2.permits(approval),
+                        "Advanced Shortcut Control input not authorized"
+                    );
+                    ensure!(
+                        !crate::TEST_SUPPORT
+                            && approval.unit == unit
+                            && slot == Some(approval.identity.id),
                         "Advanced Shortcut Control requires a validated physical scope"
                     );
+                    approval.authorized()?;
+                    approval.check_unit()?;
                 }
                 let guarded = cmd.unit.map_or_else(
                     || self.hybrid_protected_pid(pid).is_some(),
@@ -799,6 +913,11 @@ impl Modes {
                 } else {
                     open()?
                 };
+                if let Some(approval) = hybrid {
+                    approval.check_unit()?;
+                    return Driver::enter(link, mode, cmd.deadline, Some(approval))
+                        .map(Temporary::Device);
+                }
                 Temporary::enter(link, mode, cmd.deadline)
             };
             match start() {
@@ -824,11 +943,8 @@ impl Modes {
                     {
                         self.1.insert(unit);
                     }
-                    let failure = ModeFailure::from_error(e);
-                    if let Err(std::sync::mpsc::SendError(Err(failure))) =
-                        cmd.reply.send(Err(failure))
-                    {
-                        return Some(failure.message);
+                    if let Err(std::sync::mpsc::SendError(Err(failure))) = cmd.reply.send(Err(e)) {
+                        return Some(format!("{failure:#}"));
                     }
                 }
             }
@@ -838,10 +954,7 @@ impl Modes {
         if let Some(receipt) = &cmd.stop_receipt {
             let prior = receipt.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(prior) = prior {
-                let _ = cmd.reply.send(prior.map_err(|message| ModeFailure {
-                    message,
-                    uncertain: true,
-                }));
+                let _ = cmd.reply.send(prior.map_err(uncertain_restoration));
                 return None;
             }
         }
@@ -853,7 +966,14 @@ impl Modes {
         let hybrid_owned = owned && self.0.get(&pid).is_some_and(|(lease, _)| {
             matches!(lease, Temporary::Device(driver) if driver.hybrid_slot.is_some())
         });
-        let mut failure = None;
+        let mut failure = if !owned && cmd.unit.is_some_and(|unit| self.hybrid_protected(unit)) {
+            Some(
+                "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         if owned
             && let Some((mut lease, _)) = self.0.remove(&pid)
             && let Err(error) = lease.finish_reported()
@@ -877,12 +997,11 @@ impl Modes {
         }
         if cmd
             .reply
-            .send(failure.clone().map_or(Ok(()), |message| {
-                Err(ModeFailure {
-                    message,
-                    uncertain: true,
-                })
-            }))
+            .send(
+                failure
+                    .clone()
+                    .map_or(Ok(()), |message| Err(uncertain_restoration(message))),
+            )
             .is_err()
         {
             return failure;
@@ -892,17 +1011,29 @@ impl Modes {
 }
 // Bounded read-only settling for a new Hybrid acquisition. A persistent
 // software mode is not ours to reset, even on a supported keyboard.
-fn await_hybrid_native(link: &mut Link, tx: u8, deadline: Instant) -> Result<()> {
+fn await_hybrid_native(link: &mut Link, tx: u8, deadline: Instant) -> Result<ModeReply> {
+    let mut shape = None;
     for attempt in 0..4 {
         ensure!(Instant::now() < deadline, "Input setup request expired");
-        match onboard::driver_mode(link, tx) {
-            Ok(false) => return Ok(()),
-            Ok(true) if attempt == 3 => bail!(
-                "The keyboard is already in software mode. Close other controllers, then power-cycle the keyboard and refresh."
-            ),
+        match onboard::button_mode(link, tx) {
+            Ok((driver, short)) => {
+                ensure!(
+                    shape.is_none_or(|previous| previous == short),
+                    "Device mode changed"
+                );
+                shape = Some(short);
+                if !driver {
+                    return Ok(ModeReply::Buttons { short });
+                }
+                ensure!(
+                    attempt < 3,
+                    "The keyboard is already in software mode. Close other controllers, then power-cycle the keyboard and refresh."
+                );
+            }
             Err(error) if attempt == 3 => return Err(error),
-            _ => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => {}
         }
+        std::thread::sleep(Duration::from_millis(40));
     }
     unreachable!()
 }

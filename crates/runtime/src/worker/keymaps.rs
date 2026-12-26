@@ -68,7 +68,7 @@ impl Session {
         }
         let edits = match job {
             Job::SelectMap(pid, ..) => *pid == PID,
-            Job::Button(target, Some(_)) => target.pid == PID,
+            Job::Button(target, Some(_), ..) => target.pid == PID,
             Job::Switch(t) => t.pid == PID,
             Job::Memory(r) => r.pid() == PID && !matches!(r, Request::Inspect(_)),
             _ => false,

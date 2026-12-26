@@ -65,7 +65,8 @@ impl Link {
             link.verify()?;
             link.check_polling_link(before.hz)?;
             ensure!(
-                link.onboard_mode()? == 0
+                key.identifies_bank()
+                    && link.onboard_mode()? == 0
                     && link.slot()? == key.id
                     && link.mouse_key(key.id)? == *key
                     && link.rate_at(key.id)? == before.hz
@@ -75,9 +76,9 @@ impl Link {
             Ok(())
         };
         verify(self)?;
-        let low = self.set_rate(before, 1000)?;
+        let low = self.set_rate_guarded(before, 1000, verify)?;
         let high = verify(self)
-            .and_then(|()| self.set_rate(low, before.hz))
+            .and_then(|()| self.set_rate_guarded(low, before.hz, verify))
             .context("Could not finish restarting high-speed polling. Refresh the receiver rate")?;
         verify(self)?;
         Ok(high)
@@ -230,7 +231,7 @@ impl Link {
                 "Saved polling changed. Refresh the mouse"
             );
         }
-        let live = self.set_rate(before, hz)?;
+        let live = self.set_rate_guarded(before, hz, |l| check.verify_profile(l))?;
         if let Some(old) = check.saved_polling {
             self.save_rate(slot, old, hz, |l| {
                 check.verify(l)?;
@@ -257,6 +258,18 @@ impl Link {
     }
 
     pub fn set_rate(&mut self, before: Polling, hz: u16) -> Result<Polling> {
+        self.set_rate_guarded(before, hz, |_| Ok(()))
+    }
+
+    /// Automatic overrides also have an owner independent of the physical
+    /// selector. Recheck it at the last possible point before SET and again
+    /// after readback. An uncertain acknowledgement never retries the write.
+    pub fn set_rate_guarded(
+        &mut self,
+        before: Polling,
+        hz: u16,
+        mut guard: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Polling> {
         let r = self.polling_route();
         ensure!(
             self.pid == before.route && r.connection == before.connection,
@@ -272,16 +285,19 @@ impl Link {
             return Ok(before);
         }
         // Do not select a new write destination if the user cycles profiles.
-        let ack = if before.selector == 0 {
+        let (command, base) = if before.selector == 0 {
             self.check_polling_link(hz)?;
-            cmd::DOCK_POLL_RATE.write(self, 2, &[0, (8000 / hz) as u8])
+            (cmd::DOCK_POLL_RATE, 8000)
         } else {
-            cmd::POLL_RATE.write(self, 2, &[before.selector, (1000 / hz) as u8])
+            (cmd::POLL_RATE, 1000)
         };
+        guard(self)?;
+        let ack = command.write(self, 2, &[before.selector, (base / hz) as u8]);
         if let Err(error) = ack {
             // A timeout can follow an applied change. Report only a
             // reading from this route and slot, never repeat the SET.
-            let status = if let Ok(rate) = self.polling()
+            let status = if guard(self).is_ok()
+                && let Ok(rate) = self.polling()
                 && rate.selector == before.selector
                 && rate.connection == before.connection
                 && rate.route == before.route
@@ -298,6 +314,7 @@ impl Link {
         }
         let expected = Polling { hz, ..before };
         self.confirm(|l| Ok(l.polling()? == expected), "polling rate")?;
+        guard(self)?;
         Ok(expected)
     }
 }

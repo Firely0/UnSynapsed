@@ -271,7 +271,7 @@ fn button_diagnostic_compares_live_and_saved_wheels_without_disclosing_actions()
             .borrow_mut()
             .actions
             .insert([0, 9, 0], [3, 3, 212, 213, 214, 0, 0]);
-        let report = crate::catalog::Session(Some((link, vec![])), None, Some(1))
+        let report = crate::catalog::Session::from_controls(link, vec![], Some(1))
             .button_layer_diagnostic()
             .unwrap();
         assert!(report.contains("Input 9 layer 0: live differs from slot 1"));
@@ -388,7 +388,7 @@ fn trinity_diagnostic_checks_dpi_and_tilts_and_never_prints_actions() {
             b[10] = 0;
         }
     });
-    let summary = Session(Some((link, vec![])), None, Some(1))
+    let summary = Session::from_controls(link, vec![], Some(1))
         .button_layer_diagnostic()
         .unwrap();
     assert!(summary.contains("firmware 1.2.3.4, mode standalone"));
@@ -402,7 +402,7 @@ fn trinity_diagnostic_checks_dpi_and_tilts_and_never_prints_actions() {
     assert!(state.borrow().writes.is_empty());
     let (link, state) = device(0x00aa);
     assert!(
-        Session(Some((link, vec![])), None, Some(1))
+        Session::from_controls(link, vec![], Some(1))
             .button_layer_diagnostic()
             .is_none()
     );
@@ -815,7 +815,7 @@ fn v2_diagnostic_is_read_only_on_direct_and_receiver_routes() {
             .borrow_mut()
             .actions
             .insert([1, 65, 1], [3, 3, 212, 213, 214, 0, 0]);
-        let report = crate::catalog::Session(Some((link, vec![])), None, Some(1))
+        let report = crate::catalog::Session::from_controls(link, vec![], Some(1))
             .button_layer_diagnostic()
             .unwrap();
         assert!(report.contains("[1, 65, 1] verified pair (fixed mode)"));
@@ -827,7 +827,7 @@ fn v2_diagnostic_is_read_only_on_direct_and_receiver_routes() {
         let (link, state) = device(pid);
         state.borrow_mut().via = Some(via);
         assert!(
-            crate::catalog::Session(Some((link, vec![])), None, Some(1))
+            crate::catalog::Session::from_controls(link, vec![], Some(1))
                 .button_layer_diagnostic()
                 .is_none()
         );

@@ -7,6 +7,7 @@ mod http;
 mod server;
 
 pub use frame::{Frame, Kind};
+pub use server::DISCOVERY as DISCOVERY_PORT;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},

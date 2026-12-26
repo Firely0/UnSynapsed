@@ -113,6 +113,10 @@ pub(super) struct Wheel {
 impl Wheel {
     pub(super) fn start(key: u8, wake: crate::wake::Wake) -> Result<Self> {
         ensure!(
+            !unsynapsed_engine::TEST_SUPPORT && (104..=111).contains(&key),
+            "Choose F13–F20 without modifiers."
+        );
+        ensure!(
             crate::controls::pressed(key)?,
             "Hold the assigned button first."
         );

@@ -532,6 +532,14 @@ pub struct Plan {
     packets: Vec<Packet>,
     pub summary: Vec<String>,
 }
+
+enum CommitIntent {
+    Edit,
+    /// One packet restores the original table. Rolling it back would
+    /// reapply the temporary setting we are trying to remove.
+    RestoreOriginal,
+}
+
 impl Plan {
     pub fn review(l: &mut Link, slot: u8, desired: &Tuning) -> Result<Self> {
         let mut plan = Self {
@@ -608,10 +616,18 @@ impl Plan {
     pub fn same_scope(&self, other: &Self) -> bool {
         self.pid == other.pid && self.requested == other.requested
     }
-    pub fn commit(
+    pub fn commit(&self, l: &mut Link, check: impl FnMut(&mut Link) -> Result<()>) -> Result<()> {
+        self.commit_tracked(l, check, || Ok(()), CommitIntent::Edit)
+    }
+    // Only a packet handed to the transport creates an uncertain write.
+    // A stale read before that point must never make an unrelated byte
+    // change eligible for a later automatic restore.
+    fn commit_tracked(
         &self,
         l: &mut Link,
         mut check: impl FnMut(&mut Link) -> Result<()>,
+        mut sending: impl FnMut() -> Result<()>,
+        intent: CommitIntent,
     ) -> Result<()> {
         ensure!(l.pid == self.pid, "Different device for actuation settings");
         let mut attempted = Vec::new();
@@ -624,6 +640,7 @@ impl Plan {
                 );
                 if packet.prior != packet.next {
                     check(l)?;
+                    sending()?;
                     attempted.push(packet);
                     packet.send(l, self.slot, &packet.next)?;
                 }
@@ -634,6 +651,19 @@ impl Plan {
             Ok(())
         })();
         if let Err(e) = result {
+            if let CommitIntent::RestoreOriginal = intent {
+                // A lost ACK can still mean the original table was restored.
+                // Confirm exact bytes on the same connection and slot. No
+                // second SET, including when the original remains uncertain.
+                if let [packet] = attempted.as_slice() {
+                    check(l)?;
+                    if packet.current(l, self.slot)? == packet.next {
+                        check(l)?;
+                        return Ok(());
+                    }
+                }
+                return Err(e);
+            }
             let mut failed = 0;
             for packet in attempted.into_iter().rev() {
                 let rollback = (|| -> Result<()> {
@@ -824,7 +854,7 @@ pub struct Request {
     pub pid: u16,
     pub edit: Option<(Box<Snapshot>, Tuning)>,
     /// Explicit user gesture, never set by an ordinary read or profile preview.
-    pub gate: Option<(Box<Snapshot>, Option<std::sync::Weak<()>>)>,
+    pub gate: Option<priority::GateRequest>,
 }
 impl Request {
     pub fn run(self, routes: &crate::pairing::radio::Routes) -> Result<Box<Snapshot>> {

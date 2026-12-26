@@ -1094,7 +1094,9 @@ pub(in crate::ui) enum FeatureMaturity {
 pub(in crate::ui) enum FeaturePlatform {
     Any,
     Windows,
+    #[cfg(test)]
     MacOS,
+    #[cfg(test)]
     Linux,
 }
 
@@ -1118,14 +1120,12 @@ impl FeatureDisclosure {
         origin: FeatureOrigin::Unofficial,
         platform: FeaturePlatform::Any,
     };
-    // Reserved for future platform-specific features.
-    #[allow(dead_code)]
     pub const UNOFFICIAL_WINDOWS_SOFTWARE_BETA: Self =
         Self::software_for_platform(FeaturePlatform::Windows, false, true);
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const UNOFFICIAL_MACOS_SOFTWARE_BETA: Self =
         Self::software_for_platform(FeaturePlatform::MacOS, false, true);
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const UNOFFICIAL_LINUX_SOFTWARE_BETA: Self =
         Self::software_for_platform(FeaturePlatform::Linux, false, true);
     pub const fn native(beta: bool) -> Self {
@@ -1174,14 +1174,17 @@ impl FeatureDisclosure {
         )
     }
     pub const fn hybrid_gaming() -> Self {
-        Self::software_for_platform(FeaturePlatform::Windows, true, true)
+        Self::UNOFFICIAL_WINDOWS_SOFTWARE_BETA
     }
     pub const fn fly() -> Self {
         // Windows and macOS use separate wheel interception backends.
         Self::UNOFFICIAL_SOFTWARE_BETA
     }
     pub fn software_dimming(model: u16) -> Self {
-        Self::software_with_origin(crate::catalog::smart_dimming::official_model(model), true)
+        Self::software_with_origin(
+            crate::catalog::scenes::adaptive::official_dimming(model),
+            true,
+        )
     }
     pub fn polling(p: &crate::catalog::Product) -> Self {
         if p.software_switching() {
@@ -1212,9 +1215,11 @@ impl FeatureDisclosure {
                     (FeatureBackend::Software, FeaturePlatform::Windows) => {
                         Some("Software-based (Windows)")
                     }
+                    #[cfg(test)]
                     (FeatureBackend::Software, FeaturePlatform::MacOS) => {
                         Some("Software-based (macOS)")
                     }
+                    #[cfg(test)]
                     (FeatureBackend::Software, FeaturePlatform::Linux) => {
                         Some("Software-based (Linux)")
                     }
@@ -1227,10 +1232,13 @@ impl FeatureDisclosure {
         }
     }
     fn labels(self) -> Vec<(&'static str, Option<&'static str>)> {
-        let (unofficial, software, _) = self.presentation();
+        let (unofficial, software, beta) = self.presentation();
         let mut labels = Vec::new();
         if unofficial {
             labels.push(("Unofficial", Some(UNOFFICIAL_TOOLTIP)));
+        }
+        if software.is_none() && beta {
+            labels.push(("Native feature", None));
         }
         if let Some(label) = software {
             if unofficial {
@@ -1249,15 +1257,20 @@ impl FeatureDisclosure {
         labels
     }
     pub fn show(self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        let labels = self.labels();
+        let beta = self.presentation().2;
+        if labels.is_empty() && !beta {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            for (label, tooltip) in self.labels() {
+            for (label, tooltip) in labels {
                 let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
                 if let Some(tooltip) = tooltip {
                     response.on_hover_text(tr(tooltip));
                 }
             }
-            if self.presentation().2 {
+            if beta {
                 let galley = beta_galley(ui);
                 let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
                 paint_beta(ui, rect, galley);
@@ -1265,8 +1278,39 @@ impl FeatureDisclosure {
             }
         });
     }
-    /// Fixed-position cards keep separate hover targets even when labels are compacted.
+    /// Fixed-height cards can’t grow a second row. Keep the full disclosure
+    /// available on the badge or help target if the labels would collide.
     pub fn show_compact(self, ui: &mut Ui, at: Pos2, room: f32, id: &str) {
+        if self.try_inline(ui, at, room, id) || room < 16. {
+            return;
+        }
+        let beta = self.presentation().2;
+        let mut messages = Vec::new();
+        for (label, tip) in self.labels() {
+            if label != "·" {
+                messages.push(tr(label));
+            }
+            if let Some(tip) = tip {
+                messages.push(tr(tip));
+            }
+        }
+        if beta {
+            messages.push(tr(BETA_TOOLTIP));
+            let badge = beta_galley(ui);
+            let size = beta_size(&badge);
+            if size.x <= room {
+                let r = Rect::from_min_size(pos2(at.x, at.y - size.y / 2.), size);
+                paint_beta(ui, r, badge);
+                ui.interact(r, ui.id().with((id, "beta")), Sense::hover())
+                    .on_hover_text(messages.join("\n"));
+                return;
+            }
+        }
+        help(ui, at + vec2(8., 0.), &messages.join("\n"));
+    }
+
+    /// Either draw every label and tooltip or leave the row untouched.
+    pub fn try_inline(self, ui: &mut Ui, at: Pos2, room: f32, id: &str) -> bool {
         let beta = self.presentation().2;
         let badge = beta_galley(ui);
         let size = beta_size(&badge);
@@ -1282,24 +1326,26 @@ impl FeatureDisclosure {
             })
             .collect();
         let width: f32 = galleys.iter().map(|g| g.size().x + 3.).sum();
-        if x + width + reserve <= limit {
-            for (i, (galley, (_, tooltip))) in galleys.into_iter().zip(labels).enumerate() {
-                let rect =
-                    Rect::from_min_size(Pos2::new(x, at.y - galley.size().y * 0.5), galley.size());
-                ui.painter().galley(rect.min, galley, SOFT);
-                if let Some(tooltip) = tooltip {
-                    ui.interact(rect, ui.id().with((id, i)), Sense::hover())
-                        .on_hover_text(tr(tooltip));
-                }
-                x = rect.max.x + 3.;
-            }
+        if x + width + reserve > limit {
+            return false;
         }
-        if beta && x + size.x <= limit {
+        for (i, (galley, (_, tooltip))) in galleys.into_iter().zip(labels).enumerate() {
+            let rect =
+                Rect::from_min_size(Pos2::new(x, at.y - galley.size().y * 0.5), galley.size());
+            ui.painter().galley(rect.min, galley, SOFT);
+            if let Some(tooltip) = tooltip {
+                ui.interact(rect, ui.id().with((id, i)), Sense::hover())
+                    .on_hover_text(tr(tooltip));
+            }
+            x = rect.max.x + 3.;
+        }
+        if beta {
             let rect = Rect::from_min_size(Pos2::new(x, at.y - size.y * 0.5), size);
             paint_beta(ui, rect, badge);
             ui.interact(rect, ui.id().with((id, "beta")), Sense::hover())
                 .on_hover_text(tr(BETA_TOOLTIP));
         }
+        true
     }
 }
 // Captured vendor UI metadata establishes feature origin only, not write support.
@@ -1316,17 +1362,16 @@ pub(in crate::ui) fn official_stages(model: u16) -> bool {
         .flat_map(|p| &p.fields)
         .any(|f| f.label == "Sensitivity Stages")
 }
-const UNOFFICIAL_TOOLTIP: &str =
+pub(super) const UNOFFICIAL_TOOLTIP: &str =
     "This feature is provided by UnSynapsed and is not officially supported by Razer.";
-const SOFTWARE_TOOLTIP: &str =
-    "This feature is implemented in software rather than using native device functionality.";
+pub(super) const SOFTWARE_TOOLTIP: &str = "Runs locally while UnSynapsed is open.";
 const WINDOWS_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on Windows only.";
 const MACOS_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on macOS only.";
 const LINUX_SOFTWARE_TOOLTIP: &str =
     "This feature is implemented in software and is available on Linux only.";
-pub(super) const BETA_TOOLTIP: &str = "This feature is experimental. Compatibility and stability are not guaranteed. Use at your own risk.\n\nWe welcome your feedback! Please report any issues or suggestions to help us improve this feature.";
+pub(super) const BETA_TOOLTIP: &str = "Experimental feature. Behavior may vary by device.";
 
 const BETA_INK: Color32 = Color32::from_rgb(223, 187, 98);
 pub(super) fn beta_galley(ui: &Ui) -> std::sync::Arc<Galley> {
@@ -1376,9 +1421,11 @@ mod feature_disclosure_tests {
                 (false, Some("Software-based"), beta)
             );
             assert_eq!(disclosure.labels().len(), 1);
-            assert_eq!(
-                FeatureDisclosure::software_with_origin(false, beta),
-                FeatureDisclosure::software_with_origin(false, beta)
+            assert!(
+                disclosure
+                    .labels()
+                    .iter()
+                    .all(|(label, _)| *label != "Unofficial")
             );
         }
     }
@@ -1403,6 +1450,17 @@ mod feature_disclosure_tests {
                     assert!(labels.last().unwrap().1.is_some());
                 }
             }
+        }
+    }
+    #[test]
+    fn no_labels_or_space_for_unavailable_features() {
+        for item in [
+            FeatureDisclosure::Unsupported,
+            FeatureDisclosure::Pending,
+            FeatureDisclosure::NATIVE,
+        ] {
+            assert!(item.labels().is_empty());
+            assert!(!item.presentation().2);
         }
     }
 
@@ -1436,7 +1494,7 @@ mod feature_disclosure_tests {
             assert_eq!(
                 FeatureDisclosure::software_dimming(p.model).presentation(),
                 (
-                    !crate::catalog::smart_dimming::official_model(p.model),
+                    !crate::catalog::scenes::adaptive::official_dimming(p.model),
                     Some("Software-based"),
                     true
                 )

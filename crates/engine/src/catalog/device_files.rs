@@ -1509,9 +1509,7 @@ fn smart_dimming_evidence_does_not_follow_the_shared_mouse_id() -> Result<()> {
             io: Box::new(NoTraffic(through)),
         };
         assert!(smart_dimming::read(&mut link).is_err());
-        let old = Value::SmartDimming(false, 25);
-        let new = Value::SmartDimming(true, 50);
-        assert!(smart_dimming::change(&mut link, old, new, Some(1)).is_err());
+        assert!(smart_dimming::Review::read(&mut link).is_err());
     }
     // Neither a misattributed test nor a broader declaration can grant
     // another receiver access to the active-slot command.

@@ -367,9 +367,9 @@ mod tests {
     use crate::catalog::{Change, Session, tests::fake};
     const PID: u16 = 0x576;
     fn session() -> Session {
-        Session(
-            Some((fake(PID), vec![(LATENCY, Value::AudioMode(Mode::Always))])),
-            None,
+        Session::from_controls(
+            fake(PID),
+            vec![(LATENCY, Value::AudioMode(Mode::Always))],
             None,
         )
     }

@@ -203,6 +203,31 @@ struct Level {
     // the same number reappears before cleanup.
     relinquished: bool,
 }
+// Only extended brightness supports a volatile selector. Check all GETs
+// before handing this address to the writer, so an unreadable channel can
+// be recovered without ever scheduling another SET after a lost reply.
+struct LiveChannel {
+    tx: u8,
+    zone: u8,
+}
+impl LiveChannel {
+    fn verified(l: &mut Link, c: Control) -> Result<Option<Self>> {
+        Ok(match c {
+            Control::Brightness {
+                tx,
+                zone,
+                extended: true,
+            } if fixed(l.pid).any(|declared| declared == c) => Some(Self { tx, zone }),
+            Control::Zone { tx, zone } if regions(l, tx)?.contains(&c) => Some(Self { tx, zone }),
+            _ => None,
+        })
+    }
+    fn write(self, l: &mut Link, next: u8) -> Result<()> {
+        l.request(self.tx, 15, 4, 3, &[0, self.zone, next])?;
+        Ok(())
+    }
+}
+
 impl Level {
     fn read(l: &mut Link, c: Control) -> Result<u8> {
         let Value::Brightness(n) = c.read_at(l, 0)? else {
@@ -210,35 +235,47 @@ impl Level {
         };
         Ok(n)
     }
-    fn write(l: &mut Link, c: Control, before: u8, next: u8) -> Result<()> {
-        if let Control::Brightness {
-            tx,
-            zone,
-            extended: true,
-        } = c
-        {
-            ensure!(
-                fixed(l.pid).any(|declared| declared == c),
-                "Unverified live brightness channel"
-            );
-            // Never allow the general profile writer to take a zero selector.
-            l.request(tx, 15, 4, 3, &[0, zone, next])?;
-            Ok(())
-        } else {
-            c.write_at(l, 0, Value::Brightness(before), Value::Brightness(next))
+    fn prepare(
+        &mut self,
+        l: &mut Link,
+        profile: &Profile,
+        next: u8,
+        restoring: bool,
+    ) -> Result<Option<LiveChannel>> {
+        let raw = Self::read(l, self.control)?;
+        self.confirm(raw)?;
+        if self.last == next {
+            return Ok(None);
         }
+        let Some(channel) = LiveChannel::verified(l, self.control)? else {
+            self.relinquished = true;
+            bail!("Unverified live brightness channel");
+        };
+        if restoring {
+            if &Profile::current(l)? != profile {
+                self.relinquished = true;
+                bail!("Lighting profile changed");
+            }
+        } else {
+            profile.check(l, false)?;
+        }
+        Ok(Some(channel))
     }
     fn update(&mut self, l: &mut Link, profile: &Profile, next: u8) -> Result<()> {
-        if self.relinquished || Self::read(l, self.control)? != self.last {
-            self.relinquished = true;
-            bail!("{} changed outside UnSynapsed", self.control.label());
+        if let Some(channel) = self.prepare(l, profile, next, false)? {
+            self.send(l, profile, channel, next)?;
         }
-        if self.last == next {
-            return Ok(());
-        }
-        profile.check(l, false)?;
+        Ok(())
+    }
+    fn send(
+        &mut self,
+        l: &mut Link,
+        profile: &Profile,
+        channel: LiveChannel,
+        next: u8,
+    ) -> Result<()> {
         self.pending = Some(next);
-        let sent = Self::write(l, self.control, self.last, next);
+        let sent = channel.write(l, next);
         // A write may have succeeded even if its confirmation read failed.
         // Retry only the read, never the write. A readable different level
         // is not a transport failure and must not be retried.
@@ -334,8 +371,7 @@ pub fn official_dimming(model: u16) -> bool {
         .any(|p| p.title == "Smart Dimming")
 }
 fn unofficial_model(model: u16) -> bool {
-    model != 0xaa
-        && !official_dimming(model)
+    !official_dimming(model)
         && PRODUCTS.values().any(|p| {
             p.model == model
                 && p.family == "Mouse"
@@ -368,12 +404,12 @@ fn controls(l: &mut Link) -> Result<Vec<Control>> {
         result.push(c);
     }
     if !result.is_empty() {
-        // Keep the existing fixed brightness route if firmware has no
-        // usable region list. A verified zone shares its level with Studio.
+        // Some direct keyboards explicitly report no list. Only those
+        // may use their declared live backlight instead of a verified zone.
         if let Some((tx, _)) = crate::catalog::keyboard_backlight(l.pid) {
-            ensure!(l.io.paired_receiver().is_none(), "Unknown lighting zone");
-            if let Ok(zones) = regions(l, tx) {
-                return Ok(zones);
+            match regions(l, tx) {
+                Err(e) if e.is::<crate::link::RegionsUnavailable>() => {}
+                other => return other,
             }
         }
         return Ok(result);
@@ -390,14 +426,45 @@ fn controls(l: &mut Link) -> Result<Vec<Control>> {
     ensure!(!result.is_empty(), "No live lighting zones");
     Ok(result)
 }
+// The two descriptions of 0F/84 have the same live selector. Studio
+// owns this address even when a rule began without a region table.
+fn live_selector(c: Control) -> Control {
+    match c {
+        Control::Brightness {
+            tx,
+            zone,
+            extended: true,
+        } => Control::Zone { tx, zone },
+        _ => c,
+    }
+}
 impl Rule {
+    fn same_route(&mut self) -> Result<bool> {
+        // A verified region must stay verifiable. If the list disappears
+        // at wake, defer recovery on this link, keeping the original level.
+        let current = match self.controls.as_slice() {
+            [Control::Zone { tx, .. }]
+                if crate::catalog::keyboard_backlight(self.link.pid).is_some() =>
+            {
+                regions(&mut self.link, *tx)?
+            }
+            _ => controls(&mut self.link)?,
+        };
+        Ok(current.into_iter().map(live_selector).eq(self
+            .controls
+            .iter()
+            .copied()
+            .map(live_selector)))
+    }
+
     fn start(mut l: Link, settings: Settings, signal: Activity) -> Result<Self> {
         settings.options.check(signal)?;
         let profile = Profile::current(&mut l)?;
         ensure!(
             match (&settings.slot, &profile.0) {
                 (None, None) => true,
-                (Some(expected), Some((actual, _))) => expected.matches(actual),
+                (Some(expected), Some((actual, _))) =>
+                    expected.identifies_bank() && expected == actual,
                 _ => false,
             },
             "Check the active onboard profile first."
@@ -451,11 +518,9 @@ impl Rule {
         if !matches!(c, Control::Zone { .. }) {
             return;
         }
-        if let Some(v) = self
-            .changed
-            .iter()
-            .find(|v| !v.relinquished && v.control == c && *value == Value::Brightness(v.last))
-        {
+        if let Some(v) = self.changed.iter().find(|v| {
+            !v.relinquished && live_selector(v.control) == c && *value == Value::Brightness(v.last)
+        }) {
             *value = Value::Brightness(v.normal);
         }
     }
@@ -475,10 +540,11 @@ impl Rule {
         // Changing between two dimmed states always starts from that base.
         let mut levels = Vec::new();
         for &c in &self.controls {
-            if scene
-                .as_ref()
-                .is_some_and(|s| s.zones.values().any(|z| c == z.region.level()))
-            {
+            if scene.as_ref().is_some_and(|s| {
+                s.zones
+                    .values()
+                    .any(|z| live_selector(c) == z.region.level())
+            }) {
                 continue;
             }
             let raw = Level::read(&mut self.link, c)?;
@@ -533,7 +599,7 @@ impl Rule {
             self.changed.clear();
             bail!("Lighting profile changed");
         }
-        if controls(&mut self.link)? != self.controls {
+        if !self.same_route()? {
             self.changed.clear();
             bail!("The set of lighting zones changed.");
         }
@@ -554,26 +620,20 @@ impl Rule {
         self.verify_route()?;
         let mut error = None;
         for mut level in std::mem::take(&mut self.changed) {
-            let raw = match Level::read(&mut self.link, level.control) {
-                Ok(raw) => raw,
+            let normal = level.normal;
+            match level.prepare(&mut self.link, &self.profile, normal, true) {
+                Ok(None) => {}
+                Ok(Some(channel)) => {
+                    if let Err(e) = level.send(&mut self.link, &self.profile, channel, normal) {
+                        error = Some(e);
+                    }
+                }
                 Err(e) => {
-                    // Queue only a failed read, never a rejected or
-                    // unconfirmed restore write.
                     if !level.relinquished {
                         self.changed.push(level);
                     }
                     error = Some(e);
-                    continue;
                 }
-            };
-            let result = level.confirm(raw).and_then(|()| {
-                if level.last != level.normal {
-                    level.update(&mut self.link, &self.profile, level.normal)?;
-                }
-                Ok(())
-            });
-            if let Err(e) = result {
-                error = Some(e);
             }
         }
         error.map_or(Ok(()), Err)
@@ -776,10 +836,7 @@ impl Rules {
         if let Some(rule) = self.active.get_mut(&pid) {
             rule.profile.check(&mut rule.link, true)?;
             check_slot(&mut scope, &rule.profile)?;
-            ensure!(
-                controls(&mut rule.link)? == rule.controls,
-                "Lighting zones changed"
-            );
+            ensure!(rule.same_route()?, "Lighting zones changed");
             return brightness(
                 &mut rule.link,
                 &rule.profile,
@@ -825,6 +882,10 @@ impl Rules {
             "Another lighting session is active"
         );
         Ok(())
+    }
+    #[cfg(windows)]
+    pub fn has_sessions(&self) -> bool {
+        !self.active.is_empty() || !self.recovery.is_empty() || self.cooler.is_some()
     }
     pub fn status(&self) -> Status {
         self.active
@@ -882,8 +943,47 @@ impl Rules {
         Ok(())
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub fn set_desktop_capabilities(&mut self, caps: unsynapsed_base::power_events::Capabilities) {
+    pub fn set_desktop_capabilities(
+        &mut self,
+        caps: unsynapsed_base::power_events::Capabilities,
+        scenes: &mut Bank,
+    ) -> Result<()> {
+        let previous = self.desktop_capabilities;
         self.desktop_capabilities = caps;
+        if caps.sleep || caps.shutdown || !(previous.sleep || previous.shutdown) {
+            return Ok(());
+        }
+
+        // No matching wake or cancellation can arrive after listener loss.
+        // Keep unrelated display, idle and motion rules at their current
+        // level until their next activity sample. Only a sleep-only rule
+        // needs to restore now, on the original verified connection.
+        self.desktop_preparing = false;
+        self.desktop_shutdown = false;
+        if !self.options().any(|(_, opts)| opts.sleep) {
+            return Ok(());
+        }
+        for rule in self.active.values_mut() {
+            rule.settings.options.sleep = false;
+        }
+        if let Some((settings, _)) = &mut self.cooler {
+            settings.options.sleep = false;
+        }
+        let inactive: Vec<_> = self
+            .options()
+            .filter_map(|(pid, opts)| (!opts.enabled()).then_some(pid))
+            .collect();
+        let mut failure = None;
+        for pid in inactive {
+            if let Err(error) = self.stop(Some(pid), scenes) {
+                failure = Some(error);
+            }
+        }
+        let message = "Sleep lighting stopped. Check the connection and active profile.";
+        if let Some(error) = failure {
+            return Err(error).context(message);
+        }
+        bail!(message)
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn desktop_power_available(&self, pid: u16) -> bool {
@@ -912,7 +1012,7 @@ impl Rules {
             .as_ref()
             .is_some_and(|s| s.options.needs_activity())
         {
-            activity::sample()
+            sample_activity()
         } else {
             Activity::default()
         };
@@ -1097,7 +1197,7 @@ impl Rules {
             // unreadable state is eligible for another attempt on this link.
             let safe = (|| -> Result<bool> {
                 if Profile::current(&mut rule.link)? != rule.profile
-                    || controls(&mut rule.link)? != rule.controls
+                    || !rule.same_route()?
                     || scenes.0.values().any(|p| p.link.pid == rule.link.pid)
                 {
                     return Ok(false);
@@ -1237,7 +1337,7 @@ impl Rules {
                 .options()
                 .any(|(_, o)| event.includes(o) && o.needs_activity())
         {
-            activity::sample()
+            sample_activity()
         } else {
             Activity::default()
         };
@@ -1311,9 +1411,19 @@ impl Rules {
         error.map_or(Ok(()), Err)
     }
 }
+// The base crate is a dependency and does not inherit the engine's test
+// configuration. Tests supply synthetic activity directly to advance().
+fn sample_activity() -> Activity {
+    if crate::TEST_SUPPORT {
+        Activity::default()
+    } else {
+        activity::sample()
+    }
+}
+
 pub fn wireless(pid: u16, routes: &radio::Routes) -> bool {
     PRODUCTS.get(&pid).is_some_and(|p| {
-        p.family == "Mouse" && (p.variant == "Receiver" || routes.contains_key(&pid))
+        !p.bluetooth && p.family == "Mouse" && (p.mouse_receiver() || routes.contains_key(&pid))
     })
 }
 
@@ -1470,6 +1580,148 @@ mod tests {
         assert_eq!(levels(r)?, [0, 183]);
         Ok(())
     }
+    fn display_rule(l: Link, slot: Option<Slot>) -> Result<Rule> {
+        Rule::start(
+            l,
+            Settings {
+                profile: "Work".into(),
+                options: Options {
+                    display: true,
+                    ..Default::default()
+                },
+                slot,
+            },
+            signal(0, false, 0),
+        )
+    }
+
+    #[test]
+    fn a_missing_region_list_cannot_abandon_a_verified_live_level() -> Result<()> {
+        let pid = 0x21e;
+        let (l, state) = super::super::mode_tests::device(pid, &[3]);
+        let mut rules = Rules::default();
+        let mut bank = Bank::default();
+        let mut current = display_rule(l, None)?;
+        current.apply(&mut bank, 0)?;
+        let regions = std::mem::take(&mut state.borrow_mut().regions);
+        rules.active.insert(pid, current);
+        assert!(rules.stop(Some(pid), &mut bank).is_err());
+        assert!(rules.recovering(pid));
+        let now = Instant::now() + Duration::from_secs(5);
+        rules.retry_restore(&mut bank, now, false);
+        assert!(rules.recovering(pid));
+        assert_eq!(state.borrow().writes, [vec![15, 4, 0, 5, 0]]);
+        state.borrow_mut().regions = regions;
+        rules.retry_restore(&mut bank, now + Duration::from_secs(5), false);
+        assert!(!rules.recovering(pid));
+        assert_eq!(
+            state.borrow().writes,
+            [vec![15, 4, 0, 5, 0], vec![15, 4, 0, 5, 127]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_retries_only_unreadable_preflight_and_never_repeats_a_set() -> Result<()> {
+        let pid = 0x21e;
+        // First ownership GET, final zone GET, first readback after SET, SET itself.
+        for (op, nth, recover, succeeds) in [
+            (0x84, 1, true, false),
+            (0x80, 2, true, false),
+            (0x84, 2, false, true),
+            (0x04, 1, false, false),
+        ] {
+            let (l, state) = super::super::mode_tests::device(pid, &[3]);
+            let mut rules = Rules::default();
+            let mut bank = Bank::default();
+            let mut current = display_rule(l, None)?;
+            current.apply(&mut bank, 0)?;
+            rules.active.insert(pid, current);
+            state.borrow_mut().fail_lighting = Some((op, nth));
+            assert_eq!(rules.stop(Some(pid), &mut bank).is_ok(), succeeds);
+            assert_eq!(state.borrow().fail_lighting, Some((op, 0)));
+            assert_eq!(rules.recovering(pid), recover);
+            let before = vec![15, 4, 0, 5, 0];
+            if recover {
+                assert_eq!(state.borrow().writes, std::slice::from_ref(&before));
+            }
+            rules.retry_restore(&mut bank, Instant::now() + Duration::from_secs(5), false);
+            assert!(!rules.recovering(pid));
+            if op == 4 {
+                assert_eq!(state.borrow().writes, [before]);
+            } else {
+                assert_eq!(state.borrow().writes, [before, vec![15, 4, 0, 5, 127]]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_fixed_backlight_and_studio_share_one_volatile_address() -> Result<()> {
+        use super::super::mode_tests::{device, keyboard_player};
+        let pid = 0x21e;
+        let (l, state) = device(pid, &[3]);
+        let regions = std::mem::take(&mut state.borrow_mut().regions);
+        let mut rule = display_rule(l, None)?;
+        let mut bank = Bank::default();
+        rule.apply(&mut bank, 0)?;
+        state.borrow_mut().regions = regions;
+        rule.restore(&mut bank)?;
+        assert_eq!(levels(&mut rule)?, [127]);
+        state.borrow_mut().writes.clear();
+        let (player, _) = keyboard_player(pid, 6, 22, 0x62)?;
+        let target = Output::Product(pid);
+        bank.0.insert(target, player);
+        rule.apply(&mut bank, 25)?;
+        assert_eq!(bank.0[&target].scale, 25);
+        assert!(state.borrow().writes.is_empty());
+        rule.restore(&mut bank)?;
+        assert_eq!(bank.0[&target].scale, 100);
+        state.borrow_mut().regions = vec![5, 1, 3, 20, 6];
+        assert!(rule.apply(&mut bank, 0).is_err());
+        assert!(state.borrow().writes.is_empty());
+        let (l, state) = device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3];
+        assert!(display_rule(l, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lighting_rules_pin_the_slot_identity_and_complete_lighting_mode() -> Result<()> {
+        use super::super::mode_tests::device;
+        for (pid, mode) in [(0xa7, &[3, 7][..]), (0x295, &[3, 7]), (0x26b, &[3])] {
+            let (mut l, state) = device(pid, mode);
+            let (key, _) = Profile::current(&mut l)?.0.unwrap();
+            if key.identity.is_some() {
+                let (other, _) = device(pid, mode);
+                assert!(display_rule(other, Some(Slot::named(key.id, &key.label))).is_err());
+            }
+            let mut rule = display_rule(l, Some(key.clone()))?;
+            rule.verify_route()?;
+            state.borrow_mut().mode = vec![3, 8];
+            assert!(rule.verify_route().is_err());
+            if key.identity.is_some() {
+                state.borrow_mut().mode = mode.to_vec();
+                state.borrow_mut().identity += 1;
+                assert!(rule.verify_route().is_err());
+            }
+            assert!(state.borrow().writes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smart_dimming_uses_direct_radio_ids_but_never_bluetooth() {
+        for pid in [0xab, 0xb9, 0xdd] {
+            assert!(wireless(pid, &Default::default()));
+        }
+        assert!(!wireless(0xaa, &Default::default()));
+        assert!(wireless(0xaa, &BTreeMap::from([(0xaa, 0xa4)])));
+        for pid in [0xac, 0xba] {
+            assert!(!wireless(pid, &BTreeMap::from([(pid, 0xa4)])));
+        }
+    }
+
     #[test]
     fn fixed_channels_use_only_the_live_selector_and_restore_each_level() -> Result<()> {
         for (pid, count) in [
@@ -1503,7 +1755,9 @@ mod tests {
             let original = Value::Brightness(127);
             let different = Value::Brightness(201);
             assert!(c.write_at(&mut r.link, 0, original, different).is_err());
-            Level::write(&mut r.link, c, 127, 201)?;
+            LiveChannel::verified(&mut r.link, c)?
+                .unwrap()
+                .write(&mut r.link, 201)?;
             r.apply(&mut bank, 0)?;
             assert_eq!(levels(&mut r)?, vec![0; count]);
             assert_eq!(c.read_at(&mut r.link, 1)?, original);
@@ -1515,7 +1769,9 @@ mod tests {
             expected[0] = 201;
             assert_eq!(levels(&mut r)?, expected);
             r.apply(&mut bank, 0)?;
-            Level::write(&mut r.link, c, 0, 55)?;
+            LiveChannel::verified(&mut r.link, c)?
+                .unwrap()
+                .write(&mut r.link, 55)?;
             assert!(r.restore(&mut bank).is_err());
             assert_eq!(levels(&mut r)?[0], 55);
         }
@@ -1595,6 +1851,186 @@ mod tests {
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
+    fn desktop_listener_loss_preserves_other_rules_without_relighting_a_dark_display() -> Result<()>
+    {
+        use unsynapsed_base::power_events::Capabilities;
+        let mut rules = Rules::default();
+        let mut scenes = Bank::default();
+        let mut r = rule()?;
+        r.settings.options.sleep = true;
+        let mut remaining = r.settings.options;
+        remaining.sleep = false;
+        let both = Capabilities {
+            sleep: true,
+            shutdown: true,
+        };
+        rules.set_desktop_capabilities(both, &mut scenes)?;
+        rules.active.insert(0xf2c, r);
+        rules.desktop_power_event(&mut scenes, true, false, false)?;
+        rules.set_desktop_capabilities(
+            Capabilities {
+                sleep: true,
+                shutdown: false,
+            },
+            &mut scenes,
+        )?;
+        assert!(rules.status()[&0xf2c].options.sleep);
+        let error = rules
+            .set_desktop_capabilities(Capabilities::default(), &mut scenes)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Sleep lighting stopped. Check the connection and active profile."
+        );
+        assert!(!rules.desktop_preparing && !rules.desktop_shutdown);
+        assert!(!rules.desktop_power_available(0xf2c));
+        assert_eq!(rules.status()[&0xf2c].options, remaining);
+        rules.desktop_power_event(&mut scenes, false, false, true)?;
+        rules.set_desktop_capabilities(Capabilities::default(), &mut scenes)?;
+        assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [0; 2]);
+        for (off, idle, expected) in [(true, 0, 0), (false, 121, 0), (false, 0, 127)] {
+            rules.advance(
+                &mut scenes,
+                signal(idle, off, 0),
+                Instant::now(),
+                Update::Desktop,
+            )?;
+            assert_eq!(
+                levels(rules.active.get_mut(&0xf2c).unwrap())?,
+                [expected; 2]
+            );
+        }
+        rules.set_desktop_capabilities(both, &mut scenes)?;
+        assert_eq!(rules.status()[&0xf2c].options, remaining);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn desktop_listener_loss_stops_sleep_only_and_restores_just_owned_levels() -> Result<()> {
+        use unsynapsed_base::power_events::Capabilities;
+        let pid = 0x21e;
+        for (shutdown, external) in [(false, false), (true, false), (false, true)] {
+            let mut rules = Rules::default();
+            let mut scenes = Bank::default();
+            let (link, state) = super::super::mode_tests::device(pid, &[3]);
+            let mut r = display_rule(link, None)?;
+            r.settings.options = Options {
+                sleep: true,
+                ..Default::default()
+            };
+            rules.set_desktop_capabilities(
+                Capabilities {
+                    sleep: true,
+                    shutdown,
+                },
+                &mut scenes,
+            )?;
+            rules.active.insert(pid, r);
+            rules.desktop_power_event(&mut scenes, !shutdown, shutdown, false)?;
+            assert_eq!(state.borrow().writes, [vec![15, 4, 0, 5, 0]]);
+            if external {
+                let r = rules.active.get_mut(&pid).unwrap();
+                LiveChannel::verified(&mut r.link, r.controls[0])?
+                    .unwrap()
+                    .write(&mut r.link, 93)?;
+            }
+            state.borrow_mut().writes.clear();
+            assert!(
+                rules
+                    .set_desktop_capabilities(Capabilities::default(), &mut scenes)
+                    .is_err()
+            );
+            assert!(rules.status().is_empty());
+            assert!(!rules.recovering(pid));
+            rules.set_desktop_capabilities(Capabilities::default(), &mut scenes)?;
+            rules.desktop_power_event(&mut scenes, false, false, true)?;
+            rules.stop(None, &mut scenes)?;
+            if external {
+                assert!(state.borrow().writes.is_empty());
+            } else {
+                assert_eq!(state.borrow().writes, [vec![15, 4, 0, 5, 127]]);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn desktop_listener_loss_retries_an_unreadable_level_only_on_the_original_link() -> Result<()> {
+        use unsynapsed_base::power_events::Capabilities;
+        let pid = 0x21e;
+        for disconnected in [false, true] {
+            let mut rules = Rules::default();
+            let mut scenes = Bank::default();
+            let (link, state) = super::super::mode_tests::device(pid, &[3]);
+            let mut r = display_rule(link, None)?;
+            r.settings.options = Options {
+                sleep: true,
+                ..Default::default()
+            };
+            rules.set_desktop_capabilities(
+                Capabilities {
+                    sleep: true,
+                    shutdown: false,
+                },
+                &mut scenes,
+            )?;
+            rules.active.insert(pid, r);
+            rules.desktop_power_event(&mut scenes, true, false, false)?;
+            let regions = std::mem::take(&mut state.borrow_mut().regions);
+            assert!(
+                rules
+                    .set_desktop_capabilities(Capabilities::default(), &mut scenes)
+                    .is_err()
+            );
+            assert!(rules.status().is_empty() && rules.recovering(pid));
+            rules.set_desktop_capabilities(Capabilities::default(), &mut scenes)?;
+            rules.desktop_power_event(&mut scenes, false, false, true)?;
+            assert_eq!(state.borrow().writes, [vec![15, 4, 0, 5, 0]]);
+            state.borrow_mut().writes.clear();
+            if disconnected {
+                rules.retain(&[]);
+            }
+            state.borrow_mut().regions = regions;
+            rules.retry_restore(&mut scenes, Instant::now() + Duration::from_secs(5), false);
+            assert!(!rules.recovering(pid));
+            if disconnected {
+                assert!(state.borrow().writes.is_empty());
+            } else {
+                assert_eq!(state.borrow().writes, [vec![15, 4, 0, 5, 127]]);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn desktop_listener_unavailable_keeps_non_sleep_rules_and_writes_nothing() -> Result<()> {
+        use unsynapsed_base::power_events::Capabilities;
+        let pid = 0x21e;
+        let mut rules = Rules::default();
+        let mut scenes = Bank::default();
+        let (link, state) = super::super::mode_tests::device(pid, &[3]);
+        let r = display_rule(link, None)?;
+        let original = r.settings.clone();
+        rules.active.insert(pid, r);
+        for sleep in [false, true, false] {
+            rules.set_desktop_capabilities(
+                Capabilities {
+                    sleep,
+                    shutdown: false,
+                },
+                &mut scenes,
+            )?;
+        }
+        assert_eq!(rules.status()[&pid], original);
+        assert!(state.borrow().writes.is_empty());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
     fn desktop_power_only_darkens_opted_in_rules() -> Result<()> {
         for enabled in [false, true] {
             let mut rules = Rules::default();
@@ -1627,7 +2063,10 @@ mod tests {
         ] {
             let mut rules = Rules::default();
             let mut r = rule()?;
-            r.settings.options.sleep = true;
+            r.settings.options = Options {
+                sleep: true,
+                ..Default::default()
+            };
             rules.active.insert(0xf2c, r);
             let mut scenes = Bank::default();
             let (_, _, mut player) = super::super::tests::fixture()?;

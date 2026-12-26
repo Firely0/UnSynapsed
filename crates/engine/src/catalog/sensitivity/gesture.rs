@@ -14,7 +14,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -44,7 +44,7 @@ impl Detents {
         ticks
     }
 }
-pub const EXCLUSIVE: &str = "Wheel adjustment requires one mouse input source. Disconnect other pointers or use DPI up and down.";
+const SOURCE_CHANGED: &str = "Mouse input changed. Read controls and hold the shortcut again.";
 
 fn same_sources(expected: &[usize], current: impl Iterator<Item = usize>) -> bool {
     if expected.is_empty() || expected.len() > 128 {
@@ -69,26 +69,21 @@ fn same_sources(expected: &[usize], current: impl Iterator<Item = usize>) -> boo
 fn select_handles(items: impl IntoIterator<Item = (usize, bool)>) -> Result<(Vec<usize>, bool)> {
     let mut selected = Vec::new();
     let mut exclusive = true;
+    let mut seen = std::collections::HashSet::new();
     for (handle, matches) in items {
-        if !matches || handle == 0 {
+        ensure!(handle != 0 && seen.insert(handle), SOURCE_CHANGED);
+        if !matches {
             exclusive = false;
         } else {
-            ensure!(
-                !selected.contains(&handle),
-                "Ambiguous wheel input collection"
-            );
             selected.push(handle);
         }
     }
-    ensure!(
-        !selected.is_empty(),
-        "Read controls on the same mouse first"
-    );
+    ensure!(!selected.is_empty(), SOURCE_CHANGED);
     Ok((selected, exclusive))
 }
 
 fn verified_handles(pid: u16, token: [u8; 24]) -> Result<(Vec<usize>, bool)> {
-    ensure!(token != [0; 24], "Read controls on the same mouse first");
+    ensure!(token != [0; 24], SOURCE_CHANGED);
     select_handles(mouse_paths()?.into_iter().map(|(handle, path)| {
         let matches = crate::matching::windows::target_path(&path, pid)
             && units::matches_input(pid, &path, token);
@@ -102,7 +97,7 @@ fn queue_ticks(queue: &AtomicI32, ticks: i32, wake: &crate::wake::Wake) {
     }
     let mut old = queue.load(Ordering::Relaxed);
     loop {
-        let new = (old + ticks).clamp(-16, 16);
+        let new = old.saturating_add(ticks).clamp(-16, 16);
         match queue.compare_exchange_weak(old, new, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => break,
             Err(actual) => old = actual,
@@ -117,10 +112,7 @@ struct Sources {
 }
 impl Sources {
     fn verify(unit: Unit) -> Result<Option<Self>> {
-        ensure!(
-            !unit.bluetooth && unit.token() != [0; 24],
-            "Read controls on the same mouse first"
-        );
+        ensure!(!unit.bluetooth && unit.token() != [0; 24], SOURCE_CHANGED);
         let (handles, exclusive) = verified_handles(unit.pid, unit.token())?;
         if !exclusive {
             return Ok(None);
@@ -135,7 +127,7 @@ impl Sources {
                 size_of::<RAWINPUTDEVICELIST>() as u32,
             )
         };
-        ensure!(rc == 0 && count <= 16384, "Cannot size raw input list");
+        ensure!(rc == 0 && (1..=16_384).contains(&count), SOURCE_CHANGED);
         let mut result = Self {
             handles,
             buffer: vec![RAWINPUTDEVICELIST::default(); (count as usize + 256).max(512)],
@@ -172,7 +164,7 @@ impl Sources {
 }
 struct Input {
     sources: Sources,
-    start: Instant,
+    heartbeat: Arc<Heartbeat>,
     vk: i32,
     alive: Arc<AtomicBool>,
     ticks: Arc<AtomicI32>,
@@ -199,21 +191,19 @@ unsafe extern "system" fn wheel_event(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     return false;
                 }
                 // SAFETY: query only the one configured function key.
-                if unsafe { GetAsyncKeyState(input.vk) } >= 0 || input.start.elapsed() >= MAX_HOLD {
+                if unsafe { GetAsyncKeyState(input.vk) } >= 0 || !input.heartbeat.current() {
                     input.alive.store(false, Ordering::Release);
                     return false;
                 }
                 if !input.sources.current() {
-                    input.alive.store(false, Ordering::Release);
-                    input.ticks.store(0, Ordering::Release);
                     input.source_changed.store(true, Ordering::Release);
-                    input.wake.now();
+                    input.alive.store(false, Ordering::Release);
                     return false;
                 }
                 let delta = (event.mouseData >> 16) as u16 as i16 as i32;
                 let ticks = input.residual.add(delta);
                 queue_ticks(&input.ticks, ticks, &input.wake);
-                true
+                input.alive.load(Ordering::Acquire)
             });
             if consume {
                 return 1;
@@ -224,8 +214,41 @@ unsafe extern "system" fn wheel_event(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(null_mut(), n, w, l) }
 }
 const MAX_HOLD: Duration = Duration::from_secs(120);
+const MAX_GAP: Duration = Duration::from_secs(1);
+
+// The listener has its own message loop. If the UI stops validating the
+// profile or servicing the gesture, pass through instead of waiting two
+// minutes for the absolute hold limit.
+struct Heartbeat {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+    fn fresh(&self, elapsed: Duration) -> bool {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Acquire));
+        elapsed < MAX_HOLD && elapsed.saturating_sub(last) <= MAX_GAP
+    }
+    fn current(&self) -> bool {
+        self.fresh(self.start.elapsed())
+    }
+    fn refresh(&self, elapsed: Duration) -> bool {
+        if !self.fresh(elapsed) {
+            return false;
+        }
+        self.last_ms
+            .store(elapsed.as_millis() as u64, Ordering::Release);
+        true
+    }
+}
 
 pub struct Wheel {
+    heartbeat: Arc<Heartbeat>,
     alive: Arc<AtomicBool>,
     ticks: Arc<AtomicI32>,
     failures: mpsc::Receiver<anyhow::Error>,
@@ -234,14 +257,16 @@ pub struct Wheel {
 impl Wheel {
     pub fn start(key: u8, unit: Unit, wake: crate::wake::Wake) -> Result<Self> {
         ensure!(
-            (104..=115).contains(&key),
+            !crate::TEST_SUPPORT && (104..=115).contains(&key),
             "Choose F13–F24 without modifiers."
         );
         let alive = Arc::new(AtomicBool::new(true));
         let ticks = Arc::new(AtomicI32::new(0));
         let (tx, failures) = mpsc::channel();
         let source_changed = Arc::new(AtomicBool::new(false));
+        let heartbeat = Arc::new(Heartbeat::new());
         let gesture = Self {
+            heartbeat: heartbeat.clone(),
             alive: alive.clone(),
             ticks: ticks.clone(),
             failures,
@@ -254,11 +279,11 @@ impl Wheel {
                     key,
                     unit,
                     alive.clone(),
-                    ticks.clone(),
+                    ticks,
                     wake.clone(),
                     source_changed,
+                    heartbeat,
                 ) {
-                    ticks.store(0, Ordering::Release);
                     let _ = tx.send(e);
                 }
                 alive.store(false, Ordering::Release);
@@ -269,11 +294,14 @@ impl Wheel {
     pub fn live(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
+    pub fn refresh(&self) {
+        if !self.heartbeat.refresh(self.heartbeat.start.elapsed()) {
+            self.alive.store(false, Ordering::Release);
+        }
+    }
     pub fn error(&self) -> Option<anyhow::Error> {
         if self.source_changed.load(Ordering::Acquire) {
-            return Some(anyhow::anyhow!(
-                "{EXCLUSIVE} (runtime raw input enumeration or mouse handle set changed)"
-            ));
+            return Some(anyhow::anyhow!(SOURCE_CHANGED));
         }
         self.failures.try_recv().ok()
     }
@@ -298,19 +326,19 @@ fn run(
     ticks: Arc<AtomicI32>,
     wake: crate::wake::Wake,
     source_changed: Arc<AtomicBool>,
+    heartbeat: Arc<Heartbeat>,
 ) -> Result<()> {
-    let start = Instant::now();
     let vk = crate::controls::virtual_key(key).context("Unsupported function key")? as i32;
     let sources = Sources::verify(unit)?;
-    if !alive.load(Ordering::Acquire) || !crate::controls::pressed(key)? {
+    if !alive.load(Ordering::Acquire) || !heartbeat.current() || !crate::controls::pressed(key)? {
         return Ok(());
     }
     let Some(sources) = sources else {
-        return physical::listen(key, unit, start, &alive, &ticks, &wake);
+        return physical::listen(key, unit, &heartbeat, &alive, &ticks, &wake);
     };
     let input = Input {
         sources,
-        start,
+        heartbeat: heartbeat.clone(),
         vk,
         alive: alive.clone(),
         ticks,
@@ -336,7 +364,7 @@ fn run(
         }
         let mut msg = MSG::default();
         while alive.load(Ordering::Acquire)
-            && start.elapsed() < MAX_HOLD
+            && heartbeat.current()
             && GetMessageW(&mut msg, null_mut(), 0, 0) > 0
         {
             if msg.message == WM_TIMER && !crate::controls::pressed(key).unwrap_or(false) {
@@ -353,6 +381,19 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_ui_cannot_restart_a_stale_listener() {
+        let heartbeat = Heartbeat::new();
+        assert!(heartbeat.refresh(Duration::from_millis(900)));
+        assert!(heartbeat.fresh(Duration::from_millis(1850)));
+        assert!(!heartbeat.refresh(Duration::from_millis(1901)));
+        assert!(!heartbeat.fresh(Duration::from_millis(1902)));
+        let heartbeat = Heartbeat::new();
+        for second in 1..120 {
+            assert!(heartbeat.refresh(Duration::from_secs(second)));
+        }
+        assert!(!heartbeat.refresh(MAX_HOLD));
+    }
     #[test]
     fn a_second_pointer_reconnect_or_missing_identity_ends_the_gesture() {
         let ids = [12, 98];
@@ -382,6 +423,26 @@ mod tests {
         assert!(select_handles([(12, false), (98, false)]).is_err());
         assert!(select_handles([(0, true)]).is_err());
         assert!(select_handles([(12, true), (12, true)]).is_err());
+        assert!(select_handles([(12, true), (12, false)]).is_err());
+        assert!(select_handles([(12, false), (12, true)]).is_err());
+        assert!(select_handles([(12, true), (0, true)]).is_err());
+    }
+    #[test]
+    fn queue_bounds_wheel_bursts_and_skips_partial_detents() {
+        let wakes = Arc::new(AtomicI32::new(0));
+        let seen = wakes.clone();
+        let wake = crate::wake::Wake::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let queue = AtomicI32::new(0);
+        queue_ticks(&queue, 0, &wake);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        queue_ticks(&queue, 2, &wake);
+        queue_ticks(&queue, i32::MAX, &wake);
+        assert_eq!(queue.load(Ordering::Relaxed), 16);
+        queue_ticks(&queue, -275, &wake);
+        assert_eq!(queue.load(Ordering::Relaxed), -16);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
     }
     #[test]
     fn high_resolution_wheel_accumulates_signed_detents() {

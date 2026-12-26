@@ -1,122 +1,158 @@
-# Local API (v1)
+# Local API v1
 
-The experimental API is disabled by default. It is read-only, binds IPv4
-loopback only, and uses a bearer token. It has no cloud service,
-telemetry, CORS support, extra hardware polling or write endpoints.
-
-Use a local HTTP client with a single `Host` header matching `127.0.0.1` or
-`localhost` and the configured port. Browser requests with an `Origin` header
-are rejected.
+This optional, read-only API shares cached dashboard readings with a local
+HTTP client. It is off by default and binds only to IPv4 loopback
+(`127.0.0.1`). API requests never poll a device or write settings.
 
 ## Enable in Settings
 
-Open Settings in the main workspace and use Local API. Enable the API, choose
-its loopback port, and copy the generated token to your client. Regenerating
-the token invalidates the previous token. Changes are saved in the existing
-local desktop preferences and applied by the main application session without
-restarting the app. The token is stored as plain text in those local preferences;
-protect the file and clipboard and never share them. Disabling the API removes
-the token from the active preferences file. Old backups may still contain it. A port conflict leaves the
-API stopped. The app retries every five seconds, or you can choose another port.
-Changing the port or token closes active connections. Reconnect clients with the new settings.
+1. In the main workspace, open **Settings > UnSynapsed > Local API**. Choose
+   a port, select **Enable Local API** and wait for **Running**.
+2. Use **Copy API token** to configure the client. Send
+   `Authorization: Bearer TOKEN` on every request. Keep the token out of
+   URLs, logs and screenshots. Anyone with the token on this computer can
+   read the dashboard data.
+3. Check `GET /api/v1/status`. Wait for `snapshot_state` to be `ready`
+   before requesting the inventory. Until then the device routes return 503.
+   A failed scan also returns the API to `pending` and clears the cached
+   inventory until a new scan succeeds.
 
-## Environment configuration (PowerShell)
+If a different program owns the port, UnSynapsed retries every five seconds.
+Game lighting has priority on its discovery port, 54235. Choose another API
+port if you use both features. **Copy API token** is available only when
+the selected listener is running.
 
-Environment variables are used only until an explicit Local API preference has
-been saved. Saved preferences, including an explicit disabled setting, take
-precedence. The first edit to API settings creates a new token if the API is
-enabled. An environment token is never copied to the preferences file.
-Failure to read or save these settings suspends access for the session.
+**Regenerate API token** invalidates the old token. Disabling the API or
+changing its port or token stops the previous listener and interrupts active
+clients before saving the change. Reconnect with the new settings.
 
-Exit any existing UnSynapsed instance first. Run from the executable directory:
+### Saved settings and recovery
+
+The app saves API preferences in `desktop.json`. The token is plain text.
+Keep that file, backups and clipboard contents private. Successfully saving
+with the API disabled removes the token from the active preferences file.
+Older backups may retain it.
+
+**If reading or saving the API settings fails, the service stops for this
+session. The last saved settings may enable it again on restart.**
+
+- After a failed save, resolve any file conflict. Choose **Save with Local
+  API disabled** to keep it off. If you intended to enable the service, use
+  **Retry saving and enable Local API** when offered.
+- If the app cannot read the preferences or generate a token, the retry
+  buttons are unavailable. Resolve the reported problem, reopen UnSynapsed
+  and check the Local API status.
+
+## Environment configuration in PowerShell
+
+If an explicit Local API preference has never been saved, you can configure
+one session with environment variables. Saved settings take precedence,
+including a saved disabled setting. The first explicit edit while enabled
+generates a separate token for the preferences file. The environment token
+stays out of that file. UnSynapsed excludes these variables when launching
+programs or restarting after an update. Set them again for each new session,
+or save your preferences in Settings.
+
+Use `UNSYNAPSED_API=1` to opt in. The default port is `8765`. If you
+provide a port, use a decimal integer from 1 to 65535. Use a random token
+of 32–256 ASCII letters, digits, hyphens or underscores. A missing or
+invalid token or invalid port leaves the API off. The desktop app can still run.
+
+Exit any existing UnSynapsed instance, open a fresh PowerShell 7 session
+in the executable directory and run the following commands.
 
 ```powershell
 $env:UNSYNAPSED_API = '1'
 $env:UNSYNAPSED_API_PORT = '8765'
 $env:UNSYNAPSED_API_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
-Start-Process .\UnSynapsed.exe
-$headers = @{ Authorization = "Bearer $env:UNSYNAPSED_API_TOKEN" }
-Invoke-RestMethod http://127.0.0.1:8765/api/v1/status -Headers $headers
-Invoke-RestMethod http://127.0.0.1:8765/api/v1/devices -Headers $headers
+Start-Process -FilePath .\UnSynapsed.exe
 ```
 
-The token must contain 32–256 ASCII letters, digits, hyphens or underscores.
-Keep it private. A missing/invalid token or unavailable port prevents the API
-from starting, but does not prevent the desktop app from starting. To disable, use Settings, or exit the app and remove `Env:UNSYNAPSED_API` if no explicit preference has been saved.
-
-## Endpoints
-
-- `GET /api/v1/status`: API version, read-only flag, snapshot availability and age.
-- `GET /api/v1/devices`: cached dashboard inventory and snapshot age in milliseconds.
-  Each row contains hexadecimal catalog `pid`, dashboard `instance` (0 for primary,
-  numbered for duplicates), `name`, `family`, catalog `variant`, `battery_percent`
-  and `charging`. Instance numbers are display identifiers, not durable hardware IDs.
-  The variant is a catalog label, not a guaranteed live transport classification.
-  Optional cached `polling_hz` and `dpi` (two axes) are null when unavailable.
-  These are readbacks, not requested profile settings; they may be stale.
-  Unknown battery or charging state is JSON null. Snapshot age measures publication,
-  not the age of individual hardware readings. Dashboard grouping and cache limits apply.
-
-- `GET /api/v1/capabilities`: authenticated endpoint and device-field discovery; available before the first snapshot. Field availability still depends on the device and cache.
-- `GET /api/v1/devices/{pid}/{instance}`: one cached device, using the four-digit hexadecimal PID (case insensitive) and decimal dashboard instance from the inventory. Returns `device`, `snapshot_age_ms`, and `source`. Invalid identifiers return 400, missing devices 404, ambiguous identifiers 409, and unavailable snapshots 503. Rediscover identifiers after reconnecting.
-
-Example (PowerShell):
+Wait for the dashboard to open and confirm **Running** on port 8765 in
+Local API settings. Then query the status in the same PowerShell session.
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8765/api/v1/capabilities -Headers $headers
-$inventory = Invoke-RestMethod http://127.0.0.1:8765/api/v1/devices -Headers $headers
+$base = 'http://127.0.0.1:8765/api/v1'
+$client = @{
+    Headers = @{ Authorization = "Bearer $env:UNSYNAPSED_API_TOKEN" }
+    MaximumRedirection = 0
+    NoProxy = $true
+}
+$status = Invoke-RestMethod "$base/status" @client
+$status
+```
+
+If `snapshot_state` is `pending`, repeat the status request. Once it
+is `ready`, list the devices and read the first one if present.
+
+```powershell
+$inventory = Invoke-RestMethod "$base/devices" @client
 $device = $inventory.devices | Select-Object -First 1
 if ($device) {
-    Invoke-RestMethod "http://127.0.0.1:8765/api/v1/devices/$($device.pid)/$($device.instance)" -Headers $headers
+    Invoke-RestMethod "$base/devices/$($device.pid)/$($device.instance)" @client
 }
 ```
 
-All endpoints require Authorization: Bearer TOKEN. Before the first snapshot,
-/devices returns 503. Other methods return 405; unknown paths return 404. Clients
-should tolerate additional fields and unknown values. Do not treat cached readings
-as proof of current hardware state. Browser-origin requests are rejected.
+To end the session, exit UnSynapsed from the tray and close the temporary
+PowerShell session. To keep the service off across launches, save the
+disabled setting in the main workspace.
 
-Future extensions: per-device verified profile state, Gaming Mode, Snap Tap,
-per-field freshness and event subscriptions. None are implemented yet.
+## Endpoints
 
-## Machine-readable API contract
+| Authenticated GET | Response |
+| --- | --- |
+| `/api/v1/status` | API version, read-only flag, snapshot availability, state and device count |
+| `/api/v1/devices` | Cached dashboard inventory |
+| `/api/v1/devices/{pid}/{instance}` | A single matching dashboard entry |
+| `/api/v1/capabilities` | Supported routes, device fields and snapshot features |
+| `/api/v1/openapi.json` | [OpenAPI 3.1 contract](local-api.openapi.json) |
 
-`GET /api/v1/openapi.json` returns the OpenAPI 3.1 contract, including bearer authentication, routes, parameters and nullable device fields. It is authenticated and available before the first snapshot. The same contract is available in `docs/local-api.openapi.json` for offline tooling. Configure the client base URL to the actual loopback port; never embed the token in the schema or share it with remote services.
+Discovery and the schema work before the first snapshot. Configure offline
+clients with the actual loopback port. Keep the bearer token outside the schema.
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8765/api/v1/openapi.json -Headers $headers
-```
+A device entry includes `pid`, `instance`, `name`, `family`, `variant`,
+`battery_percent`, `charging`, `polling_hz` and two-axis `dpi`. Unknown
+readings are `null`. Values come from cached readbacks and can be stale.
+The catalog variant can differ from the active transport.
 
-The schema describes HTTP access, not an MCP server or automatic remote AI connectivity.
+`polling_hz` reports the last verified live rate in hertz. A saved profile
+or an unapplied edit alone leaves the field `null`. For example, a keyboard
+can store 500 Hz in the selected profile while Smart Polling verifies
+1000 Hz on the live selector. The API reports 1000 in that case. A receiver
+that only reports the profile setting leaves the field `null`.
+
+Use a four-digit hexadecimal PID and the decimal dashboard instance from
+the inventory. The main entry usually uses 0. Some devices, including
+separate Raptor displays on Linux, start at 1 and have no entry for 0.
+Rediscover the identifiers after reconnection. A malformed
+identifier returns 400, an absent device 404 and an ambiguous match 409.
+
+## Tracking changes
+
+Successful status, inventory and single-device responses include these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `session_id` | A random 32-character hexadecimal identifier for this server run. It changes on a listener restart. |
+| `snapshot_revision` | Starts at zero and increments when published inventory contents change. |
+| `snapshot_age_ms` | Time since the most recent publication, or since the pending period began. |
+| `snapshot_change_age_ms` | Time since the inventory last changed. It is `null` whenever the snapshot is pending, including after a failed scan. |
+
+Compare `(session_id, snapshot_revision)` to decide when to fetch a new
+inventory. A new publication of identical data resets only the publication
+age. Individual readings may be older than either age. Status reports
+`device_count` as `null` while pending and 0 for a ready but empty snapshot.
 
 ## Request limits
 
-Use one GET request per connection, with no request body. Duplicate authorization or content-length headers, malformed header names, transfer encoding and browser Origin headers are rejected. The server accepts up to four concurrent requests. A header can take up to 8192 bytes and must arrive within 500 ms, with at most 250 ms between chunks. Reconnect for each request.
+Use one HTTP/1.0 or HTTP/1.1 GET per connection with no body. Include a
+single `Host` header for `127.0.0.1` or `localhost` and the selected port.
+Browser `Origin` headers, transfer encoding, duplicate authorization or
+content-length headers and malformed headers are rejected. The server
+does not support CORS.
 
-## Efficient snapshot tracking
-
-Successful status, inventory and single-device responses include `snapshot_revision`.
-It starts at zero and increments when the published JSON inventory changes, not
-when identical data is republished. It is session-local and resets on restart.
-Status also includes `snapshot_state` (`pending` or `ready`) and `device_count`
-(null before publication, zero for an empty published inventory). Clients can
-poll status and refresh inventory when the revision changes. Re-fetch after
-reconnecting or restarting; this is not an event stream or hardware freshness guarantee.
-
-### Session identity
-
-Successful status, inventory and single-device responses also contain `session_id`,
-a random 128-bit identifier encoded as 32 lowercase hexadecimal characters. It
-changes whenever the API server starts and is not a hardware identifier or secret.
-Compare the pair `(session_id, snapshot_revision)` to detect changes, including
-restarts with identical revision numbers. Discovery advertises `session_id: true`.
-Identical publications refresh snapshot age without replacing the shared JSON
-allocation. No additional device reads are performed.
-
-### Publication age versus change age
-
-`snapshot_change_age_ms` reports elapsed milliseconds since the published inventory content last changed, or null before the first publication. Identical publications reset `snapshot_age_ms` but do not reset `snapshot_change_age_ms`. Both ages are session-local and neither proves hardware freshness. Discovery advertises `snapshot_change_age_ms: true`.
-
-### Server shutdown
-
-Disabling the API or changing its port or token stops the previous listener and interrupts any active client connection before starting a replacement. Clients should reconnect and authenticate again. No device operations are involved.
+Up to four requests can run concurrently. Send the header block within
+500 ms, with at most 250 ms between reads and a total of 8,192 bytes.
+Missing or invalid credentials return 401. Authenticated requests with
+other methods return 405 and unknown routes return 404. Malformed,
+oversized or incomplete requests may be closed without a reply.

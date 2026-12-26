@@ -35,6 +35,10 @@ pub struct Field {
     pub xy: Option<bool>,
     #[serde(default)]
     pub input_step: Option<u16>,
+    /// Synapse 4 DeviceInfo.dpiStep when the on-the-fly wheel default
+    /// differs from the slider step and fits the sensor's input grid.
+    #[serde(default)]
+    pub wheel_step: Option<u16>,
     /// Model UI order. Direction IDs in the imported profile can differ
     /// from the two directions of a built-in hardware wave.
     #[serde(default)]

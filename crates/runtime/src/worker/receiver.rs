@@ -9,8 +9,8 @@ impl Session {
         unit: Unit,
         slots: pairing::Inventory,
         removing: Option<u16>,
-        blocked: &AtomicBool,
         modes: &input_mode::Modes,
+        blocked: &AtomicBool,
         send: &impl Fn(Reply),
     ) -> Result<()> {
         let receiver = slots.receiver;
@@ -22,19 +22,10 @@ impl Session {
                 && removing.is_none_or(|pid| slots.devices().any(|d| d.pid == pid)),
             "Check the receiver again."
         );
-        // Never unwind temporary settings underneath an unconfirmed
-        // Advanced Shortcut Control owner on this receiver.
-        let protected = protected_hybrid(&self.arrivals, &self.radios, modes);
         anyhow::ensure!(
-            slots.devices().all(|device| {
-                let pid = device.pid;
-                (removing != Some(pid) && receiver != DOCK)
-                    || self.radios.get(&pid) != Some(&receiver)
-                    || protected(pid).is_none()
-            }),
-            "Stop Advanced Shortcut Control and confirm native mode first."
+            !modes.hybrid_protected(unit),
+            "Stop Advanced Shortcut Control before changing the receiver."
         );
-        drop(protected);
         self.last_scan = None;
         for device in slots.devices() {
             let pid = device.pid;
