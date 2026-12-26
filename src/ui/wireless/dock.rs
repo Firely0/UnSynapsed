@@ -162,7 +162,8 @@ impl App {
         let enabled = self.pending.is_none() && !self.pair.busy() && !refreshing;
         let card_width = width.min(780.);
         let mut refresh = false;
-        let mut inspect = false;
+        let arrival = self.hardware.arrivals.get(&receiver).copied();
+        let mut inspect = None;
         let mut utility = false;
         let mut settings = false;
         let mut open = None;
@@ -227,7 +228,7 @@ impl App {
                                         .and_then(|r| self.hardware.route_charge(r.id))
                                 };
 
-                                ui.push_id(pid, |ui| {
+                                ui.push_id((arrival, pid), |ui| {
                                     Frame::new()
                                         .fill(ui.visuals().faint_bg_color)
                                         .corner_radius(5)
@@ -259,9 +260,12 @@ impl App {
                                             };
                                             let mut actions = |ui: &mut Ui| {
                                                 // Right-to-left layout: Unpair is always the rightmost action.
-                                                inspect |= ui.add_enabled(enabled, Button::new(tr("Unpair…")))
+                                                if ui.add_enabled(enabled, Button::new(tr("Unpair…")))
                                                     .on_hover_text(tr("Review paired devices before removing a pairing"))
-                                                    .clicked();
+                                                    .clicked()
+                                                {
+                                                    inspect = arrival.map(|unit| (unit, pid));
+                                                }
                                                 if polling.is_some() {
                                                     open_polling |= command(ui, tr("Configure Polling Rate")).clicked();
                                                 }
@@ -325,12 +329,16 @@ impl App {
             });
         });
 
-        if inspect || utility {
-            self.pair.receiver_for(receiver);
+        if inspect.is_some() || utility {
+            if let Some((unit, pid)) = inspect {
+                self.pair.review_device(unit, pid);
+            } else {
+                self.pair.receiver_for(receiver);
+            }
             // Opening the utility is an explicit user action: prefill its
             // review with a fresh read instead of requiring another click.
             // The worker still owns inspection and all pairing/write guards.
-            if inspect || connected {
+            if inspect.is_some() || connected {
                 self.discover();
                 if connected {
                     self.pair.checking = true;
@@ -561,6 +569,35 @@ mod tests {
         assert!(app.pair.radios.is_none() && app.pair.remove.is_none());
         app.pair.inspected(&mut app.hardware, Ok(slots));
         assert!(app.pair.radios.is_none());
+    }
+
+    #[test]
+    fn device_review_highlights_only_the_same_child_after_a_fresh_inspection() {
+        let mut app = App::workspace(&Context::default());
+        let scan = receiver(DOCK, [2, 1, 0, DONGLE as u8, 1, 2, 0xd5]);
+        let unit = scan.arrivals[&DOCK];
+        let slots = scan.receiver_slots[&DOCK];
+        app.hardware.refresh(Ok(scan), false);
+        app.pair.review_device(unit, 0x02d5);
+        assert!(app.pair.radios.is_none());
+        app.pair.checking = true;
+        app.pair.inspected(&mut app.hardware, Ok(slots));
+        assert_eq!(app.pair.highlight, Some((unit, 0x02d5)));
+        assert!(app.pair.remove.is_none() && !app.pair.removing);
+        let mouse_only = receiver(DOCK, [2, 1, 0, DONGLE as u8, 0, 255, 255]);
+        app.pair.checking = true;
+        app.pair
+            .inspected(&mut app.hardware, Ok(mouse_only.receiver_slots[&DOCK]));
+        assert!(app.pair.highlight.is_none() && app.pair.remove.is_none());
+
+        app.pair.review_device(unit, DONGLE);
+        app.pair.checking = true;
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"receiver", 2));
+        app.pair.inspected(&mut app.hardware, Ok(slots));
+        assert!(app.pair.highlight.is_none() && app.pair.radios.is_none());
+        assert!(app.pair.remove.is_none() && !app.pair.removing);
     }
 
     #[test]

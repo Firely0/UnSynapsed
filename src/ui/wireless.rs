@@ -12,6 +12,8 @@ pub(super) struct PairDialog {
     open: bool,
     pub receiver: u16,
     radios: Option<Radios>,
+    // A row hint from the dock, never a removal request or approval.
+    highlight: Option<(crate::catalog::units::Unit, u16)>,
     remove: Option<u16>,
     removing: bool,
     pub found: Option<(crate::worker::RequestId, Vec<u16>)>,
@@ -46,7 +48,14 @@ impl PairDialog {
             ..Default::default()
         };
     }
+    fn review_device(&mut self, receiver: crate::catalog::units::Unit, pid: u16) {
+        self.receiver_for(receiver.pid);
+        self.highlight = Some((receiver, pid));
+    }
     pub fn checked(&mut self, result: Result<Radios, String>) {
+        if result.is_err() {
+            self.highlight = None;
+        }
         self.checking = false;
         self.radios = None;
         self.message = match result {
@@ -98,6 +107,17 @@ impl PairDialog {
         if !self.checking {
             return;
         }
+        if let Some((unit, pid)) = self.highlight {
+            if browser.arrivals.get(&self.receiver) != Some(&unit) {
+                self.checked(Err("Receiver changed. Check again.".into()));
+                return;
+            }
+            if !matches!(&result, Ok(slots) if slots.receiver == self.receiver
+                && slots.known() && slots.devices().any(|device| device.pid == pid))
+            {
+                self.highlight = None;
+            }
+        }
         self.checked(result);
         browser.receiver_slots.remove(&self.receiver);
         if let Some(slots) = self.radios {
@@ -110,6 +130,7 @@ impl PairDialog {
     pub fn unpaired(&mut self, result: Result<Radios, String>) {
         self.removing = false;
         self.remove = None;
+        self.highlight = None;
         // The worker consumed the inspection when removing the device.
         self.radios = None;
         self.message = match result {
@@ -119,6 +140,7 @@ impl PairDialog {
     }
     pub fn finished(&mut self, result: Result<u16, String>) {
         self.pairing = None;
+        self.highlight = None;
         self.found = None;
         self.radios = None;
         self.message = match result {
@@ -636,7 +658,11 @@ impl App {
                         if supports(d.receiver, device.pid) {
                             paired_device_thumbnail(ui, &mut self.photos, &self.artwork, device.pid);
                         }
-                        ui.label(label);
+                        if d.highlight.is_some_and(|(_, pid)| pid == device.pid) {
+                            ui.label(RichText::new(label).strong().color(GREEN));
+                        } else {
+                            ui.label(label);
+                        }
                         caption(ui, if device.awake { tr("Awake") } else { tr("Asleep") });
                         if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
                             d.remove = Some(device.pid);
