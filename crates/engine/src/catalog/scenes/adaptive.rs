@@ -524,9 +524,21 @@ impl Rule {
             *value = Value::Brightness(v.normal);
         }
     }
+    fn interrupt_ambient(&self, scenes: &mut Bank) {
+        for player in scenes.0.values_mut() {
+            if player.link.pid == self.link.pid && player.key == self.profile {
+                player.ambient.interrupt();
+            }
+        }
+    }
     fn apply(&mut self, scenes: &mut Bank, percent: u8) -> Result<()> {
         if self.scale == percent {
             return Ok(());
+        }
+        // A wake can beat the next frame, even if a device check fails
+        // before the dimmer gets to apply its scale.
+        if percent == 0 {
+            self.interrupt_ambient(scenes);
         }
         self.verify_route()?;
         let scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
@@ -580,10 +592,6 @@ impl Rule {
                 "The active lighting scene belongs to a different profile"
             );
             s.scale = percent;
-            if percent == 0 {
-                // Wake can arrive before the next regular lighting frame.
-                s.ambient.interrupt();
-            }
             // Deliver the dark frame immediately, even if Display Off
             // wins the race with a pending shutdown. A zero scale alone
             // does not mean Studio has written the frame yet.
@@ -614,6 +622,10 @@ impl Rule {
             p.scale = 100;
         }
         self.scale = 100;
+        self.restore_levels()
+            .inspect_err(|_| self.interrupt_ambient(scenes))
+    }
+    fn restore_levels(&mut self) -> Result<()> {
         if self.changed.is_empty() {
             return Ok(());
         }
@@ -803,7 +815,12 @@ impl Rules {
             return hanbo::Levels::open()?.adjust(memory, scope);
         }
         if let Some(player) = scenes.0.values_mut().find(|p| p.link.pid == pid) {
-            player.key.check(&mut player.link, true)?;
+            // A failed check of the player's own device ends capture. A
+            // stale gesture for a different slot must leave it alone.
+            player
+                .key
+                .check(&mut player.link, true)
+                .inspect_err(|_| player.ambient.interrupt())?;
             check_slot(&mut scope, &player.key)?;
             if let Program::Catalog(profile) = &player.program {
                 let mut levels = Vec::new();
@@ -822,14 +839,26 @@ impl Rules {
                 })?;
                 return Ok(crate::brightness::percent(next[0].1));
             }
+            // A refresh can update some layers before a later read fails.
+            // Roll back only to the last complete frame, without sampling.
+            let mut previous = player.program.screen().then(|| player.program.clone());
             return memory.program(
                 scope,
                 player.token,
                 255,
                 player.program.brightness()?,
                 |n| {
-                    player.program.set_brightness(n)?;
-                    player.frame()
+                    let result = player
+                        .program
+                        .set_brightness(n)
+                        .and_then(|()| player.frame());
+                    if result.is_err()
+                        && let Some(program) = previous.take()
+                    {
+                        player.ambient.interrupt();
+                        player.program = program;
+                    }
+                    result
                 },
             );
         }
@@ -1393,6 +1422,7 @@ impl Rules {
                 match result {
                     Ok(()) => false,
                     Err(e) => {
+                        r.interrupt_ambient(scenes);
                         error = Some(e.context(format!(
                             "Lighting rule stopped for {}",
                             PRODUCTS[&r.link.pid].name
@@ -2088,20 +2118,70 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn wake_before_the_next_frame_cannot_restart_pending_capture() -> Result<()> {
+    fn pending_capture() -> Result<Bank> {
         use crate::studio::quick::{Area, Live};
-        let mut dimmer = rule()?;
         let (_, panel, mut player) = super::super::tests::fixture()?;
         let Program::Layers(t) = &mut player.program else {
             unreachable!()
         };
+        t.layers[0].kind = crate::studio::Kind::Static;
         t.layers[0].quick = Some(Live {
+            rate: Default::default(),
             screen: Some(Area([0, 0, 100, 100])),
             random: false,
         });
         let mut scenes = Bank::default();
         scenes.0.insert(Output::Product(panel.pid), player);
+        Ok(scenes)
+    }
+    #[test]
+    fn failed_display_off_preflight_cannot_restart_pending_capture() -> Result<()> {
+        let mut scenes = pending_capture()?;
+        let mut dimmer = rule()?;
+        dimmer.controls.clear();
+        let mut rules = Rules::default();
+        rules.active.insert(dimmer.link.pid, dimmer);
+        assert!(
+            rules
+                .advance(
+                    &mut scenes,
+                    signal(0, true, 0),
+                    Instant::now(),
+                    Update::Desktop
+                )
+                .is_err()
+        );
+        assert!(rules.active.is_empty());
+        assert_eq!(
+            scenes.tick().unwrap_err().root_cause().to_string(),
+            "Ambient screen capture failed. The desktop closed the session."
+        );
+        Ok(())
+    }
+    #[test]
+    fn failed_dimmer_release_preserves_the_external_level_and_ends_capture() -> Result<()> {
+        let mut scenes = pending_capture()?;
+        let mut dimmer = rule()?;
+        dimmer.apply(&mut scenes, 25)?;
+        assert_eq!(levels(&mut dimmer)?, [127, 32]);
+        dimmer.controls[1].write_at(
+            &mut dimmer.link,
+            0,
+            Value::Brightness(32),
+            Value::Brightness(224),
+        )?;
+        assert!(dimmer.restore(&mut scenes).is_err());
+        assert_eq!(levels(&mut dimmer)?, [127, 224]);
+        assert_eq!(
+            scenes.tick().unwrap_err().root_cause().to_string(),
+            "Ambient screen capture failed. The desktop closed the session."
+        );
+        Ok(())
+    }
+    #[test]
+    fn wake_before_the_next_frame_cannot_restart_pending_capture() -> Result<()> {
+        let mut dimmer = rule()?;
+        let mut scenes = pending_capture()?;
         dimmer.apply(&mut scenes, 0)?;
         dimmer.apply(&mut scenes, 100)?;
         assert_eq!(

@@ -21,6 +21,39 @@ impl Session {
     }
 }
 
+// Applying a change consumes the editor's snapshot, even on a stale
+// preset or lost ACK. Re-read the controls once in the same arrival
+// scope. The new rows rearm the editor, never confirm the failed edit.
+pub(super) fn change_reply(
+    pid: u16,
+    control: crate::catalog::Control,
+    edit: Result<()>,
+    read: impl FnOnce(u16) -> Result<crate::catalog::Readings>,
+) -> Reply {
+    use crate::catalog::Control;
+    if let Err(e) = edit {
+        if matches!(
+            control,
+            Control::PlaybackEq
+                | Control::MicEq
+                | Control::Haptics
+                | Control::HapticProfile
+                | Control::HapticGain
+        )
+            // Reading a legacy receiver can switch it to remote mode. After
+            // a failed restore, wait for an explicit read from the user.
+            && !e.chain().any(|s| s.to_string() == crate::catalog::sound::RESTORE_FAILED)
+            && let Ok(rows) = read(pid)
+        {
+            let error = e.context(format!("Unconfirmed {} edit", control.label()));
+            return Reply::RefreshedAfterError(pid, rows, format!("{error:#}"));
+        }
+        let error = e.context("Change could not be verified. Read the device again");
+        return Reply::Controls(pid, Err(format!("{error:#}")));
+    }
+    Reply::Controls(pid, read(pid).map_err(|e| format!("{e:#}")))
+}
+
 #[derive(Default)]
 pub(super) struct Devices {
     other: Editor,
@@ -93,6 +126,75 @@ fn sleeping_and_resumed_workers_reject_old_snap_tap_requests() {
     let before = Instant::now();
     devices.pause_snap_tap(false, &send);
     assert!(!devices.allows_snap_tap(before));
+}
+
+#[test]
+fn failed_audio_edit_recovers_fresh_controls_without_confirming_the_change() {
+    use crate::catalog::{Control, Value};
+    let pid = 0x568;
+    let read = |p| {
+        assert_eq!(p, pid);
+        Ok(vec![
+            (
+                Control::PlaybackEq,
+                Ok(Value::BandEq(crate::catalog::bands::Bank {
+                    index: 8,
+                    enabled: Some(true),
+                    gains: Some([2; 10]),
+                })),
+            ),
+            (
+                Control::HapticGain,
+                Err("Unexpected haptic response".into()),
+            ),
+        ])
+    };
+    for control in [
+        Control::PlaybackEq,
+        Control::MicEq,
+        Control::Haptics,
+        Control::HapticProfile,
+        Control::HapticGain,
+    ] {
+        let error = || Err(anyhow::anyhow!("Original error"));
+        let Reply::RefreshedAfterError(id, rows, message) =
+            change_reply(pid, control, error(), read)
+        else {
+            panic!("expected a recovery read");
+        };
+        assert_eq!(id, pid);
+        assert_eq!(rows, read(pid).unwrap());
+        assert_eq!(
+            message,
+            format!("Unconfirmed {} edit: Original error", control.label())
+        );
+        assert!(matches!(
+            change_reply(pid, control, error(), |_| anyhow::bail!("Gone")),
+            Reply::Controls(_, Err(message)) if message.contains("Original error")
+        ));
+        assert!(matches!(
+            change_reply(pid, control, Ok(()), read),
+            Reply::Controls(_, Ok(rows)) if rows == read(pid).unwrap()
+        ));
+    }
+    assert!(matches!(
+        change_reply(
+            0x555,
+            Control::PlaybackEq,
+            Err(anyhow::anyhow!("No ACK").context(crate::catalog::sound::RESTORE_FAILED)),
+            |_| panic!("uncertain receiver mode")
+        ),
+        Reply::Controls(_, Err(message)) if message.contains(crate::catalog::sound::RESTORE_FAILED)
+    ));
+    assert!(matches!(
+        change_reply(
+            pid,
+            Control::SilenceTimeout,
+            Err(anyhow::anyhow!("Stale")),
+            |_| panic!("unrelated edit")
+        ),
+        Reply::Controls(_, Err(_))
+    ));
 }
 
 #[test]

@@ -37,12 +37,23 @@ impl Filter {
         Ok(())
     }
 
-    pub fn input(
+    pub fn dispatch(
         &mut self,
         now: Instant,
-        next: Direction,
+        kind: Signal,
+        sample: Sample<'static>,
         send: &mut SendDirection<'_>,
     ) -> Result<()> {
+        if let (Signal::Stick, Sample::Dirs([dir, None])) = (kind, sample) {
+            self.input(now, dir, send)
+        } else {
+            // A settled direction can be the modifier for this press.
+            self.flush(now, send)?;
+            send(kind, sample)
+        }
+    }
+
+    fn input(&mut self, now: Instant, next: Direction, send: &mut SendDirection<'_>) -> Result<()> {
         self.flush(now, send)?;
         if let Some(key) = next.filter(|k| k.ends_with("_DPAD")) {
             if next == self.active {
@@ -87,6 +98,29 @@ mod tests {
         }
         filter.flush(start + Duration::from_secs(2), &mut send)?;
         Ok(output)
+    }
+
+    #[test]
+    fn a_settled_direction_precedes_the_next_key_press() -> Result<()> {
+        for (ms, expected) in [(4, vec![false, true]), (6, vec![true, false])] {
+            let start = Instant::now();
+            let mut filter = Filter::default();
+            let mut sequence = Vec::new();
+            let mut send = |kind, _| {
+                sequence.push(matches!(kind, Signal::Stick));
+                Ok(())
+            };
+            filter.dispatch(start, Signal::Stick, Sample::Dirs([UP, None]), &mut send)?;
+            filter.dispatch(
+                start + Duration::from_millis(ms),
+                Signal::Keypad,
+                Sample::Button(0, true),
+                &mut send,
+            )?;
+            filter.flush(start + WINDOW, &mut send)?;
+            assert_eq!(sequence, expected);
+        }
+        Ok(())
     }
 
     #[test]

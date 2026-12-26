@@ -334,7 +334,7 @@ pub enum Reply {
     ButtonStored(crate::catalog::buttons::Target, Result<u8, String>),
     Controls(u16, Result<crate::catalog::Readings, String>),
     UnconfirmedRate(u16, String),
-    FanRefresh(u16, crate::catalog::Readings, String),
+    RefreshedAfterError(u16, crate::catalog::Readings, String),
     Mic(Result<String, String>),
     Pod(Result<&'static str, String>),
     SpeakerPreset(u16, Result<crate::catalog::Value, String>),
@@ -879,7 +879,7 @@ impl Worker {
         let hybrid_automatic = HybridAutomatic::default();
         let automatic_pending = hybrid_automatic.clone();
         let lighting_disabled = Arc::new(AtomicBool::new(false));
-        let mut blocked = lighting_disabled.clone();
+        let initial_lighting = lighting_disabled.clone();
         let chroma = std::sync::Arc::new(std::sync::OnceLock::<crate::chroma::Feed>::new());
         let events = chroma.clone();
         let handle = thread::spawn(crate::catalog::units::scoped(move || {
@@ -889,7 +889,10 @@ impl Worker {
             };
             let send = |reply| deliver(None, reply);
             let finish = |id, reply| deliver(Some(id), reply);
-            let mut state = Session::default();
+            let mut state = Session {
+                lighting_revoked: initial_lighting,
+                ..Default::default()
+            };
             #[cfg(target_os = "linux")]
             state.adaptive.wake_on_power(Wake::new(move || {
                 let _ = power_tx.send(Message::Wake);
@@ -925,7 +928,7 @@ impl Worker {
             let mut pairing: Option<(RequestId, crate::pairing::Pairing, Unit)> = None;
             let mut reviewed: Option<(crate::pairing::Review, Unit)> = None;
             let mut tick = Instant::now() + TICK;
-            let mut frame = Instant::now();
+            let mut frame_floor = Instant::now();
             let mut last_tokens = BTreeMap::new();
             let mut last_rules = BTreeMap::new();
             let mut last_power = BTreeMap::new();
@@ -933,7 +936,7 @@ impl Worker {
             let mut last_fans = BTreeMap::new();
             let mut last_oled = Vec::new();
             let mut fan_tick = Instant::now();
-            let mut colors = Instant::now();
+            let mut colors_floor = Instant::now();
             let mut sdk_poll = Instant::now();
             let mut clutch: Option<sensitivity::Clutch> = None;
             let mut side_keys: Option<side_buttons::Active> = None;
@@ -995,6 +998,12 @@ impl Worker {
                 {
                     release(held);
                 }
+                // A player may change between ticks. Reconsider the capture
+                // deadline without shortening the last transfer's quiet time.
+                let (frame, colors) =
+                    state
+                        .live
+                        .frame_deadlines(frame_floor, &state.panels, colors_floor);
                 let deadline = if pairing.is_some() {
                     poll
                 } else if state.live.animated() {
@@ -1041,6 +1050,7 @@ impl Worker {
                 let wake_at = wake_at.min(deadline);
                 // Local input and meter wakes skip USB and lighting work.
                 // They must not increase polling or frame rates on other devices.
+                let blocked = state.lighting_revoked.clone();
                 let wake_at = if pairing.is_none()
                     && !blocked.load(std::sync::atomic::Ordering::Acquire)
                     && let Some(next) = state.panels.sample_keys()
@@ -1071,9 +1081,8 @@ impl Worker {
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
                 #[cfg(target_os = "linux")]
-                if let Err(e) = state
-                    .adaptive
-                    .power_event(&mut state.panels, pairing.is_some())
+                if let Some(Err(e)) = state
+                    .managed_lighting(|s| s.adaptive.power_event(&mut s.panels, pairing.is_some()))
                 {
                     send(Reply::Error(format!("{e:#}")));
                 }
@@ -1156,8 +1165,8 @@ impl Worker {
                         Ok(request)
                     }
                     Ok(Message::EnableLighting(next)) => {
-                        blocked = next;
-                        state.manage_lighting(!blocked.load(Ordering::Acquire));
+                        state.lighting_revoked = next;
+                        state.manage_lighting(!state.lighting_revoked.load(Ordering::Acquire));
                         continue;
                     }
                     Ok(Message::Request(request)) => Ok(*request),
@@ -1233,10 +1242,10 @@ impl Worker {
                     && Instant::now() >= sdk_poll
                     && let Some(feed) = events.get()
                 {
-                    if let Err(e) = state.game_lights(feed, &blocked) {
+                    if let Some(Err(e)) = state.managed_lighting(|s| s.game_lights(feed, &blocked))
+                    {
                         send(Reply::Error(format!("Could not resume lighting. {e:#}")));
                     }
-                    state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
                     sdk_poll = Instant::now()
                         + Duration::from_millis(if state.games.active() { 80 } else { 250 });
                 }
@@ -1261,11 +1270,23 @@ impl Worker {
                             ..
                         })
                 ) {
+                    // Pairing can suspend the frame loop for an extended
+                    // period. Release capture before any hardware cleanup.
+                    state.live.interrupt_ambient(None, None);
+                    if !matches!(
+                        &received,
+                        Ok(Request {
+                            job: Job::Open(_),
+                            ..
+                        })
+                    ) {
+                        state.panels.interrupt_all_ambient();
+                    }
                     state.end_keymap(&send);
                     if matches!(
                         &received,
                         Err(RecvTimeoutError::Disconnected) | Ok(Request { job: Job::Quit, .. })
-                    ) && let Err(e) = state.pause_games()
+                    ) && let Some(Err(e)) = state.managed_lighting(Session::pause_games)
                     {
                         send(Reply::Error(format!("Could not resume lighting. {e:#}")));
                     }
@@ -1346,11 +1367,15 @@ impl Worker {
                         if state.has_lighting_restorations() {
                             state.revalidate_lighting_owners_on_wake();
                         }
-                        if let Err(e) = state.adaptive.stop(None, &mut state.panels) {
+                        if let Some(Err(e)) =
+                            state.managed_lighting(|s| s.adaptive.stop(None, &mut s.panels))
+                        {
                             eprintln!("{e:#}");
                         }
                         crate::activity::stop();
-                        if let Err(e) = state.panels.stop(None, None, None) {
+                        if let Some(Err(e)) =
+                            state.managed_lighting(|s| s.panels.stop(None, None, None))
+                        {
                             eprintln!("{e:#}");
                         }
                         if let Err(e) = state.extra.stop_all(
@@ -1572,7 +1597,11 @@ impl Worker {
                                 events.get(),
                             )
                             .and_then(|()| state.check_keymap(&job))
-                            .and_then(|()| state.before_lighting_change(&job))
+                            .and_then(|()| {
+                                scenes::with_management(&blocked, || {
+                                    state.before_lighting_change(&job)
+                                })
+                            })
                             .and_then(|()| state.extra.prepare(&job, &send))
                         {
                             finish(id, aborted(job, format!("{e:#}")));
@@ -1692,27 +1721,36 @@ impl Worker {
                             ))));
                         }
                         if now >= tick
-                            && let Err(e) = state.adaptive.tick(&mut state.panels)
+                            && let Some(Err(e)) =
+                                state.managed_lighting(|s| s.adaptive.tick(&mut s.panels))
                         {
                             send(Reply::Error(format!("{e:#}")));
                         }
+                        let mut batch = crate::catalog::scenes::AmbientBatch::default();
                         if now >= colors || !state.panels.animated() {
-                            state.manage_lighting(
-                                !blocked.load(std::sync::atomic::Ordering::Acquire),
-                            );
-                            if let Err(e) = state.panels.tick() {
+                            let start = Instant::now();
+                            if let Some(Err(e)) =
+                                state.managed_lighting(|s| s.panels.tick_in(&mut batch))
+                            {
                                 state.games.interrupted(&state.live, &state.panels);
                                 send(Reply::Error(format!("{e:#}")));
                             }
-                            colors = next_frame(now, Instant::now(), Duration::from_millis(80));
+                            colors_floor =
+                                next_frame(start, Instant::now(), Duration::from_millis(80));
                         }
                         if now >= frame || !state.live.animated() {
-                            state.manage_lighting(
-                                !blocked.load(std::sync::atomic::Ordering::Acquire),
-                            );
+                            let start = Instant::now();
                             let mut quiet = FRAME;
-                            if let Some(link) = state.link.as_mut() {
-                                let result = state.live.tick(link, state.power.0, &state.lighting);
+                            if let Some(result) = state.managed_lighting(|s| {
+                                let Some(link) = s.link.as_mut() else {
+                                    return Ok(FRAME);
+                                };
+                                s.live.tick_in(link, s.power.0, &s.lighting, &mut batch)
+                            }) {
+                                #[cfg(target_os = "linux")]
+                                if let Some(e) = state.live.take_ambient_warning() {
+                                    send(Reply::Error(format!("{e:#}")));
+                                }
                                 if result.is_err() {
                                     state.games.interrupted(&state.live, &state.panels);
                                 }
@@ -1721,16 +1759,17 @@ impl Worker {
                                     // Live effects can detect a physical switch
                                     // before the next scheduled refresh.
                                     Err(_)
-                                        if link
-                                            .slot()
-                                            .is_ok_and(|s| state.observed_slot != Some(s)) =>
+                                        if state.link.as_mut().is_some_and(|link| {
+                                            link.slot()
+                                                .is_ok_and(|s| state.observed_slot != Some(s))
+                                        }) =>
                                     {
                                         tick = now;
                                     }
                                     Err(e) => send(Reply::Error(format!("{e:#}"))),
                                 }
                             }
-                            frame = next_frame(now, Instant::now(), quiet);
+                            frame_floor = next_frame(start, Instant::now(), quiet);
                         }
                         if Instant::now() < tick {
                             continue;
@@ -1778,19 +1817,20 @@ impl Worker {
                             }
                             state.extra.sample_dpi(&send);
                         }
-                        state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
-                        if let Some(l) = &mut state.link
-                            && let Err(e) = state.lighting.tick(l, |l, target| {
-                                match state.live.stop_game(l, target) {
-                                    Ok(()) => state.games.pause(target),
+                        if let Some(Err(e)) = state.managed_lighting(|s| {
+                            let Some(l) = &mut s.link else { return Ok(()) };
+                            s.lighting.tick(l, |l, target| {
+                                s.live.interrupt_ambient(None, Some(target));
+                                match s.live.stop_game(l, target) {
+                                    Ok(()) => s.games.pause(target),
                                     Err(e) => {
-                                        state.games.stop_target(target);
+                                        s.games.stop_target(target);
                                         return Err(e);
                                     }
                                 }
                                 Ok(())
                             })
-                        {
+                        }) {
                             send(Reply::LightingStopped(
                                 state.lighting.options(),
                                 format!("{e:#}"),
@@ -1891,6 +1931,9 @@ struct Session {
     #[cfg(windows)]
     owners: crate::catalog::dynamic_lighting::Owners,
     browser: Option<crate::wheel::Browser>,
+    // The UI can revoke this permission mid-frame. The worker only
+    // installs a fresh one after processing the queued enable message.
+    lighting_revoked: Arc<AtomicBool>,
     lighting_disabled: bool,
     lighting: crate::lighting::Lighting,
     live: crate::live_effects::LiveEffects,
@@ -2385,14 +2428,18 @@ impl Session {
         }
     }
     fn restore(&mut self) -> Result<()> {
-        if let Some(l) = &mut self.link {
-            self.lighting.stop_all(l);
-            for target in [Target::Mouse, Target::Dock] {
-                if self.live.stop(l, target).is_err() {
-                    self.games.stop_target(target);
+        self.managed_lighting(|s| {
+            s.live.interrupt_ambient(None, None);
+            if let Some(l) = &mut s.link {
+                s.lighting.stop_all(l);
+                for target in [Target::Mouse, Target::Dock] {
+                    if s.live.stop(l, target).is_err() {
+                        s.games.stop_target(target);
+                    }
                 }
             }
-        }
+        });
+        // The polling policy is independent of lighting ownership.
         self.restore_rate()
     }
     fn restore_rate(&mut self) -> Result<()> {
@@ -2449,15 +2496,20 @@ impl Session {
                     if enabled && !self.usb.contains(&pid) && !self.radios.contains_key(&pid) {
                         Err("Reconnect the lighting device.".to_owned())
                     } else {
-                        self.adaptive
-                            .change(r, &mut self.panels, &self.radios)
+                        self.lighting_request(|s| s.adaptive.change(r, &mut s.panels, &s.radios))
                             .map(|()| enabled)
                             .map_err(|e| format!("{e:#}"))
                     };
                 return Ok(Reply::LightingRule(pid, result));
             }
             Job::GlobalBrightness(r) => {
-                return Ok(Reply::GlobalBrightness(self.global_brightness(r)));
+                let report = self
+                    .managed_lighting(|s| s.global_brightness(r))
+                    .unwrap_or_else(|| crate::brightness::Report {
+                        errors: vec![scenes::MANAGEMENT_DISABLED.into()],
+                        ..Default::default()
+                    });
+                return Ok(Reply::GlobalBrightness(report));
             }
             Job::Backlight(r) => {
                 let result = if !backlight::supported(r.pid)
@@ -2480,7 +2532,7 @@ impl Session {
             }
             #[cfg(windows)]
             Job::LightingOwner(pid, expected) => {
-                let result = self.switch_lighting_owner(pid, expected);
+                let result = self.lighting_request(|s| s.switch_lighting_owner(pid, expected));
                 return Ok(Reply::LightingOwner(
                     pid,
                     result.map_err(|e| format!("{e:#}")),
@@ -2496,19 +2548,20 @@ impl Session {
             }
             Job::Scene(request, arrivals) => {
                 return Ok(Reply::Scene(
-                    self.play_group(request, &arrivals)
+                    self.lighting_request(|s| s.play_group(request, &arrivals))
                         .map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::StartupScene(request, arrivals, slot) => {
                 return Ok(Reply::Scene(
-                    self.play_startup(request, &arrivals, slot)
+                    self.lighting_request(|s| s.play_startup(request, &arrivals, slot))
                         .map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::StopScene(token, only) => {
                 return Ok(Reply::Scene(
-                    self.stop_group(token, only).map_err(|e| format!("{e:#}")),
+                    self.lighting_request(|s| s.stop_group(token, only))
+                        .map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::Switch(ticket) => {
@@ -2781,7 +2834,7 @@ impl Session {
                     if pid == crate::catalog::vent::PAD
                         && let Ok(rows) = self.read_base_controls(pid)
                     {
-                        return Ok(Reply::FanRefresh(pid, rows, message));
+                        return Ok(Reply::RefreshedAfterError(pid, rows, message));
                     }
                     return Ok(Reply::Controls(pid, Err(message)));
                 }
@@ -3025,13 +3078,13 @@ impl Session {
                 {
                     self.shows.stop(change.pid);
                 }
-                let result = self
-                    .extra
-                    .select_audio(change)
-                    .context("Change could not be verified. Read the device again")
-                    .and_then(|_| self.read_base_controls(change.pid))
-                    .map_err(|e| format!("{e:#}"));
-                return Ok(Reply::Controls(change.pid, result));
+                let edit = self.extra.select_audio(change);
+                return Ok(catalog_state::change_reply(
+                    change.pid,
+                    change.control,
+                    edit,
+                    |pid| self.read_base_controls(pid),
+                ));
             }
             _ => (),
         }
@@ -3132,8 +3185,10 @@ impl Session {
                     return Ok(Reply::ActivationUpload(request));
                 };
                 if local_lights {
-                    self.lighting.stop(l, Target::Mouse)?;
-                    self.live.stop(l, Target::Mouse)?;
+                    lighting_groups::temporary_lighting(&self.lighting_revoked, || {
+                        self.lighting.stop(l, Target::Mouse)?;
+                        self.live.stop(l, Target::Mouse)
+                    })?;
                 }
                 activation = Some(request);
                 keys = applied;
@@ -3280,8 +3335,14 @@ impl Session {
                 if matches!(area, Area::Lights | Area::All) {
                     check.verify(l)?;
                     self.games.stop_target(p.target);
-                    self.lighting.stop(l, p.target)?;
-                    self.live.stop(l, p.target)?;
+                    scenes::with_management(&self.lighting_revoked, || {
+                        self.lighting.stop(l, p.target)?;
+                        self.live.stop(l, p.target)
+                    })?;
+                    anyhow::ensure!(
+                        !self.lighting_revoked.load(Ordering::Acquire),
+                        scenes::MANAGEMENT_DISABLED
+                    );
                 }
                 l.apply_prepared(check, &p)
                     .context("Apply stopped. Earlier changes may have taken effect")?;
@@ -3294,13 +3355,18 @@ impl Session {
                     let zones = local
                         .as_ref()
                         .map_or(0, |s| s.lighting.unwrap_or_default() | fields.zones);
-                    self.live
-                        .start_with_local_zones(l, &p, self.power.0, zones)?;
-                    if let Err(e) = self.lighting.enable(l, &p) {
-                        let _ = self.live.stop(l, p.target);
-                        return Err(e)
-                            .context("Lighting applied. Automatic brightness could not start");
-                    }
+                    // The profile transfer above can outlast lighting
+                    // permission. Never start a new live effect in that case.
+                    lighting_groups::temporary_lighting(&self.lighting_revoked, || {
+                        self.live
+                            .start_with_local_zones(l, &p, self.power.0, zones)?;
+                        if let Err(e) = self.lighting.enable(l, &p) {
+                            let _ = self.live.stop(l, p.target);
+                            return Err(e)
+                                .context("Lighting applied. Automatic brightness could not start");
+                        }
+                        Ok(())
+                    })?;
                     if let Some(state) = local {
                         state.lighting = Some(zones);
                     }
@@ -3422,6 +3488,7 @@ impl Session {
     }
 
     fn mouse_unavailable(&mut self) -> Reply {
+        self.live.interrupt_ambient(None, None);
         self.live.invalidate();
         self.power = (None, false);
         Reply::Tick(

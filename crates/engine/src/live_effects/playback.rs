@@ -1,7 +1,28 @@
 //! Temporary scenes own only the live selector. Restore also checks the
 //! program token, slot, color and raw brightness, including on game exit.
 use super::*;
+use crate::studio::Output;
 impl LiveEffects {
+    /// Release the screen before any fallible hardware cleanup. A stale
+    /// Stop only ever reaches players with its own token and destination.
+    pub fn interrupt_ambient(&mut self, token: Option<u64>, only: Option<Target>) {
+        for (&target, (owner, scene)) in &mut self.previews {
+            if only.is_none_or(|t| t == target) && token.is_none_or(|t| t == *owner) {
+                scene.interrupt_ambient();
+            }
+        }
+    }
+    pub fn has_ambient(&self) -> bool {
+        self.previews
+            .values()
+            .any(|(_, scene)| scene.screen.is_some())
+    }
+    #[cfg(target_os = "linux")]
+    pub fn take_ambient_warning(&mut self) -> Option<anyhow::Error> {
+        self.previews
+            .values_mut()
+            .find_map(|(_, scene)| scene.screen.as_mut()?.1.take_warning())
+    }
     pub fn tokens(&self) -> BTreeMap<Target, u64> {
         self.previews.iter().map(|(&t, (id, _))| (t, *id)).collect()
     }
@@ -14,6 +35,7 @@ impl LiveEffects {
         token: Option<u64>,
         only: Option<Target>,
     ) -> Result<()> {
+        self.interrupt_ambient(token, only);
         self.invalidate();
         let mut result = Ok(());
         for target in [Target::Mouse, Target::Dock] {
@@ -45,11 +67,73 @@ impl LiveEffects {
         startup: Option<Slot>,
     ) -> Result<()> {
         ensure!(
+            !request.targets.values().any(Program::screen)
+                && (startup.is_none()
+                    || (request.replacing.is_empty()
+                        && request.targets.len() == 1
+                        && request.targets.iter().all(|(&target, program)| {
+                            program.startup_safe(if target == Target::Dock {
+                                Output::Dock
+                            } else {
+                                Output::Mouse
+                            })
+                        }))),
+            "The selected scene is unavailable on this device."
+        );
+        self.preview_checked(l, request, battery, startup, &mut AmbientBatch::default())
+    }
+    /// Check the request before the first member of a mixed group starts.
+    /// Slot, pairing and zone ownership are checked again on the live link.
+    pub fn check_preview(&self, l: &Link, request: &Request) -> Result<()> {
+        ensure!(
             request.token != 0 && !request.targets.is_empty() && l.pid == request.pid,
             "The lighting target changed."
         );
-        self.invalidate();
-        let (slot, _) = self.live_slot(l)?;
+        let connection = ROUTES
+            .iter()
+            .find(|r| r.id == l.pid)
+            .context("Unknown lighting connection")?;
+        for (&target, program) in &request.targets {
+            let previous = self.previews.get(&target);
+            ensure!(
+                previous.map(|r| &r.0) == request.replacing.get(&target)
+                    && previous
+                        .is_none_or(|(token, s)| *token != request.token && s.slot == request.slot),
+                "The playing scene changed. Choose the scene again."
+            );
+            let dock = target == Target::Dock;
+            ensure!(
+                (target == Target::Mouse || dock && connection.paired().is_some())
+                    && (!program.screen()
+                        || (request.slot != 0 && !self.games.contains_key(&target)))
+                    && program.supports(dock),
+                "The selected scene is unavailable on this device."
+            );
+        }
+        Ok(())
+    }
+    pub fn preview_in(
+        &mut self,
+        l: &mut Link,
+        request: Request,
+        battery: Option<u8>,
+        batch: &mut AmbientBatch,
+    ) -> Result<()> {
+        self.preview_checked(l, request, battery, None, batch)
+    }
+    fn preview_checked(
+        &mut self,
+        l: &mut Link,
+        request: Request,
+        battery: Option<u8>,
+        startup: Option<Slot>,
+        batch: &mut AmbientBatch,
+    ) -> Result<()> {
+        self.check_preview(l, &request)?;
+        for &target in request.targets.keys() {
+            self.interrupt_ambient(None, Some(target));
+        }
+        let slot = self.handoff_slot(l)?;
         ensure!(
             slot == request.slot,
             "The profile changed. Choose the scene again."
@@ -57,17 +141,14 @@ impl LiveEffects {
         let mut prepared = BTreeMap::new();
         for (target, program) in request.targets {
             let previous = self.previews.get(&target);
-            ensure!(
-                previous.map(|r| &r.0) == request.replacing.get(&target)
-                    && previous.is_none_or(|(token, s)| *token != request.token && s.slot == slot),
-                "The playing scene changed. Choose the scene again."
-            );
+            let slot_key = if let Some((_, prior)) = previous {
+                prior.check_slot(l, slot, true)?;
+                prior.slot_key.clone().or_else(|| startup.clone())
+            } else {
+                startup.clone()
+            };
+            let screen = program.screen();
             let dock = target == Target::Dock;
-            ensure!(
-                (target == Target::Mouse || dock && route(l.pid).paired().is_some())
-                    && program.supports(dock),
-                "The selected scene is unavailable on this device."
-            );
             let ids = if dock {
                 vec![DOCK_ZONE]
             } else {
@@ -98,8 +179,35 @@ impl LiveEffects {
                         );
                         (old.original, old.raw_level)
                     } else {
+                        if screen
+                            && let Some(scene) = self.scenes.get(&target)
+                            && let Some(old) = scene.zones.get(&id)
+                        {
+                            ensure!(
+                                scene.slot == slot
+                                    && old.last.matches_device(&original)
+                                    && old.last_raw == raw_level,
+                                "Zone {id} changed in another controller"
+                            );
+                        }
                         (original, raw_level)
                     };
+                if screen {
+                    if original.disabled || original.effect == 0 || raw_level == 0 {
+                        // Dropping a replaced scene must not turn a dark zone
+                        // back on. Stop that scene separately if it owns one.
+                        ensure!(
+                            saved.matches_device(&original) && saved_raw == raw_level,
+                            "Another lighting session is active"
+                        );
+                        continue;
+                    }
+                    if saved.disabled || saved.effect == 0 || saved_raw == 0 {
+                        // An earlier preview temporarily lit this zone.
+                        // Let it restore the original off state instead.
+                        continue;
+                    }
+                }
                 zones.insert(
                     id,
                     Zone {
@@ -111,6 +219,7 @@ impl LiveEffects {
                     },
                 );
             }
+            ensure!(!screen || !zones.is_empty(), "All lighting zones are off");
             ensure!(
                 !zones.is_empty()
                     && !matches!(&program, Program::Zones(values) if zones.len() != values.len()),
@@ -121,9 +230,10 @@ impl LiveEffects {
                 target,
                 Scene {
                     slot,
-                    startup: startup.clone(),
+                    slot_key,
                     start: request.start,
                     program: Some(program),
+                    screen: screen.then(|| (request.token, ambient::Ambient::default())),
                     meter,
                     zones,
                 },
@@ -144,9 +254,10 @@ impl LiveEffects {
                 }
                 l.verify()?;
                 let active = l.slot()?;
-                scene.frame(l, battery, active, true)
+                scene.frame_in(l, battery, active, true, batch)
             })();
             if let Err(e) = result {
+                self.interrupt_ambient(Some(request.token), None);
                 let first = scene.restore(l);
                 let others = self.stop_preview(l, Some(request.token));
                 if first.is_err() {
@@ -239,7 +350,6 @@ mod tests {
     fn game_overlays_leave_saved_profile_and_raw_brightness_alone_and_restore_independently()
     -> Result<()> {
         use crate::chroma::{Kind as Device, fixture};
-        use crate::studio::Output;
         let mut link = LiveEffects::lit_mock()?;
         let slot = link.slot()?;
         let zone = route(link.pid).model.zones[0].0;

@@ -43,7 +43,7 @@ fn merge(source: &Preferences, entries: &[Entry]) -> (Preferences, Vec<String>) 
             if p.timelines.get(&name) == Some(t) {
                 break;
             }
-            if !p.timelines.contains_key(&name) && !p.scenes.contains_key(&name) {
+            if !p.scene_name_taken(&name) {
                 p.timelines.insert(name.clone(), t.clone());
                 added.push(name);
                 break;
@@ -60,6 +60,129 @@ fn merge(source: &Preferences, entries: &[Entry]) -> (Preferences, Vec<String>) 
     }
     (p, added)
 }
+
+fn review_layers(ui: &mut Ui, timeline: &Timeline) {
+    let mut folder = None;
+    for (i, layer) in timeline.layers.iter().enumerate() {
+        if folder != layer.folder.as_ref() {
+            folder = layer.folder.as_ref();
+            if let Some(group) = folder {
+                let label = format!("{} · {}", tr("Folder"), group.name);
+                if group.visible {
+                    ui.strong(label);
+                } else {
+                    ui.strong(format!("{label} · {}", tr("Disabled")));
+                }
+            }
+        }
+        let details = |ui: &mut Ui| {
+            let label = tr(layer.kind.label());
+            let name = if layer.name == label {
+                label.to_owned()
+            } else {
+                format!("{} · {label}", layer.name)
+            };
+            if layer.enabled() {
+                ui.label(name);
+            } else {
+                caption(ui, format!("{name} · {}", tr("Disabled")));
+            }
+            let device = layer.target.map_or(tr("All devices"), output_name);
+            let region = if let Some(pixels) = &layer.pixels {
+                trf!("{0} LEDs", pixels.cells.len())
+            } else if layer.mask.is_empty() {
+                tr("All zones").to_owned()
+            } else {
+                let ids = layer
+                    .mask
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{} · {ids}", tr("Lighting zones"))
+            };
+            let mut detail = format!("{device} · {region}");
+            if layer.opacity != 100 {
+                detail.push_str(&format!(" · {} {}%", tr("Opacity"), layer.opacity));
+            }
+            caption(ui, detail);
+        };
+        if folder.is_some() {
+            ui.indent(i, details);
+        } else {
+            details(ui);
+        }
+    }
+}
+
+fn pack_selection(ui: &mut Ui, entries: &mut [Entry]) {
+    let available = entries.iter().filter(|e| e.data.is_some()).count();
+    if available < 2 {
+        return;
+    }
+    let mut selected = entries
+        .iter()
+        .filter(|e| e.selected && e.data.is_some())
+        .count();
+    ui.horizontal_wrapped(|ui| {
+        let all = selected == available;
+        let label = if all {
+            tr("Deselect all")
+        } else {
+            tr("Select all")
+        };
+        if small(ui, label).clicked() {
+            for entry in entries {
+                entry.selected = !all && entry.data.is_some();
+            }
+            selected = if all { 0 } else { available };
+        }
+        caption(ui, trf!("{0} selected", selected));
+    });
+}
+
+fn review_entry(ui: &mut Ui, e: &mut Entry) {
+    ui.separator();
+    ui.add_enabled(
+        e.data.is_some(),
+        Checkbox::new(&mut e.selected, title_of(&e.title)),
+    );
+    if let Some(t) = &e.data {
+        let seconds = format!("{:.2}", t.length as f32 / 1000.);
+        let summary = if t.layers.len() == 1 {
+            trf!("1 layer · {0} s", seconds)
+        } else {
+            trf!("{0} layers · {1} s", t.layers.len(), seconds)
+        };
+        CollapsingHeader::new(summary)
+            .id_salt("lighting-layers")
+            .show(ui, |ui| review_layers(ui, t));
+    }
+    let mut notes = e.review_notes();
+    let warning = Color32::from_rgb(243, 185, 101);
+    for note in notes.by_ref().take(2) {
+        ui.colored_label(warning, notice(note));
+    }
+    if e.notes.len() > 2 {
+        CollapsingHeader::new(trf!("And {0} more issues", e.notes.len() - 2))
+            .id_salt("lighting-notes")
+            .show(ui, |ui| {
+                for note in notes {
+                    ui.colored_label(warning, notice(note));
+                }
+            });
+    }
+}
+
+fn transfer_done(ui: &mut Ui, text: &str) -> bool {
+    // A large pack can produce up to 256 saved names. Keep Close in view.
+    ScrollArea::vertical()
+        .id_salt("lighting-result")
+        .max_height((ui.ctx().content_rect().height() - 180.).clamp(100., 420.))
+        .show(ui, |ui| ui.label(notice(text)));
+    command(ui, tr("Close")).clicked()
+}
+
 impl Transfer {
     fn picker(export: Option<BTreeSet<String>>) -> Box<Self> {
         let path = if export.is_some() {
@@ -159,10 +282,20 @@ impl Editor {
 
 impl App {
     pub(in crate::ui) fn drop_lighting(&mut self, files: &[PathBuf]) {
-        if self.studio_writing() {
+        if self.studio_modal_open() {
+            return;
+        }
+        // Keep the path, not a running import, until Save or Discard.
+        // More than one file opens the ordinary single-file warning.
+        let file = match files {
+            [path] => Some(path.clone()),
+            _ => None,
+        };
+        if self.defer_assignment(assignment::Leave::LightingFile(file)) {
             return;
         }
         self.go(Screen::GamerRoom);
+        self.desk.prefs.room_tab = super::super::RoomTab::Studio;
         let mut transfer = Transfer::picker(None);
         if let [path] = files {
             transfer.read(path.clone());
@@ -189,12 +322,12 @@ impl App {
         let mut apply = None;
         let exporting = x.exports.is_some();
         let m = Modal::new(Id::new("studio-transfer")).show(ctx, |ui| {
-            ui.set_width(520.);
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(220., 520.));
             heading(ui, if exporting { tr("Export lighting") } else { tr("Import lighting") });
             match &mut x.phase {
                 Phase::Choose => {
                     x.choose(ui, p);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let valid = !x.path.trim().is_empty() && x.exports.as_ref().is_none_or(|s| !s.is_empty());
                         if primary(ui, if exporting { tr("Export") } else { tr("Review") }, valid) {
                             let path = file_browser::input_path(&x.path).to_owned();
@@ -221,34 +354,20 @@ impl App {
                     ui.spinner();
                     ui.label(tr("Saving lighting backup…"));
                 }
-                Phase::Done(text) => {
-                    ui.label(notice(text));
-                    close = command(ui, tr("Close")).clicked();
-                }
+                Phase::Done(text) => close = transfer_done(ui, text),
                 Phase::Review(entries) => {
                     ui.label(tr("Import into Studio. Identical copies are skipped. Different effects with the same name get a new name."));
                     caption(ui, tr("This saves locally. It won't start playback or change the devices."));
+                    pack_selection(ui, entries);
+                    let remaining = ctx.content_rect().height() - ui.min_rect().height();
                     ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 270.).clamp(110., 420.))
+                        .max_height((remaining - 125.).clamp(76., 420.))
                         .show(ui, |ui| {
                             for (i, e) in entries.iter_mut().enumerate() {
-                                ui.push_id(i, |ui| {
-                                    ui.separator();
-                                    let title = title_of(&e.title);
-                                    ui.add_enabled(e.data.is_some(), Checkbox::new(&mut e.selected, title));
-                                    if let Some(t) = &e.data {
-                                        caption(ui, trf!("{0} layers · {1} s", t.layers.len(), format_args!("{:.2}", t.length as f32 / 1000.)));
-                                    }
-                                    for note in e.notes.iter().take(8) {
-                                        ui.colored_label(Color32::from_rgb(243, 185, 101), note);
-                                    }
-                                    if e.notes.len() > 8 {
-                                        ui.label(trf!("And {0} more issues", e.notes.len() - 8));
-                                    }
-                                });
+                                ui.push_id(i, |ui| review_entry(ui, e));
                             }
                         });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if primary(ui, tr("Import selected"), entries.iter().any(|e| e.selected && e.data.is_some())) {
                             apply = Some(merge(p, entries));
                         }
@@ -262,9 +381,8 @@ impl App {
             if names.is_empty() {
                 x.phase = Phase::Done("The selected timelines are already in Studio.".into());
             } else if self.store_preferences(next) {
-                let p = &mut self.desk.prefs;
-                if clean && let Some(t) = p.data.timelines.get(&names[0]) {
-                    p.studio.load(&names[0], t.clone());
+                if clean {
+                    self.studio_request(controls::Intent::Load(names[0].clone()));
                 }
                 x.phase = Phase::Done(format!(
                     "Imported {} timeline(s). Saved as {}",
@@ -286,6 +404,232 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_the_pack_excludes_failed_entries_and_needs_explicit_import() {
+        let ctx = Context::default();
+        let mut rows = [true, false, true].map(|ok| Entry {
+            title: "Glow".into(),
+            data: ok.then(Timeline::default),
+            notes: BTreeSet::new(),
+            selected: false,
+        });
+        let mut draw = |events: Vec<Event>| {
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 120.))),
+                    ..Default::default()
+                },
+                |ui| pack_selection(ui, &mut rows),
+            );
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t)
+                        if [tr("Select all"), tr("Deselect all")].contains(&t.galley.text()) =>
+                    {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            (pos, rows.each_ref().map(|e| e.selected))
+        };
+        let mut click = |from, to| {
+            let (pos, selected) = draw(vec![]);
+            assert_eq!(selected, from);
+            for pressed in [true, false] {
+                let (_, after) = draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+                assert_eq!(after, if pressed { from } else { to });
+            }
+        };
+        click([false; 3], [true, false, true]);
+        click([true, false, true], [false; 3]);
+    }
+
+    #[test]
+    fn a_large_pack_scrolls_without_hiding_close() {
+        let names = (1..=256)
+            .map(|i| format!("Lighting timeline {i}"))
+            .collect::<Vec<_>>();
+        let receipt = format!("Imported 256 timeline(s). Saved as {}", names.join(", "));
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(340., 440.));
+        let input = RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let frame = crate::ui::offscreen_frame(&ctx, input, |ui| {
+            heading(ui, tr("Import lighting"));
+            assert!(!transfer_done(ui, &receipt));
+        });
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text().contains("Lighting timeline 256")
+                && t.visual_bounding_rect().height() > s.clip_rect.height()))
+        );
+        assert!(
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == tr("Close") && rect.contains_rect(t.visual_bounding_rect())))
+        );
+    }
+
+    #[test]
+    fn import_review_translates_warnings_and_effects_but_preserves_names() {
+        use crate::{i18n::Language, studio::Folder};
+        let mut layer = Layer::new(crate::studio::Kind::Static, 500);
+        layer.name = "Save".to_owned();
+        layer.opacity = 40;
+        layer.folder = Some(Folder {
+            name: "Settings".into(),
+            visible: false,
+        });
+        layer.target = Some(Output::Product(0x0086));
+        let mut entry = Entry {
+            title: "Cancel".into(),
+            data: Some(Timeline {
+                layers: vec![layer],
+                ..Default::default()
+            }),
+            notes: BTreeSet::from([
+                "Skipped lighting · Studio cannot map a lighting region on Basilisk Ultimate."
+                    .into(),
+                "Skipped a layer. Unsupported Studio effect “Save”.".into(),
+            ]),
+            selected: false,
+        };
+        let ctx = Context::default();
+        for &language in Language::ALL {
+            language.activate();
+            crate::ui::configure_fonts(&ctx);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 740.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.5);
+            let frame = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                review_entry(ui, &mut entry);
+                review_layers(ui, entry.data.as_ref().unwrap());
+            });
+            let visible = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => {
+                        assert!(
+                            s.clip_rect
+                                .expand(2.)
+                                .contains_rect(t.visual_bounding_rect()),
+                            "{language:?} {}",
+                            t.galley.text()
+                        );
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for expected in [
+                "Cancel".to_owned(),
+                trf!(
+                    "Skipped lighting · {0}",
+                    trf!(
+                        "Studio cannot map a lighting region on {0}.",
+                        "Basilisk Ultimate"
+                    )
+                ),
+                trf!(
+                    "Skipped a layer. {0}",
+                    trf!("Unsupported Studio effect “{0}”.", "Save")
+                ),
+                format!("{} · Settings · {}", tr("Folder"), tr("Disabled")),
+                format!(
+                    "Basilisk Ultimate · {} · {} 40%",
+                    tr("All zones"),
+                    tr("Opacity")
+                ),
+                format!("Save · {} · {}", tr("Static"), tr("Disabled")),
+            ] {
+                assert!(
+                    visible.contains(&expected.as_str()),
+                    "{language:?} {expected} {visible:?}"
+                );
+            }
+            assert!(!entry.selected);
+        }
+        Language::English.activate();
+    }
+
+    #[test]
+    fn audio_import_only_saves_the_timeline_and_opens_a_paused_draft() {
+        let prefs = Preferences::default();
+        let mut timeline = Timeline::default();
+        timeline.layers = vec![Layer::new(crate::studio::Kind::Audio, timeline.length)];
+        let mut entries = [Entry {
+            title: "Meter".into(),
+            data: Some(timeline.clone()),
+            notes: BTreeSet::new(),
+            selected: false,
+        }];
+        let (unchanged, names) = merge(&prefs, &entries);
+        assert!(unchanged == prefs && names.is_empty());
+        entries[0].selected = true;
+        let (mut saved, names) = merge(&prefs, &entries);
+        assert_eq!(names, ["Meter"]);
+        let mut editor = Editor {
+            animation: Some((Instant::now(), 500)),
+            ..Default::default()
+        };
+        editor.load(&names[0], saved.timelines.remove(&names[0]).unwrap());
+        assert!(saved == prefs);
+        assert_eq!(editor.draft, timeline);
+        assert_eq!(editor.position, 0);
+        assert!(editor.animation.is_none() && editor.pending.is_none());
+        assert_eq!(editor.canvas.retry_lighting, None);
+    }
+
+    #[test]
+    fn importing_an_effect_cannot_arm_an_orphaned_linked_game() {
+        let mut prefs = Preferences::default();
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(Output::Mouse, "Night".into());
+        game.profile_lighting
+            .insert(Output::Dock, "Night (2)".into());
+        prefs.games.insert("game.exe".into(), game);
+        let data = serde_json::to_vec(&prefs).unwrap();
+        let prefs = Preferences::decode(Some(&data)).unwrap();
+        let rows = [Entry {
+            title: "Night".into(),
+            data: Some(Timeline::default()),
+            notes: BTreeSet::new(),
+            selected: true,
+        }];
+        let (after, names) = merge(&prefs, &rows);
+        assert_eq!(names, ["Night (2)"]);
+        assert!(!after.timelines.contains_key("Night"));
+        assert!(after.games == prefs.games);
+        assert!(merge(&after, &rows).1.is_empty());
+    }
     #[test]
     fn mixed_import_retries_keep_custom_names_without_new_suffixes() {
         let mut prefs = Preferences::default();
@@ -295,10 +639,14 @@ mod tests {
             Output::Mouse,
             Startup {
                 name: "Color (1)".into(),
-                endpoint: "test".into(),
-                profile: None,
-                local: false,
-                slot: Some(Slot::named(1, "Default")),
+                scope: crate::ui::studio::StartupScope {
+                    endpoint: "test".into(),
+                    profile: None,
+                    local: false,
+                    slot: Some(Slot::named(1, "Default")),
+                },
+                content: Startup::fingerprint(Output::Mouse, &Program::Layers(base.clone()))
+                    .unwrap(),
             },
         );
         let mut edited = base.clone();

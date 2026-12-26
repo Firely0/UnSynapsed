@@ -225,7 +225,8 @@ impl Route {
         // requested layer. Firmware can echo one mode for both requests
         // (#13, #17). A single inverted response is never sufficient.
         let naga = naga_layer_pair(link);
-        let require_distinct = naga && !naga::v2(link);
+        let v2 = naga::v2(link);
+        let require_distinct = naga && !v2;
         let paired = (self.pid == TRINITY && slot != 0) || naga;
         let mut sample = |address: [u8; 3]| {
             let (tx, value) = self.sample(link, address)?;
@@ -248,10 +249,20 @@ impl Route {
             // Each action and the common mode must survive a reverse pass.
             // No SET, mode change or slot activation is needed to check it.
             for layer in [1, 0] {
+                let reverse = sample([slot, id, layer])?;
+                let expected = records[layer as usize];
+                if reverse == expected {
+                    continue;
+                }
                 ensure!(
-                    sample([slot, id, layer])? == records[layer as usize],
+                    v2 && naga::confirm_reverse(layer, [*normal, *shifted], reverse, |i| sample(
+                        [slot, id, i]
+                    ))?,
                     "Unstable layer replies for input {id} in slot {slot}"
                 );
+                // The fresh pass already ended with HyperShift then Standard.
+                // A second Standard read would have no preceding sibling.
+                break;
             }
         }
         Ok(records)

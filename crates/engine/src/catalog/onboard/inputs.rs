@@ -65,6 +65,12 @@ impl Route {
     pub fn local(self) -> bool {
         !matches!(self, Self::Fixed | Self::Paired | Self::StickGroup)
     }
+    /// Only physical Tartarus controls share the local keypad player.
+    /// The two legacy mouse number pads use the same trigger type.
+    pub fn local_layers(self, model: u16) -> bool {
+        crate::product::keymaps::supported(model)
+            && matches!(self, Self::Keypad(_) | Self::Stick(_))
+    }
     /// Suppressing these native actions is the only part of local playback
     /// that needs per-collection filtering on Windows.
     pub fn windows_filter(self, pid: u16) -> bool {
@@ -171,13 +177,17 @@ pub(crate) fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> O
             }
         }
     }
-    let assigned = &set.entries.get(name)?[0];
+    let assigned = set.entries.get(name)?;
+    let analog = set
+        .preferences
+        .get(name)
+        .and_then(crate::game_keys::depth::Mappings::get);
     let mut modes = [false; 2];
     for b in &p.layout().buttons {
-        if (assigned.contains_key(&b.id)
-            || crate::game_keys::depth::Mappings::from_set(set)
-                .is_some_and(|m| m.0.contains_key(&b.id)))
-            && let Some(Route::Stick(eight)) = route(p, b)
+        if let Some(route @ Route::Stick(eight)) = route(p, b)
+            && (assigned[0].contains_key(&b.id)
+                || route.local_layers(p.model) && assigned[1].contains_key(&b.id)
+                || analog.is_some_and(|m| m.0.contains_key(&b.id)))
         {
             modes[eight as usize] = true;
         }

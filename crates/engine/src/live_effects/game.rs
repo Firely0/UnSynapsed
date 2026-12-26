@@ -47,11 +47,17 @@ impl LiveEffects {
         if !begin {
             return Ok(());
         }
-        self.invalidate();
+        self.interrupt_ambient(None, Some(target));
         ensure!(
-            slot != 0 && self.live_slot(link)?.0 == slot,
+            slot != 0 && self.handoff_slot(link)? == slot,
             "Refresh the lighting profile"
         );
+        let slot_key = if let Some((_, previous)) = self.previews.get(&target) {
+            previous.check_slot(link, slot, true)?;
+            previous.slot_key.clone()
+        } else {
+            None
+        };
         let ids: Vec<_> = match target {
             Target::Mouse => route(link.pid).model.zones.iter().map(|p| p.0).collect(),
             Target::Dock if route(link.pid).paired().is_some() => vec![DOCK_ZONE],
@@ -95,8 +101,9 @@ impl LiveEffects {
                 paint.clone(),
                 Scene {
                     program: None,
+                    screen: None,
                     slot,
-                    startup: None,
+                    slot_key,
                     start: Instant::now(),
                     meter: None,
                     zones,
@@ -144,7 +151,7 @@ impl Scene {
         paint: &Paint,
         full: bool,
     ) -> Result<usize> {
-        ensure!(self.slot == slot, "The active profile changed");
+        self.check_slot(l, slot, full)?;
         let count = self.zones.len();
         let mut changed = 0;
         for (index, (&id, z)) in self.zones.iter_mut().enumerate() {

@@ -2,14 +2,24 @@
 //! every region and effect needed for playback and restoration. Frame-only
 //! devices with a known layout and release sequence have dedicated players.
 pub mod adaptive;
-mod ambient;
-pub use ambient::plan as ambient_plan;
+pub(crate) mod ambient;
+#[cfg(target_os = "linux")]
+pub use crate::screencast::consent::{remember_display, set_remember_display};
+pub use ambient::Batch as AmbientBatch;
+pub use ambient::{
+    Display as AmbientDisplay, Monitor, Options as AmbientOptions, available as ambient_available,
+    configured_plan as ambient_layers, monitors, plan as ambient_plan, select_display,
+};
 mod cooler;
 pub mod dock;
 mod game;
 mod kraken;
+mod management;
+pub(crate) use management::require_management;
+pub use management::{MANAGEMENT_DISABLED, with_management};
 mod matrix;
 pub use matrix::FrameIssue;
+pub(crate) use matrix::supports_edition;
 pub(super) mod nommo;
 mod port;
 mod profile;
@@ -20,6 +30,7 @@ use super::strips;
 use super::units::{Scope, Unit};
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
 use crate::{
+    live_effects::FrameDeadline,
     meter,
     model::{Light, Slot},
     pairing::radio,
@@ -36,8 +47,32 @@ struct Region {
     tx: u8,
     id: u8,
     mask: u16,
+    // Some older controllers reuse the same zone ID for different shapes.
+    // This belongs to the checked session, never to a saved lighting profile.
+    legacy_size: Option<(u8, u8)>,
 }
 impl Region {
+    fn new(tx: u8, id: u8, mask: u16) -> Self {
+        Self {
+            tx,
+            id,
+            mask,
+            legacy_size: None,
+        }
+    }
+    fn verify_legacy(self, link: &mut Link) -> Result<()> {
+        if let Some(size) = self.legacy_size {
+            let Some(spec) = super::legacy_matrix::find(link.pid) else {
+                bail!("Unknown lighting zone");
+            };
+            ensure!(
+                spec.region(link, self.tx)? == (self.level(), size)
+                    && effect_control(link, self.tx, self.id)? == self.color(),
+                "Lighting capabilities changed. Check the device again."
+            );
+        }
+        Ok(())
+    }
     fn level(self) -> Control {
         Control::Zone {
             tx: self.tx,
@@ -88,12 +123,40 @@ fn addresses(pid: u16) -> impl Iterator<Item = u8> {
             }
         })
 }
+/// A whole-backlight profile can be reversible even when the firmware
+/// identifies no matching address table. Never fall back from a rejected
+/// edition or from a failed live layout check on a mapped model.
+pub(crate) fn single_backlight(pid: u16) -> Option<u8> {
+    let (tx, _) = super::keyboard_backlight(pid)?;
+    let product = PRODUCTS.get(&pid)?;
+    crate::studio::layout::variants(product.model)
+        .next()
+        .is_none()
+        .then_some(tx)
+}
+
 pub fn candidate(pid: u16) -> bool {
     pid == hanbo::PID
         || pid == kraken::HUB
         || nommo::supported(pid)
         || addresses(pid).next().is_some()
 }
+/// Open the Studio editor only for devices with a possible live route.
+/// The probed panel, output geometry and explicit Start are still required.
+pub fn ambient_candidate(pid: u16) -> bool {
+    candidate(pid)
+        && pid != hanbo::PID
+        && !nommo::supported(pid)
+        && PRODUCTS.get(&pid).is_some_and(|p| {
+            !p.dedicated()
+                && p.variant != "Shared"
+                && (pid == kraken::HUB
+                    || strips::spec(pid).is_some()
+                    || single_backlight(pid).is_some()
+                    || crate::studio::layout::variants(p.model).next().is_some())
+        })
+}
+
 /// Catalog game players still need live zone validation. Dedicated devices
 /// use the worker's current link instead of opening a catalog endpoint.
 pub fn game_candidate(pid: u16) -> bool {
@@ -107,11 +170,7 @@ fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
 impl Panel {
     #[cfg(feature = "test-support")]
     pub fn static_sample(pid: u16, id: u8) -> Self {
-        let region = Region {
-            tx: addresses(pid).next().unwrap(),
-            id,
-            mask: 2,
-        };
+        let region = Region::new(addresses(pid).next().unwrap(), id, 2);
         Self {
             pid,
             receiver: None,
@@ -122,15 +181,26 @@ impl Panel {
         }
     }
     #[cfg(feature = "test-support")]
-    pub fn static_sample_with_slot(pid: u16, id: u8, slot: Slot) -> Self {
-        Self {
-            slot: Some(slot),
-            ..Self::static_sample(pid, id)
-        }
+    pub fn with_sample_slot(mut self, slot: Slot) -> Self {
+        self.slot = Some(slot);
+        self
     }
     /// The active hardware profile, when this connection has several slots.
     pub fn slot(&self) -> Option<&Slot> {
         self.slot.as_ref()
+    }
+    #[cfg(feature = "test-support")]
+    pub fn ambient_sample(pid: u16, zone: u8, layout: u8, frames: bool) -> Self {
+        let mut panel = Self::static_sample(pid, zone);
+        panel.map = Some(matrix::Map {
+            id: layout,
+            frames: frames.then_some(()).ok_or(FrameIssue::ZonesOnly),
+            ports: None,
+        });
+        if frames {
+            panel.zones.get_mut(&zone).unwrap().mask = 0x10b;
+        }
+        panel
     }
     pub fn probe(pid: u16, routes: &radio::Routes) -> Result<Self> {
         if pid == hanbo::PID {
@@ -162,14 +232,25 @@ impl Panel {
         let mut zones = BTreeMap::new();
         let mut original = BTreeMap::new();
         for tx in addresses(pid) {
-            for region in regions(l, tx)? {
+            let (found, legacy_size) = if let Some(spec) = super::legacy_matrix::find(pid) {
+                let (control, size) = spec.region(l, tx)?;
+                (vec![control], Some(size))
+            } else {
+                (regions(l, tx)?, None)
+            };
+            for region in found {
                 let Control::Zone { zone, .. } = region else {
                     bail!("Invalid region")
                 };
                 let Control::Effect { mask, .. } = effect_control(l, tx, zone)? else {
                     bail!("Invalid effect list")
                 };
-                let r = Region { tx, id: zone, mask };
+                let r = Region {
+                    tx,
+                    id: zone,
+                    mask,
+                    legacy_size,
+                };
                 ensure!(zones.insert(zone, r).is_none(), "Ambiguous lighting zone");
                 let frame = r.read(l)?;
                 ensure!(
@@ -247,7 +328,10 @@ impl Panel {
                     && self.zones.values().all(|r| r.mask & (1 << l.effect) != 0)
             }
             Program::Layers(t) => {
-                if t.validate().is_err() || (program.audio() && !meter::AVAILABLE) {
+                if t.validate().is_err()
+                    || (program.audio() && !meter::AVAILABLE)
+                    || (program.screen() && (!ambient::available() || !self.supports_ambient(t)))
+                {
                     return false;
                 }
                 let Ok(layout) = self.stream_layout(t) else {
@@ -267,11 +351,6 @@ impl Panel {
                                         .filter_map(|l| l.pixels.as_ref())
                                         .all(|s| s.cells.is_subset(&present))
                                 }))
-                            && t.layers.iter().all(|l| {
-                                l.target.is_none_or(|out| {
-                                    out == Output::Product(PRODUCTS[&self.pid].model)
-                                })
-                            })
                     } else if t.reactive() {
                         // stream_layout already checked the hardware preset on
                         // every selected region. Static is not required.
@@ -366,6 +445,7 @@ impl Zone {
             }
             let before = std::mem::replace(part, next);
             key.check(l, false)?;
+            r.verify_legacy(l)?;
             let ack = control.write_at(l, 0, before, next);
             // A lost acknowledgement can still be a confirmed write.
             // Only a complete echo authorizes a later restore.
@@ -538,6 +618,7 @@ impl Player {
         self.frame_in(&mut ambient::Batch::default())
     }
     fn frame_in(&mut self, batch: &mut ambient::Batch) -> Result<()> {
+        require_management()?;
         let full = self.verified.elapsed() >= Duration::from_secs(1);
         self.key.check(&mut self.link, full)?;
         if full {
@@ -559,6 +640,7 @@ impl Player {
         if !self.ambient.refresh(&mut self.program, self.token, batch)? {
             return Ok(());
         }
+        require_management()?;
         if let Some(s) = &mut self.kraken {
             return s.show(
                 &mut self.link,
@@ -634,6 +716,9 @@ impl Player {
     fn restore(mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.ambient.interrupt();
+        if management::revoked() {
+            return Ok(());
+        }
         self.key.check(&mut self.link, true)?;
         if let Some(s) = self.kraken.take() {
             return s.stop(&mut self.link);
@@ -711,12 +796,37 @@ impl Bank {
             }
         }
     }
+    pub fn interrupt_all_ambient(&mut self) {
+        for player in self.0.values_mut() {
+            player.ambient.interrupt();
+        }
+    }
     pub fn tokens(&self) -> impl Iterator<Item = (Output, u64)> + '_ {
         self.0
             .iter()
             .map(|(t, p)| (*t, p.token))
             .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
             .filter(|(_, token)| *token != 0)
+    }
+    /// A native read starts after verification. Waking a full interval
+    /// after the previous tick's *start* can be just too early and lose a
+    /// whole frame. Never shorten USB quiet time or delay another effect.
+    pub(crate) fn frame_deadline(&self, earliest: Instant) -> FrameDeadline {
+        if self.1.is_some() {
+            return FrameDeadline::ordinary(earliest);
+        }
+        FrameDeadline::native(
+            earliest,
+            self.0.values().map(|player| {
+                if player.game.is_some() || player.nommo.is_some() || player.kraken.is_some() {
+                    return None;
+                }
+                Some((
+                    player.token,
+                    player.ambient.native_deadline(&player.program)?,
+                ))
+            }),
+        )
     }
     pub fn animated(&self) -> bool {
         self.1.is_some()
@@ -761,6 +871,17 @@ impl Bank {
         routes: &radio::Routes,
         arrivals: &BTreeMap<u16, Unit>,
     ) -> Result<()> {
+        self.start_in(group, routes, arrivals, &mut AmbientBatch::default())
+    }
+    /// One explicit Start can include both catalog and dedicated players.
+    /// Share its samples and its single opportunity to open a portal.
+    pub fn start_in(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+        batch: &mut AmbientBatch,
+    ) -> Result<()> {
         ensure!(
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
@@ -768,6 +889,7 @@ impl Bank {
         let mut next = BTreeMap::new();
         let mut lights = None;
         for (&target, program) in &group.targets {
+            require_management()?;
             let Output::Product(model) = target else {
                 continue;
             };
@@ -805,8 +927,8 @@ impl Bank {
             })?;
             next.insert(target, p);
         }
-        let mut batch = ambient::Batch::default();
         for (t, mut player) in next {
+            require_management()?;
             let attempt = (|| {
                 if let Some(mut old) = self.0.remove(&t) {
                     old.zones.retain(|id, _| !player.zones.contains_key(id));
@@ -819,9 +941,12 @@ impl Bank {
                     }
                     old.restore()?;
                 }
-                player.frame_in(&mut batch)
+                player.frame_in(batch)
             })();
             if let Err(e) = attempt {
+                // Revocation transfers ownership without restoring the
+                // old colors. The worker relinquishes all remaining players.
+                require_management()?;
                 let own = player.restore();
                 let others = self.stop(Some(group.token), None, None);
                 if own.is_err() || others.is_err() {
@@ -832,6 +957,7 @@ impl Bank {
             self.0.insert(t, player);
         }
         if let Some(mut scene) = lights {
+            require_management()?;
             if let Err(err) = scene.activate(self.1.as_deref_mut()) {
                 let before = self.1.take().map(|mut v| v.stop()).transpose();
                 let failed = scene.stop();
@@ -870,6 +996,9 @@ impl Bank {
         error.map_or(Ok(()), Err)
     }
     pub fn tick(&mut self) -> Result<()> {
+        self.tick_in(&mut AmbientBatch::default())
+    }
+    pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
         let mut error = None;
         let mut restore_failure = None;
         if let Some(l) = self.1.as_mut()
@@ -879,8 +1008,7 @@ impl Bank {
             restore_failure = l.stop().err();
             self.1 = None;
         }
-        let mut batch = ambient::Batch::default();
-        for (_, p) in self.0.extract_if(.., |t, p| match p.frame_in(&mut batch) {
+        for (_, p) in self.0.extract_if(.., |t, p| match p.frame_in(batch) {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
                 if error.is_none() {

@@ -479,6 +479,152 @@ mod tests {
         }
     }
 
+    fn labels(ctx: &Context, draw: impl FnMut(&mut Ui)) -> String {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(880., 900.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        crate::ui::offscreen_frame(ctx, input, draw)
+            .shapes
+            .into_iter()
+            .filter_map(|shape| {
+                let Shape::Text(text) = shape.shape else {
+                    return None;
+                };
+                Some(text.galley.text().to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn empty_dock_points_to_discovery_only_after_an_explicit_check() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let empty = receiver(DOCK_PRO, [2, 0, 255, 255, 0, 255, 255]);
+        let slots = empty.receiver_slots[&DOCK_PRO];
+        app.hardware.refresh(Ok(empty), false);
+        app.pair.receiver_for(DOCK_PRO);
+        let render = |app: &mut App| labels(&ctx, |_| app.pair_dialog(&ctx));
+        render(&mut app);
+        assert!(!render(&mut app).contains("Scan for mouse"));
+        app.pair.checking = true;
+        app.pair.inspected(&mut app.hardware, Ok(slots));
+        let prompt = "Charging alone doesn’t pair the mouse. Choose “{0}”, then press a mouse button near the dock.";
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            let rows = render(&mut app);
+            let scan = tr("Scan for mouse");
+            assert!(rows.contains(tr("No paired devices.")));
+            assert!(rows.lines().any(|s| s == scan));
+            assert!(
+                rows.contains(&tr(prompt).replace("{0}", scan)),
+                "{language:?}"
+            );
+            assert_eq!(tr(prompt) == prompt, language == Language::English);
+            assert!(!rows.contains(tr("Pair device")) && !rows.contains(tr("Unpair…")));
+            assert!(app.pair.pairing.is_none() && app.pending.is_none() && app.scan.is_none());
+        }
+        Language::English.activate();
+        app.pair.checking = true;
+        app.pair
+            .inspected(&mut app.hardware, Err("Timed out".into()));
+        let failed = render(&mut app);
+        assert!(!failed.contains("Scan for mouse") && !failed.contains("No paired devices."));
+        for (pid, expected) in [(0xa8, "Asleep"), (0x42, "unknown pairing")] {
+            let occupied = receiver(DOCK_PRO, [2, 0, 0, pid, 0, 255, 255]);
+            app.pair.checked(Ok(occupied.receiver_slots[&DOCK_PRO]));
+            let rows = render(&mut app);
+            assert!(rows.contains(expected));
+            assert!(!rows.contains("Scan for mouse") && !rows.contains("No paired devices."));
+            assert_eq!(rows.contains("Unpair…"), pid == 0xa8);
+        }
+
+        app.pair.receiver_for(DOCK);
+        let both = receiver(DOCK, [2, 0, 255, 255, 0, 255, 255]);
+        app.pair.checked(Ok(both.receiver_slots[&DOCK]));
+        let rows = render(&mut app);
+        assert!(rows.contains("Scan for mouse") && rows.contains("Scan for keyboard"));
+        assert!(rows.contains("Scan for the device you want to add."));
+        app.pair.radios = None;
+        app.pair.pairing = Some(PairStage::Scanning);
+        assert!(render(&mut app).contains("Press a button to make it discoverable"));
+        app.pair.pairing = Some(PairStage::Confirmed);
+        let rows = render(&mut app);
+        assert!(rows.contains("Checking the receiver…") && !rows.contains("discoverable"));
+        assert!(rows.contains("Stopping the check cannot undo a pairing already sent."));
+    }
+
+    #[test]
+    fn overview_separates_compatible_receivers_from_the_live_usb_connection() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let overview = |app: &mut App, pid| {
+            app.open_product(pid);
+            let tabs = crate::catalog::PRODUCTS[&pid].tabs();
+            app.open_section(tabs.iter().position(|s| *s == "Overview").unwrap());
+            labels(&ctx, |ui| app.product_page(ui))
+        };
+        let empty = receiver(DOCK_PRO, [1, 0, 255, 255, 0, 0, 0]);
+        app.hardware.refresh(Ok(empty), false);
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            let rows = overview(&mut app, 0xa7);
+            let models = rows
+                .lines()
+                .find(|s| s.contains("Mouse Dock Pro (00A4)"))
+                .unwrap();
+            assert!(models.contains("Mouse Dock V2 Pro") && models.contains("HyperFlux"));
+            assert!(!models.contains("HyperPolling Wireless Dongle"));
+            assert_eq!(
+                models.contains("Compatible receivers"),
+                language == Language::English
+            );
+            if language == Language::German {
+                assert!(models.contains("Kompatible Empfänger"));
+            }
+        }
+        Language::English.activate();
+        configure_fonts(&ctx);
+        assert!(overview(&mut app, 0xa9).contains("Mouse Dock Pro (00A4)"));
+        assert!(!app.hardware.connected.contains(&0xa8) && app.hardware.radios.is_empty());
+        for (master, child, data) in [
+            (DOCK_PRO, 0x00a8, [1, 1, 0, 0xa8, 0, 0, 0]),
+            (DOCK, 0x0290, [2, 1, 2, 0x90, 0, 255, 255]),
+            (
+                crate::pairing::HYPERPOLLING,
+                0xb005,
+                [1, 1, 0xb0, 5, 0, 0, 0],
+            ),
+        ] {
+            let mut scan = receiver(master, data);
+            scan.radios.insert(child, master);
+            app.hardware.refresh(Ok(scan), false);
+            let rows = overview(&mut app, child);
+            let name = crate::catalog::PRODUCTS[&master].name;
+            assert!(rows.lines().any(|s| s.contains(name)
+                && s.contains(&format!("USB 1532:{master:04X}"))
+                && s.contains(&format!("Radio {child:04X}"))));
+            assert!(!rows.contains(&format!("USB 1532:{child:04X}")));
+        }
+        app.hardware.refresh(
+            Ok(Inventory {
+                usb: vec![0xa8],
+                ..Default::default()
+            }),
+            false,
+        );
+        assert!(overview(&mut app, 0xa8).contains("USB 1532:00A8"));
+        assert!(app.pending.is_none() && app.scan.is_none());
+    }
+
     #[test]
     fn original_dock_keeps_observed_naga_separate_from_control_access() {
         let mut app = App::workspace(&Context::default());

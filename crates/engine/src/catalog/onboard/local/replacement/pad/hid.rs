@@ -140,6 +140,36 @@ pub(in crate::catalog::onboard::local::replacement) fn decode(
     Ok(Snapshot { held, steps: 0 })
 }
 
+/// Poll one packet per interface per round. Draining the entire boot
+/// queue before the extended queue can turn a mirrored tap into two.
+pub(in crate::catalog::onboard::local::replacement) fn drain<D>(
+    pid: u16,
+    inputs: &[(usize, usize, D)],
+    mut read: impl FnMut(&D, &mut [u8; 256]) -> Result<usize>,
+    mut update: impl FnMut(usize, Snapshot) -> Result<()>,
+) -> Result<()> {
+    let mut buf = [0; 256];
+    for _ in 0..32 {
+        let mut any = false;
+        for (source, len, device) in inputs {
+            let n = read(device, &mut buf)?;
+            if n == 0 {
+                continue;
+            }
+            ensure!(
+                n == *len && n <= buf.len(),
+                "Keypad report does not match its USB descriptor"
+            );
+            update(*source, decode(pid, *source, &buf[..n])?)?;
+            any = true;
+        }
+        if !any {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

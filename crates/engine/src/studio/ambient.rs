@@ -1,16 +1,51 @@
 //! Live Ambient geometry. Only a device's checked layout supplies cell
 //! coordinates. The arrangement shifts those boxes, never their LED IDs.
-//! The editor stores positions, but cannot save a capture request or colors.
+//! Presets retain geometry and editing choices. Capture requires explicit Start.
+mod arrangement;
+pub(crate) mod native;
+mod preview;
+mod tone;
 use super::{Output, Rgb, layout::Layout};
 use anyhow::{Result, ensure};
+pub(super) use arrangement::validate_arrangement;
+pub use arrangement::{Extents, Placement, default_extent};
+pub use preview::{Preview, preview, preview_lights};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
 };
+pub use tone::Tuning;
+use tone::{Filter, Sample};
+
+/// Editor defaults, never an instruction to share a screen. No permission,
+/// monitor identity, live device selection, frame, or desktop identifier can
+/// enter or leave a saved timeline through this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preset {
+    pub region: [u8; 4],
+    pub spatial: bool,
+    pub rate: Rate,
+    pub tuning: Tuning,
+    pub overlay: Option<(super::Blend, u8)>,
+}
+
+impl Preset {
+    pub(super) fn validate(self) -> Result<()> {
+        super::quick::Area(self.region).rect(100, 100)?;
+        self.tuning.validate()?;
+        ensure!(
+            self.overlay
+                .is_none_or(|(_, opacity)| (1..=100).contains(&opacity)),
+            "Check the timeline brightness, layer count and Ambient opacity."
+        );
+        Ok(())
+    }
+}
 
 /// Upper bounds. The lighting worker can skip a sample or run more slowly
 /// when profile checks and USB transfers need the time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rate {
     Two,
     #[default]
@@ -18,6 +53,15 @@ pub enum Rate {
     Ten,
 }
 impl Rate {
+    pub const ALL: [Self; 3] = [Self::Two, Self::Five, Self::Ten];
+
+    pub fn from_fps(fps: i32) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.fps() as i32 == fps)
+            .ok_or_else(|| anyhow::anyhow!("Invalid lighting frame rate"))
+    }
+
     pub fn fps(self) -> u32 {
         match self {
             Self::Two => 2,
@@ -61,23 +105,8 @@ pub(crate) const TILES: usize = WIDTH * HEIGHT;
 /// group. Retain only each LED's output color between lighting ticks.
 pub(crate) struct Grid(pub(crate) [Rgb; TILES]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Tile([usize; 4]);
-impl Tile {
-    fn color(self, grid: &Grid) -> Rgb {
-        let [left, top, right, bottom] = self.0;
-        let mut sum = [0u32; 3];
-        let n = ((right - left) * (bottom - top)) as u32;
-        for y in top..bottom {
-            for pixel in &grid.0[y * WIDTH + left..y * WIDTH + right] {
-                for (i, value) in pixel.iter().enumerate() {
-                    sum[i] += u32::from(*value);
-                }
-            }
-        }
-        sum.map(|v| ((v + n / 2) / n) as u8)
-    }
-}
+mod footprint;
+pub(crate) use footprint::{Detail, Tile};
 
 #[derive(Clone, Copy)]
 pub(crate) struct View {
@@ -95,11 +124,20 @@ impl View {
     pub(crate) fn arrange(
         items: &BTreeMap<Output, ([i16; 2], [u16; 2])>,
     ) -> Result<BTreeMap<Output, Self>> {
+        Self::arrange_sized(items, &Extents::new(), items.len())
+    }
+
+    pub(crate) fn arrange_sized(
+        items: &BTreeMap<Output, ([i16; 2], [u16; 2])>,
+        sizes: &Extents,
+        canvas_count: usize,
+    ) -> Result<BTreeMap<Output, Self>> {
         ensure!(
-            (1..=512).contains(&items.len()),
+            !items.is_empty()
+                && (items.len()..=512).contains(&canvas_count)
+                && sizes.keys().all(|k| items.contains_key(k)),
             "Invalid Studio device position"
         );
-        let span = 2000 / items.len().min(4) as i64;
         let mut views = BTreeMap::new();
         let mut min = [i64::MAX; 2];
         let mut max = [i64::MIN; 2];
@@ -108,10 +146,17 @@ impl View {
                 center.iter().all(|n| (-1000..=1000).contains(n)) && !size.contains(&0),
                 "Invalid Studio device position"
             );
-            // Give every device the same long edge. The known aspect ratio
-            // then places the LED rectangles relative to its canvas center.
-            let longest = i64::from(size[0].max(size[1]));
-            let size = size.map(|n| (i64::from(n) * span / longest).max(1));
+            let size = if let Some(&extent) = sizes.get(&out) {
+                ensure!(
+                    Placement { center, extent }.valid(),
+                    "Invalid Studio device position"
+                );
+                extent
+            } else {
+                // Filtering the selected targets must not resize their neighbors.
+                default_extent(size, canvas_count)
+            }
+            .map(i64::from);
             let origin = std::array::from_fn(|k| i64::from(center[k]) - size[k] / 2);
             for k in 0..2 {
                 min[k] = min[k].min(origin[k]);
@@ -134,61 +179,192 @@ impl View {
         }
         Ok(views)
     }
-
-    /// Clip the LED footprint to the measured layout. A sub-tile light
-    /// always gets at least one sample inside its component of the area.
-    fn tile(self, size: [u16; 2], bounds: Option<[u16; 4]>) -> Tile {
-        let mut rect = [0; 4];
-        for (k, limit) in [WIDTH, HEIGHT].into_iter().enumerate() {
-            let extent = i64::from(size[k]) * 2;
-            let (a, b) = if let Some(cell) = bounds {
-                let c = 2 * i64::from(cell[k]);
-                let d = i64::from(cell[k + 2]);
-                ((c - d).max(0), (c + d).min(extent))
-            } else {
-                (0, extent)
-            };
-            let scale = |n| (self.origin[k] * extent + n * self.size[k]) * limit as i64;
-            let total = self.union[k] * extent;
-            rect[k] = ((scale(a) / total) as usize).min(limit - 1);
-            rect[k + 2] = (((scale(b) + total - 1) / total) as usize).clamp(rect[k] + 1, limit);
-        }
-        Tile(rect)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Projection {
     pub(crate) rate: Rate,
     device: Tile,
-    cells: BTreeMap<u16, (Tile, Rgb)>,
+    preview: Preview,
+    filter: Box<Filter>,
+    average: Sample,
+    cells: BTreeMap<u16, (Tile, Sample)>,
+    #[cfg(target_os = "linux")]
+    pub(crate) footprints: std::sync::Arc<[Tile]>,
+    #[cfg(target_os = "linux")]
+    pub(crate) scanlines: native::Scanlines,
 }
+impl super::Timeline {
+    /// Dedicated mouse and dock outputs have only the live zone selector.
+    /// Require one temporary whole-device projection and no other sensors.
+    pub(super) fn zone_capture(&self, dock: bool) -> bool {
+        let target = if dock { Output::Dock } else { Output::Mouse };
+        let mut selected = false;
+        if self.level == 0 {
+            return false;
+        }
+        for l in self.layers.iter().filter(|l| l.enabled()) {
+            if l.pixels.is_some()
+                || l.target.is_some_and(|o| o != target)
+                || matches!(l.kind, super::Kind::Audio | super::Kind::Reactive)
+            {
+                return false;
+            }
+            if let Some(quick) = l.quick {
+                if selected
+                    || l.kind != super::Kind::Static
+                    || quick.random
+                    || l.target != Some(target)
+                    || !l.mask.is_empty()
+                    || l.opacity == 0
+                    || l.start != 0
+                    || l.end != self.length
+                    || quick.screen.is_none_or(|area| area.rect(100, 100).is_err())
+                    || !l.projection.as_ref().is_some_and(|p| p.cells.is_empty())
+                {
+                    return false;
+                }
+                selected = true;
+            } else if l.projection.is_some() {
+                return false;
+            }
+        }
+        selected
+    }
+}
+
 impl Projection {
     pub(crate) fn new(view: View, layout: &Layout, frames: bool, rate: Rate) -> Self {
-        let cells = if frames {
+        let cells: BTreeMap<u16, (Tile, Sample)> = if frames {
             layout
                 .visible()
-                .map(|c| (c.id, (view.tile(layout.size, Some(c.bounds)), [0; 3])))
+                .map(|c| {
+                    (
+                        c.id,
+                        (view.tile(layout.size, Some(c.bounds)), Sample::default()),
+                    )
+                })
                 .collect()
         } else {
             BTreeMap::new()
         };
+        Self::mapped(view, cells, rate)
+    }
+
+    /// The wiring describes physical rows, turns and fans. Linked ports
+    /// share the controller rectangle. A separate port spans its own region
+    /// without renumbering LEDs or shifting the saved wiring.
+    pub(super) fn port(layout: &Layout, id: u8, linked: bool, rate: Rate) -> Result<Self> {
+        ensure!(
+            layout.frames && !layout.size.contains(&0),
+            "Check the ARGB layout"
+        );
+        let row = || layout.visible().filter(|c| c.region == id);
+        let mut origin = [0; 2];
+        let mut size = layout.size;
+        if !linked {
+            for axis in 0..2 {
+                let (lo, hi) = row().fold((u16::MAX, 0), |(lo, hi), c| {
+                    let middle = c.bounds[axis];
+                    let radius = c.bounds[axis + 2].div_ceil(2);
+                    (
+                        lo.min(middle.saturating_sub(radius)),
+                        hi.max(middle.saturating_add(radius)),
+                    )
+                });
+                ensure!(lo < hi, "Check the ARGB layout");
+                origin[axis] = lo;
+                size[axis] = hi - lo;
+            }
+        }
+        let mut cells = BTreeMap::new();
+        for cell in row() {
+            let mut bounds = cell.bounds;
+            bounds[0] -= origin[0];
+            bounds[1] -= origin[1];
+            let tile = View::WHOLE.tile(size, Some(bounds));
+            cells.insert(cell.id, (tile, Sample::default()));
+        }
+        ensure!(!cells.is_empty(), "Check the ARGB layout");
+        Ok(Self::mapped(View::WHOLE, cells, rate))
+    }
+
+    pub(crate) fn uniform(view: View, rate: Rate) -> Self {
+        Self::mapped(view, BTreeMap::new(), rate)
+    }
+
+    fn mapped(view: View, cells: BTreeMap<u16, (Tile, Sample)>, rate: Rate) -> Self {
         Self {
             rate,
-            device: view.tile(layout.size, None),
+            preview: Preview::for_layout(cells.values().map(|&(tile, _)| tile)),
+            filter: Box::new(Filter::new(Tuning::default())),
+            average: Sample::default(),
+            device: view.tile([1, 1], None),
+            #[cfg(target_os = "linux")]
+            footprints: cells.values().map(|v| v.0).collect(),
+            #[cfg(target_os = "linux")]
+            scanlines: native::Scanlines::default(),
             cells,
         }
     }
 
-    pub(crate) fn apply(&mut self, grid: &Grid) -> Rgb {
-        for (tile, color) in self.cells.values_mut() {
-            *color = tile.color(grid);
+    pub(crate) fn tune(&mut self, settings: Tuning) -> Result<()> {
+        settings.validate()?;
+        if settings != self.filter.settings {
+            *self.filter = Filter::new(settings);
         }
-        self.device.color(grid)
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(&mut self, grid: &Grid) -> Rgb {
+        self.apply_frame(grid, None)
+    }
+
+    pub(crate) fn apply_frame<'a>(
+        &mut self,
+        grid: impl Into<native::Raster<'a>>,
+        elapsed: Option<Duration>,
+    ) -> Rgb {
+        self.render(grid.into(), None, elapsed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply_detail(
+        &mut self,
+        grid: &Grid,
+        detail: Option<&Detail>,
+        elapsed: Option<Duration>,
+    ) -> Rgb {
+        self.render(grid.into(), detail, elapsed)
+    }
+
+    fn render(
+        &mut self,
+        grid: native::Raster<'_>,
+        detail: Option<&Detail>,
+        elapsed: Option<Duration>,
+    ) -> Rgb {
+        let settings = self.filter.settings;
+        let alpha = settings.response(elapsed);
+        for (tile, sample) in self.cells.values_mut() {
+            let rgb = detail.and_then(|d| d.get(tile)).map_or_else(
+                || tile.color(grid, settings.linear),
+                |means| means[usize::from(settings.linear)],
+            );
+            sample.update(&self.filter, rgb, alpha);
+        }
+        let color = self.average.update(
+            &self.filter,
+            self.device.color(grid, settings.linear),
+            alpha,
+        );
+        self.preview.publish(self, std::time::Instant::now());
+        color
     }
 
     pub(super) fn color(&self, cell: u16) -> Option<Rgb> {
-        self.cells.get(&cell).map(|p| p.1)
+        self.cells.get(&cell).map(|p| p.1.rgb())
     }
 }
 
@@ -227,6 +403,50 @@ mod tests {
     }
 
     #[test]
+    fn explicit_sizes_move_the_seam_and_apply_each_lights_filter_independently() -> Result<()> {
+        let [a, b] = [Output::Product(0x26c), Output::Product(0x78)];
+        let keys = layout::find(0x26c, 1).unwrap();
+        let items = [(a, ([-750, 0], keys.size)), (b, ([250, 0], [30, 30]))].into();
+        let sizes = [(a, [500, 750]), (b, [1500, 750])].into();
+        let views = View::arrange_sized(&items, &sizes, 4)?;
+        let mut left = Projection::new(views[&a], keys, true, Rate::Five);
+        let mut right = Projection::new(views[&b], keys, false, Rate::Five);
+        let grid = Grid(std::array::from_fn(|i| {
+            if i % WIDTH < WIDTH / 4 {
+                [250, 0, 0]
+            } else {
+                [0, 0, 100]
+            }
+        }));
+        assert_eq!(left.apply(&grid), [250, 0, 0]);
+        assert!(
+            keys.visible()
+                .all(|c| left.color(c.id) == Some([250, 0, 0]))
+        );
+        assert_eq!(right.apply(&grid), [0, 0, 100]);
+        assert!(View::arrange_sized(&items, &[(a, [501, 0])].into(), 4).is_err());
+        assert!(View::arrange_sized(&items, &[(Output::Dock, [2, 2])].into(), 4).is_err());
+
+        let mut whole = Projection::new(View::WHOLE, keys, true, Rate::Ten);
+        whole.tune(Tuning {
+            linear: true,
+            smoothing_ms: 100,
+            ..Default::default()
+        })?;
+        let grid = Grid(std::array::from_fn(|i| {
+            [if i % WIDTH < WIDTH / 2 { 255 } else { 0 }; 3]
+        }));
+        assert_eq!(whole.apply(&grid), [188; 3]);
+        let color = |id| keys.visible().find(|c| c.key == Some(id)).unwrap().id;
+        let old = whole.color(color(4));
+        assert_ne!(old, whole.color(color(89)));
+        whole.apply_frame(&Grid([[0; 3]; TILES]), Some(Duration::from_millis(100)));
+        assert_eq!(whole.color(color(4)), Some([94; 3]));
+        assert_eq!(whole.color(color(89)), Some([0; 3]));
+        Ok(())
+    }
+
+    #[test]
     fn moved_devices_use_live_aspect_ratios_and_clipped_small_cells() -> Result<()> {
         let wide = Output::Product(0x226);
         let tall = Output::Product(0x78);
@@ -243,15 +463,25 @@ mod tests {
         // At equal long edges the wide keyboard covers the top 250
         // units. The tall device occupies the bottom 1000 of 1625.
         let keyboard = views[&wide];
-        assert_eq!(keyboard.tile([400, 100], None), Tile([0, 0, 40, 4]));
-        assert_eq!(views[&tall].tile([100, 200], None), Tile([10, 9, 30, 24]));
         assert_eq!(
-            keyboard.tile([400, 100], Some([400, 100, 1, 1])),
-            Tile([39, 3, 40, 4])
+            keyboard.tile([400, 100], None).pixels([40, 24]),
+            [0, 0, 40, 4]
         );
         assert_eq!(
-            keyboard.tile([400, 100], Some([0, 0, 1, 1])),
-            Tile([0, 0, 1, 1])
+            views[&tall].tile([100, 200], None).pixels([40, 24]),
+            [10, 9, 30, 24]
+        );
+        assert_eq!(
+            keyboard
+                .tile([400, 100], Some([400, 100, 1, 1]))
+                .pixels([40, 24]),
+            [39, 3, 40, 4]
+        );
+        assert_eq!(
+            keyboard
+                .tile([400, 100], Some([0, 0, 1, 1]))
+                .pixels([40, 24]),
+            [0, 0, 1, 1]
         );
         Ok(())
     }

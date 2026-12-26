@@ -322,8 +322,79 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::catalog::dynamic_lighting::Owner;
     use crate::catalog::units::{self, Unit};
     use crate::chroma::testing::exercise_game;
+
+    #[test]
+    fn product_ambient_checks_ownership_before_yielding_a_game() -> Result<()> {
+        // A game-only player has no user scene token. A queued replacement
+        // must not evict it just because the USB arrival is still current.
+        let pid = 0x026c;
+        let out = Output::Product(pid);
+        let panel = scenes::Panel::ambient_sample(pid, 5, 1, true);
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 17,
+            targets: scenes::ambient_plan(
+                &[(out, (panel.clone(), [0, 0]))].into(),
+                crate::studio::quick::Area([0, 0, 100, 100]),
+                Default::default(),
+                true,
+            )?,
+            replacing: Default::default(),
+            panels: [(pid, panel)].into(),
+            start: Instant::now(),
+        };
+        let unit = Unit::new(pid, b"keyboard", 1);
+        let mut s = Session::default();
+        s.usb.push(pid);
+        s.arrivals.insert(pid, unit);
+        let arrivals = s.arrivals.clone();
+        assert!(s.games.begin(out, pid, 7));
+        let reject = |s: &mut Session, g| {
+            assert!(
+                s.before_lighting_change(&Job::Scene(g, arrivals.clone()))
+                    .is_err()
+            );
+            assert_eq!(s.games.current.get(&out).map(|c| c.owner), Some(7));
+            assert!(s.games.yielded.is_empty());
+        };
+        let mut stale = group.clone();
+        stale.replacing.insert(out, 16);
+        assert!(s.scene_arrivals_match(&stale, &arrivals));
+        reject(&mut s, stale);
+        reject(
+            &mut s,
+            Group {
+                token: 0,
+                ..group.clone()
+            },
+        );
+        let mut orphan = group.clone();
+        orphan.panels.insert(0x025a, group.panels[&pid].clone());
+        reject(&mut s, orphan);
+        s.arrivals.insert(pid, Unit::new(pid, b"keyboard", 2));
+        reject(&mut s, group.clone());
+        s.arrivals.insert(pid, unit);
+        s.usb.clear();
+        reject(&mut s, group.clone());
+        s.usb.push(pid);
+        #[cfg(windows)]
+        for owner in [Owner::Windows, Owner::Unverified] {
+            s.owners.insert(pid, owner);
+            reject(&mut s, group.clone());
+            s.owners.insert(pid, Owner::App);
+        }
+
+        // A fresh, explicit Start still takes priority over just this game.
+        s.before_lighting_change(&Job::Scene(group, arrivals))?;
+        assert!(s.games.current.is_empty());
+        assert!(s.games.yielded.contains(&(out, pid, 7)));
+        Ok(())
+    }
 
     #[test]
     fn game_frames_open_only_the_authorized_usb_arrival() -> Result<()> {

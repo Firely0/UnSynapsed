@@ -77,6 +77,13 @@ struct BridgeChoices {
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::ui) struct HueSettings(BTreeMap<String, BridgeChoices>);
 impl HueSettings {
+    pub(in crate::ui) fn uses_scene(&self, name: &str) -> bool {
+        self.0
+            .values()
+            .flat_map(|bridge| bridge.areas.values())
+            .any(|preset| matches!(&preset.scene, Scene::Studio(n) if n == name))
+    }
+
     pub(in crate::ui) fn retarget(&mut self, old: &str, new: Option<&str>) {
         for bridge in self.0.values_mut() {
             for preset in bridge.areas.values_mut() {

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Rgb = [u8; 3];
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Blend {
     #[default]
     Normal,
@@ -140,6 +140,12 @@ pub struct Layer {
     /// Live output colors are private to the rendering worker.
     #[serde(skip)]
     pub(crate) projection: Option<ambient::Projection>,
+    /// Never overwrite the user's gradient or serialize sampled screen colors.
+    #[serde(skip)]
+    pub(crate) ambient_average: Option<Rgb>,
+    /// Live consent is scoped to a physical display, never a saved selector.
+    #[serde(skip)]
+    pub(crate) display: crate::catalog::scenes::AmbientDisplay,
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Folder>,
@@ -169,6 +175,8 @@ impl Layer {
             kind,
             quick: None,
             projection: None,
+            ambient_average: None,
+            display: Default::default(),
             visible: true,
             folder: None,
             target: None,
@@ -211,6 +219,17 @@ impl Layer {
     pub fn contains(&self, zone: u8) -> bool {
         self.enabled() && (self.mask.is_empty() || self.mask.contains(&zone))
     }
+    /// The live source is fixed at Start, independent of later editor changes.
+    pub fn ambient_display(&self) -> crate::catalog::scenes::AmbientDisplay {
+        self.display
+    }
+    pub fn screen(&self) -> Option<(quick::Area, ambient::Rate)> {
+        let live = self.quick.filter(|_| self.enabled())?;
+        Some((
+            live.screen?,
+            self.projection.as_ref().map_or(live.rate, |p| p.rate),
+        ))
+    }
     pub fn gradient(&self, t: u16) -> Rgb {
         let (&x, &a) = self.stops.range(..=t).next_back().unwrap_or((&0, &[0; 3]));
         let Some((&y, &b)) = self.stops.range(t..).next() else {
@@ -222,6 +241,12 @@ impl Layer {
         lerp(a, b, (t - x) as f32 / (y - x) as f32)
     }
     pub fn sample(&self, phase: f32, index: usize, battery: Option<u8>, peak: f32) -> Result<Rgb> {
+        if self.kind == Kind::Static
+            && self.quick.is_some_and(|q| q.screen.is_some())
+            && let Some(color) = self.ambient_average
+        {
+            return Ok(color);
+        }
         let p = if self.reverse { 1. - phase } else { phase };
         let t = (p * 1000.).round() as u16;
         let wave = p * std::f32::consts::TAU;
@@ -292,6 +317,13 @@ pub struct Timeline {
     pub layers: Vec<Layer>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub positions: BTreeMap<Output, [i16; 2]>,
+    /// Optional device dimensions in the same canvas units as positions.
+    /// Older scenes keep their physical aspect ratios and original centers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extents: ambient::Extents,
+    /// Optional controls for the next manual Start, ignored by playback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient: Option<ambient::Preset>,
 }
 impl Default for Timeline {
     fn default() -> Self {
@@ -300,10 +332,16 @@ impl Default for Timeline {
             level: 35,
             layers: vec![Layer::new(Kind::Gradient, 4000)],
             positions: BTreeMap::new(),
+            extents: BTreeMap::new(),
+            ambient: None,
         }
     }
 }
 impl Timeline {
+    pub fn has_ambient_settings(&self) -> bool {
+        !self.extents.is_empty() || self.ambient.is_some()
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (100..=300000).contains(&self.length)
@@ -315,15 +353,10 @@ impl Timeline {
             self.layers.iter().any(Layer::enabled),
             "Enable at least one layer."
         );
-        ensure!(
-            self.positions.len() <= 512
-                && self
-                    .positions
-                    .values()
-                    .flatten()
-                    .all(|x| (-1000..=1000).contains(x)),
-            "Invalid Studio device position"
-        );
+        ambient::validate_arrangement(&self.positions, &self.extents)?;
+        if let Some(preset) = self.ambient {
+            preset.validate()?;
+        }
         layers::check(&self.layers)?;
         layout::validate(&self.layers)?;
         for l in &self.layers {
@@ -345,6 +378,7 @@ impl Timeline {
     fn select_output(&mut self, target: Output) {
         self.layers.retain(|l| l.target.is_none_or(|t| t == target));
         self.positions.retain(|&t, _| t == target);
+        self.extents.retain(|&t, _| t == target);
     }
     pub fn selected(&self, target: Output) -> std::borrow::Cow<'_, Self> {
         if self
@@ -352,6 +386,7 @@ impl Timeline {
             .iter()
             .all(|l| l.target.is_none_or(|t| t == target))
             && self.positions.keys().all(|&t| t == target)
+            && self.extents.keys().all(|&t| t == target)
         {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -434,6 +469,7 @@ impl Timeline {
                     .projection
                     .as_ref()
                     .and_then(|map| map.color(cell.id))
+                    .or(l.ambient_average)
                     .unwrap_or_else(|| l.gradient(0)),
                 Kind::Wheel => l.spectrum(p - y.atan2(x) / std::f32::consts::TAU),
                 Kind::Wave | Kind::Tidal => {
@@ -553,6 +589,12 @@ impl Program {
                 .any(|l| l.enabled() && l.kind == Kind::Audio),
         }
     }
+    pub fn screen(&self) -> bool {
+        matches!(self,Self::Layers(t) if t.layers.iter().any(|l| {
+            l.enabled() && l.quick.is_some_and(|q| q.screen.is_some())
+        }))
+    }
+
     pub fn supports(&self, dock: bool) -> bool {
         match self {
             Self::Catalog(_) => false,
@@ -571,6 +613,8 @@ impl Program {
             }
             Self::Layers(t) => {
                 t.validate().is_ok()
+                    && (!self.screen()
+                        || (crate::catalog::scenes::ambient_available() && t.zone_capture(dock)))
                     && (!self.audio() || crate::meter::AVAILABLE)
                     && (!t.reactive() || (!dock && t.native_reactive().is_some()))
             }

@@ -12,7 +12,7 @@ impl Preferences {
         let base = base.trim();
         let mut i = 1;
         let mut name = base.to_owned();
-        while self.scenes.contains_key(&name) || self.timelines.contains_key(&name) {
+        while self.scene_name_taken(&name) {
             i += 1;
             name = format!("{base} ({i})");
         }
@@ -57,7 +57,15 @@ impl Preferences {
             }
         }
         self.startup_lighting.retain(|&target, s| {
-            s.name != name || Program::Layers(e.draft.clone()).startup_safe(target)
+            if s.name != name {
+                return true;
+            }
+            let Some(content) = Startup::fingerprint(target, &Program::Layers(e.draft.clone()))
+            else {
+                return false;
+            };
+            s.content = content;
+            true
         });
         self.timelines.insert(name.into(), e.draft.clone());
         Ok(())
@@ -94,11 +102,17 @@ impl Editor {
             "Use a shorter name without control characters."
         );
         ensure!(
-            !p.scenes.contains_key(name)
-                && (self.loaded.as_deref() == Some(name) || !p.timelines.contains_key(name)),
+            (self.loaded.as_deref() == Some(name)
+                && p.timelines.contains_key(name)
+                && !p.scenes.contains_key(name))
+                || !p.scene_name_taken(name),
             "This name is already in use. Choose another name."
         );
-        self.draft.validate()
+        self.draft.validate()?;
+        if let Some(old) = &self.loaded {
+            p.check_preview_link(old, &self.draft)?;
+        }
+        Ok(())
     }
     fn header(&mut self, ui: &mut Ui, p: &Preferences) -> (bool, bool, Option<Intent>) {
         let mut action = None;
@@ -153,6 +167,9 @@ impl Editor {
     }
 }
 impl App {
+    pub(in crate::ui) fn confirming_studio_exit(&self) -> bool {
+        matches!(self.desk.prefs.studio.pending, Some(Intent::Exit))
+    }
     pub(in crate::ui) fn studio_modal_open(&self) -> bool {
         let studio = &self.desk.prefs.studio;
         studio.pending.is_some() || studio.files.is_some()
@@ -161,11 +178,17 @@ impl App {
         self.desk.prefs.studio.changed(&self.desk.prefs.data)
     }
     pub(in crate::ui) fn open_studio(&mut self, target: Output) {
+        if self.defer_assignment(assignment::Leave::Studio(target)) {
+            return;
+        }
         self.go(Screen::GamerRoom);
         self.desk.prefs.room_tab = super::super::RoomTab::Studio;
         let dirty = self.studio_dirty();
         let editor = &mut self.desk.prefs.studio;
         if editor.loaded.is_none() && !dirty {
+            if editor.origin != Some(target) {
+                self.studio.load_ambient(None);
+            }
             editor.origin = Some(target);
             editor.draft.layers[0].target = Some(target);
             editor.canvas.focus_target(target);
@@ -192,12 +215,13 @@ impl App {
             return false;
         }
         let p = &mut self.desk.prefs;
-        let name = p.studio.name.trim();
-        if let Some(old) = p.studio.loaded.as_deref().filter(|&old| old != name) {
-            self.wifi.hue.retarget_scene(old, Some(name));
+        let name = p.studio.name.trim().to_owned();
+        let old = p.studio.loaded.replace(name.clone());
+        p.studio.name.clone_from(&name);
+        if let Some(old) = old.filter(|old| old != &name) {
+            self.wifi.hue.retarget_scene(&old, Some(&name));
+            self.retarget_stand_scene(&old, Some(&name));
         }
-        p.studio.loaded = Some(name.into());
-        p.studio.name = name.into();
         true
     }
     fn store_timeline_copy(&mut self) -> bool {
@@ -231,10 +255,12 @@ impl App {
         match action {
             Intent::Load(name) => {
                 if let Some(draft) = p.data.timelines.get(&name) {
+                    self.studio.load_ambient(draft.ambient);
                     p.studio.load(&name, draft.clone());
                 }
             }
             Intent::New(target) => {
+                self.studio.load_ambient(None);
                 p.studio.load("", Timeline::default());
                 p.studio.origin = target;
                 p.studio.draft.layers[0].target = target;
@@ -244,6 +270,7 @@ impl App {
                 next.remove_timeline(&name);
                 if self.store_preferences(next) {
                     self.wifi.hue.retarget_scene(&name, None);
+                    self.retarget_stand_scene(&name, None);
                     self.studio_switch(Intent::New(None));
                 }
             }
@@ -318,6 +345,23 @@ impl App {
             self.finish_exit(ctx);
         }
     }
+    pub(in crate::ui) fn edit_ambient_preset(
+        &mut self,
+        preset: Option<crate::studio::ambient::Preset>,
+        dragging: bool,
+    ) {
+        let editor = &mut self.desk.prefs.studio;
+        if editor.draft.ambient != preset {
+            let original = editor.draft.clone();
+            editor.draft.ambient = preset;
+            editor.record_edit(original, dragging);
+        }
+    }
+
+    pub(in crate::ui) fn ambient_draft(&self) -> &Timeline {
+        &self.desk.prefs.studio.draft
+    }
+
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
         let zones = self.studio_zones();
         let maps = zones
@@ -329,12 +373,10 @@ impl App {
         let mut copy = false;
         let original = {
             let prefs = &mut self.desk.prefs;
-            let mut original = prefs.studio.draft.clone();
             compact_card(ui, |ui| {
                 (save, copy, request) = prefs.studio.header(ui, &prefs.data);
-                original = prefs.studio.draw_toolbar(ui);
-            });
-            original
+                prefs.studio.draw_toolbar(ui)
+            })
         };
         // Keep the stop controls reachable while editing or scrolling.
         ScrollArea::vertical()
@@ -377,6 +419,10 @@ impl App {
                 {
                     self.studio.refresh_panel(pid);
                 }
+                if state.rack.open_ambient {
+                    self.open_ambient_tab();
+                    ui.ctx().request_repaint();
+                }
                 let saved = if copy {
                     self.store_timeline_copy()
                 } else if save {
@@ -394,7 +440,7 @@ impl App {
                     } else {
                         state.name.clone()
                     };
-                    let program = Program::Layers(state.draft.clone());
+                    let program = crate::ui::studio::saved_playback(&state.draft);
                     let saved = state.loaded.clone().filter(|_| !self.studio_dirty());
                     self.scene_play_controls(ui, &name, &program);
                     self.startup_lighting_controls(ui, saved.as_deref(), &program);
@@ -407,21 +453,61 @@ impl App {
         let zones = self.studio_zones();
         let state = &self.desk.prefs.studio;
         let positions = state.canvas.origins(&state.draft, &zones);
-        self.studio_ambient(ui, &positions);
+        let layer = std::mem::take(&mut self.desk.prefs.studio.rack.open_ambient);
+        self.studio_ambient(ui, &positions, layer);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn grant(name: &str) -> Startup {
+    fn grant(target: Output, name: &str) -> Startup {
         Startup {
             name: name.into(),
-            endpoint: "test".into(),
-            profile: None,
-            local: false,
-            slot: Some(Slot::named(1, "Default")),
+            scope: crate::ui::studio::StartupScope {
+                endpoint: "test".into(),
+                profile: None,
+                local: false,
+                slot: Some(Slot::named(1, "Default")),
+            },
+            content: Startup::fingerprint(target, &Program::Layers(Timeline::default())).unwrap(),
         }
+    }
+
+    #[test]
+    fn an_offline_only_edit_can_be_saved_as_a_copy_without_replacing_a_game_link() {
+        let mut p = Preferences::default();
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(Output::Mouse, "Stars".into());
+        p.games.insert("game.exe".into(), game);
+        p.timelines.insert("Stars".into(), Timeline::default());
+        let before = p.clone();
+        let mut editor = Editor::default();
+        editor.load("Stars", Timeline::default());
+        let layer = &mut editor.draft.layers[0];
+        layer.target = Some(Output::Product(0x0221));
+        layer.pixels = Some(crate::studio::layout::Selection {
+            layout: 1,
+            cells: crate::studio::layout::design::find(0x0221, 1)
+                .unwrap()
+                .all(),
+        });
+        let mut live = Layer::new(crate::studio::Kind::Static, editor.draft.length);
+        live.visible = false;
+        editor.draft.layers.push(live);
+        let error = p.write_timeline(&editor).unwrap_err();
+        assert!(error.to_string().contains("Save as copy"));
+        assert!(before == p);
+        editor.draft.layers[1].visible = true;
+        assert!(editor.validate(&p).is_ok());
+        editor.draft.layers[1].visible = false;
+        editor.name = "Offline".into();
+        editor.loaded = None;
+        p.write_timeline(&editor).unwrap();
+        assert_eq!(p.timelines["Stars"], before.timelines["Stars"]);
+        assert_eq!(p.timelines["Offline"], editor.draft);
+        assert!(p.games == before.games && !p.scene_linked("Offline"));
+        assert!(p.portable_preferences().is_ok());
     }
 
     #[test]
@@ -430,12 +516,60 @@ mod tests {
         let mut p = Preferences::decode(Some(legacy)).unwrap();
         assert_eq!(p.language.as_deref(), Some("de"));
         assert!(p.startup_lighting.is_empty());
-        p.startup_lighting.insert(Output::Mouse, grant("Stars"));
+        p.startup_lighting
+            .insert(Output::Mouse, grant(Output::Mouse, "Stars"));
         p.scenes.insert("Stars".into(), Light::default());
         let bytes = serde_json::to_vec(&p).unwrap();
         let clean = Preferences::decode(Some(&bytes)).unwrap();
         assert!(clean.startup_lighting.is_empty());
         assert!(clean.scenes.contains_key("Stars"));
+    }
+
+    #[test]
+    fn old_build_or_import_reusing_a_name_cannot_reuse_an_approval() {
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Stars".into(), Timeline::default());
+        prefs
+            .startup_lighting
+            .insert(Output::Mouse, grant(Output::Mouse, "Stars"));
+        let saved = serde_json::to_value(&prefs).unwrap();
+        let decode = |value: &serde_json::Value| {
+            Preferences::decode(Some(&serde_json::to_vec(value).unwrap())).unwrap()
+        };
+        assert_eq!(decode(&saved).startup_lighting, prefs.startup_lighting);
+        let mut legacy = saved.clone();
+        let approval = legacy["startup_lighting"]["Mouse"].as_object_mut().unwrap();
+        assert_eq!(approval["endpoint"], "test");
+        assert!(approval.remove("content").is_some());
+        assert!(decode(&legacy).startup_lighting.is_empty());
+        // A build that does not understand the startup map saved a
+        // different, otherwise valid timeline under the same name.
+        let mut replaced = saved;
+        replaced["timelines"]["Stars"]["level"] = 8.into();
+        let next = decode(&replaced);
+        assert!(next.startup_lighting.is_empty());
+        assert_eq!(next.timelines["Stars"].level, 8);
+    }
+
+    #[test]
+    fn explicit_safe_edits_and_renames_keep_the_matching_startup_selection() {
+        let mut prefs = Preferences::default();
+        let mut editor = Editor::default();
+        editor.load("Stars", Timeline::default());
+        prefs.timelines.insert("Stars".into(), editor.draft.clone());
+        let original = grant(Output::Mouse, "Stars");
+        prefs
+            .startup_lighting
+            .insert(Output::Mouse, original.clone());
+        editor.name = "Night".into();
+        editor.draft.level = 8;
+        prefs.write_timeline(&editor).unwrap();
+        let encoded = serde_json::to_vec(&prefs).unwrap();
+        let reopened = Preferences::decode(Some(&encoded)).unwrap();
+        let saved = &reopened.startup_lighting[&Output::Mouse];
+        assert_eq!(saved.name, "Night");
+        assert_eq!(saved.scope, original.scope);
+        assert_ne!(saved.content, original.content);
     }
 
     #[test]
@@ -446,22 +580,70 @@ mod tests {
             e.load("Stars", Timeline::default());
             p.timelines.insert("Stars".into(), e.draft.clone());
             for target in [Output::Mouse, Output::Dock] {
-                p.startup_lighting.insert(target, grant("Stars"));
+                p.startup_lighting.insert(target, grant(target, "Stars"));
             }
             let mut input = Layer::new(kind, e.draft.length);
             input.target = Some(Output::Mouse);
             e.draft.layers.push(input);
             p.write_timeline(&e).unwrap();
-            assert_eq!(p.startup_lighting, [(Output::Dock, grant("Stars"))].into());
+            assert_eq!(
+                p.startup_lighting,
+                [(Output::Dock, grant(Output::Dock, "Stars"))].into()
+            );
             // Also fail closed when the modified timeline is read from disk.
-            p.startup_lighting.insert(Output::Mouse, grant("Stars"));
+            p.startup_lighting
+                .insert(Output::Mouse, grant(Output::Mouse, "Stars"));
             let bytes = serde_json::to_vec(&p).unwrap();
             let clean = Preferences::decode(Some(&bytes)).unwrap();
             assert_eq!(
                 clean.startup_lighting,
-                [(Output::Dock, grant("Stars"))].into()
+                [(Output::Dock, grant(Output::Dock, "Stars"))].into()
             );
         }
+    }
+
+    #[test]
+    fn ambient_drag_undo_redo_and_opening_a_plain_timeline_do_not_start_playback() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let initial = app.ambient_draft().clone();
+        let mut preset = crate::studio::ambient::Preset {
+            region: [5, 0, 100, 100],
+            spatial: true,
+            rate: Default::default(),
+            tuning: Default::default(),
+            overlay: None,
+        };
+        for left in [7, 11, 15] {
+            preset.region[0] = left;
+            app.edit_ambient_preset(Some(preset), true);
+        }
+        let editor = &mut app.desk.prefs.studio;
+        editor.record_edit(editor.draft.clone(), false);
+        assert_eq!(editor.history.as_slice(), std::slice::from_ref(&initial));
+        let mut key = |key| {
+            let modifiers = Modifiers::COMMAND;
+            let _ = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| editor.toolbar(ui),
+            );
+            editor.draft.ambient
+        };
+        assert_eq!(key(Key::Z), None);
+        assert_eq!(key(Key::Y), Some(preset));
+        app.studio_switch(Intent::New(None));
+        assert_eq!(app.ambient_draft(), &initial);
+        assert!(!app.studio_dirty());
     }
 
     #[test]
@@ -478,7 +660,8 @@ mod tests {
             .scenes
             .insert(Output::Mouse, "Stars".into());
         p.scenes.insert("Reserved".into(), Light::default());
-        p.startup_lighting.insert(Output::Mouse, grant("Stars"));
+        p.startup_lighting
+            .insert(Output::Mouse, grant(Output::Mouse, "Stars"));
         e.load("Stars", p.timelines["Stars"].clone());
         assert!(!e.changed(&p));
         e.name = "Reserved".into();
@@ -673,7 +856,26 @@ mod tests {
         ));
         assert_eq!(app.desk.prefs.studio.draft.level, 88);
         app.request_exit(&ctx);
-        assert!(matches!(app.desk.prefs.studio.pending, Some(Intent::Exit)));
+        assert!(app.confirming_studio_exit());
         assert!(!app.closing);
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [vec![], vec![], vec![escape]] {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.studio_dialog(ui.ctx()),
+            );
+        }
+        assert!(!app.confirming_studio_exit());
+        assert!(!app.closing && app.studio_dirty());
     }
 }

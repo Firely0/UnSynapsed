@@ -34,6 +34,15 @@ fn automatic_rows(
 
 impl App {
     pub(in crate::ui) fn saved_local_inputs(&mut self, p: &Product, ids: &[&str]) {
+        self.saved_input_layer(p, ids, false);
+    }
+
+    pub(in crate::ui::product_page) fn saved_input_layer(
+        &mut self,
+        p: &Product,
+        ids: &[&str],
+        shift: bool,
+    ) {
         // A local profile is shared by the cable and receiver. Clearing
         // its wheel must retire both approvals, even for a disconnected
         // transport, without arming any unrelated controls.
@@ -65,8 +74,10 @@ impl App {
             .unwrap_or_default();
         let preview = self.catalog_preview(p.pid);
         if preview {
-            plan.forget(&self.library.products[&p.model].selected, ids);
-        } else if let Err(e) = plan.record(p, &self.library, self.local_stick_mode(p), ids) {
+            plan.forget_layer(&self.library.products[&p.model].selected, ids, shift);
+        } else if let Err(e) =
+            plan.record_layer(p, &self.library, self.local_stick_mode(p), ids, shift)
+        {
             self.info(format!(
                 "Assignment saved. Could not prepare local playback. {e:#}"
             ));
@@ -78,11 +89,14 @@ impl App {
             .products
             .get(&p.model)
             .is_some_and(|s| plan.requested(s));
+        let dormant = !preview && plan.awaits_modifier(p, &self.library, self.local_stick_mode(p));
         if !self.stop_playback(p.pid) || !self.save_local_approval(p.pid, plan) {
             return;
         }
         self.hardware.message = if preview {
             "Preview saved. This edit is inactive."
+        } else if dormant {
+            "Hold a Standard key mapped to Hypershift to use this layer."
         } else if !approved {
             "Local assignment cleared."
         } else if self.hardware.radios.contains_key(&p.pid) {

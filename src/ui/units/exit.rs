@@ -366,10 +366,10 @@ mod tests {
                 "shortcut" => peer.shortcuts.playback_failed("Failed release"),
                 _ => peer.info("Unrelated notice"),
             }
-            window.synchronize(&ctx);
+            window.synchronize(&ctx, true);
             assert!(window.peers.is_empty());
             assert!(window.check_taps.is_empty());
-            window.synchronize(&ctx);
+            window.synchronize(&ctx, true);
             let dir = tempfile::tempdir().unwrap();
             let (send, receive) = std::sync::mpsc::channel();
             window.main.updates.install = Some(send);

@@ -73,6 +73,7 @@ fn batch(
         let start = usize::from(i) * stride;
         let length = usize::from(p.length(usize::from(i))) * 3;
         report[6..6 + length].copy_from_slice(&frame[start..start + length]);
+        require_management()?;
         send(&report)?;
     }
     Ok(())
@@ -80,6 +81,29 @@ fn batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opt_out_before_the_second_row_never_latches_the_batch() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let blocked = Arc::new(AtomicBool::new(false));
+        let ports = Ports {
+            physical: [1; 6],
+            configured: [0; 6],
+        };
+        let mut sent = vec![];
+        let result = with_management(&blocked, || {
+            batch(strips::USB, &ports, &[33; 6 * 80 * 3], |row| {
+                sent.push(row[1]);
+                blocked.store(true, Ordering::Release);
+                Ok(())
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(sent, [4]);
+    }
+
     #[test]
     fn both_sizes_clear_spare_pixels_and_latch_with_the_last_row() -> Result<()> {
         let p = Ports {

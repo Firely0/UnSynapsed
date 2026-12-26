@@ -656,6 +656,10 @@ impl App {
         self.editor.pending = Some(Intent::Close);
     }
 
+    pub(super) fn confirming_macro_exit(&self) -> bool {
+        matches!(self.editor.pending, Some(Intent::Close))
+    }
+
     pub(super) fn macro_dialog(&mut self, ctx: &Context) {
         if self.folder_dialog(ctx) {
             return;

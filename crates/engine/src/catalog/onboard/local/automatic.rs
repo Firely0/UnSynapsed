@@ -4,16 +4,26 @@ use super::*;
 use crate::product::{Profiles, keymaps};
 use ring::digest::{SHA256, digest};
 
+type Approvals = BTreeMap<String, BTreeMap<String, [u8; 32]>>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Automatic {
     // Profile -> physical input ID -> compiled output, including nested macros.
-    buttons: BTreeMap<String, BTreeMap<String, [u8; 32]>>,
+    buttons: Approvals,
+    // Saving one layer must not authorize a different or imported command
+    // on the same physical input. Keep existing Standard stamps valid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shifted: Approvals,
     pub paused: bool,
 }
 
-fn stamp(p: &Product, id: &str, program: &Program) -> Result<[u8; 32]> {
+fn stamp(p: &Product, id: &str, shift: bool, program: &Program) -> Result<[u8; 32]> {
     let bytes = serde_json::to_vec(&(
-        "local-input-v1",
+        if shift {
+            "local-input-shift-v1"
+        } else {
+            "local-input-v1"
+        },
         std::env::consts::OS,
         p.pid,
         p.model,
@@ -25,27 +35,46 @@ fn stamp(p: &Product, id: &str, program: &Program) -> Result<[u8; 32]> {
 
 impl Automatic {
     pub fn empty(&self) -> bool {
-        self.buttons.is_empty()
+        self.buttons.is_empty() && self.shifted.is_empty()
+    }
+    fn layer(&self, shift: bool) -> &Approvals {
+        if shift { &self.shifted } else { &self.buttons }
+    }
+    fn layer_mut(&mut self, shift: bool) -> &mut Approvals {
+        if shift {
+            &mut self.shifted
+        } else {
+            &mut self.buttons
+        }
     }
     pub fn follow(&mut self, old: &str, new: Option<&str>) {
-        let previous = self.buttons.remove(old);
-        if let Some(name) = new {
-            self.buttons.remove(name);
-            if let Some(saved) = previous {
-                self.buttons.insert(name.into(), saved);
+        for map in [&mut self.buttons, &mut self.shifted] {
+            let previous = map.remove(old);
+            if let Some(name) = new {
+                map.remove(name);
+                if let Some(saved) = previous {
+                    map.insert(name.into(), saved);
+                }
             }
         }
     }
     pub fn forget(&mut self, name: &str, ids: &[&str]) {
-        if let Some(saved) = self.buttons.get_mut(name) {
+        for shift in [false, true] {
+            self.forget_layer(name, ids, shift);
+        }
+    }
+    pub fn forget_layer(&mut self, name: &str, ids: &[&str], shift: bool) {
+        let map = self.layer_mut(shift);
+        if let Some(saved) = map.get_mut(name) {
             for &id in ids {
                 saved.remove(id);
             }
             if saved.is_empty() {
-                self.buttons.remove(name);
+                map.remove(name);
             }
         }
     }
+    // A dormant secondary layer alone must not start the input listener.
     pub fn requested(&self, set: &Profiles) -> bool {
         if self.buttons.contains_key(&set.selected) {
             return true;
@@ -57,25 +86,59 @@ impl Automatic {
             .keys()
             .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == active.bank))
     }
-    pub(super) fn contains(&self, name: &str, id: &str) -> bool {
-        self.buttons.get(name).is_some_and(|b| b.contains_key(id))
+    pub fn awaits_modifier(&self, p: &Product, lib: &Library, eight: bool) -> bool {
+        keymaps::supported(p.model)
+            && lib.products.get(&p.model).is_some_and(|set| {
+                let active = |shift| {
+                    rules_for_layer(p, set, &set.selected, &lib.macros, eight, Some(self), shift).0
+                };
+                self.shifted.contains_key(&set.selected)
+                    && !active(true).is_empty()
+                    && !active(false).iter().any(|r| r.program == Program::Modifier)
+            })
     }
-    pub(super) fn matches(&self, p: &Product, name: &str, id: &str, program: &Program) -> bool {
-        self.buttons
+    pub(super) fn contains(&self, name: &str, id: &str, shift: bool) -> bool {
+        self.layer(shift)
+            .get(name)
+            .is_some_and(|b| b.contains_key(id))
+    }
+    pub(super) fn matches(
+        &self,
+        p: &Product,
+        name: &str,
+        id: &str,
+        shift: bool,
+        program: &Program,
+    ) -> bool {
+        self.layer(shift)
             .get(name)
             .and_then(|b| b.get(id))
-            .is_some_and(|expected| stamp(p, id, program).is_ok_and(|actual| actual == *expected))
+            .is_some_and(|expected| {
+                stamp(p, id, shift, program).is_ok_and(|actual| actual == *expected)
+            })
     }
     /// Called after the local save has succeeded. An empty or cleared source
     /// must lose its approval even if a future import uses the same ID.
     pub fn record(&mut self, p: &Product, lib: &Library, eight: bool, ids: &[&str]) -> Result<()> {
+        self.record_layer(p, lib, eight, ids, false)
+    }
+    pub fn record_layer(
+        &mut self,
+        p: &Product,
+        lib: &Library,
+        eight: bool,
+        ids: &[&str],
+        shift: bool,
+    ) -> Result<()> {
         let set = lib
             .products
             .get(&p.model)
             .context("Choose a local profile first.")?;
         let name = &set.selected;
-        let (raw, _) = rules_for(p, set, name, &lib.macros, eight, None);
-        let saved = self.buttons.entry(name.clone()).or_default();
+        let (raw, _) = rules_for_layer(p, set, name, &lib.macros, eight, None, shift);
+        let mut approved = false;
+        let map = self.layer_mut(shift);
+        let saved = map.entry(name.clone()).or_default();
         for &id in ids {
             saved.remove(id);
             if let Some(input) = p
@@ -86,11 +149,14 @@ impl Automatic {
                 && let Some((_, source)) = trigger(p, input, eight)
                 && let Some(rule) = raw.iter().find(|r| r.trigger == source)
             {
-                saved.insert(id.to_owned(), stamp(p, id, &rule.program)?);
-                self.paused = false;
+                saved.insert(id.to_owned(), stamp(p, id, shift, &rule.program)?);
+                approved = true;
             }
         }
-        self.buttons.retain(|_, rows| !rows.is_empty());
+        map.retain(|_, rows| !rows.is_empty());
+        if approved {
+            self.paused = false;
+        }
         Ok(())
     }
 }

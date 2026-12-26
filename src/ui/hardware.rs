@@ -247,7 +247,49 @@ impl Browser {
                 && !r.model.direct_connection(&self.connected)
         })
     }
+    // A catalog radio reuses its original dongle's PID. Only the worker's
+    // resolved routes can say which receiver is actually carrying it.
+    fn radio_receiver(&self, pid: u16) -> Option<&'static crate::catalog::Product> {
+        PRODUCTS.get(self.radios.get(&pid)?)
+    }
+    pub(super) fn connection_info(&self, p: &crate::catalog::Product) -> String {
+        let Some(receiver) = self.radio_receiver(p.pid) else {
+            return notice(p.connection_id());
+        };
+        trf!(
+            "{0}  ·  via {1}",
+            trf!("Radio {0}", format_args!("{:04X}", p.pid)),
+            format_args!("{} ({})", receiver.name, notice(receiver.connection_id()))
+        )
+    }
+    pub(super) fn connection_choice(&self, p: &crate::catalog::Product, main: &str) -> String {
+        if let Some(receiver) = self.radio_receiver(p.pid) {
+            return trf!(
+                "{0}  ·  via {1}",
+                format_args!("{:04X}", p.pid),
+                receiver.name
+            );
+        }
+        if let Some(route) = self.dock_route(p.pid) {
+            return format!("{} {:04X}", tr("Via dock"), route.pid);
+        }
+        let tag = if p.bluetooth {
+            "Bluetooth"
+        } else if p.variant == "Main" {
+            tr(main)
+        } else {
+            tr(p.variant)
+        };
+        format!("{tag} {:04X}", p.pid)
+    }
     fn connection_label(&self, p: &crate::catalog::Product) -> std::borrow::Cow<'static, str> {
+        if let Some(receiver) = self.radio_receiver(p.pid) {
+            return trf!(
+                "via {0}",
+                format_args!("{} ({:04X})", receiver.name, receiver.pid)
+            )
+            .into();
+        }
         if p.variant == "Monitor" || p.controller_test_only() {
             return p.connection_id().into();
         }
@@ -1069,7 +1111,7 @@ impl App {
                     format_args!("{:04X}", r.pid)
                 )
             } else {
-                let id = notice(p.connection_id());
+                let id = self.hardware.connection_info(p);
                 format!(
                     "{}   ·   {id}   ·   {}",
                     tr(p.family),
@@ -1091,23 +1133,10 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             for alt in PRODUCTS.values().filter(|q| q.model == p.model) {
-                let tag = if self.hardware.via_dock(alt.pid) {
-                    tr("Via dock")
-                } else if alt.bluetooth {
-                    "Bluetooth"
-                } else if alt.variant == "Main" {
-                    tr("Primary")
-                } else {
-                    alt.variant
-                };
                 if ui
                     .selectable_label(
                         alt.pid == pid,
-                        format!(
-                            "{} {:04X}",
-                            tr(tag),
-                            self.hardware.dock_route(alt.pid).map_or(alt.pid, |r| r.pid)
-                        ),
+                        self.hardware.connection_choice(alt, "Primary"),
                     )
                     .clicked()
                 {
@@ -1115,6 +1144,7 @@ impl App {
                 }
             }
         });
+        wireless::compatible_receivers(ui, p.model);
         if p.variant == "Shared" {
             caption(
                 ui,

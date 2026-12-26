@@ -8,6 +8,7 @@ pub(super) struct Rack {
     pub(super) closed: BTreeSet<String>,
     pub(super) rename: Option<(String, String)>,
     pub(super) width: f32,
+    pub(super) open_ambient: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Entry {
@@ -480,24 +481,49 @@ impl Editor {
         ui.add_enabled_ui(self.draft.layers.len() < 32, |ui| {
             let col = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).floor() - 1.;
             ui.horizontal_wrapped(|ui| {
-                for kind in choices() {
+                // Ambient is a live layer, never a serialized instruction to
+                // capture a display. Its editor lives below the timeline.
+                for kind in choices().map(Some).chain([None]) {
                     let (r, response) = ui.allocate_exact_size(vec2(col, 31.), Sense::click());
                     if response.hovered() {
                         ui.painter().rect_filled(r, 2, Color32::from_gray(46));
                     }
-                    badge(ui, r.left_center() + vec2(10., 0.), kind);
+                    let center = r.left_center() + vec2(10., 0.);
+                    let label = if let Some(kind) = kind {
+                        badge(ui, center, kind);
+                        tr(kind.label())
+                    } else {
+                        let stroke = Stroke::new(1.4, GREEN);
+                        ui.painter().rect_stroke(
+                            Rect::from_center_size(center - vec2(0., 2.), vec2(14., 10.)),
+                            1,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
+                        ui.painter()
+                            .line_segment([center + vec2(-4., 6.), center + vec2(4., 6.)], stroke);
+                        tr("Ambient")
+                    };
                     fit_label(
                         ui,
                         Rect::from_min_max(r.min + vec2(22., 0.), r.max),
                         Align::LEFT,
-                        tr(kind.label()),
+                        label,
                         13.,
                         INK,
                     );
                     if response
-                        .on_hover_text(trf!("Add {0}", tr(kind.label())))
+                        .on_hover_text(if kind.is_none() {
+                            tr("Blend Ambient over this timeline").to_owned()
+                        } else {
+                            trf!("Add {0}", label)
+                        })
                         .clicked()
                     {
+                        let Some(kind) = kind else {
+                            self.rack.open_ambient = true;
+                            continue;
+                        };
                         let mut l = Layer::new(kind, self.draft.length);
                         let current = &self.draft.layers[self.selected];
                         l.target = current.target;

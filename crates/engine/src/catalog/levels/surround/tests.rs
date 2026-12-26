@@ -96,6 +96,54 @@ fn alignment_controls_the_correct_side_and_test_has_no_live_input() {
     }
 }
 #[test]
+fn clarity_changes_reach_both_the_meter_and_output_in_one_mic_preview() {
+    let mix = |clarity| Mix {
+        rear: 40,
+        mic: Some(voice::Plan {
+            clarity,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let session = Session {
+        route: Route {
+            pid: 0x568,
+            rear: Some(outputs::key("headset")),
+            source: Some(outputs::key("mic")),
+            ..Default::default()
+        },
+        mode: Mode::Mic,
+        profile: "Default".into(),
+        shared: Shared::new(mix(0)),
+        handle: None,
+    };
+    let tap = Tap::new(48_000);
+    let sine = |i: usize| (std::f32::consts::TAU * 2500. * i as f32 / 48_000.).sin() * 0.2;
+    tap.feed(2400, 1, sine);
+    let mut sink = Sink::new(
+        session.shared.clone(),
+        Mode::Mic,
+        48_000,
+        true,
+        Some(tap.clone()),
+    );
+    session.shared.opened.store(true, Ordering::Release);
+    for (clarity, expected) in [(0, 0.20), (100, 0.40), (0, 0.20), (50, 0.28), (100, 0.40)] {
+        session.update(mix(clarity));
+        tap.feed(4800, 1, sine);
+        // Let the filter settle and reset the peak from the previous level.
+        block(&mut sink, 2400);
+        session.peak();
+        let peak = block(&mut sink, 2400)
+            .into_iter()
+            .map(f32::abs)
+            .fold(0., f32::max);
+        assert!((peak - 0.4 * expected).abs() < 0.005, "{clarity}: {peak}");
+        assert!((f32::from(session.peak()) - 100. * expected).abs() <= 1.);
+    }
+}
+
+#[test]
 fn mirror_and_mute_change_during_playback() {
     let shared = Shared::new(Mix::default());
     let tap = Tap::new(48000);

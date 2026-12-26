@@ -120,12 +120,7 @@ impl App {
         let mut next = self.library.clone();
         let profiles = next.products.entry(PID).or_default();
         let mut book = self.stand_book().clone();
-        book.0.retain(|k, _| {
-            profiles
-                .preferences
-                .values()
-                .any(|p| matches!(p.get(BINDING),Some(Preference::Choice(id))if k==id))
-        });
+        book.prune(profiles);
         let prefs = profiles.preferences.entry(profile.to_owned()).or_default();
         if rules.0.is_empty() {
             prefs.remove(BINDING);
@@ -280,36 +275,144 @@ impl App {
         links
     }
     pub(super) fn rename_stand_macro(&mut self, old: &str, new: &str) {
+        self.edit_stand_actions(|event| {
+            if let Some(Action::Macro(name, _)) = event
+                && name == old
+            {
+                new.clone_into(name);
+            }
+        });
+    }
+
+    pub(in crate::ui) fn retarget_stand_scene(&mut self, old: &str, new: Option<&str>) {
+        if self.stand_book().uses_scene(old) {
+            self.edit_stand_actions(|event| retarget(event, old, new));
+        }
+    }
+
+    fn edit_stand_actions(&mut self, edit: impl Fn(&mut Option<Action>)) {
         let mut next = self.library.clone();
         let Some(profiles) = next.products.get_mut(&PID) else {
             return;
         };
         let mut book = self.stand_book().clone();
-        let mut changed = false;
-        for prefs in profiles.preferences.values_mut() {
-            if let Some(Preference::Choice(id)) = prefs.get_mut(BINDING)
-                && let Some(mut rules) = book.0.get(id).cloned()
-            {
-                for item in &mut rules.0 {
-                    for action in item.events.iter_mut().flatten() {
-                        if let Action::Macro(n, _) = action
-                            && n == old
-                        {
-                            new.clone_into(n);
-                        }
-                    }
-                }
-                if let Some(updated) = hash(&rules)
-                    && *id != updated
-                {
-                    book.0.insert(updated.clone(), rules);
-                    *id = updated;
-                    changed = true;
-                }
+        if !book.rewrite(profiles, edit) {
+            return;
+        }
+        // Put both hashes on disk before changing profile references. If
+        // either save fails, all existing profile IDs still resolve.
+        if self.save_stand_book(book.clone()) && self.update_library(next) {
+            self.shortcuts.stand.stop();
+            self.shortcuts.stand.editor = None;
+            if let Some(profiles) = self.library.products.get(&PID) {
+                book.prune(profiles);
+                self.save_stand_book(book);
             }
         }
-        if changed && self.save_stand_book(book) {
-            self.update_library(next);
-        }
     }
+}
+
+fn retarget(event: &mut Option<Action>, old: &str, new: Option<&str>) {
+    if matches!(event, Some(Action::Scene(name)) if name == old) {
+        *event = new.map(|name| Action::Scene(name.to_owned()));
+    }
+}
+
+impl Book {
+    pub(in crate::ui) fn uses_scene(&self, name: &str) -> bool {
+        self.0
+            .values()
+            .flat_map(|r| &r.0)
+            .flat_map(|item| item.events.iter().flatten())
+            .any(|action| matches!(action, Action::Scene(n) if n == name))
+    }
+
+    fn prune(&mut self, profiles: &crate::product::Profiles) {
+        self.0.retain(|k, _| {
+            profiles
+                .preferences
+                .values()
+                .any(|p| matches!(p.get(BINDING),Some(Preference::Choice(id))if k==id))
+        });
+    }
+
+    fn rewrite(
+        &mut self,
+        profiles: &mut crate::product::Profiles,
+        edit: impl Fn(&mut Option<Action>),
+    ) -> bool {
+        let mut changed = false;
+        for prefs in profiles.preferences.values_mut() {
+            let Some(Preference::Choice(id)) = prefs.get_mut(BINDING) else {
+                continue;
+            };
+            let Some(mut rules) = self.0.get(id).cloned() else {
+                continue;
+            };
+            for item in &mut rules.0 {
+                for event in &mut item.events {
+                    edit(event);
+                }
+            }
+            rules
+                .0
+                .retain(|item| item.events.iter().any(Option::is_some));
+            if self.0.get(id) == Some(&rules) {
+                continue;
+            }
+            if rules.0.is_empty() {
+                prefs.remove(BINDING);
+                changed = true;
+            } else if let Some(updated) = hash(&rules)
+                && *id != updated
+            {
+                self.0.insert(updated.clone(), rules);
+                *id = updated;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[test]
+fn scene_edits_rekey_both_stand_events_without_losing_other_actions() {
+    use config::Item;
+    let mut book = Book::default();
+    let mut set = crate::product::Profiles::default();
+    let mut scene = Item::empty(Kind::Chroma);
+    scene.events = [
+        Some(Action::Scene("Night".into())),
+        Some(Action::Scene("Night".into())),
+    ];
+    let mut other = Item::empty(Kind::Macro);
+    other.events[1] = Some(Action::Macro("Night".into(), [2; 32]));
+    let mut add = |profile: &str, rules: Rules| {
+        let id = hash(&rules).unwrap();
+        set.preferences
+            .entry(profile.into())
+            .or_default()
+            .insert(BINDING.into(), Preference::Choice(id.clone()));
+        book.0.insert(id, rules);
+    };
+    add("Default", Rules(vec![scene.clone()]));
+    add("Desk", Rules(vec![scene.clone()]));
+    add("Home", Rules(vec![scene, other.clone()]));
+    assert!(book.valid());
+    let originals = book.clone();
+    assert!(book.rewrite(&mut set, |e| retarget(e, "Night", Some("Blue"))));
+    assert!(book.valid() && originals.0.keys().all(|id| book.0.contains_key(id)));
+    book.prune(&set);
+    assert!(!book.uses_scene("Night") && book.uses_scene("Blue") && book.valid());
+    assert_eq!(book.0.len(), 2);
+    assert!(book.rewrite(&mut set, |e| retarget(e, "Blue", None)));
+    book.prune(&set);
+    assert!(book.valid() && !book.uses_scene("Blue"));
+    assert_eq!(book.0.len(), 1);
+    assert!(!set.preferences["Default"].contains_key(BINDING));
+    assert!(!set.preferences["Desk"].contains_key(BINDING));
+    let Preference::Choice(id) = &set.preferences["Home"][BINDING] else {
+        panic!()
+    };
+    assert_eq!(book.0[id], Rules(vec![other]));
 }

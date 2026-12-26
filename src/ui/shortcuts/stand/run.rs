@@ -32,6 +32,7 @@ fn quick(l: Light) -> Program {
     if l.effect == 2 {
         layer.stops = [(0, l.rgb), (1000, l.rgb)].into();
         layer.quick = Some(crate::studio::quick::Live {
+            rate: Default::default(),
             random: l.random,
             screen: None,
         });
@@ -41,6 +42,8 @@ fn quick(l: Light) -> Program {
         length,
         layers: vec![layer],
         positions: Default::default(),
+        extents: Default::default(),
+        ambient: None,
     })
 }
 

@@ -15,6 +15,10 @@ pub(super) struct Bank {
     pub commands: Vec<Program>,
 }
 impl Bank {
+    pub(super) fn is_modifier(&self, current: u8) -> Result<bool> {
+        let command = self.select(if current == 0 { self.start } else { current })?;
+        Ok(matches!(command, Program::Modifier))
+    }
     fn select(&self, id: u8) -> Result<&Program> {
         self.order
             .iter()
@@ -23,6 +27,29 @@ impl Bank {
             .context("Unknown local keymap.")
     }
 }
+// A replacement test only isolates the checked controls. A modifier
+// from another map cannot activate this map's secondary assignments.
+pub(super) fn missing_modifier(rules: &[Rule], checked: u32) -> bool {
+    let (mut needed, mut selected) = (0u8, 0u8);
+    for (i, rule) in rules.iter().take(32).enumerate() {
+        if checked & (1 << i) == 0 {
+            continue;
+        }
+        let maps = match &rule.program {
+            Program::Bank(bank) => bank.commands.as_slice(),
+            command => std::slice::from_ref(command),
+        };
+        for (j, command) in maps.iter().enumerate() {
+            match command {
+                Program::Layers(_) => needed |= 1 << j,
+                Program::Modifier => selected |= 1 << j,
+                _ => (),
+            }
+        }
+    }
+    needed & !selected != 0
+}
+
 fn standard(trigger: Trigger) -> Option<Program> {
     Some(match trigger {
         Trigger::Keypad(keypad::CLICK) => Program::Direct(Key::Mouse(3)),
@@ -32,6 +59,32 @@ fn standard(trigger: Trigger) -> Option<Program> {
         Trigger::Stick(name) => Program::Chord(vec![stick::navigation(name)?]),
         _ => return None,
     })
+}
+
+/// An alternate binding on an otherwise untouched key needs its factory
+/// action for ordinary presses. Never replace a modifier with its own layer.
+pub(super) fn add_shift(rules: &mut Vec<Rule>, alt: Rule) {
+    let row = if let Some(row) = rules.iter_mut().find(|r| r.trigger == alt.trigger) {
+        if row.program == Program::Modifier {
+            return;
+        }
+        row
+    } else {
+        let Some(program) = standard(alt.trigger) else {
+            return;
+        };
+        rules.push(Rule {
+            input: alt.input,
+            caption: Caption::Default(None),
+            trigger: alt.trigger,
+            program,
+        });
+        rules.last_mut().expect("appended default")
+    };
+    let base = std::mem::replace(&mut row.program, Program::Disabled);
+    let caption = std::mem::replace(&mut row.caption, Caption::Default(None));
+    row.program = Program::Layers(Box::new([base, alt.program]));
+    row.caption = Caption::Layers(Box::new([caption, alt.caption]));
 }
 
 pub(super) fn build(
@@ -58,7 +111,7 @@ pub(super) fn build(
         let (rows, issues) = rules_for(p, set, name, macros, eight, auto);
         ensure!(issues.is_empty(), "Keymap {id} · {}", issues.join("\n"));
         for r in &rows {
-            if let Program::Navigate(a) = r.program {
+            if let Program::Navigate(a) = r.program.standard() {
                 a.target(*id, &order)
                     .with_context(|| format!("Keymap {id} · {} → {}", r.input, a.label()))?;
             }
@@ -114,45 +167,90 @@ pub(super) fn build(
 pub(super) struct Navigation {
     permanent: u8,
     held: Vec<(usize, u8)>,
-    pins: [u8; 32],
+    modifiers: u32,
+    pub layered: u32,
+    pins: [Option<(u8, bool)>; 32],
 }
 impl Navigation {
     pub fn current(&self) -> u8 {
         self.held.last().map_or(self.permanent, |&(_, id)| id)
     }
+    pub fn shifted(&self) -> bool {
+        self.modifiers != 0
+    }
+
+    // Pin both selections on the press. Releasing a modifier or a held map
+    // must never change a running macro or release the wrong output key.
     pub fn key<'a>(
         &mut self,
         source: usize,
-        bank: &'a Bank,
+        program: &'a Program,
         down: bool,
     ) -> Result<(&'a Program, bool)> {
         ensure!(source < self.pins.len(), "Invalid keypad input.");
-        if self.permanent == 0 {
+        if let Program::Bank(bank) = program
+            && self.permanent == 0
+        {
             self.permanent = bank.start;
         }
-        let changed = down && self.pins[source] != 0 && self.pins[source] != self.current();
+        let mut changed = false;
         if down {
-            self.pins[source] = self.current();
+            let map = self.current();
+            let target = match program {
+                Program::Bank(bank) => bank.select(map)?,
+                _ => program,
+            };
+            let layered = matches!(target, Program::Layers(_));
+            self.layered = (self.layered & !(1 << source)) | (u32::from(layered) << source);
+            let pin = (map, layered && self.shifted());
+            changed = self.pins[source].replace(pin).is_some_and(|old| old != pin);
         }
-        let id = self.pins[source];
-        let command = bank.select(id)?;
-        if let Program::Navigate(action) = command {
-            if down {
-                let id = action.target(self.current(), &bank.order)?;
-                if matches!(action, Action::Hold(_)) {
-                    self.held.push((source, id));
+        let command = self.pinned(source, program)?;
+        match command {
+            Program::Modifier => {
+                if down {
+                    self.modifiers |= 1 << source;
                 } else {
-                    self.held.clear();
-                    self.permanent = id;
+                    self.modifiers &= !(1 << source);
                 }
-            } else {
-                self.held.retain(|&(i, _)| i != source);
             }
+            Program::Navigate(action) => {
+                let Program::Bank(bank) = program else {
+                    anyhow::bail!("Choose a local keymap bank first.")
+                };
+                if down {
+                    let id = action.target(self.current(), &bank.order)?;
+                    if matches!(action, Action::Hold(_)) {
+                        self.held.push((source, id));
+                    } else {
+                        self.held.clear();
+                        self.permanent = id;
+                    }
+                } else {
+                    self.held.retain(|&(i, _)| i != source);
+                }
+            }
+            _ => {}
         }
         Ok((command, changed))
     }
-    pub fn pinned<'a>(&self, i: usize, bank: &'a Bank) -> Result<&'a Program> {
-        let id = *self.pins.get(i).context("Invalid keypad input.")?;
-        bank.select(if id == 0 { bank.start } else { id })
+
+    pub fn pinned<'a>(&self, i: usize, program: &'a Program) -> Result<&'a Program> {
+        if !matches!(
+            program,
+            Program::Bank(_) | Program::Layers(_) | Program::Modifier
+        ) {
+            return Ok(program);
+        }
+        let (id, shift) = self
+            .pins
+            .get(i)
+            .context("Invalid keypad input.")?
+            .unwrap_or_default();
+        let command = match program {
+            Program::Bank(bank) => bank.select(if id == 0 { bank.start } else { id })?,
+            _ => program,
+        };
+        Ok(command.layer(shift))
     }
 }

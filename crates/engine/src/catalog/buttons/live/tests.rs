@@ -13,13 +13,34 @@ struct State {
     plate: u8,
     lose_ack: bool,
     macro_key: u8,
+    driver: u8,
+    fixed_siblings: Option<[[u8; 7]; 2]>,
+    during_witness: Option<fn(&mut State)>,
+    reject_before_send: bool,
+    receiver: Option<(u16, bool)>,
 }
 struct Mouse(Rc<RefCell<State>>, [u8; 90]);
 impl Transport for Mouse {
+    fn paired_receiver(&self) -> Option<(u16, bool)> {
+        self.0.borrow().receiver
+    }
+    fn send_observed(&mut self, b: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        if b[7] < 128 {
+            let mut state = self.0.borrow_mut();
+            if std::mem::take(&mut state.reject_before_send) {
+                // A receiver can refuse the SET before forwarding to its child.
+                // An outside edit to the same value is not ours to undo.
+                state.values[0] = FOUR;
+                bail!("Receiver changed");
+            }
+            written.set(true);
+        }
+        self.send(b)
+    }
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         let mut state = self.0.borrow_mut();
         let data = match (b[6], b[7]) {
-            (0, 0x84) => vec![0, 0],
+            (0, 0x84) => vec![state.driver, 0],
             (0, 0xb9) => vec![state.plate],
             (5, 0x84) => vec![state.slot],
             (5, 0x88) => {
@@ -56,11 +77,22 @@ impl Transport for Mouse {
                     }
                     vec![]
                 } else {
+                    if b[9] == state.switches[1].0
+                        && let Some(change) = state.during_witness.take()
+                    {
+                        change(&mut state);
+                    }
+                    let mut address = b[8..11].to_vec();
+                    if state.fixed_siblings.is_some() {
+                        address[2] = 0;
+                    }
                     let action = i.map(|i| state.values[i]).unwrap_or_else(|| {
                         assert!(b[1] < 31 && state.switches.contains(&(b[9], b[10] ^ 1)));
-                        [0; 7]
+                        state.fixed_siblings.map_or([0; 7], |actions| {
+                            actions[usize::from(b[9] == state.switches[1].0)]
+                        })
                     });
-                    [b[8..11].to_vec(), action.to_vec()].concat()
+                    [address, action.to_vec()].concat()
                 }
             }
             _ => panic!("unexpected request"),
@@ -89,6 +121,11 @@ fn mouse() -> (Link, Rc<RefCell<State>>) {
         plate: 4,
         lose_ack: false,
         macro_key: 4,
+        driver: 0,
+        fixed_siblings: None,
+        during_witness: None,
+        reject_before_send: false,
+        receiver: None,
     }));
     (
         Link {
@@ -448,6 +485,194 @@ fn wrong_slot_plate_or_unknown_assignment_abort_before_writing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn v2_failed_layer_proof_cannot_claim_an_external_change_for_rollback() -> Result<()> {
+    let (link, device) = mouse();
+    {
+        let mut state = device.borrow_mut();
+        state.fixed_siblings = Some([FOUR, TWO]);
+        state.during_witness = Some(|s| s.values[0] = FOUR);
+    }
+    let mut profile = request()?;
+    profile.plan.keys.retain(|k| k.id == 81);
+    assert!(profile.apply_on(link, &mut BTreeMap::new()).is_err());
+    let state = device.borrow();
+    assert!(state.during_witness.is_none());
+    assert_eq!(state.values[0], FOUR);
+    assert!(state.writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn v2_slow_layer_proof_rechecks_slot_plate_and_mode_before_applying_or_undoing() -> Result<()> {
+    let cases: [fn(&mut State); 4] = [
+        |s| s.plate = 3,
+        |s| s.driver = 3,
+        |s| s.slot = 1,
+        |s| s.identity += 1,
+    ];
+    for change in cases {
+        for undo in [false, true] {
+            let (link, device) = mouse();
+            {
+                let mut state = device.borrow_mut();
+                state.slot = 2;
+                state.fixed_siblings = Some([FOUR, TWO]);
+                state.during_witness = Some(change);
+            }
+            let mut active = Active::overlay(link, Some(2), Some(6), None)?;
+            if undo {
+                active.changed.push(Change {
+                    target: Target {
+                        pid: 0xa7,
+                        id: 81,
+                        shift: false,
+                    },
+                    old: FOUR,
+                    new: TWO,
+                    sibling: Some(FOUR),
+                    original_macro: None,
+                });
+                assert!(active.restore().is_err());
+            } else {
+                let mut keys = request()?.plan.keys;
+                keys.retain(|k| k.id == 81);
+                assert!(active.write(keys, &[]).is_err());
+                assert!(active.changed.is_empty());
+            }
+            let state = device.borrow();
+            assert!(state.during_witness.is_none());
+            assert!(state.writes.is_empty());
+            assert_eq!(state.values[0], TWO);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_expired_game_lease_cannot_authorize_a_write_after_the_layer_check() -> Result<()> {
+    let (link, device) = mouse();
+    device.borrow_mut().fixed_siblings = Some([FOUR, TWO]);
+    device.borrow_mut().during_witness = Some(|_| {});
+    // Expired leases reject without asking the OS which window is focused.
+    let game = crate::foreground::Target {
+        app: "mock".into(),
+        window: 0,
+    };
+    let mut active = Active::overlay(link, Some(1), Some(6), Some((game, std::sync::Weak::new())))?;
+    let mut keys = request()?.plan.keys;
+    keys.retain(|k| k.id == 81);
+    active.write(keys, &[])?;
+    let state = device.borrow();
+    assert!(state.during_witness.is_none());
+    assert!(state.writes.is_empty() && active.changed.is_empty());
+    Ok(())
+}
+
+#[test]
+fn v2_editor_rechecks_the_actual_receiver_after_a_layer_proof() -> Result<()> {
+    use crate::catalog::{Session, Value, buttons};
+    let (mut link, device) = mouse();
+    link.pid = 0xa8;
+    {
+        let mut state = device.borrow_mut();
+        state.fixed_siblings = Some([FOUR, TWO]);
+        state.receiver = Some((0xa4, false));
+        state.during_witness = Some(|s| s.receiver = Some((0xf1, false)));
+    }
+    let dpi = buttons::mouse_dpi(&PRODUCTS[&link.pid]).unwrap();
+    let mut session = Session(
+        Some((link, vec![(dpi, Value::Dpi(800, 800))])),
+        None,
+        Some(1),
+        None,
+    );
+    let target = Target {
+        pid: 0xa8,
+        id: 81,
+        shift: false,
+    };
+    let edit = buttons::Edit {
+        old: TWO,
+        binding: Binding::from_report(&FOUR).unwrap(),
+        profile: "Game".into(),
+        overlay: None,
+        sequence: None,
+        upload: None,
+    };
+    let error = session.button(target, Some(edit)).unwrap_err();
+    assert_eq!(error.to_string(), "Device route changed");
+    assert!(device.borrow().during_witness.is_none());
+    assert!(device.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn v2_held_handle_can_restore_outside_its_scope_but_not_for_a_different_arrival() -> Result<()> {
+    use crate::catalog::units::{Scope, Unit};
+    for (pid, receiver, changed) in [
+        (0xa7, None, false),
+        (0xa7, None, true),
+        (0xa8, Some(0xf1), false),
+        (0xa8, Some(0xf1), true),
+    ] {
+        let (mut link, device) = mouse();
+        link.pid = pid;
+        device.borrow_mut().receiver = receiver.map(|rx| (rx, false));
+        let physical = receiver.unwrap_or(pid);
+        let active = Scope::Device(Unit::new(physical, b"port", 1)).run(|| {
+            let mut active = Active::overlay(link, Some(1), Some(6), None)?;
+            let mut keys = request()?.plan.keys;
+            keys.retain(|k| k.id == 81);
+            active.write(keys, &[])?;
+            Ok::<_, anyhow::Error>(active)
+        })?;
+        assert_eq!(device.borrow().writes, [81]);
+        if changed {
+            let replacement = Scope::Device(Unit::new(physical, b"port", 2));
+            assert!(replacement.run(|| active.restore()).is_err());
+            assert_eq!(device.borrow().writes, [81]);
+        } else {
+            // A keyboard joining the same dock does not change the mouse.
+            device.borrow_mut().receiver = receiver.map(|rx| (rx, true));
+            active.restore()?;
+            assert_eq!(device.borrow().writes, [81, 81]);
+            assert_eq!(device.borrow().values[0], TWO);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_ambiguous_set_after_layer_proof_restores_only_the_sent_button() -> Result<()> {
+    let (link, device) = mouse();
+    device.borrow_mut().fixed_siblings = Some([FOUR, FOUR]);
+    device.borrow_mut().lose_ack = true;
+    let mut profile = request()?;
+    profile.plan.keys.retain(|k| k.id == 82);
+    let result = profile.apply_on(link, &mut BTreeMap::new());
+    assert!(result.is_err());
+    let state = device.borrow();
+    assert!(!state.lose_ack);
+    assert_eq!(state.writes, [82, 82]);
+    assert_eq!(state.values, [TWO, [0; 7]]);
+    Ok(())
+}
+
+#[test]
+fn refused_dispatch_does_not_restore_a_button_the_mouse_never_received() -> Result<()> {
+    let (link, device) = mouse();
+    device.borrow_mut().reject_before_send = true;
+    let mut profile = request()?;
+    profile.plan.keys.retain(|k| k.id == 81);
+    assert!(profile.apply_on(link, &mut BTreeMap::new()).is_err());
+    let state = device.borrow();
+    assert!(!state.reject_before_send);
+    assert_eq!(state.values[0], FOUR);
+    assert!(state.writes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn lost_ack_restores_the_observed_changes_in_reverse_order() -> Result<()> {
     let (link, device) = mouse();
     device.borrow_mut().lose_ack = true;
@@ -473,6 +698,7 @@ fn changed_sibling_prevents_a_second_write_when_undoing_a_paired_edit() -> Resul
     change.sibling = target.read_layers(&mut link)?.other;
     state.borrow_mut().values = [FOUR, TWO];
     let active = Active {
+        route: LiveRoute::capture(&link),
         link,
         slot: Some(1),
         key: None,
@@ -490,6 +716,7 @@ fn changed_sibling_prevents_a_second_write_when_undoing_a_paired_edit() -> Resul
 fn restore_leaves_an_external_edit_intact() -> Result<()> {
     let (link, device) = mouse();
     let mut active = Active {
+        route: LiveRoute::capture(&link),
         link,
         slot: Some(1),
         key: None,

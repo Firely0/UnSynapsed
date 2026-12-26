@@ -1,13 +1,17 @@
 //! Volatile, opt-in screen color sampling. Only explicit live actions can
 //! construct a request. No screen images are saved, sent or returned to the UI.
+mod monitors;
 mod plan;
+#[cfg(any(test, feature = "test-support"))]
+use crate::studio::ambient::TILES;
 use crate::studio::{
     Layer, Program, Rgb, Timeline,
-    ambient::{Grid, HEIGHT, TILES, WIDTH},
+    ambient::{Grid, Projection, Rate, native},
     quick::Area,
 };
 use anyhow::{Result, ensure};
-pub use plan::plan;
+pub use monitors::{Monitor, monitors};
+pub use plan::{Options, configured_plan, plan};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -26,6 +30,26 @@ use mac::color as sample;
 #[cfg(windows)]
 use windows::color as sample;
 
+/// Reject a missing local desktop before taking lighting ownership. The
+/// worker still checks the actual source and grant after an explicit Start.
+pub fn available() -> bool {
+    if crate::TEST_SUPPORT {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::foreground::LINUX_SESSION.wayland {
+            crate::screencast::available()
+        } else {
+            std::env::var("DISPLAY").is_ok_and(|s| linux::local_display(&s).is_some())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(any(windows, target_os = "macos"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 enum Capture {
@@ -35,49 +59,183 @@ enum Capture {
     Stopped(Option<&'static str>),
 }
 
+struct GridSample {
+    grid: Arc<Grid>,
+    #[cfg(target_os = "linux")]
+    detail: Option<Arc<crate::studio::ambient::Detail>>,
+    // Fixtures can model a late native read. Portal frames always use
+    // their shared batch clock.
+    started: Option<Instant>,
+}
+
+struct NativeSample {
+    started: Instant,
+    grid: Box<native::Grid>,
+}
+
 /// One lighting tick. Sampling the same area for a group of devices
 /// costs one downsample, independent of the number of LEDs.
-pub(super) struct Batch {
+pub struct Batch {
     now: Instant,
-    grids: BTreeMap<(u64, Area), Arc<Grid>>,
+    grids: BTreeMap<(u64, Area, Option<Monitor>), GridSample>,
+    native: BTreeMap<(u64, Area, Option<Monitor>), NativeSample>,
+    #[cfg(target_os = "linux")]
+    wayland: crate::screencast::StartTicket,
 }
 impl Default for Batch {
     fn default() -> Self {
         Self {
             now: Instant::now(),
             grids: BTreeMap::new(),
+            native: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            wayland: Default::default(),
         }
     }
 }
 impl Batch {
     #[cfg(test)]
-    pub(super) fn synthetic(token: u64, area: Area, grid: Grid) -> Self {
+    pub(crate) fn prior_sample(token: u64, area: Area, grid: Grid) -> Self {
+        // Make the next frame due without sleeping or touching a display.
+        let mut batch = Self::synthetic(token, area, grid);
+        batch.now -= Duration::from_secs(1);
+        batch
+    }
+    #[cfg(feature = "test-support")]
+    pub fn solid(token: u64, area: Area, rgb: Rgb) -> Self {
+        Self::synthetic(token, area, Grid([rgb; TILES]))
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance(&mut self, delay: Duration) {
+        self.now += delay;
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pending(
+        &mut self,
+        area: Area,
+        rate: crate::studio::ambient::Rate,
+    ) -> Result<(Ambient, Option<crate::screencast::Simulated>)> {
+        let (user, worker) =
+            crate::screencast::Simulated::start_in(&mut self.wayland, area, Some(rate))?;
+        Ok((
+            Ambient {
+                capture: Capture::Sharing(user),
+                ..Default::default()
+            },
+            worker,
+        ))
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn synthetic(token: u64, area: Area, grid: Grid) -> Self {
         Self {
-            grids: [((token, area), Arc::new(grid))].into(),
+            grids: [(
+                (token, area, None),
+                GridSample {
+                    grid: Arc::new(grid),
+                    #[cfg(target_os = "linux")]
+                    detail: None,
+                    started: None,
+                },
+            )]
+            .into(),
             ..Default::default()
         }
     }
-    fn grid(&mut self, token: u64, area: Area) -> Result<&Grid> {
-        Ok(match self.grids.entry((token, area)) {
+    fn native_time(&self) -> Instant {
+        if crate::TEST_SUPPORT {
+            self.now
+        } else {
+            Instant::now()
+        }
+    }
+    fn grid(
+        &mut self,
+        token: u64,
+        area: Area,
+        monitor: Option<Monitor>,
+        _projection: &Projection,
+        player: &Ambient,
+    ) -> Result<(Instant, native::Raster<'_>)> {
+        player.verify_login()?;
+        let key = (token, area, monitor);
+        if crate::TEST_SUPPORT
+            && let Some(sample) = self.grids.get(&key)
+        {
+            return Ok((
+                sample.started.unwrap_or(self.now),
+                sample.grid.as_ref().into(),
+            ));
+        }
+        let sample: &NativeSample = match self.native.entry(key) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
                 ensure!(
                     !crate::TEST_SUPPORT,
                     "Could not read the selected screen region."
                 );
-                let mut grid = Grid([[0; 3]; TILES]);
-                sample(area, Some(&mut grid))?;
-                e.insert(Arc::new(grid))
+                let mut grid = Box::new(native::Grid([[0; 3]; native::TILES]));
+                let started = Instant::now();
+                #[cfg(target_os = "linux")]
+                let output = (grid.as_mut(), _projection.scanlines);
+                #[cfg(not(target_os = "linux"))]
+                let output = grid.as_mut();
+                sample(area, Some(output), monitor)?;
+                // A lock or logout can arrive during the native read. Do
+                // not share that grid even with a second player this tick.
+                player.verify_login()?;
+                e.insert(NativeSample { started, grid })
             }
-        })
+        };
+        Ok((sample.started, sample.grid.as_ref().into()))
     }
 }
 
-fn paint(layer: &mut Layer, grid: &Grid) {
+fn paint<'a>(layer: &mut Layer, grid: impl Into<native::Raster<'a>>, elapsed: Option<Duration>) {
     if let Some(projection) = &mut layer.projection {
-        let average = projection.apply(grid);
-        for stop in layer.stops.values_mut() {
-            *stop = average;
+        let average = projection.apply_frame(grid, elapsed);
+        paint_colors(layer, average);
+    }
+}
+
+fn paint_colors(layer: &mut Layer, average: Rgb) {
+    layer.ambient_average = Some(average);
+}
+
+/// A display selection is scoped to this explicit Start. The system default
+/// supports callers with no display picker and always prompts on Wayland.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Display {
+    #[default]
+    Default,
+    Native(Monitor),
+    Wayland {
+        remember: bool,
+        stop_on_idle: bool,
+    },
+}
+
+impl Display {
+    fn native(self) -> Result<Option<Monitor>> {
+        match self {
+            Self::Default => Ok(None),
+            Self::Native(monitor) => Ok(Some(monitor)),
+            Self::Wayland { .. } => {
+                anyhow::bail!("Check the display selection before starting Ambient.")
+            }
+        }
+    }
+}
+
+/// Bind all the screen-driven ports to the one display chosen at Start.
+/// This cannot add capture to a program or change its sampling regions.
+pub fn select_display(program: &mut Program, display: Display) {
+    if let Program::Layers(t) = program {
+        for layer in t
+            .layers
+            .iter_mut()
+            .filter(|l| l.quick.is_some_and(|q| q.screen.is_some()))
+        {
+            layer.display = display;
         }
     }
 }
@@ -90,7 +248,7 @@ fn enabled(t: &Timeline) -> bool {
 
 /// Global brightness applies to the temporary colors. Ambient keeps the
 /// exact hardware brightness of each zone, including ports set to zero.
-pub(super) fn adjust(t: &Timeline, colors: &mut [u8]) {
+pub(crate) fn adjust(t: &Timeline, colors: &mut [u8]) {
     if t.level < 100 && enabled(t) {
         for value in colors {
             *value = super::adaptive::scale(*value, t.level);
@@ -99,32 +257,83 @@ pub(super) fn adjust(t: &Timeline, colors: &mut [u8]) {
 }
 
 #[derive(Default)]
-pub(super) struct Ambient {
+pub(crate) struct Ambient {
     sampled: Option<Instant>,
+    last: Vec<Option<(Area, Rate, Instant)>>,
     interrupted: bool,
     #[cfg(target_os = "linux")]
     capture: Capture,
+    #[cfg(target_os = "linux")]
+    login: Option<Arc<crate::screencast::X11Session>>,
 }
 
 impl Ambient {
+    fn verify_login(&self) -> Result<()> {
+        super::require_management()?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.login {
+            ensure!(session.ready()?, "The desktop closed the session.");
+        }
+        Ok(())
+    }
+
+    /// Only a fully measured native screen program can wait for the next
+    /// read. A newly enabled port, a portal or a mixed animation keeps its
+    /// original worker cadence.
+    pub(crate) fn native_deadline(&self, program: &Program) -> Option<Instant> {
+        #[cfg(target_os = "linux")]
+        if !matches!(self.capture, Capture::Idle) || self.verify_login().is_err() {
+            return None;
+        }
+        let Program::Layers(t) = program else {
+            return None;
+        };
+        if self.interrupted || t.level == 0 {
+            return None;
+        }
+        let mut next = None::<Instant>;
+        for (i, layer) in t.layers.iter().enumerate().filter(|(_, l)| l.enabled()) {
+            let (area, rate, at) = (*self.last.get(i)?)?;
+            if layer.kind != crate::studio::Kind::Static
+                || layer.start != 0
+                || layer.end != t.length
+                || layer.screen() != Some((area, rate))
+                || layer.ambient_average.is_none()
+            {
+                return None;
+            }
+            let due = at + rate.interval();
+            next = Some(next.map_or(due, |previous| previous.min(due)));
+        }
+        next
+    }
+
     /// A controller writes all its ports together. Wait for the first complete
     /// sample instead of sending placeholder colors during the consent dialog.
-    pub(super) fn refresh(
+    pub(crate) fn refresh(
         &mut self,
         p: &mut Program,
         token: u64,
         batch: &mut Batch,
     ) -> Result<bool> {
+        super::require_management()?;
         let Program::Layers(t) = p else {
             #[cfg(target_os = "linux")]
             self.interrupt();
             return Ok(true);
         };
-        let projection = t
-            .layers
-            .iter()
-            .find_map(|l| l.projection.as_ref().map(|m| m.rate));
-        if (self.interrupted || t.level == 0) && enabled(t) {
+        if !enabled(t) {
+            self.last.clear();
+            #[cfg(target_os = "linux")]
+            {
+                self.login = None;
+                if matches!(self.capture, Capture::Sharing(_)) {
+                    self.interrupt();
+                }
+            }
+            return Ok(true);
+        }
+        if self.interrupted || t.level == 0 {
             // Both Studio and Quick Effects need a new explicit start.
             // Keep the last sample while other port effects continue.
             self.interrupt();
@@ -134,43 +343,100 @@ impl Ambient {
             );
             return Ok(true);
         }
-        let interval = projection.map_or(Duration::from_millis(150), |rate| rate.interval());
-        let recent = self
-            .sampled
-            .is_some_and(|s| batch.now.saturating_duration_since(s) < interval);
+        // Each unlinked port can choose its own screen region and clock.
+        ensure!(t.layers.len() <= 32, "Invalid lighting scene");
         #[cfg(target_os = "linux")]
-        if !matches!(self.capture, Capture::Idle)
-            || (!crate::TEST_SUPPORT && crate::foreground::LINUX_SESSION.wayland)
-        {
-            return self.wayland(t, token, batch, recent);
+        let wayland = !matches!(self.capture, Capture::Idle)
+            || (!crate::TEST_SUPPORT && crate::foreground::LINUX_SESSION.wayland);
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
+        let now = if wayland {
+            batch.now
+        } else {
+            batch.native_time()
+        };
+        let mut due = [false; 32];
+        self.last.resize(t.layers.len(), None);
+        for (i, l) in t.layers.iter().enumerate() {
+            let Some((area, rate)) = l.screen() else {
+                self.last[i] = None;
+                continue;
+            };
+            let at = if wayland {
+                now
+            } else {
+                let key = (token, area, l.display.native()?);
+                batch
+                    .native
+                    .get(&key)
+                    .map(|sample| sample.started)
+                    .or_else(|| batch.grids.get(&key).and_then(|sample| sample.started))
+                    .unwrap_or(now)
+            };
+            due[i] = l.ambient_average.is_none()
+                || self.last[i].is_none_or(|(a, r, last)| {
+                    (a, r) != (area, rate) || at.saturating_duration_since(last) >= rate.interval()
+                });
         }
-        if recent {
-            return Ok(true);
+        #[cfg(target_os = "linux")]
+        if wayland {
+            return self.wayland(t, token, batch, &mut due);
         }
-        let mut colors = BTreeMap::new();
-        for l in t.layers.iter_mut().filter(|l| l.enabled()) {
-            if let Some(a) = l.quick.and_then(|q| q.screen) {
-                if l.projection.is_some() {
-                    paint(l, batch.grid(token, a)?);
-                    continue;
-                }
-                if let std::collections::btree_map::Entry::Vacant(e) = colors.entry(a) {
+        #[cfg(target_os = "linux")]
+        if !crate::TEST_SUPPORT {
+            if self.login.is_none() {
+                self.login = Some(crate::screencast::X11Session::start()?);
+            }
+            if !self.login.as_ref().unwrap().ready()? {
+                return Ok(false);
+            }
+        }
+        // Ports sharing a projection reuse one grid. A legacy area mean
+        // keeps its own measurement, even alongside a projected port.
+        let mut colors = [None; 32];
+        let mut known = 0;
+        for (i, l) in t.layers.iter_mut().enumerate() {
+            if !due[i] {
+                continue;
+            }
+            let Some((a, rate)) = l.screen() else {
+                continue;
+            };
+            let monitor = l.display.native()?;
+            self.verify_login()?;
+            let at = if let Some(projection) = &l.projection {
+                let (at, grid) = batch.grid(token, a, monitor, projection, self)?;
+                self.verify_login()?;
+                paint(
+                    l,
+                    grid,
+                    self.last[i].map(|(_, _, last)| at.saturating_duration_since(last)),
+                );
+                at
+            } else {
+                let key = (a, monitor);
+                let (at, rgb) = if let Some((_, v)) =
+                    colors[..known].iter().flatten().find(|(k, _)| *k == key)
+                {
+                    *v
+                } else {
                     ensure!(
                         !crate::TEST_SUPPORT,
                         "Could not read the selected screen region."
                     );
-                    e.insert(sample(a, None)?);
-                }
-                for value in l.stops.values_mut() {
-                    *value = colors[&a];
-                }
-            }
+                    let value = (Instant::now(), sample(a, None, monitor)?);
+                    self.verify_login()?;
+                    colors[known] = Some((key, value));
+                    known += 1;
+                    value
+                };
+                paint_colors(l, rgb);
+                at
+            };
+            self.last[i] = Some((a, rate, at));
+            self.sampled = Some(at);
         }
-        self.sampled = Some(if projection.is_some() {
-            batch.now
-        } else {
-            Instant::now()
-        });
+        self.verify_login()?;
         Ok(true)
     }
 
@@ -180,25 +446,52 @@ impl Ambient {
         t: &mut crate::studio::Timeline,
         token: u64,
         batch: &mut Batch,
-        recent: bool,
+        due: &mut [bool; 32],
     ) -> Result<bool> {
-        let areas: std::collections::BTreeSet<_> = t
+        ensure!(
+            t.layers
+                .iter()
+                .filter(|l| l.enabled())
+                .all(|l| !matches!(l.display, Display::Native(_))),
+            "Check the display selection before starting Ambient."
+        );
+        let remember = t
             .layers
             .iter()
-            .filter(|l| l.enabled())
-            .filter_map(|l| l.quick.and_then(|q| q.screen))
-            .collect();
-        if areas.is_empty() {
-            self.interrupt();
-            return Ok(true);
-        }
+            .filter(|l| l.enabled() && l.quick.is_some_and(|q| q.screen.is_some()))
+            .all(|l| matches!(l.display, Display::Wayland { remember: true, .. }));
+        let stop_on_idle = t
+            .layers
+            .iter()
+            .filter(|l| l.enabled() && l.quick.is_some_and(|q| q.screen.is_some()))
+            .any(|l| {
+                !matches!(
+                    l.display,
+                    Display::Wayland {
+                        stop_on_idle: false,
+                        ..
+                    }
+                )
+            });
+        super::require_management()?;
         match &mut self.capture {
             Capture::Idle => {
-                let user = crate::screencast::Subscription::start(areas)
-                    .map_err(|e| anyhow::anyhow!("Ambient screen capture failed. {e}"))?;
+                let user = crate::screencast::Subscription::start(
+                    t,
+                    remember,
+                    stop_on_idle,
+                    &mut batch.wayland,
+                )
+                .map_err(|e| anyhow::anyhow!("Ambient screen capture failed. {e}"))?;
                 self.capture = Capture::Sharing(user);
             }
-            Capture::Sharing(user) => user.set_areas(areas),
+            Capture::Sharing(user) => {
+                if user.update(t) {
+                    for (i, layer) in t.layers.iter().enumerate() {
+                        due[i] = layer.screen().is_some();
+                    }
+                }
+            }
             Capture::Stopped(_) => {
                 ensure!(
                     self.sampled.is_some(),
@@ -207,39 +500,19 @@ impl Ambient {
                 return Ok(true);
             }
         }
-        if recent {
-            return Ok(true);
-        }
         let Capture::Sharing(user) = &mut self.capture else {
             unreachable!()
         };
-        let projected = t
-            .layers
-            .iter_mut()
-            .find(|l| l.enabled() && l.projection.is_some());
-        let result = if let Some(layer) = projected {
-            let area = layer
-                .quick
-                .and_then(|v| v.screen)
-                .ok_or_else(|| anyhow::anyhow!("Could not read the selected screen region."))?;
-            user.grid().map(|sample| {
-                sample.map(|grid| {
-                    paint(layer, batch.grids.entry((token, area)).or_insert(grid));
-                })
-            })
+        let result = if !due.iter().any(|&d| d) {
+            user.status().map(|()| Some(()))
         } else {
-            user.read().map(|sample| {
-                sample.map(|colors| {
-                    for layer in t.layers.iter_mut().filter(|l| l.enabled()) {
-                        if let Some(area) = layer.quick.and_then(|q| q.screen) {
-                            for value in layer.stops.values_mut() {
-                                *value = colors[&area];
-                            }
-                        }
-                    }
-                })
+            user.readings::<32>().and_then(|sample| {
+                sample
+                    .map(|readings| self.apply_readings(t, token, batch, due, readings))
+                    .transpose()
             })
         };
+        super::require_management()?;
         match result {
             Ok(Some(())) => {}
             Ok(None) => return Ok(false),
@@ -254,12 +527,78 @@ impl Ambient {
                 return Ok(true);
             }
         };
-        self.sampled = Some(batch.now);
+        for (i, l) in t.layers.iter().enumerate() {
+            if due[i]
+                && let Some((a, rate)) = l.screen()
+            {
+                self.last[i] = Some((a, rate, batch.now));
+                self.sampled = Some(batch.now);
+            }
+        }
         Ok(true)
     }
 
-    pub(super) fn interrupt(&mut self) {
+    #[cfg(target_os = "linux")]
+    fn apply_readings(
+        &self,
+        t: &mut Timeline,
+        token: u64,
+        batch: &mut Batch,
+        due: &[bool; 32],
+        readings: [Option<crate::screencast::Reading>; 32],
+    ) -> std::result::Result<(), &'static str> {
+        use crate::screencast::{REGION, Reading};
+        // Every enabled screen layer consumes one entry, even on a tick
+        // where only its neighbours are due. Never advance a mismatched feed.
+        let expected = t
+            .layers
+            .iter()
+            .filter(|l| l.screen().is_some())
+            .map(|l| l.projection.is_some());
+        if !expected.eq(readings
+            .iter()
+            .flatten()
+            .map(|r| matches!(r, Reading::Grid(_))))
+        {
+            return Err(REGION);
+        }
+        let active = t
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, l)| Some((i, l.screen()?.0, l)));
+        for ((i, area, layer), reading) in active.zip(readings.into_iter().flatten()) {
+            if !due[i] {
+                continue;
+            }
+            let rgb = match reading {
+                Reading::Mean(c) => c,
+                Reading::Grid(colors) => {
+                    let projection = layer.projection.as_mut().ok_or(REGION)?;
+                    let sample = batch
+                        .grids
+                        .entry((token, area, None))
+                        .or_insert(GridSample {
+                            grid: colors.grid,
+                            detail: colors.detail,
+                            started: None,
+                        });
+                    let elapsed =
+                        self.last[i].map(|(_, _, last)| batch.now.saturating_duration_since(last));
+                    projection.apply_detail(&sample.grid, sample.detail.as_deref(), elapsed)
+                }
+            };
+            paint_colors(layer, rgb);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt(&mut self) {
         self.interrupted = true;
+        #[cfg(target_os = "linux")]
+        {
+            self.login = None;
+        }
         #[cfg(target_os = "linux")]
         if matches!(self.capture, Capture::Sharing(_))
             || (matches!(self.capture, Capture::Idle) && crate::foreground::LINUX_SESSION.wayland)
@@ -269,7 +608,7 @@ impl Ambient {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn take_warning(&mut self) -> Option<anyhow::Error> {
+    pub(crate) fn take_warning(&mut self) -> Option<anyhow::Error> {
         let Capture::Stopped(reason) = &mut self.capture else {
             return None;
         };
@@ -277,6 +616,30 @@ impl Ambient {
         Some(anyhow::anyhow!("Ambient screen capture failed. {reason}"))
     }
 }
+/// GDI and Core Graphics downsample a checked crop only. For tiny crops
+/// expand in memory, preserving the original bitmap's mean for mono.
+#[cfg(any(windows, target_os = "macos", test))]
+fn bitmap(
+    pixels: &[[u8; 4]],
+    [w, h]: [usize; 2],
+    grid: Option<&mut native::Grid>,
+    rgb: impl Fn(&[u8; 4]) -> Rgb,
+) -> Result<Rgb> {
+    use native::{HEIGHT, WIDTH};
+    ensure!(
+        (1..=WIDTH).contains(&w) && (1..=HEIGHT).contains(&h) && pixels.len() == w * h,
+        "Could not read the selected screen region."
+    );
+    if let Some(grid) = grid {
+        for (i, tile) in grid.0.iter_mut().enumerate() {
+            let x = (2 * (i % WIDTH) + 1) * w / (2 * WIDTH);
+            let y = (2 * (i / WIDTH) + 1) * h / (2 * HEIGHT);
+            *tile = rgb(&pixels[y * w + x]);
+        }
+    }
+    mean(pixels.iter().map(rgb))
+}
+
 fn mean(it: impl Iterator<Item = Rgb>) -> Result<Rgb> {
     let mut sums = [0u64; 3];
     let mut n = 0;
@@ -290,14 +653,16 @@ fn mean(it: impl Iterator<Item = Rgb>) -> Result<Rgb> {
     Ok(sums.map(|v| ((v + n / 2) / n) as u8))
 }
 #[cfg(test)]
-fn spatial_sample(area: Area, rate: crate::studio::ambient::Rate) -> Program {
+pub(super) fn spatial_sample(area: Area, rate: crate::studio::ambient::Rate) -> Program {
     use crate::studio::{
         ambient::{Projection, View},
         layout,
         quick::Live,
     };
     let mut t = Timeline::default();
+    t.layers[0].kind = crate::studio::Kind::Static;
     t.layers[0].quick = Some(Live {
+        rate,
         screen: Some(area),
         random: false,
     });
@@ -309,6 +674,125 @@ fn spatial_sample(area: Area, rate: crate::studio::ambient::Rate) -> Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_native_bitmaps_keep_the_original_mean_and_scope_the_cached_grid() -> Result<()> {
+        use crate::studio::ambient::{
+            Rate,
+            native::{Grid, HEIGHT, TILES, WIDTH},
+        };
+        let mut grid = Box::new(Grid([[0; 3]; TILES]));
+        let rgb = |p: &[u8; 4]| [p[0], p[1], p[2]];
+        let pixels = [[255, 0, 0, 0], [0, 255, 0, 0], [0, 0, 255, 0]];
+        for size in [[3, 1], [1, 3]] {
+            assert_eq!(bitmap(&pixels, size, Some(&mut grid), rgb)?, [85; 3]);
+            assert_eq!(grid.0[0], [255, 0, 0]);
+            assert_eq!(grid.0[(HEIGHT / 2) * WIDTH + WIDTH / 2], [0, 255, 0]);
+            assert_eq!(grid.0[TILES - 1], [0, 0, 255]);
+        }
+        assert!(bitmap(&pixels, [2, 2], Some(&mut grid), rgb).is_err());
+        assert!(bitmap(&[], [0, 0], Some(&mut grid), rgb).is_err());
+        let area = Area([0, 0, 100, 100]);
+        let mut batch = Batch::default();
+        let started = batch.now - Duration::from_millis(31);
+        let monitor = Some(Monitor::simulated(7, true, [5120, 2160]));
+        batch
+            .native
+            .insert((2, area, monitor), NativeSample { started, grid });
+        let Program::Layers(t) = spatial_sample(area, Rate::Five) else {
+            unreachable!()
+        };
+        let mut p = t.layers[0].projection.clone().unwrap();
+        let (at, frame) = batch.grid(2, area, monitor, &p, &Ambient::default())?;
+        assert_eq!(at, started);
+        assert_eq!(p.apply_frame(frame, None), [85; 3]);
+        assert!(
+            batch
+                .grid(1, area, monitor, &p, &Ambient::default())
+                .is_err()
+        );
+        assert!(
+            batch
+                .grid(2, Area([1, 1, 99, 99]), monitor, &p, &Ambient::default())
+                .is_err()
+        );
+        assert!(batch.grid(2, area, None, &p, &Ambient::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_projection_and_slow_preparation_cannot_raise_the_capture_rate() -> Result<()> {
+        use crate::studio::ambient::Rate;
+        let area = Area([0, 0, 100, 100]);
+        let mut program = spatial_sample(area, Rate::Two);
+        let Program::Layers(t) = &mut program else {
+            unreachable!()
+        };
+        let Program::Layers(mut hidden) = spatial_sample(area, Rate::Ten) else {
+            unreachable!()
+        };
+        hidden.layers[0].visible = false;
+        t.layers.insert(0, hidden.layers.remove(0));
+        let mut batch = Batch::synthetic(1, area, Grid([[18; 3]; TILES]));
+        let actual = batch.now + Duration::from_secs(2);
+        batch.grids.values_mut().next().unwrap().started = Some(actual);
+        let mut player = Ambient::default();
+        assert!(player.refresh(&mut program, 1, &mut batch)?);
+        assert_eq!(player.sampled, Some(actual));
+        let mut next = Batch::synthetic(1, area, Grid([[81; 3]; TILES]));
+        for (delay, expected) in [(100, 18), (499, 18), (500, 81)] {
+            next.now = actual + Duration::from_millis(delay);
+            assert!(player.refresh(&mut program, 1, &mut next)?);
+            let Program::Layers(t) = &program else {
+                unreachable!()
+            };
+            assert!(t.layers[0].ambient_average.is_none());
+            assert_eq!(t.layers[1].ambient_average, Some([expected; 3]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn showing_a_hidden_port_requires_a_fresh_sample_before_its_old_deadline() -> Result<()> {
+        let area = Area([0, 0, 100, 100]);
+        for other_visible in [false, true] {
+            let mut program = spatial_sample(area, Rate::Two);
+            let Program::Layers(t) = &mut program else {
+                unreachable!()
+            };
+            t.layers.push(t.layers[0].clone());
+            let mut player = Ambient::default();
+            let mut initial = Batch::synthetic(7, area, Grid([[31, 75, 127]; TILES]));
+            let start = initial.now;
+            assert!(player.refresh(&mut program, 7, &mut initial)?);
+
+            let Program::Layers(t) = &mut program else {
+                unreachable!()
+            };
+            t.layers[0].visible = false;
+            t.layers[1].visible = other_visible;
+            let mut hidden = Batch {
+                now: start + Duration::from_millis(1),
+                ..Default::default()
+            };
+            assert!(player.refresh(&mut program, 7, &mut hidden)?);
+
+            let Program::Layers(t) = &mut program else {
+                unreachable!()
+            };
+            t.layers[0].visible = true;
+            assert!(player.native_deadline(&program).is_none());
+            let mut shown = Batch::synthetic(7, area, Grid([[203, 13, 51]; TILES]));
+            shown.now = start + Duration::from_millis(2);
+            assert!(player.refresh(&mut program, 7, &mut shown)?);
+            let Program::Layers(t) = &program else {
+                unreachable!()
+            };
+            assert_eq!(t.layers[0].ambient_average, Some([203, 13, 51]));
+            assert_eq!(t.layers[1].ambient_average, Some([31, 75, 127]));
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_group_reuses_its_sample_and_observes_the_selected_limit() -> Result<()> {
@@ -324,7 +808,7 @@ mod tests {
                 let Program::Layers(t) = p else {
                     unreachable!()
                 };
-                assert!(t.layers[0].stops.values().all(|v| *v == expected));
+                assert_eq!(t.layers[0].ambient_average, Some(expected));
             };
             assert!(a.refresh(&mut program, 1, &mut first)?);
             verify(&program, [70, 10, 20]);
@@ -370,6 +854,7 @@ mod tests {
             t.level = 100;
             t.layers[0].kind = crate::studio::Kind::Static;
             t.layers[0].quick = Some(Live {
+                rate: Default::default(),
                 screen: Some(Area([0, 0, 100, 100])),
                 random: false,
             });
@@ -483,13 +968,180 @@ mod wayland_tests {
             unreachable!()
         };
         let area = Area([0, 0, 100, 100]);
+        t.layers[0].kind = crate::studio::Kind::Static;
         t.layers[0].quick = Some(Live {
+            rate: Default::default(),
             screen: Some(area),
             random: false,
         });
         let (user, worker) = Simulated::start(area);
         player.ambient.capture = Capture::Sharing(user);
         Ok((panel, player, worker))
+    }
+
+    #[test]
+    fn mapped_and_uniform_ports_request_only_their_own_slices() -> Result<()> {
+        use crate::{
+            catalog::{
+                presets::{LINK_PORTS, port_key},
+                strips,
+            },
+            product::Preference,
+            studio::quick::{self, FPS_KEY, MAP_KEY},
+        };
+        let pid = strips::WIRELESS;
+        let layout = strips::Wiring::default().layout(
+            pid,
+            Some(&strips::Ports {
+                physical: [12, 12, 10, 0, 0, 0],
+                configured: [0; 6],
+            }),
+        )?;
+        let ids = [26, 27, 28];
+        let mut prefs = BTreeMap::from([(port_key(None, LINK_PORTS), Preference::Toggle(false))]);
+        for (id, left, right, fps) in [(26, 0, 50, 2), (27, 50, 100, 10), (28, 0, 100, 5)] {
+            let k = |label| port_key(Some(id), label);
+            prefs.insert(k("Quick Effect"), Preference::Choice("Ambient".into()));
+            prefs.insert(k("Left"), Preference::Number(left));
+            prefs.insert(k("Right"), Preference::Number(right));
+            prefs.insert(k(FPS_KEY), Preference::Number(fps));
+            prefs.insert(k(MAP_KEY), Preference::Toggle(id != 28));
+        }
+        let mut program = quick::make(pid, &ids, Some(&layout), |k| prefs.get(k))?;
+        let (user, mut worker) = Simulated::start(Area([0, 0, 100, 100]));
+        let mut ambient = Ambient {
+            capture: Capture::Sharing(user),
+            ..Default::default()
+        };
+        let at = Instant::now();
+        let tick = |ms| Batch {
+            now: at + Duration::from_millis(ms),
+            ..Default::default()
+        };
+        assert!(!ambient.refresh(&mut program, 7, &mut tick(0))?);
+        worker.row(&[[10; 3], [20; 3], [60; 3], [70; 3]]);
+        assert!(ambient.refresh(&mut program, 7, &mut tick(0))?);
+        let verify = |program: &Program, colors: [u8; 5]| -> Result<()> {
+            let Program::Layers(t) = program else {
+                unreachable!()
+            };
+            for id in ids {
+                let lights = || layout.visible().filter(|c| c.region == id);
+                let shade = |c| t.pixel(0, id, &layout, c, 0.);
+                let lo = 2 * usize::from(id - 26);
+                assert_eq!(shade(lights().next().unwrap())?, [colors[lo]; 3]);
+                assert_eq!(
+                    shade(lights().last().unwrap())?,
+                    [colors[(lo + 1).min(4)]; 3]
+                );
+            }
+            Ok(())
+        };
+        verify(&program, [10, 20, 60, 70, 40])?;
+        worker.row(&[[50; 3], [70; 3], [80; 3], [120; 3]]);
+        for (ms, colors) in [
+            (100, [10, 20, 80, 120, 40]),
+            (200, [10, 20, 80, 120, 80]),
+            (500, [50, 70, 80, 120, 80]),
+        ] {
+            assert!(ambient.refresh(&mut program, 7, &mut tick(ms))?);
+            verify(&program, colors)?;
+        }
+        ambient.interrupt();
+        assert!(worker.stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn unlinked_ports_share_the_source_but_paint_on_their_own_clocks() -> Result<()> {
+        let (_, mut player, worker) = playing()?;
+        let Program::Layers(t) = &mut player.program else {
+            unreachable!()
+        };
+        let first = &mut t.layers[0];
+        first.quick.as_mut().unwrap().rate = Rate::Two;
+        let mut second = first.clone();
+        second.quick.as_mut().unwrap().rate = Rate::Ten;
+        t.layers.push(second);
+        let mut batch = Batch::default();
+        let start = batch.now;
+        // Install both requests while there is no access to pixels.
+        assert!(!player.ambient.refresh(&mut player.program, 7, &mut batch)?);
+        for (at, source, expected) in [
+            (0, 10, [10, 10]),
+            (99, 20, [10, 10]),
+            (100, 20, [10, 20]),
+            (200, 30, [10, 30]),
+            (400, 40, [10, 40]),
+            (500, 50, [50, 50]),
+        ] {
+            batch.now = start + Duration::from_millis(at);
+            worker.frame([source; 3]);
+            assert!(player.ambient.refresh(&mut player.program, 7, &mut batch)?);
+            let Program::Layers(t) = &player.program else {
+                unreachable!()
+            };
+            assert!(
+                t.layers
+                    .iter()
+                    .map(|l| l.ambient_average)
+                    .eq(expected.map(|v| Some([v; 3]))),
+                "{at}"
+            );
+        }
+        // Losing the source is observable even if no port would be due.
+        worker.fail("The desktop closed the session.");
+        assert!(player.ambient.refresh(&mut player.program, 7, &mut batch)?);
+        assert!(player.ambient.take_warning().is_some());
+        assert!(player.ambient.take_warning().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn one_group_start_cannot_prompt_again_after_the_first_player_loses_permission() -> Result<()> {
+        let area = Area([0, 0, 100, 100]);
+        let mut batch = Batch::default();
+        let (first, worker) = Simulated::start_in(&mut batch.wayland, area, None)?;
+        let mut worker = worker.unwrap();
+        let (second, extra) = Simulated::start_in(&mut batch.wayland, area, None)?;
+        assert!(extra.is_none());
+        assert!(first.read().unwrap().is_none() && second.read().unwrap().is_none());
+        let denied = "Desktop permission denied or cancelled.";
+        worker.fail(denied);
+        let later = Simulated::start_in(&mut batch.wayland, area, None);
+        assert_eq!(later.err().unwrap().to_string(), denied);
+        drop((first, second));
+        assert!(worker.stopped());
+        let mut retry = Batch::default();
+        let (user, worker) = Simulated::start_in(&mut retry.wayland, area, None)?;
+        worker.as_ref().unwrap().frame([10, 20, 30]);
+        assert_eq!(user.read().unwrap().unwrap()[&area], [10, 20, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_or_changed_wayland_feed_never_paints_part_of_a_frame() {
+        let mut program =
+            spatial_sample(Area([0, 0, 100, 100]), crate::studio::ambient::Rate::Five);
+        let Program::Layers(t) = &mut program else {
+            unreachable!()
+        };
+        let mut mean = t.layers[0].clone();
+        mean.projection = None;
+        t.layers.insert(0, mean);
+        let original = t.clone();
+        let mut batch = Batch::default();
+        for count in [1, 2] {
+            let readings = std::array::from_fn(|i| {
+                (i < count).then_some(crate::screencast::Reading::Mean([255, 255, 255]))
+            });
+            assert!(
+                Ambient::default()
+                    .apply_readings(t, 1, &mut batch, &[true; 32], readings)
+                    .is_err()
+            );
+            assert!(t == &original && batch.grids.is_empty());
+        }
     }
 
     #[test]
@@ -510,7 +1162,7 @@ mod wayland_tests {
         let Program::Layers(t) = &program else {
             unreachable!()
         };
-        assert!(t.layers[0].stops.values().all(|v| *v == [32, 64, 128]));
+        assert_eq!(t.layers[0].ambient_average, Some([32, 64, 128]));
         worker.fail("The desktop closed the session.");
         let last = program.clone();
         batch.now += Duration::from_secs(1);
@@ -585,7 +1237,7 @@ mod wayland_tests {
         let Program::Layers(t) = &player.program else {
             unreachable!()
         };
-        assert!(t.layers[0].stops.values().all(|&c| c == [12, 34, 56]));
+        assert_eq!(t.layers[0].ambient_average, Some([12, 34, 56]));
         assert_eq!(t.layers[1].stops, saved);
         player.ambient.sampled = Some(Instant::now() - Duration::from_secs(1));
         worker.fail("The desktop closed the session.");
@@ -601,12 +1253,31 @@ mod wayland_tests {
         let Program::Layers(t) = &bank.0[&target].program else {
             unreachable!()
         };
-        assert!(t.layers[0].stops.values().all(|&c| c == [12, 34, 56]));
+        assert_eq!(t.layers[0].ambient_average, Some([12, 34, 56]));
         assert_eq!(t.layers[1].stops, saved);
         assert!(matches!(
             bank.0[&target].ambient.capture,
             Capture::Stopped(None)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn opt_out_between_players_releases_a_pending_portal_request() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (panel, player, mut worker) = playing()?;
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(panel.pid), player);
+        let blocked = Arc::new(AtomicBool::new(false));
+        crate::catalog::scenes::with_management(&blocked, || {
+            assert!(!worker.stopped());
+            // The worker entered its lighting tick with permission. It
+            // was revoked before this player's turn to poll the portal.
+            blocked.store(true, Ordering::Release);
+            assert!(bank.tick().is_err());
+            assert!(worker.stopped());
+            assert!(bank.tokens().next().is_none());
+        });
         Ok(())
     }
 
@@ -629,11 +1300,10 @@ mod wayland_tests {
                         unreachable!()
                     };
                     t.layers[0].visible = false;
-                    assert!(player.ambient.wayland(
-                        t,
+                    assert!(player.ambient.refresh(
+                        &mut player.program,
                         player.token,
-                        &mut Batch::default(),
-                        false
+                        &mut Batch::default()
                     )?);
                 }
             }

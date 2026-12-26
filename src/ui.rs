@@ -150,6 +150,7 @@ pub struct App {
     notices: notifications::State,
     temperatures: crate::catalog::system::cooling::TemperatureHistory,
     exit_after_io: bool,
+    finishing_exit: bool,
     close_after_edits: bool,
     closing: bool,
     startup: window::Startup,
@@ -284,6 +285,7 @@ impl App {
             notices: Default::default(),
             temperatures: Default::default(),
             exit_after_io: false,
+            finishing_exit: false,
             close_after_edits: false,
             closing: false,
             startup: window::Startup::Normal,
@@ -1504,7 +1506,7 @@ impl App {
                     self.verify_keyboard_blocks(pid, None);
                     self.hardware.received(pid, Err(message));
                 }
-                Reply::FanRefresh(pid, rows, message) => {
+                Reply::RefreshedAfterError(pid, rows, message) => {
                     self.hardware.received(pid, Ok(rows));
                     if self.hardware.selected == Some(pid) {
                         self.hardware.message = message;
@@ -2241,7 +2243,7 @@ impl App {
         self.guard_switch_calibration(ctx);
         self.poll_notices(ctx);
         self.poll_shortcuts(ctx);
-        self.run_devices(ctx);
+        self.run_devices(ctx, !self.confirming_exit());
         self.poll_update(ctx);
     }
 }
@@ -2274,7 +2276,7 @@ impl eframe::App for App {
 
 impl App {
     fn draw_window(&mut self, root: &mut Ui) {
-        if self.closing {
+        if self.closing || self.finishing_exit {
             return;
         }
         if self.editor.store_record && !root.input(|i| i.pointer.any_down()) {

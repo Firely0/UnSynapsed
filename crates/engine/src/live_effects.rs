@@ -1,5 +1,6 @@
 //! Local lighting effects. Only the live selector (0) is ever written.
 //! Store the initial scene in memory and yield to a new controller or slot.
+use crate::catalog::scenes::{AmbientBatch, Bank, ambient};
 use crate::link::commands as cmd;
 use crate::studio::{Program, Request};
 mod game;
@@ -16,6 +17,40 @@ pub const FRAME: Duration = Duration::from_millis(100);
 /// A slow frame never causes a burst of catch-up requests.
 pub fn next_frame(start: Instant, end: Instant, quiet: Duration) -> Instant {
     (start + FRAME).max(end + quiet)
+}
+
+/// Wake on the earliest sample after USB is quiet. The two lighting
+/// controllers can share a read only if every player in each controller
+/// has the same explicit owner and deadline.
+pub(crate) struct FrameDeadline {
+    pub(crate) at: Instant,
+    shared: Option<(u64, Instant)>,
+}
+impl FrameDeadline {
+    pub(crate) fn ordinary(at: Instant) -> Self {
+        Self { at, shared: None }
+    }
+    pub(crate) fn native(
+        earliest: Instant,
+        mut players: impl Iterator<Item = Option<(u64, Instant)>>,
+    ) -> Self {
+        let Some(Some(first)) = players.next() else {
+            return Self::ordinary(earliest);
+        };
+        let mut at = first.1;
+        let mut shared = (first.0 != 0).then_some(first);
+        for player in players {
+            let Some(sample) = player else {
+                return Self::ordinary(earliest);
+            };
+            at = at.min(sample.1);
+            shared = shared.filter(|s| *s == sample);
+        }
+        Self {
+            at: earliest.max(at),
+            shared,
+        }
+    }
 }
 
 fn tx(id: u8) -> u8 {
@@ -58,8 +93,12 @@ struct Zone {
 }
 struct Scene {
     program: Option<Program>,
+    // Only an explicit Studio preview can own a screen subscription.
+    screen: Option<(u64, ambient::Ambient)>,
     slot: u8,
-    startup: Option<Slot>,
+    // The live colors and any backup inherited by a replacement or game
+    // overlay still belong to the named slot that authorized the preview.
+    slot_key: Option<Slot>,
     start: Instant,
     meter: Option<meter::Meter>,
     zones: BTreeMap<u8, Zone>,
@@ -127,7 +166,7 @@ impl Zone {
 impl Scene {
     fn check_slot(&self, l: &mut Link, slot: u8, full: bool) -> Result<()> {
         ensure!(slot == self.slot, "Lighting slot changed");
-        if full && let Some(key) = &self.startup {
+        if full && let Some(key) = &self.slot_key {
             // A named slot can be reused without changing the active number.
             // Slot 1 is the factory default and needs no header transfer.
             ensure!(
@@ -137,8 +176,33 @@ impl Scene {
         }
         Ok(())
     }
+    fn interrupt_ambient(&mut self) {
+        if let Some((_, player)) = &mut self.screen {
+            player.interrupt();
+        }
+    }
     fn frame(&mut self, l: &mut Link, battery: Option<u8>, slot: u8, full: bool) -> Result<usize> {
+        self.frame_in(l, battery, slot, full, &mut AmbientBatch::default())
+    }
+    fn frame_in(
+        &mut self,
+        l: &mut Link,
+        battery: Option<u8>,
+        slot: u8,
+        full: bool,
+        batch: &mut AmbientBatch,
+    ) -> Result<usize> {
         self.check_slot(l, slot, full)?;
+        if let Some((token, player)) = &mut self.screen
+            && !player.refresh(
+                self.program.as_mut().context("Missing scene")?,
+                *token,
+                batch,
+            )?
+        {
+            // No writes while the portal waits for consent or the first sample.
+            return Ok(0);
+        }
         let time = self.start.elapsed().as_secs_f32();
         let peak = self
             .meter
@@ -161,11 +225,24 @@ impl Scene {
                         .position(|&(zone, _)| zone == id)
                         .unwrap_or(route(l.pid).model.zones.len());
                     let ms = (self.start.elapsed().as_millis() % u128::from(t.length)) as u32;
-                    Light {
-                        effect: 1,
-                        rgb: t.sample(ms, id, rank, battery, peak)?,
-                        level: t.level,
-                        ..Light::default()
+                    let mut rgb = t.sample(ms, id, rank, battery, peak)?;
+                    if self.screen.is_some() {
+                        // Scale temporary colors in software. Keep the exact
+                        // hardware level of every live, already-lit zone.
+                        ambient::adjust(t, &mut rgb);
+                        Light {
+                            effect: 1,
+                            random: false,
+                            rgb,
+                            ..z.last
+                        }
+                    } else {
+                        Light {
+                            effect: 1,
+                            rgb,
+                            level: t.level,
+                            ..Light::default()
+                        }
                     }
                 }
                 None | Some(Program::Zones(_)) if !z.effect.live() => z.effect,
@@ -187,6 +264,7 @@ impl Scene {
         Ok(changed)
     }
     fn restore(mut self, l: &mut Link) -> Result<()> {
+        self.interrupt_ambient();
         l.verify()?;
         let slot = l.slot()?;
         self.check_slot(l, slot, true)?;
@@ -223,6 +301,22 @@ pub struct LiveEffects {
     checked: Option<(u16, Instant)>,
 }
 impl LiveEffects {
+    /// Check the actual link before a dial gesture. Both outputs share its
+    /// slot. A stale queued gesture cannot interrupt a newer valid preview.
+    pub fn brightness_slot(&mut self, l: &mut Link, expected: u8) -> Result<u8> {
+        let slot = l.verify().and_then(|()| l.slot()).inspect_err(|_| {
+            self.invalidate();
+            self.interrupt_ambient(None, None);
+        })?;
+        for (_, scene) in self.previews.values_mut() {
+            if scene.slot != slot {
+                scene.interrupt_ambient();
+            }
+        }
+        ensure!(slot == expected, "Active mouse profile changed");
+        Ok(slot)
+    }
+
     pub fn brightness(
         &mut self,
         l: &mut Link,
@@ -238,15 +332,27 @@ impl LiveEffects {
             let program = s.program.as_ref().context("No playing scene")?;
             if !matches!(program, Program::Zones(_)) {
                 let channel = if target == Target::Dock { 254 } else { 255 };
+                let mut previous = s.screen.is_some().then(|| program.clone());
                 return memory
                     .program(scope, *token, channel, program.brightness()?, |n| {
-                        ensure!(l.slot()? == active, "Scene profile changed");
-                        s.program
-                            .as_mut()
-                            .context("Missing scene")?
-                            .set_brightness(n)?;
-                        s.frame(l, battery, active, true)?;
-                        Ok(())
+                        let result = (|| {
+                            ensure!(l.slot()? == active, "Scene profile changed");
+                            s.program
+                                .as_mut()
+                                .context("Missing scene")?
+                                .set_brightness(n)?;
+                            s.frame(l, battery, active, true)?;
+                            Ok(())
+                        })();
+                        // A failed update calls this closure again to roll
+                        // back the level. Never sample another frame there.
+                        if result.is_err() {
+                            s.interrupt_ambient();
+                            if let Some(program) = previous.take() {
+                                s.program = Some(program);
+                            }
+                        }
+                        result
                     })
                     .map(Some);
             }
@@ -281,6 +387,14 @@ impl LiveEffects {
             device == pid && now.duration_since(at) < Duration::from_secs(1)
         })
     }
+    // Starting one output is not a completed verification of other live
+    // players. In particular a rejected handoff must never defer their next
+    // full check of a reused slot.
+    fn handoff_slot(&mut self, l: &mut Link) -> Result<u8> {
+        self.invalidate();
+        l.verify()?;
+        l.slot()
+    }
     fn live_slot(&mut self, l: &mut Link) -> Result<(u8, bool)> {
         let now = Instant::now();
         let verify = !self.verified(l.pid, now);
@@ -292,6 +406,35 @@ impl LiveEffects {
         // A physical profile switch need not generate a host event. Keep this
         // inexpensive check every frame, once across both lighting targets.
         Ok((l.slot()?, verify))
+    }
+    /// Previewed targets suppress their previous scene. Other live scenes
+    /// and game effects must keep their own cadence.
+    fn frame_deadline(&self, earliest: Instant) -> FrameDeadline {
+        if !self.games.is_empty() || self.scenes.keys().any(|t| !self.previews.contains_key(t)) {
+            return FrameDeadline::ordinary(earliest);
+        }
+        FrameDeadline::native(
+            earliest,
+            self.previews.values().map(|(_, scene)| {
+                let (token, player) = scene.screen.as_ref()?;
+                Some((*token, player.native_deadline(scene.program.as_ref()?)?))
+            }),
+        )
+    }
+    pub fn frame_deadlines(
+        &self,
+        earliest: Instant,
+        panels: &Bank,
+        colors: Instant,
+    ) -> (Instant, Instant) {
+        let live = self.frame_deadline(earliest);
+        let catalog = panels.frame_deadline(colors);
+        if live.shared.is_some() && live.shared == catalog.shared {
+            let at = live.at.max(catalog.at);
+            (at, at)
+        } else {
+            (live.at, catalog.at)
+        }
     }
     pub fn animated(&self) -> bool {
         !self.games.is_empty()
@@ -316,6 +459,7 @@ impl LiveEffects {
         }
     }
     pub fn stop(&mut self, l: &mut Link, target: Target) -> Result<()> {
+        self.interrupt_ambient(None, Some(target));
         self.invalidate();
         self.stop_game(l, target)?;
         if let Some((_, scene)) = self.previews.remove(&target) {
@@ -343,8 +487,7 @@ impl LiveEffects {
         if !p.lights.iter().any(|(&id, light)| include(id, light)) {
             return Ok(());
         }
-        self.invalidate();
-        let (slot, _) = self.live_slot(l)?;
+        let slot = self.handoff_slot(l)?;
         let mut zones = BTreeMap::new();
         for (&id, &effect) in &p.lights {
             if !include(id, &effect) {
@@ -376,8 +519,9 @@ impl LiveEffects {
             .transpose()?;
         let mut s = Scene {
             program: None,
+            screen: None,
             slot,
-            startup: None,
+            slot_key: None,
             start: Instant::now(),
             meter,
             zones,
@@ -398,6 +542,20 @@ impl LiveEffects {
         battery: Option<u8>,
         rules: &crate::lighting::Lighting,
     ) -> Result<Duration> {
+        self.tick_in(l, battery, rules, &mut AmbientBatch::default())
+    }
+    pub fn tick_in(
+        &mut self,
+        l: &mut Link,
+        battery: Option<u8>,
+        rules: &crate::lighting::Lighting,
+        batch: &mut AmbientBatch,
+    ) -> Result<Duration> {
+        for (&target, (_, scene)) in &mut self.previews {
+            if rules.overriding(target) || self.games.contains_key(&target) {
+                scene.interrupt_ambient();
+            }
+        }
         if self
             .scenes
             .keys()
@@ -441,7 +599,7 @@ impl LiveEffects {
                 .map(|(_, s)| s)
                 .or_else(|| self.scenes.get_mut(&target))
             {
-                match s.frame(l, battery, slot, verified_now) {
+                match s.frame_in(l, battery, slot, verified_now, batch) {
                     Ok(count) => changed += count,
                     Err(e) => {
                         if let Some((token, _)) = self.previews.get(&target) {
@@ -461,6 +619,9 @@ impl LiveEffects {
 
 #[cfg(test)]
 mod traffic;
+
+#[cfg(test)]
+mod screen;
 
 #[cfg(test)]
 mod tests {

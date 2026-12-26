@@ -1,6 +1,6 @@
 //! Live mouse assignments and persistent mappings for catalog products.
 //! The model layout identifies the switch. Only a live device can authorize it.
-use super::{Control, PRODUCTS, Product, Session, Value};
+use super::{Control, PRODUCTS, Product, Session, Value, units};
 use crate::{
     bindings::{ActionKind, Binding, Sequence, key_action},
     link::Link,
@@ -38,6 +38,44 @@ struct LiveReading {
     action: [u8; 7],
     other: Option<[u8; 7]>,
     fixed_mode: Option<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct LiveRoute {
+    pid: u16,
+    unit: Option<units::Unit>,
+    receiver: Option<u16>,
+}
+impl LiveRoute {
+    fn capture(link: &Link) -> Self {
+        Self {
+            pid: link.pid,
+            unit: units::selected(),
+            // A keyboard joining the same receiver changes polling limits
+            // but must not prevent restoring the mouse's original buttons.
+            receiver: link.io.paired_receiver().map(|(pid, _)| pid),
+        }
+    }
+    fn check(self, link: &Link) -> Result<()> {
+        // Focus cleanup retains the opened handle outside the request scope.
+        // A new scoped arrival can never inherit the old handle's authority.
+        let physical = self.receiver.unwrap_or(self.pid);
+        ensure!(
+            self.pid == link.pid
+                && self.receiver == link.io.paired_receiver().map(|(pid, _)| pid)
+                && self.unit.is_none_or(|u| u.pid == physical && !u.bluetooth)
+                && units::selected().is_none_or(|u| Some(u) == self.unit),
+            "Device route changed"
+        );
+        Ok(())
+    }
+}
+
+struct LiveWrite {
+    target: Target,
+    route: LiveRoute,
+    sibling: Option<[u8; 7]>,
+    value: [u8; 7],
 }
 
 pub struct Edit {
@@ -207,20 +245,15 @@ impl Target {
         self.live_read(link)
     }
 
-    fn put(self, link: &mut Link, before: LiveReading, value: [u8; 7]) -> Result<[u8; 7]> {
-        self.put_checked(link, before, value, |_| Ok(()))
-    }
-    fn put_checked(
-        self,
-        link: &mut Link,
-        before: LiveReading,
-        value: [u8; 7],
-        check: impl FnOnce(&mut Link) -> Result<()>,
-    ) -> Result<[u8; 7]> {
+    // Proving a fixed selector can take a full scan of the other switches.
+    // Complete it before the caller's final profile, plate and focus checks.
+    fn prepare(self, link: &mut Link, before: LiveReading, value: [u8; 7]) -> Result<LiveWrite> {
         ensure!(
             link.pid == self.pid && self.id != 1,
             "Wrong mouse or protected input"
         );
+        let route = LiveRoute::capture(link);
+        route.check(link)?;
         if let Some(mode) = before.fixed_mode {
             self.check_live_pair(
                 link,
@@ -230,26 +263,41 @@ impl Target {
                 value,
             )?;
         }
+        Ok(LiveWrite {
+            target: self,
+            route,
+            sibling: before.other,
+            value,
+        })
+    }
+}
+
+impl LiveWrite {
+    fn send(self, link: &mut Link) -> Result<[u8; 7]> {
+        self.send_observed(link, &std::cell::Cell::new(false))
+    }
+    fn send_observed(self, link: &mut Link, written: &std::cell::Cell<bool>) -> Result<[u8; 7]> {
+        self.route.check(link)?;
         let mut args = [0; 10];
-        args[..3].copy_from_slice(&self.address());
-        args[3..].copy_from_slice(&value);
+        args[..3].copy_from_slice(&self.target.address());
+        args[3..].copy_from_slice(&self.value);
         // A single assignment is ten bytes. Only the button inventory is
         // eighty. Never reissue an uncertain SET.
-        check(link)?;
-        link.set(2, 12, 10, &args)
+        link.set_live_button(&args, written)
             .context("Assignment unconfirmed. Read the button before retrying")?;
         let actual = self
+            .target
             .read_layers(link)
             .context("Could not verify the new assignment")?;
         ensure!(
-            actual.other == before.other,
+            actual.other == self.sibling,
             "The other layer of button {} changed",
-            self.id
+            self.target.id
         );
         ensure!(
-            key_action(actual.action) == key_action(value),
+            key_action(actual.action) == key_action(self.value),
             "The mouse did not confirm button {}",
-            self.id
+            self.target.id
         );
         Ok(actual.action)
     }
@@ -456,9 +504,10 @@ impl Session {
         let confirmed = if key_action(old) == key_action(next) {
             old
         } else {
-            // A physical profile switch can happen during a slow macro lookup.
+            let write = target.prepare(link, before, next)?;
             super::onboard::guard(link, self.2)?;
-            target.put_checked(link, before, next, check)?
+            check(link)?;
+            write.send(link)?
         };
         check(link)?;
         Ok(confirmed)

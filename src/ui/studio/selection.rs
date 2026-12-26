@@ -46,7 +46,15 @@ impl App {
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
         let current = self.studio.current.values().rev().find(|r| {
-            r.targets.keys().any(|t| outputs.contains(t)) && options.contains(&r.title.as_str())
+            options.contains(&r.title.as_str())
+                && r.targets.iter().any(|(t, p)| {
+                    outputs.contains(t)
+                        && room.get(&r.title) == Some(p)
+                        && r.routes
+                            .get(t)
+                            .copied()
+                            .is_some_and(|route| self.scene_route(*t) == Some(route))
+                })
         });
         let Some(index) = choice.select(&options, current.map(|r| r.title.as_str())) else {
             self.msg = if room.is_empty() {

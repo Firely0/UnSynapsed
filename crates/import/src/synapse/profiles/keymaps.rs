@@ -149,6 +149,35 @@ mod tests {
     }
 
     #[test]
+    fn tartarus_import_preserves_secondary_keys_and_infers_shifted_stick_mode() -> anyhow::Result<()>
+    {
+        for pid in [0x22b, 0x244] {
+            let p = &PRODUCTS[&pid];
+            let data = json!({"guid":"p","name":"Maps",
+            "keymaps":[{"guid":"only","name":"One","mappings":[
+                {"inputID":"KEY_SPACEBAR","outputType":"hyperShiftGroup"},
+                {"inputID":"KEY_UP_DPAD","isHyperShift":true,"outputType":"keyboardGroup","keyboardGroup":{"key":"KEY_A"}},
+                {"inputID":"KEY_1","isHyperShift":true,"outputType":"keyboardGroup","keyboardGroup":{"key":"KEY_B"}},
+                {"inputID":"KEY_2","isHyperShift":true,"outputType":"hyperShiftGroup"},
+                {"inputID":"ScrollUp","outputType":"hyperShiftGroup"}
+            ]}]});
+            let (lib, _) = convert_buttons(p, &Library::default(), &docs(pid, data), &[])?;
+            let set = &lib.products[&pid];
+            let layers = &set.entries[&set.selected];
+            assert_eq!(
+                layers[0]["KEY_SPACEBAR"].binding.kind,
+                crate::bindings::ActionKind::HyperShift
+            );
+            assert_eq!(layers[1]["KEY_UP_DPAD"].binding.value, 4);
+            assert_eq!(layers[1]["KEY_1"].binding.value, 5);
+            assert!(!layers[1].contains_key("KEY_2"));
+            assert!(!layers[0].contains_key("ScrollUp"));
+            assert_eq!(inputs::stick_preference(p, set), Some(true));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_keypad_mode_overrides_inactive_direction_sets() -> anyhow::Result<()> {
         for pid in [0x22b, 0x244] {
             let p = &PRODUCTS[&pid];

@@ -108,6 +108,15 @@ fn preview_chip(ui: &mut Ui, rgb: Rgb, level: u8, label: &str) {
         INK,
     );
 }
+
+// A deterministic level sweep keeps audio gradients visible when scrubbing
+// or playing the editor preview. It never opens the system audio meter.
+fn preview_level(ms: u32, length: u32) -> f32 {
+    let cycle = length.clamp(100, 2000);
+    let phase = ((ms % cycle) as f32 / cycle as f32 + 0.25).fract();
+    1. - (phase * 2. - 1.).abs()
+}
+
 // Reserve a bounded rectangle before drawing any panel. Long layer lists
 // and properties scroll within their own column, not over the timeline.
 fn panel(
@@ -176,16 +185,7 @@ fn layer_label(layer: &Layer) -> &str {
     }
 }
 
-fn blend_label(mode: Blend) -> &'static str {
-    match mode {
-        Blend::Normal => tr("Normal"),
-        Blend::Add => tr("Additive"),
-        Blend::Multiply => tr("Multiply"),
-        Blend::Screen => tr("Screen blend"),
-        Blend::Lighten => tr("Lighten"),
-        Blend::Darken => tr("Darken"),
-    }
-}
+use crate::ui::studio::blend_label;
 
 impl Editor {
     fn load(&mut self, name: &str, t: Timeline) {
@@ -574,6 +574,13 @@ impl Editor {
             );
         });
         ui.horizontal_wrapped(|ui| {
+            if let Some(Output::Product(model)) = l.target
+                && crate::studio::layout::design::preview_only(model)
+            {
+                // The canvas has its own All button that preserves the
+                // selected regional layout, including for Reactive.
+                return;
+            }
             ui.label(tr("Zones"));
             if ui
                 .selectable_label(l.mask.is_empty() && l.pixels.is_none(), tr("All zones"))
@@ -603,6 +610,23 @@ impl Editor {
         });
         effect::motion(ui, l, &mut self.canvas.center);
         self.colors.show(ui, l, self.position);
+    }
+    fn zone_preview(&self, ui: &mut Ui, target: Output, items: &[(u8, &str)], battery: Option<u8>) {
+        let selected = self.draft.selected(target);
+        if selected.matrix_layout().is_some() || !items.iter().any(|(id, _)| selected.uses(*id)) {
+            return;
+        }
+        let peak = preview_level(self.position, selected.length);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(output_name(target));
+            for (rank, &(id, label)) in items.iter().enumerate() {
+                if selected.uses(id)
+                    && let Ok(rgb) = selected.sample(self.position, id, rank, battery, peak)
+                {
+                    preview_chip(ui, rgb, selected.level, tr(label));
+                }
+            }
+        });
     }
     fn draw_toolbar(&mut self, ui: &mut Ui) -> Timeline {
         // A tab/device change can interrupt a gesture while the Studio is
@@ -674,6 +698,17 @@ impl Editor {
                 self.hide_properties = !self.hide_properties;
             }
         });
+        if self
+            .draft
+            .layers
+            .iter()
+            .any(|l| l.enabled() && l.kind == Kind::Audio)
+        {
+            caption(ui, tr("Audio Meter previews use simulated levels."));
+            if !crate::meter::AVAILABLE {
+                caption(ui, tr("Audio Meter requires Windows audio output metering"));
+            }
+        }
         let width = ui.available_width();
         let side = if self.hide_properties {
             0.
@@ -760,30 +795,34 @@ impl Editor {
                 }
             });
         });
+        // Keep disconnected zones separate from connected outputs and from
+        // one another. Their IDs are scoped to the model in the saved layer.
+        let mut offline = Zones::new();
+        for target in self.draft.layers.iter().filter_map(|l| l.target) {
+            if !zones.contains_key(&target)
+                && !offline.contains_key(&target)
+                && let Some(items) = canvas::offline_zones(target)
+            {
+                offline.insert(target, items);
+            }
+        }
+        let peak = preview_level(self.position, self.draft.length);
         if zones.is_empty()
-            && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, 0.)
+            && offline.is_empty()
+            && self.draft.layers.iter().all(|l| l.target.is_none())
+            && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, peak)
         {
             preview_chip(ui, rgb, self.draft.level, tr("Preview"));
         }
-        for (&target, items) in zones {
-            let selected = self.draft.selected(target);
-            if selected.matrix_layout().is_some() || !items.iter().any(|(id, _)| selected.uses(*id))
-            {
-                continue;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(output_name(target));
-                for (rank, &(id, label)) in items.iter().enumerate() {
-                    if selected.uses(id)
-                        && let Ok(rgb) = selected.sample(self.position, id, rank, battery, 0.)
-                    {
-                        preview_chip(ui, rgb, selected.level, tr(label));
-                    }
-                }
-            });
+        for (&target, items) in zones.iter().chain(&offline) {
+            self.zone_preview(ui, target, items, battery);
         }
 
-        if ui.input(|i| i.pointer.primary_down()) {
+        self.record_edit(original, ui.input(|i| i.pointer.primary_down()));
+    }
+
+    fn record_edit(&mut self, original: Timeline, dragging: bool) {
+        if dragging {
             if original != self.draft {
                 self.edit_start.get_or_insert(original);
             }

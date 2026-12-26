@@ -185,6 +185,28 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
     }
 }
 
+fn preview_meter(ui: &mut Ui, p: &Product, meter: f32, opened: bool) {
+    use crate::catalog::valkyrie::SIDE;
+    ui.add(
+        eframe::egui::ProgressBar::new(meter)
+            .fill(GREEN)
+            .desired_height(6.),
+    );
+    if !opened {
+        caption(ui, tr("Opening microphone…"));
+    } else if p
+        .controls
+        .iter()
+        .any(|&c| hardware::control_group(c) == SIDE)
+    {
+        // The headset can also feed the dry mic directly into the headphones.
+        caption(
+            ui,
+            trf!("If you hear your voice twice, lower {0}.", tr(SIDE)),
+        );
+    }
+}
+
 impl App {
     pub(super) fn mic_preview(&mut self, ui: &mut Ui, p: &Product, form: &Form) {
         let pid = p.pid;
@@ -223,14 +245,7 @@ impl App {
                     d.insert_temp(id, now);
                     now
                 });
-                ui.add(
-                    eframe::egui::ProgressBar::new(meter)
-                        .fill(GREEN)
-                        .desired_height(6.),
-                );
-                if !s.opened() {
-                    caption(ui, tr("Opening microphone…"));
-                }
+                preview_meter(ui, p, meter, s.opened());
                 if command(ui, tr("Stop mic preview")).clicked() {
                     s.stop();
                 }

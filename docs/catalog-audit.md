@@ -184,6 +184,16 @@ The controller editor also handles per-side deadzone, clutch, circularity and tr
 - [Check your migration](guide.md#first-launch) against your own profiles. Defaults alone cannot establish that a user’s custom actions, layers, timing and firmware settings will transfer.
 - Kitsune PC mode (`1013`) uses SagePC on interface 2 with report 4. All seven editions describe a single strip of 32 LEDs. Synapse reads the first reported region on selector 1 and changes brightness with region 0. UnSynapsed requires one matching RGB strip and verifies its level after the change. Other controllers and any unexpected region list are excluded.
 
+### Studio import and offline layouts
+
+The Synapse 3 `.ChromaEffects` importer reads visual rows and columns from XML. Synapse Studio’s migration code (`main.0b34ec4f.js`, modules 8480, 2904 and 6257) establishes layer order, group visibility, timing units, the two left Shift positions and the Firefly V2 Pro column offset. The [lighting import guide](guide.md#import-studio-lighting) covers approximations and review.
+
+Module 8480 takes the Wheel direction and global canvas center from the first region of the layer. The editor keeps direction across all regions and warns when the center needs local adjustment. Module 2904 has no Synapse 3 Tidal conversion. The Synapse 4 JSON importer still accepts Tidal’s own color pair and speed.
+
+The `preview` rows in `devices/leds.tsv` store visual facts from the Razer lighting manifests for BlackWidow Chroma V2 (`0221`, decimal 545), DeathAdder Elite (`005C`, 92) and Firefly Hard Edition (`0C00`, 3072). They use visual IDs, normalized light bounds, key mappings and groups. Their device dimensions are zero and `-` means no physical LED address. Only the editor and validation of saved scenes can use those maps. Live lookups and frame matching exclude them.
+
+For `0221`, 16 base layouts have matching LED and key data in the manifest. Edition 128 shares layouts 1, 3, 4, 6 and 7. Edition 129 also shares 11 and 12. The Firefly’s edition 1 has the same visual layout as the base mat. The DeathAdder special editions have different visual data and are excluded. Changing these records requires checking the exact model, edition, layout, visible cells and key assignments against the lighting manifest.
+
 ### Compare local manifests
 
 Use `UnSynapsed --check-catalog path/to/AvailableDevices.json` to check the dashboard IDs alone. To review device metadata offline, keep each capture in its original directory structure under a separate root.

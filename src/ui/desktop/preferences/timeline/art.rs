@@ -178,8 +178,8 @@ mod tests {
     use crate::studio::layout;
     #[test]
     fn every_light_contour_matches_a_cell_and_has_a_fill() {
-        for id in layout::models() {
-            for (_, map) in layout::variants(id) {
+        for id in layout::design::models() {
+            for (_, map) in layout::design::variants(id) {
                 let art = get(map.outline);
                 for (n, a) in &art.light {
                     assert!(map.cells.iter().any(|p| p.id == *n));

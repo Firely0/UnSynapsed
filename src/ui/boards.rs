@@ -70,10 +70,11 @@ impl Group {
         board: &mut Board,
         index: usize,
         product: &crate::catalog::Product,
-        layer: Option<&BTreeMap<String, crate::product::Assignment>>,
-        bank: (bool, crate::product::function_row::Row),
+        app: &App,
+        bank: (bool, Option<&str>),
     ) -> Option<usize> {
-        let (shift, row) = bank;
+        let (shift, profile) = bank;
+        let row = app.function_row(product, profile);
         let members = self
             .inputs
             .iter()
@@ -86,13 +87,14 @@ impl Group {
                     .find(|(_, k)| k.id == *id)
             })
             .collect::<Vec<_>>();
-        let active = members.iter().any(|(_, b)| row.editable(product, b, shift));
-        let mapped = |key: &Input| {
-            layer
-                .and_then(|map| map.get(&key.id))
-                .filter(|a| !row.original(product, key, shift, a))
+        let editable = |key: &Input| {
+            App::opens_input(product, row, key, shift)
+                && !app.shift_key_at(product, key, shift, profile)
         };
-        let custom = members.iter().any(|(_, b)| mapped(b).is_some());
+        let active = members.iter().any(|(_, b)| editable(b));
+        let custom = members
+            .iter()
+            .any(|(_, b)| app.action_at(product, b, shift, profile).1);
         let tip = members
             .iter()
             .map(|(_, b)| input_caption(&b.label))
@@ -127,14 +129,17 @@ impl Group {
             .show(|ui| {
                 for (i, key) in &members {
                     let mut title = input_caption(&key.label);
-                    if let Some(current) = mapped(key) {
-                        title.push_str("  ·  ");
-                        title.push_str(&product_page::assignment_text(current, product));
-                    }
-                    if ui
-                        .add_enabled(row.editable(product, key, shift), Button::new(title))
-                        .clicked()
+                    let (label, changed, kind) = app.action_at(product, key, shift, profile);
+                    if changed
+                        || kind == "Modifier"
+                        || shift
+                            && crate::catalog::onboard::inputs::route(product, key)
+                                .is_some_and(|r| r.local_layers(product.model))
                     {
+                        title.push_str("  ·  ");
+                        title.push_str(&label);
+                    }
+                    if ui.add_enabled(editable(key), Button::new(title)).clicked() {
                         selected = Some(*i);
                         ui.close();
                     }

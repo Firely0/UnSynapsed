@@ -190,6 +190,24 @@ fn radio_name(pid: u16) -> &'static str {
         .map_or(tr("Choose a device"), |m| m.1)
 }
 
+// Compatibility belongs to the model, including its cable and Bluetooth
+// pages. These names must never become selectable connections on their own.
+pub(super) fn compatible_receivers(ui: &mut Ui, model: u16) {
+    let radios = MICE.iter().chain(KEYBOARDS).filter(|(pid, _)| {
+        crate::catalog::PRODUCTS
+            .get(pid)
+            .is_some_and(|p| p.model == model)
+    });
+    let names = RECEIVERS
+        .iter()
+        .filter(|(id, _)| radios.clone().any(|(pid, _)| supports(*id, *pid)))
+        .map(|(id, name)| format!("{name} ({id:04X})"))
+        .collect::<Vec<_>>();
+    if !names.is_empty() {
+        caption(ui, trf!("Compatible receivers · {0}", names.join(" · ")));
+    }
+}
+
 use crate::wifi::{self, Candidate, Controls, Light, Request, Response, Setting};
 use std::sync::mpsc::Receiver;
 use zeroize::{Zeroize, Zeroizing};
@@ -733,15 +751,22 @@ impl App {
             } else if d.pairing.is_some() || d.checking {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(if d.pairing.is_some() {
+                    ui.label(if d.scanning() {
                         tr("Wake the device near the receiver. Press a button to make it discoverable…")
                     } else {
                         tr("Checking the receiver…")
                     });
                 });
-                if d.pairing.is_some() {
+                if matches!(d.pairing, Some(PairStage::Confirmed)) {
                     caption(ui, tr("Stopping the check cannot undo a pairing already sent."));
                 }
+            } else if matches!(d.receiver, DOCK | crate::pairing::DOCK_PRO)
+                && d.radios.is_some_and(|r| r.available(Kind::Mouse) && !r.available(Kind::Keyboard))
+            {
+                ui.label(trf!(
+                    "Charging alone doesn’t pair the mouse. Choose “{0}”, then press a mouse button near the dock.",
+                    tr("Scan for mouse")
+                ));
             } else if !d.message.is_empty() {
                 ui.label(notice(&d.message));
             }
@@ -801,4 +826,21 @@ impl App {
             self.wifi.hue.save_failed = !self.save_hue_settings();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_accepted_exit_waits_for_wireless_teardown_without_reopening_draft_prompts() {
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.seq.steps.push(Step::Delay(100));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.wifi.pending = Some(rx);
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.finish_exit(ctx));
+    assert!(!app.closing && app.exit_after_io);
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+    assert!(!app.closing && app.exit_after_io);
+    app.wifi.pending = None;
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+    assert!(app.closing && !app.exit_after_io);
 }

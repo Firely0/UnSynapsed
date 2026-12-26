@@ -23,18 +23,8 @@ impl Pad {
         &mut self,
         mut send: impl FnMut(Signal, Sample<'static>) -> Result<()>,
     ) -> Result<()> {
-        let mut buf = [0; 256];
-        for (source, len, device) in &self.inputs {
-            for _ in 0..32 {
-                let n = device.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                anyhow::ensure!(n == *len, "Keypad report does not match its USB descriptor");
-                let state = hid::decode(self.pid, *source, &buf[..n])?;
-                self.board.update(*source, state, &mut send)?;
-            }
-        }
-        Ok(())
+        hid::drain(self.pid, &self.inputs, LocalInput::read, |source, state| {
+            self.board.update(source, state, &mut send)
+        })
     }
 }

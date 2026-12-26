@@ -8,11 +8,36 @@ use anyhow::{Context, bail};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Live {
     pub screen: Option<Area>,
+    pub rate: ambient::Rate,
     pub random: bool,
 }
 #[derive(Clone, Copy, Default, Debug, PartialOrd, Ord, PartialEq, Eq)]
 pub struct Area(pub [u8; 4]);
 pub const SIZE_KEYS: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
+pub const FPS_KEY: &str = "Frame rate";
+pub const MAP_KEY: &str = "Map colors to LEDs";
+
+pub fn ambient_settings<'a>(
+    get: impl Fn(&str) -> Option<&'a Preference>,
+) -> Result<(Area, ambient::Rate)> {
+    let mut rect = [0, 0, 100, 100];
+    for (value, name) in rect.iter_mut().zip(SIZE_KEYS) {
+        if let Some(pref) = get(name) {
+            let Preference::Number(n @ 0..=100) = *pref else {
+                bail!("Choose a screen region within the display.");
+            };
+            *value = n as u8;
+        }
+    }
+    let area = Area(rect);
+    area.rect(100, 100)?;
+    let rate = match get(FPS_KEY) {
+        None => ambient::Rate::default(),
+        Some(Preference::Number(n)) => ambient::Rate::from_fps(*n)?,
+        Some(_) => bail!("Invalid lighting frame rate"),
+    };
+    Ok((area, rate))
+}
 pub fn handles(pid: u16) -> bool {
     strips::spec(pid).is_some() || separate_brightness(pid)
 }
@@ -86,23 +111,20 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
     };
     let random =
         matches!(kind, Kind::Breathing | Kind::Starlight) && text("Color Mode") == "Random";
-    let screen = if ambient {
-        let [l, t, r, b] = SIZE_KEYS;
-        let rect = [number(l, 0), number(t, 0), number(r, 100), number(b, 100)];
-        ensure!(
-            rect.iter().all(|v| (0..=100).contains(v)),
-            "Choose a screen region within the display."
-        );
-        let a = Area(rect.map(|v| v as u8));
-        a.rect(100, 100)?;
-        Some(a)
+    let (screen, rate) = if ambient {
+        let (area, rate) = ambient_settings(&get)?;
+        (Some(area), rate)
     } else {
-        None
+        (None, ambient::Rate::default())
     };
     let mut layer = Layer::new(kind, DURATION);
     layer.name = effect.into();
     layer.target = Some(target);
-    layer.quick = Some(Live { screen, random });
+    layer.quick = Some(Live {
+        screen,
+        rate,
+        random,
+    });
     if !random && !ambient && matches!(kind, Kind::Static | Kind::Breathing | Kind::Starlight) {
         let a = rgb("Color").context("Choose a color.")?;
         let b = if text("Color Mode") == "Two colors" {
@@ -198,6 +220,28 @@ pub fn make<'a>(
         let zone =
             (!linked && get(&presets::port_key(Some(id), "Quick Effect")).is_some()).then_some(id);
         let mut l = layer(output, |k| get(&presets::port_key(zone, k)))?;
+        if l.quick.is_some_and(|q| q.screen.is_some()) {
+            // Stale preferences can name an effect missing from the menu.
+            // Only expose a route that can relinquish live ownership.
+            ensure!(
+                strips::spec(pid).is_some()
+                    || (pid == oled::RECEIVER && ids == [0] && map.is_none()),
+                "Choose a compatible lighting device."
+            );
+        }
+        // Existing presets and single-zone controllers keep the uniform
+        // sampler. A saved checkbox alone cannot establish a strip layout.
+        if let Some((_, rate)) = l.screen()
+            && strips::spec(pid).is_some()
+            && get(&presets::port_key(zone, MAP_KEY)) == Some(&Preference::Toggle(true))
+        {
+            l.projection = Some(ambient::Projection::port(
+                map.context("Check the ARGB layout")?,
+                id,
+                linked,
+                rate,
+            )?);
+        }
         if let Some(cells) = cells {
             l.pixels = Some(layout::Selection { layout: 0, cells });
         } else {
@@ -214,7 +258,127 @@ pub fn make<'a>(
 }
 #[cfg(test)]
 mod tests {
+    use super::ambient::Rate;
     use super::*;
+    #[test]
+    fn ambient_preferences_preserve_existing_rates_and_reject_invalid_data() -> Result<()> {
+        let full = Area([0, 0, 100, 100]);
+        assert_eq!(ambient_settings(|_| None)?, (full, Rate::Five));
+        for rate in Rate::ALL {
+            let value = Preference::Number(rate.fps() as i32);
+            assert_eq!(
+                ambient_settings(|k| (k == FPS_KEY).then_some(&value))?,
+                (full, rate)
+            );
+        }
+        for invalid in [
+            Preference::Number(-1),
+            Preference::Number(0),
+            Preference::Number(3),
+            Preference::Number(15),
+            Preference::Number(30),
+            Preference::Number(i32::MAX),
+            Preference::Choice("10".into()),
+            Preference::Toggle(true),
+        ] {
+            let err = ambient_settings(|k| (k == FPS_KEY).then_some(&invalid)).unwrap_err();
+            assert_eq!(err.to_string(), "Invalid lighting frame rate");
+        }
+        for name in SIZE_KEYS {
+            for invalid in [
+                Preference::Number(-1),
+                Preference::Number(101),
+                Preference::Toggle(false),
+            ] {
+                assert!(ambient_settings(|k| (k == name).then_some(&invalid)).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_strip_rows_keep_physical_addresses_and_share_the_linked_canvas() -> Result<()> {
+        use ambient::{Grid, TILES};
+        for pid in [strips::USB, strips::WIRELESS] {
+            let wired = strips::Wiring::default().layout(
+                pid,
+                Some(&strips::Ports {
+                    physical: [12, 0, 12, 0, 0, 0],
+                    configured: [0; 6],
+                }),
+            )?;
+            let mut prefs = BTreeMap::from([(
+                presets::port_key(None, "Quick Effect"),
+                Preference::Choice("Ambient".into()),
+            )]);
+            let ids = [26, 27, 28];
+            let Program::Layers(legacy) = make(pid, &ids, Some(&wired), |k| prefs.get(k))? else {
+                unreachable!()
+            };
+            assert!(legacy.layers.iter().all(|l| l.projection.is_none()));
+            prefs.insert(presets::port_key(None, MAP_KEY), Preference::Toggle(true));
+            assert!(make(pid, &ids, None, |k| prefs.get(k)).is_err());
+            let Program::Layers(mut t) = make(pid, &ids, Some(&wired), |k| prefs.get(k))? else {
+                unreachable!()
+            };
+            assert_eq!(t.layers.len(), 2);
+            let before = serde_json::to_vec(&t)?;
+            let top = [201, 30, 12];
+            let bottom = [15, 70, 234];
+            let grid = Grid(std::array::from_fn(|i| {
+                if i < TILES / 2 { top } else { bottom }
+            }));
+            for layer in &mut t.layers {
+                layer.projection.as_mut().unwrap().apply(&grid);
+            }
+            for cell in wired.visible() {
+                assert!(cell.region == 26 || cell.region == 28);
+                let index = usize::from(cell.region == 28);
+                assert!(
+                    t.layers[index]
+                        .pixels
+                        .as_ref()
+                        .unwrap()
+                        .cells
+                        .contains(&cell.id)
+                );
+                assert_eq!(
+                    t.pixel(0, cell.region, &wired, cell, 0.)?,
+                    [top, bottom][index]
+                );
+            }
+            assert_eq!(before, serde_json::to_vec(&t)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_mapping_preference_cannot_turn_a_headset_into_a_strip() -> Result<()> {
+        let prefs = BTreeMap::from([
+            (
+                presets::port_key(None, "Quick Effect"),
+                Preference::Choice("Ambient".into()),
+            ),
+            (presets::port_key(None, MAP_KEY), Preference::Toggle(true)),
+        ]);
+        let Program::Layers(t) = make(oled::RECEIVER, &[0], None, |k| prefs.get(k))? else {
+            unreachable!()
+        };
+        assert!(t.layers[0].projection.is_none() && t.layers[0].pixels.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_screen_effect_does_not_activate_a_cooler_or_speaker() {
+        let effect = presets::port_key(None, "Quick Effect");
+        let choice = Preference::Choice("Ambient".into());
+        let source = |key: &str| (key == effect).then_some(&choice);
+        for pid in [hanbo::PID, v2::V2, v2::PRO] {
+            assert!(make(pid, &[17, 16], None, source).is_err(), "{pid:04X}");
+        }
+        assert!(make(oled::RECEIVER, &[17], None, source).is_err());
+        assert!(make(oled::RECEIVER, &[0], None, source).unwrap().screen());
+    }
     #[test]
     fn temporary_per_port_program_does_not_change_studio_files() -> Result<()> {
         let pid = strips::WIRELESS;

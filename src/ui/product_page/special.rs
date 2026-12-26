@@ -27,6 +27,12 @@ fn playback_caption(p: &Product, input: &str, caption: &local::Caption) -> Strin
         ),
         Caption::Default(Some(key)) => format!("{input} → {} · {}", key_name(*key), tr("Default")),
         Caption::Default(None) => format!("{input} · {}", tr("Default")),
+        Caption::Layers(layers) => format!(
+            "{} · {}\nHypershift · {}",
+            tr("Standard"),
+            playback_caption(p, input, &layers[0]),
+            playback_caption(p, input, &layers[1]),
+        ),
         Caption::Bank(maps) => maps
             .iter()
             .map(|(id, target)| format!("{id} · {}", playback_caption(p, input, target)))
@@ -115,7 +121,11 @@ impl App {
             } else {
                 heading(ui, &input_caption(&b.label));
             }
-            ui.label(tr(route.description()));
+            if route == Route::StickGroup && layer == 1 {
+                ui.label(tr("Hold a Standard key mapped to Hypershift to use this layer."));
+            } else {
+                ui.label(tr(route.description()));
+            }
             windows_filter_hint(ui, route, p.pid);
             if route == Route::StickGroup {
                 direction_choice(ui, &mut eight);
@@ -123,7 +133,11 @@ impl App {
                     if inputs::route(p, key) != Some(Route::Stick(eight)) || !key.assignment_allowed(p) {
                         continue;
                     }
-                    let current = set.and_then(|s| s.entries[&s.selected][0].get(&key.id));
+                    if layer == 1 && set.and_then(|s| s.entries[&s.selected][0].get(&key.id))
+                        .is_some_and(|a| a.binding.kind == ActionKind::HyperShift) {
+                        continue;
+                    }
+                    let current = set.and_then(|s| s.entries[&s.selected][layer].get(&key.id));
                     let input = input_caption(&key.label);
                     let label = match current {
                         Some(a) => format!("{input} → {}", assignment_text(a, p)),
@@ -158,7 +172,6 @@ impl App {
             command(ui, tr("Close")).clicked()
         });
         if let Some((index, assignment)) = direction {
-            self.product.layer = 0;
             self.product.start_assignment(index);
             self.product.draft = assignment;
         } else if clear || save {
@@ -504,6 +517,14 @@ impl App {
                 }
             }
             if armed == 0 && replacing == 0 && s.checked != 0 {
+                if s.missing_modifier() {
+                    caption(
+                        ui,
+                        tr(
+                            "Select a Hypershift key for each keymap with a selected secondary action.",
+                        ),
+                    );
+                }
                 if s.permits_native() {
                     if ui
                         .checkbox(&mut s.keep_native, tr("Keep original actions too"))
@@ -668,11 +689,12 @@ impl App {
     }
 
     fn local_assignment_picker(&mut self, ui: &mut Ui, p: &Product, eight: bool) {
+        let shift = self.product.layer == 1 && crate::product::keymaps::supported(p.model);
         let entries = self
             .library
             .products
             .get(&p.model)
-            .map(|s| &s.entries[&s.selected][0]);
+            .map(|s| &s.entries[&s.selected][usize::from(shift)]);
         let mut selected = None;
         ComboBox::from_id_salt(("local-assign", p.pid))
             .selected_text(tr("Assign a control…"))
@@ -683,12 +705,13 @@ impl App {
                         continue;
                     };
                     if !b.assignment_allowed(p)
+                        || self.shift_key_at(p, b, shift, None)
                         || matches!(route, Route::Stick(mode) if mode != eight)
                     {
                         continue;
                     }
                     let custom = entries.is_some_and(|map| map.contains_key(&b.id))
-                        || super::analog::saved(&self.library, p, b).is_some();
+                        || !shift && super::analog::saved(&self.library, p, b).is_some();
                     let mut label = hand::caption(p, b);
                     if custom && route == Route::Special {
                         let (output, _, _) = self.action_at(p, b, false, None);

@@ -1,0 +1,440 @@
+//! The 0.4.0 desktop preserves unknown top-level keys but rewrites each
+//! timeline. It also rejects the entire settings file for one unknown
+//! pixel layout. Keep editor options and offline layouts in extensions.
+use super::Preferences;
+use crate::studio::{
+    Timeline,
+    ambient::{Extents, Preset},
+};
+use crate::ui::studio::{offline_layer, offline_only};
+use anyhow::{Result, ensure};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, collections::BTreeMap};
+
+const EXTENSION: &str = "studio_ambient_v1";
+const PREVIEWS: &str = "studio_preview_v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    scene: [u8; 32],
+    extents: Extents,
+    preset: Option<Preset>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    timeline: Timeline,
+    visible_in_legacy: bool,
+}
+
+fn needs_preview(t: &Timeline) -> bool {
+    t.layers
+        .iter()
+        .any(|l| l.pixels.is_some() && offline_layer(l))
+}
+
+// Preserve enabled and hidden layers for every supported output exactly.
+// Keeping the clock and positions matters for synchronized travel effects.
+// Never turn a pixel selection into a whole-device layer.
+fn legacy_view(t: &Timeline) -> Timeline {
+    let mut view = t.clone();
+    view.layers.retain(|l| !offline_layer(l));
+    view.extents.clear();
+    view.ambient = None;
+    view
+}
+
+// The key alone is insufficient. An older build could have replaced the
+// timeline with a new one under the same name.
+fn identity(t: &Timeline) -> Result<[u8; 32]> {
+    let mut id = [0; 32];
+    id.copy_from_slice(digest(&SHA256, &serde_json::to_vec(t)?).as_ref());
+    Ok(id)
+}
+
+impl Preferences {
+    pub(super) fn check_preview_link(&self, name: &str, t: &Timeline) -> Result<()> {
+        // Removing the last supported layer would leave a game or shortcut
+        // pointing to a free name in 0.4.0, where it could be reused.
+        ensure!(
+            !needs_preview(t) || !offline_only(t) || !self.scene_linked(name),
+            "Use Save as copy to keep the linked timeline and save this offline preview."
+        );
+        Ok(())
+    }
+
+    pub(super) fn portable_preferences(&self) -> Result<Cow<'_, Self>> {
+        if !self
+            .timelines
+            .values()
+            .any(|t| t.has_ambient_settings() || needs_preview(t))
+        {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut disk = self.clone();
+        let mut options = BTreeMap::new();
+        let mut previews = BTreeMap::new();
+        for (name, mut t) in std::mem::take(&mut disk.timelines) {
+            if needs_preview(&t) {
+                t.validate()?;
+                let visible_in_legacy = self.scene_linked(&name);
+                if visible_in_legacy {
+                    self.check_preview_link(&name, &t)?;
+                    let view = legacy_view(&t);
+                    view.validate()?;
+                    disk.timelines.insert(name.clone(), view);
+                }
+                previews.insert(
+                    name,
+                    Preview {
+                        timeline: t,
+                        visible_in_legacy,
+                    },
+                );
+                continue;
+            }
+            if t.has_ambient_settings() {
+                t.validate()?;
+                let extents = std::mem::take(&mut t.extents);
+                let preset = t.ambient.take();
+                options.insert(
+                    name.clone(),
+                    Options {
+                        scene: identity(&t)?,
+                        extents,
+                        preset,
+                    },
+                );
+            }
+            disk.timelines.insert(name, t);
+        }
+        if !options.is_empty() {
+            disk.extensions
+                .insert(EXTENSION.into(), serde_json::to_value(options)?);
+        }
+        if !previews.is_empty() {
+            disk.extensions
+                .insert(PREVIEWS.into(), serde_json::to_value(previews)?);
+        }
+        Ok(Cow::Owned(disk))
+    }
+
+    pub(super) fn restore_scene_options(&mut self) -> Result<()> {
+        if let Some(data) = self.extensions.remove(EXTENSION) {
+            let options: BTreeMap<String, Options> = serde_json::from_value(data)?;
+            for (name, settings) in options {
+                if let Some(t) = self.timelines.get_mut(&name) {
+                    ensure!(!t.has_ambient_settings(), "Duplicate lighting name");
+                    if identity(t)? == settings.scene {
+                        t.extents = settings.extents;
+                        t.ambient = settings.preset;
+                    }
+                }
+            }
+        }
+        if let Some(data) = self.extensions.remove(PREVIEWS) {
+            let previews: BTreeMap<String, Preview> = serde_json::from_value(data)?;
+            let mut copies = Vec::new();
+            for (name, preview) in previews {
+                let t = preview.timeline;
+                ensure!(
+                    !name.is_empty() && needs_preview(&t),
+                    "Invalid lighting scene"
+                );
+                let restore = if preview.visible_in_legacy {
+                    let view = legacy_view(&t);
+                    view.validate()?;
+                    self.timelines.get(&name) == Some(&view)
+                } else {
+                    !self.scene_name_taken(&name)
+                };
+                if restore {
+                    self.timelines.insert(name, t);
+                } else {
+                    copies.push((name, t));
+                }
+            }
+            // A legacy edit, rename or replacement wins. Keep the complete
+            // scene under a free name without inheriting any stale triggers.
+            for (name, t) in copies {
+                let stem = name.chars().take(39).collect::<String>();
+                for n in 2.. {
+                    let copy = format!("{stem} ({n})");
+                    if !self.scene_name_taken(&copy) {
+                        self.timelines.insert(copy, t);
+                        break;
+                    }
+                }
+            }
+        }
+        // Preferences::decode validates the reassembled timelines next.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::{Kind, Layer, Output, Program, ambient::Rate, layout};
+    use crate::ui::studio::{Startup, StartupScope, saved_playback};
+
+    fn preview(model: u16, id: u8) -> Timeline {
+        let target = Output::Product(model);
+        let mut t = Timeline::default();
+        t.layers[0].target = Some(target);
+        t.layers[0].pixels = Some(layout::Selection {
+            layout: id,
+            cells: layout::design::find(model, id).unwrap().all(),
+        });
+        t.positions.insert(target, [-200, 150]);
+        t.extents.insert(target, [500, 250]);
+        t.ambient = Some(Preset {
+            region: [5, 8, 98, 75],
+            spatial: true,
+            rate: Rate::Five,
+            tuning: Default::default(),
+            overlay: None,
+        });
+        t
+    }
+
+    // Like v0.4.0, deserialize the desktop without restoring extensions, then
+    // require a live layout for every pixel selection, including hidden ones.
+    fn legacy(p: &Preferences) -> Result<Preferences> {
+        let old: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&p.portable_preferences()?)?)?;
+        for t in old.timelines.values() {
+            t.validate()?;
+            assert!(!t.has_ambient_settings());
+            for l in &t.layers {
+                if let Some(s) = &l.pixels {
+                    let Some(Output::Product(id)) = l.target else {
+                        panic!()
+                    };
+                    let map = layout::find(id, s.layout).unwrap();
+                    assert!(map.frames && !s.cells.is_empty() && s.cells.is_subset(&map.all()));
+                }
+            }
+        }
+        Ok(old)
+    }
+
+    #[test]
+    fn legacy_desktop_keeps_offline_scenes_without_exposing_unknown_maps() -> Result<()> {
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Day".into(), Timeline::default());
+        for (model, id) in [(0x0221, 12), (0x005c, 0), (0x0c00, 0)] {
+            prefs
+                .timelines
+                .insert(format!("{model:04X}"), preview(model, id));
+        }
+        prefs
+            .extensions
+            .insert("future".into(), serde_json::json!([1, 2]));
+        // First development builds saved these maps inline.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.json");
+        std::fs::write(&path, serde_json::to_vec(&prefs)?)?;
+        assert!(Preferences::read(&path)? == prefs);
+        prefs.save(&path, &prefs)?;
+        let mut old = legacy(&prefs)?;
+        assert_eq!(old.timelines.len(), 1);
+        assert_eq!(old.timelines["Day"], prefs.timelines["Day"]);
+        assert!(!old.extensions.contains_key(EXTENSION));
+        assert!(old.extensions.contains_key(PREVIEWS));
+        old.start_in_tray = true;
+        std::fs::write(&path, serde_json::to_vec(&old)?)?;
+        prefs.start_in_tray = true;
+        assert!(Preferences::read(&path)? == prefs);
+        // Malformed extension data must not overwrite the old settings.
+        old.extensions.get_mut(PREVIEWS).unwrap()["0221"]["timeline"]["layers"][0]["pixels"]["cells"] =
+            serde_json::json!([]);
+        let bytes = serde_json::to_vec(&old)?;
+        std::fs::write(&path, &bytes)?;
+        assert!(Preferences::read(&path).is_err());
+        assert!(prefs.save(&path, &prefs).is_err());
+        assert_eq!(std::fs::read(&path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_library_is_editable_and_exported_in_full_but_cannot_be_bound_for_playback()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = eframe::egui::Context::default();
+        let mut prefs = Preferences::default();
+        let mut t = preview(0x005c, 0);
+        prefs.timelines.insert("Offline".into(), t.clone());
+        t.layers.push(Layer::new(Kind::Static, t.length));
+        prefs.timelines.insert("Mixed".into(), t);
+        prefs.save(&dir.path().join("desktop.json"), &Preferences::default())?;
+        assert!(legacy(&prefs)?.timelines.is_empty());
+        let mut app = crate::ui::App::workspace(&ctx);
+        app.test_desktop(&dir);
+        assert_eq!(app.timelines(), &prefs.timelines);
+        assert!(!app.room_scenes().contains_key("Offline"));
+        assert!(app.room_scenes().contains_key("Mixed"));
+        assert!(app.startup_lighting().is_empty());
+        let path = crate::studio::exchange::export(dir.path(), app.timelines().clone())?;
+        let entries = crate::studio::exchange::open(&path)?;
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert!(!entry.selected);
+            assert_eq!(entry.data.as_ref(), prefs.timelines.get(&entry.title));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_mixed_scene_keeps_only_the_exact_supported_outputs_on_legacy() -> Result<()> {
+        let mut t = preview(0x0221, 12);
+        let mut wave = Layer::new(Kind::Wave, t.length);
+        wave.target = Some(Output::Mouse);
+        wave.mask.insert(4);
+        wave.start = 245;
+        wave.reverse = true;
+        t.layers.push(wave);
+        t.positions.insert(Output::Mouse, [340, -80]);
+        t.extents.insert(Output::Mouse, [123, 145]);
+        let target = Output::Product(0x0226);
+        let mut keys = Layer::new(Kind::Static, t.length);
+        keys.target = Some(target);
+        keys.pixels = Some(layout::Selection {
+            layout: 3,
+            cells: layout::find(0x0226, 3)
+                .unwrap()
+                .all()
+                .into_iter()
+                .take(2)
+                .collect(),
+        });
+        t.layers.push(keys);
+        let mut prefs = Preferences::default();
+        let content = Startup::fingerprint(Output::Mouse, &saved_playback(&t)).unwrap();
+        prefs.startup_lighting.insert(
+            Output::Mouse,
+            Startup {
+                name: "Night".into(),
+                scope: StartupScope {
+                    endpoint: "test".into(),
+                    profile: None,
+                    local: false,
+                    slot: None,
+                },
+                content,
+            },
+        );
+        prefs.timelines.insert("Night".into(), t.clone());
+        let mut old = legacy(&prefs)?;
+        let visible = &old.timelines["Night"];
+        assert_eq!(visible.layers, t.layers[1..]);
+        assert_eq!(visible.positions, t.positions);
+        for output in [Output::Mouse, target] {
+            assert_eq!(
+                saved_playback(&t).for_output(output),
+                saved_playback(visible).for_output(output)
+            );
+        }
+        let loaded = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert!(loaded == prefs);
+        let mut renamed = old.clone();
+        let renamed_view = renamed.timelines.remove("Night").unwrap();
+        renamed.timelines.insert("Sun".into(), renamed_view.clone());
+        let renamed = Preferences::decode(Some(&serde_json::to_vec(&renamed)?))?;
+        assert_eq!(renamed.timelines["Sun"], renamed_view);
+        assert_eq!(renamed.timelines["Night (2)"], t);
+        assert!(!renamed.timelines.contains_key("Night"));
+        assert!(renamed.startup_lighting.is_empty());
+        old.timelines.get_mut("Night").unwrap().level = 63;
+        let changed = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert_eq!(changed.timelines["Night"], old.timelines["Night"]);
+        assert_eq!(changed.timelines["Night (2)"], t);
+        assert!(changed.startup_lighting.is_empty());
+        assert!(!changed.scene_linked("Night (2)"));
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&legacy(&changed)?)?))? == changed);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_name_conflicts_and_missing_links_never_retarget_a_hidden_scene() -> Result<()> {
+        let mut prefs = Preferences::default();
+        let mut t = preview(0x005c, 0);
+        t.extents.clear();
+        t.ambient = None;
+        prefs.timelines.insert("Night".into(), t.clone());
+        prefs.timelines.insert("Night (2)".into(), t.clone());
+        prefs.timelines.insert("Dock".into(), t.clone());
+        let mut old = legacy(&prefs)?;
+        assert!(old.timelines.is_empty());
+        old.scenes.insert("Night".into(), Default::default());
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(Output::Mouse, "Night (3)".into());
+        game.scenes.insert(Output::Dock, "Dock".into());
+        old.games.insert("game.exe".into(), game);
+        let loaded = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert!(loaded.scenes == old.scenes && loaded.games == old.games);
+        assert_eq!(loaded.timelines["Night (2)"], prefs.timelines["Night (2)"]);
+        assert_eq!(loaded.timelines["Night (4)"], t);
+        assert!(!loaded.timelines.contains_key("Night (3)"));
+        assert_eq!(loaded.timelines["Dock (2)"], t);
+        assert!(!loaded.timelines.contains_key("Dock"));
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_survives_unrelated_legacy_edits_but_cannot_transfer_to_another_timeline()
+    -> Result<()> {
+        let mut t = Timeline {
+            ambient: Some(Preset {
+                region: [5, 8, 98, 75],
+                spatial: true,
+                rate: Rate::Five,
+                tuning: Default::default(),
+                overlay: None,
+            }),
+            ..Default::default()
+        };
+        t.positions.insert(Output::Product(0x226), [0, 0]);
+        t.extents.insert(Output::Product(0x226), [300, 95]);
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Sun".into(), t.clone());
+        prefs
+            .extensions
+            .insert("unrelated".into(), serde_json::json!({"future":true}));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        prefs.save(&path, &Preferences::default())?;
+        assert!(Preferences::read(&path)? == prefs);
+
+        // Simulate the 0.4.0 round trip. It can only see the base scene and
+        // keeps all unrecognized desktop fields in its flattened extensions.
+        let mut old: Preferences = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(!old.timelines["Sun"].has_ambient_settings());
+        assert!(old.extensions.contains_key(EXTENSION));
+        old.start_in_tray = true;
+        let loaded = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert!(loaded.start_in_tray);
+        assert_eq!(loaded.timelines["Sun"], t);
+        assert_eq!(loaded.extensions, prefs.extensions);
+        assert!(!Program::Layers(loaded.timelines["Sun"].clone()).screen());
+        old.timelines.get_mut("Sun").unwrap().level = 85;
+        let changed = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert!(!changed.timelines["Sun"].has_ambient_settings());
+        assert_eq!(changed.timelines["Sun"].level, 85);
+        assert!(
+            !changed
+                .portable_preferences()?
+                .extensions
+                .contains_key(EXTENSION)
+        );
+
+        // Invalid settings bound to a matching scene must fail validation.
+        let mut invalid = serde_json::to_value(prefs.portable_preferences()?)?;
+        invalid[EXTENSION]["Sun"]["preset"]["region"] = serde_json::json!([50, 0, 50, 95]);
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&invalid)?)).is_err());
+        Ok(())
+    }
+}

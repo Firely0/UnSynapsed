@@ -9,6 +9,8 @@ use std::{
 };
 mod chroma;
 const LIMIT: u64 = 16 * 1024 * 1024;
+const PREVIEW: &str = " supports offline preview only in Studio.";
+const SPLIT: &str = "This scene is split into separate timelines of up to 32 layers.";
 const EXT: &str = "unsynapsed-lighting";
 
 pub fn accepts(path: &Path) -> bool {
@@ -28,6 +30,20 @@ pub struct Entry {
     pub selected: bool,
 }
 impl Entry {
+    /// Show the scope of an import before any effect-specific warnings.
+    pub fn review_notes(&self) -> impl Iterator<Item = &str> {
+        self.notes
+            .get(SPLIT)
+            .into_iter()
+            .chain(self.notes.iter().filter(|s| s.ends_with(PREVIEW)))
+            .chain(
+                self.notes
+                    .iter()
+                    .filter(|s| *s != SPLIT && !s.ends_with(PREVIEW)),
+            )
+            .map(String::as_str)
+    }
+
     fn new(title: &str) -> Self {
         Self {
             title: title
@@ -48,6 +64,19 @@ impl Entry {
             Ok(t)
         }) {
             Ok(t) => {
+                // Native backups can target an offline-only model even when
+                // "All zones" was saved without a set of individual pixels.
+                for layer in &t.layers {
+                    if let Some(out @ Output::Product(id)) = layer.target
+                        && layout::design::preview_only(id)
+                    {
+                        self.notes.insert(format!("{}{PREVIEW}", out.name()));
+                    }
+                    if layer.enabled() && layer.kind == Kind::Audio && !crate::meter::AVAILABLE {
+                        self.notes
+                            .insert("Audio Meter requires Windows audio output metering".into());
+                    }
+                }
                 self.data = Some(t);
                 self.selected = self.notes.is_empty();
             }
@@ -62,7 +91,10 @@ fn parse(bytes: &[u8], native: bool) -> Result<Vec<Entry>> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     if native {
         let b: Backup = serde_json::from_slice(bytes)?;
-        ensure!(b.version == 1, "Unsupported lighting backup version.");
+        ensure!(
+            matches!(b.version, 1 | 2),
+            "Unsupported lighting backup version."
+        );
         ensure!(
             (1..=256).contains(&b.timelines.len()),
             "Choose a backup with 1 to 256 timelines."
@@ -108,8 +140,11 @@ pub fn export(folder: &Path, scenes: BTreeMap<String, Timeline>) -> Result<PathB
         ensure!(!name.trim().is_empty(), "Enter a name before exporting.");
         t.validate()?;
     }
+    // Older readers ignore unknown timeline fields. Only require the new
+    // format when importing as v1 would silently lose part of the scene.
+    let extended = scenes.values().any(Timeline::has_ambient_settings);
     let bytes = serde_json::to_vec(&Backup {
-        version: 1,
+        version: if extended { 2 } else { 1 },
         timelines: scenes,
     })?;
     ensure!(bytes.len() as u64 <= LIMIT, "Export fewer scenes at once.");
@@ -150,10 +185,50 @@ mod tests {
         let next = export(d.path(), library)?;
         assert_ne!(main, next);
         assert_eq!(main.parent(), Some(d.path()));
+        assert_eq!(
+            serde_json::from_slice::<Backup>(&fs::read(&main)?)?.version,
+            1
+        );
         let entries = open(&main)?;
         assert_eq!(entries[0].data.as_ref(), Some(&t));
         assert!(entries[0].selected);
         assert!(parse(br#"{"version":3,"timelines":{}}"#, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_extended_exports_require_a_new_reader_and_never_request_a_screen() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut resized = Timeline::default();
+        resized.positions.insert(Output::Product(0x226), [100, 20]);
+        resized.extents.insert(Output::Product(0x226), [640, 130]);
+        let edited = Timeline {
+            ambient: Some(ambient::Preset {
+                region: [25, 0, 65, 80],
+                spatial: true,
+                rate: ambient::Rate::Ten,
+                tuning: Default::default(),
+                overlay: Some((Blend::Normal, 75)),
+            }),
+            ..Default::default()
+        };
+        for extended in [resized, edited] {
+            let scenes = BTreeMap::from([
+                ("Ambient".into(), extended.clone()),
+                ("Standard".into(), Timeline::default()),
+            ]);
+            let path = export(d.path(), scenes)?;
+            let saved: Backup = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(saved.version, 2);
+            let entries = open(&path)?;
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].data.as_ref(), Some(&extended));
+            assert!(
+                entries
+                    .into_iter()
+                    .all(|e| e.selected && !Program::Layers(e.data.unwrap()).screen())
+            );
+        }
         Ok(())
     }
 }

@@ -137,6 +137,7 @@ fn select_existing(
     link: &mut Link,
     ticket: &Switch,
     live: &mut crate::live_effects::LiveEffects,
+    blocked: &Arc<AtomicBool>,
 ) -> Result<(Slot, Slot)> {
     ensure!(
         ticket.pid == link.pid && matches!(link.pid, DOCK | DONGLE | WIRED),
@@ -162,8 +163,10 @@ fn select_existing(
     };
     ticket.check(&before, &dest)?;
     if old != id {
-        live.end_games(link, &Default::default())?;
-        live.stop_preview(link, None)?;
+        lighting_groups::temporary_lighting(blocked, || {
+            live.end_games(link, &Default::default())?;
+            live.stop_preview(link, None)
+        })?;
     }
     link.verify()?;
     ensure!(
@@ -265,7 +268,8 @@ impl Session {
         } else {
             false
         };
-        let (previous, selected) = select_existing(l, &ticket, &mut self.live)?;
+        let (previous, selected) =
+            select_existing(l, &ticket, &mut self.live, &self.lighting_revoked)?;
         let changed = previous != selected;
         if changed {
             self.forget_slot();
@@ -274,8 +278,10 @@ impl Session {
         {
             active.release(l, &selected)?;
             if active.lighting.is_some() {
-                self.lighting.stop(l, Target::Mouse)?;
-                self.live.stop(l, Target::Mouse)?;
+                lighting_groups::temporary_lighting(&self.lighting_revoked, || {
+                    self.lighting.stop(l, Target::Mouse)?;
+                    self.live.stop(l, Target::Mouse)
+                })?;
             }
             self.local_profile = None;
         }

@@ -7,19 +7,34 @@ use crate::studio::{
     quick::Area,
 };
 use anyhow::{Result, bail, ensure};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
     Bgrx, // BGRx or BGRA: [B, G, R, X/A]
     Rgbx, // RGBx or RGBA: [R, G, B, X/A]
+    Xrgb210Le,
+    Xbgr210Le,
+    Rgbx102Le,
+    Bgrx102Le,
 }
 
 impl PixelFormat {
     #[inline]
-    pub const fn channels(self) -> (usize, usize) {
+    fn decode(self, pixel: &[u8; 4]) -> Rgb {
+        // The extra two bits are padding or alpha. Only explicitly negotiated
+        // full-range sRGB reaches this decoder. Round once per sampled channel.
+        let packed = |shifts: [u8; 3]| {
+            let word = u32::from_le_bytes(*pixel);
+            shifts.map(|shift| ((((word >> shift) & 1023) * 255 + 511) / 1023) as u8)
+        };
         match self {
-            Self::Bgrx => (2, 0),
-            Self::Rgbx => (0, 2),
+            Self::Bgrx => [pixel[2], pixel[1], pixel[0]],
+            Self::Rgbx => [pixel[0], pixel[1], pixel[2]],
+            Self::Xrgb210Le => packed([20, 10, 0]),
+            Self::Xbgr210Le => packed([0, 10, 20]),
+            Self::Rgbx102Le => packed([22, 12, 2]),
+            Self::Bgrx102Le => packed([2, 12, 22]),
         }
     }
 }
@@ -104,8 +119,209 @@ impl Rect {
     }
 }
 
+/// A bounded union of damage. The PipeWire reader clips raw coordinates
+/// to the visible crop. The sampler converts them once per accepted frame.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) enum Damage {
+    #[default]
+    Still,
+    Changed(Rect),
+    Full,
+}
+
+impl Damage {
+    pub(super) fn merge(self, more: Self) -> Self {
+        match (self, more) {
+            (Self::Full, _) | (_, Self::Full) => Self::Full,
+            (Self::Still, d) | (d, Self::Still) => d,
+            (Self::Changed(a), Self::Changed(b)) => {
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                // Both rectangles have already been checked against the
+                // negotiated image bounds.
+                Self::Changed(Rect {
+                    x,
+                    y,
+                    w: (a.x + a.w).max(b.x + b.w) - x,
+                    h: (a.y + a.h).max(b.y + b.h) - y,
+                })
+            }
+        }
+    }
+
+    /// Convert a single bounded union into the same logical coordinates as
+    /// Area and the grid. All reflections are their own inverse.
+    pub(super) fn logical(self, view: &FrameView<'_>) -> Self {
+        let Self::Changed(rect) = self else {
+            return self;
+        };
+        let inverse = match view.transform {
+            Transform::Rotate90 => Transform::Rotate270,
+            Transform::Rotate270 => Transform::Rotate90,
+            other => other,
+        };
+        let [w, h] = view.logical_size();
+        let [x0, y0] = inverse.to_buffer(rect.x, rect.y, w, h);
+        let [x1, y1] = inverse.to_buffer(rect.x + rect.w - 1, rect.y + rect.h - 1, w, h);
+        Self::Changed(Rect {
+            x: x0.min(x1),
+            y: y0.min(y1),
+            w: x0.abs_diff(x1) + 1,
+            h: y0.abs_diff(y1) + 1,
+        })
+    }
+
+    pub(super) fn affects(self, rect: Rect) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Still => false,
+            Self::Changed(r) => r.intersect(rect).is_some(),
+        }
+    }
+}
+
+/// Shared across all regions, mean colors and LED samples in a delivery.
+pub(super) const MAX_POINTS: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GridShape {
+    cols: usize,
+    rows: usize,
+    taps: usize,
+}
+
+impl GridShape {
+    fn fit(quota: usize) -> Self {
+        // Once tiles are larger than the budget, preserve the aspect ratio.
+        let cols = (quota * WIDTH / HEIGHT).isqrt().clamp(1, WIDTH);
+        let rows = (quota / cols).min(HEIGHT);
+        let taps = match quota / TILES {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        };
+        Self { cols, rows, taps }
+    }
+}
+
+/// Up to two sample centers per tile axis. The same logical grid applies
+/// to all transforms, strides and formats. No frame or mapping is retained.
+pub(super) struct GridPlan {
+    pub(super) area: Rect,
+    shape: GridShape,
+    x: [[u32; 2]; WIDTH],
+    y: [[u32; 2]; HEIGHT],
+}
+
+impl GridPlan {
+    pub(super) fn new(area: Rect, quota: usize) -> Self {
+        // Area comes from area_rect() inside a validated FrameView. The
+        // leading edge rounds down and the trailing edge rounds up.
+        fn axis<const N: usize>(start: u32, size: u32, count: usize, taps: usize) -> [[u32; 2]; N] {
+            std::array::from_fn(|i| {
+                if i >= count {
+                    return [0; 2];
+                }
+                let left = i as u32 * size / count as u32;
+                let right = ((i as u32 + 1) * size).div_ceil(count as u32);
+                let span = right - left;
+                if taps == 1 {
+                    [start + left + span / 2; 2]
+                } else {
+                    [start + left + span / 4, start + left + 3 * span / 4]
+                }
+            })
+        }
+        let shape = GridShape::fit(quota);
+        Self {
+            area,
+            shape,
+            x: axis(area.x, area.w, shape.cols, shape.taps),
+            y: axis(area.y, area.h, shape.rows, shape.taps),
+        }
+    }
+
+    pub(super) fn fits(&self, quota: usize) -> bool {
+        self.shape == GridShape::fit(quota)
+    }
+
+    pub(super) fn update(
+        &self,
+        cache: &mut Option<Arc<Grid>>,
+        damage: Damage,
+        mut pixel: impl FnMut(u32, u32) -> Option<Rgb>,
+    ) -> Result<()> {
+        let range = |axis: &[[u32; 2]], start, len| {
+            axis.partition_point(|p| p[1] < start)..axis.partition_point(|p| p[0] < start + len)
+        };
+        let (w, h) = (self.shape.cols, self.shape.rows);
+        let (cols, rows) = match damage {
+            _ if cache.is_none() => (0..w, 0..h),
+            Damage::Still => return Ok(()),
+            Damage::Full => (0..w, 0..h),
+            Damage::Changed(r) => (range(&self.x[..w], r.x, r.w), range(&self.y[..h], r.y, r.h)),
+        };
+        if cols.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        // Reuse the cache unless a player is still painting its old colors.
+        let grid = cache.get_or_insert_with(|| Arc::new(Grid([[0; 3]; TILES])));
+        if Arc::get_mut(grid).is_none() {
+            *grid = Arc::new(Grid(grid.0));
+        }
+        let output = &mut Arc::get_mut(grid).unwrap().0;
+        for row in rows {
+            let [y0, y1] = self.y[row];
+            for col in cols.clone() {
+                let [x0, x1] = self.x[col];
+                let mut sums = [0u32; 3];
+                let mut n = 0;
+                // Two-tap grids alternate the diagonal spatially, never
+                // temporally. Thin tiles already have at most two points.
+                let diagonal = self.shape.taps == 2 && x0 != x1 && y0 != y1;
+                for (j, y) in [y0, y1]
+                    .into_iter()
+                    .take(1 + usize::from(y0 != y1))
+                    .enumerate()
+                {
+                    for (i, x) in [x0, x1]
+                        .into_iter()
+                        .take(1 + usize::from(x0 != x1))
+                        .enumerate()
+                    {
+                        if diagonal && (row + col + i + j) & 1 != 0 {
+                            continue;
+                        }
+                        let Some(rgb) = pixel(x, y) else {
+                            bail!("Could not read the selected screen region.");
+                        };
+                        for (sum, channel) in sums.iter_mut().zip(rgb) {
+                            *sum += u32::from(channel);
+                        }
+                        n += 1;
+                    }
+                }
+                let rgb = sums.map(|sum| ((sum + n / 2) / n) as u8);
+                if w == WIDTH && h == HEIGHT {
+                    output[row * WIDTH + col] = rgb;
+                } else {
+                    // Fill only this area's output grid with its own colors.
+                    let start = col * WIDTH / w;
+                    let end = (col + 1) * WIDTH / w;
+                    for line in row * HEIGHT / h..(row + 1) * HEIGHT / h {
+                        output[line * WIDTH + start..line * WIDTH + end].fill(rgb);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct FrameView<'a> {
     data: &'a [u8],
+    #[cfg(test)]
+    reads: Option<&'a std::cell::Cell<usize>>,
     width: u32,
     height: u32,
     stride: u32,
@@ -138,6 +354,8 @@ impl<'a> FrameView<'a> {
         );
         Ok(Self {
             data,
+            #[cfg(test)]
+            reads: None,
             width,
             height,
             stride,
@@ -150,26 +368,74 @@ impl<'a> FrameView<'a> {
         self.transform.logical_size(self.width, self.height)
     }
 
+    /// PipeWire's visible crop is in raw buffer coordinates. Restrict the
+    /// view first so rotation and percentage regions cannot use its padding.
+    pub(super) fn cropped(self, crop: Rect) -> Result<Self> {
+        ensure!(
+            crop.x
+                .checked_add(crop.w)
+                .is_some_and(|end| end <= self.width)
+                && crop
+                    .y
+                    .checked_add(crop.h)
+                    .is_some_and(|end| end <= self.height)
+                && crop.w != 0
+                && crop.h != 0,
+            "Could not read the selected screen region."
+        );
+        let start =
+            usize::try_from(u64::from(crop.y) * u64::from(self.stride) + u64::from(crop.x) * 4)?;
+        // new() validated all source rows; the first cropped pixel is inside one.
+        Self::new(
+            &self.data[start..],
+            crop.w,
+            crop.h,
+            self.stride,
+            self.format,
+            self.transform,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn counted(mut self, reads: &'a std::cell::Cell<usize>) -> Self {
+        self.reads = Some(reads);
+        self
+    }
+
     pub fn rgb_at(&self, lx: u32, ly: u32) -> Option<Rgb> {
+        self.rgb_offset(self.offset(lx, ly)?)
+    }
+
+    pub(super) fn geometry(&self) -> ([u32; 3], Transform) {
+        ([self.width, self.height, self.stride], self.transform)
+    }
+
+    pub(super) fn offset(&self, lx: u32, ly: u32) -> Option<usize> {
         let [lw, lh] = self.logical_size();
         if lx >= lw || ly >= lh {
             return None;
         }
         let [bx, by] = self.transform.to_buffer(lx, ly, self.width, self.height);
-        let offset =
-            usize::try_from(u64::from(by) * u64::from(self.stride) + u64::from(bx) * 4).ok()?;
-        let px = self.data.get(offset..offset + 4)?;
-        let (r, b) = self.format.channels();
-        Some([px[r], px[1], px[b]])
+        usize::try_from(u64::from(by) * u64::from(self.stride) + u64::from(bx) * 4).ok()
     }
 
+    pub(super) fn rgb_offset(&self, offset: usize) -> Option<Rgb> {
+        let pixel = self.data.get(offset..)?.first_chunk()?;
+        #[cfg(test)]
+        if let Some(reads) = self.reads {
+            reads.set(reads.get() + 1);
+        }
+        Some(self.format.decode(pixel))
+    }
+
+    #[cfg(test)]
     pub fn mean_rect(&self, rect: Rect) -> Result<Rgb> {
         self.sample(rect, 32)
     }
 
-    /// Average up to four samples per tile, regardless of monitor size.
-    /// Use logical coordinates so rotation, mirroring and stride stay
-    /// identical to the original single-color sampling path.
+    /// Uncached reference for checking the incremental sampler against the
+    /// original tap positions and rounding on arbitrary synthetic images.
+    #[cfg(test)]
     pub(super) fn grid(&self, rect: Rect) -> Result<Grid> {
         let [w, h] = self.logical_size();
         ensure!(
@@ -201,7 +467,7 @@ impl<'a> FrameView<'a> {
         Ok(grid)
     }
 
-    fn sample(&self, rect: Rect, limit: u32) -> Result<Rgb> {
+    pub(super) fn sample(&self, rect: Rect, limit: u32) -> Result<Rgb> {
         let [lw, lh] = self.logical_size();
         let Some(r) = rect.intersect(Rect {
             x: 0,
@@ -246,7 +512,208 @@ mod tests {
         match format {
             PixelFormat::Bgrx => [rgb[2], rgb[1], rgb[0], 0xff],
             PixelFormat::Rgbx => [rgb[0], rgb[1], rgb[2], 0xff],
+            _ => unreachable!("8-bit fixture"),
         }
+    }
+
+    #[test]
+    fn cached_grid_matches_full_resampling_of_tiny_odd_and_rotated_crops() -> Result<()> {
+        for raw in 0..=7 {
+            for format in [PixelFormat::Bgrx, PixelFormat::Xbgr210Le] {
+                for (w, h) in [(1u32, 1u32), (7, 41), (93, 57)] {
+                    let crop = Rect { x: 2, y: 1, w, h };
+                    let stride = (w + 3) * 4 + 3;
+                    let mut data: Vec<_> = (0..stride * (h + 3)).map(|i| (i * 83) as u8).collect();
+                    let transform = Transform::from_spa(raw);
+                    let [lw, lh] = transform.logical_size(w, h);
+                    let area = if w > 40 {
+                        Area([3, 7, 96, 94])
+                    } else {
+                        Area([0, 0, 100, 100])
+                    };
+                    let rect = area_rect(area, lw, lh)?;
+                    let plan = GridPlan::new(rect, 4 * TILES);
+                    let mut cache: Option<Arc<Grid>> = None;
+                    for change in [
+                        None,
+                        Some(Rect {
+                            x: 0,
+                            y: 0,
+                            w: 1,
+                            h: 1,
+                        }),
+                        Some(Rect {
+                            x: w - 1,
+                            y: h - 1,
+                            w: 1,
+                            h: 1,
+                        }),
+                        Some(Rect {
+                            x: w / 3,
+                            y: h / 4,
+                            w: (w / 4).max(1),
+                            h: (h / 3).max(1),
+                        }),
+                    ] {
+                        if let Some(r) = change {
+                            for y in r.y..r.y + r.h {
+                                for x in r.x..r.x + r.w {
+                                    let at = ((crop.y + y) * stride + (crop.x + x) * 4) as usize;
+                                    for byte in &mut data[at..at + 4] {
+                                        *byte ^= 0xff;
+                                    }
+                                }
+                            }
+                        }
+                        let view = FrameView::new(&data, w + 3, h + 3, stride, format, transform)?
+                            .cropped(crop)?;
+                        let dirty = change.map_or(Damage::Full, Damage::Changed).logical(&view);
+                        let previous = cache.clone();
+                        let copy = previous.as_ref().map(|grid| grid.0);
+                        plan.update(&mut cache, dirty, |x, y| view.rgb_at(x, y))?;
+                        assert_eq!(cache.as_ref().unwrap().0, view.grid(rect)?.0);
+                        assert_eq!(previous.as_ref().map(|grid| grid.0), copy);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_grid_storage_is_reused_while_a_held_palette_stays_immutable() -> Result<()> {
+        let plan = GridPlan::new(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 5120,
+                h: 2160,
+            },
+            MAX_POINTS,
+        );
+        let mut cache = None;
+        let update = |cache: &mut Option<Arc<Grid>>, value| {
+            plan.update(cache, Damage::Full, |_, _| Some([value; 3]))
+        };
+        update(&mut cache, 1)?;
+        let address = Arc::as_ptr(cache.as_ref().unwrap());
+        for value in 2..=16 {
+            update(&mut cache, value)?;
+            assert_eq!(Arc::as_ptr(cache.as_ref().unwrap()), address);
+        }
+        let held = cache.clone().unwrap();
+        update(&mut cache, 17)?;
+        assert!(!Arc::ptr_eq(&held, cache.as_ref().unwrap()));
+        assert_eq!(held.0[0], [16; 3]);
+        assert_eq!(cache.unwrap().0[0], [17; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn every_registration_count_stays_in_budget_and_fills_only_from_local_samples() -> Result<()> {
+        let area = Rect {
+            x: 7,
+            y: 9,
+            w: 200,
+            h: 132,
+        };
+        let mut previous = 0;
+        for count in 1..=MAX_POINTS {
+            let quota = MAX_POINTS / count;
+            let shape = GridShape::fit(quota);
+            let expected = shape.cols * shape.rows * shape.taps;
+            assert!(expected > 0 && expected * count <= MAX_POINTS);
+            if previous == quota {
+                continue;
+            }
+            previous = quota;
+            let plan = GridPlan::new(area, quota);
+            let mut cache = None;
+            let mut reads = 0;
+            plan.update(&mut cache, Damage::Full, |x, y| {
+                reads += 1;
+                assert!((7..207).contains(&x) && (9..141).contains(&y));
+                Some([x as u8, y as u8, 99])
+            })?;
+            assert_eq!(reads, expected);
+            let grid = &cache.as_ref().unwrap().0;
+            assert!(grid.iter().all(|rgb| rgb[2] == 99));
+            for (i, rgb) in grid.iter().enumerate() {
+                if !i.is_multiple_of(WIDTH) {
+                    assert!(grid[i - 1][0] <= rgb[0]);
+                }
+                if i >= WIDTH {
+                    assert!(grid[i - WIDTH][1] <= rgb[1]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_updates_match_full_sampling_at_every_grid_precision() -> Result<()> {
+        let area = Rect {
+            x: 7,
+            y: 9,
+            w: 200,
+            h: 132,
+        };
+        for count in [1, 2, 3, 5, 8, 17, 32, 96, 512, MAX_POINTS] {
+            let plan = GridPlan::new(area, MAX_POINTS / count);
+            let mut cache = None;
+            plan.update(&mut cache, Damage::Full, |_, _| Some([5; 3]))?;
+            let point = Rect {
+                x: plan.x[plan.shape.cols / 2][0],
+                y: plan.y[plan.shape.rows / 2][0],
+                w: 3,
+                h: 4,
+            };
+            let pixel = |x, y| {
+                Some(
+                    if (point.x..point.x + point.w).contains(&x)
+                        && (point.y..point.y + point.h).contains(&y)
+                    {
+                        [240; 3]
+                    } else {
+                        [5; 3]
+                    },
+                )
+            };
+            plan.update(&mut cache, Damage::Changed(point), pixel)?;
+            let mut fresh = None;
+            plan.update(&mut fresh, Damage::Full, pixel)?;
+            assert_eq!(cache.unwrap().0, fresh.unwrap().0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grid_reads_are_bounded_and_small_damage_touches_only_the_affected_tile() -> Result<()> {
+        for (w, h) in [(3413, 1440), (5120, 2160), (16384, 16384)] {
+            let plan = GridPlan::new(Rect { x: 0, y: 0, w, h }, MAX_POINTS);
+            let mut cache = None;
+            let point = Rect {
+                x: plan.x[0][0],
+                y: plan.y[0][0],
+                w: 1,
+                h: 1,
+            };
+            for (damage, expected) in [
+                (Damage::Full, 2 * TILES),
+                (Damage::Still, 0),
+                (Damage::Changed(point), 2),
+                (Damage::Full, 2 * TILES),
+            ] {
+                let mut count = 0;
+                plan.update(&mut cache, damage, |x, y| {
+                    assert!(x < w && y < h);
+                    count += 1;
+                    Some([x as u8, y as u8, 0])
+                })?;
+                assert_eq!(count, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]

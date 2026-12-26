@@ -41,6 +41,8 @@ impl App {
         let before = light;
         let mut add = false;
         let mut studio = false;
+        let entry = self.ambient_entry(crate::studio::Output::Dock, route(self.pid).pid);
+        let mut ambient = None;
         let mut copy = false;
         let shared = route(self.pid).paired().is_some() && self.has_profile_target(Target::Mouse);
         let width = ui.available_width().min(1220.);
@@ -92,6 +94,7 @@ impl App {
                         }
                         ui.add_space(8.);
                         app.desk.advanced = advanced == 1;
+                        ambient = entry.filter(|link| link.clicked(ui));
                         if app.desk.advanced {
                             caption(
                                 ui,
@@ -214,7 +217,9 @@ impl App {
             self.p.lights.insert(DOCK_ZONE, light);
             self.msg = "Effect copied to mouse and dock zones.".into();
         }
-        if studio {
+        if let Some(link) = ambient {
+            self.follow_ambient_entry(link);
+        } else if studio {
             self.open_studio(crate::studio::Output::Dock);
         }
     }

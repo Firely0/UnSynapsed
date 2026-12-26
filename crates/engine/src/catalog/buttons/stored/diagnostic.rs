@@ -65,8 +65,22 @@ impl Session {
             let mut live = None;
             for &slot in &slots {
                 let mut replies = [vec![], vec![]];
+                let mut first = [None; 2];
                 let result = route.observe_layers(&mut link, slot, id, |tx, layer, record| {
-                    replies[layer as usize].push(format!("{tx:02X}→{}", record.reported));
+                    let i = usize::from(layer);
+                    let previous = *first[i].get_or_insert(record);
+                    let note = if previous == record {
+                        ""
+                    } else if previous.reported != record.reported {
+                        " (echo changed)"
+                    } else if previous.matches(record) {
+                        " (length changed)"
+                    } else if first[1 - i] == Some(record) {
+                        " (other layer repeated)"
+                    } else {
+                        " (assignment changed)"
+                    };
+                    replies[i].push(format!("{tx:02X}→{}{note}", record.reported));
                     Ok(())
                 });
                 let status = match result.as_deref() {

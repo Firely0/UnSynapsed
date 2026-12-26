@@ -1,6 +1,6 @@
 //! Manual profile selection addresses physical switches and DPI in the live
 //! bank. Focused games own only the Standard side keys approved for that link.
-use super::{Target, mouse_inventory, physical};
+use super::{LiveRoute, Target, mouse_inventory, physical};
 use crate::{
     bindings::{ActionKind, Binding, Sequence, key_action},
     catalog::{PRODUCTS, Product, onboard, sensitivity},
@@ -346,6 +346,7 @@ impl Change {
 
 pub struct Active {
     link: Link,
+    route: LiveRoute,
     slot: Option<u8>,
     key: Option<Slot>,
     plate: Option<u8>,
@@ -369,6 +370,7 @@ impl Active {
             (None, onboard::driver_mode(&mut link, MOUSE)?)
         };
         Ok(Self {
+            route: LiveRoute::capture(&link),
             link,
             slot,
             key,
@@ -399,6 +401,7 @@ impl Active {
             .is_none_or(|(target, lease)| lease.upgrade().is_some() && target.focused())
     }
     fn guard(&mut self) -> Result<()> {
+        self.route.check(&self.link)?;
         let driver = if let Some(key) = &self.key {
             let (current, driver) = onboard::active_key(&mut self.link, key.id)?;
             ensure!(current == *key, "The active profile was replaced");
@@ -418,17 +421,18 @@ impl Active {
     }
     fn undo(&mut self, change: &Change) -> Result<()> {
         self.guard()?;
-        change.check_original(&mut self.link)?;
         let now = change.target.read_layers(&mut self.link)?;
         if key_action(now.action) == key_action(change.old) {
-            return Ok(());
+            return change.check_original(&mut self.link);
         }
         ensure!(
             key_action(now.action) == key_action(change.new) && now.other == change.sibling,
             "The assignment changed outside UnSynapsed"
         );
+        let write = change.target.prepare(&mut self.link, now, change.old)?;
+        change.check_original(&mut self.link)?;
         self.guard()?;
-        change.target.put(&mut self.link, now, change.old).map(drop)
+        write.send(&mut self.link).map(drop)
     }
     pub fn restore(mut self) -> Result<()> {
         let mut failures = vec![];
@@ -519,17 +523,21 @@ impl Active {
         for change in changes {
             let before = change.target.read_layers(&mut self.link)?;
             ensure!(before.action == change.old, "The mouse button changed");
+            let write = change.target.prepare(&mut self.link, before, change.new)?;
+            change.check_original(&mut self.link)?;
             self.guard()?;
             if !self.current() {
                 break;
             }
-            // Keep the original even on a lost acknowledgement. Restoration
-            // is allowed only after reading back the exact attempted action.
-            self.changed.push(Change {
-                sibling: before.other,
-                ..change
-            });
-            change.target.put(&mut self.link, before, change.new)?;
+            // A failed preflight or a receiver refusal owns nothing. Keep
+            // the original on any attempted SET, even on a lost reply.
+            let sibling = write.sibling;
+            let written = std::cell::Cell::new(false);
+            let result = write.send_observed(&mut self.link, &written);
+            if written.get() {
+                self.changed.push(Change { sibling, ..change });
+            }
+            result?;
         }
         self.guard()?;
         Ok(owned)

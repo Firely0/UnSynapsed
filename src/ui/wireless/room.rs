@@ -154,7 +154,7 @@ impl App {
         let mut select = child(ui, rect(o, 16., 86., 273., 33.), "select-light");
         if pid == 0x301 {
             if command(&mut select, tr("Gamer Room")).clicked() {
-                self.go(Screen::GamerRoom)
+                self.open_wifi_tab()
             }
             return;
         }
@@ -185,7 +185,7 @@ impl App {
                     ui.close();
                 }
                 if command(ui, tr("Gamer Room")).clicked() {
-                    self.go(Screen::GamerRoom);
+                    self.open_wifi_tab();
                     ui.close();
                 }
             });

@@ -1,5 +1,5 @@
 //! Run the already-reviewed programs outside the native input callback.
-//! The channel carries a program index and a press/release bit only.
+//! Only key edges and layer changes cross the channel.
 use super::*;
 use std::{
     sync::{
@@ -29,17 +29,27 @@ impl Actions {
         self.0.is_empty()
     }
 }
+enum Event {
+    Edge(usize, bool),
+    LayerChanged,
+}
+
 pub struct OutputBank {
     worker: Option<JoinHandle<Result<()>>>,
     done: Arc<AtomicBool>,
-    channel: mpsc::SyncSender<(usize, bool)>,
+    channel: mpsc::SyncSender<Event>,
     stalled: bool,
 }
 fn can_output(stop: &AtomicBool, focused: impl FnOnce() -> bool) -> bool {
     !stop.load(Ordering::Acquire) && focused() && !stop.load(Ordering::Acquire)
 }
 impl OutputBank {
-    pub fn start(table: Actions, target: foreground::Target, muted: Vec<u8>) -> Result<Self> {
+    pub fn start(
+        table: Actions,
+        target: foreground::Target,
+        muted: Vec<u8>,
+        layered: Vec<usize>,
+    ) -> Result<Self> {
         let (channel, input) = mpsc::sync_channel(128);
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
@@ -69,7 +79,10 @@ impl OutputBank {
                             return Ok(());
                         }
                         match recv {
-                            Ok((i, down)) => {
+                            Ok(Event::LayerChanged) => {
+                                player.cancel_switched(|i| layered.contains(&i))?;
+                            }
+                            Ok(Event::Edge(i, down)) => {
                                 let program = table.0.get(i).context("Unknown assignment")?;
                                 player.event(i, program, down)?;
                             }
@@ -103,10 +116,16 @@ impl OutputBank {
         })
     }
     pub fn send(&mut self, index: usize, down: bool) -> bool {
+        self.enqueue(Event::Edge(index, down))
+    }
+    pub fn layer_changed(&mut self) {
+        self.enqueue(Event::LayerChanged);
+    }
+    fn enqueue(&mut self, event: Event) -> bool {
         if self.done.load(Ordering::Acquire) {
             return false;
         }
-        if let Err(error) = self.channel.try_send((index, down)) {
+        if let Err(error) = self.channel.try_send(event) {
             // Losing focus can close the worker before the input callback
             // detaches. Only a full channel means playback fell behind.
             self.stalled = matches!(error, mpsc::TrySendError::Full(_));

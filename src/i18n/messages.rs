@@ -377,6 +377,7 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         | "{0} cannot store this action."
         | "{0} has no local keyboard output"
         | "{0} · Assign a Standard key to Hypershift first"
+        | "{0} · No linked action uses Hypershift"
         | "{0} · Choose a local keymap bank first."
         | "{0} · No matching local input on this device or plate"
         | "{0} · No temporary mapping for this action or plate"
@@ -589,6 +590,14 @@ fn translate(text: &str, depth: u8) -> String {
     if text.is_empty() || depth >= 5 {
         return text.to_owned();
     }
+    // A device-specific warning may start with a placeholder for the
+    // product. Keep the lighting import prefix out of the device name.
+    if let Some(reason) = text.strip_prefix("Skipped lighting · ") {
+        return render(
+            tr("Skipped lighting · {0}"),
+            &[&translate(reason, depth + 1)],
+        );
+    }
     // The worker can append this to any successful update, including a macro
     // confirmation containing its user-supplied name.
     const POLLING_STOPPED: &str = "Automatic polling stopped. Check the original profile's rate.";
@@ -715,6 +724,49 @@ mod tests {
             notice(format!("Unexpected profile count\n{report}")),
             format!("{}\n{report}", tr("Unexpected profile count"))
         );
+        Language::English.activate();
+    }
+
+    #[test]
+    fn studio_import_warnings_keep_the_original_product_and_unknown_effect_names() {
+        for &lang in Language::ALL {
+            lang.activate();
+            let name = "BlackWidow Chroma V2";
+            assert_eq!(
+                notice(format!("{name} supports offline preview only in Studio.")),
+                trf!("{0} supports offline preview only in Studio.", name)
+            );
+            assert_eq!(
+                notice("Skipped lighting · Studio cannot map a lighting region on Chroma HDK."),
+                trf!(
+                    "Skipped lighting · {0}",
+                    trf!("Studio cannot map a lighting region on {0}.", "Chroma HDK")
+                )
+            );
+            assert_eq!(
+                notice("Skipped lighting · Basilisk Ultimate contains a light outside layout 0."),
+                trf!(
+                    "Skipped lighting · {0}",
+                    trf!(
+                        "{0} contains a light outside layout {1}.",
+                        "Basilisk Ultimate",
+                        0
+                    )
+                )
+            );
+            assert_eq!(
+                notice("Skipped a layer. Unsupported Studio effect “Save”."),
+                trf!(
+                    "Skipped a layer. {0}",
+                    trf!("Unsupported Studio effect “{0}”.", "Save")
+                )
+            );
+            let reason = "Layered Reactive needs a per-key lighting layout";
+            assert_eq!(
+                notice(format!("Skipped Basilisk Ultimate. {reason}")),
+                trf!("Skipped {0}. {1}", "Basilisk Ultimate", tr(reason))
+            );
+        }
         Language::English.activate();
     }
 
@@ -1378,6 +1430,21 @@ mod tests {
         for &language in Language::ALL {
             language.activate();
             for (message, translated) in [
+                (
+                    "Unconfirmed Audio Equalizer edit: Headset equalizer changed. Read again.",
+                    format!(
+                        "{}: {}",
+                        trf!("Unconfirmed {0} edit", tr("Audio Equalizer")),
+                        tr("Headset equalizer changed. Read again.")
+                    ),
+                ),
+                (
+                    "Unexpected haptic response (8C/89 [01, 00, D8, 00, 13])",
+                    trf!(
+                        "Unexpected haptic response (8C/89 {0})",
+                        "[01, 00, D8, 00, 13]"
+                    ),
+                ),
                 (
                     "Audio reply 0F/80 declares 80 data bytes, but only 54 fit",
                     trf!(

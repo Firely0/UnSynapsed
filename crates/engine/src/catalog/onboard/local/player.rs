@@ -38,6 +38,9 @@ pub(super) enum Program {
     // Never issue a remembered approval for a device-specific map bank.
     #[serde(skip)]
     Bank(super::maps::Bank),
+    #[serde(skip)]
+    Layers(Box<[Program; 2]>),
+    Modifier,
     Navigate(crate::bindings::keymaps::Action),
     Disabled,
     Chord(Vec<u8>),
@@ -47,6 +50,15 @@ pub(super) enum Program {
 }
 
 impl Program {
+    pub(super) fn standard(&self) -> &Self {
+        self.layer(false)
+    }
+    pub(super) fn layer(&self, shift: bool) -> &Self {
+        match self {
+            Self::Layers(pair) => &pair[usize::from(shift)],
+            other => other,
+        }
+    }
     pub(super) fn compile(a: &Assignment, macros: &[Sequence]) -> Result<Self> {
         use ActionKind::*;
         let b = &a.binding;
@@ -318,7 +330,11 @@ pub(super) fn prepare(rules: &[Rule], selected: u32) -> Result<Devices> {
             Program::Bank(bank) => bank.commands.as_slice(),
             other => std::slice::from_ref(other),
         })
-        .filter(|p| !matches!(p, Program::Navigate(_)));
+        .flat_map(|p| match p {
+            Program::Layers(pair) => pair.as_slice(),
+            other => std::slice::from_ref(other),
+        })
+        .filter(|p| !matches!(p, Program::Navigate(_) | Program::Modifier));
     let pads = crate::game_keys::pad::Digital::open(programs.clone().filter_map(|p| match p {
         Program::Direct(Key::Pad(target)) => Some(*target),
         _ => None,
@@ -521,20 +537,30 @@ impl<S: Sink> Player<S> {
         };
         Ok(())
     }
+    // Stop latched playback only on keys that just changed meaning.
+    // Held keys still belong to their press, and one-shots may finish.
+    fn cancel_switched(&mut self, affected: impl Fn(usize) -> bool) -> Result<()> {
+        self.queue.retain(|&i| !affected(i));
+        for i in 0..self.voices.len() {
+            if self.voices[i].cancel_on_switch && affected(i) {
+                self.release(i)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn event(&mut self, i: usize, program: &Program, down: bool) -> Result<()> {
-        let program = if let Program::Bank(bank) = program {
+        let program = if matches!(
+            program,
+            Program::Bank(_) | Program::Layers(_) | Program::Modifier
+        ) {
             let was = self.maps.current();
-            let (chosen, changed) = self.maps.key(i, bank, down)?;
+            let shifted = self.maps.shifted();
+            let (chosen, changed) = self.maps.key(i, program, down)?;
             if was != 0 && self.maps.current() != was {
-                // Neither a pending queue nor an unlatched toggle should
-                // become unreachable after a layer change. Direct holds
-                // still release against the bank where they began.
-                self.queue.clear();
-                for index in 0..self.voices.len() {
-                    if self.voices[index].cancel_on_switch {
-                        self.release(index)?;
-                    }
-                }
+                self.cancel_switched(|_| true)?;
+            } else if shifted != self.maps.shifted() {
+                let layered = self.maps.layered;
+                self.cancel_switched(|i| layered & (1 << i) != 0)?;
             }
             if changed {
                 self.release(i)?;
@@ -544,8 +570,8 @@ impl<S: Sink> Player<S> {
             program
         };
         match program {
-            Program::Bank(_) => bail!("Nested keymap bank"),
-            Program::Navigate(_) | Program::Disabled => (),
+            Program::Bank(_) | Program::Layers(_) => bail!("Nested keymap bank"),
+            Program::Navigate(_) | Program::Modifier | Program::Disabled => (),
             Program::Direct(key) => self.change(i, *key, down)?,
             Program::Chord(keys) => {
                 if down {
@@ -626,11 +652,7 @@ impl<S: Sink> Player<S> {
         now: Instant,
         mut desktop: impl FnMut(&Step) -> Result<()>,
     ) -> Result<()> {
-        let program = if let Program::Bank(bank) = program {
-            self.maps.pinned(i, bank)?
-        } else {
-            program
-        };
+        let program = self.maps.pinned(i, program)?;
         if let Program::Turbo(keys, rate) = program {
             let v = &mut self.voices[i];
             if v.running && v.due.is_none_or(|t| now >= t) {

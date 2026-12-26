@@ -90,13 +90,57 @@ impl<S: Sink> Board<S> {
         } else {
             changed
         };
+        let dirs = self
+            .plan
+            .stick
+            .filter(|_| changed & DIR_MASK != 0)
+            .map(|eight| {
+                let held = |offset: u8| i16::from(after & (1 << (FIRST_DIRECTION + offset)) != 0);
+                stick::directions(held(1) - held(0), held(2) - held(3), eight)
+            });
+        // Eight-way input passes through the diagonal filter. Never fold
+        // even a single cardinal edge into a key report behind its back.
+        let paired_dirs = dirs.filter(|_| self.plan.stick == Some(false));
+        let selected = separate & self.plan.buttons;
+        let together = selected != 0
+            && (!selected.is_power_of_two() || paired_dirs.is_some())
+            && !keypad::side(self.plan.pid);
         for down in [false, true] {
+            // Finish any native key releases (e.g. Left Shift) before
+            // dispatching replacement presses from the same report.
             let mut bits = separate & if down { after } else { before };
+            if down {
+                // Send native Shift/Alt before the keypad chord even when
+                // the modifier's position follows the key in the report.
+                let mut native = bits & BUTTONS & !self.plan.buttons;
+                while native != 0 {
+                    let pos = native.trailing_zeros() as usize;
+                    native &= native - 1;
+                    if let Some(&(_, key @ 224..=231, _)) = keypad::switches(self.plan.pid).get(pos)
+                    {
+                        self.passthrough
+                            .event(pos, &Program::Direct(Key::Keyboard(key)), true)?;
+                        bits &= !(1 << pos);
+                    }
+                }
+            }
+            if down && together {
+                send(
+                    Signal::Keypad,
+                    Sample::KeypadFrame {
+                        changed: selected,
+                        held: after & selected,
+                        dirs: paired_dirs,
+                    },
+                )?;
+            }
             while bits != 0 {
                 let pos = bits.trailing_zeros() as u8;
                 bits &= bits - 1;
                 if self.plan.takes(pos) {
-                    send(Signal::Keypad, Sample::Button(pos, down))?;
+                    if !together {
+                        send(Signal::Keypad, Sample::Button(pos, down))?;
+                    }
                 } else {
                     let key = match pos {
                         keypad::CLICK => Key::Mouse(3),
@@ -115,18 +159,10 @@ impl<S: Sink> Board<S> {
                 }
             }
         }
-        if changed & DIR_MASK != 0
-            && let Some(eight) = self.plan.stick
+        if (!together || paired_dirs.is_none())
+            && let Some(dirs) = dirs
         {
-            let held = |offset: u8| i16::from(after & (1 << (FIRST_DIRECTION + offset)) != 0);
-            send(
-                Signal::Stick,
-                Sample::Dirs(stick::directions(
-                    held(1) - held(0),
-                    held(2) - held(3),
-                    eight,
-                )),
-            )?;
+            send(Signal::Stick, Sample::Dirs(dirs))?;
         }
         let up = state.steps > 0;
         let pos = if up { keypad::UP } else { keypad::DOWN };
@@ -157,6 +193,52 @@ mod tests {
             self.0.borrow_mut().push((key, down));
             Ok(())
         }
+    }
+
+    #[test]
+    fn backlogged_iohid_interfaces_emit_one_edge_per_tap() -> Result<()> {
+        for (pid, ext) in [(0x22b, 16), (0x244, 24)] {
+            let log = Log::default();
+            let mut board = Board::new(
+                keypad::Plan {
+                    pid,
+                    buttons: 1,
+                    stick: None,
+                },
+                &log,
+            );
+            let inputs = [(0, 8, 0), (1, ext, 1)];
+            let mut remaining = [4, 4];
+            let mut edges = Vec::new();
+            hid::drain(
+                pid,
+                &inputs,
+                |&source, buf| {
+                    if remaining[source] == 0 {
+                        return Ok(0);
+                    }
+                    buf.fill(0);
+                    buf[0] = source as u8;
+                    if remaining[source] % 2 == 0 {
+                        buf[2] = 30;
+                    }
+                    remaining[source] -= 1;
+                    Ok(inputs[source].1)
+                },
+                |source, state| {
+                    board.update(source, state, |_, sample| {
+                        let Sample::Button(0, down) = sample else {
+                            panic!("Unexpected key")
+                        };
+                        edges.push(down);
+                        Ok(())
+                    })
+                },
+            )?;
+            assert_eq!(edges, [true, false, true, false]);
+            assert!(log.0.borrow().is_empty());
+        }
+        Ok(())
     }
 
     #[test]
@@ -221,6 +303,208 @@ mod tests {
                 *original.0.borrow(),
                 [(Key::Keyboard(31), true), (Key::Keyboard(31), false)]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_keypad_reports_resolve_hypershift_before_the_key_or_direction() -> Result<()> {
+        use crate::{
+            bindings::{ActionKind, Binding},
+            catalog::onboard::local::{Control, Gate, PRODUCTS, dispatch, playback_rules},
+            model::Library,
+            product::Assignment,
+        };
+        use std::sync::atomic::Ordering;
+
+        for pid in [0x22b, 0x244] {
+            for (modifier, target, held) in [
+                ("KEY_SPACEBAR", "KEY_1", (1 << 19) | 1),
+                ("KEY_UP_ARROW", "KEY_1", (4 << FIRST_DIRECTION) | 1),
+                (
+                    "KEY_SPACEBAR",
+                    "KEY_UP_ARROW",
+                    (1 << 19) | (4 << FIRST_DIRECTION),
+                ),
+                ("KEY_UP_ARROW", "KEY_RIGHT_ARROW", 6 << FIRST_DIRECTION),
+            ] {
+                let mut lib = Library::default();
+                let set = lib.products.entry(pid).or_default();
+                let entries = set.entries.get_mut(&set.selected).unwrap();
+                entries[0].insert(
+                    modifier.into(),
+                    Assignment {
+                        binding: Binding::new(ActionKind::HyperShift),
+                        name: None,
+                    },
+                );
+                for (layer, value) in entries.iter_mut().zip([4, 5]) {
+                    layer.insert(
+                        target.into(),
+                        Assignment {
+                            binding: Binding {
+                                value,
+                                ..Binding::new(ActionKind::Shortcut)
+                            },
+                            name: None,
+                        },
+                    );
+                }
+                let (mut rules, warnings, _) = playback_rules(&PRODUCTS[&pid], &lib, false);
+                assert!(warnings.is_empty(), "{warnings:?}");
+                // The input's physical order must not change which action wins.
+                rules.sort_by_key(|r| matches!(r.program, Program::Modifier));
+                let ctl = Control::automatic((1 << rules.len()) - 1);
+                ctl.select_auto(0, None);
+                ctl.isolated.store(true, Ordering::Release);
+                ctl.activate_auto();
+                let (original, mapped) = (Log::default(), Log::default());
+                let mut board = Board::new(
+                    keypad::Plan {
+                        pid,
+                        buttons: held & BUTTONS,
+                        stick: Some(false),
+                    },
+                    &original,
+                );
+                let mut player = Player::new(&mapped, rules.len());
+                let mut gates: Vec<_> = (0..rules.len()).map(|_| Gate::default()).collect();
+                for (source, held) in [(0, held), (1, held), (0, 0), (1, 0)] {
+                    board.update(source, Snapshot { held, steps: 0 }, |kind, sample| {
+                        dispatch(&rules, &mut gates, &ctl, Some(&mut player), kind, sample)
+                    })?;
+                }
+                assert!(original.0.borrow().is_empty());
+                assert_eq!(
+                    *mapped.0.borrow(),
+                    [(Key::Keyboard(5), true), (Key::Keyboard(5), false)],
+                    "{pid:04X} {modifier} {target}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_modifiers_arrive_before_mapped_keys_in_the_same_report() -> Result<()> {
+        for (pos, usage) in [(15, 225), (20, 226)] {
+            for chord in [1, 1 | 1 << 19] {
+                let log = Log::default();
+                let mut board = Board::new(
+                    keypad::Plan {
+                        pid: 0x244,
+                        buttons: chord,
+                        stick: None,
+                    },
+                    &log,
+                );
+                let mut seen = false;
+                board.update(
+                    0,
+                    Snapshot {
+                        held: chord | 1 << pos,
+                        steps: 0,
+                    },
+                    |_, _| {
+                        assert_eq!(*log.0.borrow(), [(Key::Keyboard(usage), true)]);
+                        seen = true;
+                        Ok(())
+                    },
+                )?;
+                assert!(seen);
+                board.update(0, Snapshot::default(), |_, _| Ok(()))?;
+                assert_eq!(log.0.borrow().last(), Some(&(Key::Keyboard(usage), false)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_modifiers_release_before_a_new_hypershift_chord() -> Result<()> {
+        let log = Log::default();
+        let chord = 1 | 1 << 19;
+        let mut board = Board::new(
+            keypad::Plan {
+                pid: 0x22b,
+                buttons: chord,
+                stick: None,
+            },
+            &log,
+        );
+        board.update(
+            0,
+            Snapshot {
+                held: 1 << 15,
+                steps: 0,
+            },
+            |_, _| unreachable!(),
+        )?;
+        let mut seen = false;
+        board.update(
+            0,
+            Snapshot {
+                held: chord,
+                steps: 0,
+            },
+            |_, sample| {
+                assert!(matches!(sample, Sample::KeypadFrame { .. }));
+                assert_eq!(
+                    *log.0.borrow(),
+                    [(Key::Keyboard(225), true), (Key::Keyboard(225), false)]
+                );
+                seen = true;
+                Ok(())
+            },
+        )?;
+        assert!(seen);
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_buttons_cannot_bypass_the_eight_way_filter() -> Result<()> {
+        use super::super::diagonal::Filter;
+        use std::time::{Duration, Instant};
+        let log = Log::default();
+        let mut board = Board::new(
+            keypad::Plan {
+                pid: 0x022b,
+                buttons: 3,
+                stick: Some(true),
+            },
+            &log,
+        );
+        for pressed in [1, 3] {
+            let mut filter = Filter::default();
+            let mut seen = Vec::new();
+            let mut send = |kind, sample| {
+                let (Signal::Stick, Sample::Dirs([direction, None])) = (kind, sample) else {
+                    panic!("Expected a filtered direction");
+                };
+                seen.push(direction);
+                Ok(())
+            };
+            let start = Instant::now();
+            for (ms, held) in [
+                (0, pressed | (4 << FIRST_DIRECTION)),
+                (10, pressed),
+                (20, 0),
+            ] {
+                let now = start + Duration::from_millis(ms);
+                board.update(0, Snapshot { held, steps: 0 }, |kind, sample| {
+                    match (kind, sample) {
+                        (Signal::Stick, Sample::Dirs([dir, None])) => {
+                            filter.dispatch(now, kind, Sample::Dirs([dir, None]), &mut send)
+                        }
+                        (
+                            Signal::Keypad,
+                            Sample::Button(..) | Sample::KeypadFrame { dirs: None, .. },
+                        ) => Ok(()),
+                        _ => panic!("Direction bypassed its filter"),
+                    }
+                })?;
+                filter.flush(now, &mut send)?;
+            }
+            assert_eq!(seen, [Some("KEY_UP_DPAD"), None]);
         }
         Ok(())
     }

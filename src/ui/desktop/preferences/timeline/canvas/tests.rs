@@ -59,6 +59,18 @@ fn click(ctx: &Context, e: &mut Editor, p: Pos2, m: Modifiers) {
     run(ctx, e, vec![Event::PointerMoved(p), pointer(p, true, m)], m);
     run(ctx, e, vec![pointer(p, false, m)], m);
 }
+fn disconnected_frame(editor: &mut Editor) -> FullOutput {
+    let ctx = Context::default();
+    crate::ui::configure_fonts(&ctx);
+    crate::ui::offscreen_frame(
+        &ctx,
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1200.))),
+            ..Default::default()
+        },
+        |ui| editor.draw(ui, &Zones::new(), &Maps::new(), None),
+    )
+}
 fn selected(e: &Editor) -> Vec<u8> {
     let map = layout::find(619, 1).unwrap();
     let layer = &e.draft.layers[e.selected];
@@ -71,12 +83,22 @@ fn selected(e: &Editor) -> Vec<u8> {
 #[test]
 fn move_uses_the_connected_edition_and_keeps_offline_defaults_offline() {
     let target = Output::Product(0x226);
+    let mut draft = Timeline::default();
     let mut canvas = Canvas::default();
     canvas.variants.insert(target, 3);
     let mut maps = Maps::new();
     assert_eq!(
-        canvas.arrangement_map(target, &maps),
+        canvas.arrangement_map(target, &maps, &draft),
         layout::find(0x226, 3)
+    );
+    draft.layers[0].target = Some(target);
+    draft.layers[0].pixels = Some(Selection {
+        layout: 12,
+        cells: layout::find(0x226, 12).unwrap().all(),
+    });
+    assert_eq!(
+        canvas.arrangement_map(target, &maps, &draft),
+        layout::find(0x226, 12)
     );
     maps.insert(
         target,
@@ -87,11 +109,198 @@ fn move_uses_the_connected_edition_and_keeps_offline_defaults_offline() {
         },
     );
     assert_eq!(
-        canvas.arrangement_map(target, &maps),
+        canvas.arrangement_map(target, &maps, &draft),
         layout::find(0x226, 1)
     );
+    assert_eq!(
+        canvas.overview_map(target, &maps, &draft),
+        layout::find(0x226, 12)
+    );
     maps.get_mut(&target).unwrap().id = None;
-    assert!(canvas.arrangement_map(target, &maps).is_none());
+    assert!(canvas.arrangement_map(target, &maps, &draft).is_none());
+}
+
+#[test]
+fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
+    let ctx = Context::default();
+    for (model, id) in [(0x0221, 1), (0x005c, 0), (0x0c00, 0)] {
+        let target = Output::Product(model);
+        let map = layout::design::find(model, id).unwrap();
+        let mut editor = Editor::default();
+        let layer = &mut editor.draft.layers[0];
+        layer.kind = Kind::Reactive;
+        let board = Board {
+            target,
+            id,
+            layout: map,
+            pixels: true,
+            zones: &[],
+        };
+        board.set(layer, map.all());
+        assert!(layer.pixels.is_some());
+        let before = editor.draft.clone();
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(580., 840.))),
+                ..Default::default()
+            },
+            |ui| editor.canvas(ui, &Zones::new(), &Maps::new(), None),
+        );
+        let words = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected = trf!(
+            "{0} supports offline preview only in Studio.",
+            output_name(target)
+        );
+        assert!(words.contains(&expected.as_str()), "{words:?}");
+        assert!(!words.contains(&tr("Check lighting again")));
+        assert!(editor.canvas.retry_lighting.is_none());
+        assert_eq!(before, editor.draft);
+    }
+}
+
+#[test]
+fn disconnected_zone_previews_keep_the_two_speaker_rings_and_the_dock_separate() {
+    let target = Output::Product(0x0517);
+    let dock = Output::Product(0x007e);
+    let zones = offline_zones(target).unwrap();
+    assert_eq!(zones, [(16, "Right"), (17, "Left")]);
+    assert_eq!(offline_zone_layout(0x0517), Some(0));
+    assert_eq!(offline_zones(dock).unwrap(), [(0, "All zones")]);
+    let board = Board {
+        target,
+        id: 0,
+        layout: layout::find(0x0517, 0).unwrap(),
+        pixels: false,
+        zones: &zones,
+    };
+    let mut editor = Editor::default();
+    let mut right = Layer::new(Kind::Static, editor.draft.length);
+    right.target = Some(target);
+    right.mask.insert(16);
+    right.stops.insert(0, [209, 30, 20]);
+    let mut left = right.clone();
+    left.mask = [17].into();
+    left.stops.insert(0, [10, 223, 70]);
+    let mut other = right.clone();
+    other.target = Some(dock);
+    other.mask.clear();
+    other.stops.insert(0, [10, 45, 250]);
+    editor.draft.layers = vec![other, right, left];
+    editor.draft.level = 100;
+    editor.selected = 1;
+    let before = editor.draft.clone();
+    let selected = before.selected(target);
+    for cell in board.layout.visible() {
+        let rgb = if cell.region == 16 {
+            [209, 30, 20]
+        } else {
+            [10, 223, 70]
+        };
+        assert_eq!(board.color(&selected, cell, 0, None, None), Some(rgb));
+    }
+    let frame = disconnected_frame(&mut editor);
+    for text in ["Offline preview", "Left", "Right", output_name(dock)] {
+        label(&frame, text);
+    }
+    for rgb in [[209, 30, 20], [10, 223, 70], [10, 45, 250]] {
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == swatch(rgb) && r.rect.size() == vec2(24.,20.))));
+    }
+    assert_eq!(editor.draft, before);
+    assert_eq!(editor.canvas.retry_lighting, None);
+    // Identical regions across different regional shapes allow swatches,
+    // but a zone-only file does not identify a keyboard geometry.
+    assert_eq!(offline_zone_layout(0x0233), None);
+    assert!(
+        editor
+            .canvas
+            .arrangement_map(Output::Product(0x0233), &Maps::new(), &editor.draft)
+            .is_none()
+    );
+    assert_eq!(
+        editor
+            .canvas
+            .arrangement_map(target, &Maps::new(), &editor.draft),
+        Some(board.layout)
+    );
+    assert_eq!(
+        offline_zones(Output::Product(0x0233)).unwrap(),
+        [(0, "All zones")]
+    );
+    for id in [0x0221, 0x0257, 0xffff] {
+        assert!(offline_zones(Output::Product(id)).is_none());
+    }
+}
+
+#[test]
+fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
+    let mut editor = Editor::default();
+    let target = Output::Product(0x0221);
+    let map = layout::design::find(0x0221, 12).unwrap();
+    let cell = map.visible().next().unwrap();
+    let board = Board {
+        target,
+        id: 12,
+        layout: map,
+        pixels: true,
+        zones: &[],
+    };
+    let mut audio = Layer::new(Kind::Audio, editor.draft.length);
+    audio.motion.palette = true;
+    audio.stops = [(0, [0; 3]), (1000, [130, 40, 255])].into();
+    board.set(&mut audio, [cell.id].into());
+    editor.draft.layers = vec![audio.clone()];
+    let before = editor.draft.clone();
+    editor.position = 500;
+    let frame = disconnected_frame(&mut editor);
+    label(&frame, "Audio Meter previews use simulated levels.");
+    assert!(
+        !frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "All zones"))
+    );
+    assert_eq!(editor.draft, before);
+    assert_eq!(editor.canvas.retry_lighting, None);
+    assert_eq!(
+        board.color(&before, cell, 500, None, None),
+        Some([130, 40, 255])
+    );
+    assert_eq!(board.color(&before, cell, 1500, None, None), Some([0; 3]));
+    assert_eq!(
+        board.color(&before, cell, 2500, None, None),
+        Some([130, 40, 255])
+    );
+    let zone = Output::Product(0x007e);
+    let labels = offline_zones(zone).unwrap();
+    let board = Board {
+        target: zone,
+        id: 0,
+        layout: layout::find(0x007e, 0).unwrap(),
+        pixels: false,
+        zones: &labels,
+    };
+    let cell = board.layout.visible().next().unwrap();
+    audio.target = Some(zone);
+    audio.pixels = None;
+    editor.draft.layers = vec![audio];
+    assert_eq!(
+        board.color(&editor.draft, cell, 500, None, None),
+        Some([130, 40, 255])
+    );
+    assert_eq!(
+        board.color(&editor.draft, cell, 1500, None, None),
+        Some([0; 3])
+    );
+    assert_eq!(preview_level(25, 100), 1.);
+    assert_eq!(preview_level(75, 100), 0.);
 }
 
 #[test]
@@ -326,4 +535,18 @@ fn gamer_room_default_overview_cards_do_not_overlap() {
             assert!(spacing >= 2. * half + 5.9);
         }
     }
+}
+
+#[test]
+fn ambient_palette_entry_requests_the_live_editor_without_adding_a_capture_instruction() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let frame = run(&ctx, &mut e, vec![], plain);
+    let before = e.draft.clone();
+    assert!(!e.rack.open_ambient);
+    click(&ctx, &mut e, label(&frame, tr("Ambient")), plain);
+    assert!(e.rack.open_ambient);
+    assert_eq!(e.draft, before);
 }

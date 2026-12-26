@@ -206,20 +206,21 @@ pub(super) fn card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
     card_with_margin(ui, 24, 12., inside);
 }
 
-pub(super) fn compact_card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
-    card_with_margin(ui, 16, 8., inside);
+pub(super) fn compact_card<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> R {
+    card_with_margin(ui, 16, 8., inside)
 }
 
-fn card_with_margin(ui: &mut Ui, margin: i8, gap: f32, inside: impl FnOnce(&mut Ui)) {
-    Frame::new()
+fn card_with_margin<R>(ui: &mut Ui, margin: i8, gap: f32, inside: impl FnOnce(&mut Ui) -> R) -> R {
+    let frame = Frame::new()
         .fill(PANEL)
         .corner_radius(5)
         .inner_margin(Margin::same(margin))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            inside(ui);
+            inside(ui)
         });
     ui.add_space(gap);
+    frame.inner
 }
 /// A main device card whose heading is also its disclosure control.
 pub(super) fn expandable_card(

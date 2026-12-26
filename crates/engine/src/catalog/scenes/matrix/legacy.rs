@@ -390,6 +390,74 @@ fn kitty_uses_the_separate_controller_for_one_live_row_only() -> Result<()> {
 }
 
 #[test]
+fn two_cell_kitty_plays_one_volatile_color_and_rechecks_shape_and_effects() -> Result<()> {
+    use crate::studio::{
+        ambient::{Grid, Rate, TILES},
+        quick::Area,
+    };
+    const AREA: Area = Area([0, 0, 100, 100]);
+    for change in 0..=3 {
+        let target = Output::Product(KITTY);
+        let (mut link, state) = kitty(4);
+        state.borrow_mut().regions[3] = 2;
+        let routes = radio::Routes::new();
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        assert_eq!(panel.frame_check(), Err(FrameIssue::Dimensions([2, 1])));
+        assert_eq!(panel.ambient_lights(), Some(0));
+        let targets = ambient_plan(
+            &[(target, (panel.clone(), [0, 0]))].into(),
+            AREA,
+            Rate::Ten,
+            true,
+        )?;
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 17,
+            targets,
+            panels: [(KITTY, panel.clone())].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        let mut player = Player::prepare(
+            link,
+            &routes,
+            &panel,
+            &group,
+            group.targets[&target].clone(),
+            None,
+        )?;
+        let mut batch = ambient::Batch::synthetic(17, AREA, Grid([[12, 34, 56]; TILES]));
+        if change == 1 {
+            state.borrow_mut().regions[3] = 4;
+            assert!(player.frame_in(&mut batch).is_err());
+            assert!(state.borrow().writes.is_empty());
+            continue;
+        }
+        player.frame_in(&mut batch)?;
+        let paint = vec![2, 0, 4, 1, 0, 0, 1, 12, 34, 56];
+        assert_eq!(state.borrow().writes, std::slice::from_ref(&paint));
+        if change == 0 {
+            player.restore()?;
+            assert_eq!(
+                state.borrow().writes,
+                [paint, vec![2, 0, 4, 1, 0, 0, 1, 123, 45, 67]]
+            );
+        } else {
+            if change == 2 {
+                state.borrow_mut().regions[3] = 4;
+            } else {
+                state.borrow_mut().effects.retain(|id| *id != 8);
+            }
+            assert!(player.restore().is_err());
+            assert_eq!(state.borrow().writes, [paint]);
+        }
+        assert_eq!(state.borrow().level, 117);
+    }
+    Ok(())
+}
+
+#[test]
 fn two_cell_logo_and_inconsistent_claims_cannot_take_over_four_lights() -> Result<()> {
     let (mut link, state) = kitty(4);
     state.borrow_mut().regions[3] = 2;

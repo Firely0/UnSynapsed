@@ -19,16 +19,7 @@ pub(super) fn panel() -> Panel {
         }),
         zones: ZONES
             .into_iter()
-            .map(|id| {
-                (
-                    id,
-                    Region {
-                        tx: 0,
-                        id,
-                        mask: 15,
-                    },
-                )
-            })
+            .map(|id| (id, Region::new(0, id, 15)))
             .collect(),
     }
 }

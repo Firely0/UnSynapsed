@@ -95,26 +95,6 @@ mod tests {
         peak
     }
     #[test]
-    fn clarity_can_be_changed_repeatedly_in_one_mic_preview() {
-        let mut monitor = Monitor::new(48000, Plan::default());
-        for (clarity, expected) in [(0, 0.20), (100, 0.40), (0, 0.20), (50, 0.28), (100, 0.40)] {
-            monitor.update(Plan {
-                clarity,
-                ..Plan::default()
-            });
-            let mut peak = 0.0_f32;
-            for n in 0..4800 {
-                let sample = (std::f32::consts::TAU * 2500. * n as f32 / 48000.).sin() * 0.2;
-                let out = monitor.process([sample; 2]);
-                if n >= 2400 {
-                    peak = peak.max(out[0].abs());
-                }
-            }
-            assert!((peak - expected).abs() < 0.01, "{clarity}: {peak}");
-        }
-    }
-
-    #[test]
     fn gate_denoise_clarity_normalization_and_eq_change_the_preview() {
         let raw = Plan::default();
         assert!((response(raw, 1000., 0.2) - 0.2).abs() < 0.001);

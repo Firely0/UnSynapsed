@@ -303,7 +303,8 @@ impl Page {
             .and_then(|i| p.layout().buttons.get(i))
             .is_some_and(|input| {
                 input.assignment_allowed(p)
-                    && (self.layer == 0 || inputs::route(p, input).is_none())
+                    && (self.layer == 0
+                        || inputs::route(p, input).is_none_or(|r| r.local_layers(p.model)))
             })
     }
     pub(super) fn calibrating_switch(&self) -> bool {
@@ -672,12 +673,10 @@ impl App {
         shift: bool,
         draft: Assignment,
     ) -> bool {
-        let Some(input) = p
-            .layout()
-            .buttons
-            .get(index)
-            .filter(|b| self.function_row(p, Some(profile)).editable(p, b, shift))
-        else {
+        let Some(input) = p.layout().buttons.get(index).filter(|b| {
+            self.function_row(p, Some(profile)).editable(p, b, shift)
+                && !self.shift_key_at(p, b, shift, Some(profile))
+        }) else {
             return false;
         };
         let Some(section) = p.tabs().iter().position(|t| *t == "Customize") else {
@@ -977,7 +976,7 @@ impl App {
         } else {
             trf!(
                 "Device information · {0}\nRefresh checks live settings. A click or slider release updates the active device.",
-                notice(p.connection_id())
+                self.hardware.connection_info(p)
             )
         };
         if info.on_hover_text(tip).clicked() {
@@ -1100,7 +1099,7 @@ impl App {
                         product_heading(ui, p.name);
                         caption(
                             ui,
-                            format!("{}  ·  {}", tr(p.family), notice(p.connection_id())),
+                            format!("{}  ·  {}", tr(p.family), self.hardware.connection_info(p)),
                         );
                         if compact {
                             ui.add_space(6.);
@@ -1117,15 +1116,7 @@ impl App {
                                 if ui
                                     .selectable_label(
                                         q.pid == p.pid,
-                                        format!(
-                                            "{} {:04X}",
-                                            if q.bluetooth {
-                                                "Bluetooth"
-                                            } else {
-                                                tr(q.variant)
-                                            },
-                                            q.pid
-                                        ),
+                                        self.hardware.connection_choice(q, "Main"),
                                     )
                                     .clicked()
                                 {
@@ -1133,6 +1124,7 @@ impl App {
                                 }
                             }
                         });
+                        wireless::compatible_receivers(ui, p.model);
                         if command(ui, tr("Devices & Modules")).clicked() {
                             self.go(Screen::Devices);
                         }
@@ -1381,7 +1373,7 @@ impl App {
                     .get(&p.pid)
                     .is_none_or(|s| !s.playing_special(&self.library, &key.id)))
     }
-    fn action_at(
+    pub(super) fn action_at(
         &self,
         p: &Product,
         key: &Input,
@@ -1414,6 +1406,14 @@ impl App {
         let custom = layer.and_then(|map| map.get(&key.id)).filter(|a| {
             audio.is_none() && (inputs::route(p, key).is_some() || !row.original(p, key, shift, a))
         });
+        if shift
+            && custom.is_none()
+            && inputs::route(p, key).is_some_and(|r| r.local_layers(p.model))
+        {
+            // Unassigned keys keep their Standard command while held.
+            let (label, _, kind) = self.action_at(p, key, false, profile);
+            return (label, false, kind);
+        }
         let stroke = dynamic.and_then(|m| m.0.get(&key.id));
         if let Some(a) = custom
             && stroke.is_none()
@@ -1466,6 +1466,15 @@ impl App {
         };
         (value, changed, category)
     }
+    // The Tartarus Pro stick opens the direction chooser on either layer.
+    // The group itself can never be bound or imported as a key.
+    pub(super) fn opens_input(p: &Product, row: FunctionRow, b: &Input, shift: bool) -> bool {
+        row.editable(p, b, shift)
+            || shift
+                && b.editable(p)
+                && inputs::route(p, b) == Some(inputs::Route::StickGroup)
+                && crate::product::keymaps::supported(p.model)
+    }
     fn product_list_rows(&self, p: &Product) -> Vec<assignment::Row> {
         let mut rows = Vec::new();
         let views = input_views(p);
@@ -1486,9 +1495,7 @@ impl App {
             };
             for (i, key) in p.layout().buttons.iter().enumerate().filter(|(_, b)| {
                 b.view == *view
-                    && self
-                        .function_row(p, None)
-                        .editable(p, b, self.product.layer == 1)
+                    && Self::opens_input(p, self.function_row(p, None), b, self.product.layer == 1)
                     && !self.is_shift_button(p, b)
             }) {
                 let (output, custom, category) = self.input_details(p, key);
@@ -1540,11 +1547,11 @@ impl App {
         let Some(input) = p.layout().buttons.get(i) else {
             return;
         };
-        // The Local playback picker always edits Standard, even if the
-        // diagram was showing Hypershift. Only switch after the leave guard.
-        let shift =
-            self.product.layer == 1 && !inputs::route(p, input).is_some_and(inputs::Route::local);
-        if !self.function_row(p, None).editable(p, input, shift)
+        // Only Tartarus has a second local layer. Keep all other local
+        // pickers on Standard and honor the unsaved assignment guard above.
+        let shift = self.product.layer == 1
+            && inputs::route(p, input).is_none_or(|r| !r.local() || r.local_layers(p.model));
+        if !Self::opens_input(p, self.function_row(p, None), input, shift)
             || self.shift_key_at(p, input, shift, None)
         {
             return;
@@ -1666,10 +1673,7 @@ impl App {
             .min(views.len().saturating_sub(1));
         let view = *views.get(current)?;
         let profile = pick.as_ref().and_then(|v| v.profile);
-        let layer_index = pick
-            .as_ref()
-            .map_or(self.product.layer, |v| usize::from(v.shift));
-        let shift = layer_index == 1;
+        let shift = pick.as_ref().map_or(self.product.layer == 1, |v| v.shift);
         let side_key = plates::side_id(p.model, view);
         let diagram = plates::DIAGRAMS
             .get(&side_key.unwrap_or(p.model))
@@ -1778,23 +1782,12 @@ impl App {
         } else {
             Default::default()
         };
-        let active = self.library.products.get(&p.model);
-        let layer = active
-            .and_then(|v| v.entries.get(profile.unwrap_or(&v.selected)))
-            .map(|layers| &layers[layer_index]);
         for (n, (i, key)) in visible.iter().enumerate() {
             if let Some(keys) = &mut board
                 && let Some(group) = boards::group(p.model, &key.id).filter(|g| g.multi())
             {
                 if key.id == group.inputs[0]
-                    && let Some(index) = group.select(
-                        ui,
-                        keys,
-                        *i,
-                        p,
-                        layer,
-                        (shift, self.function_row(p, profile)),
-                    )
+                    && let Some(index) = group.select(ui, keys, *i, p, self, (shift, profile))
                 {
                     picked = Some(index);
                 }
@@ -1881,7 +1874,7 @@ impl App {
                 && if pick.is_some() {
                     function_row.can_bind(p, key, shift)
                 } else {
-                    function_row.editable(p, key, shift)
+                    Self::opens_input(p, function_row, key, shift)
                 };
             let physical_name = hand::caption(p, physical);
             let underside = hand::profile_switch(p, physical);
@@ -2374,7 +2367,9 @@ impl App {
             }
             if local || host {
                 return kind == LocalKeymap && local && crate::product::keymaps::supported(p.model)
-                    || !pulse && host && kind == HyperShift
+                    || !pulse
+                        && kind == HyperShift
+                        && (host || route.is_some_and(|r| r.local_layers(p.model)))
                     || matches!(
                         kind,
                         Shortcut | Mouse | Media | DoubleClick | MacroRepeat | Disabled
@@ -2953,7 +2948,9 @@ impl App {
             return;
         }
         let route = inputs::route(p, input);
-        if !input.assignment_allowed(p) || (route.is_some() && self.product.layer != 0) {
+        if !input.assignment_allowed(p)
+            || self.product.layer != 0 && route.is_some_and(|r| !r.local_layers(p.model))
+        {
             self.edit_special(ctx, p, input);
             return;
         }
@@ -3018,7 +3015,10 @@ impl App {
         let wheel = (layer == 0)
             .then(|| shortcuts::dials::Wheel::detect(p, input))
             .flatten();
-        let kinds = Self::assignment_kinds(p, input, route);
+        let mut kinds = Self::assignment_kinds(p, input, route);
+        if layer == 1 && route.is_some() {
+            kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
+        }
         let mut cancel = false;
         let row = self.function_row(p, None);
         let local_input = route.is_some() || crate::game_keys::assignments::available(p, input);
@@ -3149,7 +3149,7 @@ impl App {
             let local = if route.is_none() && crate::game_keys::assignments::available(p, input) {
                 crate::game_keys::assignments::validate(p, input, draft, &app.library.macros).map(Some)
             } else {
-                route.map(|r| crate::catalog::onboard::local::validate(r, draft, &app.library.macros)).transpose()
+                route.map(|r| crate::catalog::onboard::local::validate_layer(p, r, layer == 1, draft, &app.library.macros)).transpose()
             };
             if let Err(e) = &local {
                 caption(ui, notice(format!("{e:#}")));
@@ -3304,6 +3304,9 @@ impl App {
                 }
             } else if let Some(route) = route {
                 caption(ui, tr(route.description()));
+                if layer == 1 {
+                    caption(ui, tr("Hold a Standard key mapped to Hypershift to use this layer."));
+                }
                 let native = route.native_volume(&draft.binding);
                 caption(
                     ui,
@@ -3426,7 +3429,7 @@ impl App {
                 } else if inactive {
                     self.hardware.message = "Draft saved. Reopen the button and approve the shortcut to start playback.".into();
                 } else if route.is_some_and(inputs::Route::local) {
-                    self.saved_local_inputs(p, &[&input.id]);
+                    self.saved_input_layer(p, &[&input.id], layer == 1);
                 } else {
                     self.hardware.message = "Local profile saved. Device unchanged.".into();
                 }
@@ -3649,6 +3652,84 @@ mod tests {
             }
         };
         app
+    }
+
+    #[test]
+    fn tartarus_editors_keep_the_layer_across_assignment_and_thumbstick_views() {
+        let ctx = Context::default();
+        configure(&ctx);
+        for pid in [0x22b, 0x244] {
+            let p = &PRODUCTS[&pid];
+            let mut app = App::workspace(&ctx);
+            app.page = Screen::Product;
+            app.product.select(p);
+            app.hardware.select(pid);
+            app.hardware.connected.push(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, crate::catalog::units::Unit::new(pid, b"keypad", 1));
+            let profiles = app.library.products.entry(p.model).or_default();
+            profiles.entries.get_mut(&profiles.selected).unwrap()[0].insert(
+                "KEY_SPACEBAR".into(),
+                Assignment {
+                    binding: Binding::new(ActionKind::HyperShift),
+                    name: None,
+                },
+            );
+            app.product.layer = 1;
+            let index = |id: &str| p.layout().buttons.iter().position(|b| b.id == id).unwrap();
+            app.edit_product_button(index("KEY_SPACEBAR"));
+            assert!(app.product.editing.is_none());
+            let key = index("KEY_2");
+            app.edit_product_button(key);
+            assert_eq!(app.product.editing, Some(key));
+            assert!(app.product.drawer_open(p));
+            assert_eq!(app.product.layer, 1);
+            let input = &p.layout().buttons[key];
+            app.product.draft.binding = Binding {
+                value: 8,
+                ..Binding::new(ActionKind::Shortcut)
+            };
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                labels = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 1024.)),
+                        ..Default::default()
+                    },
+                    |_| app.edit_input(&ctx, p, input),
+                )
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            }
+            assert!(
+                labels.iter().any(|l| l == "SAVE LOCALLY"),
+                "{pid:04X} {labels:?}"
+            );
+            assert!(
+                !labels.iter().any(|l| matches!(
+                    l.as_str(),
+                    "Switch Keymap" | "HyperShift" | "Joystick" | "Dynamic Keystroke"
+                )),
+                "{pid:04X} {labels:?}"
+            );
+            assert!(app.pending.is_none());
+            let row = app.function_row(p, None);
+            if pid == 0x244 {
+                let stick = &p.layout().buttons[index("Joystick")];
+                assert!(App::opens_input(p, row, stick, true));
+            }
+            for direction in ["KEY_UP_ARROW", "KEY_UP_LEFT_ARROW"] {
+                let b = &p.layout().buttons[index(direction)];
+                assert!(App::opens_input(p, row, b, true));
+            }
+        }
     }
 
     #[test]

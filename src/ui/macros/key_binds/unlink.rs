@@ -63,6 +63,12 @@ impl Removal {
     }
 }
 
+impl OldAssignment {
+    fn clear_approval(&self, plan: &mut crate::catalog::onboard::local::Automatic) {
+        plan.forget_layer(&self.profile, &[&self.key], self.layer == 1);
+    }
+}
+
 impl App {
     fn unlink_assignment(&mut self, old: &Removal, name: &str) -> bool {
         if let Removal::Stand(link) = old {
@@ -88,10 +94,8 @@ impl App {
         if !self.update_library(next) {
             return false;
         }
-        if let Removal::Catalog(link) = old
-            && link.layer == 0
-        {
-            self.edit_local_approvals(link.model, |a| a.forget(&link.profile, &[&link.key]));
+        if let Removal::Catalog(link) = old {
+            self.edit_local_approvals(link.model, |a| link.clear_approval(a));
         }
         // A device read can own the live settings while Customize is
         // showing saved assignments. Never reset the remaining buttons.
@@ -160,6 +164,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unlinking_a_keypad_macro_revokes_only_the_chosen_layers_approval() -> Result<()> {
+        use crate::catalog::onboard::local::Automatic;
+        let p = &PRODUCTS[&0x022b];
+        let mut lib = Library::default();
+        lib.macros.push(Sequence {
+            name: "Press".into(),
+            steps: vec![Step::Down(5), Step::Up(5)],
+        });
+        let expected = Assignment {
+            binding: Binding::new(ActionKind::MacroRepeat),
+            name: Some("Press".into()),
+        };
+        let set = lib.products.entry(p.model).or_default();
+        for map in set.entries.get_mut(&set.selected).unwrap() {
+            map.insert("KEY_1".into(), expected.clone());
+        }
+        for layer in 0..2 {
+            let link = OldAssignment {
+                model: p.model,
+                profile: "Default".into(),
+                layer,
+                key: "KEY_1".into(),
+                label: "Key 01".into(),
+                expected: expected.clone(),
+            };
+            let mut all = Automatic::default();
+            let mut retained = Automatic::default();
+            for shift in [false, true] {
+                all.record_layer(p, &lib, false, &["KEY_1"], shift)?;
+                if shift != (layer == 1) {
+                    retained.record_layer(p, &lib, false, &["KEY_1"], shift)?;
+                }
+            }
+            assert!(!retained.empty() && all != retained);
+            link.clear_approval(&mut all);
+            assert_eq!(all, retained);
+        }
+        Ok(())
+    }
+
     #[test]
     fn clearing_one_mouse_layer_verifies_the_name_even_with_equal_slot_ids() {
         let mut library = Library::default();

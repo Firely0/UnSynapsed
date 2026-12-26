@@ -167,12 +167,12 @@ impl App {
             .iter()
             .find(|r| r.0 == control)
             .filter(|_| online);
+        let linked = online && !self.catalog_preview(p.pid);
+        let waiting = linked && (self.hardware.pending_read(p.pid) || self.pending.is_some());
+        let ready = linked && !waiting && self.confirmation.is_none();
         if let Some((_, Ok(Value::StoredEq(board)), _)) = row
-            && !self.catalog_preview(p.pid)
+            && linked
         {
-            let ready = self.hardware.reading.is_none()
-                && self.pending.is_none()
-                && self.confirmation.is_none();
             self.stored_eq(ui, p, form, eq, *board, ready);
             return;
         }
@@ -186,11 +186,6 @@ impl App {
             ) => Some(*v),
             _ => None,
         });
-        let ready = live.is_some()
-            && !self.catalog_preview(p.pid)
-            && self.hardware.reading.is_none()
-            && self.pending.is_none()
-            && self.confirmation.is_none();
         let mut from_device = false;
         let mut send = false;
         if let Some(live) = live {
@@ -226,6 +221,13 @@ impl App {
                     );
                 }
             }
+        }
+        // The saved curve can differ from the last read while a write is in
+        // flight. Don't offer to overwrite either one or move the preset row
+        // under the pointer when switching quickly.
+        if waiting {
+            caption(ui, tr("Waiting for the device…"));
+        } else if let Some(live) = live {
             caption(ui, trf!("On device · {0}", hardware::control_value(live)));
             if let Value::NommoEq(v) = live {
                 if p.pid == crate::catalog::speakers::v2::X {
@@ -299,6 +301,10 @@ impl App {
                 tr("Local profile only. This curve does not change your audio output."),
             );
         }
+        // Block gestures from the very first read, even before a live EQ exists.
+        if linked && !ready {
+            ui.disable();
+        }
         let before = form.draft.clone();
         let range = (control == Control::PlaybackEq)
             .then(|| bands::gain_range(p.pid))
@@ -336,9 +342,6 @@ impl App {
         }
         let chose_bank = ui
             .push_id((section, &panel.title), |ui| {
-                if live.is_some() && !ready && !self.catalog_preview(p.pid) {
-                    ui.disable();
-                }
                 form.equalizer(ui, &mut eq, range)
             })
             .inner;

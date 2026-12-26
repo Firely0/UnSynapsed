@@ -290,6 +290,15 @@ pub fn allows_extra(p: &Product, id: &str, shift: bool, a: &Binding) -> bool {
             matches!(p.family, "Keyboard" | "Keypad" | "Laptop")
                 && binding(p.model, id, shift).as_ref() == Some(a)
         }
+        ActionKind::HyperShift if super::keymaps::supported(p.model) => {
+            !shift
+                && p.layout()
+                    .buttons
+                    .iter()
+                    .find(|b| b.id == id)
+                    .and_then(|b| crate::catalog::onboard::inputs::route(p, b))
+                    .is_some_and(|r| r.local_layers(p.model) && !r.pulse())
+        }
         ActionKind::Perfect180 => crate::catalog::turn::eligible(p, id, shift),
         ActionKind::Controller => controller_name(p, a.value).is_some(),
         ActionKind::ScrollStage => stage_options(p).iter().any(|&(v, _)| a.value == v),

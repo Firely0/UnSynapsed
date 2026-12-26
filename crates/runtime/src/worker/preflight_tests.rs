@@ -140,6 +140,79 @@ fn startup_rechecks_ownership_attachment_and_slot_before_any_live_write() -> Res
 }
 
 #[test]
+fn startup_requires_the_verified_transport_for_a_radio_child() -> Result<()> {
+    use crate::catalog::units::Unit;
+    use crate::pairing::{DOCK_PRO, HYPERPOLLING, RECEIVERS, supports};
+    struct Guest(Box<dyn Transport>, u16);
+    impl Transport for Guest {
+        fn paired_receiver(&self) -> Option<(u16, bool)> {
+            Some((self.1, false))
+        }
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            self.0.send(d)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.recv()
+        }
+    }
+
+    let mut checked = 0;
+    for &(master, _) in RECEIVERS {
+        if !supports(master, DONGLE) || crate::routes::paired_route(master, DONGLE).is_some() {
+            continue;
+        }
+        let (mut s, writes) = recording_session(crate::live_effects::LiveEffects::lit_mock()?);
+        let mut link = s.link.take().unwrap();
+        link.pid = DONGLE;
+        let zone = route(DONGLE).model.zones[0].0;
+        let live = link.read_light_raw(zone, 0)?;
+        let stored = link.read_light_raw(zone, 1)?;
+        let key = link.mouse_key(1)?;
+        link.io = Box::new(Guest(link.io, master));
+        s.link = Some(link);
+        let unit = Unit::new(master, b"master", 1);
+        s.usb = vec![master];
+        s.arrivals.insert(master, unit);
+        let mut group = startup_group(Output::Mouse, 1);
+        group.pid = DONGLE;
+        let checks = BTreeMap::from([(DONGLE, unit)]);
+        let start = |s: &mut Session| s.play_startup(group.clone(), &checks, Some(key.clone()));
+        assert!(start(&mut s).is_err());
+        let other = if master == HYPERPOLLING {
+            DOCK_PRO
+        } else {
+            HYPERPOLLING
+        };
+        s.radios.insert(DONGLE, other);
+        assert!(start(&mut s).is_err());
+        s.radios.insert(DONGLE, master);
+        s.usb.push(DONGLE);
+        assert!(start(&mut s).is_err());
+        s.usb.pop();
+        s.arrivals.insert(master, Unit::new(master, b"master", 2));
+        assert!(start(&mut s).is_err());
+        s.arrivals.insert(master, unit);
+        #[cfg(windows)]
+        for pid in [master, DONGLE] {
+            s.owners
+                .insert(pid, crate::catalog::dynamic_lighting::Owner::Windows);
+            assert!(start(&mut s).is_err());
+            s.owners.clear();
+        }
+        assert!(writes.borrow().is_empty());
+        start(&mut s)?;
+        assert_eq!(s.scene_tokens().get(&Output::Mouse), Some(&7));
+        s.stop_group(7, None)?;
+        let l = s.link.as_mut().unwrap();
+        assert_eq!(l.read_light_raw(zone, 0)?, live);
+        assert_eq!(l.read_light_raw(zone, 1)?, stored);
+        checked += 1;
+    }
+    assert!(checked > 0);
+    Ok(())
+}
+
+#[test]
 fn startup_yields_to_an_input_lease_or_pending_game_before_the_first_tick() {
     use crate::catalog::units::Unit;
     let unit = Unit::new(DOCK, b"receiver", 1);
@@ -1511,6 +1584,106 @@ fn two_slot_mouse_with_identity(
         lose_ack,
     });
     l
+}
+
+fn approved_preview() -> Result<(Session, Writes, Rc<std::cell::Cell<u8>>)> {
+    let identity = Rc::new(std::cell::Cell::new(47));
+    let (mut s, writes) = recording_session(two_slot_mouse_with_identity(
+        Rc::new(std::cell::Cell::new(2)),
+        false,
+        identity.clone(),
+    ));
+    let key = s.link.as_mut().unwrap().mouse_key(2)?;
+    let unit = crate::catalog::units::Unit::new(DOCK, b"receiver", 1);
+    s.arrivals.insert(DOCK, unit);
+    s.usb.push(DOCK);
+    s.play_startup(
+        startup_group(Output::Mouse, 2),
+        &s.arrivals.clone(),
+        Some(key),
+    )?;
+    assert!(!writes.borrow().is_empty());
+    writes.borrow_mut().clear();
+    Ok((s, writes, identity))
+}
+
+#[test]
+fn startup_cannot_join_an_unrelated_scene_token() -> Result<()> {
+    let (mut s, writes, _) = approved_preview()?;
+    let key = s.link.as_mut().unwrap().mouse_key(2)?;
+    let mut group = startup_group(Output::Dock, 2);
+    assert!(
+        s.play_startup(group.clone(), &s.arrivals.clone(), Some(key.clone()))
+            .is_err()
+    );
+    assert_eq!(s.scene_tokens(), [(Output::Mouse, 7)].into());
+    assert!(writes.borrow().is_empty());
+    group.token = 8;
+    s.play_startup(group, &s.arrivals.clone(), Some(key))?;
+    s.stop_group(8, None)?;
+    assert_eq!(s.scene_tokens(), [(Output::Mouse, 7)].into());
+    Ok(())
+}
+
+#[test]
+fn game_lighting_cannot_restore_a_startup_preview_after_its_slot_is_replaced() -> Result<()> {
+    let color = serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}});
+    let paint = crate::chroma::fixture(crate::chroma::Kind::Mouse, color);
+    for when in 0..3 {
+        let (mut s, writes, identity) = approved_preview()?;
+        let link = s.link.as_mut().unwrap();
+        if when == 0 {
+            identity.set(48);
+            assert!(s.live.game(link, Target::Mouse, 2, &paint, true).is_err());
+            assert!(s.live.tick(link, None, &s.lighting).is_err());
+            assert!(s.live.tokens().is_empty());
+        } else {
+            s.live.game(link, Target::Mouse, 2, &paint, true)?;
+            s.live.tick(link, None, &s.lighting)?;
+            assert!(!writes.borrow().is_empty());
+            writes.borrow_mut().clear();
+            identity.set(48);
+            if when == 1 {
+                assert!(s.live.stop_game(link, Target::Mouse).is_err());
+            } else {
+                s.live.invalidate();
+                assert!(s.live.tick(link, None, &s.lighting).is_err());
+            }
+            assert!(s.live.tokens().is_empty());
+        }
+        assert!(s.live.game_owner(Target::Mouse).is_none());
+        assert!(writes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn replacing_a_startup_preview_keeps_the_slot_guard_on_inherited_backups() -> Result<()> {
+    for stale_on_start in [false, true] {
+        let (mut s, writes, identity) = approved_preview()?;
+        let mut scene = startup_group(Output::Mouse, 2);
+        scene.token = 8;
+        scene.replacing.insert(Output::Mouse, 7);
+        if stale_on_start {
+            identity.set(48);
+            assert!(s.play_group(scene, &s.arrivals.clone()).is_err());
+            assert_eq!(s.scene_tokens()[&Output::Mouse], 7);
+            assert!(
+                s.live
+                    .tick(s.link.as_mut().unwrap(), None, &s.lighting)
+                    .is_err()
+            );
+            assert!(s.live.tokens().is_empty());
+        } else {
+            s.play_group(scene, &s.arrivals.clone())?;
+            assert_eq!(s.scene_tokens()[&Output::Mouse], 8);
+            writes.borrow_mut().clear();
+            identity.set(48);
+            assert!(s.stop_group(8, None).is_err());
+        }
+        assert!(writes.borrow().is_empty());
+    }
+    Ok(())
 }
 
 #[test]

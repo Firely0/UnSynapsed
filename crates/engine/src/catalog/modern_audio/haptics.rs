@@ -106,6 +106,9 @@ impl Model {
                 {
                     &wire[17..18]
                 }
+                // Only a matched 8C/89 can report these five parameters.
+                // An unknown region or gain must never authorize a write.
+                137 => bail!("Unexpected haptic response (8C/89 {:02X?})", &wire[13..18]),
                 140 if wire[14] == 1 && wire[15] == 0 && wire[16] <= 100 => &wire[16..17],
                 _ => bail!("Unexpected haptic response"),
             };
@@ -135,13 +138,20 @@ mod tests {
             wire[1] = 2;
             wire[11] = 1;
             wire[12] = sent[11];
-            wire[14..18].copy_from_slice(&[0, 216, 0, 67]);
+            wire[13..18].copy_from_slice(&[1, 0, 216, 0, 67]);
             assert_eq!(m.haptic_reply(&p, &sent, &wire).unwrap()[8], 67);
             for i in [6, 7, 8, 9, 12, 14, 15, 16, 17] {
                 let mut bad = wire;
                 bad[i] = 255;
-                assert!(m.haptic_reply(&p, &sent, &bad).is_err());
+                let error = m.haptic_reply(&p, &sent, &bad).unwrap_err().to_string();
+                assert_eq!(error.contains("8C/89"), i >= 14);
             }
+            wire[17] = 19;
+            wire[18..].fill(0xaa);
+            assert_eq!(
+                m.haptic_reply(&p, &sent, &wire).unwrap_err().to_string(),
+                "Unexpected haptic response (8C/89 [01, 00, D8, 00, 13])"
+            );
             for &pct in &crate::catalog::vibration::GAIN {
                 p[5..10].copy_from_slice(&[1, 22, 9, pct, 0]);
                 let sent = m.haptic_frame(&p, 1).unwrap();

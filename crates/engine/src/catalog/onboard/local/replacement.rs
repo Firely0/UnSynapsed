@@ -312,13 +312,7 @@ impl Capture {
         }
         if let Some(pad) = &mut self.pad {
             if let Some(filter) = &mut self.diagonal {
-                pad.drain(|kind, sample| {
-                    if let (Signal::Stick, Sample::Dirs([dir, None])) = (kind, sample) {
-                        filter.input(Instant::now(), dir, &mut send)
-                    } else {
-                        send(kind, sample)
-                    }
-                })?;
+                pad.drain(|kind, sample| filter.dispatch(Instant::now(), kind, sample, &mut send))?;
                 filter.flush(Instant::now(), &mut send)?;
             } else {
                 pad.drain(send)?;

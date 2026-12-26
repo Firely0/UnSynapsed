@@ -54,12 +54,18 @@ impl Panel {
                     prefs.get(&preference_key("Lighting", "Effects", "Quick Effect"))
                 && presets::together(p.model, false, |key| prefs.get(key))
             {
-                if !dock::supported(self.pid)
-                    || !matches!(choice, crate::product::Preference::Choice(name) if name == "Battery Level")
-                {
+                let crate::product::Preference::Choice(name) = choice else {
                     return None;
+                };
+                match name.as_str() {
+                    "Battery Level" if dock::supported(self.pid) => {
+                        battery = Some(dock::Watch::Starting);
+                    }
+                    // A game link may use explicitly saved brightness and
+                    // zone fields. It cannot start the live screen effect.
+                    "Ambient" => {}
+                    _ => return None,
                 }
-                battery = Some(dock::Watch::Starting);
             }
         }
         let mut zones = BTreeMap::new();
@@ -171,21 +177,77 @@ impl ProfileLighting {
 mod tests {
     use super::*;
     #[test]
+    fn an_ambient_preference_keeps_independent_profile_fields_without_capture() {
+        use crate::product::Preference;
+        let panel = Panel {
+            pid: 0x226,
+            receiver: None,
+            slot: None,
+            zones: [(5, Region::new(0x1f, 5, 2))].into(),
+            map: None,
+            wiring: None,
+        };
+        let mut set = Profiles::default();
+        let quick = preference_key("Lighting", "Effects", "Quick Effect");
+        let level = preference_key("Lighting", "Brightness", "Brightness");
+        set.preferences.insert(
+            "Default".into(),
+            [(quick.clone(), Preference::Choice("Ambient".into()))].into(),
+        );
+        // No physical fields means no player.
+        assert!(panel.profile(&set, "Default").is_none());
+        set.preferences
+            .get_mut("Default")
+            .unwrap()
+            .insert(level, Preference::Number(40));
+        let before = Frame {
+            level: Value::Brightness(200),
+            color: Value::Effect(1, [1, 2, 3]),
+        };
+        let frame = |set: &Profiles| {
+            let program = panel.profile(set, "Default").unwrap();
+            assert!(!program.screen());
+            let Program::Catalog(profile) = program else {
+                unreachable!()
+            };
+            profile.frame(5, before).unwrap()
+        };
+        assert_eq!(
+            frame(&set),
+            Frame {
+                level: Value::Brightness(102),
+                ..before
+            }
+        );
+        let color = Value::Effect(1, [7, 8, 9]);
+        set.settings
+            .entry("Default".into())
+            .or_default()
+            .entry(panel.pid)
+            .or_default()
+            .insert(setting_key(panel.zones[&5].color()), color);
+        assert_eq!(
+            frame(&set),
+            Frame {
+                level: Value::Brightness(102),
+                color
+            }
+        );
+        set.preferences
+            .get_mut("Default")
+            .unwrap()
+            .insert(quick, Preference::Choice("Unknown".into()));
+        assert!(panel.profile(&set, "Default").is_none());
+    }
+
+    #[test]
     fn saved_brightness_only_reaches_its_matching_live_zone_and_connection() {
         let mut set = Profiles::default();
         let mut panel = Panel {
             pid: 0x28d,
             receiver: None,
             slot: None,
-            zones: [(
-                5,
-                Region {
-                    tx: 0x1f,
-                    id: 5,
-                    mask: 2,
-                },
-            )]
-            .into(),
+            zones: [(5, Region::new(0x1f, 5, 2))].into(),
             map: None,
             wiring: None,
         };

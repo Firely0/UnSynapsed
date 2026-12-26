@@ -330,6 +330,7 @@ impl App {
             self.dock_lighting_cards(ui);
             return;
         }
+        let ambient = self.ambient_entry(crate::studio::Output::Mouse, route(self.pid).pid);
         let o = surface(ui, 616.);
         let zone = self.zone;
         let connected = self.online;
@@ -439,6 +440,10 @@ impl App {
             &mut advanced,
         );
         self.desk.advanced = advanced == 1;
+        let ambient = ambient.filter(|entry| {
+            let mut sub = child(ui, rect(a, 324., 74., 236., 34.), "ambient-button");
+            entry.clicked(&mut sub)
+        });
         let mut open_studio = false;
         if self.desk.advanced {
             let mut sub = child(ui, rect(a, 40., 118., 516., 68.), "zones");
@@ -662,7 +667,9 @@ impl App {
                 },
             );
         }
-        if open_studio {
+        if let Some(entry) = ambient {
+            self.follow_ambient_entry(entry);
+        } else if open_studio {
             self.open_studio(crate::studio::Output::Mouse);
         }
     }

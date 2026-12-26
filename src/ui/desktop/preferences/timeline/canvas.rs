@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 pub(super) type Maps = BTreeMap<Output, StudioMap>;
 type Set = BTreeSet<u16>;
 
+mod arrange;
 #[cfg(test)]
 mod tests;
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -72,6 +73,7 @@ pub(super) struct Canvas {
     drawing: Option<StrokeState>,
     no_names: bool,
     single_preview: bool,
+    placement: Option<Output>,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
     pub(super) save: bool,
@@ -88,6 +90,64 @@ fn model(t: Output) -> u16 {
         Output::Mouse => crate::model::WIRED,
         Output::Dock => crate::model::DOCK,
     }
+}
+fn saved_layout(t: &Timeline, target: Output) -> Option<u8> {
+    t.layers
+        .iter()
+        .filter(|l| l.target == Some(target))
+        .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
+}
+
+// A zone-only timeline has no saved regional layout ID. Offer a drawing
+// only when every variant shares the same geometry. The separate swatches
+// below need only the same zone IDs, even if the key shapes differ.
+fn offline_zone_layout(pid: u16) -> Option<u8> {
+    let mut variants = layout::design::variants(pid);
+    let (id, first) = variants.next()?;
+    (!first.individual_lights() && variants.all(|(_, m)| std::ptr::eq(first, m))).then_some(id)
+}
+pub(super) fn offline_zones(target: Output) -> Option<Vec<(u8, &'static str)>> {
+    let pid = match target {
+        Output::Mouse => {
+            return Some(
+                crate::model::route(crate::model::WIRED)
+                    .model
+                    .zones
+                    .to_vec(),
+            );
+        }
+        Output::Dock => return Some(vec![(crate::model::DOCK_ZONE, "Dock")]),
+        Output::Product(id) => id,
+    };
+    let mut variants = layout::design::variants(pid);
+    let (_, first) = variants.next()?;
+    if first.individual_lights() {
+        return None;
+    }
+    let regions = |layout: &Layout| layout.visible().map(|c| c.region).collect::<BTreeSet<_>>();
+    let ids = regions(first);
+    if variants
+        .any(|(_, m)| m.individual_lights() || (!std::ptr::eq(m, first) && regions(m) != ids))
+    {
+        return None;
+    }
+    Some(
+        ids.into_iter()
+            .map(|id| {
+                let name = match id {
+                    0 => "All zones",
+                    1 => "Wheel",
+                    4 => "Logo",
+                    5 => "Backlight",
+                    10 => "Underglow",
+                    16 => "Right",
+                    17 => "Left",
+                    _ => "Zone",
+                };
+                (id, name)
+            })
+            .collect(),
+    )
 }
 fn locale(id: u8) -> &'static str {
     match id {
@@ -282,14 +342,15 @@ impl Canvas {
                         .desired_width(250.),
                 );
                 let filter = self.search.trim().to_lowercase();
-                let mut models = layout::models()
+                let mut models = layout::design::models()
                     .map(Output::model)
                     .filter(|t| {
                         !zones.contains_key(t)
                             && (output_name(*t).to_lowercase().contains(&filter)
                                 || t.name().to_lowercase().contains(&filter))
                             && (matches!(t, Output::Mouse | Output::Dock)
-                                || layout::variants(model(*t)).any(|(_, m)| m.frames))
+                                || layout::design::variants(model(*t))
+                                    .any(|(_, m)| m.individual_lights()))
                     })
                     .collect::<Vec<_>>();
                 models.sort_by_key(|t| output_name(*t));
@@ -443,6 +504,7 @@ impl Board<'_> {
     }
     fn set(&self, l: &mut Layer, cells: Set) {
         if self.pixels
+            && !self.layout.preview_only()
             && l.kind == Kind::Reactive
             && !cells.is_empty()
             && cells == self.layout.all()
@@ -519,12 +581,14 @@ impl Board<'_> {
     ) -> Option<Rgb> {
         let z = zone(cell, self.zones);
         let rank = self.zones.iter().position(|(id, _)| *id == z).unwrap_or(0);
+        let peak = preview_level(ms, t.length);
         if t.reactive() {
-            t.pixel_with_press(ms, z, self.layout, cell, 0., press).ok()
-        } else if t.matrix_layout().is_some() {
-            t.pixel(ms, z, self.layout, cell, 0.).ok()
+            t.pixel_with_press(ms, z, self.layout, cell, peak, press)
+                .ok()
+        } else if t.matrix_layout().is_some() || self.layout.preview_only() {
+            t.pixel(ms, z, self.layout, cell, peak).ok()
         } else {
-            t.sample(ms, z, rank, battery, 0.).ok()
+            t.sample(ms, z, rank, battery, peak).ok()
         }
     }
 }
@@ -563,44 +627,55 @@ impl Canvas {
         // Disconnected devices must not skew the default Ambient arrangement.
         crate::studio::ambient::origins(&ids, &t.positions)
     }
-    fn arrangement_map<'a>(&self, target: Output, maps: &'a Maps) -> Option<&'a Layout> {
+    fn arrangement_map<'a>(
+        &self,
+        target: Output,
+        maps: &'a Maps,
+        t: &Timeline,
+    ) -> Option<&'a Layout> {
         let pid = model(target);
         if let Some(live) = maps.get(&target) {
             return live.ports.as_ref().or_else(|| layout::find(pid, live.id?));
         }
-        self.variants
-            .get(&target)
-            .and_then(|&id| layout::find(pid, id))
-            .or_else(|| layout::variants(pid).next().map(|(_, map)| map))
+        saved_layout(t, target)
+            .or_else(|| self.variants.get(&target).copied())
+            .or_else(|| {
+                layout::design::variants(pid)
+                    .find(|(_, map)| map.individual_lights())
+                    .map(|(id, _)| id)
+            })
+            .or_else(|| offline_zone_layout(pid))
+            .and_then(|id| layout::design::find(pid, id))
     }
-    fn arrange(
+    // The layout in an imported key selection belongs to the timeline.
+    // Move uses live geometry for Ambient. Preview never transfers that
+    // selection to different physical keys just because a device arrived.
+    fn overview_map<'a>(&self, target: Output, maps: &'a Maps, t: &Timeline) -> Option<&'a Layout> {
+        if let Some(id) = saved_layout(t, target) {
+            return layout::design::find(model(target), id);
+        }
+        self.arrangement_map(target, maps, t)
+    }
+    fn overview(
         &mut self,
         ui: &mut Ui,
-        t: &mut Timeline,
+        t: &Timeline,
         zones: &Zones,
         maps: &Maps,
-        editable: bool,
         preview: (u32, Option<u8>),
     ) {
         let (position, battery) = preview;
-        if self.origins(t, zones).is_empty() {
+        let origins = self.origins(t, zones);
+        if origins.is_empty() {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if editable && small(ui, tr("Reset positions")).clicked() {
-                t.positions.clear();
-            }
             let mut show = !self.no_names;
             if ui.checkbox(&mut show, tr("Device names")).changed() {
                 self.no_names = !show;
             }
-            if editable {
-                ui.weak(tr("Drag devices to set the path of waves and ripples."));
-            } else {
-                ui.weak(tr("All devices"));
-            }
+            ui.weak(tr("All devices"));
         });
-        let origins = self.origins(t, zones);
         let n = origins.len();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
@@ -617,27 +692,8 @@ impl Canvas {
         for (&id, &xy) in &origins {
             let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
             let rect = Rect::from_center_size(at, half * 2.);
-            let handle = ui.interact(
-                rect,
-                ui.id().with(("move-device", id)),
-                if editable {
-                    Sense::click_and_drag()
-                } else {
-                    Sense::hover()
-                },
-            );
-            if editable
-                && handle.dragged()
-                && let Some(p) = handle.interact_pointer_pos()
-            {
-                let pos = (area.clamp(p) - area.center()) / unit;
-                if t.positions.is_empty() {
-                    t.positions = origins.clone();
-                }
-                t.positions
-                    .insert(id, [pos.x.round() as i16, pos.y.round() as i16]);
-            }
-            let on = handle.hovered() || handle.dragged();
+            let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::hover());
+            let on = handle.hovered();
             ui.painter()
                 .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
             ui.painter().rect_stroke(
@@ -647,7 +703,7 @@ impl Canvas {
                 StrokeKind::Inside,
             );
             let painter = ui.painter_at(rect);
-            if let Some(layout) = self.arrangement_map(id, maps) {
+            if let Some(layout) = self.overview_map(id, maps, t) {
                 let art = art::get(layout.outline);
                 let logical = Rect::from_min_size(
                     Pos2::ZERO,
@@ -670,28 +726,37 @@ impl Canvas {
                     };
                     art.outline(&painter, view);
                     let selected = t.selected(id);
-                    let regions = zones.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                    let offline = (!zones.contains_key(&id))
+                        .then(|| offline_zones(id))
+                        .flatten();
+                    let board = Board {
+                        target: id,
+                        id: saved_layout(t, id).unwrap_or(0),
+                        layout,
+                        pixels: layout.individual_lights(),
+                        zones: zones
+                            .get(&id)
+                            .map(Vec::as_slice)
+                            .or(offline.as_deref())
+                            .unwrap_or_default(),
+                    };
+                    let per_cell = selected.matrix_layout().is_some()
+                        || layout.preview_only()
+                        || selected.reactive();
                     let mut zone_colors = BTreeMap::new();
                     for c in layout.visible() {
-                        let color = if editable {
-                            GREEN.gamma_multiply(0.8)
-                        } else {
-                            let z = zone(c, regions);
-                            let to_color = |rgb: anyhow::Result<Rgb>| {
-                                rgb.map(|rgb| {
-                                    swatch(rgb).gamma_multiply(selected.level as f32 / 100.)
-                                })
+                        let evaluate = || {
+                            board
+                                .color(&selected, c, position, battery, None)
+                                .map(|rgb| swatch(rgb).gamma_multiply(selected.level as f32 / 100.))
                                 .unwrap_or(SOFT.gamma_multiply(0.4))
-                            };
-                            if selected.matrix_layout().is_some() {
-                                to_color(selected.pixel(position, z, layout, c, 0.))
-                            } else {
-                                *zone_colors.entry(z).or_insert_with(|| {
-                                    let rank =
-                                        regions.iter().position(|(id, _)| *id == z).unwrap_or(0);
-                                    to_color(selected.sample(position, z, rank, battery, 0.))
-                                })
-                            }
+                        };
+                        let color = if per_cell {
+                            evaluate()
+                        } else {
+                            *zone_colors
+                                .entry(zone(c, board.zones))
+                                .or_insert_with(evaluate)
                         };
                         if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
                             painter.rect_filled(chip(c, b, k), 1, color);
@@ -700,35 +765,14 @@ impl Canvas {
                 }
             }
             if !self.no_names {
-                let max = ((rect.width() - 8.) / 7.5).max(0.) as usize;
-                let text = if output_name(id).chars().count() <= max {
-                    output_name(id).to_owned()
-                } else {
-                    format!(
-                        "{}…",
-                        output_name(id)
-                            .chars()
-                            .take(max.saturating_sub(1))
-                            .collect::<String>()
-                    )
-                };
-                painter.text(
-                    rect.center_bottom() - vec2(0., 5.),
-                    Align2::CENTER_BOTTOM,
-                    text,
-                    FontId::proportional(12.),
+                let label = input_line(ui, output_name(id), 12., (rect.width() - 8.).max(1.), INK);
+                painter.galley(
+                    rect.center_bottom() - vec2(label.size().x * 0.5, label.size().y + 5.),
+                    label,
                     INK,
                 );
             }
-            handle
-                .on_hover_cursor(if !editable {
-                    CursorIcon::Default
-                } else if on && ui.input(|i| i.pointer.primary_down()) {
-                    CursorIcon::Grabbing
-                } else {
-                    CursorIcon::Grab
-                })
-                .on_hover_text(output_name(id));
+            handle.on_hover_text(output_name(id));
         }
     }
 
@@ -1104,30 +1148,27 @@ impl Editor {
             && zones.len() > 1
             && c.tool == Tool::Select
             && !c.single_preview;
-        if c.tool == Tool::Move || overview {
-            c.arrange(
-                ui,
-                &mut self.draft,
-                zones,
-                maps,
-                !overview,
-                (self.position, battery),
-            );
+        if c.tool == Tool::Move {
+            c.arrange(ui, &mut self.draft, zones, maps);
+            return;
+        }
+        if overview {
+            c.overview(ui, &self.draft, zones, maps, (self.position, battery));
             return;
         }
         let Some(target) = target else { return };
         let dedicated = matches!(target, Output::Mouse | Output::Dock);
         let pid = model(target);
-        let saved = self
-            .draft
-            .layers
-            .iter()
-            .find(|l| l.target == Some(target) && l.pixels.is_some())
-            .and_then(|l| l.pixels.as_ref().map(|p| p.layout));
+        let saved = saved_layout(&self.draft, target);
         let connected = maps.get(&target);
+        let offline = if connected.is_none() && !zones.contains_key(&target) {
+            offline_zones(target)
+        } else {
+            None
+        };
         let live = connected.and_then(|m| m.id.map(|id| (id, m.frames.is_ok())));
-        let available = layout::variants(pid)
-            .filter(|(_, m)| m.frames)
+        let available = layout::design::variants(pid)
+            .filter(|(_, m)| m.individual_lights())
             .map(|p| p.0)
             .collect::<Vec<_>>();
         let Some(mut id) = saved
@@ -1135,7 +1176,11 @@ impl Editor {
             .or_else(|| c.variants.get(&target).copied())
             .or_else(|| available.first().copied())
             .or_else(|| dedicated.then_some(0))
+            .or_else(|| offline.as_ref().and_then(|_| offline_zone_layout(pid)))
         else {
+            if offline.is_some() {
+                ui.weak(tr("Offline preview"));
+            }
             return;
         };
         if live.is_none() && !dedicated {
@@ -1159,13 +1204,19 @@ impl Editor {
         }
         let Some(map) = connected
             .and_then(|m| m.ports.as_ref().filter(|_| m.id == Some(id)))
-            .or_else(|| layout::find(pid, id))
+            .or_else(|| layout::design::find(pid, id))
         else {
             return;
         };
         let playable =
             live.is_none_or(|(edition, frames)| frames && layout::same_frame_map(pid, id, edition));
-        let per_led = map.frames && !dedicated;
+        let per_led = map.individual_lights() && !dedicated;
+        if map.preview_only() {
+            ui.weak(trf!(
+                "{0} supports offline preview only in Studio.",
+                output_name(target)
+            ));
+        }
         if per_led && let Some(issue) = connected.and_then(|m| m.frames.err()) {
             ui.horizontal_wrapped(|ui| {
                 ui.weak(frame_issue(issue));
@@ -1193,6 +1244,7 @@ impl Editor {
         let items = zones
             .get(&target)
             .map(|x| x.as_slice())
+            .or(offline.as_deref())
             .unwrap_or_else(|| match target {
                 Output::Mouse => crate::model::route(pid).model.zones,
                 Output::Dock => &[(crate::model::DOCK_ZONE, "Dock")],

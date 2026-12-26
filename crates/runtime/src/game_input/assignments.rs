@@ -14,6 +14,7 @@ use anyhow::Context;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum Output {
+    Original,
     Shift,
     Program(usize),
 }
@@ -24,6 +25,8 @@ pub(super) struct Table {
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_macros: Option<(u16, u8)>,
     routing: BTreeMap<u8, [Option<Output>; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    layered_actions: Vec<usize>,
     labels: Vec<AssignmentLabel>,
     skipped: Vec<String>,
     // Presentation only. Keep the bytes of previously reviewed links intact.
@@ -38,6 +41,7 @@ impl Table {
         label: &str,
         a: &Assignment,
         library: &[Sequence],
+        original: bool,
     ) -> Result<()> {
         let pulse = pointer::Button::pulse(key);
         check_source(pulse, a.binding.kind)?;
@@ -46,7 +50,9 @@ impl Table {
             self.routing.get(&key).is_none_or(|r| r[layer].is_none()),
             "Two actions share the same source key"
         );
-        let out = if a.binding.kind == ActionKind::HyperShift {
+        let out = if original {
+            Output::Original
+        } else if a.binding.kind == ActionKind::HyperShift {
             ensure!(!shift, "Use Standard for the Hypershift key");
             Output::Shift
         } else {
@@ -109,7 +115,8 @@ impl Config {
         // session still belongs to the actual connection, including in a pair.
         let pid = sources.and_then(|s| s.live).map_or(p.pid, |(pid, _)| pid);
         table.profiles.push((pid, set.selected.clone()));
-        let mut has_shift = false;
+        let keypad = crate::product::keymaps::supported(p.model);
+        let mut modifiers = Vec::new();
         for b in &p.layout().buttons {
             // A numbered plate switch may already emit another key or
             // nothing at all. Never turn it into a keyboard-wide filter,
@@ -187,7 +194,9 @@ impl Config {
                         .filter(|a| {
                             matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::Media)
                         })
-                        .is_some_and(|a| table.add(key, false, &b.label, &a, macros).is_ok());
+                        .is_some_and(|a| {
+                            table.add(key, false, &b.label, &a, macros, false).is_ok()
+                        });
                     if !result {
                         table
                             .skipped
@@ -198,7 +207,23 @@ impl Config {
             for (i, layer) in layers.iter().enumerate() {
                 let shift = i == 1;
                 let Some(a) = layer.get(&b.id) else { continue };
-                if !row.editable(p, b, shift) || row.original(p, b, shift, a) {
+                let standard = table.routing.get(&key).and_then(|r| r[0]);
+                if !row.editable(p, b, shift)
+                    || (keypad && shift && standard == Some(Output::Shift))
+                {
+                    continue;
+                }
+                // An explicit native key on the secondary layer overrides a
+                // remapped Standard key. An absent assignment inherits it.
+                let pass = keypad
+                    && shift
+                    && matches!(standard, Some(Output::Program(_)))
+                    && a.name.is_none()
+                    && a.binding.kind == ActionKind::Shortcut
+                    && a.binding.mods == 0
+                    && a.binding.value == u16::from(key)
+                    && a.binding.encode().is_ok();
+                if !pass && row.original(p, b, shift, a) {
                     continue;
                 }
                 let label = if p.family == "Mouse" && !pointer::Button::source(key) {
@@ -206,14 +231,14 @@ impl Config {
                 } else {
                     b.label.clone()
                 };
-                if let Err(e) = table.add(key, shift, &label, a, macros) {
+                if let Err(e) = table.add(key, shift, &label, a, macros, pass) {
                     table.skipped.push(format!("{} · {e}", b.label));
                 } else if a.binding.kind == ActionKind::HyperShift {
-                    has_shift = true;
+                    modifiers.push((key, table.labels.len() - 1));
                 }
             }
         }
-        if !has_shift {
+        if modifiers.is_empty() {
             for (&key, r) in &mut table.routing {
                 if r[1].take().is_some() {
                     table.skipped.push(format!(
@@ -230,6 +255,28 @@ impl Config {
             table
                 .labels
                 .retain(|s| !s.text.starts_with("Hypershift + "));
+        }
+        if keypad {
+            // Linked Games sees only the keys exposed by its input backend.
+            // If every target was skipped, never swallow Space (or another
+            // modifier key) for the whole foreground application.
+            if !table.routing.values().any(|r| r[1].is_some()) {
+                for (key, label) in modifiers.into_iter().rev() {
+                    table.routing.remove(&key);
+                    table.labels.remove(label);
+                    table.skipped.push(format!(
+                        "{} · No linked action uses Hypershift",
+                        key_name(key)
+                    ));
+                }
+            }
+            for outputs in table.routing.values().filter(|r| r[1].is_some()) {
+                for out in outputs.iter().flatten() {
+                    if let Output::Program(i) = out {
+                        table.layered_actions.push(*i);
+                    }
+                }
+            }
         }
         if let Some(buttons) = &config.live_buttons {
             table.labels.extend(buttons.review_labels());
@@ -293,6 +340,12 @@ impl Config {
                 *index += offset;
             }
         }
+        target.layered_actions.extend(
+            table
+                .layered_actions
+                .into_iter()
+                .map(|index| index + offset),
+        );
         target.profiles.append(&mut table.profiles);
         target.routing.append(&mut table.routing);
         target.labels.append(&mut table.labels);
@@ -333,6 +386,7 @@ pub(super) struct Routing {
     outputs: BTreeMap<u8, [Option<Output>; 2]>,
     held: BTreeMap<u8, Option<Output>>,
     shifts: u16,
+    layered: bool,
     playback: Option<OutputBank>,
 }
 impl Routing {
@@ -340,11 +394,13 @@ impl Routing {
         let table = &c.assignments;
         Ok(Self {
             outputs: table.routing.clone(),
+            layered: !table.layered_actions.is_empty(),
             playback: if !table.actions.is_empty() && !table.is_empty() {
                 Some(OutputBank::start(
                     table.actions.clone(),
                     target.clone(),
                     c.sources().copied().collect(),
+                    table.layered_actions.clone(),
                 )?)
             } else {
                 None
@@ -376,13 +432,14 @@ impl Routing {
             } else {
                 outputs[0]
             };
-            self.held.insert(usage, current);
+            self.held
+                .insert(usage, current.filter(|target| *target != Output::Original));
             current
         } else {
             self.held.remove(&usage).flatten()
         };
         match target {
-            None => Some((Change::Pass, None)),
+            None | Some(Output::Original) => Some((Change::Pass, None)),
             Some(Output::Shift) => {
                 if down {
                     self.shifts += 1
@@ -395,7 +452,14 @@ impl Routing {
         }
     }
     pub(super) fn change(&mut self, key: u8, down: bool) -> Option<Change> {
+        let shifted = self.shifts > 0;
         let (change, index) = self.route(key, down)?;
+        if self.layered
+            && shifted != (self.shifts > 0)
+            && let Some(bank) = self.playback.as_mut()
+        {
+            bank.layer_changed();
+        }
         if let Some(i) = index
             && !self.playback.as_mut().is_some_and(|p| p.send(i, down))
             && down
@@ -617,6 +681,68 @@ mod tests {
         assert_eq!(routing.change(4, false), Some(Change::Consume));
         assert!(routing.held.is_empty());
     }
+    #[test]
+    fn unsupported_keypad_targets_never_capture_a_linked_modifier() -> Result<()> {
+        for pid in [0x22b, 0x244] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_SPACEBAR".into(), assigned(ActionKind::HyperShift, 1));
+            layers[1].insert("KEY_UP_DPAD".into(), assigned(ActionKind::Shortcut, 5));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(config.assignments.is_empty());
+            assert!(config.assigned().is_empty());
+            assert!(!config.uses(44));
+            assert!(
+                config
+                    .skipped()
+                    .iter()
+                    .any(|reason| reason.ends_with("No linked action uses Hypershift"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_keypad_maps_keep_native_overrides_and_modifier_releases() -> Result<()> {
+        for pid in [0x22b, 0x244] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_SPACEBAR".into(), assigned(ActionKind::HyperShift, 1));
+            layers[1].insert("KEY_SPACEBAR".into(), assigned(ActionKind::Shortcut, 5));
+            layers[0].insert("KEY_1".into(), assigned(ActionKind::Shortcut, 9));
+            layers[0].insert("KEY_2".into(), assigned(ActionKind::Shortcut, 10));
+            layers[1].insert("KEY_1".into(), assigned(ActionKind::Shortcut, 30));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(config.skipped().is_empty(), "{:?}", config.skipped());
+            let table = config.assignments;
+            let mut r = Routing {
+                outputs: table.routing,
+                ..Default::default()
+            };
+            let pass = Some((Change::Pass, None));
+            let held = Some((Change::Consume, None));
+            let Some((Change::Consume, Some(first))) = r.route(30, true) else {
+                panic!("Standard")
+            };
+            assert_eq!(table.layered_actions, [first]);
+            assert_eq!(r.route(30, false), Some((Change::Consume, Some(first))));
+            assert_eq!(r.route(44, true), held);
+            assert_eq!(r.route(30, true), pass);
+            assert!(matches!(
+                r.route(31, true),
+                Some((Change::Consume, Some(_)))
+            ));
+            assert_eq!(r.route(44, false), held);
+            assert_eq!(r.route(30, true), pass);
+            assert_eq!(r.route(30, false), pass);
+            assert_eq!(r.route(30, true), Some((Change::Consume, Some(first))));
+            assert_eq!(r.outputs[&44][1], None);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_key_releases_its_original_destination_after_layer_changes() {
         let mut r = Routing::default();
@@ -1105,7 +1231,7 @@ mod wheels {
         let mut table = Table::default();
         assert!(
             table
-                .add(Button::Up as u8, false, "Up", &macro_action, &[held])
+                .add(Button::Up as u8, false, "Up", &macro_action, &[held], false)
                 .is_err()
         );
         assert!(table.is_empty() && table.actions.is_empty());

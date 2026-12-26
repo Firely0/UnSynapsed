@@ -79,9 +79,7 @@ impl Session {
                 {
                     send(reply);
                 }
-                self.yield_game_pid(pid)?;
-                self.adaptive.stop(Some(pid), &mut self.panels)?;
-                self.panels.stop(None, None, Some(pid))?;
+                self.release_receiver_lighting(pid)?;
                 self.extra.stop_all(
                     Some(pid),
                     &protected_hybrid(&self.arrivals, &self.radios, modes),
@@ -101,11 +99,18 @@ impl Session {
             }
         }
         if removing.is_some() {
-            self.yield_game_pid(receiver)?;
-            self.adaptive.stop(Some(receiver), &mut self.panels)?;
-            self.panels.stop(None, None, Some(receiver))?;
+            self.release_receiver_lighting(receiver)?;
         }
         Ok(())
+    }
+
+    fn release_receiver_lighting(&mut self, pid: u16) -> Result<()> {
+        self.managed_lighting(|s| {
+            s.yield_game_pid(pid)?;
+            s.adaptive.stop(Some(pid), &mut s.panels)?;
+            s.panels.stop(None, None, Some(pid))
+        })
+        .unwrap_or(Ok(()))
     }
 
     fn release_receiver_mouse(
@@ -128,14 +133,17 @@ impl Session {
                 "Check the receiver again."
             );
         }
-        for target in [Target::Mouse, Target::Dock] {
-            if !blocked.load(Ordering::Acquire) {
-                self.lighting.stop(link, target)?;
+        lighting_groups::temporary_lighting(&self.lighting_revoked, || {
+            for target in [Target::Mouse, Target::Dock] {
+                if !blocked.load(Ordering::Acquire) {
+                    self.lighting.stop(link, target)?;
+                }
+                if !blocked.load(Ordering::Acquire) {
+                    self.live.stop(link, target)?;
+                }
             }
-            if !blocked.load(Ordering::Acquire) {
-                self.live.stop(link, target)?;
-            }
-        }
+            Ok(())
+        })?;
         self.restore_rate()
     }
 }

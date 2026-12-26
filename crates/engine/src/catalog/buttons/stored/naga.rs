@@ -26,6 +26,34 @@ pub(super) fn different(a: [u8; 7], b: [u8; 7]) -> bool {
     matches!((Binding::from_report(&a), Binding::from_report(&b)), (Some(x), Some(y)) if x != y)
 }
 
+// If the first Standard read after HyperShift repeats the last reply,
+// only that exact sibling or a length-only discrepancy for a
+// known action is eligible for a fresh check. Discard the suspect sample
+// and require both original, unmodified records again in both directions.
+// Every GET goes through the original observer (including macro scans).
+pub(super) fn confirm_reverse(
+    layer: u8,
+    [normal, shifted]: [Record; 2],
+    reverse: Record,
+    mut sample: impl FnMut(u8) -> Result<Record>,
+) -> Result<bool> {
+    let expected = if layer == 0 { normal } else { shifted };
+    let delayed = layer == 0 && reverse == shifted && different(normal.action, shifted.action);
+    let size_only = reverse.reported == expected.reported
+        && reverse.matches(expected)
+        && Binding::from_report(&expected.action).is_some();
+    if !delayed && !size_only {
+        return Ok(false);
+    }
+    for i in [0, 0, 1, 1, 1, 0] {
+        let expected = if i == 0 { normal } else { shifted };
+        if sample(i)? != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // Only reuse evidence during a single read-only inventory pass. Every SET
 // needs its own fresh check, including intermediate states and restoration.
 #[derive(Default)]
@@ -88,15 +116,18 @@ fn witness(
         // repeated pair with a matching reverse pass can establish it.
         let (_, a) = route.sample(link, [slot, other, 0])?;
         let (_, b) = route.sample(link, [slot, other, 1])?;
-        if !different(a.action, b.action) {
+        // An accurately echoed switch or a different fixed mode cannot
+        // vouch for this one. Keep looking for a matching switch.
+        if a.reported != mode || b.reported != mode || !different(a.action, b.action) {
             continue;
         }
         ensure!(
-            a.reported == mode
-                && b.reported == mode
-                && route.observe_layers(link, slot, other, |_, _, _| Ok(()))? == [a, b]
-                && route.inventory(link)? == ids,
+            route.observe_layers(link, slot, other, |_, _, _| Ok(()))? == [a, b],
             "Unstable layer replies for input {other} in slot {slot}"
+        );
+        ensure!(
+            route.inventory(link)? == ids,
+            "Device changed. Review the profile again"
         );
         return Ok(());
     }

@@ -1,6 +1,6 @@
 //! Route one synchronized play or stop across dedicated and discovered zones.
 use super::*;
-use crate::catalog::{Control, onboard::Request as Memory, units::Unit};
+use crate::catalog::{Control, onboard::Request as Memory, scenes::AmbientBatch, units::Unit};
 impl Job {
     // A game or replacement test can start after the UI queues playback.
     // Recheck both here, before the next game tick or any live writes.
@@ -58,10 +58,40 @@ impl Job {
         }
     }
 }
+fn while_managed<T>(blocked: &Arc<AtomicBool>, action: impl FnOnce() -> T) -> Option<T> {
+    if blocked.load(Ordering::Acquire) {
+        return None;
+    }
+    let result = scenes::with_management(blocked, action);
+    (!blocked.load(Ordering::Acquire)).then_some(result)
+}
+
+/// Mixed jobs can start or release a temporary effect. After a handoff
+/// skip only that work and let the rest of the job finish.
+pub(super) fn temporary_lighting(
+    blocked: &Arc<AtomicBool>,
+    action: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    while_managed(blocked, action).unwrap_or(Ok(()))
+}
+
 impl Session {
     /// Drop stale frames and dimming rules without writing a restoration
     /// over a new controller. Preserve every unrelated device.
     pub(super) fn retain_lighting(&mut self, ids: &[u16]) {
+        if self.live.has_ambient()
+            && !self.link.as_ref().is_some_and(|l| {
+                ids.contains(&route(l.pid).pid)
+                    && self.dedicated_lighting_source(l.pid, None).is_ok()
+            })
+        {
+            // Both endpoints use the same transport. A lost controller or
+            // receiver invalidates the whole stack, including any paused
+            // overlays. Never restore it over the new owner.
+            self.live = Default::default();
+            self.games.forget_dedicated();
+            self.lighting = Default::default();
+        }
         if !ids.contains(&crate::catalog::emote::PID) {
             self.emote = Default::default();
         }
@@ -90,6 +120,27 @@ impl Session {
             crate::activity::stop();
         }
         self.lighting_disabled = !enabled;
+    }
+    /// The foreground editor can relinquish every worker during a slow
+    /// lighting operation. Discard that result and its players before the
+    /// next job. A new permission cannot revive the old operation.
+    pub(super) fn managed_lighting<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.lighting_disabled {
+            return None;
+        }
+        let result = while_managed(&self.lighting_revoked.clone(), || action(self));
+        if result.is_none() {
+            self.manage_lighting(false);
+        }
+        result
+    }
+    // Unlike a timer tick, a request must always complete its pending reply.
+    pub(super) fn lighting_request<T>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.managed_lighting(action)
+            .context(scenes::MANAGEMENT_DISABLED)?
     }
     pub(super) fn scene_tokens(&self) -> BTreeMap<Output, u64> {
         self.live
@@ -126,7 +177,12 @@ impl Session {
             "Lighting connection changed"
         );
         #[cfg(windows)]
-        self.require_app_lighting(pid)?;
+        {
+            self.require_app_lighting(pid)?;
+            if let Some(master) = receiver {
+                self.require_app_lighting(master)?;
+            }
+        }
         let arrival = self.arrivals.get(&master).copied();
         #[cfg(target_os = "linux")]
         let arrival = if master == crate::catalog::display::FAST {
@@ -159,8 +215,33 @@ impl Session {
                     .is_some_and(|r| current(r.pid)),
             })
     }
-    /// Startup is never a takeover. Leave existing players, power settings
-    /// and dimmers untouched, including when a queued grant has gone stale.
+    fn dedicated_lighting_source(&self, pid: u16, expected: Option<Unit>) -> Result<()> {
+        let connection = ROUTES
+            .iter()
+            .find(|r| r.id == pid)
+            .context("Unknown lighting connection")?;
+        let link = self
+            .link
+            .as_ref()
+            .filter(|l| l.pid == pid)
+            .context("Lighting connection changed")?;
+        let receiver = link.io.paired_receiver().map(|r| r.0);
+        anyhow::ensure!(
+            receiver == self.radios.get(&connection.pid).copied(),
+            "Lighting connection changed"
+        );
+        // The route may be a USB mouse, an adapter's radio child, or a
+        // dedicated dock. The latter verifies its exact awake mouse in
+        // Link::verify and deliberately has no entry in the radio map.
+        self.catalog_lighting_scope(connection.pid, expected)?;
+        #[cfg(windows)]
+        if let Some(owner) = connection.paired() {
+            self.require_app_lighting(owner)?;
+        }
+        Ok(())
+    }
+
+    /// Startup never takes over a running session, dimmer or power rule.
     pub(super) fn play_startup(
         &mut self,
         mut group: Group,
@@ -182,10 +263,12 @@ impl Session {
             program.startup_safe(out),
             "The selected scene is unavailable on this device."
         );
+        let owners = self.scene_tokens();
         ensure!(
             !self.games.owns(out)
                 && self.panels.game_owner(out).is_none()
-                && !self.scene_tokens().contains_key(&out),
+                && !owners.contains_key(&out)
+                && !owners.values().any(|&id| id == group.token),
             "Another lighting session is active"
         );
         group.route()?;
@@ -217,18 +300,10 @@ impl Session {
         let key = slot.context("Refresh the device before starting a scene.")?;
         let route = route(group.pid);
         ensure!(
-            group.panels.is_empty()
-                && key.id == group.slot
-                && self.observed_slot == Some(key.id)
-                && self.usb.contains(&route.pid)
-                && !self.radios.contains_key(&route.pid)
-                && self
-                    .arrival(route.pid)
-                    .is_some_and(|unit| unit.pid == route.pid && !unit.bluetooth),
+            group.panels.is_empty() && key.id == group.slot && self.observed_slot == Some(key.id),
             "The profile changed. Choose the scene again."
         );
-        #[cfg(windows)]
-        self.require_app_lighting(route.pid)?;
+        self.dedicated_lighting_source(group.pid, arrivals.get(&route.pid).copied())?;
         ensure!(
             !self.lighting.options().contains_key(&target)
                 && self.live.game_owner(target).is_none(),
@@ -238,12 +313,75 @@ impl Session {
         let request = group.dedicated().context("The lighting target changed.")?;
         self.live.preview_on(link, request, self.power.0, Some(key))
     }
+    fn check_screen_group(&self, group: &Group, arrivals: &BTreeMap<u16, Unit>) -> Result<()> {
+        if !group.targets.values().any(|program| program.screen()) {
+            return Ok(());
+        }
+        // Recheck the entire group before yielding a game overlay or releasing
+        // a brightness rule. An unchanged USB arrival can have a new owner.
+        let mut owners = self.scene_tokens();
+        let fresh = group.token != 0 && !owners.values().any(|&id| id == group.token);
+        owners.retain(|out, _| group.targets.contains_key(out));
+        anyhow::ensure!(
+            fresh && owners == group.replacing,
+            "The playing scene changed. Choose the scene again."
+        );
+        anyhow::ensure!(
+            self.scene_arrivals_match(group, arrivals),
+            "Refresh the device before starting a scene."
+        );
+        for (&model, panel) in &group.panels {
+            let out = Output::Product(model);
+            anyhow::ensure!(
+                crate::catalog::PRODUCTS
+                    .get(&panel.pid)
+                    .is_some_and(|p| p.model == model)
+                    && group
+                        .targets
+                        .get(&out)
+                        .is_some_and(|p| panel.supports(&p.for_output(out))),
+                "The lighting target changed."
+            );
+            self.catalog_lighting_scope(panel.pid, arrivals.get(&panel.pid).copied())?;
+        }
+        if group.targets.keys().any(|out| out.dedicated().is_some()) {
+            let route = ROUTES
+                .iter()
+                .find(|r| r.id == group.pid)
+                .context("Unknown lighting connection")?;
+            let unit = *arrivals
+                .get(&route.pid)
+                .context("Refresh the lighting device.")?;
+            anyhow::ensure!(
+                group.slot != 0
+                    && self.observed_slot == Some(group.slot)
+                    && group.targets.iter().all(|(&out, p)| {
+                        out.dedicated().is_none_or(|t| {
+                            !self.lighting.overriding(t)
+                                && p.for_output(out).supports(out == Output::Dock)
+                        })
+                    }),
+                "Refresh the device before starting a scene."
+            );
+            self.dedicated_lighting_source(group.pid, Some(unit))?;
+        }
+        Ok(())
+    }
     pub(super) fn play_group(
+        &mut self,
+        group: Group,
+        arrivals: &BTreeMap<u16, Unit>,
+    ) -> Result<()> {
+        self.play_group_in(group, arrivals, &mut AmbientBatch::default())
+    }
+    fn play_group_in(
         &mut self,
         mut group: Group,
         arrivals: &BTreeMap<u16, Unit>,
+        batch: &mut AmbientBatch,
     ) -> Result<()> {
         group.route()?;
+        self.check_screen_group(&group, arrivals)?;
         let request = group.dedicated();
         if let Some(r) = &request {
             anyhow::ensure!(
@@ -255,6 +393,8 @@ impl Session {
                 !r.targets.keys().any(|&t| self.lighting.overriding(t)),
                 "A lighting rule is dimming the device. Wake it first."
             );
+            self.live
+                .check_preview(self.link.as_ref().context("Connect the device first.")?, r)?;
         }
         #[cfg(windows)]
         for panel in group.panels.values() {
@@ -264,14 +404,16 @@ impl Session {
             self.extra.stop_power(panel.pid)?;
             self.adaptive.release(panel.pid, &mut self.panels)?;
         }
-        self.panels.start(&group, &self.radios, arrivals)?;
+        self.panels
+            .start_in(&group, &self.radios, arrivals, batch)?;
         if let Some(r) = request {
             let result = self
                 .link
                 .as_mut()
                 .context("Connect the device first.")
-                .and_then(|l| self.live.preview(l, r, self.power.0));
+                .and_then(|l| self.live.preview_in(l, r, self.power.0, batch));
             if let Err(e) = result {
+                self.panels.interrupt_ambient(group.token, None);
                 if let Err(failure) = self.panels.stop(Some(group.token), None, None) {
                     return Err(e).context(format!("Could not restore all lights. {failure:#}"));
                 }
@@ -280,7 +422,15 @@ impl Session {
         }
         Ok(())
     }
+    fn interrupt_group(&mut self, token: u64, only: Option<Output>) {
+        self.panels.interrupt_ambient(token, only);
+        if !matches!(only, Some(Output::Product(_))) {
+            self.live
+                .interrupt_ambient(Some(token), only.and_then(Output::dedicated));
+        }
+    }
     pub(super) fn stop_group(&mut self, token: u64, only: Option<Output>) -> Result<()> {
+        self.interrupt_group(token, only);
         self.adaptive
             .before_scene_stop(&mut self.panels, token, only)?;
         let extra = self.panels.stop(Some(token), only, None);
@@ -305,7 +455,7 @@ impl Session {
         }
         anyhow::ensure!(
             !self.lighting_disabled || !job.writes_lighting(),
-            "This operation includes lighting. Enable Manage device lighting in Settings → UnSynapsed first."
+            scenes::MANAGEMENT_DISABLED
         );
         if matches!(job, Job::StartupScene(..)) {
             // The worker checks ownership in play_startup without yielding
@@ -348,7 +498,10 @@ impl Session {
             return self.adaptive.check_native_dimming(c.pid);
         }
         if let Job::StopScene(token, only) = job {
-            self.panels.interrupt_ambient(*token, *only);
+            self.interrupt_group(*token, *only);
+        }
+        if let Job::Scene(group, arrivals) = job {
+            self.check_screen_group(group, arrivals)?;
         }
         self.yield_game_lights(job)?;
         let pid = match job {
@@ -531,9 +684,7 @@ impl Session {
                     self.require_app_lighting(connection.pid)?;
                     let l = self.link.as_mut().context("Mouse disconnected")?;
                     ensure!(l.pid == pid, "Active mouse changed");
-                    l.verify()?;
-                    let slot = l.slot()?;
-                    ensure!(slot == expected, "Active mouse profile changed");
+                    let slot = self.live.brightness_slot(l, expected)?;
                     self.games.stop_target(target);
                     self.live.stop_game(l, target)?;
                     let scope = Scope {
@@ -663,6 +814,248 @@ mod tests {
         assert!(session.require_app_lighting(0x011a).is_ok());
     }
 
+    use crate::studio::quick::Area as ScreenArea;
+
+    const SCREEN: ScreenArea = ScreenArea([0, 0, 100, 100]);
+    fn ambient_pair() -> Result<(Session, Group)> {
+        let mut link = crate::live_effects::LiveEffects::lit_mock()?;
+        let slot = link.slot()?;
+        let targets = scenes::ambient_layers(
+            &Default::default(),
+            SCREEN,
+            &scenes::AmbientOptions {
+                dedicated: [(Output::Mouse, [-500, 0]), (Output::Dock, [500, 0])].into(),
+                ..Default::default()
+            },
+        )?;
+        let group = Group {
+            pid: DOCK,
+            slot,
+            token: 17,
+            targets,
+            replacing: Default::default(),
+            panels: Default::default(),
+            start: Instant::now(),
+        };
+        let mut session = Session {
+            link: Some(link),
+            observed_slot: Some(slot),
+            ..Default::default()
+        };
+        session.usb.push(DOCK);
+        session.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 1));
+        Ok((session, group))
+    }
+
+    #[test]
+    fn ambient_requires_the_same_live_dedicated_arrival_and_all_lighting_owners() -> Result<()> {
+        let (mut session, group) = ambient_pair()?;
+        let arrivals = session.arrivals.clone();
+        session.check_screen_group(&group, &arrivals)?;
+        session.usb.clear();
+        assert!(session.check_screen_group(&group, &arrivals).is_err());
+        session.usb.push(DOCK);
+        for stale in [
+            Unit::new(DOCK, b"dock", 2),
+            Unit::paired(DOCK, b"dock"),
+            Unit::new(WIRED, b"mouse", 1),
+        ] {
+            session.arrivals.insert(DOCK, stale);
+            assert!(session.check_screen_group(&group, &arrivals).is_err());
+            if stale.pid != DOCK || stale.bluetooth {
+                assert!(
+                    session
+                        .check_screen_group(&group, &session.arrivals)
+                        .is_err()
+                );
+            }
+        }
+        session.arrivals.clone_from(&arrivals);
+        session.observed_slot = None;
+        assert!(session.check_screen_group(&group, &arrivals).is_err());
+        session.observed_slot = Some(group.slot);
+        #[cfg(windows)]
+        for owner in [DOCK, DONGLE] {
+            session.owners.insert(owner, Owner::Windows);
+            assert!(session.check_screen_group(&group, &arrivals).is_err());
+            session.owners.insert(owner, Owner::Unverified);
+            assert!(session.check_screen_group(&group, &arrivals).is_err());
+            session.owners.insert(owner, Owner::App);
+        }
+        session.check_screen_group(&group, &arrivals)?;
+        session.manage_lighting(false);
+        assert!(session.check_screen_group(&group, &arrivals).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_fresh_replacement_can_take_over_a_screen_group() -> Result<()> {
+        let (mut session, group) = ambient_pair()?;
+        let arrivals = session.arrivals.clone();
+        let mut batch = AmbientBatch::solid(group.token, SCREEN, [73; 3]);
+        session.play_group_in(group.clone(), &arrivals, &mut batch)?;
+        let mut next = group;
+        next.replacing = session.scene_tokens();
+        let start = |s: &mut Session, g| s.before_lighting_change(&Job::Scene(g, arrivals.clone()));
+        assert!(start(&mut session, next.clone()).is_err());
+        next.token += 1;
+        let mut stale = next.clone();
+        stale.replacing.remove(&Output::Dock);
+        assert!(start(&mut session, stale).is_err());
+        assert_eq!(session.scene_tokens(), next.replacing);
+
+        start(&mut session, next.clone())?;
+        let mut batch = AmbientBatch::solid(next.token, SCREEN, [107; 3]);
+        session.play_group_in(next.clone(), &arrivals, &mut batch)?;
+        assert_eq!(
+            session.scene_tokens(),
+            [(Output::Mouse, next.token), (Output::Dock, next.token)].into()
+        );
+        let link = session.link.as_mut().unwrap();
+        for id in [1, DOCK_ZONE] {
+            assert_eq!(link.read_light_raw(id, 0)?.0.rgb, [107; 3]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_dial_route_or_profile_cannot_interrupt_a_new_mouse_and_dock_capture() -> Result<()> {
+        let (mut session, group) = ambient_pair()?;
+        let arrivals = session.arrivals.clone();
+        let mut batch = AmbientBatch::solid(group.token, SCREEN, [73; 3]);
+        session.play_group_in(group.clone(), &arrivals, &mut batch)?;
+        for (pid, slot) in [(WIRED, group.slot), (group.pid, group.slot + 1)] {
+            let mut turns = Turns::default();
+            turns.push(backlight::Action::Toggle);
+            let report = session.global_brightness(Request {
+                targets: Targets {
+                    dedicated: Some((pid, slot)),
+                    ..Default::default()
+                },
+                turns,
+            });
+            assert!(report.applied.is_empty());
+            assert!(!report.errors.is_empty());
+        }
+        let mut next = AmbientBatch::solid(group.token, SCREEN, [107; 3]);
+        next.advance(std::time::Duration::from_secs(1));
+        let link = session.link.as_mut().unwrap();
+        session
+            .live
+            .tick_in(link, None, &Default::default(), &mut next)?;
+        for id in [1, DOCK_ZONE] {
+            assert_eq!(link.read_light_raw(id, 0)?.0.rgb, [107; 3]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_only_reaches_the_requested_output_and_detach_never_restores_it() -> Result<()> {
+        let (mut session, group) = ambient_pair()?;
+        let arrivals = session.arrivals.clone();
+        let mut batch = AmbientBatch::solid(group.token, SCREEN, [73; 3]);
+        session.play_group_in(group.clone(), &arrivals, &mut batch)?;
+        assert_eq!(session.scene_tokens().len(), 2);
+        assert!(
+            session
+                .play_group_in(group.clone(), &arrivals, &mut batch)
+                .is_err()
+        );
+        session.stop_group(group.token + 1, None)?;
+        session.stop_group(group.token, Some(Output::Product(0x26c)))?;
+        assert_eq!(session.scene_tokens().len(), 2);
+        session.stop_group(group.token, Some(Output::Dock))?;
+        assert_eq!(
+            session.scene_tokens(),
+            [(Output::Mouse, group.token)].into()
+        );
+        let link = session.link.as_mut().unwrap();
+        assert_eq!(link.read_light_raw(DOCK_ZONE, 0)?.0.rgb, [4, 5, 6]);
+        assert_eq!(link.read_light_raw(1, 0)?.0.rgb, [73; 3]);
+        session.retain_lighting(&[]);
+        assert!(session.scene_tokens().is_empty());
+        assert_eq!(
+            session.link.as_mut().unwrap().read_light_raw(1, 0)?.0.rgb,
+            [73; 3]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opt_out_during_dedicated_scene_stop_does_not_restore_either_live_zone() -> Result<()> {
+        use crate::link::Transport;
+        struct RevokeOnRead(Box<dyn Transport>, Arc<AtomicBool>);
+        impl Transport for RevokeOnRead {
+            fn send(&mut self, report: &[u8; 90]) -> Result<()> {
+                assert!(report[7] >= 128, "write after opt-out");
+                self.0.send(report)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.1.store(true, Ordering::Release);
+                self.0.recv()
+            }
+        }
+        let (mut session, group) = ambient_pair()?;
+        let arrivals = session.arrivals.clone();
+        let mut batch = AmbientBatch::solid(group.token, SCREEN, [73; 3]);
+        session.play_group_in(group.clone(), &arrivals, &mut batch)?;
+        let mut link = session.link.take().unwrap();
+        link.io = Box::new(RevokeOnRead(link.io, session.lighting_revoked.clone()));
+        session.link = Some(link);
+        let Reply::Scene(Err(reason)) = session.dispatch(Job::StopScene(group.token, None))? else {
+            panic!("expected interrupted scene");
+        };
+        assert_eq!(reason, scenes::MANAGEMENT_DISABLED);
+        assert!(session.lighting_disabled && session.scene_tokens().is_empty());
+        session.restore()?;
+        for id in [1, DOCK_ZONE] {
+            assert_eq!(
+                session.link.as_mut().unwrap().read_light_raw(id, 0)?.0.rgb,
+                [73; 3]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_rejects_a_different_receiver_behind_the_same_logical_mouse() -> Result<()> {
+        use crate::link::Transport;
+        struct Radio(u16);
+        impl Transport for Radio {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                Some((self.0, false))
+            }
+            fn send(&mut self, _: &[u8; 90]) -> Result<()> {
+                panic!("unexpected live report")
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                panic!("unexpected reply")
+            }
+        }
+        let (mut session, mut group) = ambient_pair()?;
+        group.targets.remove(&Output::Dock);
+        group.pid = DONGLE;
+        let receiver = crate::pairing::HYPERPOLLING;
+        let unit = Unit::new(receiver, b"adapter", 1);
+        session.link = Some(Link {
+            pid: DONGLE,
+            io: Box::new(Radio(receiver)),
+        });
+        session.usb = vec![receiver];
+        session.radios.insert(DONGLE, receiver);
+        session.arrivals = [(receiver, unit)].into();
+        let checked = [(DONGLE, unit)].into();
+        session.check_screen_group(&group, &checked)?;
+        #[cfg(windows)]
+        {
+            session.owners.insert(receiver, Owner::Windows);
+            assert!(session.check_screen_group(&group, &checked).is_err());
+            session.owners.insert(receiver, Owner::App);
+        }
+        session.link.as_mut().unwrap().io = Box::new(Radio(crate::pairing::DOCK_PRO));
+        assert!(session.check_screen_group(&group, &checked).is_err());
+        Ok(())
+    }
     #[cfg(windows)]
     #[test]
     fn handoff_requires_the_same_direct_usb_device_and_global_lighting_permission() {
@@ -769,6 +1162,52 @@ mod tests {
             .insert(DOCK, Unit::new(DOCK, b"receiver", 2));
         assert!(!session.scene_arrivals_match(&group, &checks));
     }
+    #[test]
+    fn opt_out_during_cleanup_keeps_the_non_lighting_part_of_a_job() -> Result<()> {
+        let mut link = crate::simulation::mock(false);
+        let blocked = Arc::new(AtomicBool::new(false));
+        let before = link.read_light_raw(1, 0)?;
+        temporary_lighting(&blocked, || {
+            blocked.store(true, Ordering::Release);
+            link.set(15, 4, 3, &[0, 1, 29])
+        })?;
+        assert_eq!(link.read_light_raw(1, 0)?, before);
+        temporary_lighting(&blocked, || panic!("late restoration"))?;
+        link.set(7, 1, 1, &[21])?;
+        assert_eq!(link.get(7, 1, 1, &[])?, [21]);
+        Ok(())
+    }
+
+    #[test]
+    fn opt_out_during_a_frame_drops_the_result_and_keeps_unrelated_jobs_available() -> Result<()> {
+        let mut session = Session {
+            link: Some(crate::simulation::mock(false)),
+            ..Default::default()
+        };
+        let blocked = session.lighting_revoked.clone();
+        let result = session.managed_lighting(|s| {
+            let link = s.link.as_mut().unwrap();
+            link.set(15, 4, 3, &[0, 1, 20]).unwrap();
+            blocked.store(true, Ordering::Release);
+            assert!(link.set(15, 4, 3, &[0, 1, 99]).is_err());
+            assert_eq!(link.get(15, 4, 3, &[0, 1]).unwrap(), [0, 1, 20]);
+        });
+        assert!(result.is_none() && session.lighting_disabled);
+        let link = session.link.as_mut().unwrap();
+        link.set(7, 1, 1, &[21])?;
+        assert_eq!(link.get(7, 1, 1, &[])?, [21]);
+        session.lighting_revoked = Arc::default();
+        session.manage_lighting(true);
+        session
+            .managed_lighting(|s| s.link.as_mut().unwrap().set(15, 4, 3, &[0, 1, 29]))
+            .unwrap()?;
+        assert_eq!(
+            session.link.as_mut().unwrap().get(15, 4, 3, &[0, 1])?,
+            [0, 1, 29]
+        );
+        Ok(())
+    }
+
     #[test]
     fn global_opt_out_covers_catalog_lights_and_preserves_unrelated_controls() {
         use crate::catalog::{Change, Value, system, timers};

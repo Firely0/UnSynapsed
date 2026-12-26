@@ -15,7 +15,7 @@ pub struct Selection {
     pub cells: BTreeSet<u16>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub id: u16,
     pub region: u8,
@@ -64,7 +64,7 @@ pub const GROUPS: &[&str] = &[
     "Port 6",
 ];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     pub frames: bool,
     pub rows: u8,
@@ -76,6 +76,13 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// An offline drawing has no physical matrix and no LED addresses.
+    pub fn preview_only(&self) -> bool {
+        self.rows == 0 && self.cols == 0
+    }
+    pub fn individual_lights(&self) -> bool {
+        self.frames || self.preview_only()
+    }
     pub fn visible(&self) -> impl Iterator<Item = &Cell> {
         self.cells.iter().filter(|c| c.visible())
     }
@@ -83,6 +90,9 @@ impl Layout {
         self.visible().map(|c| c.id).collect()
     }
     fn parse(mode: &str, rows: &str, cols: &str, outline: &str, values: &str) -> Self {
+        let preview = mode == "preview";
+        assert!(matches!(mode, "frame" | "zones" | "preview"));
+        assert_eq!((rows, cols) == ("0", "0"), preview);
         let (outline, design) = outline.split_once(':').unwrap();
         let hex = |s: &str| u16::from_str_radix(s, 16).unwrap();
         let mut size = [0; 2];
@@ -107,7 +117,13 @@ impl Layout {
                     .collect::<Vec<_>>()
                     .try_into()
                     .unwrap();
-                let leds = input.next().unwrap().split(',').map(hex).collect();
+                let addresses = input.next().unwrap();
+                let leds = if preview {
+                    assert_eq!(addresses, "-");
+                    Vec::new()
+                } else {
+                    addresses.split(',').map(hex).collect()
+                };
                 for i in 0..2 {
                     size[i] = size[i].max(bounds[i] + bounds[i + 2].div_ceil(2));
                 }
@@ -168,11 +184,39 @@ static TABLE: LazyLock<Maps> = LazyLock::new(|| {
     result
 });
 
+/// Only the offline editor and import validation can see the address-free
+/// visual maps. Hardware paths continue to use the live lookups below.
+pub mod design {
+    use super::*;
+
+    pub fn find(model: u16, id: u8) -> Option<&'static Layout> {
+        TABLE.get(&(model, id)).map(AsRef::as_ref)
+    }
+    pub fn variants(model: u16) -> impl Iterator<Item = (u8, &'static Layout)> {
+        TABLE
+            .range((model, 0)..=(model, 255))
+            .map(|(&(_, id), item)| (id, item.as_ref()))
+    }
+    /// A whole-device layer can have a model but no saved pixel selection.
+    pub fn preview_only(model: u16) -> bool {
+        variants(model).next().is_some() && super::variants(model).next().is_none()
+    }
+    pub fn models() -> impl Iterator<Item = u16> {
+        let mut last = None;
+        TABLE
+            .keys()
+            .filter_map(move |&(model, _)| (last.replace(model) != Some(model)).then_some(model))
+    }
+}
+
 pub fn shared(model: u16, id: u8) -> Option<Arc<Layout>> {
-    TABLE.get(&(model, id)).cloned()
+    TABLE
+        .get(&(model, id))
+        .filter(|m| !m.preview_only())
+        .cloned()
 }
 pub fn find(model: u16, id: u8) -> Option<&'static Layout> {
-    TABLE.get(&(model, id)).map(AsRef::as_ref)
+    design::find(model, id).filter(|m| !m.preview_only())
 }
 /// Each row in leds.tsv shares one map across its regional editions.
 /// Equal matrix dimensions alone do not imply the same key or LED addresses.
@@ -183,15 +227,10 @@ pub fn same_frame_map(model: u16, saved: u8, connected: u8) -> bool {
     )
 }
 pub fn variants(model: u16) -> impl Iterator<Item = (u8, &'static Layout)> {
-    TABLE
-        .range((model, 0)..=(model, 255))
-        .map(|(&(_, id), item)| (id, item.as_ref()))
+    design::variants(model).filter(|(_, m)| !m.preview_only())
 }
 pub fn models() -> impl Iterator<Item = u16> {
-    let mut last = None;
-    TABLE
-        .keys()
-        .filter_map(move |&(model, _)| (last.replace(model) != Some(model)).then_some(model))
+    design::models().filter(|&model| variants(model).next().is_some())
 }
 
 pub fn validate(layers: &[Layer]) -> Result<()> {
@@ -214,7 +253,7 @@ pub fn validate(layers: &[Layer]) -> Result<()> {
             "Use the same hardware layout on every layer for this device."
         );
         ensure!(
-            find(model, selection.layout).is_some_and(|layout| layout.frames
+            design::find(model, selection.layout).is_some_and(|layout| layout.individual_lights()
                 && !selection.cells.is_empty()
                 && selection.cells.is_subset(&layout.all())),
             "Select one or more lights on the device map."
@@ -230,13 +269,31 @@ mod tests {
     #[test]
     fn every_map_belongs_to_a_model_and_each_frame_led_has_one_owner() {
         let mut frames = 0;
-        for (&(model, _), layout) in TABLE.iter() {
+        for (&(model, id), layout) in TABLE.iter() {
             assert!(
                 crate::catalog::PRODUCTS
                     .get(&model)
                     .is_some_and(|p| p.model == model)
             );
             assert!(layout.visible().next().is_some());
+            if layout.preview_only() {
+                assert!(design::preview_only(model));
+                assert_eq!(layout.visible().count(), layout.all().len());
+                assert!(
+                    layout
+                        .cells
+                        .iter()
+                        .all(|cell| cell.groups >> GROUPS.len() == 0)
+                );
+                assert!(!layout.frames && layout.cells.iter().all(|c| c.leds.is_empty()));
+                assert!(!crate::catalog::scenes::candidate(model));
+                assert!(find(model, id).is_none() && shared(model, id).is_none());
+                assert!(!same_frame_map(model, id, id));
+                assert!(variants(model).next().is_none());
+                assert!(!models().any(|m| m == model));
+                continue;
+            }
+            assert!(!design::preview_only(model));
             let width = if let Some((_, rows, cols)) = crate::catalog::strips::spec(model) {
                 assert_eq!((layout.rows, layout.cols), (rows, cols));
                 128

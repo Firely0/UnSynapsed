@@ -8,7 +8,7 @@ fn online(app: &mut App, arrival: u64, slot: u8) {
     let unit = Unit::new(PID, b"keyboard", arrival);
     app.hardware.connected = vec![PID];
     app.hardware.arrivals.insert(PID, unit);
-    let panel = Panel::static_sample_with_slot(PID, 5, Slot::named(slot, "Desk"));
+    let panel = Panel::static_sample(PID, 5).with_sample_slot(Slot::named(slot, "Desk"));
     app.studio.panels.insert(PID, (unit, Ok(panel)));
 }
 
@@ -87,7 +87,9 @@ fn a_device_button_plays_only_its_compatible_timeline_and_stop_remains_available
     // The Stop action doesn't depend on continued membership in the library.
     app.test_desktop(&tempfile::tempdir().unwrap());
     click(&mut app, &ctx, tr("Stop"));
-    assert!(matches!(app.studio.pending, Some(Pending::Stop(id, Some(KEYBOARD))) if id == token));
+    assert!(
+        matches!(app.studio.pending, Some(Pending::Stop(id, Some(KEYBOARD), None)) if id == token)
+    );
     assert!(app.library == original);
     assert!(app.startup_lighting().is_empty());
 }
@@ -104,7 +106,7 @@ fn approval_is_explicit_and_can_be_revoked_offline_from_studio() {
     assert!(app.pending.is_none());
     let mut app = App::workspace(&ctx);
     app.test_desktop(&dir);
-    assert!(app.studio.startup.contains(&KEYBOARD));
+    assert!(app.studio.startup.contains_key(&KEYBOARD));
     let program = Program::Layers(app.timelines()["Save"].clone());
     let mut draw = |events| {
         crate::ui::offscreen_frame(
@@ -241,4 +243,50 @@ fn translated_device_controls_preserve_user_names_and_fit_narrow_cards() {
     assert!(app.compatible_timelines(KEYBOARD).is_empty());
     assert!(app.pending.is_none());
     assert!(app.startup_lighting().is_empty());
+}
+
+#[test]
+fn a_studio_button_press_does_not_cross_a_profile_or_controller_change() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = editor(&ctx, &dir);
+    let label = tr("Play");
+    let render = |app: &mut App, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| app.scene_play_controls(ui, "Save", &Program::Layers(Timeline::default())),
+        )
+    };
+    for n in 0..3 {
+        let pos = point(&render(&mut app, vec![]), label).unwrap();
+        render(&mut app, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+        match n {
+            0 => online(&mut app, 1, 2),
+            1 => online(&mut app, 2, 2),
+            _ => {
+                let unit = app.hardware.arrival(PID).unwrap();
+                let slot = Slot {
+                    identity: Some([7; 16]),
+                    ..Slot::named(2, "Desk")
+                };
+                app.studio.panels.insert(
+                    PID,
+                    (
+                        unit,
+                        Ok(Panel::static_sample(PID, 5).with_sample_slot(slot)),
+                    ),
+                );
+            }
+        }
+        render(&mut app, vec![pointer(pos, false)]);
+        assert!(app.pending.is_none(), "stale press {n}");
+    }
+    let pos = point(&render(&mut app, vec![]), label).unwrap();
+    render(&mut app, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    render(&mut app, vec![pointer(pos, false)]);
+    assert!(matches!(app.studio.pending, Some(Pending::Start(..))));
 }

@@ -1,3 +1,4 @@
+mod layers;
 use super::*;
 use crate::bindings::{ActionKind, Binding, Step};
 use std::cell::RefCell;
@@ -663,7 +664,7 @@ fn special_indicator_requires_the_current_armed_control_and_a_running_player() {
         let mut s = wheel_session(rules);
         s.model = model;
         s.name.clone_from(&set.selected);
-        s.assignments.clone_from(&set.entries[&set.selected][0]);
+        s.assignments.clone_from(&set.entries[&set.selected]);
         let ctl = s.state.clone();
         s.worker = Some(thread::spawn(move || {
             while !ctl.cancel.load(Ordering::Acquire) {

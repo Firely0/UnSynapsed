@@ -415,10 +415,39 @@ pub(super) enum Sample<'a> {
     Media(i8),
     Pulse(i8),
     Button(u8, bool),
+    // Boot and extended reports can press the modifier and its target
+    // together. Keep these edges in the same frame until dispatch.
+    #[cfg(any(test, not(windows)))]
+    KeypadFrame {
+        changed: u32,
+        held: u32,
+        dirs: Option<[Option<&'static str>; 2]>,
+    },
     Keys(&'a [u8]),
     Dirs([Option<&'static str>; 2]),
 }
 impl Sample<'_> {
+    #[cfg(any(test, not(windows)))]
+    pub(super) fn for_input(self, kind: Signal, trigger: Trigger) -> Option<(Signal, Self)> {
+        let Self::KeypadFrame {
+            changed,
+            held,
+            dirs,
+        } = self
+        else {
+            return Some((kind, self));
+        };
+        if kind != Signal::Keypad {
+            return None;
+        }
+        match trigger {
+            Trigger::Keypad(i) if changed & (1 << i) != 0 => {
+                Some((kind, Self::Button(i, held & (1 << i) != 0)))
+            }
+            Trigger::Stick(_) => Some((Signal::Stick, Self::Dirs(dirs?))),
+            _ => None,
+        }
+    }
     pub(super) fn pressed(self, trigger: Trigger) -> Option<bool> {
         Some(match (self, trigger) {
             (Self::Media(n), Trigger::Volume { increment, .. }) => {

@@ -3,6 +3,7 @@ use super::*;
 use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
 use crate::ui::studio::Startup;
 use crate::ui::units::{LightingPreference, WindowOptions};
+mod scene_options;
 mod timeline;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -226,6 +227,24 @@ impl App {
     }
 }
 impl Preferences {
+    // Stale links can survive an older build or a partial restore. A
+    // newly created or imported effect must never inherit those triggers.
+    fn scene_name_taken(&self, name: &str) -> bool {
+        self.scenes.contains_key(name)
+            || self.timelines.contains_key(name)
+            || self.scene_linked(name)
+    }
+
+    fn scene_linked(&self, name: &str) -> bool {
+        self.games
+            .values()
+            .any(|g| g.scenes.values().any(|n| n == name))
+            || self.global.iter().any(|link| link.uses_scene(name))
+            || self.stand.uses_scene(name)
+            || self.hue.uses_scene(name)
+            || self.startup_lighting.values().any(|s| s.name == name)
+    }
+
     fn read(path: &Path) -> Result<Self> {
         Self::decode(crate::storage::read_optional(path)?.as_deref())
     }
@@ -270,6 +289,7 @@ impl Preferences {
             value.speaker_pairs.len() <= 64 && value.speaker_pairs.iter().all(|p| p.valid()),
             "Invalid speaker button settings"
         );
+        value.restore_scene_options()?;
         for (name, t) in &value.timelines {
             ensure!(
                 !name.is_empty() && !value.scenes.contains_key(name),
@@ -279,10 +299,9 @@ impl Preferences {
         }
         // An orphaned reference must not arm a subsequent same-name import.
         value.startup_lighting.retain(|&target, approval| {
-            value
-                .timelines
-                .get(&approval.name)
-                .is_some_and(|t| crate::studio::Program::Layers(t.clone()).startup_safe(target))
+            value.timelines.get(&approval.name).and_then(|t| {
+                Startup::fingerprint(target, &crate::studio::Program::Layers(t.clone()))
+            }) == Some(approval.content)
         });
         ensure!(
             value.games.len() <= 512 && value.games.iter().all(|(n, g)| g.valid(n)),
@@ -297,7 +316,11 @@ impl Preferences {
             Self::decode(original.as_deref())? == *previous,
             "Another instance changed these preferences. Reopen UnSynapsed first."
         );
-        crate::storage::persist_checked(path, original.as_deref(), self)
+        crate::storage::persist_checked(
+            path,
+            original.as_deref(),
+            self.portable_preferences()?.as_ref(),
+        )
     }
 }
 
@@ -631,7 +654,8 @@ impl App {
                     self.welcome = Some(welcome::Welcome::new());
                 }
                 if !self.hardware.lighting_disabled {
-                    self.studio.startup = data.startup_lighting.keys().copied().collect();
+                    self.studio.startup =
+                        data.startup_lighting.keys().map(|&t| (t, None)).collect();
                 }
                 self.studio.timelines_changed();
                 self.desk.prefs.data = data;
@@ -1154,7 +1178,7 @@ impl App {
                 }
                 // Importing, editing, deleting or renaming a scene is local.
                 // Never dispatch it as a side effect of that operation.
-                self.studio.startup.retain(|target| {
+                self.studio.startup.retain(|target, _| {
                     previous
                         .startup_lighting
                         .get(target)
@@ -1780,6 +1804,17 @@ impl App {
         });
     }
 
+    pub(in crate::ui) fn open_ambient_tab(&mut self) {
+        self.desk.prefs.room_tab = RoomTab::Ambient;
+    }
+
+    pub(in crate::ui) fn open_wifi_tab(&mut self) {
+        self.go(Screen::GamerRoom);
+        if self.page == Screen::GamerRoom {
+            self.desk.prefs.room_tab = RoomTab::Wifi;
+        }
+    }
+
     pub(in crate::ui) fn room_scroll_key(&self) -> u8 {
         self.desk.prefs.room_tab as u8
     }
@@ -1964,7 +1999,7 @@ impl App {
                         && key.len() <= 256
                         && !key.chars().any(char::is_control)
                         && existing != Some(l)
-                        && !state.data.timelines.contains_key(key),
+                        && (existing.is_some() || !state.data.scene_name_taken(key)),
                 ) {
                     update = Some((key.to_owned(), *l));
                 } else if existing.is_some() {
@@ -1985,21 +2020,21 @@ impl App {
         // editor appear to have removed/saved a scene that is still on disk.
         if update.is_some() || remove.is_some() {
             let mut next = self.desk.prefs.data.clone();
-            let removed = remove.is_some();
-            if let Some(key) = remove {
-                next.global.retain(|link| !link.uses_scene(&key));
-                next.scenes.remove(&key);
+            if let Some(key) = remove.as_deref() {
+                next.global.retain(|link| !link.uses_scene(key));
+                next.scenes.remove(key);
                 for game in next.games.values_mut() {
-                    game.scenes.retain(|_, s| s.as_str() != key.as_str());
+                    game.scenes.retain(|_, s| s.as_str() != key);
                 }
             } else if let Some((key, light)) = update {
                 next.scenes.insert(key, light);
             }
             if self.store_preferences(next) {
-                let state = &mut self.desk.prefs;
-                if removed {
-                    state.name.clear();
+                if let Some(name) = remove {
+                    self.retarget_stand_scene(&name, None);
+                    self.desk.prefs.name.clear();
                 }
+                let state = &mut self.desk.prefs;
                 state.delete = false;
                 // Preserve the independent Quick Effects draft. Only clear
                 // its saved-scene selection when that source no longer matches.

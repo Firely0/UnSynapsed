@@ -39,14 +39,21 @@ fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
     };
     let id = id & 0x7f;
     let id = if id == 0 { 1 } else { id };
+    if !supports_edition(l.pid, model, id, edition) {
+        return None;
+    }
+    layout::find(model, id).map(|_| id)
+}
+
+pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> bool {
     // Synapse keys its LED tables by product, edition and regional layout.
     // Some layouts exist only on a particular edition. Other editions reuse
     // a layout number with different LED or key addresses. In those cases
     // keep quick effects available but never stream an unverified map.
-    let verified = match (model, id) {
+    match (model, id) {
         (0x0257, 18) => edition == 129,
         (0x0293, 16..=18) | (0x02b1, 2 | 10 | 16 | 18) => edition == 128,
-        (0x0298, 5) => matches!((l.pid, edition), (0x0296, 128 | 130) | (0x0298, 128)),
+        (0x0298, 5) => matches!((pid, edition), (0x0296, 128 | 130) | (0x0298, 128)),
         _ if edition == 0 => true,
         (0x0228, 4 | 10 | 15..=18) => edition == 128,
         (0x024e, 1 | 7 | 8 | 9 | 11 | 12 | 19) => edition == 134,
@@ -56,11 +63,7 @@ fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
         | (0x0295, 16)
         | (0x02b0, 4 | 6..=9) => false,
         _ => true,
-    };
-    if !verified {
-        return None;
     }
-    layout::find(model, id).map(|_| id)
 }
 
 pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
@@ -104,12 +107,12 @@ fn verify(
             return Err(FrameIssue::OtherRegions);
         }
         let (live, size) = spec.region(l, tx).map_err(|_| FrameIssue::Unverified)?;
+        let effects = effect_control(l, tx, id).map_err(|_| FrameIssue::Unverified)?;
+        if live != zone.level() || zone.legacy_size != Some(size) || effects != zone.color() {
+            return Err(FrameIssue::Unverified);
+        }
         if size != spec.size {
             return Err(FrameIssue::Dimensions([size.1, size.0]));
-        }
-        let effects = effect_control(l, tx, id).map_err(|_| FrameIssue::Unverified)?;
-        if live != zone.level() || effects != zone.color() {
-            return Err(FrameIssue::Unverified);
         }
         return Ok(());
     }

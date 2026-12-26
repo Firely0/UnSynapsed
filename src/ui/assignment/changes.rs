@@ -12,6 +12,9 @@ pub(in crate::ui) enum Leave {
     Input(usize),
     View(usize, usize),
     Page(Screen),
+    Studio(crate::studio::Output),
+    Ambient(crate::ui::studio::AmbientEntry),
+    LightingFile(Option<std::path::PathBuf>),
     CloseTab(String),
     ConfigureMacro(Option<String>),
     Device(u16),
@@ -106,6 +109,9 @@ impl Changes {
     }
     pub(in crate::ui) fn asking(&self) -> bool {
         self.confirm_shift || self.destination.is_some()
+    }
+    pub(in crate::ui) fn confirming_exit(&self) -> bool {
+        matches!(self.destination, Some(Leave::Exit))
     }
     pub(in crate::ui) fn can_save(&self) -> bool {
         self.valid
@@ -218,6 +224,9 @@ impl App {
             Leave::ProfileAction(action) => self.profile_action(action),
             Leave::Exit => self.exit_after_io = true,
             Leave::Page(page) => self.go(page),
+            Leave::Studio(target) => self.open_studio(target),
+            Leave::Ambient(entry) => self.follow_ambient_entry(entry),
+            Leave::LightingFile(path) => self.drop_lighting(path.as_slice()),
             Leave::CloseTab(key) => self.close_active_tab(key),
             Leave::ConfigureMacro(name) => self.configure_macro(name),
             Leave::Device(pid) => self.open_product(pid),
@@ -368,5 +377,86 @@ impl App {
             self.desk.navigator = Default::default();
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod lighting_navigation {
+    use super::*;
+    use crate::studio::Output;
+
+    fn editing() -> App {
+        let mut app = App::workspace(&Context::default());
+        app.page = Screen::Customize;
+        app.desk.assignment = true;
+        app.desk.changes.note(&app.action, None, true, true);
+        assert!(app.assignment_pending());
+        app
+    }
+
+    #[test]
+    fn lighting_file_drop_waits_for_the_open_assignment() {
+        let mut app = editing();
+        let path = std::path::PathBuf::from("first.ChromaEffects");
+        app.drop_lighting(std::slice::from_ref(&path));
+        let files = [path.clone(), "second.ChromaEffects".into()];
+        app.drop_lighting(&files);
+        assert_eq!(
+            app.desk.changes.destination,
+            Some(Leave::LightingFile(Some(path)))
+        );
+        assert!(app.desk.changes.asking());
+        assert!(!app.studio_modal_open());
+        assert!(app.page == Screen::Customize);
+
+        // Keep Editing clears the destination without opening a second modal.
+        app.desk.changes.destination = None;
+        assert!(app.assignment_pending() && !app.studio_modal_open());
+        app.drop_lighting(&files);
+        let destination = app.desk.changes.destination.take().unwrap();
+        app.follow_assignment(destination);
+        assert!(app.page == Screen::GamerRoom);
+        assert!(app.studio_modal_open() && !app.assignment_pending());
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn deferred_ambient_entry_does_not_follow_a_replacement_dock() {
+        use crate::catalog::units::Unit;
+        let mut app = editing();
+        app.pid = DOCK;
+        app.online = true;
+        app.snap.slot = 1;
+        let pid = route(DOCK).pid;
+        app.hardware.connected = vec![pid];
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"dock", 1));
+        app.hardware.paired_routes.insert(DOCK);
+        let entry = app.ambient_entry(Output::Dock, pid).unwrap();
+        app.follow_ambient_entry(entry);
+        assert!(app.page == Screen::Customize);
+        let destination = app.desk.changes.destination.take().unwrap();
+        assert_eq!(destination, Leave::Ambient(entry));
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"dock", 2));
+        app.follow_assignment(destination);
+        assert!(app.page == Screen::Customize && !app.studio_modal_open());
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn open_studio_preserves_the_requested_target_after_an_assignment() {
+        let mut app = editing();
+        app.open_studio(Output::Dock);
+        assert!(app.desk.changes.asking());
+        assert!(app.page == Screen::Customize);
+        assert!(app.ambient_draft().layers[0].target.is_none());
+        let destination = app.desk.changes.destination.take().unwrap();
+        app.follow_assignment(destination);
+        assert!(app.page == Screen::GamerRoom);
+        assert_eq!(app.ambient_draft().layers[0].target, Some(Output::Dock));
+        assert!(app.pending.is_none());
     }
 }

@@ -534,11 +534,7 @@ fn wired_tkl_and_tartarus_grid_reports_are_scoped_to_one_verified_backlight() {
         (0x022b, 0x9f, [4, 6], false),
     ] {
         let (mut link, state) = device(pid, &[3]);
-        let region = |id| Region {
-            tx,
-            id,
-            mask: 0x12b,
-        };
+        let region = |id| Region::new(tx, id, 0x12b);
         let mut zones = BTreeMap::from([(5, region(5))]);
         state.borrow_mut().regions = vec![5, 0x19, 3, size[0], size[1]];
         let valid = |l: &mut Link, z: &BTreeMap<_, _>| matrix::probe(l, z).unwrap().frames.is_ok();
@@ -600,6 +596,16 @@ fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()>
             let panel = Panel::capture(&mut link, &Default::default())?.0;
             assert!(panel.supports(&Program::Preset(Light::default())));
             assert_eq!(panel.lighting_map(), None);
+            assert_eq!(panel.ambient_lights(), Some(0));
+            let mut wrong = panel.clone();
+            wrong.receiver = Some(0x00a4);
+            assert_eq!(wrong.ambient_lights(), None);
+            let mut wrong = panel.clone();
+            wrong.zones.get_mut(&5).unwrap().tx = 0x9f;
+            assert_eq!(wrong.ambient_lights(), None);
+            let mut wrong = panel.clone();
+            wrong.zones.get_mut(&5).unwrap().mask &= !2;
+            assert_eq!(wrong.ambient_lights(), None);
             assert!(state.borrow().writes.is_empty());
             continue;
         }
@@ -815,23 +821,22 @@ fn live_key_frames_yield_on_disconnect_opt_out_or_another_controller() -> Result
     Ok(())
 }
 
-#[test]
-fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightness() -> Result<()> {
-    use crate::studio::{
-        ambient::{Grid, Rate, WIDTH},
-        layout,
-        quick::Area,
-    };
-    let pid = 0x26c;
+const AREA: crate::studio::quick::Area = crate::studio::quick::Area([0, 0, 100, 100]);
+
+fn ambient_keyboard() -> Result<(Player, Rc<RefCell<State>>)> {
+    ambient_backlight(0x26c, [6, 22])
+}
+
+fn ambient_backlight(pid: u16, [rows, cols]: [u8; 2]) -> Result<(Player, Rc<RefCell<State>>)> {
+    use crate::studio::ambient::Rate;
     let target = Output::Product(pid);
     let (mut link, state) = device(pid, &[3]);
-    state.borrow_mut().regions = vec![5, 1, 3, 6, 22];
+    state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
     let routes = radio::Routes::new();
     let panel = Panel::capture(&mut link, &routes)?.0;
-    let area = Area([0, 0, 100, 100]);
     let programs = ambient_plan(
         &[(target, (panel.clone(), [0, 0]))].into(),
-        area,
+        AREA,
         Rate::Ten,
         true,
     )?;
@@ -844,7 +849,7 @@ fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightne
         replacing: Default::default(),
         start: Instant::now(),
     };
-    let mut player = Player::prepare(
+    let player = Player::prepare(
         link,
         &routes,
         &panel,
@@ -852,6 +857,228 @@ fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightne
         group.targets[&target].clone(),
         None,
     )?;
+    Ok((player, state))
+}
+
+#[test]
+fn same_native_group_keeps_one_wake_when_transfer_times_diverge() -> Result<()> {
+    use crate::{
+        live_effects::LiveEffects,
+        studio::{
+            Request,
+            ambient::{Grid, Rate, TILES},
+        },
+    };
+    let (mut player, _) = ambient_keyboard()?;
+    let token = player.token;
+    let mut batch = ambient::Batch::synthetic(token, AREA, Grid([[41; 3]; TILES]));
+    player.frame_in(&mut batch)?;
+    let mut bank = Bank::default();
+    let target = Output::Product(player.link.pid);
+    bank.0.insert(target, player);
+
+    let mut link = LiveEffects::lit_mock()?;
+    let mut live = LiveEffects::default();
+    let targets = ambient_layers(
+        &Default::default(),
+        AREA,
+        &AmbientOptions {
+            rate: Rate::Ten,
+            dedicated: [(Output::Mouse, [0, 0])].into(),
+            ..Default::default()
+        },
+    )?;
+    let request = Request {
+        pid: link.pid,
+        slot: link.slot()?,
+        token,
+        targets: targets
+            .into_iter()
+            .map(|(o, p)| (o.dedicated().unwrap(), p))
+            .collect(),
+        replacing: Default::default(),
+        start: Instant::now(),
+    };
+    live.preview_in(&mut link, request, None, &mut batch)?;
+    let early = Instant::now() + Duration::from_secs(1);
+    let late = early + Duration::from_millis(13);
+    assert_eq!(live.frame_deadlines(early, &bank, late), (late, late));
+    assert_eq!(live.frame_deadlines(late, &bank, early), (late, late));
+
+    // Coincident timestamps do not couple two independent captures.
+    bank.0.get_mut(&target).unwrap().token += 1;
+    assert_eq!(live.frame_deadlines(early, &bank, late), (early, late));
+    live.stop_preview(&mut link, Some(token))?;
+    bank.0.remove(&target).unwrap().restore()
+}
+
+#[test]
+fn only_a_measured_native_scene_waits_for_the_read_deadline() -> Result<()> {
+    use crate::studio::ambient::{Grid, Rate, TILES};
+    let (mut player, state) = ambient_keyboard()?;
+    let Program::Layers(t) = &mut player.program else {
+        unreachable!()
+    };
+    t.layers[0].projection.as_mut().unwrap().rate = Rate::Five;
+    let mut bank = Bank::default();
+    let target = Output::Product(player.link.pid);
+    let start = Instant::now();
+    bank.0.insert(target, player);
+    assert_eq!(bank.frame_deadline(start).at, start);
+    let p = bank.0.get_mut(&target).unwrap();
+    let mut batch = ambient::Batch::synthetic(p.token, AREA, Grid([[41; 3]; TILES]));
+    assert!(p.ambient.refresh(&mut p.program, p.token, &mut batch)?);
+    let due = bank.frame_deadline(start).at;
+    let period = Rate::Five.interval();
+    assert!((start..=Instant::now()).contains(&(due - period)));
+    // Last verification took 7 ms. The next one takes 6 ms, so a
+    // tick-start deadline would miss the sample by just 1 ms.
+    let floor = due - Duration::from_millis(7);
+    let verify = Duration::from_millis(6);
+    assert!(floor + verify < due);
+    assert_eq!(bank.frame_deadline(floor).at, due);
+    let quiet_end = due + Duration::from_millis(80);
+    assert_eq!(bank.frame_deadline(quiet_end).at, quiet_end);
+
+    // A different player can start or stop before this deadline.
+    let (mut other, _) = deathstalker(&[0])?;
+    other.program = Program::Layers(Default::default());
+    let second = Output::Product(other.link.pid);
+    bank.0.insert(second, other);
+    assert_eq!(bank.frame_deadline(floor).at, floor);
+    bank.0.remove(&second);
+    assert_eq!(bank.frame_deadline(floor).at, due);
+    bank.0.get_mut(&target).unwrap().ambient.interrupt();
+    assert_eq!(bank.frame_deadline(floor).at, floor);
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+fn dim(bank: &mut Bank, pid: u16, slot: Option<u8>) -> Result<u8> {
+    use crate::brightness::{Scope, Turns};
+    let mut turns = Turns::default();
+    turns.push(crate::catalog::backlight::Action::Down);
+    adaptive::Rules::default().brightness(
+        bank,
+        &Default::default(),
+        &mut Default::default(),
+        Scope {
+            pid,
+            slot,
+            turns: &turns,
+        },
+    )
+}
+
+#[test]
+fn brightness_rollback_after_a_failed_sample_keeps_only_the_last_verified_colors() -> Result<()> {
+    use crate::studio::ambient::{Grid, TILES};
+    let (mut player, state) = ambient_keyboard()?;
+    let pid = player.link.pid;
+    let target = Output::Product(pid);
+    let mut prior = ambient::Batch::prior_sample(player.token, AREA, Grid([[41; 3]; TILES]));
+    player.frame_in(&mut prior)?;
+    let previous = player.program.clone();
+    let start = state.borrow().writes.len();
+    assert!(start > 0);
+    let mut bank = Bank::default();
+    bank.0.insert(target, player);
+    // No sample is available during this adjustment. A second capture
+    // during rollback would fail too and report an unverified level.
+    let e = dim(&mut bank, pid, None).unwrap_err();
+    assert_eq!(e.to_string(), "Could not read the selected screen region.");
+    let mut player = bank.0.remove(&target).unwrap();
+    assert_eq!(player.program, previous);
+    let mut later = ambient::Batch::synthetic(player.token, AREA, Grid([[207; 3]; TILES]));
+    player.frame_in(&mut later)?;
+    assert_eq!(player.program, previous);
+    assert_eq!(state.borrow().writes.len(), start);
+    player.restore()
+}
+
+#[test]
+fn a_stale_dial_request_is_harmless_but_a_changed_lighting_key_ends_capture() -> Result<()> {
+    use crate::studio::ambient::{Grid, Rate, TILES};
+    for stale in [true, false] {
+        let (mut player, state) = deathstalker(&[0])?;
+        player.program = ambient::spatial_sample(AREA, Rate::Five);
+        let pid = player.link.pid;
+        let target = Output::Product(pid);
+        let mut bank = Bank::default();
+        bank.0.insert(target, player);
+        if !stale {
+            state.borrow_mut().slot = 2;
+        }
+        let wanted = if stale { 2 } else { 1 };
+        assert!(dim(&mut bank, pid, Some(wanted)).is_err());
+        assert!(state.borrow().writes.is_empty());
+        state.borrow_mut().slot = 1;
+        let mut p = bank.0.remove(&target).unwrap();
+        let mut batch = ambient::Batch::synthetic(p.token, AREA, Grid([[41; 3]; TILES]));
+        let ready = p.ambient.refresh(&mut p.program, p.token, &mut batch);
+        if stale {
+            assert!(ready?);
+        } else {
+            assert_eq!(
+                ready.unwrap_err().to_string(),
+                "Ambient screen capture failed. The desktop closed the session."
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ambient_uses_only_the_verified_backlight_when_no_key_map_exists() -> Result<()> {
+    use crate::studio::ambient::{Grid, TILES};
+    for changed in [false, true] {
+        let (mut player, state) = ambient_backlight(0x02e3, [5, 16])?;
+        let Program::Layers(t) = &player.program else {
+            unreachable!()
+        };
+        assert!(t.layers.iter().all(|l| l.pixels.is_none()));
+        assert!(state.borrow().writes.is_empty());
+        state.borrow_mut().lose_ack = true;
+        for _ in 0..2 {
+            let grid = Grid([[12, 34, 56]; TILES]);
+            player.frame_in(&mut ambient::Batch::synthetic(player.token, AREA, grid))?;
+        }
+        let expected = vec![15, 2, 0, 5, 1, 0, 0, 1, 12, 34, 56];
+        assert_eq!(state.borrow().writes, vec![expected.clone()]);
+        if changed {
+            // A second utility changed the zone after our last sample.
+            // Its write is the last one, even when we try to Stop.
+            let z = &player.zones[&5];
+            z.region.color().write_at(
+                &mut player.link,
+                0,
+                z.last.color,
+                Value::Effect(1, [9, 8, 7]),
+            )?;
+            assert!(player.restore().is_err());
+            assert_eq!(
+                state.borrow().writes,
+                vec![expected, vec![15, 2, 0, 5, 1, 0, 0, 1, 9, 8, 7]]
+            );
+        } else {
+            player.restore()?;
+            assert_eq!(
+                state.borrow().writes,
+                vec![expected, vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightness() -> Result<()> {
+    use crate::studio::{
+        ambient::{Grid, WIDTH},
+        layout,
+    };
+    let (mut player, state) = ambient_keyboard()?;
+    let pid = player.link.pid;
     // A simulation has no capture permission. No placeholder frame or
     // mode change is allowed before the worker has received a sample.
     assert!(player.frame().is_err());
@@ -863,7 +1090,7 @@ fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightne
             [56, 34, 12]
         }
     }));
-    let mut batch = ambient::Batch::synthetic(77, area, grid);
+    let mut batch = ambient::Batch::synthetic(77, AREA, grid);
     player.frame_in(&mut batch)?;
     {
         let s = state.borrow();
@@ -906,6 +1133,58 @@ fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightne
         s.writes.last().unwrap(),
         &[15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
     );
+    Ok(())
+}
+
+#[test]
+fn a_preview_only_selection_never_streams_to_a_keyboard_with_the_same_layout_id() -> Result<()> {
+    use crate::studio::{Layer, Timeline, layout};
+
+    let offline = 0x0221;
+    let pid = 0x026c;
+    let preview = layout::design::find(offline, 1).unwrap();
+    let active = layout::find(pid, 1).unwrap();
+    let common = *preview.all().intersection(&active.all()).next().unwrap();
+    let mut layer = Layer::new(Kind::Static, 4000);
+    layer.target = Some(Output::Product(offline));
+    layer.pixels = Some(layout::Selection {
+        layout: 1,
+        cells: [common].into(),
+    });
+    let timeline = Timeline {
+        layers: vec![layer],
+        ..Default::default()
+    };
+    timeline.validate()?;
+    assert!(timeline.selected(Output::Product(pid)).layers.is_empty());
+    let (mut link, state) = device(pid, &[3]);
+    let (panel, ..) = Panel::capture(&mut link, &Default::default())?;
+    assert_eq!(panel.lighting_map(), Some((1, true)));
+    let program = Program::Layers(timeline.clone());
+    assert!(!panel.supports(&program));
+    assert!(matrix::Stream::create(&panel, &program).is_err());
+
+    // A mixed scene may contain a compatible target. Its output should get
+    // only its own color, even under a higher preview layer on the same key.
+    let mut mixed = timeline;
+    let mut local = mixed.layers[0].clone();
+    local.target = Some(Output::Product(pid));
+    local.stops.insert(0, [31, 63, 127]);
+    mixed.layers.push(local);
+    mixed.validate()?;
+    assert!(panel.stream_layout(&mixed).is_err());
+    let selected = mixed.selected(Output::Product(pid)).into_owned();
+    assert_eq!(selected.layers.len(), 1);
+    let routed = Program::Layers(selected.clone());
+    assert!(panel.supports(&routed));
+    let mut stream = matrix::Stream::create(&panel, &routed)?.unwrap();
+    let frame = stream.render(&selected, 0, 0.)?;
+    let cell = active.visible().find(|c| c.id == common).unwrap();
+    for &led in &cell.leds {
+        let offset = usize::from(led / 32 * u16::from(active.cols) + led % 32) * 3;
+        assert_eq!(frame[offset..offset + 3], [31, 63, 127]);
+    }
+    assert!(state.borrow().writes.is_empty());
     Ok(())
 }
 

@@ -52,9 +52,10 @@ impl Input {
         if !self.editable(p) {
             return false;
         }
-        if crate::catalog::onboard::inputs::route(p, self).is_some()
-            || crate::catalog::headset::input(p, &self.id).is_some()
-        {
+        if let Some(route) = crate::catalog::onboard::inputs::route(p, self) {
+            return !shift || route.local_layers(p.model);
+        }
+        if crate::catalog::headset::input(p, &self.id).is_some() {
             return !shift;
         }
         defaults::menu(p.model, &self.id).is_some_and(|menu| {

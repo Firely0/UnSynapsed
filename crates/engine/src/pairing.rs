@@ -101,11 +101,17 @@ impl Kind {
     }
     // Synapse 241/6120 and 207/6259 select the opposite dual-link class
     // for a category request, then reverse its high bit for scan (00/46)
-    // and bind (00/41) only. 179/6120 explicitly includes UMA for mouse
-    // requests. The original Dock Pro stays on the linker (BASE).
+    // and bind (00/41) only. 179/6120 includes UMA for mouse requests.
     // OpenRazer also uses 1F for both UMA steps and FF for unpair:
     // https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c#L5665-L5715
     fn pairing_tx(self, receiver: u16) -> u8 {
+        // Synapse 164 uses rzDevice25Linker.8535b1af33e79c8180e1.js.
+        // Its sendCommand clears the upper three transaction bits for
+        // exactly 00/46 and 00/41 (6120 modules 25444 and 30580).
+        // Inventory and unpair stay on BASE.
+        if receiver == DOCK_PRO && self == Self::Mouse {
+            return MOUSE;
+        }
         let tx = self.tx(receiver);
         if tx == BASE { BASE } else { tx ^ 0x80 }
     }
@@ -693,6 +699,13 @@ mod tests {
             assert_eq!(slots(r, &[1, 0, 0, 232], DONGLE).unwrap(), Status::Asleep);
             assert!(slots(r, &[1, 0, 255, 255, 0, 0, 168], DONGLE).is_err());
         }
+        // Dock Pro firmware 2.1 reports two records despite one mouse slot.
+        // https://github.com/openrazer/openrazer/pull/3028#issuecomment-7919775858
+        let empty = Inventory::parse(DOCK_PRO, &[2, 0, 255, 255, 0, 255, 255, 0]).unwrap();
+        let paired = Inventory::parse(DOCK_PRO, &[2, 1, 0, 0xcd, 0, 255, 255, 0]).unwrap();
+        assert!(empty.available(Kind::Mouse) && !empty.available(Kind::Keyboard));
+        assert!(empty.paired(&paired, 0xcd).unwrap());
+        assert!(!paired.available(Kind::Mouse) && !paired.available(Kind::Keyboard));
         let mut padded = vec![2, 0, 255, 255, 1, 0, 232];
         padded.resize(80, 0);
         assert_eq!(slots(DOCK, &padded, DONGLE).unwrap(), Status::Awake);
@@ -904,9 +917,10 @@ mod tests {
             assert_eq!(Kind::Mouse.pairing_tx(receiver), 0x1f);
             assert_eq!(Kind::Keyboard.pairing_tx(receiver), 0x9f);
         }
-        assert_eq!(Kind::Mouse.pairing_tx(HYPERPOLLING), 0x1f);
-        assert_eq!(Kind::Mouse.pairing_tx(DOCK_PRO), BASE);
+        // Single-device receivers route mouse discovery and binding
+        // separately from inventory and removal. They have no keyboard slot.
         for receiver in [DOCK_PRO, HYPERPOLLING] {
+            assert_eq!(Kind::Mouse.pairing_tx(receiver), 0x1f);
             assert_eq!(Kind::Keyboard.pairing_tx(receiver), BASE);
         }
         Ok(())
@@ -1088,7 +1102,8 @@ mod tests {
             (HYPERFLUX, 0xb007, 0x1f, 0x9f),
             (HYPERFLUX, 0x0290, 0x9f, 0x1f),
             (HYPERPOLLING, 0xb005, 0x1f, 0xff),
-            (DOCK_PRO, 0x00a8, 0xff, 0xff),
+            (DOCK_PRO, 0x00a8, 0x1f, 0xff),
+            (DOCK_PRO, 0xb00b, 0x1f, 0xff),
         ] {
             let rig = Rig::new();
             let [hi, lo] = pid.to_be_bytes();
@@ -1133,6 +1148,31 @@ mod tests {
     }
 
     #[test]
+    fn original_dock_never_retries_an_unconfirmed_scan_or_bind_on_the_linker() -> Result<()> {
+        for fail_scan in [true, false] {
+            let rig = Rig::new();
+            rig.slots.set([1, 0, 255, 255, 0, 0, 0]);
+            rig.bad_ack.set(fail_scan);
+            let scan = rig.start_for(DOCK_PRO, Kind::Mouse);
+            if fail_scan {
+                assert!(scan.is_err());
+                assert_eq!(*rig.endpoints.borrow(), [MOUSE]);
+            } else {
+                let mut session = scan?;
+                rig.notify(&[5, 0x37, 2, 1, 0, 0xa8, 0, 0]);
+                session.advance(|| Ok(vec![DOCK_PRO]))?;
+                assert_eq!(*rig.writes.borrow(), [vec![0x46, 1]]);
+                session.confirm(DOCK_PRO, 0xa8)?;
+                rig.bad_ack.set(true);
+                assert!(session.advance(|| Ok(vec![DOCK_PRO])).is_err());
+                assert!(session.advance(|| Ok(vec![DOCK_PRO])).is_err());
+                assert_eq!(*rig.endpoints.borrow(), [MOUSE, MOUSE]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn catalog_scans_require_a_compatible_discovery_before_confirmation() -> Result<()> {
         for &(receiver, _) in RECEIVERS {
             for &(pid, _) in MICE.iter().chain(KEYBOARDS) {
@@ -1171,7 +1211,6 @@ mod tests {
     fn first_dock_pro_lists_distinct_compatible_mice_and_pairs_only_the_selected_radio()
     -> Result<()> {
         let rig = Rig::new();
-        rig.slots.set([1, 0, 255, 255, 0, 0, 0]);
         let mut session = rig.start_for(DOCK_PRO, Kind::Mouse)?;
         // Keyboard, original Basilisk V3 Pro, and Basilisk V3 Pro 35K.
         rig.notify(&[5, 0x37, 2, 3, 2, 92, 0, 0, 0, 0xab, 0, 0, 0, 0xcd, 0, 128]);
@@ -1184,9 +1223,9 @@ mod tests {
         assert_eq!(*rig.writes.borrow(), [vec![0x46, 1]]);
         session.confirm(DOCK_PRO, 0xcd)?;
         assert_eq!(session.advance(|| Ok(vec![DOCK_PRO]))?, None);
-        rig.slots.set([1, 1, 0, 0xcd, 0, 0, 0]);
+        rig.slots.set([2, 1, 0, 0xcd, 0, 255, 255]);
         assert_eq!(session.advance(|| Ok(vec![DOCK_PRO]))?, Some(0xcd));
-        assert_eq!(*rig.endpoints.borrow(), [BASE, BASE]);
+        assert_eq!(*rig.endpoints.borrow(), [MOUSE, MOUSE]);
         assert_eq!(
             *rig.writes.borrow(),
             [vec![0x46, 1], vec![0x41, 1, 0, 0xcd]]

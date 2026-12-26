@@ -4509,6 +4509,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pulseaudio",
  "ring",
+ "roxmltree",
  "serde",
  "serde_json",
  "snap",
@@ -4526,6 +4527,7 @@ dependencies = [
  "x11rb",
  "xkbcommon-dl",
  "zbus",
+ "zip",
 ]
 
 [[package]]

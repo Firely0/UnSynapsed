@@ -93,6 +93,7 @@ pub enum Caption {
     Assignment(Assignment),
     Pad(crate::game_keys::pad::Destination),
     Default(Option<u8>),
+    Layers(Box<[Caption; 2]>),
     Bank(Vec<(u8, Caption)>),
 }
 
@@ -125,6 +126,39 @@ fn compile(route: Route, a: &Assignment, macros: &[Sequence]) -> Result<Program>
     Ok(program)
 }
 
+fn compile_layer(
+    model: u16,
+    route: Route,
+    shift: bool,
+    a: &Assignment,
+    macros: &[Sequence],
+) -> Result<Program> {
+    use crate::bindings::ActionKind;
+    if a.binding.kind == ActionKind::HyperShift {
+        ensure!(
+            !shift && route.local_layers(model) && !route.pulse() && a.name.is_none(),
+            "Choose a keypad button for this switch."
+        );
+        a.binding.encode()?;
+        return Ok(Program::Modifier);
+    }
+    ensure!(
+        !shift || route.local_layers(model) && a.binding.kind != ActionKind::LocalKeymap,
+        "Choose an action supported by local playback"
+    );
+    compile(route, a, macros)
+}
+
+pub fn validate_layer(
+    p: &Product,
+    route: Route,
+    shift: bool,
+    a: &Assignment,
+    macros: &[Sequence],
+) -> Result<()> {
+    compile_layer(p.model, route, shift, a, macros).map(drop)
+}
+
 pub fn validate(route: Route, a: &Assignment, macros: &[Sequence]) -> Result<()> {
     compile(route, a, macros).map(drop)
 }
@@ -145,7 +179,7 @@ fn profile_rules(
     };
     let (mut rules, mut warnings) = rules_for(p, set, &set.selected, &lib.macros, eight, auto);
     rules.retain(|r| {
-        if let Program::Navigate(action) = r.program {
+        if let Program::Navigate(action) = r.program.standard() {
             warnings.push(format!(
                 "{} → {} · Choose a local keymap bank first.",
                 r.input,
@@ -194,27 +228,59 @@ fn rules_for(
     eight: bool,
     auto: Option<&Automatic>,
 ) -> (Vec<Rule>, Vec<String>) {
+    let (mut rules, mut issues) = rules_for_layer(p, set, name, macros, eight, auto, false);
+    // Treat a saved shift binding as dormant until a modifier in this
+    // very map has also been enabled. Never intercept a key just because
+    // an imported profile happens to have a secondary layer.
+    if rules.iter().any(|r| r.program == Program::Modifier) {
+        let (secondary, errors) = rules_for_layer(p, set, name, macros, eight, auto, true);
+        issues.extend(errors);
+        for alt in secondary {
+            maps::add_shift(&mut rules, alt);
+        }
+    }
+    (rules, issues)
+}
+
+fn rules_for_layer(
+    p: &Product,
+    set: &crate::product::Profiles,
+    name: &str,
+    macros: &[Sequence],
+    eight: bool,
+    auto: Option<&Automatic>,
+    shift: bool,
+) -> (Vec<Rule>, Vec<String>) {
     let mut rules = Vec::new();
     let mut warnings = Vec::new();
     {
         for b in &p.layout().buttons {
-            if auto.is_some_and(|a| !a.contains(name, &b.id)) {
+            if auto.is_some_and(|a| !a.contains(name, &b.id, shift)) {
                 continue;
             }
             let Some((route, trigger)) = trigger(p, b, eight) else {
                 continue;
             };
+            if shift
+                && (!route.local_layers(p.model)
+                    || set.entries[name][0]
+                        .get(&b.id)
+                        .is_some_and(|a| a.binding.kind == crate::bindings::ActionKind::HyperShift))
+            {
+                continue;
+            }
             let mut push = |rule: Rule| {
-                if auto.is_none_or(|a| a.matches(p, name, &b.id, &rule.program)) {
+                if auto.is_none_or(|a| a.matches(p, name, &b.id, shift, &rule.program)) {
                     rules.push(rule)
                 }
             };
-            if let Some(m) = set
-                .preferences
-                .get(name)
-                .and_then(Mappings::get)
-                .and_then(|m| m.0.get(&b.id))
-                .and_then(|r| r.mapping())
+            if !shift
+                && let Some(m) = set
+                    .preferences
+                    .get(name)
+                    .and_then(Mappings::get)
+                    .and_then(|m| m.0.get(&b.id))
+                    .and_then(|r| r.mapping())
                 && (crate::game_keys::pad::digital(p, b) || m.uses_legacy_button_curve(p.model))
                 && m.target.port().available(p, b)
                 && m.validate(p.model).is_ok()
@@ -227,7 +293,7 @@ fn rules_for(
                 });
                 continue;
             }
-            let Some(a) = set.entries[name][0].get(&b.id) else {
+            let Some(a) = set.entries[name][usize::from(shift)].get(&b.id) else {
                 continue;
             };
             // Older profiles and imports can contain explicit copies of
@@ -235,7 +301,7 @@ fn rules_for(
             if a.name.is_none() && route.native_volume(&a.binding) {
                 continue;
             }
-            match compile(route, a, macros) {
+            match compile_layer(p.model, route, shift, a, macros) {
                 Ok(program) => push(Rule {
                     input: &b.label,
                     caption: Caption::Assignment(a.clone()),
@@ -341,7 +407,7 @@ struct Control {
 pub struct Session {
     model: u16,
     name: String,
-    assignments: BTreeMap<String, Assignment>,
+    assignments: crate::product::Layers,
     bank: Option<Box<crate::product::Profiles>>,
     switches: Option<Mappings>,
     macros: Vec<Sequence>,
@@ -430,7 +496,7 @@ impl Session {
         Ok(Some(Self {
             model: p.model,
             name: set.selected.clone(),
-            assignments: set.entries[&set.selected][0].clone(),
+            assignments: set.entries[&set.selected].clone(),
             bank,
             switches: Mappings::from_set(set).cloned(),
             macros: lib.macros.clone(),
@@ -467,7 +533,9 @@ impl Session {
                 && (!crate::product::keymaps::supported(self.model)
                     || self.bank.as_deref()
                         == crate::product::keymaps::member(p, &p.selected).map(|_| p))
-                && p.entries[&p.selected][0] == self.assignments
+                && p.entries[&p.selected][0] == self.assignments[0]
+                && (!crate::product::keymaps::supported(self.model)
+                    || p.entries[&p.selected][1] == self.assignments[1])
                 && Mappings::from_set(p) == self.switches.as_ref()
                 && inputs::stick_preference(&PRODUCTS[&self.model], p)
                     .is_none_or(|mode| mode == self.eight)
@@ -538,10 +606,14 @@ impl Session {
     pub fn blocks_inspect(&self) -> bool {
         self.replacing() != 0 && self.needs_mode() && !(cfg!(windows) && self.model == 0x022b)
     }
+    pub fn missing_modifier(&self) -> bool {
+        maps::missing_modifier(&self.rules, self.checked)
+    }
     pub fn ready_to_test(&self) -> bool {
         // A key can have no vendor report until the switch. In particular,
         // don't make a user trigger Screen Lock to select a replacement.
         self.checked != 0
+            && !self.missing_modifier()
             && self.checked & self.wheels() & !self.seen() == 0
             && !self.keep_native
             && self.armed() == 0
@@ -568,6 +640,7 @@ impl Session {
     }
     pub fn ready_to_enable(&self) -> bool {
         if self.checked == 0
+            || self.missing_modifier()
             || self.armed() != 0
             || self.state.cancel.load(Ordering::Acquire)
             || self.state.held.load(Ordering::Acquire) & self.checked != 0
@@ -638,10 +711,16 @@ fn dispatch<S: player::Sink>(
     let enabled = ctl.armed.load(Ordering::Acquire);
     let replacing = ctl.replace.load(Ordering::Acquire);
     let isolated = ctl.isolated.load(Ordering::Acquire);
-    // Release before pressing, including transitions between two diagonals.
+    // Process releases first, then modifiers before ordinary presses from
+    // the same physical report. Preserve input order within each group.
+    let mut presses = [0u32; 2];
     for down in [false, true] {
         for (i, rule) in rules.iter().enumerate() {
             let bit = 1 << i;
+            #[cfg(any(test, not(windows)))]
+            let Some((kind, sample)) = sample.for_input(kind, rule.trigger) else {
+                continue;
+            };
             if sample.pressed(rule.trigger) != Some(down) {
                 continue;
             }
@@ -706,15 +785,34 @@ fn dispatch<S: player::Sink>(
             } else if enabled & (1 << i) != 0
                 && let Some(p) = player.as_deref_mut()
             {
-                p.event(i, &rule.program, down)?;
                 if down {
-                    p.tick(i, &rule.program, Instant::now())?;
+                    let modifier = match &rule.program {
+                        Program::Modifier => true,
+                        Program::Bank(bank) => bank.is_modifier(p.active_map())?,
+                        _ => false,
+                    };
+                    presses[usize::from(!modifier)] |= bit;
+                } else {
+                    p.event(i, &rule.program, false)?;
+                    ctl.active_map
+                        .store(p.active_map().into(), Ordering::Release);
                 }
+            }
+        }
+    }
+    if let Some(p) = player {
+        for mut group in presses {
+            while group != 0 {
+                let i = group.trailing_zeros() as usize;
+                group &= group - 1;
+                let program = &rules[i].program;
+                p.event(i, program, true)?;
+                p.tick(i, program, Instant::now())?;
                 if matches!(
                     sample,
                     Sample::Pulse(_) | Sample::Cooling(_) | Sample::Pod(_)
                 ) {
-                    p.event(i, &rule.program, false)?;
+                    p.event(i, program, false)?;
                 }
                 ctl.active_map
                     .store(p.active_map().into(), Ordering::Release);

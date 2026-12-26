@@ -101,14 +101,7 @@ fn inspect(l: &mut Link, routes: &radio::Routes) -> Result<(Panel, u8)> {
         .iter()
         .map(|c| {
             let id = c.region;
-            (
-                id,
-                Region {
-                    tx: TX,
-                    id,
-                    mask: 15,
-                },
-            )
+            (id, Region::new(TX, id, 15))
         })
         .collect();
     let panel = Panel {

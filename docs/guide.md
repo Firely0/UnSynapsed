@@ -61,7 +61,13 @@ If the slot you need is occupied, **Unpair…** asks you to confirm removal. Hav
 
 The Mouse Dock V2 Pro and HyperFlux V2 can each host a compatible mouse and keyboard together. If they’re already paired, wake both and choose **Check receiver**. You can leave both pairings in place.
 
-For the original **Mouse Dock Pro** (00A4), open **Customize → Check connection**. If the dock lists your Naga V2 Pro, it’s already paired. Disconnect any other connection shown for that model, such as the USB cable (00A7) or original receiver (00A8). Switch the mouse to 2.4 GHz, wake it and choose **Rescan USB**. If the paired devices could not be read, choose **Check receiver** again before changing a pairing.
+**Compatible receivers** on a model’s **Overview** page lists pairing options even when the device is offline. Once the app verifies a connection, it shows the radio ID and the receiver carrying it. For example, a Naga V2 Pro can use radio 00A8 through the original [Mouse Dock Pro](https://www.razer.com/gaming-mice-accessories/razer-mouse-dock-pro) (USB 00A4).
+
+On the original dock, open **Customize → Check connection**. This reads saved pairings. Charging the mouse alone doesn’t pair it.
+
+- **No paired devices** means the dock reported an empty list. Unplug the Naga’s cable and original dongle, take it off the dock and switch to 2.4 GHz. If the pointer already moves through the dock, leave the pairing alone and check the receiver again. Otherwise, choose **Scan for mouse** and press a mouse button near the dock. Choose **Pair device** only if you recognize the scan result.
+- If the dock lists your Naga, it’s already paired. Disconnect any other connection for that model, such as the cable (00A7) or original receiver (00A8). Wake the mouse in 2.4 GHz mode and choose **Rescan USB**.
+- If the list is unreadable or the pairing is unknown, choose **Check receiver** again before changing anything.
 
 Adding or removing a device on a Mouse Dock V2 Pro changes the available polling rates. After confirmation, UnSynapsed tries to return temporary lighting and polling to their previous values on the affected awake devices. If it can't verify the change, check the receiver and the active profile before trying again. Restart any previews you still want to use.
 
@@ -190,7 +196,7 @@ A [USB ID](controller-input.md) can identify a controller even when the system p
 - For mic EQ and local enhancements in games or calls, see [Linux audio for other apps](controls.md#linux-audio-for-other-apps). If playback EQ cannot read the receiver, check [USB audio permissions](#usb-audio-permissions).
 - **Leviathan V2 Pro** uses USB for subwoofer level, soundbar or headset output, input source and audio modes. **Static** stays unavailable until the soundbar reports a compatible lighting zone, its effects and the current setting. If a control remains unavailable, exit UnSynapsed from the tray, close other device controllers and run `UnSynapsed --read-controls 0548`. Include the full error, operating system and firmware version if known in your report.
 - On supported **Wolverine** PC connections, open **Individual motors** to adjust or mute each motor. The main strength slider changes all four together.
-- On the **Kraken V4 Pro**, choose an **Audio-to-Haptics** preset and adjust its intensity separately from the main haptic settings.
+- On the **Kraken V4 Pro**, choose an **Audio-to-Haptics** preset and adjust its intensity separately from the main haptic settings. If **Audio-to-Haptics Intensity** is unavailable, wake the headset and select **Read controls**. If the error returns, include the short `8C/89` message and whether you used the USB cable or OLED hub in your report.
 - For **Freyja** on its USB receiver, **Soma Pro** and **Soma Sensa HD Haptics**, enable haptics and check each zone’s strength before testing. **Start audio pulses** responds to bass hits on the default output. Hiding the window stops the pulses. On Linux the audio monitor requires `pipewire-pulse` or PulseAudio. Game-specific Sensa effects are unavailable.
 
 ## First launch
@@ -296,6 +302,10 @@ If a game rejects the input, use the game's own binding options. Do not disable 
 On Windows, start with **Customize > [Check Windows support](#windows-input-support)** above the keypad diagram. The keys and wheel can have different results. Some Tartarus V2 installations filter only the extended keyboard interface. UnSynapsed checks and claims the filter before temporarily switching the keypad to software mode. Stopping playback restores the previous mode. If Windows locks or shows a secure prompt, saved playback can resume when you return to your desktop. If cleanup fails, reconnect the keypad and review the error before choosing **Retry playback**.
 
 **Tartarus Pro and Tartarus V2** · Open **Customize → Local playback → Assign a control…** and choose **Key 01**. Select **Keyboard Function**, choose a key such as **F** and select **Save locally**. Wait for **Local playback · On**. In a text editor, check that Key 01 types just the assigned letter and that the number row on your regular keyboard still works normally.
+
+For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. To switch to a different keymap instead, use **Switch Keymap** on Standard.
+
+Keep UnSynapsed running. On Windows the keypad still needs a compatible input filter for local replacement. A saved assignment alone doesn’t confirm that playback is active. Check **Local playback** before testing. After importing a profile, save the assignments you want to enable.
 
 **Tartarus Pro (`0244`)** · Testing switch travel for actuation or controller assignments can suspend normal typing on **all 20 main keys**, even if you selected only one. During playback, switching away from the game stops the assigned output but can leave the keypad in travel mode. Choose **Stop** in **Local key playback** or **Stop test** in the controller tester. If the app closed unexpectedly or the keys still do not type normally, unplug the keypad and reconnect it. This [whole-keypad mode](https://github.com/openrazer/openrazer/issues/2916) is separate from ordinary key assignments.
 
@@ -461,7 +471,7 @@ To inspect a profile without activating it, choose **Preview without switching**
 
 To import just one catalog model, use **… > Import Razer profiles** on its device page. The Naga V2 Pro importer handles connection-specific DPI and polling, sleep, battery thresholds, supported lighting, both tracking modes, wheel stages, custom haptic curves and scroll options. Choose **Scrolling** and read the wheel before applying a draft. Browser detection uses a local Windows rule and a list of applications. The lighting editor can apply static, single-color breathing and spectrum effects to the live logo and backlight after confirmation. Other settings can remain local. Inspect the device page and the import report before replacing your controller.
 
-The **V3 Pro** importer keeps separate wired and wireless polling rates, smart polling, Smart-Reel, lighting options, tracking distances, supported body and plate assignments, keyboard modifiers and named macro references. Dock lighting is separate. Editing V3 lighting activates the relevant host rules. A full V3 profile can include saved calibration. Review the confirmation or apply tracking separately in Calibration. Linked games and advanced Chroma Studio projects are outside the importer. Identical names alone do not establish a macro match.
+The **V3 Pro** importer keeps separate wired and wireless polling rates, smart polling, Smart-Reel, lighting options, tracking distances, supported body and plate assignments, keyboard modifiers and named macro references. Dock lighting is separate. Editing V3 lighting activates the relevant host rules. A full V3 profile can include saved calibration. Review the confirmation or apply tracking separately in Calibration. Linked games and Studio timelines are separate from mouse profiles. [Import Studio lighting](#import-studio-lighting) from a lighting export. Identical names alone do not establish a macro match.
 
 In the V3 editor, local macro bindings follow the saved name. When you save a button, UnSynapsed checks the event sequence against the mouse. It reuses exact matches and asks before uploading a missing macro into a free slot. Cancelling leaves the local assignment in place. A conflicting same-name sequence stops the operation. Earlier writes can remain if an upload or another step fails. Keep a backup of the whole local library before removing Synapse.
 
@@ -621,23 +631,63 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 - The V3 Pro uses a segmented 100 to 50,000 DPI scale with single-DPI adjustment. The V2 Pro uses a linear 100 to 30,000 scale in steps of 50. In the V2 editor, **DPI** and **DPI stages** are separate device settings. After reading controls, finish a DPI stage edit to send the stage table.
 - **Performance → Sensitivity Matcher** accepts a known DPI or compares two drags over the same measured distance. Pointer acceleration and movement speed affect this estimate. Choosing a match updates the active DPI stage.
 
-### Gamer Room and Ambient
+### Gamer Room
 
-Gamer Room separates Studio, Quick Effects, Lighting Scenes, Ambient and Wi-Fi Lights. Quick Effects has its own temporary preset draft, separate from the named Lighting Scenes editor. In Studio, click **Effect layers** or **Properties** to collapse a side panel; drag the divider above the timeline to adjust preview height, or double-click it to restore the default. These layout changes do not edit the timeline. Live sessions can be stopped from any room tab.
+Gamer Room separates Studio, Quick Effects, Lighting Scenes, Ambient and Wi-Fi Lights. Quick Effects has its own temporary preset draft, separate from the named Lighting Scenes editor. In Studio, click **Effect layers** or **Properties** to collapse a side panel. Drag the divider above the timeline to adjust preview height, or double-click it to restore the default. These layout changes do not edit the timeline. Live sessions can be stopped from any room tab.
 
-Open **Gamer Room → Ambient**. Select the connected devices you want to light. **Map colors to LEDs** uses the positions in the Studio **Move** tool. Arrange devices side by side to spread the selected screen area across them. A keyboard with verified frame control samples each key’s area. A device labeled **Zones** shows one average color for its part of the screen. **One color** uses the same average everywhere.
+### Import Studio lighting
 
-Choose a region preset, drag a box on the screen diagram or enter percentages. Set the maximum refresh rate to 2, 5 or 10 frames per second. Device checks and transfers can slow playback. Choose **Start Ambient** to begin sampling on the selected devices. Other devices keep their current effects. Studio lists each running session and its devices. Choose **Stop** beside a session to end it.
+1. In **Gamer Room > Studio**, choose **Import** and select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
+2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
+3. Synapse 3 timelines start unchecked. Pick the ones you want or choose **Select all**, then **Import selected**. Studio skips identical copies and gives different timelines with the same name unique names. Import saves your choices locally without starting playback or changing the hardware.
 
-Sampling continues in the tray. On Windows, macOS and X11 it uses the primary display. UnSynapsed keeps temporary color averages in memory. It saves no images or screen capture requests in scenes. Global brightness shortcuts dim the live colors without changing stored brightness. If a game takes over lighting, the idle dimmer turns it off or you set global brightness to zero, choose **Start Ambient** again to resume sampling on that device.
+The BlackWidow Chroma V2, DeathAdder Elite and Firefly Hard Edition have **offline preview only** for these timelines. You can edit compatible Synapse 3 layouts and save them locally. This is separate from the lighting controls on their device pages.
+
+Timelines with only offline previews stay in Studio. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
+
+Before switching back to 0.4.0, export a lighting backup in the current version. Version 0.4.0 preserves scenes with offline LED selections in desktop settings, but can only show the supported layers of linked scenes. Its exports omit the hidden content. When you reopen this version, unchanged scenes return in full. If you edited the supported layers or reused a name in 0.4.0, your changes stay in place and the complete original returns as a numbered copy without links.
+
+Use **Play preview** to check timing, direction and transparent colors before playing a scene on supported hardware. On disconnected devices with whole-zone lighting, Studio shows a swatch for each matching zone. A device drawing appears when the zone layouts share the same geometry. Audio Meter previews use simulated levels. Live Audio Meter playback requires Windows.
+
+Some animations triggered by a key press in Synapse run on the timeline clock instead. Studio loops after at most 300 seconds. Wheel keeps the direction of the first region across the layer. Use **Set center** on a device’s LED canvas to adjust the center. Synapse 3 Tidal layers and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
+
+Keep the file under 16 MiB. For Synapse 3, each XML profile can be up to 4 MiB, with up to 16 MiB of XML in total. Export smaller packs if you have more than 256 files or resulting timelines.
+
+### Ambient in Studio
+
+Ambient uses the visible colors on a display to light one or more devices while UnSynapsed runs. Open **Gamer Room > Ambient**. On supported devices, **Lighting > Ambient** also opens that tab. If no devices appear, check **Manage device lighting** in Settings and refresh the connected devices’ lighting controls. UnSynapsed checks the current connection and whether it can restore the previous effect.
+
+1. **Arrange the devices.** In Studio, use **Move** to put each device where it sits on your desk. Drag its lower-right corner to resize its share of the display. **Reset size** restores the default proportions. Moving a device also changes the path of waves and ripples.
+2. **Select the devices in Ambient.** With **Map colors to LEDs**, the outer edges of the selected devices span the screen region. A keyboard on the left samples the left side, down to individual keys where supported. A mouse labeled **Zones** on the right uses one average of the right side. **One color** gives all selected devices the same average.
+3. **Choose what to sample.** On Windows, macOS and X11, select a **Display**. Use **Refresh** after changing monitors. On Wayland the desktop asks for a monitor when you start. Choose a region preset, drag on the diagram or enter the four edges as percentages. For the left half, set the left and top edges to 0%, right to 50% and bottom to 100%.
+4. **Set a refresh limit.** Choose up to 2, 5 (default) or 10 frames per second. These are limits. Device checks, transfer time and the capture service can reduce the actual rate. A still desktop needs no repeated writes of the same colors.
+5. **Start Ambient.** Review the selected devices first. Opening the editor or loading a scene never starts screen sharing. While running, the diagram shows the LED layout with up to eight representative colors per device before blending. The app keeps temporary color samples in memory and saves no screen images.
+
+**Ambient colors** adjusts brightness, saturation, gamma and smoothing. Higher smoothing values slow color changes. **Average tile colors in linear light** gives bright pixels more weight. **Use black for dark areas** applies the black threshold before blending. An underlying effect can still show through.
+
+To combine Ambient with an existing timeline, load it and enable **Blend Ambient over this timeline**. Choose a blend mode and opacity. Turn off **Audio Meter** and **Reactive** layers first. Changes to the region, arrangement and color settings take effect on the next start.
+
+**Stop** beside a running session ends it. Closing the window to the tray keeps Ambient running. Use **Stop Ambient** on a supported device page to stop that output. If a game takes over lighting, the idle dimmer turns it off, global brightness reaches zero or the display becomes unavailable, check the device and start Ambient again. After a sharing interruption the lights may keep their last colors.
+
+#### Saving and moving a scene
+
+Choose **Include Ambient settings when saving the timeline** to keep the region, mapping, refresh limit, color adjustments and blend settings. The timeline remembers positions and custom sizes. It cannot select devices, choose a display, grant access or start Ambient automatically. Linked games, shortcuts and macros can still play the ordinary timeline.
+
+Lighting backups containing custom sizes or Ambient settings use format 2. Older builds can open ordinary format 1 backups. Export a copy before editing a scene in an older build. Renaming or editing it there can detach the extra settings. If you use numbered device libraries, each workspace keeps its own Studio scenes and game links. Import the lighting backup and reconnect any game links in the new workspace.
+
+#### Ambient on controller ports
+
+On supported Chroma ARGB controllers, open **Lighting**, select **Ambient** in Quick Effects and check the detected ports. Existing presets keep one average per port. Enable **Map colors to LEDs** to follow the strip lengths, bends and fans. Linked ports share a single layout. When unlinked, each port can use its own region, mapping and frame rate. Check all the listed regions before choosing **Start Ambient**. **Stop live effect** stops the controller. Loading the saved settings does not restart sharing.
 
 ### Ambient on Wayland
 
-Start Ambient on the Gamer Room Ambient tab or open **Lighting** on a supported Chroma ARGB controller, choose **Ambient**, select a screen region and choose **Start Ambient**. Use the desktop’s sharing dialog to pick one monitor. Every running Ambient effect samples its own region on that monitor, including while the app is in the tray. UnSynapsed keeps only average colors in memory. It saves no images or permission tokens.
+The desktop’s sharing dialog selects one monitor for all active Ambient sessions. Each region is relative to that monitor. To switch monitors, stop the last session or controller first. You can also use **Stop** while the desktop picker is open.
 
-Choose **Stop** in Gamer Room or **Stop live effect** on the last controller to end sharing or cancel an open dialog. Sharing also ends when you turn off **Manage device lighting** or the desktop reports a lock or suspend event. If the desktop stops sharing during playback, the last colors can remain visible while other effects continue. Choose **Start Ambient** again to request a new session.
+By default, the app stops sharing when the desktop reports idle and asks for a monitor again on the next start. **Stop Ambient when the desktop is idle** controls idle behavior for the next session. A reported lock, sleep or session loss ends capture even if idle stopping is off. Start Ambient again after unlocking or waking.
 
-This effect needs a local session with logind, a desktop portal with ScreenCast support and PipeWire 0.3.50 or later with CPU-readable video buffers. Restart UnSynapsed after installing PipeWire. These requirements apply only to Ambient on Wayland. On X11 the effect still samples the primary display.
+**Remember this display on Wayland** is optional. On a compatible portal (ScreenCast version 4 or later), the desktop may provide a single-use permission for the next explicit start. UnSynapsed replaces it when the portal issues a new one. If it expires, the picker can reappear. Uncheck the option to forget the choice locally. Use **Stop** to end current sharing. Your desktop’s own screen-sharing permissions are managed separately.
+
+Wayland capture needs a local session with logind, a desktop portal supporting ScreenCast and PipeWire 0.3.50 or later with CPU-readable video buffers. Restart UnSynapsed after installing PipeWire. When a compositor stops producing frames between updates, the app can request a final frame. If the compositor ignores that request, the colors may lag until the next desktop change. X11 uses its own local capture path.
 
 ### Windows and macOS sleep lighting
 
@@ -677,7 +727,7 @@ The switch appears only on supported Windows builds when the connection exposes 
 
 [Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings → UnSynapsed → Device lighting → Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
 
-On a supported Chroma ARGB controller, **Lighting → Ambient** can instead follow the average color of a visible area of the primary Windows display. This includes any windows covering the wallpaper. Ambient does not receive Wallpaper Engine’s LED effects or synchronize Corsair devices.
+On supported devices, [Ambient in Studio](#ambient-in-studio) can follow visible areas of the selected Windows display. This includes any windows covering the wallpaper. Ambient does not receive Wallpaper Engine’s LED effects or synchronize Corsair devices.
 
 ### Desktop preferences
 
@@ -717,7 +767,7 @@ Smart polling checks the foreground process or app name when enabled. It does no
 
 For the mouse diagram, UnSynapsed remembers previously read slot names in `<model-key>.labels.json` beside the library. Synapse can change slot IDs when rewriting events. If an old assignment still references a missing ID, the editor displays the historical label only when exactly one current onboard macro has that name. The drawer warns about stale references. Select the current onboard copy and verify playback before relying on the assignment. Historical labels never authorize a hardware write.
 
-New installations store profiles and drafts in `UnSynapsed/library.json` under the platform’s local configuration directory. Existing libraries in that folder keep their original filenames. Find the folder under **Settings → UnSynapsed → Local storage** and back it up before moving the installation.
+New installations store profiles and drafts in `UnSynapsed/library.json` under the platform’s local configuration directory. Existing libraries in that folder keep their original filenames. Find the folder under **Settings → UnSynapsed → Local storage** and back it up before moving the installation. On Wayland, keep the private `.ambient-portal` file out of shared backups and transfers. It can contain a permission for the next screen share. Profile and lighting exports already exclude it.
 
 ### Separate device libraries
 
@@ -944,7 +994,11 @@ The [native checks](../CONTRIBUTING.md#checks-and-test-builds) run formatting, C
 
 **The Naga V2 Pro uses experimental catalog controls.** Windows checks read DPI, polling, charge status, battery threshold, standard tracking distance and two live zones on a wired V2. A separate wired check changed, read back and restored one button on the unattached six-button plate without changing either saved slot. The physical press and the new layer checks through a receiver still need testing.
 
-Some V2 firmware reports Standard for both layers. When that happens, UnSynapsed checks the replies in both orders. If both actions match, another button in that same live or saved profile must demonstrate that the layers work independently before an edit. A fixed layer reply still blocks new onboard macro allocation.
+Some V2 firmware reports Standard for both layers. UnSynapsed checks the replies in both orders. If both actions match, another button with the same fixed mode in that profile must demonstrate that the layers work independently before an edit. A fixed layer reply still blocks new onboard macro allocation.
+
+If the first Standard reply after HyperShift repeats the HyperShift action, or only the reported length changes on a recognized action, UnSynapsed rechecks both layers in both orders. It never retries a write to resolve that mismatch.
+
+If you still see **Unstable layer replies**, exit from the tray and run `UnSynapsed --read-controls 00A7` over USB or `UnSynapsed --read-controls 00A8` with the original receiver. For the original Mouse Dock Pro, use `UnSynapsed --read-controls 00A8 --via 00A4`. The diagnostic checks selected inputs on the live mapping (slot 0), the built-in profile (slot 1) and the active saved profile. If the affected input and slot appear, the two `02/8C` lines show which replies changed without revealing your keys.
 
 The V3 and dock share a connection. A dash means the battery level is unknown. The dock Pairing tab checks existing pairing and opens the pairing utility. Cloud modules, system notifications and account services are unavailable.
 
@@ -952,7 +1006,7 @@ The Windows hardware pass used a Naga V3 Pro connected through a Mouse Dock V2 P
 
 A separate test with that mouse and dock changed, read back and restored polling, live DPI, brightness on four zones, sleep timeout, low-battery threshold, Smart Dimming, wheel settings and Smart-Reel. The wheel acknowledged Free-Spin while charging but stayed in Tactile. With the mouse awake off the pad, Free-Spin and restoration to Tactile both succeeded. An unassigned, delay-only test macro was uploaded, verified and deleted. This test did not play any macros or change button assignments, saved DPI stages, calibration or pairing.
 
-A simulated HID device exercises profile writes, multi-page macro creation, deletion, remapping and rollback. Live lighting tests count simulated transfers and model frame timing. They do not measure wireless battery drain. On Windows, the wired V3 and its stock receiver exposed their control reports on USB interface 3. Read-only checks verified DPI, polling, all 66 active assignments, all three stored mouse lighting zones and the cross-profile macro scan on both connections. Stock receiver writes and physical devices on macOS and Linux still need testing. Bluetooth support uses BlueZ on Linux and Core Bluetooth on macOS. Automatic firmware updates, firmware installation, full Chroma Studio scenes, Synapse cloud profiles and arbitrary command lines are outside this build.
+A simulated HID device exercises profile writes, multi-page macro creation, deletion, remapping and rollback. Live lighting tests count simulated transfers and model frame timing. They do not measure wireless battery drain. On Windows, the wired V3 and its stock receiver exposed their control reports on USB interface 3. Read-only checks verified DPI, polling, all 66 active assignments, all three stored mouse lighting zones and the cross-profile macro scan on both connections. Stock receiver writes and physical devices on macOS and Linux still need testing. Bluetooth support uses BlueZ on Linux and Core Bluetooth on macOS. Automatic firmware updates, firmware installation, exact reproduction of every Chroma Studio effect, Synapse cloud profiles and arbitrary command lines are outside this build.
 
 ## References
 
