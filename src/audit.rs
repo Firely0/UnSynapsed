@@ -172,6 +172,11 @@ fn connection(p: &Product) -> Value {
         "windows_filter_inputs": windows_filter,
         "report4_codes": codes,
         "onboard_tuning": tuning,
+        "snap_tap": if catalog::onboard::actuation::priority::Feature::Tap.available(p.pid) {
+            Some("firmware")
+        } else if crate::game_keys::software_snap_tap(p) {
+            Some("software")
+        } else { None },
         "keymap_selection": p.pid == catalog::onboard::joystick::PID,
         "naga_v2_wheel": crate::wheel::supports_haptics(p.pid),
         "dedicated_mouse": dedicated.map(|r| r.model.name),
@@ -303,6 +308,13 @@ pub fn report() -> Value {
         .filter(|p| p.variant == "Shared")
         .map(|p| format!("{:04X}", p.pid))
         .collect::<Vec<_>>();
+    // Legacy IDs are listed by --catalog, outside the dashboard model counts.
+    // Publish their software capability without changing their hardware scope.
+    let legacy_software_snap_tap = PRODUCTS
+        .values()
+        .filter(|p| p.variant == "Other" && crate::game_keys::software_snap_tap(p))
+        .map(|p| format!("{:04X}", p.pid))
+        .collect::<Vec<_>>();
     json!({
         "products": rows.len(),
         "platform": std::env::consts::OS,
@@ -312,6 +324,7 @@ pub fn report() -> Value {
         "models_with_commands_including_sessions": actions,
         "without_hardware": rows.len() - devices,
         "shared_ids": shared_ids,
+        "legacy_software_snap_tap": legacy_software_snap_tap,
         "scope": concat!(
             "Compiled support only. Check each connection for writable controls, separate commands ",
             "and sessions. Generic field matching excludes dedicated editors and dynamic zones. ",
@@ -323,6 +336,53 @@ pub fn report() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snap_tap_follows_the_connection_including_legacy_ids() {
+        let audit = report();
+        let legacy = audit["legacy_software_snap_tap"].as_array().unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        for model in audit["models"].as_array().unwrap() {
+            for route in model["connections"].as_array().unwrap() {
+                let pid = route["pid"].as_str().unwrap();
+                let backend = route.get("snap_tap").expect("Missing Snap Tap capability");
+                match backend {
+                    Value::Null => {}
+                    Value::String(value) => {
+                        assert!(matches!(value.as_str(), "firmware" | "software"));
+                        assert!(routes.insert(pid, value.as_str()).is_none());
+                    }
+                    _ => panic!("Invalid Snap Tap capability for {pid}"),
+                }
+            }
+        }
+        for pid in legacy {
+            let pid = pid.as_str().unwrap();
+            assert_eq!(
+                PRODUCTS[&u16::from_str_radix(pid, 16).unwrap()].variant,
+                "Other"
+            );
+            assert!(routes.insert(pid, "software").is_none());
+        }
+        for p in PRODUCTS.values() {
+            let expected = if catalog::onboard::actuation::priority::Feature::Tap.available(p.pid) {
+                Some("firmware")
+            } else if crate::game_keys::software_keyboard(p) && p.variant != "Shared" {
+                Some("software")
+            } else {
+                None
+            };
+            let pid = format!("{:04X}", p.pid);
+            assert_eq!(routes.get(pid.as_str()).copied(), expected, "{pid}");
+        }
+        // Same keyboard over USB, receiver and Bluetooth, then a fixed native
+        // table without onboard profiles, and a legacy keypad without a map.
+        assert_eq!(routes["02D7"], "firmware");
+        assert_eq!(routes["02D5"], "firmware");
+        assert_eq!(routes["02D6"], "software");
+        assert_eq!(routes["02E3"], "firmware");
+        assert_eq!(routes["0113"], "software");
+    }
+
     #[test]
     fn game_lighting_and_app_audio_follow_the_actual_connection() {
         for pid in [0x00e8, 0x00f1, 0x052c, 0x052d, 0x055a, 0x055c, 0x0f43] {

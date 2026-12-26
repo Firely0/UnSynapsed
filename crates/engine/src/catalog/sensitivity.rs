@@ -10,6 +10,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+pub mod gesture;
+
 pub fn selected_dpi(value: Value) -> Option<Value> {
     match value {
         Value::Stages { active, count, dpi }
@@ -64,7 +67,7 @@ impl Action {
             Self::Increase => "DPI up".into(),
             Self::Decrease => "DPI down".into(),
             Self::Clutch([x, y]) => format!("Sensitivity clutch · {x} × {y}"),
-            Self::OnTheFly => "On-the-fly Sensitivity (software)".into(),
+            Self::OnTheFly => "On-the-fly Sensitivity".into(),
         }
     }
     fn stage(self) -> bool {
@@ -175,34 +178,39 @@ impl Sensor {
             Ok(onboard::baseline(l)?.unwrap_or(1))
         }
     }
-    fn clutch_key(self, l: &mut Link, slot: u8) -> Result<Option<crate::model::Slot>> {
+    pub fn banked(self) -> bool {
+        self.dedicated || onboard::spec(self.pid).is_some_and(|s| s.slots > 1)
+    }
+    fn profile_key(self, l: &mut Link, slot: u8) -> Result<Option<crate::model::Slot>> {
+        if !self.dedicated && onboard::spec(self.pid).is_some() {
+            ensure!(l.pid == self.pid, "Device changed");
+            // This reader already checks the active slot on both sides of
+            // the header read and knows the default key on one-slot mice.
+            return onboard::polling_key(l, slot).map(Some);
+        }
         ensure!(
             self.slot(l)? == slot,
             "The active profile changed. Try again."
         );
-        let key = if self.dedicated {
-            Some(l.mouse_key(slot)?)
-        } else if onboard::spec(self.pid).is_some_and(|s| s.slots > 1) {
-            // Like polling, DPI uses the normal route, not device mode.
-            Some(onboard::polling_key(l, slot)?)
-        } else {
-            None
-        };
+        if !self.dedicated {
+            return Ok(None);
+        }
+        let key = l.mouse_key(slot)?;
         ensure!(
             self.slot(l)? == slot,
             "The active profile changed. Try again."
         );
-        Ok(key)
+        Ok(Some(key))
     }
 
-    fn check_clutch_key(
+    fn check_profile_key(
         self,
         l: &mut Link,
         slot: u8,
         key: Option<&crate::model::Slot>,
     ) -> Result<()> {
         ensure!(
-            self.clutch_key(l, slot)?.as_ref() == key,
+            self.profile_key(l, slot)?.as_ref() == key,
             "The active profile changed. Try again."
         );
         Ok(())
@@ -362,7 +370,7 @@ impl LiveDpi {
 pub enum Trigger {
     Key(u8),
     Manual([u16; 2], [u16; 2]),
-    Wheel(u8, std::sync::Weak<()>, i32, i32),
+    Wheel(u8, std::sync::Weak<std::sync::atomic::AtomicBool>, i32, i32),
     Focus(crate::foreground::Target, std::sync::Weak<()>),
 }
 impl Trigger {
@@ -370,9 +378,10 @@ impl Trigger {
         match self {
             Self::Manual(..) => Ok(true),
             Self::Key(key) => crate::controls::pressed(*key),
-            Self::Wheel(key, owner, _, _) => {
-                Ok(owner.upgrade().is_some() && crate::controls::pressed(*key)?)
-            }
+            Self::Wheel(key, owner, _, _) => Ok(owner
+                .upgrade()
+                .is_some_and(|alive| alive.load(std::sync::atomic::Ordering::Acquire))
+                && crate::controls::pressed(*key)?),
             Self::Focus(target, lease) => Ok(lease.upgrade().is_some() && target.focused()),
         }
     }
@@ -382,7 +391,8 @@ pub struct Request {
     pub action: Action,
     pub trigger: Trigger,
     pub expected: Option<u8>,
-    /// Known UI profile identity for a temporary DPI lease, if available.
+    /// Profile read by the editor when the gesture started. Single-slot
+    /// devices can lack an identity. Focus leases verify on acquisition.
     pub expected_key: Option<crate::model::Slot>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -437,7 +447,7 @@ impl Clutch {
     }
     pub fn release(mut self) -> Result<Change> {
         self.sensor
-            .check_clutch_key(&mut self.link, self.slot, self.key.as_ref())?;
+            .check_profile_key(&mut self.link, self.slot, self.key.as_ref())?;
         self.sensor
             .set(&mut self.link, self.slot, self.held, self.before)?;
         Ok(Change {
@@ -460,7 +470,7 @@ fn wheel_target(sensor: Sensor, current: [u16; 2], ticks: i32, step: i32) -> Res
         "Invalid DPI range"
     );
     ensure!(step > 0 && step <= f.max - f.min, "Invalid DPI increment");
-    let step = ((step + grid - 1) / grid) * grid;
+    ensure!(step % grid == 0, "Invalid DPI increment");
     let max = f.min + (f.max - f.min) / grid * grid;
     let mut target = current.map(|v| {
         let n = (i32::from(v) + ticks * step).clamp(f.min, max);
@@ -475,6 +485,28 @@ fn wheel_target(sensor: Sensor, current: [u16; 2], ticks: i32, step: i32) -> Res
 
 impl Request {
     pub fn apply(self, routes: &radio::Routes) -> Result<(Change, Option<Clutch>)> {
+        if self.action == Action::OnTheFly {
+            ensure!(self.sensor.accepts(self.action), "Unsupported DPI control");
+            ensure!(
+                matches!(&self.trigger, Trigger::Wheel(..) | Trigger::Manual(..))
+                    && self.expected.is_some()
+                    && self.trigger.pressed()?,
+                "The sensitivity gesture ended."
+            );
+        }
+        let link = if self.sensor.dedicated {
+            radio::dedicated(self.sensor.pid, routes)?
+        } else {
+            radio::controls(self.sensor.pid, routes)?
+        };
+        self.apply_on(link, Trigger::pressed)
+    }
+
+    fn apply_on(
+        self,
+        mut link: Link,
+        mut pressed: impl FnMut(&Trigger) -> Result<bool>,
+    ) -> Result<(Change, Option<Clutch>)> {
         let Self {
             sensor,
             action,
@@ -482,37 +514,27 @@ impl Request {
             expected,
             expected_key,
         } = self;
-        if action == Action::OnTheFly {
-            ensure!(sensor.accepts(action), "Unsupported DPI control");
-            ensure!(
-                matches!(&trigger, Trigger::Wheel(..) | Trigger::Manual(..))
-                    && expected.is_some()
-                    && trigger.pressed()?,
-                "The sensitivity gesture ended."
-            );
-        }
-        let mut link = if sensor.dedicated {
-            radio::dedicated(sensor.pid, routes)?
-        } else {
-            radio::controls(sensor.pid, routes)?
-        };
         let slot = sensor.slot(&mut link)?;
         ensure!(
             expected.is_none_or(|id| slot == id),
             "The active profile changed. Try again."
         );
-        let key = if matches!(action, Action::Clutch(_)) {
-            let key = sensor.clutch_key(&mut link, slot)?;
-            // Single-slot devices may have no readable profile identity.
-            // For banked devices a missing/failed key read above is terminal.
-            if let Some(actual) = key.as_ref() {
+        let key = if matches!(action, Action::Clutch(_) | Action::OnTheFly) {
+            // A different profile can occupy the same numbered slot, even
+            // with the same live DPI. Only a focus lease starts on the worker.
+            if sensor.banked() && !matches!(trigger, Trigger::Focus(..)) {
                 ensure!(
-                    expected_key
-                        .as_ref()
-                        .is_none_or(|reviewed| reviewed.matches(actual)),
-                    "The active profile changed. Try again."
+                    expected == Some(slot) && expected_key.is_some(),
+                    "Read controls on the same mouse first"
                 );
             }
+            let key = sensor.profile_key(&mut link, slot)?;
+            ensure!(
+                expected_key
+                    .as_ref()
+                    .is_none_or(|reviewed| key.as_ref() == Some(reviewed)),
+                "The active profile changed. Try again."
+            );
             key
         } else {
             None
@@ -520,19 +542,23 @@ impl Request {
         let before = sensor.read(&mut link)?;
         if action == Action::OnTheFly {
             ensure!(
-                expected.is_some() && trigger.pressed()?,
+                expected.is_some() && pressed(&trigger)?,
                 "The sensitivity gesture ended."
             );
             let target = match &trigger {
                 Trigger::Wheel(_, _, ticks, step) => wheel_target(sensor, before, *ticks, *step)?,
                 Trigger::Manual(old, target) => {
-                    ensure!(*old == before, "Live DPI changed. Refresh and try again.");
+                    ensure!(
+                        *old == before,
+                        "Profile or DPI changed outside the shortcut"
+                    );
                     ensure!(sensor.accepts(Action::Clutch(*target)), "Unsupported DPI");
                     *target
                 }
                 _ => bail!("Invalid live DPI request"),
             };
-            sensor.set_if(&mut link, slot, before, target, || trigger.pressed())?;
+            sensor.check_profile_key(&mut link, slot, key.as_ref())?;
+            sensor.set_if(&mut link, slot, before, target, || pressed(&trigger))?;
             return Ok((
                 Change {
                     pid: sensor.pid,
@@ -548,7 +574,7 @@ impl Request {
         );
         let target = sensor.target(&mut link, slot, before, action)?;
         let clutch = matches!(action, Action::Clutch(_)) && target != before;
-        if clutch && !trigger.pressed()? {
+        if clutch && !pressed(&trigger)? {
             return Ok((
                 Change {
                     pid: sensor.pid,
@@ -559,25 +585,33 @@ impl Request {
             ));
         }
         if clutch {
-            sensor.check_clutch_key(&mut link, slot, key.as_ref())?;
+            sensor.check_profile_key(&mut link, slot, key.as_ref())?;
         }
-        if clutch && !trigger.pressed()? {
-            return Ok((
-                Change {
-                    pid: sensor.pid,
-                    slot,
-                    dpi: before,
-                },
-                None,
-            ));
-        }
-        if let Err(e) = sensor.set(&mut link, slot, before, target) {
+        let mut clutch_write = None;
+        if let Err(e) = sensor.set_if(&mut link, slot, before, target, || {
+            // The profile and live DPI reads above can outlast the press.
+            if clutch {
+                clutch_write = Some(pressed(&trigger)?);
+            }
+            Ok(clutch_write != Some(false))
+        }) {
+            if clutch_write == Some(false) {
+                return Ok((
+                    Change {
+                        pid: sensor.pid,
+                        slot,
+                        dpi: before,
+                    },
+                    None,
+                ));
+            }
+            // If validation failed before the command, we own no change.
             // A lost acknowledgement can follow a successful change. Never
             // write a rollback until the original profile and live value
             // have been read back; an already unchanged DPI needs no write.
-            if clutch {
+            if clutch_write == Some(true) {
                 let restore = (|| -> Result<()> {
-                    sensor.check_clutch_key(&mut link, slot, key.as_ref())?;
+                    sensor.check_profile_key(&mut link, slot, key.as_ref())?;
                     let actual = sensor.read(&mut link)?;
                     if actual == before {
                         return Ok(());
@@ -623,6 +657,9 @@ mod tests {
     struct Mouse {
         value: [u16; 2],
         slot: u8,
+        identity: u8,
+        replace_after_read: Option<u8>,
+        external_dpi: Option<[u16; 2]>,
         writes: Vec<Vec<u8>>,
     }
     struct Mock(Rc<RefCell<Mouse>>, [u8; 90]);
@@ -634,9 +671,22 @@ mod tests {
             r[0] = 2;
             match (b[6], b[7]) {
                 (5, 0x84) => r[8] = m.slot,
+                (5, 0x88) => {
+                    assert_eq!(r[8], m.slot);
+                    if r[10] == 0 {
+                        r[13..29].fill(m.identity);
+                        r[29] = b'A';
+                    }
+                }
                 (4, 0x85) => {
                     r[9..11].copy_from_slice(&m.value[0].to_be_bytes());
                     r[11..13].copy_from_slice(&m.value[1].to_be_bytes());
+                    if let Some(identity) = m.replace_after_read.take() {
+                        m.identity = identity;
+                    }
+                    if let Some(value) = m.external_dpi.take() {
+                        m.value = value;
+                    }
                 }
                 (4, 5) => {
                     m.writes.push(b[8..15].to_vec());
@@ -736,8 +786,9 @@ mod tests {
 
     #[test]
     fn a_released_wheel_lease_cannot_execute_queued_dpi_work() -> Result<()> {
-        let lease = std::sync::Arc::new(());
+        let lease = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let trigger = Trigger::Wheel(104, std::sync::Arc::downgrade(&lease), 1, 100);
+        assert!(!trigger.pressed()?);
         drop(lease);
         assert!(!trigger.pressed()?);
         Ok(())
@@ -769,6 +820,147 @@ mod tests {
         assert_eq!(m.borrow().writes.len(), 1);
         assert_eq!(m.borrow().writes[0][0], 0);
         assert_eq!(m.borrow().value, next);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_dpi_checks_identity_even_when_slot_name_and_value_match() -> Result<()> {
+        let pid = 0xa8;
+        let m = Rc::new(RefCell::new(Mouse {
+            slot: 2,
+            value: [800; 2],
+            identity: 1,
+            ..Default::default()
+        }));
+        let key = crate::model::Slot {
+            id: 2,
+            label: "A".into(),
+            identity: Some([1; 16]),
+        };
+        let request = |reviewed| Request {
+            sensor: Sensor::new(pid).unwrap(),
+            action: Action::OnTheFly,
+            trigger: Trigger::Manual([800; 2], [1200; 2]),
+            expected: Some(2),
+            expected_key: reviewed,
+        };
+        let link = || Link {
+            pid,
+            io: Box::new(Mock(m.clone(), [0; 90])),
+        };
+        assert!(request(None).apply_on(link(), Trigger::pressed).is_err());
+        m.borrow_mut().replace_after_read = Some(2);
+        assert!(
+            request(Some(key.clone()))
+                .apply_on(link(), Trigger::pressed)
+                .is_err()
+        );
+        assert_eq!(m.borrow().identity, 2);
+        assert!(
+            request(Some(key.clone()))
+                .apply_on(link(), Trigger::pressed)
+                .is_err()
+        );
+        // A mismatched held shortcut fails before polling any OS key.
+        for (action, trigger) in [
+            (Action::Clutch([1200; 2]), Trigger::Key(104)),
+            (
+                Action::OnTheFly,
+                Trigger::Wheel(104, Default::default(), 1, 100),
+            ),
+        ] {
+            let mut r = request(Some(key.clone()));
+            r.action = action;
+            r.trigger = trigger;
+            assert_eq!(
+                r.apply_on(link(), |_| panic!("stale trigger"))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "The active profile changed. Try again."
+            );
+        }
+        assert!(m.borrow().writes.is_empty());
+        m.borrow_mut().identity = 1;
+        let (change, held) = request(Some(key)).apply_on(link(), Trigger::pressed)?;
+        assert_eq!(change.dpi, [1200; 2]);
+        assert!(held.is_none());
+        assert_eq!(m.borrow().writes, [[0, 4, 176, 4, 176, 0, 0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_clutch_accepts_the_observed_default_on_a_single_slot_mouse() -> Result<()> {
+        let pid = 0x0065;
+        let sensor = Sensor::new(pid).unwrap();
+        assert!(!sensor.banked());
+        let m = Rc::new(RefCell::new(Mouse {
+            slot: 1,
+            value: [800; 2],
+            ..Default::default()
+        }));
+        let request = Request {
+            sensor,
+            action: Action::Clutch([1200; 2]),
+            trigger: Trigger::Focus(
+                crate::foreground::Target {
+                    app: "test".into(),
+                    window: 0,
+                },
+                Default::default(),
+            ),
+            expected: Some(1),
+            expected_key: Some(crate::model::Slot::named(1, "Default")),
+        };
+        let link = Link {
+            pid,
+            io: Box::new(Mock(m.clone(), [0; 90])),
+        };
+        let (_, held) = request.apply_on(link, |_| Ok(true))?;
+        assert_eq!(m.borrow().value, [1200; 2]);
+        assert_eq!(held.unwrap().release()?.dpi, [800; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn clutch_never_restores_a_value_it_did_not_write() -> Result<()> {
+        let pid = 0xa8;
+        let m = Rc::new(RefCell::new(Mouse {
+            slot: 1,
+            value: [800; 2],
+            ..Default::default()
+        }));
+        let request = || Request {
+            sensor: Sensor::new(pid).unwrap(),
+            action: Action::Clutch([1200; 2]),
+            trigger: Trigger::Key(104),
+            expected: Some(1),
+            expected_key: Some(crate::model::Slot::named(1, "Default")),
+        };
+        let link = || Link {
+            pid,
+            io: Box::new(Mock(m.clone(), [0; 90])),
+        };
+        // Releasing while the final profile and DPI checks are in progress
+        // must not cause a transient write or create a restore obligation.
+        let mut held = true;
+        let (change, lease) = request().apply_on(link(), |_| Ok(std::mem::take(&mut held)))?;
+        assert_eq!(change.dpi, [800; 2]);
+        assert!(lease.is_none() && m.borrow().writes.is_empty());
+        // Another app can choose exactly the requested clutch value while
+        // we're checking. A preflight failure must leave that value alone.
+        m.borrow_mut().external_dpi = Some([1200; 2]);
+        assert!(request().apply_on(link(), |_| Ok(true)).is_err());
+        assert!(m.borrow().writes.is_empty());
+        assert_eq!(m.borrow().value, [1200; 2]);
+        m.borrow_mut().value = [800; 2];
+        let (_, lease) = request().apply_on(link(), |_| Ok(true))?;
+        let released = lease.unwrap().release()?;
+        assert_eq!(released.dpi, [800; 2]);
+        assert_eq!(
+            m.borrow().writes,
+            [[0, 4, 176, 4, 176, 0, 0], [0, 3, 32, 3, 32, 0, 0]]
+        );
         Ok(())
     }
 

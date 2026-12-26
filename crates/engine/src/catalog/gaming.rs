@@ -203,7 +203,7 @@ impl HybridLed {
             hybrid::test_connection(scope.unit.pid)
                 && !scope.unit.bluetooth
                 && !scope.profile.is_empty(),
-            "Unvalidated Hybrid LED interface"
+            "Unvalidated Advanced Shortcut Control LED interface"
         );
         let product = super::PRODUCTS
             .get(&scope.unit.pid)
@@ -230,11 +230,14 @@ impl HybridLed {
     }
 
     pub fn check(&self, scope: &hybrid::session::Scope) -> Result<()> {
-        ensure!(scope == &self.scope, "Hybrid LED scope changed");
+        ensure!(
+            scope == &self.scope,
+            "Advanced Shortcut Control LED scope changed"
+        );
         let found = super::units::Scope::Device(scope.unit).run(super::units::discover)?;
         ensure!(
             found.usb.contains(&scope.unit.pid),
-            "Hybrid USB arrival disconnected"
+            "Advanced Shortcut Control USB arrival disconnected"
         );
         Ok(())
     }
@@ -243,7 +246,7 @@ impl HybridLed {
         self.check(&self.scope)?;
         onboard::guard(&mut self.link, self.slot)?;
         let Value::Toggle(on) = self.control.read(&mut self.link)? else {
-            bail!("Unexpected Hybrid LED state");
+            bail!("Unexpected Advanced Shortcut Control LED state");
         };
         onboard::guard(&mut self.link, self.slot)?;
         self.check(&self.scope)?;
@@ -258,7 +261,10 @@ impl HybridLed {
             self.control
                 .change(&mut self.link, Value::Toggle(old), Value::Toggle(target))?;
         }
-        ensure!(self.read()? == target, "Hybrid LED readback mismatch");
+        ensure!(
+            self.read()? == target,
+            "Advanced Shortcut Control LED readback mismatch"
+        );
         Ok(())
     }
 }

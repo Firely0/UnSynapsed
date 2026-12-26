@@ -81,7 +81,7 @@ impl App {
             .filter(|(n, _)| n == &set.selected)
             .map(|(_, e)| e.as_str())
     }
-    pub(super) fn restore_playback(&mut self, errors: &mut Vec<String>) {
+    pub(super) fn restore_playback(&mut self, _ctx: &Context, errors: &mut Vec<String>) {
         if self.closing
             || self.stopped
             || self.load_error.is_some()
@@ -113,6 +113,13 @@ impl App {
                 (self.playback_error(p).is_none() && a.requested(set)).then_some(pid)
             })
             .collect::<Vec<_>>();
+        // A locked or elevated desktop cannot accept playback. Poll only
+        // while there is an approved, connected session waiting to resume.
+        #[cfg(windows)]
+        if !candidates.is_empty() && !crate::foreground::interactive() {
+            _ctx.request_repaint_after(Duration::from_secs(1));
+            return;
+        }
         for pid in candidates {
             let p = &PRODUCTS[&pid];
             let eight =

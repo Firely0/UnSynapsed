@@ -35,6 +35,17 @@ pub fn linkable(p: &Product, pointer: bool) -> bool {
         matches!(p.family, "Keyboard" | "Laptop" | "Keypad")
     }) && p.layout().buttons.iter().any(|b| usage(p, b).is_some())
 }
+/// A game can use a reviewed pair without a map of programmable keys.
+/// Do not make a blank profile, mouse or native pair table into a host filter.
+pub fn linkable_profile(p: &Product, pointer: bool, set: &Profiles, name: &str) -> bool {
+    linkable(p, pointer)
+        || (!pointer
+            && software_keyboard(p)
+            && set
+                .preferences
+                .get(name)
+                .is_some_and(|prefs| active_pairs(p, prefs).is_some()))
+}
 pub fn momentary(p: &Product, b: &Input) -> bool {
     mouse(p) && pointer::Button::from_input(b).is_some_and(|k| pointer::Button::pulse(k as u8))
 }

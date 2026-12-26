@@ -861,6 +861,17 @@ impl super::Session {
             .ok()
             .map(|(key, _)| key)
     }
+    /// Live mouse controls use selector zero and do not switch device mode.
+    /// Keep the active slot and its identity verified without requiring an
+    /// unrelated mode GET (which some receiver routes do not implement).
+    pub fn observed_control_key(&mut self) -> Option<crate::model::Slot> {
+        let (pid, slot) = self.observed()?;
+        if PRODUCTS.get(&pid).is_some_and(|p| p.family == "Mouse") {
+            polling_key(&mut self.0.as_mut()?.0, slot).ok()
+        } else {
+            self.observed_key()
+        }
+    }
     pub fn physical_switch(&mut self) -> Option<(u16, u8)> {
         let (pid, slot) = self.observed()?;
         let (link, allowed) = self.0.as_mut()?;

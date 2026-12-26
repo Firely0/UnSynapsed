@@ -197,7 +197,7 @@ impl Guard {
     pub(super) fn update_hybrid_keys(&mut self, next: Keys) -> Result<()> {
         self.check()?;
         let Some(live) = self.hybrid_keys.as_ref() else {
-            bail!("Hybrid shortcut update not authorized");
+            bail!("Advanced Shortcut Control shortcut update not authorized");
         };
         live.store(hybrid_flags(next), Ordering::Release);
         Ok(())

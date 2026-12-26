@@ -121,7 +121,7 @@ pub fn accepts(pid: u16, identify: impl FnOnce() -> Option<Unit>) -> bool {
 
 /// Pin even an unsplit device to its current USB arrival while opening a
 /// second transport. Recheck in the original scope after claiming it.
-pub(super) fn unique_usb(pid: u16) -> Result<Unit> {
+pub(crate) fn unique_usb(pid: u16) -> Result<Unit> {
     use anyhow::{Context, ensure};
     let mut devices = physical()?
         .into_iter()

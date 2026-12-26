@@ -46,11 +46,14 @@ impl<L: Lease, B: Backend> Coordinator<L, B> {
         authorized: bool,
         update: impl FnOnce(&mut B) -> Result<()>,
     ) -> Result<bool> {
-        ensure!(!self.closed, "Hybrid coordinator closed");
+        ensure!(!self.closed, "Advanced Shortcut Control coordinator closed");
         // Scope transitions close the backend before restoring the lease.
         // Lease implementations must also release input on validation failure.
         let result = (|| {
-            ensure!(authorized && scope == &self.scope, "Hybrid scope changed");
+            ensure!(
+                authorized && scope == &self.scope,
+                "Advanced Shortcut Control scope changed"
+            );
             self.session.check(scope, authorized)?;
             if !self.backend.led()? {
                 self.finish()?;
@@ -64,7 +67,9 @@ impl<L: Lease, B: Backend> Coordinator<L, B> {
             Ok(active) => Ok(active),
             Err(error) => match self.finish() {
                 Ok(()) => Err(error),
-                Err(cleanup) => Err(anyhow::anyhow!("{error:#}; Hybrid cleanup: {cleanup:#}")),
+                Err(cleanup) => Err(anyhow::anyhow!(
+                    "{error:#}; Advanced Shortcut Control cleanup: {cleanup:#}"
+                )),
             },
         }
     }
@@ -80,7 +85,9 @@ impl<L: Lease, B: Backend> Coordinator<L, B> {
         match (input, restore) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
-            (Err(a), Err(b)) => Err(anyhow::anyhow!("Hybrid input: {a:#}; restore: {b:#}")),
+            (Err(a), Err(b)) => Err(anyhow::anyhow!(
+                "Advanced Shortcut Control input: {a:#}; restore: {b:#}"
+            )),
         }
     }
 }

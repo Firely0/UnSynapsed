@@ -2,7 +2,7 @@
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
@@ -20,7 +20,6 @@ pub(crate) struct Server {
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    active_streams: Arc<Mutex<[Option<TcpStream>; MAX_CLIENTS]>>,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -101,10 +100,6 @@ impl Server {
         )));
         let stop = Arc::new(AtomicBool::new(false));
         let (data, quit) = (snapshot.clone(), stop.clone());
-        let active_streams = Arc::new(Mutex::new(std::array::from_fn::<_, MAX_CLIENTS, _>(|_| {
-            None::<TcpStream>
-        })));
-        let active = active_streams.clone();
         let mut session_bytes = [0u8; 16];
         SystemRandom::new()
             .fill(&mut session_bytes)
@@ -120,14 +115,11 @@ impl Server {
                 let mut clients: [Option<JoinHandle<()>>; MAX_CLIENTS] =
                     std::array::from_fn(|_| None);
                 while !quit.load(Ordering::Acquire) {
-                    for (index, client) in clients.iter_mut().enumerate() {
-                        if client.as_ref().is_some_and(|handle| handle.is_finished()) {
-                            if let Some(handle) = client.take() {
-                                let _ = handle.join();
-                            }
-                            if let Ok(mut streams) = active.lock() {
-                                streams[index] = None;
-                            }
+                    for client in &mut clients {
+                        if client.as_ref().is_some_and(|handle| handle.is_finished())
+                            && let Some(handle) = client.take()
+                        {
+                            let _ = handle.join();
                         }
                     }
                     let Some(index) = clients.iter().position(Option::is_none) else {
@@ -136,26 +128,19 @@ impl Server {
                     };
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            // Accepted sockets can inherit nonblocking mode on Windows.
-                            // Client workers use blocking reads with bounded timeouts.
-                            if stream.set_nonblocking(false).is_err() {
+                            if quit.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if stream.set_nonblocking(true).is_err() {
                                 continue;
                             }
-                            {
-                                let Ok(mut streams) = active.lock() else {
-                                    break;
-                                };
-                                if quit.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let Ok(handle) = stream.try_clone() else {
-                                    continue;
-                                };
-                                streams[index] = Some(handle);
-                            }
-                            let (data, token, session_id) =
-                                (data.clone(), token.clone(), session_id.clone());
-                            match thread::Builder::new()
+                            let (data, token, session_id, stop) = (
+                                data.clone(),
+                                token.clone(),
+                                session_id.clone(),
+                                quit.clone(),
+                            );
+                            clients[index] = thread::Builder::new()
                                 .name("local-api-client".into())
                                 .spawn(move || {
                                     let _ = serve(
@@ -165,25 +150,24 @@ impl Server {
                                         &session_id,
                                         read_timeout,
                                         request_timeout,
+                                        &stop,
                                     );
                                     let _ = stream.shutdown(Shutdown::Both);
-                                }) {
-                                Ok(handle) => clients[index] = Some(handle),
-                                Err(_) => {
-                                    if let Ok(mut streams) = active.lock() {
-                                        streams[index] = None;
-                                    }
-                                }
-                            }
+                                })
+                                .ok();
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::park_timeout(Duration::from_millis(10))
+                            // Back off when there are no waiting clients.
+                            thread::park_timeout(Duration::from_millis(50))
                         }
                         Err(_) => break,
                     }
                 }
-                shutdown_clients(&active);
+                quit.store(true, Ordering::Release);
+                for handle in clients.iter().flatten() {
+                    handle.thread().unpark();
+                }
                 for handle in clients.into_iter().flatten() {
                     let _ = handle.join();
                 }
@@ -192,7 +176,6 @@ impl Server {
             snapshot,
             stop,
             thread: Some(thread),
-            active_streams,
         })
     }
 
@@ -223,18 +206,9 @@ fn attach_snapshot_metadata(body: &mut Value, revision: u64, session_id: &str) {
     body["session_id"] = json!(session_id);
 }
 
-fn shutdown_clients(active: &Mutex<[Option<TcpStream>; MAX_CLIENTS]>) {
-    if let Ok(streams) = active.lock() {
-        for stream in streams.iter().flatten() {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-}
-
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        shutdown_clients(&self.active_streams);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -363,6 +337,55 @@ fn device_response(path: &str, devices: &Value, age: Duration) -> (u16, Value) {
     )
 }
 
+// Require one local authority even for clients with a valid token.
+fn local_authority(request: &str, port: u16) -> bool {
+    let mut hosts = request
+        .split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.trim_matches([' ', '\t']));
+    let Some(host) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let host = match host.split_once(':') {
+        Some((name, number)) if number == port.to_string() => name,
+        None if port == 80 => host,
+        _ => return false,
+    };
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+// On Windows, shutting down a socket clone can leave an in-flight read
+// waiting for its full timeout. Park only when the local socket would block
+// so the listener can wake every client immediately on stop or token change.
+fn client_io<T>(
+    stop: &AtomicBool,
+    deadline: Instant,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match operation() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::park_timeout(left.min(Duration::from_millis(10)));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn serve(
     stream: &mut TcpStream,
     token: &str,
@@ -370,22 +393,17 @@ fn serve(
     session_id: &str,
     read_timeout: Duration,
     request_timeout: Duration,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(read_timeout))?;
-    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let deadline = Instant::now() + request_timeout;
     let mut request = Vec::new();
     let mut buf = [0u8; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        if Instant::now() >= deadline || request.len() >= 8192 {
+        if request.len() >= 8192 {
             return Ok(());
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        stream.set_read_timeout(Some(remaining.min(read_timeout)))?;
-        let n = stream.read(&mut buf)?;
+        let read_by = deadline.min(Instant::now() + read_timeout);
+        let n = client_io(stop, read_by, || stream.read(&mut buf))?;
         if n == 0 || Instant::now() >= deadline {
             return Ok(());
         }
@@ -403,7 +421,11 @@ fn serve(
         .lock()
         .map_err(|_| std::io::Error::other("snapshot unavailable"))?
         .clone();
-    let (code, mut body) = response(request, token, &devices, stamp.elapsed());
+    let (code, mut body) = if local_authority(request, stream.local_addr()?.port()) {
+        response(request, token, &devices, stamp.elapsed())
+    } else {
+        (400, json!({"error":"bad_request"}))
+    };
     if code == 200 && body.get("snapshot_age_ms").is_some() {
         attach_snapshot_metadata(&mut body, revision, session_id);
         body["snapshot_change_age_ms"] = if devices.is_array() {
@@ -427,18 +449,47 @@ fn serve(
         405 => "Allow: GET\r\n",
         _ => "",
     };
-    write!(
-        stream,
+    let reply = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}",
         body.len()
-    )
+    );
+    let write_by = Instant::now() + Duration::from_millis(250);
+    let mut pending = reply.as_bytes();
+    while !pending.is_empty() {
+        let n = client_io(stop, write_by, || stream.write(pending))?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        pending = &pending[n..];
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn slow_client_does_not_block_another_client() {
+    fn require_one_loopback_authority_on_the_bound_port() {
+        let request = |headers: &str| format!("GET /api/v1/devices HTTP/1.1\r\n{headers}\r\n\r\n");
+        for headers in ["Host: 127.0.0.1:8765", "hOsT: LocalHost:8765\t"] {
+            assert!(local_authority(&request(headers), 8765));
+        }
+        for headers in [
+            "",
+            "Host: localhost",
+            "Host: 127.0.0.1:8766",
+            "Host: different.invalid:8765",
+            "Host: 127.0.0.1:8765\r\nHost: 127.0.0.1:8765",
+            "Host: localhost:8765:8765",
+            "Host: localhost@invalid:8765",
+        ] {
+            assert!(!local_authority(&request(headers), 8765));
+        }
+        assert!(local_authority(&request("Host: 127.0.0.1"), 80));
+    }
+
+    #[test]
+    fn partial_clients_allow_other_requests_and_do_not_delay_shutdown() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let token = "a".repeat(32);
@@ -449,48 +500,75 @@ mod tests {
             Duration::from_secs(10),
         )
         .unwrap();
-        let mut slow = TcpStream::connect(address).unwrap();
-        slow.write_all(b"GET /api/v1/status HTTP/1.1\r\n").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while !server
-            .active_streams
-            .lock()
-            .unwrap()
-            .iter()
-            .any(Option::is_some)
-        {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
-        }
-        let mut fast = TcpStream::connect(address).unwrap();
-        fast.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        // Both connections must be admitted before either request is complete.
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while server
-            .active_streams
-            .lock()
-            .unwrap()
-            .iter()
-            .flatten()
-            .count()
-            < 2
-        {
-            assert!(
-                Instant::now() < deadline,
-                "connections were not admitted concurrently"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-        write!(
-            fast,
-            "GET /api/v1/status HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
-        )
-        .unwrap();
-        let mut reply = String::new();
-        fast.read_to_string(&mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 200 OK"));
-        // A partial request must not prevent shutdown, either.
+        let begin = || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            stream
+                .write_all(b"GET /api/v1/status HTTP/1.1\r\n")
+                .unwrap();
+            stream
+        };
+        let finish = |mut stream: TcpStream| {
+            write!(
+                stream,
+                "Host: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK"));
+        };
+
+        // Requests arrive in order. Complete the third before the second,
+        // keeping the first incomplete through shutdown.
+        let mut waiting = begin();
+        let fragmented = begin();
+        finish(begin());
+        finish(fragmented);
+        let start = Instant::now();
         drop(server);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "waited for the client timeout"
+        );
+        match waiting.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("client still open after shutdown: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interrupted_or_blocked_io_keeps_its_deadline_and_respects_cancellation() {
+        let stop = AtomicBool::new(false);
+        let mut calls = 0;
+        let limit = Instant::now() + Duration::from_secs(3);
+        let read = client_io(&stop, limit, || {
+            calls += 1;
+            match calls {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => Ok(7),
+            }
+        });
+        assert_eq!(read.unwrap(), 7);
+        let expired = client_io::<()>(&stop, Instant::now(), || panic!("late I/O"));
+        assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let cancelled = client_io::<()>(&stop, limit, || {
+            assert!(!stop.swap(true, Ordering::Release), "retried after stop");
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(
+            cancelled.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
     }
 
     #[test]

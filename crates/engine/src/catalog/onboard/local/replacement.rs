@@ -1,5 +1,5 @@
-//! The device mode and the optional wheel filter belong to the same test.
-//! The wheel filter is acquired first and released last, even on error.
+//! The device mode and the input filter belong to the same test.
+//! The filter is acquired first and released last, even on error.
 use super::{Control, Listener, Result, Rule, Sample, Signal, Trigger, ensure, keypad};
 use crate::input_mode::{Guard, Host, Mode};
 use std::sync::atomic::Ordering;
@@ -15,7 +15,7 @@ mod policy;
 #[path = "../../../../../../drivers/windows/protocol.rs"]
 mod protocol;
 #[cfg(windows)]
-pub(super) use windows::check_desktop;
+pub(crate) use windows::check_desktop;
 #[cfg(windows)]
 pub use windows::windows_support;
 
@@ -254,15 +254,24 @@ impl Capture {
         })
     }
 
-    pub(super) fn finish(mut self) -> Result<()> {
-        #[cfg(windows)]
-        if let Some(pad) = self.pad.take() {
-            return pad.finish();
+    /// The caller already owns the capture, so even a failed mode change
+    /// will go through explicit, checked filter cleanup.
+    #[cfg(windows)]
+    pub(super) fn route_keypad(&mut self, host: &Host) -> Result<()> {
+        if let Some(pad) = &self.pad {
+            pad.route_keys(host, &mut self.mode)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
         let mode = self.mode.as_mut().map(Guard::finish).transpose();
         #[cfg(windows)]
-        if let Some(wheel) = self.wheel.take()
-            && let Err(e) = wheel.finish()
+        if let Err(e) = self
+            .pad
+            .take()
+            .map_or(Ok(()), Pad::finish)
+            .and(self.wheel.take().map_or(Ok(()), Wheel::finish))
         {
             return match mode {
                 Err(other) => Err(e.context(format!("Device mode restoration failed. {other:#}"))),

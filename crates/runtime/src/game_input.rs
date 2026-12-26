@@ -1,12 +1,14 @@
 //! Foreground game key rules. A saved pair table never starts playback.
 //! Only the selected switches matter. No typed text is collected, logged,
 //! replayed later or sent to the application.
+#[cfg(any(windows, test))]
+use crate::product::{Preference, preference_key};
 use crate::{
     catalog::Product,
     foreground::Target,
-    game_keys::{PANEL, Pairs, depth, field, pad, pair_key, response, section},
+    game_keys::{Pairs, depth, pad, pair_key, response},
     input_mode,
-    product::{Preference, Profiles, preference_key},
+    product::Profiles,
 };
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,11 +41,23 @@ pub struct Config {
     pub pairs: Vec<[u8; 2]>,
     /// Connection whose Gaming Mode gates only the reviewed Snap Tap pairs.
     pub gaming_only: Option<u16>,
+    /// Activation belongs to the reviewed keyboard profile, which can differ
+    /// from the profile currently visible in the device editor.
+    pub local_gaming: Option<crate::catalog::Value>,
+    // A shortcut mask can require fullscreen even if the user chose
+    // always-on pairs, or the hardware Gaming Mode lamp is off.
+    fullscreen_shortcuts: bool,
     pub travel: Option<stream::Plan>,
     assignments: assignments::Table,
     #[cfg(windows)]
     block: windows::Block,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Activation {
+    pairs: bool,
+    shortcuts: bool,
+}
+
 impl Config {
     /// Only the digest is stored. The routing and compiled programs include
     /// both layers, playback modes and the expanded steps of nested macros.
@@ -78,7 +92,12 @@ impl Config {
             None => serde_json::to_vec(&reviewed)?,
         };
         let bytes = if let Some(pid) = self.gaming_only {
-            serde_json::to_vec(&("linked-snap-tap-gaming-v1", pid, bytes))?
+            serde_json::to_vec(&("linked-snap-tap-gaming-v1", pid, self.local_gaming, bytes))?
+        } else {
+            bytes
+        };
+        let bytes = if self.fullscreen_shortcuts {
+            serde_json::to_vec(&("linked-shortcuts-fullscreen-v1", bytes))?
         } else {
             bytes
         };
@@ -92,17 +111,13 @@ impl Config {
         let Some(prefs) = set.preferences.get(&set.selected) else {
             return Ok(result);
         };
-        if let Some(tab) = section(p) {
-            let rule = Pairs::from_fields(
-                prefs.get(&field(tab)),
-                prefs.get(&preference_key(tab, PANEL, "Enabled")),
-            );
-            if rule.enabled {
-                let pairs = Pairs::from_rule(&rule);
-                pairs.validate()?;
-                result.pairs = pairs.0;
-                if !result.pairs.is_empty() && crate::game_keys::gaming_only(prefs) {
-                    result.gaming_only = Some(p.pid);
+        if let Some(pairs) = crate::game_keys::active_pairs(p, prefs) {
+            pairs.validate()?;
+            result.pairs = pairs.0;
+            if crate::game_keys::gaming_only(prefs) {
+                result.gaming_only = Some(p.pid);
+                if crate::catalog::gaming::control(p).is_none() {
+                    result.local_gaming = crate::catalog::gaming::local(prefs);
                 }
             }
         }
@@ -119,15 +134,23 @@ impl Config {
                         .get("Gaming mode")
                         .or_else(|| values.get("Gaming Mode"))
                 });
-            result.block = if crate::catalog::gaming::software(p) {
-                // The shared shortcut session owns fallback suppression,
-                // including fullscreen activation and explicit authorization.
+            // A pair's conditional activation cannot grant permission to
+            // block an older shortcut disabled in the linked profile.
+            result.block = if crate::catalog::gaming::software(p)
+                || crate::catalog::gaming::hybrid::test_connection(p.pid)
+            {
+                // The shared fallback or native/advanced shortcut path
+                // owns suppression. A linked profile must not re-block
+                // Alt+Tab or Alt+F4 on a registered advanced route.
                 windows::Block::default()
-            } else if result.gaming_only.is_some() {
-                windows::Block::configured(prefs)
             } else {
                 windows::Block::saved(prefs, enabled)
             };
+            result.fullscreen_shortcuts = result.block != windows::Block::default()
+                && enabled
+                    .copied()
+                    .or_else(|| crate::catalog::gaming::local(prefs))
+                    == Some(crate::catalog::Value::FullscreenOnly);
         }
         let mut travel = stream::Plan::configure(p, prefs, &result.pairs)?;
         if let Some(plan) = &mut travel {
@@ -136,19 +159,25 @@ impl Config {
         result.travel = travel;
         Ok(result)
     }
-    fn pairs_allowed(&self, gaming_active: bool) -> bool {
-        self.gaming_only.is_none() || gaming_active
+    fn activation(&self, gaming: bool, fullscreen: bool) -> Activation {
+        Activation {
+            pairs: self.gaming_only.is_none() || gaming,
+            shortcuts: !self.fullscreen_shortcuts || fullscreen,
+        }
     }
-    fn without_pairs(&self) -> Self {
+    fn effective(&self, active: Activation) -> std::borrow::Cow<'_, Self> {
+        if active.pairs && active.shortcuts {
+            return std::borrow::Cow::Borrowed(self);
+        }
         let mut config = self.clone();
-        config.pairs.clear();
-        // For Gaming Mode-gated input sessions, review the mask once and
-        // apply it only while the verified Gaming Mode condition is true.
+        if !active.pairs {
+            config.pairs.clear();
+        }
         #[cfg(windows)]
-        if config.gaming_only.is_some() {
+        if !active.shortcuts {
             config.block = windows::Block::default();
         }
-        config
+        std::borrow::Cow::Owned(config)
     }
     fn sources(&self) -> impl Iterator<Item = &u8> {
         self.pairs
@@ -273,6 +302,21 @@ impl State {
     }
 }
 
+/// A running input filter failed to shut down cleanly. Callers must not
+/// automatically install a replacement until the failure is acknowledged.
+#[derive(Debug)]
+pub struct ReleaseError(pub anyhow::Error);
+impl std::fmt::Display for ReleaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for ReleaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 pub struct Session {
     pub pid: u16,
     pub profile: String,
@@ -281,7 +325,7 @@ pub struct Session {
     pub config: Config,
     stream: Option<stream::Stream>,
     typing: bool,
-    pairs_allowed: bool,
+    activation: Activation,
     active: Option<(Target, Option<platform::Guard>)>,
     legacy_host: Option<input_mode::Host>,
     legacy: Option<input_mode::legacy::Guard>,
@@ -306,6 +350,12 @@ impl Session {
             "Enable a gaming shortcut or a key pair first"
         );
         Pairs(config.pairs.clone()).validate()?;
+        // A software pair requires foreground identity. Check eligibility
+        // before arming the link or entering a switch travel test.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !config.pairs.is_empty() {
+            platform::preflight_pairs()?;
+        }
         let stream = config
             .travel
             .as_ref()
@@ -316,7 +366,7 @@ impl Session {
         Ok(Self {
             stream,
             typing: false,
-            pairs_allowed: config.pairs_allowed(false),
+            activation: config.activation(false, false),
             pid,
             profile,
             game,
@@ -333,7 +383,7 @@ impl Session {
         self.active.is_some() && !self.typing
     }
     pub fn waiting_gaming(&self) -> bool {
-        self.config.gaming_only.is_some() && !self.pairs_allowed
+        !self.activation.pairs
     }
     pub fn typing_mode(&self) -> bool {
         self.typing
@@ -341,17 +391,18 @@ impl Session {
     pub fn typing_requested(&self) -> bool {
         self.stream.as_ref().is_some_and(|s| s.toggle_pending())
     }
-    pub fn set_typing(&mut self, on: bool) {
+    pub fn set_typing(&mut self, on: bool) -> Result<()> {
         if !typing::supported(self.pid) {
-            return;
+            return Ok(());
         }
         if self.typing != on || self.typing_requested() {
             if let Some(stream) = &self.stream {
                 stream.type_instead(on);
             }
-            self.release_focus();
+            self.release_focus()?;
             self.typing = on;
         }
+        Ok(())
     }
     pub fn testing(&self) -> Option<Vec<(String, bool, u16)>> {
         self.stream.as_ref().and_then(stream::Stream::testing)
@@ -364,39 +415,74 @@ impl Session {
     /// Drop old guards and live leases before installing any new mapping,
     /// including when tabbing backwards. The UI's active indicator also
     /// depends on typing mode and cannot tell us which leases are held.
-    pub fn select_link(sessions: &mut [Self], focus: Option<&std::path::Path>) -> Option<usize> {
+    pub fn select_link(
+        sessions: &mut [Self],
+        focus: Option<&std::path::Path>,
+    ) -> Result<Option<usize>> {
         let selected = focus.and_then(|path| {
             sessions
                 .iter()
                 .position(|s| crate::programs::same_path(path, &s.path))
         });
+        // Attempt every release even if the first worker failed. A new game
+        // must not gain a filter or a live lease on a failed handover.
+        let mut released = Ok(());
         for (i, session) in sessions.iter_mut().enumerate() {
             if selected != Some(i) {
-                session.release_focus();
+                released = released.and(session.release_focus());
             }
         }
-        selected
+        if released.is_err()
+            && let Some(i) = selected
+        {
+            released = released.and(sessions[i].release_focus());
+        }
+        released.map(|()| selected)
     }
     fn release_live_leases(&mut self) {
         self.dpi_lease = None;
         self.button_lease = None;
+        self.legacy = None;
     }
     fn reconcile_live_focus(&mut self, previous: Option<&Target>, next: Option<&Target>) {
         // Only an unchanged, concrete foreground target may retain live
-        // mouse settings when the keyboard filter is rebuilt.
+        // mouse settings and the legacy M1–M5 mode when the filter is rebuilt.
         if next.is_none() || previous != next {
             self.release_live_leases();
         }
     }
-    pub fn release_focus(&mut self) {
+    pub fn release_focus(&mut self) -> Result<()> {
+        let filter = self.finish_filter();
         self.release_live_leases();
-        self.active = None;
-        self.legacy = None;
+        filter.map(|_| ())
+    }
+    fn finish_filter(&mut self) -> Result<Option<Target>> {
+        let Some((target, guard)) = self.active.take() else {
+            return Ok(None);
+        };
+        if let Some(mut guard) = guard {
+            guard.finish().map_err(ReleaseError)?;
+        }
+        Ok(Some(target))
     }
     pub fn stop(&mut self) -> Result<()> {
-        self.release_focus();
+        let filter = self.release_focus();
         if let Some(mut stream) = self.stream.take() {
-            stream.stop()?;
+            return filter.and(stream.stop());
+        }
+        filter
+    }
+    fn legacy_mode(&mut self, pid: Option<u16>, target: &Target) -> Result<()> {
+        let (Some(pid), Some(host)) = (pid, &self.legacy_host) else {
+            self.legacy = None;
+            return Ok(());
+        };
+        // Rebuilding only the pair filter must not restore and re-enter
+        // the same keyboard's temporary USB mode.
+        if let Some(keys) = &self.legacy {
+            keys.check()?;
+        } else {
+            self.legacy = Some(host.legacy_keys(pid, target)?);
         }
         Ok(())
     }
@@ -447,45 +533,51 @@ impl Session {
         if result.is_err() {
             // A failed filter or stream transition must not retain live
             // mouse leases or an old keyboard guard until the next poll.
-            self.release_focus();
+            self.release_focus()?;
         }
         result
     }
     fn poll_inner(&mut self, gaming_active: bool) -> Result<()> {
-        let allowed = self.config.pairs_allowed(gaming_active);
-        let gate_changed = self.pairs_allowed != allowed;
+        let fullscreen = self.config.fullscreen_shortcuts
+            && if self.config.local_gaming == Some(crate::catalog::Value::FullscreenOnly) {
+                // Both features use the same fullscreen observation.
+                gaming_active
+            } else {
+                crate::foreground::polling_active().is_some_and(|(full, _)| full)
+            };
+        let active = self.config.activation(gaming_active, fullscreen);
+        let gate_changed = self.activation != active;
         let previous_target = if gate_changed {
-            // Drop the old filter first so its synthetic keys are released.
-            // Remember the target until the new focus has been verified:
-            // a simultaneous focus loss must not strand a live mouse lease.
+            // A gate change must not hide a failed release or a worker
+            // error by dropping the guard before its normal health check.
             let previous = self
-                .active
-                .take()
-                .map(|(target, _)| target)
+                .finish_filter()?
                 .filter(|target| target.focused() && target.matches_program(&self.path));
             if previous.is_none() {
                 self.release_live_leases();
             }
-            self.legacy = None;
-            self.pairs_allowed = allowed;
+            self.activation = active;
             previous
         } else {
             None
         };
         if let Some(stream) = &mut self.stream {
-            stream.pair_priority(allowed);
+            stream.pair_priority(active.pairs);
             stream.poll(None, false)?;
             if stream.testing().is_some() {
                 // Testing bypasses the normal foreground reconciliation below.
                 // Do not retain an old filter or live mouse leases in this mode.
-                self.release_focus();
+                self.release_focus()?;
                 return Ok(());
             }
         }
         if let Some((target, guard)) = &mut self.active {
             if target.focused()
                 && target.matches_program(&self.path)
-                && guard.as_mut().map_or(Ok(true), |g| g.running())?
+                && guard
+                    .as_mut()
+                    .map_or(Ok(true), |g| g.running())
+                    .map_err(ReleaseError)?
             {
                 if let Some(keys) = &self.legacy {
                     keys.check()?;
@@ -498,11 +590,11 @@ impl Session {
             if let Some(s) = &mut self.stream {
                 s.poll(None, true)?;
             }
-            self.release_focus();
+            self.release_focus()?;
         }
         let Some(target) = crate::foreground::target().filter(|t| t.matches_program(&self.path))
         else {
-            self.release_focus();
+            self.release_focus()?;
             if let Some(stream) = &mut self.stream {
                 stream.poll(None, true)?;
             }
@@ -511,22 +603,22 @@ impl Session {
         if gate_changed {
             self.reconcile_live_focus(previous_target.as_ref(), Some(&target));
         }
-        let ungated = (!allowed).then(|| self.config.without_pairs());
-        let effective = ungated.as_ref().unwrap_or(&self.config);
+        let effective = self.config.effective(active);
         // Typing Mode retains the effective Gaming Mode OS shortcut mask.
         let plain = Config {
             #[cfg(windows)]
             block: effective.block,
             ..Config::default()
         };
-        let keys = if self.typing { &plain } else { effective };
+        let keys = if self.typing {
+            &plain
+        } else {
+            effective.as_ref()
+        };
         let guard = keys
             .needs_filter()
             .then(|| platform::Guard::start(&target, keys))
             .transpose()?;
-        if let Some(s) = &mut self.stream {
-            s.poll(Some(&target), true)?;
-        }
         // hid-razer already exposes these switches on supported Linux
         // systems. Do not take over an interface the kernel has configured.
         #[cfg(target_os = "linux")]
@@ -535,13 +627,13 @@ impl Session {
             .is_some_and(platform::Guard::legacy_macros_enabled);
         #[cfg(not(target_os = "linux"))]
         let native = false;
-        if !native
-            && let Some((pid, _)) = keys.legacy_macros()
-            && let Some(host) = &self.legacy_host
-        {
-            self.legacy = Some(host.legacy_keys(pid, &target)?);
+        let legacy = keys.legacy_macros().filter(|_| !native).map(|(pid, _)| pid);
+        // A failing listener or legacy-mode start also needs a checked release.
+        self.active = Some((target.clone(), guard));
+        if let Some(s) = &mut self.stream {
+            s.poll(Some(&target), true)?;
         }
-        self.active = Some((target, guard));
+        self.legacy_mode(legacy, &target)?;
         Ok(())
     }
 }
@@ -556,16 +648,127 @@ mod tests {
             live_dpi: Some((0x00ab, [800, 800])),
             ..Default::default()
         };
-        assert!(config.pairs_allowed(false));
+        assert!(config.activation(false, false).pairs);
         config.gaming_only = Some(0x0203);
-        assert!(!config.pairs_allowed(false));
-        assert!(config.pairs_allowed(true));
-        let off = config.without_pairs();
+        assert!(!config.activation(false, false).pairs);
+        assert!(config.activation(true, false).pairs);
+        let off = config.effective(config.activation(false, false));
         assert!(off.pairs.is_empty());
         assert_eq!(off.live_dpi, config.live_dpi);
         assert_eq!(off.assignments, config.assignments);
         assert_eq!(State::new(&off).change(4, true), Pass);
         assert_eq!(config.pairs, vec![[4, 7]]);
+    }
+    pub(super) fn leased_session() -> Session {
+        Session {
+            pid: 0x0203,
+            profile: "Default".into(),
+            game: "Example".into(),
+            path: Default::default(),
+            config: Config::default(),
+            stream: None,
+            typing: false,
+            activation: Activation {
+                pairs: true,
+                shortcuts: true,
+            },
+            active: None,
+            legacy_host: None,
+            legacy: None,
+            dpi_lease: Some(std::sync::Arc::new(())),
+            button_lease: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+        }
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn failed_release_aborts_switching_and_pause_but_cleans_every_link() {
+        for selected in [None, Some(0), Some(2)] {
+            let mut links = std::array::from_fn::<_, 3, _>(|i| {
+                let mut session = leased_session();
+                session.path = std::env::temp_dir().join(format!("example-{i}"));
+                session.active = Some((
+                    Target {
+                        app: "Example".into(),
+                        window: 1,
+                    },
+                    None,
+                ));
+                session
+            });
+            let path = selected.map(|i: usize| links[i].path.clone());
+            links[1].active.as_mut().unwrap().1 = Some(platform::declining_guard());
+            let error = Session::select_link(&mut links, path.as_deref()).unwrap_err();
+            assert!(error.is::<ReleaseError>());
+            assert_eq!(error.to_string(), "declined release");
+            assert!(
+                links.iter().all(|s| s.active.is_none()
+                    && s.dpi_lease.is_none()
+                    && s.button_lease.is_none())
+            );
+            // A second pause has no stale guard to release.
+            assert_eq!(Session::select_link(&mut links, None).unwrap(), None);
+        }
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn release_failure_reaches_typing_gate_and_stop_callers_without_a_live_lease() {
+        for action in ["typing", "gate", "stop"] {
+            let mut session = leased_session();
+            session.pid = 0x266;
+            session.config.gaming_only = Some(session.pid);
+            session.active = Some((
+                Target {
+                    app: "Example".into(),
+                    window: 1,
+                },
+                Some(platform::declining_guard()),
+            ));
+            let error = match action {
+                "typing" => session.set_typing(true),
+                "gate" => session.poll(false),
+                _ => session.stop(),
+            }
+            .unwrap_err();
+            assert!(error.is::<ReleaseError>());
+            assert_eq!(error.to_string(), "declined release");
+            assert!(!session.typing && session.active.is_none());
+            assert!(session.dpi_lease.is_none() && session.button_lease.is_none());
+            assert!(session.stop().is_ok());
+        }
+    }
+    #[test]
+    fn a_gate_change_keeps_legacy_macro_mode_only_on_the_same_target() -> Result<()> {
+        let mut session = leased_session();
+        let target = Target {
+            app: "Example".into(),
+            window: 1,
+        };
+        let other = Target {
+            window: 2,
+            ..target.clone()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.legacy_host = Some(input_mode::Host::new(move |command| {
+            assert!(matches!(command, input_mode::Command::Legacy(_)));
+            tx.send(()).is_ok()
+        }));
+        let pid = Some(0x011a);
+        session.legacy_mode(pid, &target)?;
+        assert!(rx.try_recv().is_ok());
+        session.reconcile_live_focus(Some(&target), Some(&target));
+        session.legacy_mode(pid, &target)?;
+        assert!(rx.try_recv().is_err());
+        session.reconcile_live_focus(Some(&target), Some(&other));
+        assert!(rx.try_recv().is_ok());
+        assert!(session.legacy.is_none());
+        session.legacy_mode(pid, &other)?;
+        assert!(rx.try_recv().is_ok());
+        session.legacy_mode(None, &other)?;
+        assert!(rx.try_recv().is_ok());
+        assert!(session.legacy.is_none());
+        Ok(())
     }
     #[test]
     fn rebuilding_gated_filter_keeps_leases_only_for_the_same_focus() {
@@ -577,23 +780,7 @@ mod tests {
             app: "Example".into(),
             window: 2,
         };
-        let mut session = Session {
-            pid: 0x0203,
-            profile: "Default".into(),
-            game: "Example".into(),
-            path: Default::default(),
-            config: Config::default(),
-            stream: None,
-            typing: false,
-            pairs_allowed: true,
-            active: None,
-            legacy_host: None,
-            legacy: None,
-            dpi_lease: Some(std::sync::Arc::new(())),
-            button_lease: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                true,
-            ))),
-        };
+        let mut session = leased_session();
         // Typing mode can have an active foreground target without a filter.
         // Neither live mouse feature may reacquire a lease in that state.
         session.release_live_leases();

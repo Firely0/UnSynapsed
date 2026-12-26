@@ -99,11 +99,11 @@
 00A7	00A7	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F04	Naga V2 Pro
 00A8	00A7	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F04	Naga V2 Pro
 00A9	00A7	BLE	Mouse	-	0	-	-	-	-	-	Naga V2 Pro
-00AA	00AA	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3 Pro
-00AB	00AA	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3 Pro
+00AA	00AA	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro
+00AB	00AA	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro
 00AC	00AA	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro
-00AF	00AF	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,led=E1F01	Cobra Pro
-00B0	00AF	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,led=E1F01	Cobra Pro
+00AF	00AF	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,led=E1F01,smart-dim	Cobra Pro
+00B0	00AF	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,led=E1F01,smart-dim	Cobra Pro
 00B1	00AF	BLE	Mouse	-	0	-	-	-	-	-	Cobra Pro
 00B2	00B2	Main	Mouse	0	30000	1F	1F/8000/1F	-	-	stages=1F	DeathAdder V3
 00B3	00B3	Main	Accessory	0	0	-	-	-	-	indicator=FF	HyperPolling Wireless Dongle
@@ -122,41 +122,41 @@
 00C3	00C2	Receiver	Mouse	0	30000	1F	1F/8000/FF	1F	-	stages=1F,sleep=1F,threshold=1F,indicator=FF	Deathadder V3 Pro Hyperpolling Technology
 00C4	00C4	Main	Mouse	0	26000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V3 HyperSpeed
 00C5	00C4	Receiver	Mouse	0	26000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V3 HyperSpeed
-00C7	00C7	Main	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00	Pro Click V2 Vertical Edition
-00C8	00C7	Receiver	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00	Pro Click V2 Vertical Edition
+00C7	00C7	Main	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2 Vertical Edition
+00C8	00C7	Receiver	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2 Vertical Edition
 00C9	00C7	BLE	Mouse	-	0	-	-	-	-	-	Pro Click V2 Vertical Edition
 00CB	00CB	Main	Mouse	3	35000	1F	P1F	-	1F	stages=1F,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3 35K
-00CC	00CC	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3 Pro 35K
-00CD	00CC	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3 Pro 35K
+00CC	00CC	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro 35K
+00CD	00CC	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro 35K
 00CE	00CC	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro 35K
 00CF	00CF	Main	Mouse mat	0	0	-	-	-	-	-	HyperFlux V2 Hard Edition
-00D0	00D0	Main	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00	Pro Click V2
-00D1	00D0	Receiver	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00	Pro Click V2
+00D0	00D0	Main	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2
+00D1	00D0	Receiver	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2
 00D2	00D0	BLE	Mouse	-	0	-	-	-	-	-	Pro Click V2
-00D3	00D3	Main	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F	Basilisk Mobile
-00D4	00D3	Receiver	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F	Basilisk Mobile
+00D3	00D3	Main	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,smart-dim	Basilisk Mobile
+00D4	00D3	Receiver	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,smart-dim	Basilisk Mobile
 00D5	00D3	BLE	Mouse	-	0	-	-	-	-	-	Basilisk Mobile
-00D6	00D6	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F01	Basilisk V3 Pro 35K Phantom Green Edition
-00D7	00D6	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F01	Basilisk V3 Pro 35K Phantom Green Edition
+00D6	00D6	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F01,smart-dim	Basilisk V3 Pro 35K Phantom Green Edition
+00D7	00D6	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F01,smart-dim	Basilisk V3 Pro 35K Phantom Green Edition
 00D8	00D6	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro 35K Phantom Green Edition
-00DA	00DA	Main	Mouse	0	26000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04	Cobra HyperSpeed
-00DB	00DA	Receiver	Mouse	0	26000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,led=E1F04	Cobra HyperSpeed
+00DA	00DA	Main	Mouse	0	26000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,smart-dim	Cobra HyperSpeed
+00DB	00DA	Receiver	Mouse	0	26000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,led=E1F04,smart-dim	Cobra HyperSpeed
 00DC	00DA	BLE	Mouse	-	0	-	-	-	-	-	Cobra HyperSpeed
-00DD	00DD	Main	Mouse	3	45000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,hand=1F	Boomslang 20th Anniversary Edition
+00DD	00DD	Main	Mouse	3	45000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,hand=1F,smart-dim	Boomslang 20th Anniversary Edition
 00DE	00DE	Main	Mouse	0	35000	1F	1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V3 Pro SE
 00DF	00DE	Receiver	Mouse	0	35000	1F	1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V3 Pro SE
 00E0	00E0	Main	Mouse	0	18000	1F	1F	1F	-	stages=1F,sleep=FF,threshold=FF,cell	Orochi V2
 00E1	00E0	BLE	Mouse	-	0	-	-	-	-	-	Orochi V2
-00E2	00E2	Main	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll	Basilisk V4 Pro
-00E3	00E2	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll	Basilisk V4 Pro
+00E2	00E2	Main	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V4 Pro
+00E3	00E2	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V4 Pro
 00E4	00E2	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V4 Pro
 00E5	00E5	Main	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 Pro
 00E6	00E5	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 Pro
 00E7	00E7	Main	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
 00E8	00E7	Receiver	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
 00E9	00E7	BLE	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
-00EA	00EB	Receiver	Mouse	3	33000	1F	P1F	1F	1F	stages=1F,sleep=1F	Basilisk V4 HyperSpeed
-00EB	00EB	Main	Mouse	3	33000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F	Basilisk V4 HyperSpeed
+00EA	00EB	Receiver	Mouse	3	33000	1F	P1F	1F	1F	stages=1F,sleep=1F,smart-dim	Basilisk V4 HyperSpeed
+00EB	00EB	Main	Mouse	3	33000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,smart-dim	Basilisk V4 HyperSpeed
 00EC	00EB	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V4 HyperSpeed
 00EF	00EF	Main	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro Carbon Fiber Edition
 00F0	00EF	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro Carbon Fiber Edition
@@ -553,6 +553,6 @@ B005	B005	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	
 B006	B005	BLE	Mouse	-	0	-	-	-	-	-	Viper V4 HyperSpeed
 B007	B007	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 HyperSpeed
 B008	B007	BLE	Mouse	-	0	-	-	-	-	-	DeathAdder V4 HyperSpeed
-B00A	B00A	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
-B00B	B00A	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
+B00A	B00A	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
+B00B	B00A	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
 B00C	B00A	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition

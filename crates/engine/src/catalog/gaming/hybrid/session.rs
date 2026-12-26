@@ -41,11 +41,11 @@ impl<F: FnOnce() -> Result<()>> Lease for GuardLease<F> {
     fn check(&self, scope: &Scope) -> Result<()> {
         ensure!(
             super::test_connection(scope.unit.pid) && !scope.unit.bluetooth,
-            "Unvalidated Hybrid interface"
+            "Unvalidated Advanced Shortcut Control interface"
         );
         self.guard
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Hybrid guard closed"))?
+            .ok_or_else(|| anyhow::anyhow!("Advanced Shortcut Control guard closed"))?
             .check_unit(scope.unit)
     }
 
@@ -61,7 +61,7 @@ impl<F: FnOnce() -> Result<()>> Lease for GuardLease<F> {
             (Ok(()), Ok(())) => Ok(()),
             (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
             (Err(input), Err(restore)) => Err(anyhow::anyhow!(
-                "Hybrid input release: {input:#}; restoration: {restore:#}"
+                "Advanced Shortcut Control input release: {input:#}; restoration: {restore:#}"
             )),
         }
     }
@@ -88,7 +88,7 @@ impl<L: Lease> Session<L> {
         let validation = (|| {
             ensure!(
                 opted_in && !session.scope.unit.bluetooth && !session.scope.profile.is_empty(),
-                "Hybrid session not authorized"
+                "Advanced Shortcut Control session not authorized"
             );
             session.lease.as_ref().unwrap().check(&session.scope)
         })();
@@ -96,7 +96,7 @@ impl<L: Lease> Session<L> {
             return match session.finish() {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(crate::input_mode::uncertain_restoration(format!(
-                    "{error:#}; Hybrid cleanup: {cleanup:#}"
+                    "{error:#}; Advanced Shortcut Control cleanup: {cleanup:#}"
                 ))),
             };
         }
@@ -105,25 +105,33 @@ impl<L: Lease> Session<L> {
 
     /// Non-destructive validation for owners that must close input before restoring.
     pub fn check(&self, current: &Scope, opted_in: bool) -> Result<()> {
-        ensure!(opted_in && current == &self.scope, "Hybrid scope changed");
+        ensure!(
+            opted_in && current == &self.scope,
+            "Advanced Shortcut Control scope changed"
+        );
         self.lease
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Hybrid session closed"))?
+            .ok_or_else(|| anyhow::anyhow!("Advanced Shortcut Control session closed"))?
             .check(current)
     }
 
     pub fn validate(&mut self, current: &Scope, opted_in: bool) -> Result<()> {
         let result = (|| {
-            ensure!(opted_in && current == &self.scope, "Hybrid scope changed");
+            ensure!(
+                opted_in && current == &self.scope,
+                "Advanced Shortcut Control scope changed"
+            );
             self.lease
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Hybrid session closed"))?
+                .ok_or_else(|| anyhow::anyhow!("Advanced Shortcut Control session closed"))?
                 .check(current)
         })();
         if let Err(error) = result {
             return match self.finish() {
                 Ok(()) => Err(error),
-                Err(cleanup) => Err(anyhow::anyhow!("{error:#}; Hybrid cleanup: {cleanup:#}")),
+                Err(cleanup) => Err(anyhow::anyhow!(
+                    "{error:#}; Advanced Shortcut Control cleanup: {cleanup:#}"
+                )),
             };
         }
         Ok(())
@@ -141,7 +149,7 @@ impl<L: Lease> Session<L> {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
             (Err(input), Err(restore)) => Err(anyhow::anyhow!(
-                "Hybrid input release: {input:#}; restoration: {restore:#}"
+                "Advanced Shortcut Control input release: {input:#}; restoration: {restore:#}"
             )),
         }
     }

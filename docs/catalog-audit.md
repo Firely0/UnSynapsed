@@ -23,6 +23,8 @@ Run `UnSynapsed --audit-catalog` for an offline JSON inventory. This command ope
 
 `chroma_game_candidate` means the connection has a [game lighting](guide.md#game-lighting) route. The device must still expose usable lighting zones. On Linux, `pipewire_app_audio` lists the [temporary playback and microphone routes](controls.md#linux-audio-for-other-apps) offered on that connection. The inventory never starts a session.
 
+For [Snap Tap](guide.md#snap-tap), check `snap_tap` on the exact connection. `firmware` means the app can read and edit a device table if the installed firmware supports it. `software` means reviewed pairs work while a linked game has focus. Linux requires a local X11 session for software pairs. The top-level `legacy_software_snap_tap` list covers older connection IDs from `--catalog` outside the dashboard counts. An explicit `null` means that connection has no compiled Snap Tap backend. Older releases may omit both fields; this does not establish support or lack of support. These fields describe compiled capabilities, not live device readings or successful hardware tests.
+
 ## Onboard profiles
 
 The [memory registry](../devices/onboard.tsv) covers every model. The [guide](guide.md#storing-profiles-on-the-device) explains how to review, save and switch profiles. The following counts describe implemented routes. Physical testing of standalone switching was limited to the Naga V3 Pro through the Mouse Dock V2 Pro.

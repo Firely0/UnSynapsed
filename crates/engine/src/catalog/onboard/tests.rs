@@ -374,6 +374,44 @@ fn trinity_reviews_both_slots_then_saves_only_the_confirmed_assignments() -> Res
 }
 
 #[test]
+fn mouse_control_identity_does_not_depend_on_device_mode() {
+    struct NoMode(Box<dyn Transport>);
+
+    impl Transport for NoMode {
+        fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+            ensure!(
+                data[7] >= 128 && (data[6], data[7]) != (0, 0x84),
+                "Mode query or write not available"
+            );
+            self.0.send(data)
+        }
+
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.recv()
+        }
+    }
+
+    for pid in [0xcc, 0xcd] {
+        let (link, state) = device(pid);
+        let link = Link {
+            pid,
+            io: Box::new(NoMode(link.io)),
+        };
+        let mut session = crate::catalog::Session(Some((link, vec![])), None, Some(1));
+        assert!(session.observed_key().is_none());
+        assert_eq!(
+            session.observed_control_key(),
+            Some(crate::model::Slot::named(1, "Default"))
+        );
+
+        // The normal slot guard is still required even without a mode read.
+        state.borrow_mut().active = 2;
+        assert!(session.observed_control_key().is_none());
+        assert!(state.borrow().writes.is_empty());
+    }
+}
+
+#[test]
 fn blackwidow_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Result<()> {
     for pid in [0x028d, 0x02b3, 0x02b4] {
         let (mut link, state) = device(pid);

@@ -246,38 +246,35 @@ impl Editor {
         let palette = matches!(name.as_str(), "Breathing" | "Starlight");
         let mut fill = picked.is_some();
         if palette {
-            ui.horizontal_wrapped(|ui| {
-                if self.mode() != "Random" {
-                    ui.vertical(|ui| self.color(ui, "Color", [0, 255, 0], fill));
-                    ui.vertical(|ui| {
-                        let mut two = self.mode() == "Two colors";
-                        if ui.checkbox(&mut two, tr("Color 2")).changed() {
-                            self.0.insert(
-                                "Color Mode",
-                                Preference::Choice(
-                                    if two { "Two colors" } else { "One color" }.into(),
-                                ),
-                            );
-                            fill = true;
-                        }
-                        if two {
-                            self.color(ui, "Second Color", [0, 0, 255], fill);
-                        }
-                    });
-                }
-                let mut random = self.mode() == "Random";
-                if ui.checkbox(&mut random, tr("Random color")).changed() {
-                    self.0.insert(
-                        "Color Mode",
-                        Preference::Choice(if random { "Random" } else { "One color" }.into()),
-                    );
-                    if !random {
-                        self.0
-                            .entry("Color")
-                            .or_insert(Preference::Color([0, 255, 0]));
+            // One row per choice, so Color 2 lines up under Color 1.
+            if self.mode() != "Random" {
+                self.color(ui, "Color", [0, 255, 0], fill);
+                ui.horizontal_wrapped(|ui| {
+                    let mut two = self.mode() == "Two colors";
+                    if ui.checkbox(&mut two, tr("Color 2")).changed() {
+                        self.0.insert(
+                            "Color Mode",
+                            Preference::Choice(if two { "Two colors" } else { "One color" }.into()),
+                        );
+                        fill = true;
                     }
+                    if two {
+                        self.color(ui, "Second Color", [0, 0, 255], fill);
+                    }
+                });
+            }
+            let mut random = self.mode() == "Random";
+            if ui.checkbox(&mut random, tr("Random color")).changed() {
+                self.0.insert(
+                    "Color Mode",
+                    Preference::Choice(if random { "Random" } else { "One color" }.into()),
+                );
+                if !random {
+                    self.0
+                        .entry("Color")
+                        .or_insert(Preference::Color([0, 255, 0]));
                 }
-            });
+            }
         } else if matches!(name.as_str(), "Reactive" | "Ripple")
             || name == "Static" && (!can_select_static || !self.0.contains_key("Color"))
         {
@@ -481,15 +478,28 @@ pub(super) fn headset(ui: &mut Ui, v: &mut crate::catalog::nxp::Effect) {
 
 fn palette_button(ui: &mut Ui, label: &str, rgb: &mut [u8; 3]) -> bool {
     let before = *rgb;
-    ui.color_edit_button_srgb(rgb);
-    editable_menu(ui, "▾", |ui| {
+    let picker = ui.color_edit_button_srgb(rgb);
+    let [r, g, b] = *rgb;
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    // The bundled fonts don't all include a drop-down arrow. Make the
+    // value itself the keyboard-accessible menu for swatches and hex input.
+    let palette = editable_menu(ui, &hex, |ui| {
         if let Some(next) = colors::swatches(ui, Some(*rgb), label) {
             *rgb = next;
             ui.close();
         }
     });
-    let [r, g, b] = *rgb;
-    caption(ui, format!("#{r:02X}{g:02X}{b:02X}"));
+    for (response, popup) in [
+        (picker, accesskit::HasPopup::Dialog),
+        (palette, accesskit::HasPopup::Menu),
+    ] {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_label(tr(label));
+            node.set_value(hex.as_str());
+            node.set_has_popup(popup);
+        });
+        response.on_hover_text(tr("Choose a color."));
+    }
     *rgb != before
 }
 

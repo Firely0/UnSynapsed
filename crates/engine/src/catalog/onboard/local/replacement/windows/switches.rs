@@ -1,7 +1,7 @@
 //! The older Tartarus keypads have four extended direction switches.
 //! Fixed physical positions only. Unselected controls do not enter the table.
 //! The filter matches both make and break with the same entry.
-use super::{Backend, Entry, Packet, Result, Table, accessory, ensure};
+use super::{Backend, Entry, FilterPort, Packet, Result, Table, accessory, ensure};
 use crate::catalog::onboard::{
     keypad::{self, Plan},
     local::{Sample, Signal},
@@ -165,6 +165,20 @@ impl Pad {
             plan,
         })
     }
+    pub(in crate::catalog::onboard::local::replacement) fn route_keys(
+        &self,
+        host: &crate::input_mode::Host,
+        mode: &mut Option<crate::input_mode::Guard>,
+    ) -> Result<()> {
+        if let Backend::Existing(table, Some(unit)) = &self.backend {
+            super::check_desktop()?;
+            *mode = Some(host.enter(self.plan.pid, crate::input_mode::Mode::Keypad(*unit))?);
+            // A mode switch must not invalidate or replace the registration
+            // table. Keep the guard in the capture even if verification fails.
+            table.verify()?;
+        }
+        Ok(())
+    }
     pub(in crate::catalog::onboard::local::replacement) fn finish(self) -> Result<()> {
         self.backend.finish()
     }
@@ -189,7 +203,7 @@ impl Pad {
                     send(Signal::Stick, Sample::Dirs(value))
                 }
             }),
-            Backend::Existing(table) => {
+            Backend::Existing(table, _) => {
                 for _ in 0..32 {
                     let Some(packet) = table.port.next().context("Lost the keypad filter")? else {
                         break;

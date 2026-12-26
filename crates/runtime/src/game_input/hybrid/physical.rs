@@ -31,7 +31,7 @@ impl<L: ScopedLed> Physical<L> {
                 && unsynapsed_engine::catalog::gaming::hybrid::test_connection(scope.unit.pid)
                 && !scope.unit.bluetooth
                 && !scope.profile.is_empty(),
-            "Hybrid input not authorized"
+            "Advanced Shortcut Control input not authorized"
         );
         led.check(&scope)?;
         let token = scope.unit.token();
@@ -63,21 +63,21 @@ impl<L: ScopedLed> Physical<L> {
     }
 
     fn check(&self) -> Result<()> {
-        ensure!(!self.closed, "Hybrid input closed");
+        ensure!(!self.closed, "Advanced Shortcut Control input closed");
         self.led
             .as_ref()
-            .context("Hybrid LED transport closed")?
+            .context("Advanced Shortcut Control LED transport closed")?
             .check(&self.scope)
     }
 }
 impl<L: ScopedLed> Backend for Physical<L> {
     fn led(&mut self) -> Result<bool> {
-        ensure!(!self.closed, "Hybrid input closed");
+        ensure!(!self.closed, "Advanced Shortcut Control input closed");
         // HybridLed::read checks the scope on both sides of the actual
         // read. Do not enumerate the same USB arrival a third time here.
         self.led
             .as_mut()
-            .context("Hybrid LED transport closed")?
+            .context("Advanced Shortcut Control LED transport closed")?
             .read()
     }
     fn blocker(&mut self, enabled: bool) -> Result<()> {
@@ -86,7 +86,7 @@ impl<L: ScopedLed> Backend for Physical<L> {
             .poll(&self.block_scope, true, true, Some(enabled), true)?;
         ensure!(
             self.blocker.active() == (enabled && self.has_shortcuts),
-            "Hybrid blocker state mismatch"
+            "Advanced Shortcut Control blocker state mismatch"
         );
         Ok(())
     }
@@ -158,7 +158,9 @@ fn assemble(
             Ok(()) => Err(error),
             Err(cleanup) => {
                 *uncertain = true;
-                Err(anyhow::anyhow!("{error:#}; Hybrid cleanup: {cleanup:#}"))
+                Err(anyhow::anyhow!(
+                    "{error:#}; Advanced Shortcut Control cleanup: {cleanup:#}"
+                ))
             }
         },
     }
@@ -318,7 +320,7 @@ impl Owner {
     ) -> Result<bool> {
         ensure!(
             self.unresolved_unit.is_none(),
-            "Hybrid restoration unconfirmed. Reconnect the device."
+            "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
         );
         self.restoration_uncertain = false;
         let Some((scope, tab, close)) = desired else {
@@ -329,7 +331,7 @@ impl Owner {
             || scope.profile.is_empty()
         {
             self.finish()?;
-            anyhow::bail!("Hybrid input not authorized");
+            anyhow::bail!("Advanced Shortcut Control input not authorized");
         }
         if !self.owns_scope(&scope) {
             self.finish()?;
@@ -393,11 +395,15 @@ impl Owner {
             drop(coordinator);
             self.retain_or_release(scope.unit);
             if self.restoration_uncertain && result.is_ok() {
-                anyhow::bail!("Hybrid restoration unconfirmed. Reconnect the device.");
+                anyhow::bail!(
+                    "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
+                );
             }
             result
         } else if self.unresolved_unit.is_some() {
-            anyhow::bail!("Hybrid restoration unconfirmed. Reconnect the device.")
+            anyhow::bail!(
+                "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
+            )
         } else {
             drop(self.permit.take());
             Ok(())

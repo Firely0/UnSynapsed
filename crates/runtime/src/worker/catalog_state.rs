@@ -227,6 +227,8 @@ impl Devices {
         }
         let count = request.restore(master, radios, |control| {
             self.presets.requested(pid, control)
+                || control == Control::SmartDimming
+                    && !crate::catalog::smart_dimming::available(pid, radios.get(&pid).copied())
                 || !control.rates_for(pid).is_empty() && self.policies.keys().any(|k| k.0 == pid)
                 || matches!(control, Control::GameMode { .. } | Control::BladeGame)
                     && self.gaming.contains_key(&pid)
@@ -599,7 +601,7 @@ impl Devices {
         };
         let observed = editor.observed();
         let key = if explicit && let Some((device, slot)) = observed {
-            let key = editor.observed_key();
+            let key = editor.observed_control_key();
             send(Reply::CatalogSlot(device, slot, key.clone()));
             key
         } else {
@@ -723,7 +725,7 @@ impl Devices {
             self.hybrid_deferred.remove(&pid);
             if protected(pid).is_some() {
                 result = Err(anyhow::anyhow!(
-                    "Hybrid restoration unconfirmed. Reconnect the device."
+                    "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
                 ));
             } else if let Err(e) = rule.finish(self.get(pid)) {
                 result = Err(e.context("Could not restore Gaming Mode"));
@@ -947,7 +949,11 @@ impl Devices {
                 if self.snap_tap.remove(&pid).is_some() {
                     send(Reply::SnapTapGateStopped(pid));
                 }
-                send(Reply::CatalogSlot(pid, slot, session.observed_key()));
+                send(Reply::CatalogSlot(
+                    pid,
+                    slot,
+                    session.observed_control_key(),
+                ));
             }
         }
         let fullscreen = self.gaming.values().any(|rule| rule.fullscreen());

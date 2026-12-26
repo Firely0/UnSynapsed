@@ -1,16 +1,16 @@
 //! Resolve a present interface to the physical device that owns it.
 //! USB and Bluetooth paths are opaque and are never compared by prefix.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::{
     Devices::{
         DeviceAndDriverInstallation::{
             CM_Get_Child, CM_Get_DevNode_PropertyW, CM_Get_Device_IDW,
             CM_Get_Device_Interface_PropertyW, CM_Get_Sibling, CM_Locate_DevNodeW,
-            CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+            CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE, CR_SUCCESS,
         },
         Properties::{
             DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROP_TYPE_GUID,
-            DEVPROP_TYPE_STRING,
+            DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST,
         },
     },
     Foundation::DEVPROPKEY,
@@ -54,6 +54,51 @@ pub(super) fn instance_id(path: &str) -> Result<String> {
     Ok(String::from_utf16(&id[..id.len() - 1])?)
 }
 
+fn property_size(
+    status: u32,
+    actual: u32,
+    expected: u32,
+    bytes: usize,
+    capacity: usize,
+) -> Result<usize> {
+    // Only an absent optional filter list proves that no filter is present.
+    // An unreadable boot keyboard must not authorize a keypad mode change.
+    if status == CR_NO_SUCH_VALUE && expected == DEVPROP_TYPE_STRING_LIST {
+        return Ok(0);
+    }
+    ensure!(
+        status == CR_SUCCESS && actual == expected && (1..=capacity).contains(&bytes),
+        "Missing device property"
+    );
+    Ok(bytes)
+}
+
+fn matches_service(bytes: &[u8], kind: u32, name: &str) -> Result<bool> {
+    if bytes.is_empty() && kind == DEVPROP_TYPE_STRING_LIST {
+        return Ok(false);
+    }
+    const INVALID: &str = "Invalid device property";
+    ensure!(bytes.len().is_multiple_of(2), INVALID);
+    let words: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect();
+    let text = String::from_utf16(&words).map_err(|_| anyhow::anyhow!(INVALID))?;
+    let value = text.strip_suffix('\0').context(INVALID)?;
+    if kind == DEVPROP_TYPE_STRING {
+        ensure!(!value.contains('\0'), INVALID);
+        return Ok(value.eq_ignore_ascii_case(name));
+    }
+    // REG_MULTI_SZ terminates every entry and then the entire list.
+    ensure!(kind == DEVPROP_TYPE_STRING_LIST, INVALID);
+    if value.is_empty() || value == "\0" {
+        return Ok(false);
+    }
+    let list = value.strip_suffix('\0').context(INVALID)?;
+    ensure!(!list.split('\0').any(str::is_empty), INVALID);
+    Ok(list.split('\0').any(|s| s.eq_ignore_ascii_case(name)))
+}
+
 pub(super) struct Node(u32);
 impl Node {
     pub(super) fn locate(id: &str) -> Result<Self> {
@@ -74,11 +119,7 @@ impl Node {
         let status = unsafe {
             CM_Get_DevNode_PropertyW(self.0, key, &mut actual, buf.as_mut_ptr(), &mut n, 0)
         };
-        ensure!(
-            status == CR_SUCCESS && kind == actual && (1..=N).contains(&(n as usize)),
-            "Missing device property"
-        );
-        Ok((buf, n as usize))
+        Ok((buf, property_size(status, actual, kind, n as usize, N)?))
     }
     /// Enumerate only the immediate children of an already verified HID
     /// collection. An unrelated device publishing the same GUID is ignored.
@@ -132,13 +173,58 @@ impl Node {
     }
     pub(super) fn contains(&self, key: &DEVPROPKEY, kind: u32, service: &str) -> Result<bool> {
         let (buf, len) = self.property::<2048>(key, kind)?;
-        ensure!(len.is_multiple_of(2), "Invalid device property");
-        let words: Vec<_> = buf[..len]
-            .chunks_exact(2)
-            .map(|v| u16::from_le_bytes([v[0], v[1]]))
-            .collect();
-        Ok(words
-            .split(|&v| v == 0)
-            .any(|s| String::from_utf16_lossy(s).eq_ignore_ascii_case(service)))
+        matches_service(&buf[..len], kind, service)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CR_ACCESS_DENIED, CR_BUFFER_SMALL,
+    };
+
+    #[test]
+    fn only_an_absent_filter_property_is_an_empty_list() -> Result<()> {
+        let list = DEVPROP_TYPE_STRING_LIST;
+        assert_eq!(property_size(CR_NO_SUCH_VALUE, 0, list, 0, 64)?, 0);
+        assert_eq!(property_size(CR_SUCCESS, list, list, 24, 64)?, 24);
+        for status in [CR_ACCESS_DENIED, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE] {
+            assert!(property_size(status, list, list, 24, 64).is_err());
+        }
+        for size in [0, 65] {
+            assert!(property_size(CR_SUCCESS, list, list, size, 64).is_err());
+        }
+        for required in [DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING] {
+            assert!(property_size(CR_NO_SUCH_VALUE, 0, required, 0, 64).is_err());
+            assert!(property_size(CR_SUCCESS, required, list, 24, 64).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filter_and_service_names_require_complete_well_formed_properties() -> Result<()> {
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let filter = |bytes: &[u8]| matches_service(bytes, DEVPROP_TYPE_STRING_LIST, "RzDev_022b");
+        assert!(filter(&wide("Other\0RzDev_022B\0\0"))?);
+        for absent in ["", "\0", "\0\0", "Other\0RzDev_022ba\0\0"] {
+            assert!(!filter(&wide(absent))?);
+        }
+        for malformed in ["Other", "Other\0", "RzDev_022b\0\0Other\0\0", "\0Other\0\0"] {
+            assert!(filter(&wide(malformed)).is_err());
+        }
+        assert!(filter(&[0x41, 0, 0]).is_err());
+        assert!(filter(&[0, 0xd8, 0, 0, 0, 0]).is_err());
+        assert!(matches_service(
+            &wide("kbdhid\0"),
+            DEVPROP_TYPE_STRING,
+            "KbdHid"
+        )?);
+        assert!(matches_service(&wide("kbdhid\0Other\0"), DEVPROP_TYPE_STRING, "kbdhid").is_err());
+        Ok(())
     }
 }

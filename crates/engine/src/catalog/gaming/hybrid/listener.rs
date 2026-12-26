@@ -28,21 +28,24 @@ impl Source {
                     && d.path().to_str().ok() == Some(collection.path.as_str())
                     && units::hid(d)
             });
-            let info = matches
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("Hybrid collection unavailable"))?;
-            ensure!(matches.next().is_none(), "Ambiguous Hybrid collection");
+            let info = matches.next().ok_or_else(|| {
+                anyhow::anyhow!("Advanced Shortcut Control collection unavailable")
+            })?;
+            ensure!(
+                matches.next().is_none(),
+                "Ambiguous Advanced Shortcut Control collection"
+            );
             let device = units::open_hid(info, &api)?;
             let actual = device.get_device_info()?;
             ensure!(
                 actual.path() == info.path() && units::hid(&actual),
-                "Hybrid collection changed"
+                "Advanced Shortcut Control collection changed"
             );
             let mut descriptor = [0; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
             let len = device.get_report_descriptor(&mut descriptor)?;
             ensure!(
                 descriptor.get(..len) == Some(expected),
-                "Hybrid descriptor mismatch"
+                "Advanced Shortcut Control descriptor mismatch"
             );
             Ok(device)
         })?;
@@ -70,7 +73,7 @@ impl Listener {
         let same = fn_source == key_source;
         ensure!(
             !same || fn_descriptor == key_descriptor,
-            "Conflicting Hybrid descriptors"
+            "Conflicting Advanced Shortcut Control descriptors"
         );
         let mut sources = vec![Source::open(fn_source, fn_descriptor)?];
         if !same {
@@ -92,7 +95,7 @@ impl Listener {
     /// One nonblocking read per collection. Separate collections do not
     /// establish cross-collection event ordering; runtime must validate it.
     pub fn poll(&mut self) -> Result<Vec<Event>> {
-        ensure!(!self.closed, "Hybrid listener closed");
+        ensure!(!self.closed, "Advanced Shortcut Control listener closed");
         let result = self.read_once();
         if result.is_err() {
             self.close();
@@ -107,20 +110,23 @@ impl Listener {
             ensure!(
                 actual.path().to_str().ok() == Some(source.collection.path.as_str())
                     && Scope::Device(source.collection.unit).run(|| units::hid(&actual)),
-                "Hybrid device changed"
+                "Advanced Shortcut Control device changed"
             );
             let mut report = [0; 1024];
             let len = source.device.read_timeout(&mut report, 0)?;
             if len == 0 {
                 continue;
             }
-            let data = report
-                .get(..len)
-                .ok_or_else(|| anyhow::anyhow!("Invalid Hybrid report length"))?;
+            let data = report.get(..len).ok_or_else(|| {
+                anyhow::anyhow!("Invalid Advanced Shortcut Control report length")
+            })?;
             if let Some(event) = self.route.observe(&source.collection, data) {
                 events.push(event);
             }
-            ensure!(!self.route.is_closed(), "Invalid Hybrid input report");
+            ensure!(
+                !self.route.is_closed(),
+                "Invalid Advanced Shortcut Control input report"
+            );
         }
         Ok(events)
     }

@@ -123,6 +123,7 @@ pub(super) struct State {
     retry_link: Option<(String, Instant)>,
     last_mouse_open: Option<(u16, Instant)>,
     failed_link: Option<String>,
+    release_error: Option<String>,
     tester: Option<PadTest>,
     check: Option<Instant>,
     pub(super) blocks: Option<crate::game_input::blocking::Session>,
@@ -155,7 +156,7 @@ impl App {
             .iter()
             .chain(self.game_keys.linked.iter().filter(|s| {
                 s.active()
-                    || (!self.linked_inputs_paused()
+                    || (!self.local_links_paused()
                         && self
                             .games
                             .focus
@@ -169,7 +170,22 @@ impl App {
         if let Some(mut s) = self.game_keys.armed.take()
             && let Err(e) = s.stop()
         {
-            self.info(format!("Keyboard session ended. {e:#}"));
+            self.key_release_failed(format!("Keyboard session ended. {e:#}"));
+        }
+    }
+    fn local_links_paused(&self) -> bool {
+        self.game_keys.release_error.is_some() || self.linked_inputs_paused()
+    }
+    fn key_release_failed(&mut self, message: String) {
+        self.game_keys.release_error = Some(message.clone());
+        self.info(message);
+    }
+    fn key_session_failed(&mut self, error: anyhow::Error) {
+        let message = format!("Local key playback stopped. {error:#}");
+        if error.is::<crate::game_input::ReleaseError>() {
+            self.key_release_failed(message);
+        } else {
+            self.info(message);
         }
     }
     fn conflicting_shortcut(&self, c: &Config) -> Option<String> {
@@ -177,6 +193,7 @@ impl App {
     }
     fn applicable(&self, session: &Session) -> bool {
         if self.closing
+            || self.game_keys.release_error.is_some()
             || self.conflicting_shortcut(&session.config).is_some()
             || self.stopped
             || self.recorder.is_some()
@@ -203,7 +220,7 @@ impl App {
     /// A software-only selector follows the same policy as Gaming Mode.
     /// Where there is a native indicator, require a fresh worker read for
     /// the current physical device and slot instead of trusting the draft.
-    fn snap_tap_gaming_active(&self, config: &Config) -> bool {
+    fn input_gaming_active(&self, config: &Config) -> bool {
         use crate::catalog::{Value, gaming, onboard};
         let Some(pid) = config.gaming_only else {
             return true;
@@ -211,10 +228,7 @@ impl App {
         let Some(p) = PRODUCTS.get(&pid) else {
             return false;
         };
-        if !self.hardware.connected.contains(&pid)
-            || self.catalog_inactive(pid, false)
-            || self.switching_busy()
-        {
+        if !self.hardware.connected.contains(&pid) || self.switching_busy() {
             return false;
         }
         if gaming::control(p).is_some() {
@@ -231,13 +245,7 @@ impl App {
             };
             return self.worker.gaming_active(pid, unit, slot);
         }
-        let Some(mode) = self
-            .library
-            .products
-            .get(&p.model)
-            .and_then(|set| set.preferences.get(&set.selected))
-            .and_then(gaming::local)
-        else {
+        let Some(mode) = config.local_gaming else {
             return false;
         };
         let game = match mode {
@@ -319,7 +327,7 @@ impl App {
         ))
     }
     #[cfg(windows)]
-    fn hybrid_opted_in(&self, pid: u16) -> bool {
+    pub(super) fn hybrid_opted_in(&self, pid: u16) -> bool {
         PRODUCTS
             .get(&pid)
             .and_then(|product| self.library.products.get(&product.model))
@@ -355,6 +363,46 @@ impl App {
             })
     }
 
+    /// Presentation only: distinguish a pending activation from a saved opt-in.
+    /// Do not block editing while waiting for a game or after a failed start.
+    pub(super) fn hybrid_ui_loading(&self, pid: u16) -> bool {
+        #[cfg(windows)]
+        {
+            if !self.hybrid_opted_in(pid) || self.closing || self.stopped {
+                return false;
+            }
+            if self.switching_busy() {
+                return true;
+            }
+            let Some(unit) = self.hardware.arrival(pid) else {
+                return false;
+            };
+            if self.game_keys.hybrid_retry.contains_key(&unit)
+                || self.game_keys.hybrid.restoration_uncertain()
+            {
+                return false;
+            }
+            if self.hybrid_switch_waiting(pid) {
+                return true;
+            }
+            if self.game_keys.hybrid_transition.contains_key(&unit) {
+                return false;
+            }
+            self.hybrid_desired().is_some_and(|(scope, _, _)| {
+                scope.unit == unit
+                    && self.game_keys.blocks.is_none()
+                    && self.game_keys.hybrid.available()
+                    && !self.game_keys.hybrid.owns_scope(&scope)
+                    && self.hybrid_sample(unit).is_some_and(|(_, active)| active)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
     pub(super) fn hybrid_transition_busy(&self, pid: u16) -> bool {
         #[cfg(windows)]
         {
@@ -369,6 +417,23 @@ impl App {
             false
         }
     }
+    pub(super) fn hybrid_switch_waiting(&self, pid: u16) -> bool {
+        #[cfg(windows)]
+        {
+            self.hardware.arrival(pid).is_some_and(|unit| {
+                matches!(
+                    self.game_keys.hybrid_transition.get(&unit),
+                    Some(HybridTransition::AwaitAck { .. } | HybridTransition::Settling { .. })
+                )
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
     #[cfg(windows)]
     pub(super) fn hybrid_status(&self, pid: u16) -> Option<&'static str> {
         let unit = self.hardware.arrival(pid)?;
@@ -382,7 +447,7 @@ impl App {
             }
             HybridTransition::AwaitFresh {
                 require_off: true, ..
-            } => Some("Switch Gaming Mode off to rearm Hybrid."),
+            } => Some("Switch Gaming Mode off to rearm Advanced Shortcut Control."),
             HybridTransition::AwaitFresh { .. } => {
                 Some("Read the device to check its current settings.")
             }
@@ -421,8 +486,8 @@ impl App {
         }
         match self.game_keys.hybrid_transition.get(&unit).copied() {
             Some(HybridTransition::RestoreFailed) => {
-                // Recovery checks the original unit on the hardware worker,
-                // never force-restores a device or another feature's lease.
+                // Recovery may restore a retained, previously owned lease on
+                // the original arrival; unknown modes remain read-only.
                 match self.worker.input_mode().verify_hybrid_native(unit) {
                     Ok(reply) => {
                         self.game_keys.hybrid_recovery.insert(
@@ -471,12 +536,17 @@ impl App {
                         .insert(unit, HybridTransition::await_fresh(Instant::now(), true));
                     self.hardware.queue_read(unit.pid);
                 }
-                Ok(Err(e)) => self.info(trf!("Hybrid cleanup failed. {0}", notice(&e))),
+                Ok(Err(e)) => self.info(trf!(
+                    "Advanced Shortcut Control cleanup failed. {0}",
+                    notice(&e)
+                )),
                 Err(TryRecvError::Empty) if Instant::now() < check.deadline => {
                     ctx.request_repaint_after(Duration::from_millis(125));
                     self.game_keys.hybrid_recovery.insert(unit, check);
                 }
-                _ => self.info("Hybrid restoration unconfirmed. Reconnect the device."),
+                _ => self.info(
+                    "Advanced Shortcut Control restoration unconfirmed. Reconnect the device.",
+                ),
             }
         }
     }
@@ -579,7 +649,9 @@ impl App {
         let modal = Modal::new(Id::new("hybrid-exit-recovery")).show(ctx, |ui| {
             ui.set_width(420.);
             heading(ui, tr("Gaming Mode"));
-            ui.label(tr("Hybrid restoration unconfirmed. Reconnect the device."));
+            ui.label(tr(
+                "Advanced Shortcut Control restoration unconfirmed. Reconnect the device.",
+            ));
             ui.horizontal(|ui| {
                 cancel = primary(ui, tr("Cancel"), true);
                 exit = command(ui, tr("Exit")).clicked();
@@ -653,6 +725,18 @@ impl App {
     }
 
     #[cfg(windows)]
+    fn hybrid_gone(&self, unit: crate::catalog::units::Unit) -> bool {
+        // A failed enumeration or an ambiguous arrival is not removal.
+        !self.hardware.scan_failed()
+            && (self
+                .hardware
+                .arrival(unit.pid)
+                .is_some_and(|other| other != unit)
+                || !self.hardware.connected.contains(&unit.pid)
+                    && !self.hardware.units.contains(&unit))
+    }
+
+    #[cfg(windows)]
     fn stop_hybrid_unit(&mut self, unit: crate::catalog::units::Unit) -> bool {
         // Only the caller's original lease can be released.
         if self.game_keys.hybrid.active_unit() != Some(unit) {
@@ -660,7 +744,7 @@ impl App {
         }
         self.game_keys.hybrid_poll = None;
         let result = self.game_keys.hybrid.finish();
-        if !self.hybrid_present(unit) {
+        if self.hybrid_gone(unit) {
             // The original arrival disappeared; do not issue restoration
             // writes to its replacement or claim the mode was restored.
             self.game_keys.hybrid.resolve_restoration(unit);
@@ -680,7 +764,10 @@ impl App {
                 self.game_keys
                     .hybrid_transition
                     .insert(unit, HybridTransition::RestoreFailed);
-                self.info(trf!("Hybrid cleanup failed. {0}", notice(format!("{e:#}"))));
+                self.info(trf!(
+                    "Advanced Shortcut Control cleanup failed. {0}",
+                    notice(format!("{e:#}"))
+                ));
                 false
             }
         }
@@ -702,8 +789,12 @@ impl App {
         let pending = self.pending;
         let old = std::mem::take(&mut self.game_keys.hybrid_transition);
         for (unit, transition) in old {
-            if !self.hybrid_present(unit) {
+            if self.hybrid_gone(unit) {
                 self.game_keys.hybrid.resolve_restoration(unit);
+                continue;
+            }
+            if !self.hybrid_present(unit) {
+                self.game_keys.hybrid_transition.insert(unit, transition);
                 continue;
             }
             // Failed restoration is not equivalent to a slow read. Only
@@ -766,7 +857,7 @@ impl App {
         self.advance_hybrid_recovery(ctx);
         self.advance_hybrid_transitions(ctx);
         if let Some(unit) = self.game_keys.hybrid.unresolved_unit() {
-            if self.hybrid_present(unit) {
+            if !self.hybrid_gone(unit) {
                 return;
             }
             self.game_keys.hybrid.resolve_restoration(unit);
@@ -845,7 +936,7 @@ impl App {
             }
             Err(e) => {
                 self.game_keys.hybrid_poll = None;
-                if !self.hybrid_present(unit) {
+                if self.hybrid_gone(unit) {
                     self.game_keys.hybrid.resolve_restoration(unit);
                     return;
                 }
@@ -865,7 +956,7 @@ impl App {
                         .insert(unit, HybridTransition::settle(now, false));
                 }
                 self.info(trf!(
-                    "Hybrid Gaming Mode stopped. {0}",
+                    "Advanced Shortcut Control stopped. {0}",
                     notice(format!("{e:#}"))
                 ));
             }
@@ -936,8 +1027,12 @@ impl App {
                 }
                 self.notify_typing(pid, label);
             }
-            if let Some(s) = &mut self.game_keys.armed {
-                s.set_typing(typing);
+            if let Some(s) = &mut self.game_keys.armed
+                && let Err(e) = s.set_typing(typing)
+            {
+                self.stop_local_keys();
+                self.key_release_failed(format!("Keyboard session ended. {e:#}"));
+                return;
             }
         }
         let delay = Duration::from_millis(120);
@@ -950,12 +1045,12 @@ impl App {
             .game_keys
             .armed
             .as_ref()
-            .is_some_and(|session| self.snap_tap_gaming_active(&session.config));
+            .is_some_and(|session| self.input_gaming_active(&session.config));
         if let Some(session) = self.game_keys.armed.as_mut()
             && let Err(e) = session.poll(gaming)
         {
-            self.game_keys.armed = None;
-            self.info(format!("Local key playback stopped. {e:#}"));
+            self.stop_local_keys();
+            self.key_session_failed(e);
         }
     }
     pub(in crate::ui) fn game_key_status(&mut self, ui: &mut Ui) {
@@ -1054,7 +1149,7 @@ impl App {
                     tr("Local key playback")
                 },
             );
-            if !self.game_keys.linked.is_empty() {
+            if !self.game_keys.linked.is_empty() || self.game_keys.release_error.is_some() {
                 self.linked_key_status(ui);
                 return;
             }
@@ -1237,7 +1332,7 @@ impl App {
                     });
                 start = ui
                     .add_enabled(
-                        selection(current).is_some(),
+                        selection(current).is_some() && self.game_keys.release_error.is_none(),
                         Button::new(if config.travel.is_some() {
                             tr("Test switches")
                         } else {
@@ -1422,6 +1517,24 @@ impl App {
 #[cfg(all(test, windows))]
 mod hybrid_transition_tests {
     use super::*;
+
+    #[test]
+    fn failed_inventory_does_not_prove_hybrid_arrival_removed() {
+        use crate::catalog::units::Unit;
+        let mut app = App::workspace(&Context::default());
+        let unit = Unit::new(0x02b3, b"keyboard", 1);
+        app.hardware.connected.push(unit.pid);
+        app.hardware.units.push(unit);
+        app.hardware.arrivals.insert(unit.pid, unit);
+        assert!(!app.hybrid_gone(unit));
+        app.hardware
+            .discovered(Err("Temporary inventory failure".into()));
+        assert!(!app.hybrid_gone(unit));
+        app.hardware.discovered(Ok(vec![]));
+        app.hardware.arrivals.clear();
+        app.hardware.units.clear();
+        assert!(app.hybrid_gone(unit));
+    }
 
     #[test]
     fn confirmed_physical_off_allows_fresh_on_after_ordered_restoration() {

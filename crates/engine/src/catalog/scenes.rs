@@ -486,6 +486,8 @@ impl Player {
             self.verified = Instant::now();
         }
         if self.game.is_some() {
+            #[cfg(target_os = "linux")]
+            self.ambient.interrupt();
             return self.game_frame(full);
         }
         let peak = self
@@ -494,7 +496,13 @@ impl Player {
             .map(meter::Meter::peak)
             .transpose()?
             .unwrap_or(0.);
-        self.ambient.refresh(&mut self.program)?;
+        #[cfg(target_os = "linux")]
+        if self.scale == 0 {
+            self.ambient.interrupt();
+        }
+        if !self.ambient.refresh(&mut self.program)? {
+            return Ok(());
+        }
         if let Some(s) = &mut self.nommo {
             let rgb = nommo::render(
                 self.link.pid,
@@ -552,6 +560,8 @@ impl Player {
         Ok(())
     }
     fn restore(mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.ambient.interrupt();
         self.key.check(&mut self.link, true)?;
         if let Some(s) = self.nommo.take() {
             return s.stop(&mut self.link);
@@ -778,7 +788,13 @@ impl Bank {
             self.1 = None;
         }
         for (_, p) in self.0.extract_if(.., |t, p| match p.frame() {
-            Ok(()) => false,
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                if error.is_none() {
+                    error = p.ambient.take_warning();
+                }
+                false
+            }
             Err(e) => {
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
                 true

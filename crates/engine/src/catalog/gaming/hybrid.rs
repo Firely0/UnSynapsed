@@ -134,7 +134,7 @@ fn read_probe_on(link: &mut crate::link::Link) -> anyhow::Result<ReadProbe> {
     use anyhow::{Context, ensure};
     ensure!(
         can_read_probe(link.pid),
-        "No eligible Hybrid read-only route"
+        "No eligible Advanced Shortcut Control read-only route"
     );
     let tx = onboard::inputs::mode_tx(link.pid).context("Unknown input protocol")?;
     let slot = onboard::baseline(link)?;
@@ -162,7 +162,10 @@ pub fn read_probe(pid: u16) -> anyhow::Result<ReadProbe> {
         !crate::TEST_SUPPORT,
         "The live probe is not available in test builds"
     );
-    ensure!(can_read_probe(pid), "No eligible Hybrid read-only route");
+    ensure!(
+        can_read_probe(pid),
+        "No eligible Advanced Shortcut Control read-only route"
+    );
     let unit = units::unique_usb(pid)?;
     let scope = units::Scope::Device(unit);
     scope.run(|| {
@@ -338,10 +341,10 @@ impl EventSession {
             self.stop();
             if let Err(release) = blocker(false) {
                 anyhow::bail!(
-                    "Hybrid device lease lost. Could not release Hybrid blocker: {release:#}"
+                    "Advanced Shortcut Control device lease lost. Could not release Advanced Shortcut Control blocker: {release:#}"
                 );
             }
-            anyhow::bail!("Hybrid device lease lost");
+            anyhow::bail!("Advanced Shortcut Control device lease lost");
         }
         let Some(target) = self.observe(report, observed) else {
             return Ok(None);
@@ -350,7 +353,7 @@ impl EventSession {
             match apply_led(target)? {
                 Some(LedPlan::Unchanged) => (),
                 Some(LedPlan::Change { target: actual, .. }) if actual == target => (),
-                _ => anyhow::bail!("Hybrid LED transition not verified"),
+                _ => anyhow::bail!("Advanced Shortcut Control LED transition not verified"),
             }
             blocker(target)?;
             Ok(Some(target))
@@ -360,7 +363,9 @@ impl EventSession {
             Err(error) => {
                 self.stop();
                 if let Err(release) = blocker(false) {
-                    anyhow::bail!("{error:#}. Could not release Hybrid blocker: {release:#}");
+                    anyhow::bail!(
+                        "{error:#}. Could not release Advanced Shortcut Control blocker: {release:#}"
+                    );
                 }
                 Err(error)
             }

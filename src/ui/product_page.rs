@@ -2037,6 +2037,8 @@ impl App {
     }
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
         let width = ui.available_width();
+        #[cfg(windows)]
+        self.windows_support_row(ui, p);
         if crate::catalog::switchblade::supported(p.pid) {
             self.dynamic_keys(ui, p);
         } else {
@@ -2599,9 +2601,9 @@ impl App {
         ComboBox::from_id_salt("action-type")
             .width(ui.available_width() - 2.)
             .selected_text(if software.current_fly {
-                "On-the-fly Sensitivity"
+                tr("On-the-fly Sensitivity")
             } else if software.current_clutch {
-                DpiClutch.label()
+                tr(DpiClutch.label())
             } else if macro_action {
                 tr("Macro")
             } else {
@@ -2629,14 +2631,14 @@ impl App {
                     }
                     if software.fly && kind == Dpi {
                         pick_fly = ui
-                            .selectable_label(software.current_fly, "On-the-fly Sensitivity")
+                            .selectable_label(software.current_fly, tr("On-the-fly Sensitivity"))
                             .clicked();
                         fly_shown = true;
                     }
                 }
                 if software.fly && !fly_shown {
                     pick_fly = ui
-                        .selectable_label(software.current_fly, "On-the-fly Sensitivity")
+                        .selectable_label(software.current_fly, tr("On-the-fly Sensitivity"))
                         .clicked();
                 }
             });
@@ -3172,6 +3174,10 @@ impl App {
                 );
                 if !native && !app.hardware.radios.contains_key(&p.pid) {
                     special::windows_filter_hint(ui, route, p.pid);
+                    #[cfg(windows)]
+                    if route.windows_filter(p.pid) {
+                        app.windows_support_button(ui, p.pid);
+                    }
                 }
                 if crate::game_keys::assignments::available(p, input) {
                     caption(

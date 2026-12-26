@@ -1,7 +1,18 @@
 {
   "schema_version": 1,
   "version": "0.4.0",
-  "contributors": ["remesis", "MChirodea", "dudedagger42", "ipsi", "OOOytun", "Firely0", "appletechadmin89"],
+  "contributors": [
+    "remesis",
+    "MChirodea",
+    "dudedagger42",
+    "ipsi",
+    "OOOytun",
+    "Firely0",
+    "appletechadmin89",
+    "theantihero",
+    "AnuragSakharkar",
+    "MDecru"
+  ],
   "sections": [
     {
       "id": "highlights",
@@ -14,7 +25,7 @@
           "targets": {}
         },
         {
-          "text": "Hybrid Gaming Mode (Beta) for supported BlackWidow V4 Pro 75% USB and receiver connections on Windows.",
+          "text": "Advanced Shortcut Control (Beta) for supported BlackWidow V4 Pro 75% USB and receiver connections on Windows.",
           "type": "new-feature",
           "targets": {
             "models": [
@@ -47,7 +58,7 @@
       "icon": "keyboard",
       "changes": [
         {
-          "text": "Hybrid keeps the native Gaming Mode indicator and firmware Windows-key behavior; optional Alt+Tab and Alt+F4 blocking affects all keyboards. Disabled by default.",
+          "text": "Advanced Shortcut Control keeps the native Gaming Mode indicator and firmware Windows-key behavior; Alt+Tab and Alt+F4 pass through unless selected for blocking, which affects all keyboards. Disabled by default.",
           "type": "new-feature",
           "targets": {
             "models": [
@@ -59,12 +70,12 @@
           }
         },
         {
-          "text": "Protect temporary driver-mode sessions against profile changes, device replacement and conflicting shortcut owners.",
+          "text": "Protect temporary driver-mode sessions against profile changes, device replacement and conflicting shortcut owners; retain owned recovery state when restoration fails.",
           "type": "improvement",
           "targets": {}
         },
         {
-          "text": "Configurable on-the-fly sensitivity and improved sensitivity restoration on supported mice.",
+          "text": "Configurable on-the-fly sensitivity with a DPI 0 live slider, profile-scoped validation and improved sensitivity restoration on supported mice.",
           "type": "improvement",
           "targets": {
             "capabilities": [
@@ -73,9 +84,21 @@
           }
         },
         {
-          "text": "Improved Gaming Mode, Snap Tap and shortcut controls on supported devices.",
+          "text": "Improved Gaming Mode, native and local Snap Tap, linked-game input and shortcut controls on supported devices.",
           "type": "improvement",
           "targets": {}
+        },
+        {
+          "text": "Add Tartarus V2 key remapping and lighting support on Windows.",
+          "type": "new-feature",
+          "targets": {
+            "models": [
+              "Tartarus V2"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
         }
       ]
     },
@@ -85,7 +108,7 @@
       "icon": "polling",
       "changes": [
         {
-          "text": "Validate replacement Smart Polling rules before discarding the previous rule; preserve device and profile scope.",
+          "text": "Validate replacement Smart Polling rules before discarding the previous rule; verify the target rate during profile activation and preserve device and profile scope.",
           "type": "bug-fix",
           "targets": {
             "capabilities": [
@@ -154,6 +177,15 @@
               "rgb-lighting"
             ]
           }
+        },
+        {
+          "text": "Add Wayland ambient lighting screen capture through ScreenCast on Linux.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
         }
       ]
     },
@@ -190,7 +222,7 @@
           "targets": {}
         },
         {
-          "text": "Shared device controls, feature disclosures and updated translations.",
+          "text": "Shared device controls, feature disclosures and updated translations; show Advanced Shortcut Control loading state during activation and keep shortcut diagnostics in debug builds.",
           "type": "improvement",
           "targets": {}
         },
@@ -198,6 +230,15 @@
           "text": "Improve update installation coordination with active sessions and pending edits.",
           "type": "bug-fix",
           "targets": {}
+        },
+        {
+          "text": "Add macOS temperature monitoring and Cooling Pad widgets.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "macos"
+            ]
+          }
         }
       ]
     },
@@ -212,7 +253,7 @@
           "targets": {}
         },
         {
-          "text": "Hardware behavior varies by model, connection, firmware and operating system. New Hybrid and dock paths require device-specific verification.",
+          "text": "Hardware behavior varies by model, connection, firmware and operating system. New shortcut control and dock paths require device-specific verification.",
           "type": "information",
           "targets": {}
         }

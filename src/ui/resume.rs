@@ -403,11 +403,15 @@ impl App {
         }
         match &choice.source {
             Source::Playback => {
-                if mouse || self.playback_choice(&PRODUCTS[&pid]).as_ref() != Some(&choice) {
+                // Playback can fail before this queued selection is processed.
+                // A delayed resume is neither a reconnect nor an explicit retry.
+                if mouse
+                    || self.playback_errors.contains_key(&pid)
+                    || self.playback_choice(&PRODUCTS[&pid]).as_ref() != Some(&choice)
+                {
                     return false;
                 }
                 self.switching.local.insert(pid, choice.name);
-                self.playback_errors.remove(&pid);
             }
             Source::Stored(key) => {
                 let selection = if mouse {

@@ -3,7 +3,7 @@
   "info": {
     "title": "UnSynapsed Local API",
     "version": "1",
-    "description": "Read-only cached dashboard data. Values may be stale; null means unknown. Device identifiers are session-local."
+    "description": "Read-only cached dashboard data. Values may be stale. A null value means unknown. Device identifiers are session-local."
   },
   "security": [
     {
@@ -361,7 +361,7 @@
           "snapshot_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Session-local revision; changes when published inventory differs."
+            "description": "Session-local revision that changes when published inventory differs."
           },
           "device_count": {
             "type": [
@@ -379,7 +379,7 @@
           "session_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
-            "description": "Random API server session identifier; changes on restart."
+            "description": "Random API server session identifier that changes on restart."
           },
           "snapshot_change_age_ms": {
             "type": [
@@ -387,7 +387,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Milliseconds since published inventory content last changed; null before first publication. Not hardware freshness."
+            "description": "Milliseconds since the published inventory last changed, or null before the first publication. Individual device readings may be older."
           }
         },
         "required": [
@@ -421,12 +421,12 @@
           "snapshot_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Session-local revision; changes when published inventory differs."
+            "description": "Session-local revision that changes when published inventory differs."
           },
           "session_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
-            "description": "Random API server session identifier; changes on restart."
+            "description": "Random API server session identifier that changes on restart."
           },
           "snapshot_change_age_ms": {
             "type": [
@@ -434,7 +434,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Milliseconds since published inventory content last changed; null before first publication. Not hardware freshness."
+            "description": "Milliseconds since the published inventory last changed, or null before the first publication. Individual device readings may be older."
           }
         },
         "required": [
@@ -462,12 +462,12 @@
           "snapshot_revision": {
             "type": "integer",
             "minimum": 0,
-            "description": "Session-local revision; changes when published inventory differs."
+            "description": "Session-local revision that changes when published inventory differs."
           },
           "session_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
-            "description": "Random API server session identifier; changes on restart."
+            "description": "Random API server session identifier that changes on restart."
           },
           "snapshot_change_age_ms": {
             "type": [
@@ -475,7 +475,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Milliseconds since published inventory content last changed; null before first publication. Not hardware freshness."
+            "description": "Milliseconds since the published inventory last changed, or null before the first publication. Individual device readings may be older."
           }
         },
         "required": [

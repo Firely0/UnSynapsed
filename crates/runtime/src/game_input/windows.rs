@@ -45,10 +45,8 @@ impl Block {
         }
         Self::configured(prefs)
     }
-    /// Review the configured shortcuts independently of the live Gaming
-    /// Mode switch. Gated sessions apply this mask only while Gaming Mode
-    /// is verified active; editing the mask still changes the approval.
-    pub(super) fn configured(prefs: &Preferences) -> Self {
+    /// Read the configured mask only after the saved enable policy is checked.
+    fn configured(prefs: &Preferences) -> Self {
         let mut mask = 0;
         for (label, bits) in [
             ("Disable Windows Key", 3),
@@ -230,6 +228,17 @@ fn finish_keys(keys: &mut State, mut release: impl FnMut(u8) -> Result<()>) -> R
     }
     result.and(keys.routing.finish())
 }
+#[cfg(test)]
+pub(super) fn declining_guard() -> Guard {
+    let (tx, rx) = mpsc::sync_channel(1);
+    Guard {
+        ping: Some(tx),
+        join: Some(thread::spawn(move || {
+            while rx.recv().is_ok() {}
+            bail!("declined release")
+        })),
+    }
+}
 impl Guard {
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
         let mouse = config.sources().any(|&k| Button::source(k));
@@ -360,7 +369,7 @@ impl Guard {
         }
         Ok(guard)
     }
-    fn finish(&mut self) -> Result<()> {
+    pub(super) fn finish(&mut self) -> Result<()> {
         self.ping.take();
         if let Some(thread) = self.join.take() {
             thread
@@ -417,8 +426,36 @@ mod tests {
         );
     }
     use super::*;
+    use crate::game_keys::{PANEL, field, section};
     #[test]
-    fn gaming_gate_reviews_shortcut_choices_not_the_live_switch() -> Result<()> {
+    fn linked_snap_tap_never_reblocks_advanced_shortcut_routes() -> Result<()> {
+        for pid in [0x02b3, 0x02b4] {
+            let p = &crate::catalog::PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let prefs = set.preferences.entry(set.selected.clone()).or_default();
+            prefs.insert(
+                preference_key("Customize", "Gaming Mode", "Enabled"),
+                Preference::Toggle(true),
+            );
+            for label in ["Disable Alt + Tab", "Disable Alt + F4"] {
+                prefs.insert(
+                    preference_key("Customize", "Gaming Mode", label),
+                    Preference::Toggle(true),
+                );
+            }
+            let tab = section(p).expect("Local Snap Tap support");
+            prefs.insert(
+                preference_key(tab, PANEL, "Enabled"),
+                Preference::Toggle(true),
+            );
+            let config = Config::saved(p, Some(&set))?;
+            assert_eq!(config.block, Block::default());
+            assert!(!config.pairs.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn gaming_gate_does_not_revive_disabled_shortcuts() -> Result<()> {
         use crate::catalog::PRODUCTS;
         use crate::games::{Game, LocalKeys};
         let p = &PRODUCTS[&0x0203];
@@ -449,15 +486,18 @@ mod tests {
         };
         let off = Config::saved(p, Some(&set))?;
         assert_eq!(off.gaming_only, Some(p.pid));
-        assert_eq!(off.block, Block(8));
-        assert_eq!(off.without_pairs().block, Block::default());
+        assert_eq!(off.block, Block::default());
+        assert_eq!(
+            off.effective(off.activation(false, false)).block,
+            Block::default()
+        );
         set.preferences
             .get_mut(&name)
             .unwrap()
             .insert(enabled, Preference::Toggle(true));
         let on = Config::saved(p, Some(&set))?;
-        assert_eq!(off, on);
-        assert_eq!(off.approval(&game)?, on.approval(&game)?);
+        assert_eq!(on.block, Block(8));
+        assert_ne!(off.approval(&game)?, on.approval(&game)?);
         set.preferences
             .get_mut(&name)
             .unwrap()

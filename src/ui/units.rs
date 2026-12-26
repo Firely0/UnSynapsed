@@ -49,6 +49,10 @@ impl Card {
 pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
     pub primary: Vec<u16>,
+    #[cfg(target_os = "macos")]
+    pub menu_temperatures: bool,
+    #[cfg(target_os = "macos")]
+    pub menu_temperatures_request: Option<bool>,
     pub cards: Vec<Card>,
     pub lighting_request: Option<bool>,
     pub language_request: Option<Language>,
@@ -166,6 +170,7 @@ impl App {
     fn swap_window(&mut self, other: &mut App) {
         std::mem::swap(&mut self.tray, &mut other.tray);
         std::mem::swap(&mut self.startup, &mut other.startup);
+        std::mem::swap(&mut self.temperatures, &mut other.temperatures);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
     }
@@ -175,6 +180,7 @@ pub(crate) struct Window {
     api: Option<crate::local_api::Server>,
     api_applied: Option<crate::local_api::Config>,
     api_retry_at: Option<Instant>,
+    api_next_publish: Option<Instant>,
     chroma: crate::chroma::Host,
     primary: Scope,
     main: Box<App>,
@@ -193,6 +199,7 @@ impl Window {
             api: None,
             api_applied: None,
             api_retry_at: None,
+            api_next_publish: None,
             chroma,
             primary,
             main,
@@ -209,6 +216,22 @@ impl Window {
         }
     }
     fn synchronize(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        {
+            let enabled = self.main.menu_temperatures();
+            self.foreground(|app| {
+                app.devices.menu_temperatures = enabled;
+                let readings = if enabled && app.tray.is_some() && !app.stopped {
+                    app.poll_temperatures(ctx);
+                    app.temperatures.latest()
+                } else {
+                    Default::default()
+                };
+                if let Some(tray) = &app.tray {
+                    tray.set_temperatures(readings);
+                }
+            });
+        }
         let game_lighting = self.main.game_lighting_enabled();
         self.main.devices.game_lighting = game_lighting;
         if !cfg!(test) {
@@ -260,11 +283,7 @@ impl Window {
                     pid,
                     number,
                     status: app.card_status(pid).to_owned(),
-                    charge: if Screen::dedicated(pid).is_some() {
-                        app.mouse_charge()
-                    } else {
-                        app.hardware.catalog_charge(pid)
-                    },
+                    charge: Self::cached_charge(app, pid),
                 });
             }
         }
@@ -358,16 +377,34 @@ impl Window {
             }
         });
     }
-    // Cached readings only; never open a device for the API.
+    // A docked mouse is listed under its cable product, but its cached values
+    // belong to the paired route. Never associate those values with the dock.
+    fn mouse_route(app: &App, pid: u16) -> u16 {
+        app.hardware.dock_route(pid).map_or(pid, |r| r.id)
+    }
+    fn cached_charge(app: &App, pid: u16) -> Option<(u8, bool)> {
+        if app.stopped || app.hardware.scan_failed() {
+            return None;
+        }
+        match Screen::dedicated(pid) {
+            Some(Screen::Pairing) => None,
+            Some(_) => {
+                let id = Self::mouse_route(app, pid);
+                if app.online && app.pid == id {
+                    app.snap.battery.map(|n| (n, app.snap.charging))
+                } else {
+                    app.hardware.route_charge(id)
+                }
+            }
+            None => app.hardware.catalog_charge(pid),
+        }
+    }
+
+    // Cached readings only. Never open a device for the API.
     fn cached_inventory(&self) -> Vec<InventoryEntry> {
         let mut rows = Vec::new();
         for pid in desktop::device_pids(&self.main.hardware) {
-            let charge = match Screen::dedicated(pid) {
-                Some(Screen::Pairing) => None,
-                Some(_) => self.main.mouse_charge(),
-                None if self.main.stopped => None,
-                None => self.main.hardware.catalog_charge(pid),
-            };
+            let charge = Self::cached_charge(&self.main, pid);
             rows.push((pid, 0, None, charge));
         }
         for card in &self.main.devices.cards {
@@ -385,14 +422,15 @@ impl Window {
             },
             None => &self.main,
         };
-        if app.stopped {
+        if app.stopped || app.hardware.scan_failed() {
             return (None, None);
         }
         if matches!(Screen::dedicated(pid), Some(screen) if screen != Screen::Pairing) {
-            return if app.online && app.pid == pid {
+            return if app.online && app.pid == Self::mouse_route(app, pid) {
                 (
-                    app.snap.hz,
-                    app.snap.complete(Section::Sensor).then_some(app.snap.dpi),
+                    app.snap.hz.or(app.snap.shared_hz),
+                    (app.snap.complete(Section::Sensor) && !app.snap.dpi.contains(&0))
+                        .then_some(app.snap.dpi),
                 )
             } else {
                 (None, None)
@@ -434,7 +472,7 @@ impl Window {
             return;
         }
         let config = self.main.api_config();
-        if self.api_applied.as_ref() != Some(&config) {
+        if self.api_applied.as_ref() != Some(config) {
             self.api.take();
             self.api_retry_at = None;
             self.api_applied = Some(config.clone());
@@ -451,6 +489,8 @@ impl Window {
             self.api.take();
             self.api_retry_at = Some(Instant::now() + API_RETRY_DELAY);
             self.main.devices.api_status = "API unavailable; check port or token";
+            ctx.request_repaint_after(API_RETRY_DELAY);
+            return;
         }
         if self.api.is_some() {
             return;
@@ -460,9 +500,10 @@ impl Window {
             ctx.request_repaint_after(wait);
             return;
         }
-        match crate::local_api::Server::start(&config) {
+        match crate::local_api::Server::start(config) {
             Ok(server) => {
                 self.api = Some(server);
+                self.api_next_publish = None;
                 self.api_retry_at = None;
                 self.main.devices.api_status = "Running";
             }
@@ -475,10 +516,18 @@ impl Window {
         }
     }
 
-    fn publish_api(&self) {
+    fn publish_api(&mut self, ctx: &Context) {
         let Some(api) = &self.api else {
             return;
         };
+        let now = Instant::now();
+        if let Some(next) = self.api_next_publish
+            && next > now
+        {
+            ctx.request_repaint_after(next - now);
+            return;
+        }
+        self.api_next_publish = Some(now + Duration::from_millis(200));
         let rows: Vec<_> = self
             .cached_inventory()
             .into_iter()
@@ -509,7 +558,7 @@ impl Window {
             }
             self.synchronize(ctx);
             self.synchronize_api(ctx);
-            self.publish_api();
+            self.publish_api(ctx);
             self.tray_choices();
         }
         if closing || waiting {
@@ -600,6 +649,18 @@ impl eframe::App for Window {
             }
             root.ctx().request_repaint();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(enabled) = self.foreground(|app| app.devices.menu_temperatures_request.take()) {
+            if !self
+                .primary
+                .run(|| self.main.save_menu_temperatures(enabled))
+                && self.active.is_some()
+                && let Some(error) = self.main.desk.message.take()
+            {
+                self.foreground(|app| app.info(error));
+            }
+            root.ctx().request_repaint();
+        }
         if let Some(dest) = next {
             self.navigate(dest);
             root.ctx().request_repaint();
@@ -641,6 +702,49 @@ mod tests {
                 assert!(!a.devices.presentation.active);
             });
         }
+    }
+
+    #[test]
+    fn api_keeps_mouse_readings_on_the_current_connection_and_unit() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = WIRED;
+        let app = &mut window.main;
+        app.pid = DOCK;
+        app.online = true;
+        app.hardware.connected = vec![DOCK];
+        app.hardware.paired_routes.insert(DOCK);
+        app.snap.hz = Some(8000);
+        app.snap.dpi = [3200, 3200];
+        app.snap.battery = Some(78);
+        app.snap.charging = true;
+        assert_eq!(Window::cached_charge(app, DOCK), None);
+        assert_eq!(Window::cached_charge(app, pid), Some((78, true)));
+        assert_eq!(
+            window.cached_performance(pid, None),
+            (Some(8000), Some([3200; 2]))
+        );
+        assert_eq!(
+            window.cached_performance(pid, Some(Unit::new(DOCK, b"other", 1))),
+            (None, None)
+        );
+        window.main.hardware.paired_routes.clear();
+        window.main.hardware.connected.push(pid);
+        assert_eq!(Window::cached_charge(&window.main, pid), None);
+        assert_eq!(window.cached_performance(pid, None), (None, None));
+        window.main.pid = pid;
+        window.main.snap.dpi = [0, 0];
+        assert_eq!(window.cached_performance(pid, None), (Some(8000), None));
+        window.main.stopped = true;
+        assert_eq!(Window::cached_charge(&window.main, pid), None);
+        assert_eq!(window.cached_performance(pid, None), (None, None));
+        window.main.stopped = false;
+        window
+            .main
+            .hardware
+            .refresh(Err("Scan failed".into()), false);
+        assert_eq!(Window::cached_charge(&window.main, pid), None);
+        assert_eq!(window.cached_performance(pid, None), (None, None));
     }
 
     #[test]

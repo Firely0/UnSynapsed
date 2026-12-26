@@ -666,12 +666,26 @@ impl App {
         {
             return;
         }
+        if let Some(s) = self.switching.queue.front()
+            && !self.games.still_requested(s)
+        {
+            self.switching.queue.pop_front();
+            return;
+        }
+        // Hybrid cleanup can temporarily block a profile write. Retain the
+        // selection until its original device is safe to switch.
+        if self
+            .switching
+            .queue
+            .front()
+            .is_some_and(|s| self.hybrid_switch_waiting(s.pid))
+        {
+            return;
+        }
         let Some(s) = self.switching.queue.pop_front() else {
             return;
         };
-        if self.games.still_requested(&s) {
-            self.begin_switch(s);
-        }
+        self.begin_switch(s);
     }
     pub(super) fn begin_switch(&mut self, s: Selection) {
         if !self.save_profile_edits() {

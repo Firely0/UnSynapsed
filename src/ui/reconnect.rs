@@ -903,6 +903,7 @@ impl App {
                         )
                     })
                     .flatten();
+                let retry = Handover::Selected(name.clone(), slot.clone());
                 let Some(w) = self.reconnect.get(unit) else {
                     continue;
                 };
@@ -914,6 +915,13 @@ impl App {
                 }
                 if let Some(request) = request {
                     w.rate = Handover::Applying;
+                    self.send(Job::RestoreSettings(Box::new(request)));
+                    if self.pending.is_none() {
+                        if let Some(w) = self.reconnect.get(unit) {
+                            w.rate = retry;
+                        }
+                        return;
+                    }
                     if self.hardware.selected == Some(pid) {
                         // A stop reply must not briefly present the old
                         // rule's desktop rate as the incoming live value.
@@ -924,12 +932,6 @@ impl App {
                                 *edit = None;
                             }
                         }
-                    }
-                    self.send(Job::RestoreSettings(Box::new(request)));
-                    if self.pending.is_none()
-                        && let Some(w) = self.reconnect.get(unit)
-                    {
-                        w.rate = Handover::Done;
                     }
                     return;
                 }

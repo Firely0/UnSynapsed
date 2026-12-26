@@ -150,13 +150,15 @@ impl Review {
     pub fn expired(&self) -> bool {
         self.examined.elapsed() >= TIMEOUT
     }
-    pub(super) fn claim(mut self, receiver: u16) -> Result<Link> {
+    fn validate(&mut self, receiver: u16) -> Result<()> {
         ensure!(
             !self.expired() && self.dock.pid == receiver,
             "Check the receiver again before continuing."
         );
-        self.inventory
-            .unchanged(&Inventory::read(&mut self.dock)?)?;
+        self.inventory.unchanged(&Inventory::read(&mut self.dock)?)
+    }
+    pub(super) fn claim(mut self, receiver: u16) -> Result<Link> {
+        self.validate(receiver)?;
         Ok(self.dock)
     }
     /// Read-only preflight before the worker releases any live sessions.
@@ -166,23 +168,15 @@ impl Review {
             self.inventory.known() && self.inventory.devices().any(|d| d.pid == pid),
             "Choose a paired device from this receiver."
         );
-        ensure!(
-            !self.expired() && self.dock.pid == receiver,
-            "Check the receiver again before continuing."
-        );
-        self.inventory.unchanged(&Inventory::read(&mut self.dock)?)
+        self.validate(receiver)
     }
 
     /// One SET, then independent read-back. A missing acknowledgment never
     /// triggers a second removal. Do not claim undo for a lost radio pairing.
-    pub fn remove(self, receiver: u16, pid: u16) -> Result<Inventory> {
+    pub fn remove(mut self, receiver: u16, pid: u16) -> Result<Inventory> {
+        self.validate_remove(receiver, pid)?;
         let before = self.inventory;
-        ensure!(
-            before.known() && before.devices().any(|d| d.pid == pid),
-            "Choose a paired device from this receiver."
-        );
         let mut dock = self.claim(receiver)?;
-        before.unchanged(&Inventory::read(&mut dock)?)?;
         // UMA's unbind payload has a product ID only, so its middleware
         // stays on the linker instead of selecting the mouse endpoint.
         let tx = if receiver == HYPERPOLLING {

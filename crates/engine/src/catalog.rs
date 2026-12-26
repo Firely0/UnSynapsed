@@ -1017,16 +1017,16 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                         zone,
                     }));
                 }
+                "smart-dim"
+                    if family == "Mouse"
+                        && matches!(variant, "Main" | "Receiver")
+                        && interface.is_some()
+                        && primary == "1F" =>
+                {
+                    controls.push(Control::SmartDimming);
+                }
                 _ => bail!("Unknown option {opt} on {pid:04X}"),
             }
-        }
-        if smart_dimming::unofficial_native(pid)
-            || (family == "Mouse"
-                && matches!(variant, "Main" | "Receiver")
-                && interface.is_some()
-                && smart_dimming::official_model(model))
-        {
-            controls.push(Control::SmartDimming);
         }
         if calibration::Family::model(model).is_some() && matches!(variant, "Main" | "Receiver") {
             ensure!(
@@ -1951,6 +1951,9 @@ impl Control {
         })
     }
     fn change(self, l: &mut Link, old: Value, new: Value) -> Result<()> {
+        self.change_from(l, old, new, None)
+    }
+    fn change_from(self, l: &mut Link, old: Value, new: Value, slot: Option<u8>) -> Result<()> {
         // One field per confirmation. Never retry an ambiguous write.
         ensure!(
             old != new
@@ -1960,7 +1963,7 @@ impl Control {
             "No change"
         );
         if self == Self::SmartDimming {
-            return smart_dimming::change(l, old, new);
+            return smart_dimming::change(l, old, new, slot);
         }
         let slot = self.edit_slot(l)?;
         if software_only_stages(l.pid) && matches!(self, Self::Dpi { .. }) {
@@ -2740,7 +2743,8 @@ impl Session {
             };
         }
         let (mut l, allowed) = self.0.take().context("Read controls first")?;
-        onboard::guard(&mut l, self.2.take())?;
+        let slot = self.2.take();
+        onboard::guard(&mut l, slot)?;
         ensure!(
             l.pid == c.pid && allowed.contains(&(c.control, c.previous)),
             "Control not available"
@@ -2754,7 +2758,7 @@ impl Session {
                 "Unsupported effect options for this device"
             );
         }
-        c.control.change(&mut l, c.previous, c.next)
+        c.control.change_from(&mut l, c.previous, c.next, slot)
     }
 }
 
@@ -5594,6 +5598,111 @@ mod tests {
         }
         assert_eq!((models.len(), routes), (20, 33));
         Ok(())
+    }
+
+    #[test]
+    fn smart_dimming_uses_the_actual_slot_and_production_decoder() -> Result<()> {
+        for (pid, receiver, slot) in [
+            (0xaa, None, 1),
+            (0xab, Some((0xa4, false)), 1),
+            (0xcd, None, 3),
+        ] {
+            for (raw, level) in [(0, 50), (1, 25), (2, 0)] {
+                let mut sim = Simulated {
+                    receiver,
+                    ..Default::default()
+                };
+                sim.values.insert((5, 4, 0, 0), vec![slot]);
+                sim.values.insert((7, 0x13, slot, 0), vec![slot, 0, 1]);
+                let writes = sim.writes.clone();
+                let mut link = Link {
+                    pid,
+                    io: Box::new(sim),
+                };
+                let c = Control::SmartDimming;
+                let before = c.read(&mut link)?;
+                assert_eq!(before, Value::SmartDimming(false, 25));
+                let next = Value::SmartDimming(true, level);
+                c.change(&mut link, before, next)?;
+                assert_eq!(c.read(&mut link)?, next);
+                assert_eq!(*writes.borrow(), [vec![0x1f, 7, 0x13, slot, 1, raw]]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smart_dimming_cannot_follow_a_slot_switch_after_the_session_check() {
+        struct Switched(Simulated);
+        impl crate::link::Transport for Switched {
+            fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+                self.0.send(data)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                let reply = self.0.recv()?;
+                if self.0.last[6..8] == [5, 0x84] {
+                    self.0.values.insert((5, 4, 0, 0), vec![2]);
+                }
+                Ok(reply)
+            }
+        }
+
+        let mut sim = Simulated::default();
+        let writes = sim.writes.clone();
+        sim.values.insert((5, 4, 0, 0), vec![1]);
+        for slot in [1, 2] {
+            sim.values.insert((7, 0x13, slot, 0), vec![slot, 0, 1]);
+        }
+        let pid = 0xcd;
+        let control = Control::SmartDimming;
+        let previous = Value::SmartDimming(false, 25);
+        let link = Link {
+            pid,
+            io: Box::new(Switched(sim)),
+        };
+        let mut session = Session(Some((link, vec![(control, previous)])), None, Some(1));
+        let result = session.apply(Change {
+            pid,
+            control,
+            previous,
+            next: Value::SmartDimming(true, 50),
+        });
+        assert!(writes.borrow().is_empty(), "must keep slot 1 pinned");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn smart_dimming_rejects_invalid_replies_stale_targets_and_unverified_writes() {
+        for (pid, bytes, expected) in [
+            (0xaa, vec![2, 0, 1], 0),
+            (0xaa, vec![1, 2, 1], 0),
+            (0xaa, vec![1, 0, 3], 0),
+            (0xaa, vec![1, 0], 0),
+            (0xaa, vec![1, 0, 0], 0),
+            (0xab, vec![1, 0, 1], 0),
+            (0xaa, vec![1, 0, 1], 1),
+        ] {
+            let mut sim = Simulated {
+                ignore_write: true,
+                ..Default::default()
+            };
+            sim.values.insert((7, 0x13, 1, 0), bytes);
+            let writes = sim.writes.clone();
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            assert!(
+                Control::SmartDimming
+                    .change(
+                        &mut link,
+                        Value::SmartDimming(false, 25),
+                        Value::SmartDimming(true, 50)
+                    )
+                    .is_err()
+            );
+            assert_eq!(writes.borrow().len(), expected);
+        }
     }
 
     #[test]

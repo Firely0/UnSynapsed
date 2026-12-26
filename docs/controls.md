@@ -17,6 +17,36 @@ Acceleration have separate switches. On five-step wheels you can enter 1–5
 in the number above the slider. Open the pairing utility to review compatible
 receivers. Scanning and pairing each require a separate action.
 
+## On-the-fly sensitivity (DPI 0)
+
+On supported mice, open **Performance > On-the-fly Sensitivity** and read
+controls for the current connection. Enable the feature and choose a DPI step.
+Use the **DPI 0 · Live sensitivity** slider to adjust the current DPI without
+creating an additional stored hardware stage.
+
+For wheel adjustment, select a mouse button in **Customize**, choose
+**On-the-fly Sensitivity** under **Mouse Function**, and save the assignment.
+Hold the assigned button while scrolling. Keep UnSynapsed running. Wheel
+adjustment requires a verified mouse input source; if the source is ambiguous,
+use the live slider or supported DPI up/down controls instead. If prompted,
+read controls again on the same mouse and active profile. Support depends on
+the connection and sensor; independent X/Y settings can prevent live adjustment.
+
+## Advanced Shortcut Control (Beta)
+
+On supported BlackWidow V4 Pro 75% USB and receiver connections on Windows,
+open Gaming Mode and enable **Advanced Shortcut Control**. This optional
+profile preference is disabled by default. The native Gaming Mode indicator
+and firmware Windows-key behavior remain in use. Alt+Tab and Alt+F4 pass
+through unless selected for blocking; software blocking affects all keyboards.
+
+Keep UnSynapsed running. During activation or a profile transition, wait for
+**Loading…** to finish before changing Gaming Mode or shortcut choices. If
+activation fails, review the reported error and use **Retry** when offered.
+Close other controllers before retrying. UnSynapsed attempts to restore its
+own temporary Driver Mode session on stop or normal exit; it does not take
+over an unknown software-mode session. Closing to the tray is not a full exit.
+
 ## Polling rates
 
 Look for **Polling Rate** under **Performance** or **Customize**. Available

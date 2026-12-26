@@ -1,26 +1,19 @@
-//! Held DPI wheel gesture; platform-specific input, shared device safety.
+//! Limit wheel interception and queued changes to the lifetime of a
+//! deliberate held shortcut on the same mouse and profile.
 use super::*;
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
 #[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows::Wheel;
+use crate::catalog::sensitivity::gesture::Wheel;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::Wheel;
-
+use std::time::Instant;
 pub(super) struct Gesture {
     link: Link,
     targets: Targets,
-    profile: String,
+    scope: sensitivity::Scope,
     sensor: Sensor,
-    slot: u8,
     step: i32,
-    owner: Arc<()>,
     wheel: Wheel,
     start: Instant,
     pending: Option<RequestId>,
@@ -29,41 +22,45 @@ impl Gesture {
     pub(super) fn pid(&self) -> u16 {
         self.sensor.pid
     }
-    fn start(app: &App, link: Link, sensor: Sensor, slot: u8) -> anyhow::Result<Self> {
+    fn start(app: &App, link: Link, sensor: Sensor) -> anyhow::Result<Self> {
+        let scope = app
+            .sensitivity_scope(sensor)
+            .ok_or_else(|| anyhow::anyhow!("Read controls on the same mouse first"))?;
+        // The same receiver may also expose a keyboard's wheel.
+        anyhow::ensure!(
+            !app.fly_shared_source(sensor),
+            "Wheel adjustment requires one mouse input source. Disconnect other pointers or use DPI up and down."
+        );
+        #[cfg(windows)]
+        let unit = scope.unit;
         Ok(Self {
             link: link.clone(),
             targets: Targets::capture(app),
-            profile: Self::profile(app, sensor.model),
+            scope,
             sensor,
-            slot,
             step: sensitivity::fly_step(app, sensor.model),
-            owner: Arc::new(()),
+            #[cfg(windows)]
+            wheel: Wheel::start(link.chord.usage, unit, app.wake.clone())?,
+            #[cfg(target_os = "macos")]
             wheel: Wheel::start(link.chord.usage, app.wake.clone())?,
             start: Instant::now(),
             pending: None,
         })
     }
-    fn profile(app: &App, model: u16) -> String {
-        app.library
-            .products
-            .get(&model)
-            .map(|p| p.selected.clone())
-            .unwrap_or_else(|| "Default".into())
+    pub(super) fn same_target(&self, app: &App) -> bool {
+        self.targets == Targets::capture(app)
+            && app.sensitivity_scope(self.sensor).as_ref() == Some(&self.scope)
     }
     fn current(&self, app: &App) -> bool {
         self.start.elapsed() < Duration::from_secs(120)
             && sensitivity::fly_enabled(app, self.sensor.model)
-            && self.wheel.alive.load(Ordering::Acquire)
+            && self.wheel.live()
             && crate::controls::pressed(self.link.chord.usage).unwrap_or(false)
             && app.global_links().contains(&self.link)
             && app.shortcuts.registry.registered(self.link.chord)
-            && self.targets == Targets::capture(app)
-            && self.profile == Self::profile(app, self.sensor.model)
-            && app
-                .shortcut_sensor(self.sensor.model)
-                .is_some_and(|s| s.pid == self.sensor.pid)
+            && self.same_target(app)
+            && self.step == sensitivity::fly_step(app, self.sensor.model)
             && (app.pending.is_none() || app.pending == self.pending)
-            && !app.switching_busy()
     }
 }
 impl App {
@@ -93,20 +90,9 @@ impl App {
         else {
             return;
         };
-        let slot = if model == WIRED {
-            Some(self.snap.slot).filter(|&s| s != 0)
-        } else if crate::catalog::onboard::spec(sensor.pid).is_some_and(|s| s.slots > 1) {
-            self.active_catalog_slot(sensor.pid)
-        } else {
-            Some(1)
-        };
-        let Some(slot) = slot else {
-            self.info("Read the mouse profile before using On-the-fly Sensitivity.");
-            return;
-        };
-        match Gesture::start(self, link, sensor, slot) {
+        match Gesture::start(self, link, sensor) {
             Ok(gesture) => self.shortcuts.fly = Some(gesture),
-            Err(e) => self.info(format!("Could not start On-the-fly Sensitivity. {e:#}")),
+            Err(e) => self.info(format!("{e:#}")),
         }
     }
     pub(super) fn poll_fly(&mut self, ctx: &Context) {
@@ -114,27 +100,31 @@ impl App {
             return;
         };
         #[cfg(target_os = "macos")]
-        let _ = gesture.wheel.refresh();
+        gesture.wheel.refresh();
         if !gesture.current(self) {
+            #[cfg(windows)]
+            if let Some(e) = gesture.wheel.error() {
+                self.info(format!("{e:#}"));
+            }
             if self.hardware.selected == Some(gesture.pid()) {
                 self.hardware.queue_read(gesture.pid());
             }
             return;
         }
         if self.scene_ready() {
-            let ticks = gesture.wheel.ticks.swap(0, Ordering::AcqRel);
+            let ticks = gesture.wheel.take();
             if ticks != 0 {
                 self.send(Job::Sensitivity(crate::catalog::sensitivity::Request {
                     sensor: gesture.sensor,
                     action: Adjustment::OnTheFly,
                     trigger: crate::catalog::sensitivity::Trigger::Wheel(
                         gesture.link.chord.usage,
-                        Arc::downgrade(&gesture.owner),
+                        gesture.wheel.lease(),
                         ticks,
                         gesture.step,
                     ),
-                    expected: Some(gesture.slot),
-                    expected_key: None,
+                    expected: Some(gesture.scope.slot),
+                    expected_key: gesture.scope.key.clone(),
                 }));
                 gesture.pending = self.pending;
                 if gesture.pending.is_none() {

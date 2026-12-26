@@ -102,7 +102,7 @@ impl Session {
             self.hybrid_backend
                 && next != Keys::default()
                 && next == hybrid::keys(next.tab, next.close),
-            "Hybrid shortcut update not authorized"
+            "Advanced Shortcut Control shortcut update not authorized"
         );
         if let Some(guard) = self.guard.as_mut() {
             guard.update_hybrid_keys(next)?;

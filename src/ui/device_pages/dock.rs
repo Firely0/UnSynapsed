@@ -10,6 +10,7 @@ impl App {
             self.standalone_dock_cards(ui);
             return;
         }
+        self.dock_light = None;
         let zone = DOCK_ZONE;
         let connected = self.online && route(self.pid).paired().is_some();
         let saved = self.p.lights.get(&zone).copied();
@@ -216,7 +217,8 @@ impl App {
     }
     fn standalone_dock_cards(&mut self, ui: &mut Ui) {
         let Some(unit) = self.hardware.arrival(DOCK) else {
-            caption(ui, tr("Refresh the device."));
+            self.dock_light = None;
+            caption(ui, tr("Refresh the device before changing this setting."));
             return;
         };
         if self.dock_light.is_some_and(|(old, _, _)| old != unit) {
@@ -230,9 +232,13 @@ impl App {
             if let Some((_, before, mut light)) = self.dock_light {
                 card(ui, |ui| {
                     heading(ui, tr("BRIGHTNESS"));
-                    let mut on = !light.disabled;
-                    field_switch(ui, &mut on, "");
-                    light.disabled = !on;
+                    let mut on = light.brightness() != 0;
+                    if field_switch(ui, &mut on, "").changed() {
+                        light.disabled = !on;
+                        if on && light.level == 0 {
+                            light.level = Light::for_zone(DOCK_ZONE).level;
+                        }
+                    }
                     amount(
                         ui,
                         "standalone-dock-level",
@@ -245,6 +251,9 @@ impl App {
                 });
                 card(ui, |ui| {
                     heading(ui, tr("EFFECTS"));
+                    if light.brightness() == 0 {
+                        caption(ui, tr("Turn up brightness to see this effect."));
+                    }
                     ComboBox::from_id_salt("standalone-dock-effect")
                         .selected_text(tr(FX
                             .get(light.effect as usize)
@@ -252,11 +261,16 @@ impl App {
                             .unwrap_or("Select…")))
                         .show_ui(ui, |ui| {
                             for effect in [1u8, 2, 3, 4, 6] {
-                                ui.selectable_value(
-                                    &mut light.effect,
-                                    effect,
-                                    tr(FX[effect as usize]),
-                                );
+                                if ui
+                                    .selectable_value(
+                                        &mut light.effect,
+                                        effect,
+                                        tr(FX[effect as usize]),
+                                    )
+                                    .changed()
+                                {
+                                    light.random = false;
+                                }
                             }
                         });
                     if light.effect == 2 {
@@ -269,12 +283,23 @@ impl App {
                         preset::dock_color(ui, "Color 2", &mut light.alt);
                     }
                     if light.effect == 4 {
-                        check_option(ui, &mut light.reverse, tr("Direction"));
+                        ui.label(tr("Direction"));
+                        let mut direction = usize::from(light.reverse);
+                        let (r, _) = ui.allocate_exact_size(vec2(116., 36.), Sense::hover());
+                        segments(
+                            ui,
+                            r,
+                            "standalone-wave-direction",
+                            &["←", "→"],
+                            &mut direction,
+                        );
+                        light.reverse = direction == 1;
                         ui.add(Slider::new(&mut light.speed, 1..=3).text(tr("Speed")));
                     }
                     if ui
                         .add_enabled(
-                            light != before && matches!(light.effect, 1..=4 | 6),
+                            !light.matches_device(&before.light)
+                                && matches!(light.effect, 1..=4 | 6),
                             Button::new(tr("Apply")),
                         )
                         .clicked()

@@ -31,7 +31,7 @@ impl<T: Send + 'static> Pending<T> {
         Self::spawn_cancellable(move |_| run())
     }
 
-    fn spawn_cancellable(
+    pub(super) fn spawn_cancellable(
         run: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -39,11 +39,11 @@ impl<T: Send + 'static> Pending<T> {
         let flag = Arc::clone(&cancel);
         std::thread::Builder::new()
             .name("local-import".into())
-            .spawn(move || {
+            .spawn(crate::catalog::units::scoped(move || {
                 if !flag.load(Ordering::Relaxed) {
                     let _ = tx.send(run(&flag));
                 }
-            })?;
+            }))?;
         Ok(Self(rx, cancel))
     }
     // Keep ownership with the caller until the worker has started.
@@ -52,21 +52,16 @@ impl<T: Send + 'static> Pending<T> {
         run: impl FnOnce(I) -> Result<T> + Send + 'static,
     ) -> std::result::Result<Self, (I, anyhow::Error)> {
         let (input_tx, input_rx) = mpsc::channel();
-        let (tx, rx) = mpsc::channel();
-        if let Err(error) = std::thread::Builder::new()
-            .name("local-import".into())
-            .spawn(move || {
-                if let Ok(input) = input_rx.recv() {
-                    let _ = tx.send(run(input));
-                }
-            })
-        {
-            return Err((input, error.into()));
-        }
+        let task = match Self::spawn(move || {
+            run(input_rx.recv().context("The import stopped. Try again.")?)
+        }) {
+            Ok(task) => task,
+            Err(error) => return Err((input, error)),
+        };
         input_tx
             .send(input)
             .map_err(|error| (error.0, anyhow!("The import stopped. Try again.")))?;
-        Ok(Self(rx, Arc::new(AtomicBool::new(false))))
+        Ok(task)
     }
     pub(super) fn poll(&self, ctx: &Context) -> Option<Result<T>> {
         match self.0.try_recv() {
@@ -99,7 +94,7 @@ impl Source {
             Self::Product(pid) => Some(pid),
         };
         detect()
-            .filter(|dir| dir.join("CURRENT").is_file())
+            .filter(|dir| database_folder(dir))
             .map(|dir| Input::Database(dir, product))
             .ok_or(product)
     }
@@ -108,14 +103,11 @@ impl Source {
 impl Input {
     fn start(self, library: &Library, model: &'static Model) -> Dialog {
         let before = library.clone();
-        match Pending::spawn_cancellable(move |cancel| {
+        reading(move |cancel| {
             self.read_cancellable(before, model, cancel)
                 .map(Box::new)
                 .map(Transfer::Checked)
-        }) {
-            Ok(task) => Dialog::Working(task, Phase::Reading),
-            Err(e) => Dialog::Message(format!("Could not start import. {e:#}")),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -140,6 +132,10 @@ impl Input {
                 None,
             ),
             Self::Database(dir, product) => {
+                anyhow::ensure!(
+                    database_folder(&dir),
+                    "Use the full path to the folder that contains CURRENT."
+                );
                 Change::database(before, model, &dir, product, true, false)
             }
         }
@@ -147,6 +143,7 @@ impl Input {
 }
 
 enum Transfer {
+    Folder(Option<u16>),
     File(Box<files::Picker>),
     Checked(Box<Change>),
     Written(PathBuf),
@@ -175,6 +172,13 @@ enum Dialog {
     Working(Pending<Transfer>, Phase),
     Review(Box<Recovery>, String),
     Message(String),
+}
+
+fn reading(run: impl FnOnce(&AtomicBool) -> Result<Transfer> + Send + 'static) -> Dialog {
+    match Pending::spawn_cancellable(run) {
+        Ok(task) => Dialog::Working(task, Phase::Reading),
+        Err(e) => Dialog::Message(format!("Could not start import. {e:#}")),
+    }
 }
 
 fn start(phase: Phase, run: impl FnOnce() -> Result<Transfer> + Send + 'static) -> Dialog {
@@ -287,7 +291,10 @@ impl Dialog {
                 if browser.path_row(ui, path, file_browser::Kind::Folder, tr("Database folder"))
                     || changed
                 {
-                    *selected = database_folder(path);
+                    // Validate the marker only on the worker after Import.
+                    // A pasted path can be a slow or unavailable network share.
+                    let dir = file_browser::input_path(path);
+                    *selected = dir.is_absolute().then(|| dir.to_owned());
                 }
                 if !path.is_empty() && selected.is_none() {
                     caption(
@@ -355,9 +362,8 @@ impl Dialog {
     }
 }
 
-fn database_folder(path: &str) -> Option<PathBuf> {
-    let dir = file_browser::input_path(path);
-    (dir.is_absolute() && dir.join("CURRENT").is_file()).then(|| dir.to_owned())
+fn database_folder(dir: &std::path::Path) -> bool {
+    dir.is_absolute() && dir.join("CURRENT").is_file()
 }
 
 #[derive(Default)]
@@ -383,16 +389,23 @@ impl App {
         if self.load_error.is_some() {
             self.imports.deferred = false;
         } else if !self.import_modal() {
-            self.imports.dialog = Some(match source.resolve(|| synapse::default_store().ok()) {
-                Ok(input) => input.start(&self.library, route(self.pid).model),
-                Err(product) => Dialog::Folder {
-                    product,
-                    path: String::new(),
-                    selected: None,
-                    browser: Default::default(),
-                },
-            });
+            let before = self.library.clone();
+            let model = route(self.pid).model;
+            self.imports.dialog = Some(reading(move |cancel| {
+                match source.resolve(|| synapse::default_store().ok()) {
+                    Ok(input) => input
+                        .read_cancellable(before, model, cancel)
+                        .map(Box::new)
+                        .map(Transfer::Checked),
+                    Err(product) => Ok(Transfer::Folder(product)),
+                }
+            }));
         }
+    }
+
+    // Use the same checked save and close protection as a later import.
+    pub(super) fn save_setup_import(&mut self, review: Change) {
+        self.imports.dialog = self.accept_step(Transfer::Accepted(Box::new(review)));
     }
 
     pub(super) fn review_recovery(&mut self) {
@@ -405,6 +418,12 @@ impl App {
 
     fn accept_step(&mut self, step: Transfer) -> Option<Dialog> {
         match step {
+            Transfer::Folder(product) => Some(Dialog::Folder {
+                product,
+                path: String::new(),
+                selected: None,
+                browser: Default::default(),
+            }),
             Transfer::File(picker) => Some(Dialog::Profiles(picker)),
             Transfer::Written(path) => Some(Dialog::Written(path)),
             Transfer::Checked(change) => Some(Dialog::Confirm(change)),
@@ -430,7 +449,7 @@ impl App {
                 if self.load_error.is_some()
                     || self.library != change.before
                     || route(self.pid).model.key != change.model.key
-                    || change.pending()
+                    || !change.can_save()
                 {
                     return Some(Dialog::Message(
                         "The library changed while reading. Try again.".into(),
@@ -458,6 +477,15 @@ impl App {
                 let first = change.before.macros.len();
                 self.macro_library_changed();
                 self.library = change.after;
+                self.review_changed_links();
+                if self.welcome.is_some() {
+                    self.restore_imported_profiles(&change.before);
+                    if first == 0 && !self.library.macros.is_empty() && !self.dirty() {
+                        self.first_macro();
+                    }
+                    self.complete_setup_import();
+                    return None;
+                }
                 if change.macros_only {
                     self.macro_imported(first, change.report);
                     None
@@ -469,38 +497,42 @@ impl App {
         }
     }
 
-    // Modal content blocks the ordinary header. Preserve only native window
-    // operations in the title strip, never navigation or device actions.
-    fn import_window_controls(&mut self, ctx: &Context) {
-        let Some(pos) = ctx.input(|i| {
-            i.pointer
-                .primary_pressed()
-                .then(|| i.pointer.interact_pos())
-                .flatten()
-        }) else {
-            return;
+    // Only a gesture on the backdrop may operate the disabled title bar.
+    // A small window can place a modal control or popup over that same strip.
+    pub(super) fn import_window_controls(&mut self, backdrop: &Response, writing: bool) -> bool {
+        let ctx = &backdrop.ctx;
+        let drag = backdrop.drag_started_by(PointerButton::Primary);
+        if Popup::is_any_open(ctx) || !(drag || backdrop.clicked()) {
+            return false;
+        }
+        let Some(pos) = backdrop.interact_pointer_pos() else {
+            return false;
         };
         let r = ctx.content_rect();
-        if pos.y < r.top() || pos.y >= r.top() + 40. || !r.contains(pos) {
-            return;
+        let title = r.with_max_y(r.top() + 40.);
+        let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        if !title.contains(origin) {
+            return false;
         }
-        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let right = r.right() - pos.x;
-        if right <= 48. {
-            if !self.writing_import() {
+        let right = r.right() - origin.x;
+        if drag {
+            if right > 144. {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+        } else if right <= 48. {
+            if !writing {
                 self.close_window(ctx);
             }
-        } else if right <= 96. {
+        } else if right <= 96. || (right > 144. && backdrop.double_clicked()) {
+            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
         } else if right <= 144. {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-        } else {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        true
     }
 
     pub(super) fn import_screen(&mut self, ctx: &Context) {
-        self.import_window_controls(ctx);
         let Some(mut dialog) = self.imports.dialog.take() else {
             if let Some(error) = &self.load_error
                 && !self.imports.deferred
@@ -518,6 +550,7 @@ impl App {
                     })
                     .inner
                 });
+                self.import_window_controls(&ask.backdrop_response, false);
                 if ask.inner {
                     self.review_recovery();
                 }
@@ -532,6 +565,7 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         let modal = Modal::new(Id::new("library-transfer")).show(ctx, |ui| dialog.body(ui));
+        let title = self.import_window_controls(&modal.backdrop_response, writing);
         let restore = modal.inner == Action::Restore;
         let close = modal.inner == Action::Close;
         if restore && let Dialog::Review(plan, _) = dialog {
@@ -539,7 +573,7 @@ impl App {
                 let (library, backup) = plan.restore(model)?;
                 Ok(Transfer::Restored(library, backup))
             }));
-        } else if !writing && (close || modal.should_close()) {
+        } else if !writing && (close || (!title && modal.should_close())) {
             // Process Cancel before a concurrently completed read can start saving.
             ctx.request_repaint();
         } else if let Dialog::Profiles(picker) = dialog {
@@ -586,25 +620,108 @@ mod tests {
     use crate::bindings::Step as Event;
 
     #[test]
+    fn minimizing_during_import_does_not_cancel_the_dialog() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.imports.dialog = Some(Dialog::Message("Import complete".into()));
+        let pos = pos2(720., 20.);
+        let mut frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 840., 560.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.import_screen(ui.ctx()),
+            )
+        };
+        for _ in 0..4 {
+            frame(vec![eframe::egui::Event::PointerMoved(pos)]);
+        }
+        let button = |pressed| eframe::egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let minimized = |out: FullOutput| {
+            out.viewport_output
+                .get(&ViewportId::ROOT)
+                .is_some_and(|cmd| cmd.commands.contains(&ViewportCommand::Minimized(true)))
+        };
+        assert!(!minimized(frame(vec![button(true)])));
+        assert!(minimized(frame(vec![button(false)])));
+        assert!(matches!(app.imports.dialog, Some(Dialog::Message(_))));
+    }
+
+    #[test]
+    fn import_workers_keep_the_editor_scope_even_after_the_user_returns() -> Result<()> {
+        use crate::catalog::units::{self, Scope, Unit};
+        let unit = Unit::new(0x022b, b"test keypad", 7);
+        let (read, refresh) = Scope::Device(unit).run(|| {
+            let read = Pending::spawn(|| Ok(units::selected()));
+            let refresh = Pending::spawn_with_input(42, |id| Ok((id, units::selected())));
+            (read, refresh)
+        });
+        assert_eq!(read?.0.recv_timeout(Duration::from_secs(5))??, Some(unit));
+        let refresh = refresh.map_err(|(_, error)| error)?;
+        assert_eq!(
+            refresh.0.recv_timeout(Duration::from_secs(5))??,
+            (42, Some(unit))
+        );
+        assert!(units::selected().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_setup_import_updates_the_editor_and_exits_once() -> Result<()> {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let dir = tempfile::tempdir()?;
+        app.test_desktop(&dir);
+        app.welcome = Some(welcome::Welcome::new());
+        app.page = Screen::Settings;
+        let path = dir.path().join("macro.json");
+        let seq = Sequence {
+            name: "Demo".into(),
+            steps: vec![Event::Down(4), Event::Up(4)],
+        };
+        let bytes = serde_json::to_vec(&[&seq])?;
+        std::fs::write(&path, &bytes)?;
+        let change =
+            Input::Macros(vec![path.clone()]).read(app.library.clone(), route(app.pid).model)?;
+        // Simulate the completion only. No trial writes a real library.
+        assert!(app.accept_step(Transfer::Saved(Box::new(change))).is_none());
+        assert!(app.welcome.is_none() && app.page == Screen::Dashboard);
+        assert_eq!(app.library.macros, vec![seq]);
+        assert_eq!(std::fs::read(path)?, bytes);
+        assert!(app.start_desktop() && app.welcome.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn profile_import_preserves_the_requested_model_with_a_copied_database() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let folder = dir.path().join("Synapse copy");
         std::fs::create_dir(&folder)?;
         let pasted = format!("  \"{}\"  ", folder.display());
-        assert!(database_folder(&pasted).is_none());
+        assert!(!database_folder(file_browser::input_path(&pasted)));
         assert!(matches!(Source::Profiles.resolve(|| None), Err(None)));
         assert!(matches!(
             Source::Product(0xa7).resolve(|| Some(folder.clone())),
             Err(Some(0xa7))
         ));
         std::fs::write(folder.join("CURRENT"), "MANIFEST-000001\n")?;
-        assert_eq!(database_folder(&pasted), Some(folder.clone()));
-        assert!(database_folder(&folder.join("CURRENT").to_string_lossy()).is_none());
+        assert!(database_folder(file_browser::input_path(&pasted)));
+        assert!(!database_folder(&folder.join("CURRENT")));
         for (source, expected) in [
             (Source::Profiles, None),
             (Source::Product(0xa7), Some(0xa7)),
         ] {
-            let input = source.resolve(|| database_folder(&pasted)).unwrap();
+            let input = source
+                .resolve(|| Some(file_browser::input_path(&pasted).to_owned()))
+                .unwrap();
             assert!(
                 matches!(input, Input::Database(ref path, selection) if path == &folder && selection == expected)
             );

@@ -718,7 +718,7 @@ impl App {
     fn brightness_zones_ready(&self, pid: u16) -> bool {
         self.hardware.selected == Some(pid)
             && self.hardware.connected.contains(&pid)
-            && self.hardware.reading != Some(pid)
+            && !self.hardware.pending_read(pid)
             && !self.catalog_preview(pid)
             && self.hardware.readings.iter().any(|(c, result, _)| {
                 matches!(c, crate::catalog::Control::Zone { .. }) && result.is_ok()
@@ -1680,6 +1680,13 @@ impl App {
                         self.port_card(ui, p, &mut form);
                     });
                     groups.retain(|g| g.name != "ARGB Port");
+                }
+                if p.pid == crate::catalog::vent::PAD && section == "Performance"
+                    && groups.iter().any(|g| g.name == "Fan Control") {
+                    ui.push_id((self.card_scope(p), section, "Fan Control"), |ui| {
+                        card(ui, |ui| self.fan_card(ui, p, &mut form));
+                    });
+                    groups.retain(|g| g.name != "Fan Control");
                 }
                 if !groups.is_empty() {
                     self.render_columns(ui, p, section, &groups, &mut form, live);

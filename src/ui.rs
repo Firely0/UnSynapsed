@@ -148,6 +148,7 @@ pub struct App {
     devices: units::Navigation,
     tray: Option<crate::tray::Tray>,
     notices: notifications::State,
+    temperatures: crate::catalog::system::cooling::TemperatureHistory,
     exit_after_io: bool,
     close_after_edits: bool,
     closing: bool,
@@ -181,7 +182,7 @@ pub struct App {
     welcome: Option<welcome::Welcome>,
     imports: imports::Imports,
     pair: wireless::PairDialog,
-    dock_light: Option<(crate::catalog::units::Unit, Light, Light)>,
+    dock_light: Option<(crate::catalog::units::Unit, crate::device::DockLight, Light)>,
     wifi: wireless::WifiDialog,
     artwork: art::Artwork,
     desk: desktop::Desktop,
@@ -260,6 +261,10 @@ impl App {
         }
         a
     }
+    fn poll_temperatures(&mut self, ctx: &Context) {
+        ctx.request_repaint_after(self.temperatures.poll(&self.wake));
+    }
+
     fn workspace(ctx: &Context) -> Self {
         Self::with_art(ctx, art::Artwork::load(ctx))
     }
@@ -277,6 +282,7 @@ impl App {
             playback_errors: Default::default(),
             tray: None,
             notices: Default::default(),
+            temperatures: Default::default(),
             exit_after_io: false,
             close_after_edits: false,
             closing: false,
@@ -393,13 +399,13 @@ impl App {
     // Background links don't own a UI completion, but must pin the same
     // physical arrival as an interactive edit.
     fn submit(&mut self, job: Job) -> anyhow::Result<RequestId> {
-        let arrival = job.profile_pid().and_then(|pid| self.hardware.arrival(pid));
+        let arrival = job.arrival_pid().and_then(|pid| self.hardware.arrival(pid));
         self.worker.submit_on(job, arrival)
     }
     fn send(&mut self, job: Job) {
         // A new UI operation invalidates a held wheel gesture. Its own
         // request temporarily takes the gesture out of Shortcuts.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.stop_fly();
         // Auto-detect on an already open route is a read. Reopening it
         // tears down local settings and would also synthesize an arrival.
@@ -562,7 +568,7 @@ impl App {
             if self.hybrid_waiting_for_off(change.pid)
                 && change.next != crate::catalog::Value::Toggle(false)
             {
-                self.info("Switch Gaming Mode off to rearm Hybrid.");
+                self.info("Switch Gaming Mode off to rearm Advanced Shortcut Control.");
                 return;
             }
             if self.hybrid_change_relevant(change.pid) {
@@ -641,7 +647,7 @@ impl App {
                     Job::Boss(_) => temporary && pid == crate::product::boss::MODEL,
                     Job::Button(target, _) => temporary && target.pid == pid,
                     Job::StoreButton(plan) => plan.target().pid == pid,
-                    Job::Inspect(id) => temporary && *id == pid,
+                    Job::Inspect(id) => *id == pid && session.blocks_inspect(),
                     Job::Pair(..) | Job::Unpair(..) => temporary,
                     _ => false,
                 };
@@ -1095,7 +1101,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         self.stop_fly();
                         self.msg = e;
                     }
@@ -1134,9 +1140,9 @@ impl App {
                 }
                 Reply::Dock(result) => self.pair.checked(result),
                 Reply::DockLight(unit, result) => {
-                    if self.hardware.arrival(DOCK) == Some(unit) {
+                    if completed && self.hardware.arrival(DOCK) == Some(unit) {
                         match result {
-                            Ok(light) => self.dock_light = Some((unit, light, light)),
+                            Ok(light) => self.dock_light = Some((unit, light, light.light)),
                             Err(e) => {
                                 self.dock_light = None;
                                 self.info(e);
@@ -1203,7 +1209,7 @@ impl App {
                     self.snap.profile.smart = false;
                     self.snap.profile.eco = false;
                     self.snap.cap_threshold = None;
-                    self.snap.hz = None;
+                    self.snap.update_polling(None);
                     self.info(&msg);
                     self.msg = msg;
                 }
@@ -1626,10 +1632,10 @@ impl App {
                     }
                     self.msg = msg;
                 }
-                Reply::Tick(power, charging, hz, status) => {
+                Reply::Tick(power, charging, rate, status) => {
                     self.snap.battery = power;
                     self.snap.charging = charging;
-                    self.snap.hz = hz;
+                    self.snap.update_polling(rate);
                     self.notice = status
                 }
             }

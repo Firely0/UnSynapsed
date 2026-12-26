@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod profile;
+pub use sensors::TemperatureHistory;
 pub(in crate::catalog) mod sensors;
 pub mod session;
 const THERMAL: u8 = 13;

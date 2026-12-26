@@ -2,6 +2,7 @@
 //! No class-wide input subscription and no paths from saved profiles.
 use super::super::protocol::{KEYPAD_WHEEL, PORTS, Source};
 use crate::catalog::devnode::Node;
+use crate::catalog::units::Unit;
 use crate::catalog::usb_windows::{nodes, paths_for, product};
 use anyhow::{Context, Result, ensure};
 use windows_sys::{
@@ -44,7 +45,7 @@ fn single(bus: &str, missing: &'static str, matches: impl Fn(&str) -> bool) -> R
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Route {
     Accessory(Vec<(Source, String)>),
-    Existing(String),
+    Existing { path: String, keypad: Option<Unit> },
 }
 
 fn child(input: &Node) -> Result<Option<String>> {
@@ -92,12 +93,16 @@ fn extended_parent(
     Ok(parent)
 }
 
-fn check_filters(pid: u16, present: u8, filtered: u8) -> Result<()> {
+/// Only the vendor filter on the extended keyboard can require routing
+/// keys away from an unfiltered boot keyboard. An isolated wheel, or an
+/// already filtered boot interface, needs no change of device mode.
+fn check_filters(pid: u16, present: u8, filtered: u8) -> Result<bool> {
     // The Tartarus V2 exposes a generic MI_00 boot keyboard alongside
     // RzDev_022b on MI_01&Col01. Its wheel is a separate MI_02 filter.
     // This exception applies only to the existing vendor backend.
     // https://us.forums.blizzard.com/en/d2r/t/bottom-half-of-the-screen-darkens-when-moving/129935
-    let required = if pid == 0x022b && present & 0b010 != 0 {
+    let route_keys = pid == 0x022b && present & 0b011 == 0b011 && filtered & 0b001 == 0;
+    let required = if route_keys {
         present & !0b001
     } else {
         present
@@ -109,7 +114,7 @@ fn check_filters(pid: u16, present: u8, filtered: u8) -> Result<()> {
         "The Razer filter is missing on USB interface MI_{}. Test the other controls separately.",
         PORTS[missing.trailing_zeros() as usize]
     );
-    Ok(())
+    Ok(route_keys)
 }
 
 /// Resolve the whole group before opening it. Prefer the independent
@@ -177,15 +182,17 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
     let (mut present, mut filtered) = (0, 0);
     for (index, input) in inputs {
         present |= 1 << index;
-        let upper = filter_ids(pid).any(|id| {
-            input
-                .contains(
-                    &DEVPKEY_Device_UpperFilters,
-                    DEVPROP_TYPE_STRING_LIST,
-                    &format!("RzDev_{id:04x}"),
-                )
-                .unwrap_or(false)
-        });
+        let mut upper = false;
+        for id in filter_ids(pid) {
+            if input.contains(
+                &DEVPKEY_Device_UpperFilters,
+                DEVPROP_TYPE_STRING_LIST,
+                &format!("RzDev_{id:04x}"),
+            )? {
+                upper = true;
+                break;
+            }
+        }
         if upper {
             filtered |= 1 << index;
         } else if let Some(id) = extended_parent(pid, index, || device.children())? {
@@ -200,19 +207,20 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
                     )?,
                 "Unexpected input interface. Reconnect this device and retry."
             );
-            if interface
-                .contains(
-                    &DEVPKEY_Device_LowerFilters,
-                    DEVPROP_TYPE_STRING_LIST,
-                    &format!("RzDev_{pid:04x}"),
-                )
-                .unwrap_or(false)
-            {
+            if interface.contains(
+                &DEVPKEY_Device_LowerFilters,
+                DEVPROP_TYPE_STRING_LIST,
+                &format!("RzDev_{pid:04x}"),
+            )? {
                 filtered |= 1 << index;
             }
         }
     }
-    check_filters(pid, present, filtered)?;
+    let keypad = if check_filters(pid, present, filtered)? {
+        Some(Unit::new(pid, &parent, device.arrival()?))
+    } else {
+        None
+    };
     let control = single("RZCONTROL", NO_CONTROL, |id| {
         exact(id, "RZCONTROL", pid, &["00", "01", "02"]) && crate::catalog::units::node(pid, id)
     })?;
@@ -228,7 +236,10 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
         "Expected one Razer control path, found {}. Reconnect the device.",
         paths.len()
     );
-    Ok(Route::Existing(paths.remove(0)))
+    Ok(Route::Existing {
+        path: paths.remove(0),
+        keypad,
+    })
 }
 
 /// Read PnP metadata on demand. Do not open a handle or request a mode
@@ -247,7 +258,9 @@ fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> Str
     let report = |label: &str, result: Result<Route>| {
         let status = match result {
             Ok(Route::Accessory(_)) => "UnSynapsed Controls detected.".to_owned(),
-            Ok(Route::Existing(_)) => "Razer filter detected. Synapse can stay closed.".to_owned(),
+            Ok(Route::Existing { .. }) => {
+                "Razer filter detected. Synapse can stay closed.".to_owned()
+            }
             Err(e) => format!("{e:#}"),
         };
         format!("{label}\n{status}")
@@ -312,7 +325,10 @@ mod tests {
         assert!(!independent.contains("private path"));
         let existing = describe_support(0x0053, |_, mask| {
             assert_eq!(mask, 0xfff);
-            Ok(Route::Existing("private path".into()))
+            Ok(Route::Existing {
+                path: "private path".into(),
+                keypad: None,
+            })
         });
         assert!(existing.contains("Razer filter detected"));
         assert!(!existing.contains("private path"));
@@ -330,8 +346,12 @@ mod tests {
 
     #[test]
     fn tartarus_v2_boot_keyboard_does_not_mask_the_filtered_keypad() {
-        assert!(check_filters(0x022b, 0b111, 0b110).is_ok());
-        assert!(check_filters(0x022b, 0b011, 0b010).is_ok());
+        assert!(check_filters(0x022b, 0b111, 0b110).unwrap());
+        assert!(check_filters(0x022b, 0b011, 0b010).unwrap());
+        for mask in [0b001, 0b011, 0b100, 0b111] {
+            assert!(!check_filters(0x022b, mask, mask).unwrap());
+            assert!(!check_filters(0x0244, mask, mask).unwrap());
+        }
         assert!(check_filters(0x022b, 0b011, 0b001).is_err());
         assert!(check_filters(0x022b, 0b111, 0b010).is_err());
         assert!(check_filters(0x022b, 0b100, 0).is_err());
@@ -339,7 +359,10 @@ mod tests {
         assert!(check_filters(0x0053, 0b110, 0b010).is_err());
         let message = describe_support(0x022b, |pid, mask| {
             if mask == Source::new(pid, 0).allowed() {
-                Ok(Route::Existing("private path".into()))
+                Ok(Route::Existing {
+                    path: "private path".into(),
+                    keypad: None,
+                })
             } else {
                 anyhow::bail!(MISSING)
             }
@@ -375,7 +398,8 @@ mod tests {
         assert!(extended_parent(0x0244, 1, || Ok(vec![extended.into(), extended.into()])).is_err());
         assert!(check_filters(0x0244, 0b111, 0b101).is_err());
         assert!(check_filters(0x0244, 0b111, 0b011).is_err());
-        check_filters(0x0244, 0b111, 0b111)
+        assert!(!check_filters(0x0244, 0b111, 0b111)?);
+        Ok(())
     }
 
     #[test]

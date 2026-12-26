@@ -321,7 +321,10 @@ impl App {
         })
     }
     fn live_rows(&self, pid: u16) -> Vec<(Control, Value)> {
-        if self.hardware.selected != Some(pid) || !self.hardware.connected.contains(&pid) {
+        if self.hardware.selected != Some(pid)
+            || !self.hardware.connected.contains(&pid)
+            || self.hardware.pending_read(pid)
+        {
             return Vec::new();
         }
         let incomplete =
@@ -394,6 +397,8 @@ impl App {
     ) {
         let level = g.name == "Brightness";
         if level
+            && self.hardware.connected.contains(&p.pid)
+            && !self.catalog_preview(p.pid)
             && p.controls
                 .iter()
                 .any(|c| matches!(c, Control::Zone { .. } | Control::Chroma(_)))
@@ -907,6 +912,105 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn offline_and_inactive_profiles_can_edit_brightness_without_a_live_job() {
+        let p = &PRODUCTS[&0xa7];
+        assert!(
+            p.controls
+                .iter()
+                .any(|c| matches!(c, Control::Chroma(_) | Control::Zone { .. }))
+        );
+        for preview in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.open_product(p.pid);
+            app.load_error = Some("No library I/O in an offscreen test".into());
+            if preview {
+                app.hardware.connected.push(p.pid);
+                app.hardware.selected = Some(p.pid);
+                app.hardware.received(
+                    p.pid,
+                    Ok(zones([128, 128])
+                        .into_iter()
+                        .map(|(c, v)| (c, Ok(v)))
+                        .collect()),
+                );
+                app.product.preview = true;
+                app.product.edit_locally = true;
+                assert!(app.catalog_preview(p.pid));
+            }
+            // Preload the expected values. Completing the gesture needs no disk write.
+            let values = Preferences::from([
+                (brightness("Brightness"), Preference::Number(33)),
+                (brightness("Enabled"), Preference::Toggle(true)),
+            ]);
+            merge_edits(p, app.library.products.entry(p.model).or_default(), &values);
+            let group = groups(&app, p, "Lighting")
+                .into_iter()
+                .find(|g| g.name == "Brightness")
+                .unwrap();
+            let mut form = Form::default();
+            let mut render = |events| {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(390.);
+                        app.render_group(ui, p, "Lighting", &group, &mut form, true);
+                    },
+                )
+            };
+            let pos = render(vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr("Use 33% default") => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                render(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    },
+                ]);
+            }
+            assert_eq!(form.saved, values);
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+        }
+    }
+
+    #[test]
+    fn a_stale_or_incomplete_read_cannot_drive_linked_zone_edits() {
+        let mut app = App::workspace(&Context::default());
+        let pid = 0xa7;
+        app.hardware.connected.push(pid);
+        app.hardware.selected = Some(pid);
+        app.hardware.received(
+            pid,
+            Ok(zones([128, 128])
+                .into_iter()
+                .map(|(c, v)| (c, Ok(v)))
+                .collect()),
+        );
+        assert!(Live::read(pid, &app.live_rows(pid)).is_some());
+        app.hardware.reading = Some(pid);
+        assert!(app.live_rows(pid).is_empty());
+        app.hardware.reading = None;
+        app.hardware.readings[2].1 = Err("unavailable".into());
+        assert!(app.live_rows(pid).is_empty());
+        assert!(app.pending.is_none() && app.confirmation.is_none());
     }
 
     #[test]

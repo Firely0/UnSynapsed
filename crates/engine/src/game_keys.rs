@@ -36,16 +36,23 @@ pub fn official_snap_tap(p: &Product) -> bool {
 pub fn software_keyboard(p: &Product) -> bool {
     matches!(p.family, "Keyboard" | "Laptop" | "Keypad")
 }
-/// Legacy fallback predicate: describes backend availability, not feature origin.
+/// Use a focused software pair when this connection has no firmware table.
 /// Native capability always wins, including when a native read fails.
-pub fn unofficial(p: &Product) -> bool {
-    software_keyboard(p) && !Feature::Tap.available(p.pid)
+pub fn software_snap_tap(p: &Product) -> bool {
+    software_keyboard(p) && p.variant != "Shared" && !Feature::Tap.available(p.pid)
 }
 pub fn section(p: &Product) -> Option<&'static str> {
-    if Feature::Tap.available(p.pid) {
-        return None;
-    }
-    official_section(p).or_else(|| unofficial(p).then_some("Customize"))
+    software_snap_tap(p).then(|| official_section(p).unwrap_or("Customize"))
+}
+/// Use the same preference lookup for link discovery and playback. A
+/// keyboard with no layout can still emit ordinary keys to the focused app.
+pub fn active_pairs(p: &Product, prefs: &crate::product::Preferences) -> Option<Pairs> {
+    let tab = section(p)?;
+    let rule = Pairs::from_fields(
+        prefs.get(&field(tab)),
+        prefs.get(&preference_key(tab, PANEL, "Enabled")),
+    );
+    (rule.enabled && !rule.rows.is_empty()).then(|| Pairs::from_rule(&rule))
 }
 pub fn field(section: &str) -> String {
     preference_key(section, PANEL, "Key pairs")
@@ -123,7 +130,7 @@ mod feature_origin_tests {
         for pid in [0x02b3, 0x02b4] {
             let p = &crate::catalog::PRODUCTS[&pid];
             assert!(official_snap_tap(p));
-            assert!(unofficial(p));
+            assert!(software_snap_tap(p));
         }
     }
 }

@@ -38,6 +38,12 @@ map = { status = "known", layouts = [0] }
 [lighting.windows_lighting]
 status = { cable = "known", receiver = "known", dock = "none", hyperflux = "none" }
 
+# The setting can be read back over USB. Only the original Mouse Dock Pro
+# showed physical dimming. See docs/basilisk-v3-pro-smart-dimming.md.
+[lighting.smart_dimming]
+status = { cable = "confirmed", receiver = "none", dock = "known", hyperflux = "none" }
+through = ["00A4"]
+
 [memory]
 status = "known"
 protocol = "rz25"
@@ -72,3 +78,25 @@ os = "Windows"
 date = "2026-12-20"
 how = "Lit the wheel, logo and underglow with custom frames"
 differs = "Lazer has the wheel at LED 0 and the logo at LED 1. This LED map has them the other way round"
+
+[[tests]]
+covers = ["lighting.smart_dimming"]
+connection = "cable"
+result = "works"
+by = "Mouse owner in PR #43"
+app = "UnSynapsed Base68 standalone test"
+os = "Not reported"
+date = "2026-12-24"
+how = "Changed slot 1 to 0%, 25% and 50%, verified each setting by reading it back, and restored the original value. No physical dimming was observed over USB."
+
+[[tests]]
+covers = ["lighting.smart_dimming"]
+connection = "dock"
+through = "00A4"
+result = "works"
+by = "Mouse owner in PR #43"
+app = "UnSynapsed Base68 standalone test"
+os = "Not reported"
+firmware = "Mouse Dock Pro 2.1.0.0"
+date = "2026-12-24"
+how = "Changed, read back and restored the slot 1 setting through Mouse Dock Pro. During movement the LEDs turned off at 0% and dimmed at 25% and 50%. Exact brightness ratios were not measured."

@@ -28,8 +28,9 @@ fn sleep_event(message: u32, code: WPARAM) -> Option<Event> {
 // Query is only a request for consent. Do not darken devices on a query:
 // another application can still cancel the shutdown. Logoff is not shutdown.
 fn shutdown_event(message: u32, code: WPARAM, flags: LPARAM) -> Option<Event> {
-    const LOGOFF: u32 = 0x8000_0000; // ENDSESSION_LOGOFF
-    if message != WM_ENDSESSION || (flags as u32 & LOGOFF) != 0 {
+    // Only zero flags establish a system shutdown or restart. In
+    // particular Restart Manager may be closing only this process.
+    if message != WM_ENDSESSION || flags != 0 {
         return None;
     }
     Some(if code != 0 {
@@ -199,6 +200,11 @@ mod tests {
         let logoff = 0x8000_0000u32 as i32 as LPARAM;
         assert_eq!(shutdown_event(WM_ENDSESSION, 1, logoff), None);
         assert_eq!(shutdown_event(WM_ENDSESSION, 0, logoff | 1), None);
+        for flags in [1, 0x4000_0000, 0x4000_0001, logoff | 1] {
+            for committed in [0, 1] {
+                assert_eq!(shutdown_event(WM_ENDSESSION, committed, flags), None);
+            }
+        }
         assert_eq!(shutdown_event(WM_POWERBROADCAST, 1, 0), None);
     }
 

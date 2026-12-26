@@ -1,5 +1,6 @@
 use super::{App, Job, PRODUCTS, Product, Screen};
 use crate::catalog::gamepad::calibration::{Action, Part, Spec, State, bumper};
+use crate::catalog::units::Unit;
 use crate::i18n::{tr, trf};
 use crate::ui::style::*;
 use eframe::egui::*;
@@ -7,15 +8,69 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Editor {
+    arrival: Option<Unit>,
     state: Option<State>,
     waiting: Option<Action>,
     queued: Option<Action>,
     read_after: Option<Instant>,
     bumper: Option<bumper::Listener>,
-    bumper_error: Option<String>,
+    bumper_error: bool,
     message: String,
 }
+impl Editor {
+    fn bumper_released(&mut self) -> bool {
+        match self.bumper.as_ref().map(bumper::Listener::poll) {
+            Some(bumper::Event::Released) => true,
+            Some(bumper::Event::Unavailable) => {
+                self.bumper = None;
+                self.bumper_error = true;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn retain_arrival(&mut self, arrival: Option<Unit>) {
+        if self.arrival != arrival {
+            *self = Self {
+                arrival,
+                ..Default::default()
+            };
+        }
+    }
+
+    // A sample may have completed while the user clicked Next or Finish.
+    // Apply that click only to the same, still-ready measurement.
+    fn take_action(&mut self) -> Option<Action> {
+        self.queued.take().filter(|action| {
+            self.arrival.is_some()
+                && match action {
+                    Action::Begin(_) => self.state.is_none_or(|s| s.part.is_none()),
+                    Action::Next(token) => self.state.is_some_and(|s| {
+                        s.token == *token
+                            && !s.saved
+                            && s.ready
+                            && s.step < 4
+                            && s.part.is_some_and(|part| !part.trigger())
+                    }),
+                    Action::Save(token) => self.state.is_some_and(|s| {
+                        s.token == *token
+                            && !s.saved
+                            && s.ready
+                            && s.part
+                                .is_some_and(|part| s.step == if part.trigger() { 2 } else { 4 })
+                    }),
+                    Action::Read(_) | Action::Test => false,
+                }
+        })
+    }
+}
 impl App {
+    fn controller_unit(&self, pid: u16) -> Option<Unit> {
+        self.hardware
+            .arrival(pid)
+            .filter(|u| u.pid == pid && !u.bluetooth)
+    }
     fn controller_page_live(&self, ctx: &Context) -> bool {
         self.page == Screen::Product
             && !self.product.preview
@@ -32,27 +87,39 @@ impl App {
     pub(in crate::ui) fn guard_controller(&mut self, ctx: &Context) {
         if !self.controller_page_live(ctx) {
             self.product.calibration = Editor::default();
+        } else {
+            let arrival = self.product.pid.and_then(|pid| self.controller_unit(pid));
+            self.product.calibration.retain_arrival(arrival);
         }
     }
     pub(in crate::ui) fn pad_result(&mut self, pid: u16, result: Result<State, String>) {
-        let e = &mut self.product.calibration;
-        if self.product.pid != Some(pid) || e.waiting.take().is_none() {
+        if self.product.pid != Some(pid) {
             return;
         }
+        let arrival = self.controller_unit(pid);
+        let e = &mut self.product.calibration;
+        e.retain_arrival(arrival);
+        let Some(action) = e.waiting.take() else {
+            return;
+        };
         match result {
             Ok(s) => {
                 if let Some(part) = s.part {
                     if s.saved {
                         e.bumper = None;
                         self.hardware.message = format!("{} calibration verified.", part.name());
+                    } else if matches!(action, Action::Next(_)) && s.step < 4 {
+                        // Discard a second press from the previous step.
+                        e.bumper_released();
                     } else if !part.trigger()
                         && s.step < 4
                         && e.bumper.is_none()
-                        && e.bumper_error.is_none()
+                        && !e.bumper_error
+                        && let Some(unit) = arrival
                     {
-                        match bumper::Listener::start(pid) {
+                        match bumper::Listener::start(unit) {
                             Ok(listener) => e.bumper = listener,
-                            Err(error) => e.bumper_error = Some(format!("{error:#}")),
+                            Err(_) => e.bumper_error = true,
                         }
                     } else if s.step >= 4 {
                         e.bumper = None
@@ -63,6 +130,7 @@ impl App {
             }
             Err(msg) => {
                 *e = Editor {
+                    arrival,
                     message: msg,
                     ..Default::default()
                 };
@@ -73,7 +141,9 @@ impl App {
         let connected = self.controller_page_live(ui.ctx());
         let ready =
             connected && self.hardware.reading.is_none() && !self.hardware.readings.is_empty();
+        let arrival = self.controller_unit(p.pid);
         let e = &mut self.product.calibration;
+        e.retain_arrival(arrival);
         let active = e.state.filter(|s| s.part.is_some());
         let mut reset = false;
         scroll_page(ui, ("pad-calibration", p.pid), |ui| {
@@ -102,6 +172,7 @@ impl App {
                     }
                     ui.add_space(10.);
                     let can_start = ready
+                        && arrival.is_some()
                         && e.message.is_empty()
                         && e.queued.is_none()
                         && active.is_none()
@@ -126,7 +197,7 @@ impl App {
                             reset = true;
                             self.hardware.queue_read(p.pid);
                         }
-                    } else if !ready {
+                    } else if !ready || arrival.is_none() {
                         caption(ui, tr("Connect the controller by USB and open its live settings to calibrate."));
                     }
                 });
@@ -162,8 +233,7 @@ impl App {
         if self.pending.is_none()
             && e.waiting.is_none()
             && let Some(a) = e
-                .queued
-                .take()
+                .take_action()
                 .or_else(|| poll.filter(|_| e.read_after.is_none_or(|t| t <= Instant::now())))
         {
             self.send(Job::Controller(p.pid, a));
@@ -176,6 +246,7 @@ impl App {
 impl Editor {
     fn wizard(&mut self, ctx: &Context, s: State, part: Part) -> bool {
         let mut close = false;
+        let lb = self.bumper_released();
         let saving = matches!(self.waiting, Some(Action::Save(_)));
         let modal = Modal::new(Id::new("controller-calibration")).show(ctx, |ui| {
             ui.set_width(620.);
@@ -184,7 +255,7 @@ impl Editor {
                 ui.separator();
                 let trigger = part.trigger();
                 let last = if trigger { 2 } else { 5 };
-                let complete = if trigger { s.step == 2 } else { s.step == 4 && s.ready };
+                let complete = s.ready && s.step == if trigger { 2 } else { 4 };
                 let (rect, _) = ui.allocate_exact_size(vec2(340., 42.), Sense::hover());
                 let step = rect.width() / last as f32;
                 for i in 0..last {
@@ -221,10 +292,11 @@ impl Editor {
                             tr("Move the thumbstick all the way up, then slowly return it to center."),
                         ][s.step];
                         ui.label(instruction);
-                        caption(
-                            ui,
-                            tr("Press and release the left bumper or select Next to record the center point."),
-                        );
+                        caption(ui, if self.bumper_error {
+                            tr("Left bumper unavailable. Use Next.")
+                        } else {
+                            tr("Press and release the left bumper or select Next to record the center point.")
+                        });
                     } else {
                         ui.label(tr("Rotate the stick slowly around its full outer edge, then return to center."));
                         caption(
@@ -238,14 +310,6 @@ impl Editor {
                     }
                 }
                 ui.add_space(18.);
-                if let Some(error) = self.bumper.as_ref().and_then(|v| v.error()) {
-                    self.bumper = None;
-                    self.bumper_error = Some(error);
-                }
-                if !trigger && s.step < 4 && let Some(error) = &self.bumper_error {
-                    caption(ui, format!("{}: {}", tr("Left bumper unavailable. Use Next."), error));
-                }
-                let lb = self.bumper.as_ref().is_some_and(|v| v.released());
                 ui.horizontal(|ui| {
                     if primary(ui, tr("CANCEL"), !saving) {
                         close = true;
@@ -306,4 +370,77 @@ fn trigger_meter(ui: &mut Ui, s: State) {
         19.,
         if s.progress > 0. { GREEN } else { INK },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(part: Part, step: usize) -> State {
+        State {
+            token: 42,
+            part: Some(part),
+            sticks: [[0.; 2]; 2],
+            step,
+            ready: true,
+            saved: false,
+            pressure: 0.,
+            progress: 0.,
+        }
+    }
+
+    #[test]
+    fn replacement_discards_pending_steps_and_late_controller_replies() {
+        let mut app = App::workspace(&Context::default());
+        let pid = 0xa75;
+        app.product.pid = Some(pid);
+        app.product.calibration = Editor {
+            arrival: Some(Unit::new(pid, b"usb", 1)),
+            state: Some(sample(Part::Left, 4)),
+            queued: Some(Action::Save(42)),
+            waiting: Some(Action::Read(42)),
+            ..Default::default()
+        };
+        let replacement = Unit::new(pid, b"usb", 2);
+        app.hardware.arrivals.insert(pid, replacement);
+        app.pad_result(pid, Ok(sample(Part::Left, 4)));
+        let editor = &mut app.product.calibration;
+        assert_eq!(editor.arrival, Some(replacement));
+        assert!(editor.state.is_none() && editor.waiting.is_none() && editor.queued.is_none());
+        assert_eq!(editor.take_action(), None);
+    }
+
+    #[test]
+    fn queued_steps_require_the_current_ready_part_and_never_promote_to_save() {
+        let mut editor = Editor {
+            queued: Some(Action::Begin(Part::Left)),
+            ..Default::default()
+        };
+        assert_eq!(editor.take_action(), None);
+        editor.retain_arrival(Some(Unit::new(0xa75, b"usb", 1)));
+        for (part, step) in [(Part::Left, 4), (Part::RightTrigger, 2)] {
+            editor.state = Some(sample(part, step));
+            editor.queued = Some(Action::Next(42));
+            assert_eq!(editor.take_action(), None);
+            editor.queued = Some(Action::Save(41));
+            assert_eq!(editor.take_action(), None);
+            editor.queued = Some(Action::Save(42));
+            assert_eq!(editor.take_action(), Some(Action::Save(42)));
+            assert_eq!(editor.take_action(), None);
+            editor.state = Some(State {
+                ready: false,
+                ..sample(part, step)
+            });
+            editor.queued = Some(Action::Save(42));
+            assert_eq!(editor.take_action(), None);
+            editor.state = Some(sample(part, step - 1));
+            editor.queued = Some(Action::Save(42));
+            assert_eq!(editor.take_action(), None);
+            editor.queued = Some(Action::Next(42));
+            assert_eq!(
+                editor.take_action(),
+                (!part.trigger()).then_some(Action::Next(42))
+            );
+        }
+    }
 }

@@ -1491,3 +1491,98 @@ fn cleanup_allows_one_exact_unacknowledged_chunk_but_never_torn_or_unexpected_by
         }
     }
 }
+
+#[test]
+fn shared_dock_standard_report_is_an_observation_never_a_write_token() -> Result<()> {
+    use crate::device::{Polling, PollingReading, Unavailable};
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reply {
+        Confirmed,
+        Alone,
+        Stale,
+        Rejected,
+        Corrupt,
+        Malformed,
+        WrongEcho,
+        ChangedSlot,
+        LostKeyboard,
+    }
+    fn dock(case: Reply, divisor: u8) -> Link {
+        let mut standard = false;
+        intercept(move |m, packet| {
+            assert!(packet[7] >= 128, "a write escaped the shared read path");
+            m.send(packet)?;
+            match (packet[6], packet[7]) {
+                (0, 0xbf) if case != Reply::Alone && !(case == Reply::LostKeyboard && standard) => {
+                    m.reply[5] = 7;
+                    m.reply[8..15].copy_from_slice(&[2, 1, 0, 0xe8, 1, 2, 0x90]);
+                }
+                (0, 0xc0) => {
+                    m.reply[0] = 5;
+                    match case {
+                        Reply::Rejected => m.reply[0] = 3,
+                        Reply::Stale => m.reply[1] ^= 1,
+                        Reply::Corrupt => {
+                            m.reply[88] ^= 1;
+                            return Ok(());
+                        }
+                        Reply::Malformed => {
+                            m.reply[0] = 2;
+                            m.reply[9] = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                (0, 0x8e) => {
+                    assert!(matches!(
+                        case,
+                        Reply::Confirmed
+                            | Reply::WrongEcho
+                            | Reply::ChangedSlot
+                            | Reply::LostKeyboard
+                    ));
+                    assert_eq!(packet[1], MOUSE);
+                    assert_eq!(packet[5..10], [2, 0, 0x8e, 0, 0]);
+                    standard = true;
+                    m.reply[8] = u8::from(case == Reply::WrongEcho);
+                    m.reply[9] = divisor;
+                }
+                (5, 0x84) if standard && case == Reply::ChangedSlot => m.reply[8] = 2,
+                _ => return Ok(()),
+            }
+            m.reply[88] = checksum(&m.reply);
+            Ok(())
+        })
+    }
+    let mut l = dock(Reply::Confirmed, 1);
+    let mut s = l.snapshot(false)?;
+    assert_eq!((s.shared_hz, s.hz, s.stored_hz), (Some(1000), None, None));
+    assert!(
+        !s.unavailable
+            .iter()
+            .any(|x| matches!(x, Unavailable::Polling))
+    );
+    assert_eq!(Polling::from_snapshot(l.polling_route(), &s), None);
+    let old = mock(false).polling()?;
+    assert!(l.set_rate(old, 500).is_err());
+    s.update_polling(dock(Reply::Confirmed, 2).observe_polling(1).ok());
+    assert_eq!(s.shared_hz, Some(500));
+    s.update_polling(Some(PollingReading::Live(old)));
+    assert_eq!((s.shared_hz, s.hz), (None, Some(old.hz)));
+    for case in [
+        Reply::Alone,
+        Reply::Stale,
+        Reply::Rejected,
+        Reply::Corrupt,
+        Reply::Malformed,
+        Reply::WrongEcho,
+        Reply::ChangedSlot,
+        Reply::LostKeyboard,
+    ] {
+        assert!(dock(case, 1).observe_polling(1).is_err());
+    }
+    for divisor in [0, 3, 16] {
+        assert!(dock(Reply::Confirmed, divisor).observe_polling(1).is_err());
+    }
+    Ok(())
+}

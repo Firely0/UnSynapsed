@@ -242,7 +242,7 @@ impl App {
                                 {
                                     ui.horizontal_wrapped(|ui| {
                                         let changed = check_option(ui, &mut on, label).changed();
-                                        crate::ui::style::FeatureDisclosure::software_with_origin(true, true).show(ui);
+                                        crate::ui::style::FeatureDisclosure::native(true).show(ui);
                                         changed
                                     }).inner
                                 } else {

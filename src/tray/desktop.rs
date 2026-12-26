@@ -146,6 +146,15 @@ impl Tray {
             p.clear_notice();
         }
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_temperatures(
+        &self,
+        t: crate::catalog::system::cooling::profile::Temperatures,
+    ) {
+        if let Some(p) = &self.platform {
+            p.set_temperatures([t.cpu, t.gpu]);
+        }
+    }
     pub(crate) fn take_exit(&self) -> bool {
         std::mem::take(&mut self.actions.state().exit)
     }

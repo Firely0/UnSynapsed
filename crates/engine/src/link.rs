@@ -164,6 +164,21 @@ pub struct Link {
     pub io: Box<dyn Transport>,
 }
 
+// Hybrid's UI LED reader and worker-owned mode guard open separate handles
+// to the same feature-report collection. A SET/GET pair must not interleave
+// with another handle's command or the firmware's reply can be overwritten.
+// Restrict serialization to the two registered direct Hybrid connections.
+#[cfg(any(windows, test))]
+fn hybrid_report_gate(pid: u16) -> Option<&'static std::sync::Mutex<()>> {
+    static WIRED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RECEIVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    match pid {
+        0x02b3 => Some(&WIRED),
+        0x02b4 => Some(&RECEIVER),
+        _ => None,
+    }
+}
+
 /// A matching negative reply to the first page of the factory slot's
 /// name. Callers must distinguish it from a timeout or a truncated read.
 #[derive(Debug)]
@@ -174,6 +189,17 @@ impl std::fmt::Display for DefaultNameRejected {
     }
 }
 impl std::error::Error for DefaultNameRejected {}
+
+/// Only an explicit refusal of the live high-speed GET permits the separate
+/// read-only shared-dock path. A missed or malformed response does not.
+#[derive(Debug)]
+pub(crate) struct LivePollingUnsupported;
+impl std::fmt::Display for LivePollingUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("00/C0 unsupported")
+    }
+}
+impl std::error::Error for LivePollingUnsupported {}
 impl Link {
     pub fn connect(pid: u16) -> Result<Self> {
         let r = ROUTES
@@ -219,6 +245,13 @@ impl Link {
         data[2] = row;
         data[4] = (rgb.len() / 3 - 1) as u8;
         data[5..len].copy_from_slice(rgb);
+        #[cfg(any(windows, test))]
+        let _gate = hybrid_report_gate(self.pid)
+            .map(|gate| {
+                gate.lock()
+                    .map_err(|_| anyhow::anyhow!("Keyboard report lock unavailable"))
+            })
+            .transpose()?;
         self.io.send(&packet(tx, 15, 3, len as u8, &data[..len])?)?;
         thread::sleep(Duration::from_millis(1));
         Ok(())
@@ -248,6 +281,13 @@ impl Link {
         allow_empty: bool,
     ) -> Result<Vec<u8>> {
         let cmd = packet(tx, class, op, len, args)?;
+        #[cfg(any(windows, test))]
+        let _gate = hybrid_report_gate(self.pid)
+            .map(|gate| {
+                gate.lock()
+                    .map_err(|_| anyhow::anyhow!("Keyboard report lock unavailable"))
+            })
+            .transpose()?;
         // On the V3 dock, after assigning the top button the unused second
         // layer can echo layer 1 with the checksum for layer 0. Accept only
         // this exact empty frame on three separate GETs. Strict reads (in
@@ -409,6 +449,12 @@ impl Link {
                         }
                         bail!("05/88 device status 3")
                     }
+                    5 if self.pid == DOCK
+                        && (tx, class, op, len) == (MOUSE, 0, 0xc0, 2)
+                        && args == [0] =>
+                    {
+                        return Err(LivePollingUnsupported.into());
+                    }
                     5 => bail!("{class:02X}/{op:02X} unsupported"),
                     s => bail!("{class:02X}/{op:02X} device status {s}"),
                 }
@@ -418,21 +464,27 @@ impl Link {
             "No matching reply to {tx:02X} {class:02X}/{op:02X}. Wake the device and close other controllers"
         )
     }
-    pub fn shared_polling_dock(&mut self) -> Result<bool> {
+    /// Check the actual receiver before arming a rule or writing a rate.
+    /// A sleeping second device still occupies a radio slot.
+    pub fn polling_limit(&mut self) -> Result<u16> {
         if self.pid != DOCK {
-            return Ok(false);
+            return Ok(u16::MAX);
         }
         let list = commands::PAIRED_DEVICES.read_on(self, BASE, 80, &[])?;
         ensure!(
             paired(&list, DONGLE),
             "Dock has no matching awake mouse. Check pairing and wake the mouse"
         );
-        Ok(!alone(&list, DONGLE))
+        Ok(crate::catalog::polling::limit(
+            self.pid,
+            None,
+            !alone(&list, DONGLE),
+        ))
     }
-    pub(crate) fn check_polling_link(&mut self, _hz: u16) -> Result<()> {
+    pub(crate) fn check_polling_link(&mut self, hz: u16) -> Result<()> {
         ensure!(
-            !self.shared_polling_dock()?,
-            "Polling writes are unavailable while two devices are paired to the dock."
+            hz <= self.polling_limit()?,
+            "Rates above 1,000 Hz require the mouse to be the only device paired to this dock"
         );
         Ok(())
     }
@@ -637,6 +689,15 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn hybrid_report_gates_are_shared_per_connection_not_per_handle() {
+        let wired = hybrid_report_gate(0x02b3).unwrap();
+        let receiver = hybrid_report_gate(0x02b4).unwrap();
+        assert!(std::ptr::eq(wired, hybrid_report_gate(0x02b3).unwrap()));
+        assert!(!std::ptr::eq(wired, receiver));
+        assert!(hybrid_report_gate(0x00f1).is_none());
+    }
+
     #[test]
     fn only_the_repeated_empty_dock_layer_is_accepted_for_non_destructive_reads() {
         struct Reply([u8; 90]);

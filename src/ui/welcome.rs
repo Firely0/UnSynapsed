@@ -31,6 +31,7 @@ pub(super) struct Welcome {
     scan_started: bool,
     scan_since: Option<std::time::Instant>,
     device_order: Vec<u16>,
+    lookup: Option<Pending<Option<PathBuf>>>,
     detected: Option<PathBuf>,
     libraries: imports::Libraries,
     selected: Option<synapse::sources::Library>,
@@ -54,7 +55,9 @@ fn stage(
     model: &'static Model,
     profiles: bool,
     macros: bool,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Review> {
+    ensure!(!cancelled(), "Import cancelled");
     ensure!(profiles || macros, "Select profiles, macros or both.");
     if path.join("CURRENT").is_file() {
         Review::database(before, model, path, None, profiles, macros)
@@ -68,7 +71,7 @@ fn stage(
             folder || (path.is_file() && is_export(path)),
             "Choose a supported macro file, a folder of macro files or a copied Synapse database."
         );
-        let mut group = synapse::read_group(&[path.to_owned()])?;
+        let mut group = synapse::read_group_cancellable(&[path.to_owned()], cancelled)?;
         if profiles {
             group.warnings.insert(0, "Only macros were found in this folder. Device profiles require a Synapse 4 database.".into());
         }
@@ -78,16 +81,14 @@ fn stage(
 
 impl Welcome {
     pub(super) fn new() -> Self {
-        let detected = synapse::default_store()
-            .ok()
-            .filter(|p| p.join("CURRENT").is_file());
         Self {
             step: Step::Devices,
             scan_started: false,
             scan_since: None,
             device_order: Vec::new(),
-            manual: detected.is_none(),
-            detected,
+            manual: false,
+            lookup: None,
+            detected: None,
             libraries: Default::default(),
             selected: None,
             profiles: true,
@@ -127,16 +128,17 @@ impl Welcome {
         let installed = self.selected.as_ref().map(|s| s.paths.clone());
         let (profiles, macros) = (self.profiles, self.macros);
         self.error = None;
-        match Pending::spawn(move || {
+        match Pending::spawn_cancellable(move |flag| {
+            let cancelled = || flag.load(std::sync::atomic::Ordering::Relaxed);
             let review = if let Some(paths) = installed {
                 Review::read(
                     before,
                     model,
-                    Data::Macros(synapse::read_group(&paths)?),
+                    Data::Macros(synapse::read_group_cancellable(&paths, cancelled)?),
                     None,
                 )
             } else if let Some(source) = manual {
-                stage(&source, before, model, profiles, macros)
+                stage(&source, before, model, profiles, macros, cancelled)
             } else {
                 anyhow::bail!("Select a source to import")
             }?;
@@ -148,6 +150,22 @@ impl Welcome {
     }
 
     fn poll(&mut self, ctx: &Context) {
+        if let Some(found) = self.lookup.as_ref().and_then(|task| task.poll(ctx)) {
+            self.lookup = None;
+            match found {
+                Ok(path) => self.detected = path,
+                Err(e)
+                    if !self.manual
+                        && self.selected.is_none()
+                        && self.pending.is_none()
+                        && self.review.is_none() =>
+                {
+                    self.error = Some(format!("{e:#}"));
+                }
+                Err(_) => {}
+            }
+            self.manual |= self.detected.is_none();
+        }
         let Some(result) = self.pending.as_ref().and_then(|task| task.poll(ctx)) else {
             return;
         };
@@ -158,6 +176,20 @@ impl Welcome {
                 self.error = error;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn open_import(&mut self, locate: impl FnOnce() -> Option<PathBuf> + Send + 'static) {
+        self.step = Step::Import;
+        if self.manual || self.detected.is_some() || self.lookup.is_some() {
+            return;
+        }
+        match Pending::spawn(move || Ok(locate().filter(|p| p.join("CURRENT").is_file()))) {
+            Ok(task) => self.lookup = Some(task),
+            Err(e) => {
+                self.manual = true;
+                self.error = Some(format!("Could not start import. {e}"));
+            }
         }
     }
 
@@ -201,7 +233,7 @@ impl Welcome {
         }
         let mut action = Action::None;
         let available = ctx.content_rect();
-        Modal::new(Id::new("welcome"))
+        let modal = Modal::new(Id::new("welcome"))
             .frame(
                 Frame::new()
                     .fill(PANEL)
@@ -327,7 +359,7 @@ impl Welcome {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(RichText::new(tr(feature)).color(INK).strong());
                                                 let disclosure = match (feature, native) {
-                                                    ("Hybrid Gaming Mode", _) => crate::ui::style::FeatureDisclosure::hybrid_gaming(),
+                                                    ("Advanced Shortcut Control", _) => crate::ui::style::FeatureDisclosure::hybrid_gaming(),
                                                     ("On-the-fly Sensitivity", false) => crate::ui::style::FeatureDisclosure::fly(),
                                                     ("Smart Dimming", false) => crate::ui::style::FeatureDisclosure::software_dimming(model),
                                                     ("Sleep or Shutdown" | "Sleep" | "Shutdown", _) => crate::ui::style::FeatureDisclosure::software_with_origin(true, true),
@@ -364,6 +396,7 @@ impl Welcome {
                     }
                 };
             });
+        app.import_window_controls(&modal.backdrop_response, false);
         action
     }
 
@@ -523,6 +556,11 @@ impl Welcome {
                     self.error = None;
                 }
             });
+        } else if self.lookup.is_some() {
+            caption(ui, tr("Looking for local macro libraries…"));
+            if !self.manual && ui.link(tr("Use a backup")).clicked() {
+                self.manual = true;
+            }
         } else {
             caption(ui, tr("No local Synapse 4 database detected."));
         }
@@ -575,8 +613,8 @@ fn feature_description(feature: &str, native: bool) -> Option<&'static str> {
         "Sleep or Shutdown" => {
             "Turn off lighting before sleep or shutdown. Brightness returns on wake."
         }
-        "Hybrid Gaming Mode" => {
-            "Uses the native Gaming Mode indicator. Optional shortcut blocking affects all keyboards."
+        "Advanced Shortcut Control" => {
+            "Alt+Tab and Alt+F4 pass through unless selected for blocking. Uses the native Gaming Mode indicator; optional blocking affects all keyboards."
         }
         "Snap Tap" => {
             "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap."
@@ -672,9 +710,9 @@ fn experimental(app: &App) -> Vec<ExperimentalDevice> {
                 .arrival(pid)
                 .is_some_and(|unit| unit.pid == pid && !unit.bluetooth)
         {
-            features.push(("Hybrid Gaming Mode", false, true));
+            features.push(("Advanced Shortcut Control", false, true));
         }
-        if crate::game_keys::unofficial(p) {
+        if crate::game_keys::software_snap_tap(p) {
             features.push(("Snap Tap", false, crate::game_keys::official_snap_tap(p)));
         }
         if crate::catalog::scenes::adaptive::unofficial_dimming(pid) {
@@ -747,14 +785,24 @@ fn experimental(app: &App) -> Vec<ExperimentalDevice> {
 impl App {
     fn advance_welcome(&mut self, dialog: &mut Welcome) -> bool {
         if experimental(self).is_empty() {
-            if self.finish_welcome() {
-                self.go(Screen::Dashboard);
-                return true;
-            }
+            self.finish_welcome();
+            self.go(Screen::Dashboard);
+            return true;
         } else {
             dialog.step = Step::Features;
         }
         false
+    }
+
+    pub(super) fn complete_setup_import(&mut self) {
+        if let Some(mut dialog) = self.welcome.take() {
+            dialog.review = None;
+            dialog.error = None;
+            self.info("Import complete. Your selections were saved locally. Device settings are unchanged.");
+            if !self.advance_welcome(&mut dialog) {
+                self.welcome = Some(dialog);
+            }
+        }
     }
 
     pub(super) fn welcome_screen(&mut self, ctx: &Context) {
@@ -763,7 +811,10 @@ impl App {
         };
         match dialog.show(ctx, self) {
             Action::None => {}
-            Action::Start => dialog.step = Step::Import,
+            Action::Start => {
+                dialog.open_import(|| synapse::default_store().ok());
+                ctx.request_repaint();
+            }
             Action::Previous => {
                 dialog.step = if dialog.step == Step::Features {
                     Step::Import
@@ -772,10 +823,11 @@ impl App {
                 }
             }
             Action::Finish => {
-                if self.finish_welcome() {
-                    self.go(Screen::Dashboard);
-                    return;
-                }
+                // A failed preference write is reported by finish_welcome.
+                // Do not trap the user or repeat an already saved import.
+                self.finish_welcome();
+                self.go(Screen::Dashboard);
+                return;
             }
             Action::Read => {
                 dialog.read(&self.library, route(self.pid).model);
@@ -807,32 +859,11 @@ impl App {
                 }
             }
             Action::Save => {
-                let review = dialog.review.as_mut().unwrap();
-                if dialog.error.is_some()
-                    || review.pending()
-                    || review.before != self.library
-                    || route(self.pid).model.key != review.model.key
+                if dialog.error.is_none()
+                    && let Some(review) = dialog.review.take()
                 {
-                    dialog.error =
-                        Some("Your library changed. Go back and review the import again.".into());
-                } else if let Err(e) = review
-                    .apply_selection()
-                    .and_then(|()| self.commit_library(review.after.clone()))
-                {
-                    dialog.error = Some(format!("Could not save the import. {e:#}"));
-                } else {
-                    self.restore_imported_profiles(&review.before);
-                    if review.before.macros.is_empty()
-                        && !self.library.macros.is_empty()
-                        && !self.dirty()
-                    {
-                        self.first_macro();
-                    }
-                    dialog.review = None;
-                    self.info("Import complete. Your selections were saved locally. Device settings are unchanged.");
-                    if self.advance_welcome(&mut dialog) {
-                        return;
-                    }
+                    self.save_setup_import(review);
+                    ctx.request_repaint();
                 }
             }
         }
@@ -843,6 +874,60 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_lookup_is_lazy_and_does_not_override_manual_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("Database");
+        std::fs::create_dir(&db)?;
+        std::fs::write(db.join("CURRENT"), "MANIFEST-000001\n")?;
+        let worker_path = db.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Context::default();
+        let mut setup = Welcome::new();
+        assert!(setup.lookup.is_none() && setup.detected.is_none());
+        let caller = std::thread::current().id();
+        setup.open_import(move || {
+            assert_ne!(std::thread::current().id(), caller);
+            rx.recv_timeout(Duration::from_secs(5)).ok()?;
+            Some(worker_path)
+        });
+        setup.open_import(|| panic!("duplicate lookup"));
+        let dropped = dir.path().join("Macro.xml");
+        setup.drop_file(&dropped);
+        tx.send(())?;
+        let start = std::time::Instant::now();
+        while setup.lookup.is_some() {
+            ensure!(start.elapsed() < Duration::from_secs(5), "Lookup timed out");
+            setup.poll(&ctx);
+            std::thread::yield_now();
+        }
+        assert_eq!(setup.detected, Some(db));
+        assert_eq!(setup.source(), Some(dropped));
+        assert!(!setup.profiles && setup.macros);
+        setup.step = Step::Devices;
+        setup.open_import(|| panic!("lookup repeated after Back"));
+        assert!(setup.step == Step::Import && setup.lookup.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_setup_read_cannot_create_a_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("macro.xml");
+        assert!(
+            stage(
+                &path,
+                Library::default(),
+                route(WIRED).model,
+                false,
+                true,
+                || true
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn welcome_device_priority_is_category_then_name() {
@@ -868,6 +953,7 @@ mod tests {
             scan_started: true,
             scan_since: None,
             device_order: Vec::new(),
+            lookup: None,
             detected: None,
             libraries: Default::default(),
             selected: Some(synapse::sources::Library {
@@ -960,6 +1046,7 @@ mod tests {
             route(WIRED).model,
             true,
             true,
+            || false,
         )?;
         assert!(preview.macros_only && preview.report.contains("Only macros were found"));
         assert!(
@@ -968,7 +1055,8 @@ mod tests {
                 Library::default(),
                 route(WIRED).model,
                 true,
-                false
+                false,
+                || false,
             )
             .is_err()
         );
@@ -978,6 +1066,7 @@ mod tests {
             scan_started: true,
             scan_since: None,
             device_order: Vec::new(),
+            lookup: None,
             detected: None,
             libraries: Default::default(),
             selected: None,

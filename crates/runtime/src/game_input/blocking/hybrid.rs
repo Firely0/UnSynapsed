@@ -30,10 +30,10 @@ pub struct HybridBlocker {
 
 impl HybridBlocker {
     pub fn prepare(scope: Scope, tab: bool, close: bool, in_game: bool) -> Result<Self> {
-        ensure!(cfg!(windows), "Hybrid Gaming Mode requires Windows");
+        ensure!(cfg!(windows), "Advanced Shortcut Control requires Windows");
         ensure!(
             !scope.collection.is_empty() && !scope.profile.is_empty(),
-            "Missing Hybrid scope"
+            "Missing Advanced Shortcut Control scope"
         );
         let selected = keys(tab, close);
         let session = if selected == Keys::default() {
@@ -73,7 +73,9 @@ impl HybridBlocker {
         if let Err(error) = session.poll(game) {
             return match self.finish() {
                 Ok(()) => Err(error),
-                Err(cleanup) => Err(anyhow::anyhow!("{error:#}; Hybrid cleanup: {cleanup:#}")),
+                Err(cleanup) => Err(anyhow::anyhow!(
+                    "{error:#}; Advanced Shortcut Control cleanup: {cleanup:#}"
+                )),
             };
         }
         Ok(())
@@ -81,7 +83,10 @@ impl HybridBlocker {
 
     #[cfg(windows)]
     pub(crate) fn update_shortcuts(&mut self, scope: &Scope, tab: bool, close: bool) -> Result<()> {
-        ensure!(&self.scope == scope, "Hybrid scope changed");
+        ensure!(
+            &self.scope == scope,
+            "Advanced Shortcut Control scope changed"
+        );
         let selected = keys(tab, close);
         if selected == Keys::default() {
             // No software shortcut is selected; do not keep a hook alive.

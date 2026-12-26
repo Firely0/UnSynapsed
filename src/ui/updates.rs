@@ -292,7 +292,9 @@ fn tag_matches(p: &crate::catalog::Product, tag: &str) -> bool {
         "on-the-fly-sensitivity" => App::software_fly_card_available(p),
         "sensitivity-clutch" => App::software_clutch_card_available(p),
         "button-mapping" => p.can_assign(),
-        "snap-tap" => crate::game_keys::unofficial(p) || crate::game_keys::official_snap_tap(p),
+        "snap-tap" => {
+            crate::game_keys::software_snap_tap(p) || crate::game_keys::official_snap_tap(p)
+        }
         "rgb-lighting" | "chroma" => {
             has(|c| matches!(c, C::Chroma(_) | C::Zone { .. } | C::Effect { .. }))
         }
@@ -1312,7 +1314,8 @@ impl App {
                 #[cfg(windows)]
                 if !self.stop_hybrid() || self.hybrid_exit_needs_check() {
                     self.updates.status =
-                        "Hybrid restoration unconfirmed. Reconnect the device.".into();
+                        "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
+                            .into();
                     return;
                 }
                 self.request_exit(ctx);

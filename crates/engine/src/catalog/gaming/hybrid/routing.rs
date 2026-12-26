@@ -26,11 +26,11 @@ impl Route {
     pub fn new(fn_source: Collection, key_source: Collection) -> Result<Self> {
         ensure!(
             fn_source.unit == key_source.unit && !fn_source.unit.bluetooth,
-            "Hybrid collections must belong to the same USB arrival"
+            "Advanced Shortcut Control collections must belong to the same USB arrival"
         );
         ensure!(
             !fn_source.path.is_empty() && !key_source.path.is_empty(),
-            "Missing Hybrid collection path"
+            "Missing Advanced Shortcut Control collection path"
         );
         Ok(Self {
             fn_source,
