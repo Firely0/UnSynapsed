@@ -18,7 +18,7 @@ restarting the app. The token is stored as plain text in those local preferences
 Protect the file and clipboard and never share them. Disabling the API removes
 the token from the active preferences file. Old backups may still contain it. A port conflict leaves the
 API stopped. The app retries every five seconds, or you can choose another port.
-Stopping or reconfiguring the server may briefly wait for an in-flight request.
+Changing the port or token closes active connections. Reconnect clients with the new settings.
 
 ## Environment configuration (PowerShell)
 
@@ -90,7 +90,7 @@ Invoke-RestMethod http://127.0.0.1:8765/api/v1/openapi.json -Headers $headers
 
 ## Request limits
 
-Use one GET request per connection, with no request body. Duplicate authorization or content-length headers, malformed header names, transfer encoding and browser Origin headers are rejected. Request headers are limited to 8192 bytes and a 500 ms read deadline. Reconnect for each request.
+Use one GET request per connection, with no request body. Duplicate authorization or content-length headers, malformed header names, transfer encoding and browser Origin headers are rejected. The server accepts up to four concurrent requests. A header can take up to 8192 bytes and must arrive within 500 ms, with at most 250 ms between chunks. Reconnect for each request.
 
 ## Efficient snapshot tracking
 
