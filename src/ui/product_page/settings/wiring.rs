@@ -295,25 +295,63 @@ impl App {
         let Some((_, rows, limit)) = strips::spec(p.pid) else {
             return;
         };
-        let pair = self
+        let online = self.hardware.selected == Some(p.pid)
+            && self.hardware.connected.contains(&p.pid)
+            && !self.catalog_preview(p.pid);
+        let row = self
             .hardware
             .readings
             .iter()
-            .find_map(|(c, r, edit)| match (c, r, edit) {
-                (Control::Ports, Ok(Value::Ports(live)), Some(Value::Ports(draft)))
-                    if self.hardware.selected == Some(p.pid) && live.limits(p.pid).is_ok() =>
-                {
-                    Some((*live, *draft))
-                }
-                _ => None,
-            });
+            .find(|(c, _, _)| *c == Control::Ports)
+            .filter(|_| online);
+        let pair = match row {
+            Some((_, Ok(Value::Ports(live)), Some(Value::Ports(draft))))
+                if live.limits(p.pid).is_ok() && live.physical == draft.physical =>
+            {
+                Some((*live, *draft))
+            }
+            _ => None,
+        };
         let ports = pair.map(|(live, _)| live);
-        let ready = pair.is_some()
-            && self.hardware.connected.contains(&p.pid)
-            && self.pending.is_none()
-            && self.confirmation.is_none()
-            && !self.catalog_preview(p.pid);
-        let id = ui.id().with(("wiring", self.card_scope(p)));
+        let reading = self.hardware.pending_read(p.pid);
+        let idle = !reading && self.pending.is_none() && self.confirmation.is_none();
+        let ready = pair.is_some() && idle;
+        // A gesture may span two frames. Replacing a controller or its
+        // detected strips must invalidate both the layout and count editors.
+        let id = ui.id().with((
+            "wiring",
+            self.card_scope(p),
+            ports.map(|live| (live.physical, live.configured)),
+        ));
+        let detected = ports.is_some_and(|p| p.total() > 0);
+        if !detected {
+            if ports.is_some() {
+                caption(ui, tr("No connected LED ports detected."));
+            } else {
+                if let Some((_, Err(e), _)) = row {
+                    caption(ui, notice(e));
+                } else if let Some((_, Ok(Value::Ports(live)), _)) = row
+                    && let Err(e) = live.limits(p.pid)
+                {
+                    caption(ui, notice(e.to_string()));
+                }
+                caption(
+                    ui,
+                    tr("Read the controller to see connected strips and their LED counts."),
+                );
+            }
+            // The page already has a Read button for a wholly empty inventory.
+            if online
+                && !self.hardware.readings.is_empty()
+                && ui
+                    .push_id((id, "ports-retry"), |ui| {
+                        primary(ui, tr("Read controls"), idle)
+                    })
+                    .inner
+            {
+                self.send(Job::Inspect(p.pid));
+            }
+        }
         let mut layout = match form.get(KEY) {
             Some(Preference::Wiring(v)) if v.validate(p.pid).is_ok() => (**v).clone(),
             _ => Wiring::default(),
@@ -330,6 +368,7 @@ impl App {
                     compact_card(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 5.;
                         let title = trf!("Port {0}", i + 1);
+                    let title = if ports.is_some() { title } else { trf!("Local only · {0}", title) };
                         let n = ports.map(|v| v.length(i) as u8)
                             .unwrap_or_else(|| (layout.0[i].count() as u8).max(1));
                         let draft_id = id.with(i);
@@ -453,11 +492,20 @@ impl App {
                 }
             });
         });
+        if !detected {
+            if crate::catalog::scenes::candidate(p.pid)
+                && ui
+                    .push_id((id, "local-studio"), |ui| {
+                        command(ui, tr("Open Studio")).clicked()
+                    })
+                    .inner
+            {
+                self.open_studio(crate::studio::Output::Product(p.model));
+            }
+            return;
+        }
         // The shared editor initializes its per-profile draft first. Stage
         // after it has run so a profile refresh cannot swallow the click.
-        if ports.is_some() && !(0..usize::from(rows)).any(connected) {
-            caption(ui, tr("No connected LED ports detected."));
-        }
         let pending = pair.is_some_and(|(live, draft)| live != draft);
         let mut review = |app: &mut App, ui: &mut Ui| {
             let studio = crate::catalog::scenes::candidate(p.pid);
@@ -493,7 +541,7 @@ impl App {
             // manually or by a layout-count request. No animated first
             // frame can skip initialization of the shared edit buffer.
             let expanded_id = id.with("controller-counts-expanded");
-            let forced = pending || request.is_some() || pair.is_none();
+            let forced = pending || request.is_some();
             let mut expanded = forced
                 || ui
                     .data(|d| d.get_temp::<bool>(expanded_id))
@@ -516,7 +564,9 @@ impl App {
             ui.add_space((width - content_width) * 0.5);
             ui.vertical(|ui| {
                 ui.set_width(content_width);
-                compact_card(ui, |ui| review(self, ui));
+                ui.push_id((id, "controller-counts"), |ui| {
+                    compact_card(ui, |ui| review(self, ui));
+                });
             });
         });
         if let Some((i, count)) = request

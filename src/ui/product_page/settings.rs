@@ -1765,7 +1765,7 @@ impl App {
                 if section == "Customize" && argb_port_editor(p)
                     && groups.iter().any(|g| g.name == "ARGB Port")
                 {
-                    ui.push_id((section, "ARGB Port"), |ui| {
+                    ui.push_id((self.card_scope(p), section, "ARGB Port"), |ui| {
                         self.port_card(ui, p, &mut form);
                     });
                     groups.retain(|g| g.name != "ARGB Port");
@@ -2518,6 +2518,61 @@ mod tests {
     }
 
     #[test]
+    fn partial_port_reads_only_offer_local_layouts_and_a_retry() {
+        use crate::catalog::{Control, Value, strips};
+        for pid in [strips::USB, strips::WIRELESS] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let p = &PRODUCTS[&pid];
+            app.product.select(p);
+            app.hardware.selected = Some(pid);
+            app.hardware.connected.push(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, crate::catalog::units::Unit::new(pid, b"controller", 1));
+            let other = *p.controls.iter().find(|c| **c != Control::Ports).unwrap();
+            let empty = strips::Ports {
+                physical: [0; 6],
+                configured: [0; 6],
+            };
+            for (read, failed, known) in [
+                ((other, Err("unrelated failure".to_owned())), false, false),
+                (
+                    (Control::Ports, Err("LED query failed".into())),
+                    true,
+                    false,
+                ),
+                ((Control::Ports, Ok(Value::Ports(empty))), false, true),
+            ] {
+                app.hardware.received(pid, Ok(vec![read]));
+                let mut form = Form::default();
+                let output = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 3200.))),
+                        ..Default::default()
+                    },
+                    |ui| app.port_card(ui, p, &mut form),
+                );
+                let has = |key: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains(key)))
+                };
+                assert_eq!(has("No connected LED ports detected."), known);
+                assert!(has("Read controls"));
+                assert_eq!(has("LOCAL ONLY"), !known);
+                assert_eq!(has("LED query failed"), failed);
+                assert!(!has("Review LED counts") && !has("Use layout count"));
+                assert!(
+                    form.draft.is_empty() && app.confirmation.is_none() && app.pending.is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn layout_counts_only_change_the_draft_until_review_on_both_controllers() {
         use crate::catalog::{
             Change, Control, Value,
@@ -2531,6 +2586,13 @@ mod tests {
             app.product.select(p);
             app.hardware.selected = Some(pid);
             app.hardware.connected.push(pid);
+            let replug = |app: &mut App, id| {
+                app.hardware.arrivals.insert(
+                    pid,
+                    crate::catalog::units::Unit::new(pid, b"controller", id),
+                );
+            };
+            replug(&mut app, 1);
             let ports = strips::Ports {
                 physical: [6, 0, 0, 0, 0, 0],
                 configured: [0; 6],
@@ -2559,6 +2621,21 @@ mod tests {
             assert_eq!(app.hardware.readings[0].2, Some(Value::Ports(expected)));
             assert!(app.pending.is_none() && app.confirmation.is_none());
             draw(&mut app, vec![]);
+            // The replacement reports exactly the same counts. Releasing the
+            // old button must not open a review on that new connection.
+            click_label(
+                &mut |events| {
+                    if matches!(
+                        events.first(),
+                        Some(Event::PointerButton { pressed: false, .. })
+                    ) {
+                        replug(&mut app, 2);
+                    }
+                    draw(&mut app, events)
+                },
+                "Review LED counts",
+            );
+            assert!(app.confirmation.is_none() && app.pending.is_none());
             click_label(&mut |events| draw(&mut app, events), "Review LED counts");
             assert!(matches!(app.confirmation,
                 Some(Job::Change(Change {
