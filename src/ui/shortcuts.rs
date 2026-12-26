@@ -458,6 +458,16 @@ impl App {
             self.hardware.queue_read(gesture.pid());
         }
     }
+    pub(super) fn holding_wheel(&self) -> bool {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.shortcuts.fly.is_some()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            false
+        }
+    }
     pub(super) fn fly_controls_pid(&self, pid: u16) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         {

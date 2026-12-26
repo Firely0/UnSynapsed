@@ -110,6 +110,14 @@ fn startup_rechecks_ownership_attachment_and_slot_before_any_live_write() -> Res
         };
         linked.targets.insert(other, group.targets[&out].clone());
         assert!(s.play_startup(linked, &checks, Some(key.clone())).is_err());
+        // Simulate a protected physical route with no active input lease.
+        // The identical unprotected request succeeds immediately below.
+        let queued = job();
+        let refused = queued
+            .check_startup(|_| false, |arrival| arrival == unit, None)
+            .and_then(|()| s.before_lighting_change(&queued))
+            .and_then(|()| s.dispatch(queued));
+        assert!(refused.is_err());
         assert!(writes.borrow().is_empty());
         assert!(s.scene_tokens().is_empty());
 
@@ -140,14 +148,40 @@ fn startup_yields_to_an_input_lease_or_pending_game_before_the_first_tick() {
         .panels
         .insert(0x0298, scenes::Panel::static_sample(0x0296, 5));
     let job = Job::StartupScene(group, [(0x0296, unit)].into(), None);
-    assert!(job.check_startup(|pid| pid == DOCK, None).is_err());
-    assert!(job.check_startup(|pid| pid == 0x0296, None).is_err());
-    assert!(job.check_startup(|pid| pid == 0x022b, None).is_ok());
+    let check = |active| job.check_startup(|pid| pid == active, |_| false, None);
+    assert!(check(DOCK).is_err());
+    assert!(check(0x0296).is_err());
+    assert!(check(0x022b).is_ok());
     crate::chroma::testing::exercise_game(|feed, active| {
-        assert_eq!(job.check_startup(|_| false, Some(feed)).is_err(), active);
+        assert_eq!(
+            job.check_startup(|_| false, |_| false, Some(feed)).is_err(),
+            active
+        );
         // The simulated game controls keyboards, then mice, never docks.
         assert!(!Output::Dock.game_pending(&feed.snapshot()));
     });
+}
+
+#[test]
+fn startup_yields_to_an_unconfirmed_hybrid_restore_on_the_exact_arrival() {
+    use crate::catalog::units::Unit;
+    for pid in [0x02b3, 0x02b4] {
+        let protected = Unit::new(pid, b"keyboard", 1);
+        let mut group = startup_group(Output::Product(0x02b3), 0);
+        group
+            .panels
+            .insert(0x02b3, scenes::Panel::static_sample(pid, 5));
+        let check = |unit| {
+            Job::StartupScene(group.clone(), [(pid, unit)].into(), None).check_startup(
+                |_| false,
+                |arrival| arrival == protected,
+                None,
+            )
+        };
+        assert!(check(protected).is_err());
+        assert!(check(Unit::new(pid, b"keyboard", 2)).is_ok());
+        assert!(check(Unit::new(pid, b"other", 1)).is_ok());
+    }
 }
 
 #[test]

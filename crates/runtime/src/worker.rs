@@ -1566,7 +1566,11 @@ impl Worker {
                             continue;
                         }
                         if let Err(e) = job
-                            .check_startup(|pid| input_modes.active(pid), events.get())
+                            .check_startup(
+                                |pid| input_modes.active(pid),
+                                |unit| input_modes.hybrid_protected(unit),
+                                events.get(),
+                            )
                             .and_then(|()| state.check_keymap(&job))
                             .and_then(|()| state.before_lighting_change(&job))
                             .and_then(|()| state.extra.prepare(&job, &send))

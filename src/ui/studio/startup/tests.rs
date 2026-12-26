@@ -84,6 +84,70 @@ fn restart_waits_for_the_approved_connection_and_a_fresh_panel() {
 }
 
 #[test]
+fn a_held_wheel_defers_both_startup_probe_and_playback_until_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = armed(&ctx, &dir, false);
+    let unit = Unit::new(PID, b"keyboard", 2);
+    app.hardware.connected.push(PID);
+    app.hardware.arrivals.insert(PID, unit);
+
+    app.poll_studio_lighting(&ctx, true);
+    assert!(app.pending.is_none() && app.studio.probing.is_none());
+    assert!(app.studio.startup.contains(&KEYBOARD));
+    app.poll_studio_lighting(&ctx, false);
+    assert_eq!(app.studio.probing, Some((PID, unit)));
+    app.pending = None;
+    app.panel_result(PID, Ok(Panel::static_sample_with_slot(PID, 5, key(1))));
+
+    app.poll_studio_lighting(&ctx, true);
+    assert!(app.pending.is_none() && app.studio.pending.is_none());
+    assert!(app.studio.startup.contains(&KEYBOARD));
+    app.poll_studio_lighting(&ctx, false);
+    assert!(matches!(app.studio.pending, Some(Pending::Start(..))));
+    assert!(app.studio.startup.is_empty());
+    app.pending = None;
+    app.scene_result(Ok(()));
+    app.poll_studio_lighting(&ctx, false);
+    assert!(app.playing_on(KEYBOARD));
+    assert!(app.pending.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_hybrid_transition_consumes_only_the_affected_startup_attempt() {
+    for (pid, holding_wheel) in [(0x02b3, false), (0x02b4, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = armed(&ctx, &dir, false);
+        let target = Output::Product(0x02b3);
+        let unit = Unit::new(pid, b"hybrid", 1);
+        app.hardware.connected.push(pid);
+        app.hardware.arrivals.insert(pid, unit);
+        let panel = Panel::static_sample_with_slot(pid, 5, key(1));
+        app.studio.panels.insert(pid, (unit, Ok(panel.clone())));
+        let program = Program::Layers(app.timelines()["Stars"].clone());
+        let grant = app.startup_approval(target, "Stars", &program).unwrap();
+        assert!(app.save_startup_lighting(target, Some(grant)));
+        app.test_desktop(&dir);
+        app.studio.panels.clear();
+        assert!(app.startup_panel_due(&ctx, target, pid, unit));
+        assert!(app.stop_hybrid_before_change(pid, crate::catalog::Value::Toggle(false)));
+        assert!(!app.hybrid_blocks_startup(Unit::new(pid, b"hybrid", 2)));
+        assert!(!app.startup_panel_due(&ctx, target, pid, unit));
+        app.poll_studio_lighting(&ctx, holding_wheel);
+        assert!(app.pending.is_none() && app.studio.probing.is_none());
+        assert_eq!(app.studio.startup, [KEYBOARD].into());
+
+        app.retire_hybrid_arrival(unit);
+        app.studio.panels.insert(pid, (unit, Ok(panel)));
+        app.poll_studio_lighting(&ctx, false);
+        assert!(app.pending.is_none() && app.studio.pending.is_none());
+        assert!(app.startup_lighting().contains_key(&target));
+    }
+}
+
+#[test]
 fn a_failed_startup_probe_or_existing_power_rule_cannot_trigger_a_later_takeover() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::default();

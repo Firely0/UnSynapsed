@@ -690,6 +690,23 @@ impl App {
             false
         }
     }
+    pub(super) fn hybrid_blocks_startup(&self, unit: crate::catalog::units::Unit) -> bool {
+        #[cfg(windows)]
+        {
+            self.game_keys.hybrid.active_unit() == Some(unit)
+                || self.game_keys.hybrid.unresolved_unit() == Some(unit)
+                || self
+                    .game_keys
+                    .hybrid_transition
+                    .get(&unit)
+                    .is_some_and(|transition| transition.blocks_controls())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = unit;
+            false
+        }
+    }
     pub(super) fn hybrid_switch_waiting(&self, pid: u16) -> bool {
         #[cfg(windows)]
         {

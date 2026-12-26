@@ -7,6 +7,7 @@ impl Job {
     pub(super) fn check_startup(
         &self,
         replacing: impl Fn(u16) -> bool,
+        hybrid_protected: impl Fn(Unit) -> bool,
         feed: Option<&crate::chroma::Feed>,
     ) -> Result<()> {
         let Self::StartupScene(group, checks, _) = self else {
@@ -17,6 +18,12 @@ impl Job {
                 .iter()
                 .any(|(&pid, u)| replacing(pid) || replacing(u.pid)),
             "Stop local replacement to refresh hardware settings."
+        );
+        // A failed Hybrid restore drops the active lease but keeps the
+        // exact arrival locked. Preflight already verified these units.
+        anyhow::ensure!(
+            !checks.values().copied().any(hybrid_protected),
+            "Advanced Shortcut Control restoration unconfirmed. Reconnect the device."
         );
         if let Some(feed) = feed {
             let frames = feed.snapshot();
