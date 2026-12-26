@@ -14,8 +14,8 @@ Open Settings in the main workspace and use Local API. Enable the API, choose
 its loopback port, and copy the generated token to your client. Regenerating
 the token invalidates the previous token. Changes are saved in the existing
 local desktop preferences and applied by the main application session without
-restarting the app. The token is stored as plain text in those local preferences;
-protect the file and clipboard and never share them. Disabling the API removes
+restarting the app. The token is stored as plain text in those local preferences.
+Protect the file and clipboard and never share them. Disabling the API removes
 the token from the active preferences file. Old backups may still contain it. A port conflict leaves the
 API stopped. The app retries every five seconds, or you can choose another port.
 Stopping or reconfiguring the server may briefly wait for an in-flight request.
@@ -26,15 +26,19 @@ Environment variables are used only until an explicit Local API preference has
 been saved. Saved preferences, including an explicit disabled setting, take
 precedence. The first edit to API settings creates a new token if the API is
 enabled. An environment token is never copied to the preferences file.
-Failure to read or save these settings suspends access for the session.
+If a read or save fails, the app stops the service for this session. The last
+saved preference can enable it again on restart. If a save fails, resolve the
+conflict and use **Retry saving and enable Local API** or **Save with Local
+API disabled** to confirm the setting.
 
-Exit any existing UnSynapsed instance first. Run from the executable directory:
+Exit any existing UnSynapsed instance first. Run these commands from the executable directory. Wait for the app to open before querying it.
 
 ```powershell
 $env:UNSYNAPSED_API = '1'
 $env:UNSYNAPSED_API_PORT = '8765'
 $env:UNSYNAPSED_API_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 Start-Process .\UnSynapsed.exe
+# Once the dashboard is visible, run the following lines.
 $headers = @{ Authorization = "Bearer $env:UNSYNAPSED_API_TOKEN" }
 Invoke-RestMethod http://127.0.0.1:8765/api/v1/status -Headers $headers
 Invoke-RestMethod http://127.0.0.1:8765/api/v1/devices -Headers $headers
@@ -46,19 +50,19 @@ from starting, but does not prevent the desktop app from starting. To disable, u
 
 ## Endpoints
 
-- `GET /api/v1/status`: API version, read-only flag, snapshot availability and age.
-- `GET /api/v1/devices`: cached dashboard inventory and snapshot age in milliseconds.
+- `GET /api/v1/status` returns the API version, read-only flag, snapshot availability and age.
+- `GET /api/v1/devices` returns the cached dashboard inventory and snapshot age in milliseconds.
   Each row contains hexadecimal catalog `pid`, dashboard `instance` (0 for primary,
   numbered for duplicates), `name`, `family`, catalog `variant`, `battery_percent`
-  and `charging`. Instance numbers are display identifiers, not durable hardware IDs.
-  The variant is a catalog label, not a guaranteed live transport classification.
+  and `charging`. Instance numbers can change after reconnecting.
+  The catalog variant may differ from the active connection.
   Optional cached `polling_hz` and `dpi` (two axes) are null when unavailable.
-  These are readbacks, not requested profile settings; they may be stale.
-  Unknown battery or charging state is JSON null. Snapshot age measures publication,
-  not the age of individual hardware readings. Dashboard grouping and cache limits apply.
+  These are cached device readings and may be stale.
+  Unknown battery or charging state is JSON null. Snapshot age measures time since publication.
+  Device readings can be older. Dashboard grouping and cache limits apply.
 
-- `GET /api/v1/capabilities`: authenticated endpoint and device-field discovery; available before the first snapshot. Field availability still depends on the device and cache.
-- `GET /api/v1/devices/{pid}/{instance}`: one cached device, using the four-digit hexadecimal PID (case insensitive) and decimal dashboard instance from the inventory. Returns `device`, `snapshot_age_ms`, and `source`. Invalid identifiers return 400, missing devices 404, ambiguous identifiers 409, and unavailable snapshots 503. Rediscover identifiers after reconnecting.
+- `GET /api/v1/capabilities` lists endpoints and device fields even before the first snapshot. Field availability still depends on the device and cache.
+- `GET /api/v1/devices/{pid}/{instance}` returns one cached device, using the four-digit hexadecimal PID (case insensitive) and decimal dashboard instance from the inventory. Returns `device`, `snapshot_age_ms`, and `source`. Invalid identifiers return 400, missing devices 404, ambiguous identifiers 409, and unavailable snapshots 503. Rediscover identifiers after reconnecting.
 
 Example (PowerShell):
 
@@ -72,22 +76,17 @@ if ($device) {
 ```
 
 All endpoints require Authorization: Bearer TOKEN. Before the first snapshot,
-/devices returns 503. Other methods return 405; unknown paths return 404. Clients
+/devices returns 503. Other methods return 405 and unknown paths return 404. Clients
 should tolerate additional fields and unknown values. Do not treat cached readings
 as proof of current hardware state. Browser-origin requests are rejected.
 
-Future extensions: per-device verified profile state, Gaming Mode, Snap Tap,
-per-field freshness and event subscriptions. None are implemented yet.
-
 ## Machine-readable API contract
 
-`GET /api/v1/openapi.json` returns the OpenAPI 3.1 contract, including bearer authentication, routes, parameters and nullable device fields. It is authenticated and available before the first snapshot. The same contract is available in `docs/local-api.openapi.json` for offline tooling. Configure the client base URL to the actual loopback port; never embed the token in the schema or share it with remote services.
+`GET /api/v1/openapi.json` returns the OpenAPI 3.1 contract, including bearer authentication, routes, parameters and nullable device fields. It is authenticated and available before the first snapshot. The same contract is available in `docs/local-api.openapi.json` for offline tooling. Configure the client base URL to the actual loopback port. Never embed the token in the schema or share it with remote services.
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8765/api/v1/openapi.json -Headers $headers
 ```
-
-The schema describes HTTP access, not an MCP server or automatic remote AI connectivity.
 
 ## Request limits
 
@@ -96,12 +95,11 @@ Use one GET request per connection, with no request body. Duplicate authorizatio
 ## Efficient snapshot tracking
 
 Successful status, inventory and single-device responses include `snapshot_revision`.
-It starts at zero and increments when the published JSON inventory changes, not
-when identical data is republished. It is session-local and resets on restart.
+It starts at zero and increments only when the published JSON inventory changes. It is session-local and resets on restart.
 Status also includes `snapshot_state` (`pending` or `ready`) and `device_count`
 (null before publication, zero for an empty published inventory). Clients can
 poll status and refresh inventory when the revision changes. Re-fetch after
-reconnecting or restarting; this is not an event stream or hardware freshness guarantee.
+reconnecting or restarting. A revision change alone cannot prove hardware freshness.
 
 ### Session identity
 

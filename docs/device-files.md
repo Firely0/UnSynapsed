@@ -20,7 +20,7 @@ The [Basilisk V3 Pro](../devices/models/basilisk-v3-pro.toml) illustrates why co
 | Top | `format` version, `model` ID, `name` and `kind` |
 | `[connections]` | `built_in`, `cable`, `receiver`, `dock`, `hyperflux` or `bluetooth`, see below |
 | `[features]` | Mouse, keyboard and power controls that the device has |
-| `[lighting]` | `chroma` for colors and effects, `brightness`, `logo`, `map` for single LEDs or zones, and `windows_lighting` if Windows can take over. `layouts` are keyboard layout numbers. |
+| `[lighting]` | `chroma` for colors and effects, `brightness`, `logo`, `map` for individual LEDs or zones, `smart_dimming` for the active profile’s firmware setting and `windows_lighting` if Windows can take over. `layouts` are keyboard layout numbers. |
 | `[memory]` | Onboard protocol, slot count and storable actions. `rz25` names the common Razer protocol. A `source` of `mw` refers to the Razer device manifests. |
 | `[cooling]` | Laptop performance modes, on which power they work, whether they offer a fan speed (`set_rpm`) or CPU and GPU levels (`set_levels`), and reference fan speeds |
 | `[quirks]` | Named exceptions that the code knows, such as the Max Fan switch of some Blades |
@@ -54,6 +54,18 @@ status = { cable = "known", receiver = "known", dock = "none", hyperflux = "none
 ```
 
 `newer_firmware` gives a higher polling rate `from` a firmware version of the device.
+
+### Smart Dimming on a shared receiver ID
+
+The original Basilisk V3 Pro uses `00AB` for both its stock receiver and its paired mouse radio. The catalog’s `smart-dim` entry on that ID describes a protocol. The [connection check](../crates/engine/src/catalog/smart_dimming.rs) decides where the command can run. In `[lighting.smart_dimming]`, list the exact eligible physical receivers in `through`. Each must also appear under the corresponding connection.
+
+```toml
+[lighting.smart_dimming]
+status = { cable = "confirmed", receiver = "none", dock = "known", hyperflux = "none" }
+through = ["00A4"]
+```
+
+The [owner’s standalone test](basilisk-v3-pro-smart-dimming.md) verified changes to the slot 1 setting and restoration over USB (`00AA`) and through Mouse Dock Pro (`00A4`). On USB, `confirmed` refers to the setting read back from the mouse. The owner saw physical dimming only through Mouse Dock Pro. The dock group stays `known` because this test covered only one physical receiver. The stock receiver, Mouse Dock V2 Pro, HyperPolling Wireless Dongle, HyperFlux and Bluetooth have no native Smart Dimming control on this model. Software motion rules are separate.
 
 ## Status
 

@@ -57,6 +57,8 @@ The Mouse Dock V2 Pro and HyperFlux V2 can each host a compatible mouse and keyb
 
 For **high polling rates**, open the paired mouse’s **Performance** tab. Available rates depend on the mouse, receiver, firmware and whether a keyboard shares the receiver. Some receivers have a live rate and a separate rate for each stored slot. The editor distinguishes the two when the device reports both. The selected rate is a setting. To measure how many motion reports actually reach Windows, see [Diagnostics](#diagnostics).
 
+When a Naga V3 Pro shares a Mouse Dock V2 Pro with a keyboard, the receiver may reject high-speed reads. If it confirms both devices and reports the standard rate instead, Performance shows that rate as **Read only**. Polling changes, Smart Polling and the battery cap are unavailable on that connection. You can still edit local profiles. Refresh the device after changing the pairing.
+
 On the Mouse Dock V2 Pro, both readings can show 8,000 Hz after reconnect while Windows receives about 1,000 reports per second. When the active linked slot, receiver and power policy all agree on 8,000 Hz and the mouse is paired alone, UnSynapsed can briefly switch the live rate to 1,000 Hz and back. This leaves the saved slot rate intact. Reselecting 8,000 Hz also requests a check. A routine refresh only reads the rates.
 
 **Low Power Mode** sets the battery percentage at which the mouse starts saving power. On mice with a 5–100% slider, select a live rate of 1,000 Hz or less before adjusting it. UnSynapsed saves the setting to the selected local profile and checks the device after a live change. Synapse can keep its own cached value. Close it before testing and use **Refresh** in UnSynapsed to check the mouse. Sleep time and low-battery lighting are separate settings.
@@ -152,9 +154,11 @@ A failed read after submission can still mean a change took effect. Check the de
 
 UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. Use the flag in setup or beside the nine-dot menu to change it. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
 
-Choose **Device profiles**, **Macros**, both, or **Skip for now**. You can reopen setup under **Settings → UnSynapsed → Open setup**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
+Check the connected devices and choose **Continue to Dashboard** to start without importing. Expand **Experimental features** for details about the available controls. Opening this screen leaves device settings alone.
 
-On Windows, setup looks for a local Synapse 4 database. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
+To look for local data, choose **Import profiles and macros…**. Select **Device profiles**, **Macros**, both, or **Skip for now**. You can reopen setup under **Settings → UnSynapsed → Open setup**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
+
+On Windows, setup looks for a local Synapse 4 database when you open the import step. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
 
 Choose **Review import**. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
@@ -246,7 +250,13 @@ Playback and testing can temporarily switch a whole device into software mode an
 
 ### Snap Tap
 
-On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**. Last input priority gives the second key priority while both keys are held. Release it to resume the first. Some models have a fixed A/D pair. Others let you choose the keys. If the panel asks for a game, choose one under **Local key playback** and keep UnSynapsed running.
+Look for **Snap Tap** in **Customize** or **Actuation**. With last input priority, holding A and then pressing D sends D. Releasing D brings A back while you still hold it. Some devices support a single pair. For number pad keys, use **Select key** so the editor can distinguish them from the number row. Check whether your game permits this behavior.
+
+If a keyboard, laptop or keypad lacks a native pair table, UnSynapsed can prioritize up to four pairs of ordinary keys, even on models with no programmable key layout. Choose keys the device actually sends, then set up **Local key playback** for the game and review the mappings. This works while UnSynapsed is running and the linked game has focus. The same keys on other keyboards can be affected. Games that read raw input may ignore software changes. On Linux this requires a local X11 session. On macOS allow the requested input permissions.
+
+**Apply only when Gaming Mode is active** controls software key pairs in the linked game. If UnSynapsed cannot verify Gaming Mode, the pairs stay inactive. Other approved shortcuts keep their own settings. On keyboards with native Snap Tap, edit the pairs and choose **Save** to update the active profile. Starting or leaving a game never rewrites that table.
+
+On Windows the **BlackWidow V4 Pro 75%** also offers **Hybrid** in **Customize > Gaming Mode**. Choose **Alt + Tab**, **Alt + F4** or both and select **Start on all keyboards**. While the keyboard’s Gaming Mode light is on, UnSynapsed blocks those shortcuts across all keyboards. The keyboard handles the Windows key. Select **Stop shortcut blocking** on the card or use the stop control in the title bar. USB and receiver choices are separate. Saving a choice does not start a session.
 
 ### Windows input support
 
@@ -285,7 +295,7 @@ Choose a local profile in the device menu or the [tray](#opening-the-app-and-usi
 
 ## Importing and recovering local data
 
-UnSynapsed reads dropped exports, Synapse profiles and named macros in the background. You can cancel while the source is being read. Manual imports merge entries into the local library when the read finishes. First-launch setup offers a preview before saving. Neither flow applies settings to a device.
+UnSynapsed reads dropped exports, Synapse profiles and named macros in the background. You can cancel while the source is being read. Review the results before saving to the local library. Cancelling discards the results even if a database read finishes in the background. Neither first-launch setup nor a manual import applies settings to a device.
 
 If a profile makes your library unreadable, choose **Review recovery** at startup or in **Profiles**. Check the readable entries, skipped profiles and unresolved macro calls. Recovery preserves unresolved calls as inactive rows and skips profiles that depend on them. Relink each affected row before playback. Review the target sequence before selecting it again.
 
@@ -492,6 +502,7 @@ Automatic edits require a known lighting zone. To replace an unknown effect, use
 - **Calibration** on the V3 and wired or receiver V2 offers low, medium or high tracking, or asymmetric lift-off (2–26) and landing (1–25). Dragging one past the other moves both. On the V2, read controls and load the saved value to review a migrated profile. Switching to asymmetric tracking requires a readable prior sensor configuration. The calibration confirmation checks the original sensor value before writing and verifies the result. These commands are experimental and can persist. A full V3 profile applies calibration only when the profile includes it. The confirmation lists this change.
 - **Performance → Sensitivity** on the Naga V3 Pro and the wired or receiver Naga V2 Pro supports one to five stages. Turn on **Sensitivity Stages** and use **+ Add stage** to copy the active stage. Click a number to select it. Hover a row for **−** or **Enable X-Y**. Disabling X-Y copies X to Y. Turning off stages keeps the active DPI and remembers the other stages in the editor. Save the profile to keep them across restarts.
 - The V3 Pro uses a segmented 100 to 50,000 DPI scale with single-DPI adjustment. The V2 Pro uses a linear 100 to 30,000 scale in steps of 50. In the V2 editor, **DPI** and **DPI stages** are separate device settings. After reading controls, finish a DPI stage edit to send the stage table.
+- On Windows and macOS, assign **On-the-fly Sensitivity** to a supported mouse button or use an App Shortcut without modifiers (F13–F24 on Windows, F13–F20 on macOS). Hold it while turning the wheel to change live DPI. Release to resume scrolling. The change leaves stored stages intact. Keep UnSynapsed running. Windows requires a single identifiable mouse source. On macOS, any standard mouse wheel controls the selected mouse while held. Continuous trackpad gestures pass through. If you have another pointer or a shared receiver, use the separate DPI up and down commands.
 - **Performance → Sensitivity Matcher** accepts a known DPI or compares two drags over the same measured distance. Pointer acceleration and movement speed affect this estimate. Choosing a match updates the active DPI stage.
 
 ### Linux sleep and shutdown
