@@ -49,6 +49,10 @@ impl Card {
 pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
     pub primary: Vec<u16>,
+    #[cfg(target_os = "macos")]
+    pub menu_temperatures: bool,
+    #[cfg(target_os = "macos")]
+    pub menu_temperatures_request: Option<bool>,
     pub cards: Vec<Card>,
     // Real endpoints owned by other workspaces, before display aliases.
     endpoints: Vec<u16>,
@@ -170,6 +174,7 @@ impl App {
     fn swap_window(&mut self, other: &mut App) {
         std::mem::swap(&mut self.tray, &mut other.tray);
         std::mem::swap(&mut self.startup, &mut other.startup);
+        std::mem::swap(&mut self.temperatures, &mut other.temperatures);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
     }
@@ -241,6 +246,22 @@ impl Window {
         }
     }
     fn synchronize(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        {
+            let enabled = self.main.menu_temperatures();
+            self.foreground(|app| {
+                app.devices.menu_temperatures = enabled;
+                let readings = if enabled && app.tray.is_some() && !app.stopped {
+                    app.poll_temperatures(ctx);
+                    app.temperatures.latest()
+                } else {
+                    Default::default()
+                };
+                if let Some(tray) = &app.tray {
+                    tray.set_temperatures(readings);
+                }
+            });
+        }
         let game_lighting = self.main.game_lighting_enabled();
         self.main.devices.game_lighting = game_lighting;
         if !cfg!(test) {
@@ -658,6 +679,18 @@ impl eframe::App for Window {
             if !self.primary.run(|| self.main.save_game_lighting(enabled)) && self.active.is_some()
             {
                 self.foreground(|app| app.info("Could not save the game lighting preference."));
+            }
+            root.ctx().request_repaint();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(enabled) = self.foreground(|app| app.devices.menu_temperatures_request.take()) {
+            if !self
+                .primary
+                .run(|| self.main.save_menu_temperatures(enabled))
+                && self.active.is_some()
+                && let Some(error) = self.main.desk.message.take()
+            {
+                self.foreground(|app| app.info(error));
             }
             root.ctx().request_repaint();
         }

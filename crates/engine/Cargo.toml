@@ -67,6 +67,7 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-lite.workspace = true
+kodecs-pipewire.workspace = true
 pulseaudio.workspace = true
 wayland-client.workspace = true
 x11rb.workspace = true

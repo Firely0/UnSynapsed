@@ -30,6 +30,8 @@ pub mod pairing;
 pub mod panels;
 pub mod product;
 pub mod routes;
+#[cfg(target_os = "linux")]
+mod screencast;
 #[cfg(any(test, feature = "test-support"))]
 pub mod simulation;
 pub mod studio;

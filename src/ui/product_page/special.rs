@@ -40,6 +40,58 @@ fn playback_label(p: &Product, rule: &local::Rule) -> String {
 }
 
 impl App {
+    #[cfg(windows)]
+    fn input_support_unavailable(&self, pid: u16) -> Option<&'static str> {
+        if self.hardware.radios.contains_key(&pid) {
+            Some("For custom playback, connect the device by USB or use its original receiver.")
+        } else if self.stopped || !self.hardware.connected.contains(&pid) {
+            Some("Connect the device by USB or its receiver to test.")
+        } else if self.pending.is_some() {
+            Some("Another device operation is in progress. Try again after it finishes.")
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_support_button(&mut self, ui: &mut Ui, pid: u16) {
+        let unavailable = self.input_support_unavailable(pid);
+        let check = ui.add_enabled(
+            unavailable.is_none(),
+            Button::new(tr("Check Windows support")),
+        );
+        if let Some(message) = unavailable {
+            check.on_disabled_hover_text(tr(message));
+        } else if check.clicked() {
+            self.send(Job::InputSupport(pid));
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_support_row(&mut self, ui: &mut Ui, p: &Product) {
+        if !p
+            .layout()
+            .buttons
+            .iter()
+            .any(|b| inputs::route(p, b).is_some_and(|r| r.windows_filter(p.pid)))
+        {
+            return;
+        }
+        // Keep the read-only diagnostic visible before any assignment and
+        // while the playback panel is collapsed, running or showing a failure.
+        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(16.);
+            overline(ui, tr("Local playback"));
+            self.windows_support_button(ui, p.pid);
+            if self.pending.is_none()
+                && let Some(message) = self.input_support_unavailable(p.pid)
+            {
+                caption(ui, tr(message));
+            }
+        });
+    }
+
     pub(super) fn edit_special(&mut self, ctx: &Context, p: &Product, b: &Input) {
         let Some(route) = inputs::route(p, b) else {
             self.product.editing = None;
@@ -164,25 +216,27 @@ impl App {
                 }
                 return false;
             }
-            if let Some(e) = session.error() {
-                if session.automatic() {
-                    failures.push((*pid, e.clone()));
-                    errors.push(format!(
-                        "{} · Assignments saved. Local playback stopped. {e}",
+            let Some(result) = session.completed() else {
+                return true;
+            };
+            if let Err(e) = result {
+                failures.push((*pid, format!("{e:#}")));
+                errors.push(if session.automatic() {
+                    format!(
+                        "{} · Assignments saved. Local playback stopped. {e:#}",
                         PRODUCTS[pid].name
-                    ));
+                    )
                 } else {
-                    errors.push(format!("{} · {e}", PRODUCTS[pid].name));
-                }
-                return false;
+                    format!("{} · {e:#}", PRODUCTS[pid].name)
+                });
             }
-            true
+            false
         });
         self.playback = sessions;
         for (pid, msg) in failures {
             self.playback_failed(pid, msg);
         }
-        self.restore_playback(&mut errors);
+        self.restore_playback(ctx, &mut errors);
         if !errors.is_empty() {
             self.info(errors.join("\n"));
         }
@@ -575,21 +629,6 @@ impl App {
         }
         let ready =
             local::supported(p.pid) && !self.stopped && self.hardware.connected.contains(&p.pid);
-        #[cfg(windows)]
-        if ready
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| inputs::route(p, b).is_some_and(|r| r.windows_filter(p.pid)))
-            && ui
-                .add_enabled(
-                    self.pending.is_none(),
-                    Button::new(tr("Check Windows support")),
-                )
-                .clicked()
-        {
-            self.send(Job::InputSupport(p.pid));
-        }
         self.local_assignment_picker(ui, p, eight);
         let (rules, warnings, _) = local::playback_rules(p, &self.library, eight);
         for rule in &rules {
@@ -853,4 +892,74 @@ fn wasd_selects_paired_axes_without_replacing_other_layers_or_diagonals() {
         assert!(warnings.is_empty());
         assert_eq!(defaults, 0);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_support_is_visible_above_customize_before_assignment_and_after_failure() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::workspace(&ctx);
+    let p = &PRODUCTS[&0x022b];
+    app.hardware.selected = Some(p.pid);
+    app.product.select(p);
+    app.product
+        .switch(p.tabs().iter().position(|&t| t == "Customize").unwrap());
+    app.library.products.entry(p.model).or_default();
+    for connected in [false, true] {
+        if connected {
+            app.hardware.connected.push(p.pid);
+        }
+        for failed in [false, true] {
+            if failed {
+                app.playback_failed(p.pid, "Lost the keypad filter".into());
+            }
+            for language in [Language::English, Language::German, Language::Japanese] {
+                language.activate();
+                configure_fonts(&ctx);
+                let output = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 800.))),
+                        ..Default::default()
+                    },
+                    |ui| app.product_page(ui),
+                );
+                let mut checks = output.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr("Check Windows support") => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+                let bounds = checks.next().expect("missing Windows support check");
+                assert!(checks.next().is_none());
+                assert!(bounds.top() >= 0. && bounds.bottom() < 70.);
+                assert_eq!(app.input_support_unavailable(p.pid).is_none(), connected);
+                assert!(app.pending.is_none() && app.playback.is_empty());
+            }
+            app.playback_errors.clear();
+        }
+    }
+    Language::English.activate();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_support_follows_the_filter_route_and_disables_shared_receivers() {
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    for pid in [0x022b, 0x0244, 0x0050, 0x0053, 0x02d7, 0x02eb] {
+        let p = &PRODUCTS[&pid];
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.windows_support_row(ui, p)
+        });
+        assert_eq!(
+            frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Check Windows support"))),
+            pid != 0x02eb, "{pid:04X}"
+        );
+    }
+    app.hardware.connected.push(0x02d7);
+    assert!(app.input_support_unavailable(0x02d7).is_none());
+    app.hardware.radios.insert(0x02d7, 0x00a6);
+    assert!(app.input_support_unavailable(0x02d7).is_some());
 }

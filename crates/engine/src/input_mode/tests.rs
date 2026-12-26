@@ -22,6 +22,8 @@ struct State {
     fail: u8,
     writes: Vec<u8>,
     lose_enter_ack: bool,
+    lose_restore_ack: bool,
+    reject_restore: bool,
     pad: [u8; 2],
     lose_pad_ack: u8,
 }
@@ -78,6 +80,9 @@ impl Transport for Keyboard {
             }
         } else {
             assert_eq!(&command[5..7], &[2, 0]);
+            if self.pid == 0x022b {
+                assert_eq!(command[1], 0x1f);
+            }
             assert_eq!(command[9], 0);
             match command[7] {
                 0x84 => {
@@ -92,9 +97,14 @@ impl Transport for Keyboard {
                     } else {
                         assert!(matches!(command[8], 0 | 3));
                     }
-                    state.mode = command[8];
                     state.writes.push(command[8]);
-                    if state.lose_enter_ack && command[8] != 0 {
+                    if state.reject_restore && command[8] == 0 {
+                        bail!("Restore failed");
+                    }
+                    state.mode = command[8];
+                    if (state.lose_enter_ack && command[8] != 0)
+                        || (state.lose_restore_ack && command[8] == 0)
+                    {
                         anyhow::bail!("lost acknowledgement");
                     }
                 }
@@ -303,6 +313,57 @@ fn restoring_an_already_restored_keyboard_is_read_only() -> Result<()> {
 }
 
 #[test]
+fn confirmed_mode_loss_prevents_restoring_over_a_new_owner() -> Result<()> {
+    fn check(pid: u16, mode: Mode) -> Result<()> {
+        let (device, state) = link(pid, 0);
+        let session = Temporary::enter(device, mode, deadline())?;
+        let health = Arc::new(Mutex::new(Ok(Instant::now())));
+        let mut modes = Modes::default();
+        modes.0.insert(pid, (session, health.clone()));
+
+        state.borrow_mut().mode = 0;
+        modes.tick();
+        assert!(check_health(&health).is_err());
+        // Another controller enters software mode before the listener stops.
+        state.borrow_mut().mode = 3;
+        modes.tick();
+        assert!(check_health(&health).is_err());
+        let (mut session, _) = modes.0.remove(&pid).unwrap();
+        session.finish()?;
+        drop(session);
+        assert_eq!(state.borrow().writes, [3]);
+        assert_eq!(state.borrow().mode, 3);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    check(0x022b, Mode::Keypad(Unit::new(0x022b, b"keypad", 1)))?;
+    check(0x02c4, WHEEL)
+}
+
+#[test]
+fn a_missing_mode_reply_requires_fresh_readback_before_restoration() -> Result<()> {
+    for recovered in [false, true] {
+        let (device, state) = link(0x02c4, 0);
+        let mut session = Temporary::enter(device, WHEEL, deadline())?;
+        state.borrow_mut().fail = 0x84;
+        assert!(session.verify().is_err());
+        if recovered {
+            state.borrow_mut().fail = 0;
+        }
+        assert_eq!(session.finish().is_ok(), recovered);
+        state.borrow_mut().fail = 0;
+        drop(session);
+        assert_eq!(
+            state.borrow().writes,
+            if recovered { vec![3, 0] } else { vec![3] }
+        );
+        assert_eq!(state.borrow().mode, if recovered { 0 } else { 3 });
+    }
+    Ok(())
+}
+
+#[test]
 fn all_special_key_routes_share_one_temporary_switch_and_borrow_existing_mode() -> Result<()> {
     let mut models = std::collections::BTreeSet::new();
     let mut connections = 0;
@@ -447,5 +508,107 @@ fn depth_test_reads_assignment_and_restores_mode_on_profile_change() -> Result<(
     assert!(session.verify().is_err());
     session.finish()?;
     assert_eq!(state.borrow().writes, [3, 0]);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn tartarus_v2_keypad_borrows_driver_mode_and_restores_it() -> Result<()> {
+    let mode = Mode::Keypad(Unit::new(0x022b, b"keypad", 1));
+    for initial in [0, 3] {
+        let (dev, state) = link(0x22b, initial);
+        let mut session = Temporary::enter(dev, mode, deadline())?;
+        session.verify()?;
+        assert_eq!(state.borrow().mode, 3);
+        session.finish()?;
+        assert_eq!(state.borrow().mode, initial);
+        assert_eq!(
+            state.borrow().writes,
+            if initial == 3 { vec![] } else { vec![3, 0] }
+        );
+    }
+    // A lost acknowledgement must still be rolled back.
+    let (dev, state) = link(0x22b, 0);
+    state.borrow_mut().lose_enter_ack = true;
+    assert!(Temporary::enter(dev, mode, deadline()).is_err());
+    assert_eq!(state.borrow().mode, 0);
+    // No evidence for other keypads.
+    let (dev, state) = link(0x244, 0);
+    assert!(Temporary::enter(dev, mode, deadline()).is_err());
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn tartarus_v2_filter_and_control_link_must_share_one_usb_arrival() -> Result<()> {
+    let pid = 0x022b;
+    let unit = Unit::new(pid, b"first", 1);
+    let twin = Unit::new(pid, b"second", 1);
+    let replugged = Unit::new(pid, b"first", 2);
+    for other in [twin, replugged] {
+        assert!(keypad_link(pid, unit, |_| Ok(other), || panic!("wrong keypad")).is_err());
+        let (dev, state) = link(pid, 0);
+        let mut arrivals = [unit, other].into_iter();
+        assert!(
+            keypad_link(
+                pid,
+                unit,
+                |_| Ok(arrivals.next().unwrap()),
+                || {
+                    assert_eq!(units::selected(), Some(unit));
+                    Ok(dev)
+                }
+            )
+            .is_err()
+        );
+        assert!(state.borrow().writes.is_empty());
+    }
+    for wrong in [Unit::new(0x0244, b"pro", 1), Unit::paired(pid, b"wireless")] {
+        assert!(keypad_link(pid, wrong, |_| Ok(wrong), || panic!("wrong route")).is_err());
+    }
+    assert!(keypad_link(pid, unit, |_| bail!("unplugged"), || panic!("unplugged")).is_err());
+    let (dev, state) = link(pid, 0);
+    let device = keypad_link(pid, unit, |_| Ok(unit), || Ok(dev))?;
+    let mut session = Temporary::enter(device, Mode::Keypad(unit), deadline())?;
+    state.borrow_mut().lose_restore_ack = true;
+    session.finish()?;
+    drop(session);
+    assert_eq!(state.borrow().writes, [3, 0]);
+    assert_eq!(state.borrow().mode, 0);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn tartarus_v2_uncertain_restoration_is_reported_without_replaying_a_write() -> Result<()> {
+    let mode = Mode::Keypad(Unit::new(0x022b, b"keypad", 1));
+    let (dev, state) = link(0x022b, 0);
+    let mut session = Temporary::enter(dev, mode, deadline())?;
+    state.borrow_mut().reject_restore = true;
+    assert!(session.finish().is_err());
+    drop(session);
+    assert_eq!(state.borrow().writes, [3, 0]);
+    assert_eq!(state.borrow().mode, 3);
+
+    let (dev, state) = link(0x022b, 0);
+    state.borrow_mut().lose_enter_ack = true;
+    state.borrow_mut().reject_restore = true;
+    let error = Temporary::enter(dev, mode, deadline()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("Could not restore the original mode")
+    );
+    assert_eq!(state.borrow().writes, [3, 0]);
+
+    let (dev, state) = link(0x022b, 0);
+    let mut session = Temporary::enter(dev, mode, deadline())?;
+    state.borrow_mut().mode = 7;
+    assert!(session.verify().is_err());
+    assert!(session.finish().is_err());
+    drop(session);
+    assert_eq!(state.borrow().writes, [3]);
+    assert_eq!(state.borrow().mode, 7);
     Ok(())
 }

@@ -392,6 +392,8 @@ impl Job {
             Self::LiveButtons(s) => Some(s.plan.pid),
             Self::Sensitivity(r) => Some(r.sensor.pid),
             Self::Panel(pid) => Some(*pid),
+            #[cfg(windows)]
+            Self::InputSupport(pid) => Some(*pid),
             Self::DockLight(unit, _) => Some(unit.pid),
             Self::Edit(pid, ..) | Self::Tracking(pid, ..) => Some(*pid),
             Self::Assign(s, _) => Some(s.pid),
@@ -1433,6 +1435,8 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Scene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
+        #[cfg(windows)]
+        Job::InputSupport(pid) => Reply::InputSupport(pid, reason),
         Job::Panel(pid) => Reply::Panel(pid, Err(reason)),
         Job::LightingRule(r) => Reply::LightingRule(r.pid, Err(reason)),
         Job::InspectDock(..) => Reply::Dock(Err(reason)),
@@ -1546,6 +1550,8 @@ impl Session {
         // A foreground link must never fall back to selecting by PID.
         match &request.job {
             Job::LiveButtons(r) => r.focus.is_none(),
+            #[cfg(windows)]
+            Job::InputSupport(pid) => self.arrival(*pid).is_none(),
             // Passive reads may predate a known arrival. Never attach such a
             // request to a newly discovered device or start a calibration.
             Job::Firmware(target) => self.arrival(target.via.unwrap_or(target.pid)).is_none(),
@@ -2848,6 +2854,27 @@ impl Session {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_support_check_is_bound_to_the_selected_keypad() {
+        use crate::catalog::units::Unit;
+        let pid = 0x022b;
+        let seen = Unit::new(pid, b"keypad", 1);
+        let mut request = Request {
+            id: RequestId(1),
+            job: Job::InputSupport(pid),
+            arrival: Some(seen),
+        };
+        let mut state = Session::default();
+        assert!(!state.current_request(&request));
+        state.arrivals.insert(pid, seen);
+        assert!(state.current_request(&request));
+        state.arrivals.insert(pid, Unit::new(pid, b"keypad", 2));
+        assert!(!state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+    }
+
     #[test]
     fn replug_or_different_master_invalidates_a_queued_activation() {
         use crate::catalog::units::Unit;

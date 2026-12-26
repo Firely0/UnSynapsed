@@ -2051,6 +2051,8 @@ impl App {
     }
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
         let width = ui.available_width();
+        #[cfg(windows)]
+        self.windows_support_row(ui, p);
         if crate::catalog::switchblade::supported(p.pid) {
             self.dynamic_keys(ui, p);
         } else {
@@ -3186,6 +3188,10 @@ impl App {
                 );
                 if !native && !app.hardware.radios.contains_key(&p.pid) {
                     special::windows_filter_hint(ui, route, p.pid);
+                    #[cfg(windows)]
+                    if route.windows_filter(p.pid) {
+                        app.windows_support_button(ui, p.pid);
+                    }
                 }
                 if crate::game_keys::assignments::available(p, input) {
                     caption(

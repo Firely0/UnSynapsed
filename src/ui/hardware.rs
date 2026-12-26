@@ -718,11 +718,7 @@ impl App {
         }
         self.hardware.queued = None;
         // Auto reads must not turn off an explicitly armed local remap.
-        if self
-            .playback
-            .get(&pid)
-            .is_some_and(|s| s.replacing() != 0 && s.needs_mode())
-        {
+        if self.playback.get(&pid).is_some_and(|s| s.blocks_inspect()) {
             self.hardware.message = "Stop local replacement to refresh hardware settings.".into();
             return;
         }

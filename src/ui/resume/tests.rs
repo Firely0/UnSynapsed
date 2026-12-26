@@ -145,6 +145,49 @@ fn a_software_selection_survives_restart_without_new_playback_permissions() -> a
 }
 
 #[test]
+fn a_delayed_resume_keeps_playback_failures_until_reconnect() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    let p = &PRODUCTS[&0x022b];
+    let unit = Unit::new(p.pid, b"keypad", 1);
+    app.hardware.connected.push(p.pid);
+    app.hardware.arrivals.insert(p.pid, unit);
+    let set = app.library.products.entry(p.model).or_default();
+    set.entries.get_mut("Default").unwrap()[0].insert("KEY_1".into(), Default::default());
+    let mut plan = crate::catalog::onboard::local::Automatic::default();
+    plan.record(p, &app.library, false, &["KEY_1"])?;
+    assert!(app.save_local_approval(p.pid, plan.clone()));
+    app.remember_playback(p);
+
+    app.resume.due.insert(p.pid, unit);
+    app.confirmation = Some(Job::Inspect(p.pid));
+    app.poll_resume(&ctx);
+    assert!(app.resume.waiting(p.pid));
+    let failure = "Could not verify restoration of the original input mode.";
+    app.playback_failed(p.pid, failure.into());
+    app.confirmation = None;
+    app.poll_resume(&ctx);
+    assert!(!app.resume.waiting(p.pid));
+    assert!(!app.live_catalog_profile(p.pid));
+    assert_eq!(app.playback_errors[&p.pid].1, failure);
+    assert!(app.pending.is_none() && app.playback.is_empty());
+
+    // A new arrival can restore the same selection without gaining permissions.
+    app.disconnect_catalog(p.pid);
+    let returned = Unit::new(p.pid, b"keypad", 2);
+    app.hardware.arrivals.insert(p.pid, returned);
+    app.resume.due.insert(p.pid, returned);
+    app.poll_resume(&ctx);
+    assert!(app.live_catalog_profile(p.pid));
+    assert!(!app.playback_errors.contains_key(&p.pid));
+    assert_eq!(app.local_approvals()[&p.pid], plan);
+    assert!(app.pending.is_none() && app.playback.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_live_button_save_advances_only_the_confirmed_assignment() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut app = App::workspace(&Context::default());

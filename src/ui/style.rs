@@ -11,10 +11,11 @@ const WORKSPACE_WIDTH: f32 = 1280.;
 
 /// Editing text must leave the menu open. Its command buttons call close
 /// explicitly after a selection.
-pub(super) fn editable_menu(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
+pub(super) fn editable_menu(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) -> Response {
     menu::MenuButton::new(title)
         .config(menu::MenuConfig::default().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
-        .ui(ui, contents);
+        .ui(ui, contents)
+        .0
 }
 
 pub(super) fn fit_window(root: &Ui) {

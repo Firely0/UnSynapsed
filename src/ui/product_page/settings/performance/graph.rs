@@ -336,6 +336,7 @@ pub(in crate::ui::product_page::settings) fn external(
     pid: u16,
     p: &mut crate::catalog::vent::Program,
     rpm: bool,
+    fahrenheit: Option<bool>,
 ) {
     use crate::catalog::vent;
     let id = ui.id().with(("graph", p.index_for(pid), p.source.name()));
@@ -348,11 +349,12 @@ pub(in crate::ui::product_page::settings) fn external(
         .collect();
     let before = points.clone();
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(!state.fahrenheit, "°C").clicked() {
-            state.fahrenheit = false
-        }
-        if ui.selectable_label(state.fahrenheit, "°F").clicked() {
-            state.fahrenheit = true
+        if let Some(unit) = fahrenheit {
+            // The cooling pad shares one display unit with the history chart.
+            state.fahrenheit = unit;
+        } else {
+            ui.selectable_value(&mut state.fahrenheit, false, "°C");
+            ui.selectable_value(&mut state.fahrenheit, true, "°F");
         }
         if small(ui, tr("Reset curve")).clicked() {
             points = vent::factory(pid, p.source, p.index_for(pid))

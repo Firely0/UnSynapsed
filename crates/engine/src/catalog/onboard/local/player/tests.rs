@@ -81,6 +81,10 @@ fn cancellation_retries_only_declined_releases_and_continues() -> Result<()> {
         p.change(voice, Keyboard(4), true)?;
         p.change(voice, Mouse(1), true)?;
     }
+    assert_eq!(
+        p.release_all().unwrap_err().to_string(),
+        "persistent failure"
+    );
     drop(p);
     assert_eq!(
         sink.trace,

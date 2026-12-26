@@ -225,6 +225,18 @@ fn zones(
         })
         .collect()
 }
+fn ambient_notice(wayland: bool) -> &'static str {
+    if wayland {
+        tr(
+            "On Wayland, choose one monitor for all Ambient effects, including in the tray. UnSynapsed uses only average colors and saves no images or permissions.",
+        )
+    } else {
+        tr(
+            "Ambient samples the selected area of your primary display while the effect runs, including in the tray. Only the average color is used. No images are saved.",
+        )
+    }
+}
+
 impl App {
     pub(super) fn edit_port_effects(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         let target = Output::Product(p.model);
@@ -256,12 +268,11 @@ impl App {
         let ambient = matches!(&program,Program::Layers(t)if t.layers.iter().any(|l|l.quick.is_some_and(|v|v.screen.is_some())));
         crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
         if ambient {
-            caption(
-                ui,
-                tr(
-                    "Ambient samples the selected area of your primary display while the effect runs, including in the tray. Only the average color is used. No images are saved.",
-                ),
-            );
+            #[cfg(target_os = "linux")]
+            let wayland = crate::foreground::LINUX_SESSION.wayland;
+            #[cfg(not(target_os = "linux"))]
+            let wayland = false;
+            caption(ui, ambient_notice(wayland));
         } else if v2::lighting(p.pid) {
             caption(
                 ui,
@@ -324,4 +335,39 @@ impl App {
             self.run_port_lighting(target, program);
         }
     }
+}
+
+#[test]
+fn wayland_ambient_notice_wraps_and_localizes_without_opening_a_portal() {
+    use crate::i18n::Language;
+    let ctx = Context::default();
+    let previous = Language::current();
+    Language::English.activate();
+    let english = ambient_notice(true);
+    assert!(ambient_notice(false).contains("primary display"));
+    for &language in Language::ALL {
+        language.activate();
+        crate::ui::style::configure_fonts(&ctx);
+        let message = ambient_notice(true);
+        assert_ne!(message, ambient_notice(false));
+        if language != Language::English {
+            assert_ne!(message, english, "{language:?}");
+        }
+        for (width, scale) in [(280., 1.5), (520., 1.)] {
+            ctx.set_pixels_per_point(scale);
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(width);
+                caption(ui, message);
+            });
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == message && t.galley.size().x <= width + 1.)),
+                "{language:?} at {width}"
+            );
+        }
+    }
+    previous.activate();
 }

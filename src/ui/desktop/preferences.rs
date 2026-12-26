@@ -102,6 +102,9 @@ struct Preferences {
     desktop_composition: bool,
     hide_notices: bool,
     desktop_notices: notifications::Options,
+    #[cfg(any(test, target_os = "macos"))]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    menu_temperatures: bool,
     shortcuts: bool,
     key_navigation: bool,
     pages: [usize; 9],
@@ -157,6 +160,8 @@ impl Default for Preferences {
             desktop_composition: false,
             hide_notices: false,
             desktop_notices: Default::default(),
+            #[cfg(any(test, target_os = "macos"))]
+            menu_temperatures: false,
             shortcuts: true,
             key_navigation: true,
             pages: std::array::from_fn(|index| DESTINATIONS[index].0 as usize),
@@ -715,6 +720,16 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn menu_temperatures(&self) -> bool {
+        cfg!(target_arch = "aarch64") && self.desk.prefs.data.menu_temperatures
+    }
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn save_menu_temperatures(&mut self, enabled: bool) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.menu_temperatures = enabled;
+        self.store_preferences(next)
+    }
     pub(in crate::ui) fn notice_preferences(&self) -> notifications::Options {
         self.desk.prefs.data.desktop_notices
     }
@@ -1365,6 +1380,26 @@ impl App {
                 let mut next = self.desk.prefs.data.clone();
                 next.hide_notices = !show;
                 self.store_preferences(next);
+            }
+            #[cfg(target_os = "macos")]
+            if cfg!(target_arch = "aarch64") {
+                let mut enabled = self.devices.menu_temperatures;
+                if ui
+                    .add_enabled(
+                        self.tray.is_some() || enabled,
+                        Checkbox::new(
+                            &mut enabled,
+                            tr("Show CPU and GPU temperatures in the menu bar"),
+                        ),
+                    )
+                    .changed()
+                {
+                    self.devices.menu_temperatures_request = Some(enabled);
+                }
+                caption(
+                    ui,
+                    tr("Read available sensors every two seconds, even when the window is hidden."),
+                );
             }
             let mut options = self.notice_preferences();
             if options.edit(ui, self.tray.is_some()) {
@@ -2481,6 +2516,9 @@ mod tests {
         assert!(Preferences::decode(Some(b"{}")).unwrap().manage_lighting);
         next.manage_lighting = false;
         next.hide_notices = true;
+        assert!(!old.menu_temperatures);
+        assert!(!Preferences::decode(Some(b"{}")).unwrap().menu_temperatures);
+        next.menu_temperatures = true;
         next.pages[1] = 12;
         next.pages[2] = product_shortcut(0x46);
         next.scenes.insert("Night".into(), Light::default());

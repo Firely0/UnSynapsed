@@ -148,6 +148,21 @@ impl Plan {
     }
 }
 
+/// The Tartarus V2 trims unused trailing fields and clears the color-count
+/// flag of Breathing and Starlight. Restore the shape it was sent.
+fn tartarus_v2_effect(b: &mut Vec<u8>) {
+    match b[..] {
+        [0, 5, 0 | 3] => b.resize(6, 0),
+        [0, 5, 4, _, _] => b.push(0),
+        [0, 5, 2, 0, 0, count @ 1..=2, ..] | [0, 5, 7, 0, _, count @ 1..=2, ..]
+            if b.len() == 6 + 3 * usize::from(count) =>
+        {
+            b[3] = count;
+        }
+        _ => {}
+    }
+}
+
 fn effect_report(l: &mut Link, tx: u8, slot: u8, zone: u8) -> Result<Vec<u8>> {
     let mut b = l.request(tx, 15, 0x82, 80, &[slot, zone])?;
     // BlackWidow V4 Pro (#20) can return one unused RGB triplet on the
@@ -168,6 +183,9 @@ fn effect_report(l: &mut Link, tx: u8, slot: u8, zone: u8) -> Result<Vec<u8>> {
     // The 165 Hz stand omits the empty palette for spectrum cycling.
     if (l.pid, tx, slot, zone) == (super::display::FAST, 0x1f, 0, 5) && b == [0, 5, 3] {
         b.resize(6, 0);
+    }
+    if (l.pid, tx, slot, zone) == (0x022b, 0x1f, 0, 5) {
+        tartarus_v2_effect(&mut b);
     }
     Ok(b)
 }
@@ -749,6 +767,111 @@ pub(crate) fn store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Reply(&'static [u8], [u8; 90]);
+    impl crate::link::Transport for Reply {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            assert_eq!(&packet[5..8], &[80, 15, 0x82]);
+            let mut reply = *packet;
+            reply[0] = 2;
+            reply[5] = self.0.len() as u8;
+            reply[8..8 + self.0.len()].copy_from_slice(self.0);
+            reply[88] = reply[2..88].iter().fold(0, |a, b| a ^ b);
+            self.1 = reply;
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            Ok(self.1)
+        }
+    }
+
+    fn report(pid: u16, bytes: &'static [u8]) -> Result<Vec<u8>> {
+        let mut link = Link {
+            pid,
+            io: Box::new(Reply(bytes, [0; 90])),
+        };
+        effect_report(&mut link, 0x1f, 0, 5)
+    }
+
+    #[test]
+    fn tartarus_v2_effects_read_back_as_written() -> Result<()> {
+        use crate::catalog::presets::{self, Palette, Preset};
+        let (a, b) = ([0, 255, 0], [255; 3]);
+        let starlight = |duration, palette| Value::Preset(Preset::Starlight { duration, palette });
+        let wave = |direction| {
+            Value::Preset(Preset::Wave {
+                direction,
+                rate: 33,
+            })
+        };
+        // Every reply was captured from a Tartarus V2 after writing the value.
+        let captured: [(&'static [u8], Value); 12] = [
+            (&[0, 5, 0], Value::Effect(0, [0; 3])),
+            (&[0, 5, 2, 0, 0, 1, 0, 255, 0], Value::Effect(2, a)),
+            (
+                &[0, 5, 2, 0, 0, 2, 0, 255, 0, 255, 255, 255],
+                Value::Preset(Preset::Breathing(Palette::Pair(a, b))),
+            ),
+            (
+                &[0, 5, 2, 0, 0, 0],
+                Value::Preset(Preset::Breathing(Palette::Random)),
+            ),
+            (&[0, 5, 3], Value::Effect(3, [0; 3])),
+            (&[0, 5, 4, 1, 33], wave(1)),
+            (&[0, 5, 4, 2, 33], wave(2)),
+            (
+                &[0, 5, 5, 0, 2, 1, 0, 255, 0],
+                Value::Preset(Preset::Reactive {
+                    duration: 2,
+                    color: a,
+                }),
+            ),
+            (
+                &[0, 5, 6, 0, 30, 1, 0, 255, 0],
+                Value::Preset(Preset::Ripple(a)),
+            ),
+            (&[0, 5, 7, 0, 2, 0], starlight(2, Palette::Random)),
+            (
+                &[0, 5, 7, 0, 2, 1, 0, 255, 0],
+                starlight(2, Palette::Single(a)),
+            ),
+            (
+                &[0, 5, 7, 0, 1, 2, 0, 255, 0, 255, 255, 255],
+                starlight(1, Palette::Pair(a, b)),
+            ),
+        ];
+        for (bytes, value) in captured {
+            let decoded = presets::decode(&report(0x22b, bytes)?, 0x1ff, 0, 5)?;
+            assert_eq!(decoded, value, "{bytes:02X?}");
+        }
+        // Other shapes, and other keypads, stay untouched.
+        assert_eq!(report(0x22b, &[0, 5, 1])?, [0, 5, 1]);
+        assert_eq!(report(0x244, &[0, 5, 3])?, [0, 5, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn tartarus_v2_does_not_repair_wrong_routes_or_incomplete_palettes() -> Result<()> {
+        use crate::catalog::presets;
+        for (tx, reply) in [(0x3f, &[0, 5, 3]), (0x1f, &[1, 5, 3]), (0x1f, &[0, 4, 3])] {
+            let mut link = Link {
+                pid: 0x022b,
+                io: Box::new(Reply(reply, [0; 90])),
+            };
+            assert_eq!(effect_report(&mut link, tx, reply[0], reply[1])?, *reply);
+        }
+        for reply in [
+            &[0, 5, 2, 0, 0, 2, 1, 2, 3][..],
+            &[0, 5, 7, 0, 1, 1, 0, 1],
+            &[0, 5, 7, 0, 1, 3, 1, 2, 3],
+            &[0, 5, 4, 1],
+        ] {
+            let bytes = report(0x022b, reply)?;
+            assert_eq!(bytes, reply);
+            assert!(presets::decode(&bytes, 0x1ff, 0, 5).is_err());
+        }
+        Ok(())
+    }
 
     fn lighting(group: &str, label: &str) -> String {
         preference_key("Lighting", group, label)

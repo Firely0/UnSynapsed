@@ -10,11 +10,18 @@ struct Fake {
     enabled: Cell<bool>,
     fail_add: Cell<usize>,
     fail_on: Cell<bool>,
+    fail_off: Cell<bool>,
+    reject_remove: Cell<bool>,
+    lose_remove_ack: Cell<bool>,
     vanished: Cell<bool>,
+    held: Cell<bool>,
     writes: Cell<usize>,
 }
 
 impl FilterPort for &Fake {
+    fn next(&mut self) -> IoResult<Option<Packet>> {
+        Ok(self.held.get().then_some([0; size_of::<Packet>()]))
+    }
     fn entry(&self, index: usize) -> IoResult<Option<Entry>> {
         if self.vanished.get() {
             return Err(Error::other("unplugged"));
@@ -31,13 +38,19 @@ impl FilterPort for &Fake {
     }
     fn remove(&self, entry: &Entry) -> IoResult<()> {
         self.writes.set(self.writes.get() + 1);
+        if self.reject_remove.get() {
+            return Err(Error::other("removal failed"));
+        }
         assert_eq!(self.rows.borrow_mut().pop().as_ref(), Some(entry));
+        if self.lose_remove_ack.replace(false) {
+            return Err(Error::other("removal acknowledgement lost"));
+        }
         Ok(())
     }
     fn enable(&self, on: bool) -> IoResult<()> {
         self.writes.set(self.writes.get() + 1);
         self.enabled.set(on);
-        if self.fail_on.get() && on {
+        if (self.fail_on.get() && on) || (self.fail_off.get() && !on) {
             return Err(Error::other("enable timeout"));
         }
         Ok(())
@@ -49,6 +62,33 @@ const UP: Plan = Plan {
     reversed: false,
     media: false,
 };
+
+#[test]
+fn tartarus_v2_requires_an_idle_verified_filter_before_routing_keys() -> Result<()> {
+    let port = Fake::default();
+    let mut key = [0; size_of::<Entry>()];
+    key[4] = 1;
+    key[10] = 2;
+    let claim = || Table::acquire(&port, vec![key]);
+    port.vanished.set(true);
+    assert!(claim().is_err());
+    port.vanished.set(false);
+    port.rows.borrow_mut().push([7; size_of::<Entry>()]);
+    assert!(claim().is_err());
+    assert_eq!(port.writes.get(), 0);
+    port.rows.borrow_mut().clear();
+    port.held.set(true);
+    assert!(claim().is_err());
+    assert!(port.rows.borrow().is_empty() && !port.enabled.get());
+    port.held.set(false);
+    let table = claim()?;
+    table.verify()?;
+    port.rows.borrow_mut().clear();
+    assert!(table.verify().is_err());
+    port.vanished.set(true);
+    assert!(table.verify().is_err());
+    Ok(())
+}
 
 #[test]
 fn wheel_claim_is_exact_and_does_not_borrow_an_existing_table() -> Result<()> {
@@ -85,6 +125,38 @@ fn losing_any_registration_or_enable_ack_restores_the_original_route() {
         assert!(!port.enabled.get());
         assert!(port.rows.borrow().is_empty());
     }
+}
+
+#[test]
+fn cleanup_checks_lost_removals_and_never_replays_an_uncertain_write() -> Result<()> {
+    for (disable, reject, lost) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, true, false),
+    ] {
+        let port = Fake::default();
+        let mut claim = Table::claim(&port, UP)?;
+        let before = port.writes.get();
+        let rows = port.rows.borrow().len();
+        port.fail_off.set(disable);
+        port.reject_remove.set(reject);
+        port.lose_remove_ack.set(lost);
+        let result = claim.release();
+        assert_eq!(result.is_err(), disable || reject);
+        if let Err(e) = result {
+            assert_eq!(e.to_string().contains("enable timeout"), disable);
+            assert_eq!(e.to_string().contains("removal failed"), reject);
+        }
+        drop(claim);
+        assert_eq!(
+            port.writes.get() - before,
+            1 + if reject { 1 } else { rows }
+        );
+        assert_eq!(port.rows.borrow().len(), if reject { rows } else { 0 });
+        assert!(!port.enabled.get());
+    }
+    Ok(())
 }
 
 #[test]

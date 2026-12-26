@@ -39,8 +39,21 @@ use player::{Player, Program};
 #[cfg(test)]
 use replacement::Plan;
 #[cfg(windows)]
+pub(crate) use replacement::check_desktop;
+#[cfg(windows)]
 pub use replacement::windows_support;
 use replacement::{Capture, Selection};
+
+/// Only the Windows desktop check raises this interruption. A driver or
+/// output failure with similar diagnostic text must never grant a retry.
+#[derive(Debug)]
+struct DesktopChanged;
+impl std::fmt::Display for DesktopChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The Windows desktop changed. Local playback stopped.")
+    }
+}
+impl std::error::Error for DesktopChanged {}
 
 pub fn supported(pid: u16) -> bool {
     inputs::mode_tx(pid).is_some()
@@ -452,14 +465,9 @@ impl Session {
                     .is_none_or(|mode| mode == self.eight)
         }) && self.macros == lib.macros
     }
-    pub fn error(&mut self) -> Option<String> {
-        if self.worker.as_ref()?.is_finished() {
-            return Some(match self.stop() {
-                Err(e) => format!("{e:#}"),
-                Ok(()) => "The local playback listener stopped.".into(),
-            });
-        }
-        None
+    /// A completed automatic session can resume only after a clean stop.
+    pub fn completed(&mut self) -> Option<Result<()>> {
+        self.worker.as_ref()?.is_finished().then(|| self.stop())
     }
     pub fn stop(&mut self) -> Result<()> {
         self.state.cancel.store(true, Ordering::Release);
@@ -499,6 +507,11 @@ impl Session {
             || self.checked & !self.wheels() != 0
             || (cfg!(any(windows, target_os = "macos"))
                 && self.state.media.load(Ordering::Acquire) & self.checked & self.wheels() != 0)
+    }
+    /// The Windows Tartarus V2 can report lighting in either input mode.
+    /// This exception applies to a control refresh only, never to writes.
+    pub fn blocks_inspect(&self) -> bool {
+        self.replacing() != 0 && self.needs_mode() && !(cfg!(windows) && self.model == 0x022b)
     }
     pub fn ready_to_test(&self) -> bool {
         // A key can have no vendor report until the switch. In particular,
@@ -685,6 +698,12 @@ fn dispatch<S: player::Sink>(
     Ok(())
 }
 
+#[derive(Default)]
+struct Playback {
+    capture: Option<Capture>,
+    player: Option<Player<player::Devices>>,
+}
+
 fn run(
     pid: u16,
     rules: &[Rule],
@@ -693,22 +712,39 @@ fn run(
     mode: crate::input_mode::Host,
 ) -> Result<()> {
     let mut device = Listener::open(pid, rules.iter().map(|r| r.trigger))?;
-    let mut capture = None;
-    let result = listen(pid, rules, eight, ctl, &mode, &mut device, &mut capture);
+    let mut playback = Playback::default();
+    let result = listen(pid, rules, eight, ctl, &mode, &mut device, &mut playback);
     // Release playback keys before returning the device to normal use.
-    // Confirm mode restoration and, on Windows, removal of our filter entries.
-    if let Some(filter) = capture
-        && let Err(e) = filter.finish()
-    {
-        let message = format!(
-            "Could not verify restoration of the original input mode. Reconnect the device before trying again. {e:#}"
-        );
+    let released = playback.player.as_mut().map_or(Ok(()), Player::release_all);
+    let restored = playback.capture.map_or(Ok(()), Capture::finish);
+    finish_playback(ctl.automatic != 0, result, released, restored)
+}
+
+fn finish_playback(
+    automatic: bool,
+    result: Result<()>,
+    released: Result<()>,
+    restored: Result<()>,
+) -> Result<()> {
+    if released.is_ok() && restored.is_ok() {
+        // Only a clean interruption can be retried automatically.
         return match result {
-            Ok(()) => Err(anyhow::Error::msg(message)),
-            Err(cause) => Err(cause.context(message)),
+            Err(e) if automatic && e.is::<DesktopChanged>() => Ok(()),
+            other => other,
         };
     }
-    result
+    // Keep each error on its own line for translation. An interrupted
+    // session with failed cleanup is always a failure, never a retry.
+    let mut messages = Vec::new();
+    if let Err(e) = restored {
+        messages.push(format!(
+            "Could not verify restoration of the original input mode. Reconnect the device before trying again. {e:#}"
+        ));
+    }
+    for e in [released, result].into_iter().filter_map(Result::err) {
+        messages.push(format!("{e:#}"));
+    }
+    Err(anyhow::Error::msg(messages.join("\n")))
 }
 
 // Check the device stream against the replacement filter before delivering
@@ -738,8 +774,9 @@ fn listen(
     ctl: &Control,
     mode: &crate::input_mode::Host,
     device: &mut Listener,
-    capture: &mut Option<Capture>,
+    playback: &mut Playback,
 ) -> Result<()> {
+    let Playback { capture, player } = playback;
     let wheels = replacement::wheel_mask(rules) & ctl.automatic;
     ctl.select_auto(
         wheels,
@@ -752,7 +789,6 @@ fn listen(
     let mut gates: Vec<Gate> = rules.iter().map(|_| Gate::default()).collect();
     let mut deadline = None;
     let mut prepared = None;
-    let mut player = None;
     while !ctl.cancel.load(Ordering::Acquire) {
         #[cfg(windows)]
         replacement::check_desktop()?;
@@ -793,8 +829,15 @@ fn listen(
                 break;
             }
             let filter = capture.insert(Capture::open(pid, selection, device, mode)?);
+            if ctl.cancel.load(Ordering::Acquire) {
+                break;
+            }
+            #[cfg(windows)]
+            filter.route_keypad(mode)?;
             device.drain(eight, |_, _| Ok(()))?;
             filter.drain(|_, _| Ok(()))?;
+            #[cfg(windows)]
+            replacement::check_desktop()?;
             filter.discard_pending();
             for (i, g) in gates.iter_mut().enumerate() {
                 if replace & (1 << i) != 0 {
@@ -830,14 +873,14 @@ fn listen(
                 Some(o) => o,
                 None => player::prepare(rules, ctl.armed.load(Ordering::Acquire))?,
             };
-            player = Some(Player::new(output, rules.len()));
+            *player = Some(Player::new(output, rules.len()));
             deadline = None;
             ctl.playing.store(true, Ordering::Release);
         }
         drain_events(device, capture, eight, |kind, sample| {
             dispatch(rules, &mut gates, ctl, player.as_mut(), kind, sample)
         })?;
-        if let Some(p) = &mut player
+        if let Some(p) = player.as_mut()
             && !ctl.cancel.load(Ordering::Acquire)
         {
             let now = Instant::now();

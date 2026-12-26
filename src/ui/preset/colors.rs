@@ -107,6 +107,120 @@ pub(super) fn swatches(ui: &mut Ui, current: Option<[u8; 3]>, label: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_exposes_both_pickers_and_opens_the_swatch_menu_from_the_keyboard() {
+        use accesskit::{Action, HasPopup, Role};
+        let ctx = Context::default();
+        configure(&ctx);
+        ctx.enable_accesskit();
+        let mut rgb = [12, 34, 56];
+        let mut frame = |key: Option<Key>| {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                })
+                .collect();
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!super::super::palette_button(ui, "Color 2", &mut rgb));
+                },
+            )
+        };
+        let _ = frame(None);
+        for (role, popup) in [
+            (Role::ColorWell, HasPopup::Dialog),
+            (Role::Button, HasPopup::Menu),
+        ] {
+            let tree = frame(Some(Key::Tab))
+                .platform_output
+                .accesskit_update
+                .unwrap();
+            let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+            assert_eq!(node.role(), role);
+            assert_eq!(node.has_popup(), Some(popup));
+            assert_eq!(node.label(), Some(tr("Color 2")));
+            assert_eq!(node.value(), Some("#0C2238"));
+            assert!(node.supports_action(Action::Focus));
+            assert!(node.supports_action(Action::Click));
+        }
+        let _ = frame(Some(Key::Enter));
+        let tree = frame(None).platform_output.accesskit_update.unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Button && node.label() == Some(tr("Green")))
+        );
+        assert_eq!(rgb, [12, 34, 56]);
+    }
+
+    #[test]
+    fn two_color_presets_keep_each_color_on_its_own_row() {
+        use presets::{Palette, Preset};
+        let pair = Palette::Pair([12, 34, 56], [78, 90, 123]);
+        for language in [Language::English, Language::German, Language::Japanese] {
+            language.activate();
+            let ctx = Context::default();
+            configure_fonts(&ctx);
+            for effect in [
+                Preset::Breathing(pair),
+                Preset::Starlight {
+                    duration: 2,
+                    palette: pair,
+                },
+            ] {
+                for width in [280., 620.] {
+                    let mut value = Value::Preset(effect);
+                    let frame = crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.))),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            super::super::zone(ui, 0x022b, 0x1ff, &mut value);
+                        },
+                    );
+                    assert_eq!(value, Value::Preset(effect));
+                    let row = |label: &str| {
+                        frame
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                Shape::Text(text) if text.galley.text() == label => {
+                                    let rect = text.visual_bounding_rect();
+                                    assert!(
+                                        rect.right() <= width,
+                                        "{language:?} {label}: {rect:?}"
+                                    );
+                                    Some(rect)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("Missing {label}"))
+                    };
+                    let first = row("#0C2238");
+                    let second = row("#4E5A7B");
+                    assert!(first.bottom() < second.top());
+                    assert!(second.bottom() < row(tr("Random color")).top());
+                }
+            }
+        }
+        Language::English.activate();
+    }
+
     #[test]
     fn swatch_titles_follow_the_language_without_changing_the_color() {
         let ctx = Context::default();

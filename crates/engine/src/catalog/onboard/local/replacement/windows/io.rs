@@ -88,8 +88,10 @@ impl Port {
     fn control(&self, operation: u32, args: &[u8], response: &mut [u8]) -> io::Result<usize> {
         control(&self.file, &event()?, operation, args, response)
     }
+}
 
-    pub(super) fn next(&mut self) -> io::Result<Option<Packet>> {
+impl FilterPort for Port {
+    fn next(&mut self) -> io::Result<Option<Packet>> {
         let state = self.read.state.get();
         let data = self.read.data.get();
         let file = self.file.as_raw_handle();
@@ -138,9 +140,6 @@ impl Port {
             Ok(Some(*data))
         }
     }
-}
-
-impl FilterPort for Port {
     fn entry(&self, index: usize) -> io::Result<Option<Entry>> {
         let mut entry = [0; size_of::<Entry>()];
         match self.control(READ_TURN, &(index as u32).to_le_bytes(), &mut entry) {

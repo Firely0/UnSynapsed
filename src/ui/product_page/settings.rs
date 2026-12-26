@@ -1740,6 +1740,13 @@ impl App {
                     });
                     groups.retain(|g| g.name != "ARGB Port");
                 }
+                if p.pid == crate::catalog::vent::PAD && section == "Performance"
+                    && groups.iter().any(|g| g.name == "Fan Control") {
+                    ui.push_id((self.card_scope(p), section, "Fan Control"), |ui| {
+                        card(ui, |ui| self.fan_card(ui, p, &mut form));
+                    });
+                    groups.retain(|g| g.name != "Fan Control");
+                }
                 if !groups.is_empty() {
                     self.render_columns(ui, p, section, &groups, &mut form, live);
                 }

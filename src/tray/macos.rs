@@ -1,11 +1,15 @@
 //! A native menu bar item bound to the eframe main thread. Each action
 //! captures the exact choice the user saw, never an index into a later scan.
+mod temperatures;
 use super::{Item, desktop::Signals};
 use crate::i18n::tr;
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
 use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSSize, NSString};
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 enum Action {
     Show,
@@ -41,6 +45,8 @@ pub(super) struct Platform {
     signals: Arc<Signals>,
     icon: Retained<NSImage>,
     callbacks: RefCell<Vec<Retained<UnSynapsedStatusTarget>>>,
+    showing_notice: Cell<bool>,
+    temperatures: Cell<temperatures::Pair>,
 }
 impl Platform {
     pub fn new(signals: Arc<Signals>) -> Option<Self> {
@@ -62,6 +68,8 @@ impl Platform {
             signals,
             icon,
             callbacks: RefCell::default(),
+            showing_notice: Cell::default(),
+            temperatures: Cell::default(),
         };
         result.set_items(&[]);
         result.signals.available(true);
@@ -78,18 +86,19 @@ impl Platform {
                 .filter(|c| !c.is_control())
                 .take(35)
                 .collect::<String>();
+            self.showing_notice.set(true);
             b.setImage(None);
+            b.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeft);
             b.setTitle(&NSString::from_str(&text));
-            b.setToolTip(Some(&NSString::from_str(&format!("{title} · {message}"))));
+            let label = NSString::from_str(&format!("{title} · {message}"));
+            b.setToolTip(Some(&label));
+            use objc2_app_kit::NSAccessibility;
+            b.setAccessibilityLabel(Some(&label));
         }
     }
     pub fn clear_notice(&self) {
-        if let Some(b) = self.status.button(self.mtm) {
-            b.setTitle(&NSString::from_str(""));
-            self.status.setLength(26.);
-            b.setImage(Some(&self.icon));
-            b.setToolTip(Some(&NSString::from_str("UnSynapsed")));
-        }
+        self.showing_notice.set(false);
+        self.paint_icon();
     }
     fn entry(&self, label: &str) -> Retained<NSMenuItem> {
         let entry = NSMenuItem::new(self.mtm);

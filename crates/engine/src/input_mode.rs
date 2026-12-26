@@ -1,6 +1,8 @@
 //! Temporary device modes for controls mapped by the host. The hardware
 //! worker owns each original link. Stop never reopens a device by PID.
 pub mod legacy;
+#[cfg(windows)]
+use crate::catalog::units::{self, Unit};
 use crate::{
     catalog::{
         PRODUCTS,
@@ -27,10 +29,19 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Pod(crate::catalog::ble::pod::InputId),
-    Buttons { special: bool, media_wheel: bool },
-    Stick { eight: bool },
+    Buttons {
+        special: bool,
+        media_wheel: bool,
+    },
+    Stick {
+        eight: bool,
+    },
     Cooling(cooling::Buttons),
     Travel(travel::Selection),
+    /// The Tartarus V2 reports its keys on the boot keyboard interface in
+    /// standalone mode, out of reach of the Windows input filter.
+    #[cfg(windows)]
+    Keypad(Unit),
 }
 
 // USB reads stay on the hardware thread. A slow/disconnected control
@@ -46,7 +57,16 @@ pub struct Change {
     pid: u16,
     start: Option<(Mode, Health)>,
     deadline: Instant,
-    reply: SyncSender<Result<(), String>>,
+    reply: SyncSender<Result<()>>,
+}
+
+// Preserve the typed failure for the listener. If it timed out while
+// the worker was restoring the mode, report the error through the UI.
+fn reply_change(reply: SyncSender<Result<()>>, result: Result<()>) -> Option<String> {
+    match reply.send(result) {
+        Err(std::sync::mpsc::SendError(Err(e))) => Some(format!("{e:#}")),
+        _ => None,
+    }
 }
 
 /// Queues a command on the thread that owns the device links. The sender
@@ -72,7 +92,6 @@ impl Host {
         }))?;
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .context("Device mode did not respond")?
-            .map_err(anyhow::Error::msg)
     }
     pub fn enter(&self, pid: u16, mode: Mode) -> Result<Guard> {
         let health = Arc::new(Mutex::new(Ok(Instant::now())));
@@ -184,10 +203,11 @@ struct Driver {
 impl Driver {
     fn enter(mut link: Link, mode: Mode, deadline: Instant) -> Result<Self> {
         let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
-        let tx = if link.pid == 0x244 && matches!(mode, Mode::Travel(_)) {
-            1
-        } else {
-            inputs::mode_tx(link.pid).context("Unknown input protocol")?
+        let tx = match mode {
+            Mode::Travel(_) if link.pid == 0x244 => 1,
+            #[cfg(windows)]
+            Mode::Keypad(_) => 0x1f,
+            _ => inputs::mode_tx(link.pid).context("Unknown input protocol")?,
         };
         let mut routes = p
             .layout()
@@ -197,6 +217,11 @@ impl Driver {
         match mode {
             Mode::Pod(_) => bail!("The Control Pod requires a paired Bluetooth connection"),
             Mode::Travel(_) => {}
+            #[cfg(windows)]
+            Mode::Keypad(unit) => ensure!(
+                link.pid == 0x022b && unit.pid == link.pid && !unit.bluetooth,
+                "Unsupported keypad"
+            ),
             Mode::Cooling(_) => bail!("Cooling pads only use individual button modes"),
             Mode::Buttons {
                 special,
@@ -284,18 +309,29 @@ impl Driver {
     }
     fn set(&mut self, driver: bool) -> Result<()> {
         let tx = self.tx;
-        self.link
-            .request(tx, 0, 4, 2, &[if driver { 3 } else { 0 }, 0])?;
+        if let Err(e) = self
+            .link
+            .request(tx, 0, 4, 2, &[if driver { 3 } else { 0 }, 0])
+        {
+            // A timed-out restoration can still have succeeded. Read the
+            // original link once without sending a second mode change.
+            if !driver && matches!(onboard::driver_mode(&mut self.link, tx), Ok(false)) {
+                return Ok(());
+            }
+            return Err(e);
+        }
         self.link.confirm(
             |l| Ok(onboard::driver_mode(l, tx)? == driver),
             "Device mode",
         )
     }
     fn verify(&mut self) -> Result<()> {
-        ensure!(
-            onboard::driver_mode(&mut self.link, self.tx)?,
-            "The device left software mode."
-        );
+        if !onboard::driver_mode(&mut self.link, self.tx)? {
+            // A later return to software mode belongs to another controller.
+            // A missing reply still requires a fresh read at cleanup.
+            self.restore_driver = false;
+            bail!("The device left software mode.");
+        }
         if let Some(source) = &self.travel {
             source.check(&mut self.link, true)?;
         }
@@ -327,11 +363,12 @@ impl Driver {
     }
     fn finish(&mut self) -> Result<()> {
         let stick = self.restore_stick();
-        if self.restore_driver {
-            if onboard::driver_mode(&mut self.link, self.tx)? {
-                self.set(false)?;
-            }
-            self.restore_driver = false;
+        // Drop is a fallback for abandoned leases, never a second attempt
+        // after an explicit restoration failed or another owner took over.
+        if std::mem::take(&mut self.restore_driver)
+            && onboard::driver_mode(&mut self.link, self.tx)?
+        {
+            self.set(false)?;
         }
         stick
     }
@@ -340,6 +377,28 @@ impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = self.finish();
     }
+}
+
+/// The input filter lives on the listener thread. Pin the worker's control
+/// link to that same USB arrival, even in a single-device workspace.
+#[cfg(windows)]
+fn keypad_link(
+    pid: u16,
+    unit: Unit,
+    mut current: impl FnMut(u16) -> Result<Unit>,
+    open: impl FnOnce() -> Result<Link>,
+) -> Result<Link> {
+    ensure!(
+        pid == 0x022b && unit.pid == pid && !unit.bluetooth,
+        "Unsupported keypad"
+    );
+    ensure!(current(pid)? == unit, "Input connection changed");
+    let link = units::Scope::Device(unit).run(open)?;
+    ensure!(
+        link.pid == pid && current(pid)? == unit,
+        "Input connection changed"
+    );
+    Ok(link)
 }
 
 #[derive(Default)]
@@ -381,14 +440,19 @@ impl Modes {
                     return crate::catalog::ble::pod::Playback::start(container, cmd.deadline)
                         .map(Temporary::Pod);
                 }
-                Temporary::enter(
+                let open = || {
                     PRODUCTS
                         .get(&pid)
                         .context("Unknown device")?
-                        .open_controls()?,
-                    mode,
-                    cmd.deadline,
-                )
+                        .open_controls()
+                };
+                #[cfg(windows)]
+                if let Mode::Keypad(unit) = mode {
+                    let link = keypad_link(pid, unit, units::unique_usb, open)?;
+                    onboard::local::check_desktop()?;
+                    return Temporary::enter(link, mode, cmd.deadline);
+                }
+                Temporary::enter(open()?, mode, cmd.deadline)
             };
             match start() {
                 Ok(mut lease) => {
@@ -400,21 +464,16 @@ impl Modes {
                         return Some(restore_error(pid, &e));
                     }
                 }
-                Err(e) => {
-                    let _ = cmd.reply.send(Err(format!("{e:#}")));
-                }
+                Err(e) => return reply_change(cmd.reply, Err(e)),
             }
             return None;
         }
-        let failure = self
-            .0
-            .remove(&pid)
-            .and_then(|(mut lease, _)| lease.finish().err())
-            .map(|e| restore_error(pid, &e));
-        if cmd.reply.send(failure.clone().map_or(Ok(()), Err)).is_err() {
-            return failure;
-        }
-        None
+        let restored = self.0.remove(&pid).map_or(Ok(()), |(mut lease, _)| {
+            lease
+                .finish()
+                .map_err(|e| anyhow::Error::msg(restore_error(pid, &e)))
+        });
+        reply_change(cmd.reply, restored)
     }
 }
 fn restore_error(pid: u16, e: &anyhow::Error) -> String {

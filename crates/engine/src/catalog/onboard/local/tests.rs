@@ -625,6 +625,51 @@ fn wheel_session(rules: Vec<Rule>) -> Session {
 }
 
 #[test]
+fn only_a_clean_automatic_desktop_interruption_can_resume() {
+    let interrupted = || Err(anyhow::Error::new(DesktopChanged));
+    let wrapped = || interrupted().context("Could not isolate the selected keypad inputs");
+    assert!(finish_playback(true, interrupted(), Ok(()), Ok(())).is_ok());
+    assert!(finish_playback(true, wrapped(), Ok(()), Ok(())).is_ok());
+    assert!(finish_playback(false, interrupted(), Ok(()), Ok(())).is_err());
+    let text = anyhow::Error::msg(DesktopChanged.to_string());
+    assert!(finish_playback(true, Err(text), Ok(()), Ok(())).is_err());
+    for (keys, filter) in [(false, true), (true, false), (true, true)] {
+        let released = keys.then(|| anyhow::anyhow!("Key release failed"));
+        let restored = filter.then(|| anyhow::anyhow!("Mode restoration failed"));
+        let e = finish_playback(
+            true,
+            wrapped(),
+            released.map_or(Ok(()), Err),
+            restored.map_or(Ok(()), Err),
+        )
+        .unwrap_err();
+        let message = format!("{e:#}");
+        assert!(message.contains(&DesktopChanged.to_string()));
+        assert_eq!(message.contains("Key release failed"), keys);
+        assert_eq!(message.contains("Mode restoration failed"), filter);
+        assert_eq!(message.contains("Reconnect the device"), filter);
+    }
+}
+
+#[test]
+fn tartarus_v2_live_read_exception_is_limited_to_windows_and_the_verified_model() {
+    let mut session = wheel_session(vec![Rule {
+        input: "Key 01",
+        caption: Caption::Default(None),
+        trigger: Trigger::Keypad(0),
+        program: Program::Disabled,
+    }]);
+    session.checked = 1;
+    assert!(!session.blocks_inspect());
+    session.test_replacement();
+    for pid in [0x022b, 0x0244, 0x02eb, 0x0053] {
+        session.model = pid;
+        assert!(session.needs_mode());
+        assert_eq!(session.blocks_inspect(), !cfg!(windows) || pid != 0x022b);
+    }
+}
+
+#[test]
 fn manual_wheel_tests_never_fire_from_passive_copies() -> Result<()> {
     let mut models = 0;
     let mut reversed = 0;

@@ -299,6 +299,10 @@ pub(super) struct Devices {
 }
 impl Sink for Devices {
     fn send(&mut self, key: Key, down: bool) -> Result<()> {
+        #[cfg(windows)]
+        if down {
+            super::check_desktop()?;
+        }
         match key {
             Key::Pad(d) => self.pads.send(d, down),
             other => self.keyboard.send(other, down),
@@ -765,20 +769,29 @@ fn random_delay(min: u32, max: u32) -> Result<Duration> {
     Ok(Duration::from_millis(u64::from(min) + offset))
 }
 
-impl<S: Sink> Drop for Player<S> {
-    fn drop(&mut self) {
+impl<S: Sink> Player<S> {
+    pub(super) fn release_all(&mut self) -> Result<()> {
         // The last owner releases shared keys. Continue even when sending
         // one release fails, so a failing button cannot strand a modifier.
+        let mut result = Ok(());
         for voice in &self.voices {
             for key in voice.held.iter().rev() {
-                if self.owners.remove(key).is_some()
-                    && self.sink.send(*key, false).is_err()
-                    && !matches!(key, Key::Pad(_))
-                {
-                    // Cancellation has no later tick to retry a declined key-up.
-                    let _ = self.sink.send(*key, false);
+                if self.owners.remove(key).is_none() {
+                    continue;
                 }
+                let mut sent = self.sink.send(*key, false);
+                if sent.is_err() && !matches!(key, Key::Pad(_)) {
+                    // Cancellation has no later tick to retry a declined key-up.
+                    sent = self.sink.send(*key, false);
+                }
+                result = result.and(sent);
             }
         }
+        result
+    }
+}
+impl<S: Sink> Drop for Player<S> {
+    fn drop(&mut self) {
+        let _ = self.release_all();
     }
 }
