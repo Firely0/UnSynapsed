@@ -408,7 +408,9 @@ impl Controls {
         if self.spatial {
             caption(
                 ui,
-                tr("Use Move to arrange the devices. Devices limited to zones show one color."),
+                tr(
+                    "Use Studio > Move to arrange the devices. Devices limited to zones show one color.",
+                ),
             );
         }
     }
@@ -1292,7 +1294,9 @@ mod tests {
                     tr("Right edge"),
                     tr("Top edge"),
                     tr("Bottom edge"),
-                    tr("Use Move to arrange the devices. Devices limited to zones show one color."),
+                    tr(
+                        "Use Studio > Move to arrange the devices. Devices limited to zones show one color.",
+                    ),
                 ] {
                     assert!(
                         out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
