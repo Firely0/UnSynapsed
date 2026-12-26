@@ -412,6 +412,18 @@ impl Job {
         }
     }
 
+    /// Bind reads and calibrations to the same USB lifetime as the UI.
+    /// Neither operation invalidates cached profile or Gaming Mode state.
+    pub fn arrival_pid(&self) -> Option<u16> {
+        match self {
+            Self::Firmware(target) => Some(target.via.unwrap_or(target.pid)),
+            Self::Controller(pid, _) => Some(*pid),
+            _ => self.profile_pid(),
+        }
+    }
+
+    /// A receiver child is keyed by its logical PID, but any new transport
+    /// must be opened on the same physical master the editor saw.
     pub fn profile_pid(&self) -> Option<u16> {
         match self {
             Self::Switch(s) => Some(s.pid),
@@ -1639,7 +1651,18 @@ impl Session {
             .copied()
     }
     fn on_arrival(&self, job: &Job, unit: crate::catalog::units::Unit) -> bool {
-        job.profile_pid().and_then(|pid| self.arrival(pid)) == Some(unit)
+        if let Job::Sensitivity(r) = job {
+            let pid = r.sensor.pid;
+            if unit.bluetooth || unit.pid != self.radios.get(&pid).copied().unwrap_or(pid) {
+                return false;
+            }
+        }
+        if let Job::Controller(pid, _) = job
+            && (unit.bluetooth || unit.pid != *pid)
+        {
+            return false;
+        }
+        job.arrival_pid().and_then(|pid| self.arrival(pid)) == Some(unit)
     }
     fn current_request(&self, request: &Request) -> bool {
         if let Some(unit) = request.arrival {
@@ -1647,10 +1670,18 @@ impl Session {
         }
         // A foreground link must never fall back to selecting by PID.
         match &request.job {
-            Job::Actuation(r) => r.gate.is_none(),
             Job::LiveButtons(r) => r.focus.is_none(),
+            // Passive reads may predate a known arrival. Never attach such a
+            // request to a newly discovered device or start a calibration.
+            Job::Firmware(target) => self.arrival(target.via.unwrap_or(target.pid)).is_none(),
+            Job::Controller(pid, action) => {
+                matches!(action, crate::catalog::gamepad::calibration::Action::Test)
+                    && self.arrival(*pid).is_none()
+            }
             Job::Fans(r) if r.start.is_some() => self.arrival(r.pid).is_none(),
-            Job::Sensitivity(r) => !matches!(r.trigger, sensitivity::Trigger::Focus(..)),
+            // Keyboard shortcuts, like linked and manual DPI changes, must
+            // never adopt a different mouse that appeared after dispatch.
+            Job::Sensitivity(_) => false,
             Job::Scene(group, arrivals) => self.scene_arrivals_match(group, arrivals),
             Job::GamePresets(presets) => presets
                 .iter()
@@ -3069,6 +3100,72 @@ mod delivery_tests {
     }
 
     #[test]
+    fn firmware_reads_require_the_queued_physical_arrival() {
+        use crate::catalog::{firmware::Target, units::Unit};
+        for (pid, via) in [(0xa8, None), (0xa8, Some(0xa4)), (WIRED, Some(DOCK))] {
+            let mut state = Session::default();
+            let mut request = Request {
+                id: RequestId(1),
+                job: Job::Firmware(Target { pid, via }),
+                arrival: None,
+            };
+            let physical = via.unwrap_or(pid);
+            if let Some(receiver) = via.filter(|&via| via != DOCK) {
+                state.radios.insert(pid, receiver);
+            }
+            assert_eq!(request.job.profile_pid(), None);
+            assert_eq!(request.job.arrival_pid(), Some(physical));
+            assert!(state.current_request(&request));
+            let first = Unit::new(physical, b"port", 1);
+            state.arrivals.insert(physical, first);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(first);
+            assert!(state.current_request(&request));
+            state
+                .arrivals
+                .insert(physical, Unit::new(physical, b"port", 2));
+            assert!(!state.current_request(&request));
+        }
+    }
+
+    #[test]
+    fn controller_calibration_requires_a_direct_usb_arrival_through_save() {
+        use crate::catalog::{
+            gamepad::calibration::{Action, Part},
+            units::Unit,
+        };
+        let pid = 0xa75;
+        for action in [
+            Action::Test,
+            Action::Begin(Part::LeftTrigger),
+            Action::Read(7),
+            Action::Next(7),
+            Action::Save(7),
+        ] {
+            let mut state = Session::default();
+            let mut request = Request {
+                id: RequestId(1),
+                job: Job::Controller(pid, action),
+                arrival: None,
+            };
+            assert_eq!(request.job.profile_pid(), None);
+            assert_eq!(request.job.arrival_pid(), Some(pid));
+            assert_eq!(state.current_request(&request), action == Action::Test);
+            let first = Unit::new(pid, b"port", 1);
+            state.arrivals.insert(pid, first);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(first);
+            assert!(state.current_request(&request));
+            state.arrivals.insert(pid, Unit::new(pid, b"port", 2));
+            assert!(!state.current_request(&request));
+            let wireless = Unit::paired(pid, b"port");
+            request.arrival = Some(wireless);
+            state.arrivals.insert(pid, wireless);
+            assert!(!state.current_request(&request));
+        }
+    }
+
+    #[test]
     fn linked_input_requires_the_queued_mouse_or_receiver_arrival() -> Result<()> {
         use crate::catalog::{PRODUCTS, units::Unit};
         use crate::product::{Assignment, Layers};
@@ -3090,14 +3187,28 @@ mod delivery_tests {
             plan,
             focus: Some((target.clone(), Default::default())),
         });
-        let dpi = Job::Sensitivity(sensitivity::Request {
-            sensor: sensitivity::Sensor::new(pid).unwrap(),
-            action: sensitivity::Action::Clutch([800, 800]),
-            trigger: sensitivity::Trigger::Focus(target, Default::default()),
-            expected: Some(1),
-            expected_key: None,
-        });
-        for job in [buttons, dpi] {
+        let dpi = |action, trigger| {
+            Job::Sensitivity(sensitivity::Request {
+                sensor: sensitivity::Sensor::new(pid).unwrap(),
+                action,
+                trigger,
+                expected: Some(1),
+                expected_key: None,
+            })
+        };
+        use sensitivity::{Action, Trigger};
+        let clutch = Action::Clutch([800; 2]);
+        for job in [
+            buttons,
+            dpi(clutch, Trigger::Focus(target, Default::default())),
+            dpi(clutch, Trigger::Key(104)),
+            dpi(Action::Increase, Trigger::Key(105)),
+            dpi(
+                Action::OnTheFly,
+                Trigger::Wheel(104, Default::default(), 1, 100),
+            ),
+            dpi(Action::OnTheFly, Trigger::Manual([800; 2], [1000; 2])),
+        ] {
             let mut state = Session::default();
             let mut request = Request {
                 id: RequestId(1),
@@ -3106,6 +3217,17 @@ mod delivery_tests {
             };
             assert_eq!(request.job.profile_pid(), Some(pid));
             let direct = Unit::new(pid, b"mouse", 1);
+            if matches!(request.job, Job::Sensitivity(_)) {
+                for wrong in [
+                    Unit::paired(pid, b"paired"),
+                    Unit::new(DOCK, b"unrelated", 1),
+                ] {
+                    state.arrivals.insert(pid, wrong);
+                    request.arrival = Some(wrong);
+                    assert!(!state.current_request(&request));
+                }
+                request.arrival = None;
+            }
             state.arrivals.insert(pid, direct);
             assert!(!state.current_request(&request));
             request.arrival = Some(direct);

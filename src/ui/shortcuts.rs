@@ -193,6 +193,7 @@ impl Link {
 #[derive(Default)]
 pub(super) struct State {
     pub registry: Registry,
+    held_sensitivity: BTreeMap<Chord, sensitivity::Registration>,
     editing: Option<Draft>,
     inline: assignments::Inline,
     unavailable: BTreeSet<Chord>,
@@ -236,6 +237,7 @@ impl State {
         self.levels.clear();
         self.stand.suspend();
         self.speaker_watch = Default::default();
+        self.held_sensitivity.clear();
         self.registry = Registry::default();
     }
 
@@ -390,7 +392,10 @@ impl App {
     pub(super) fn fly_controls_pid(&self, pid: u16) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         {
-            self.shortcuts.fly.as_ref().is_some_and(|g| g.pid() == pid)
+            self.shortcuts
+                .fly
+                .as_ref()
+                .is_some_and(|g| g.pid() == pid && g.same_target(self))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -408,7 +413,12 @@ impl App {
                 }))
     }
     fn available_chords(&self) -> BTreeSet<Chord> {
-        self.global_links()
+        self.active_shortcuts().0
+    }
+    fn active_shortcuts(&self) -> (BTreeSet<Chord>, BTreeMap<Chord, sensitivity::Registration>) {
+        let mut held = BTreeMap::new();
+        let keys = self
+            .global_links()
             .iter()
             .filter(|l| {
                 l.enabled
@@ -422,9 +432,24 @@ impl App {
                         Destination::AudioEq(a) => self.hardware.connected.contains(&a.target.pid),
                         Destination::Sensitivity { model, action } => {
                             self.shortcut_sensor(*model).is_some_and(|s| {
-                                s.accepts(*action)
-                                    && (cfg!(any(windows, target_os = "macos"))
-                                        || *action != Adjustment::OnTheFly)
+                                if !s.accepts(*action)
+                                    || (*action == Adjustment::OnTheFly
+                                        && (!cfg!(any(windows, target_os = "macos"))
+                                            || !sensitivity::fly_enabled(self, *model)))
+                                {
+                                    return false;
+                                }
+                                if matches!(action, Adjustment::Clutch(_) | Adjustment::OnTheFly) {
+                                    let Some(scope) = self.sensitivity_scope(s) else {
+                                        return false;
+                                    };
+                                    let previous = self.shortcuts.held_sensitivity.get(&l.chord);
+                                    held.insert(
+                                        l.chord,
+                                        sensitivity::Registration::bind(scope, *action, previous),
+                                    );
+                                }
+                                true
                             })
                         }
                         Destination::Backlight { model, .. } => {
@@ -437,7 +462,8 @@ impl App {
                     }
             })
             .map(|l| l.chord)
-            .collect()
+            .collect();
+        (keys, held)
     }
     pub(super) fn shortcut_using(&self, blocked: impl Fn(u8) -> bool) -> Option<String> {
         self.global_links()
@@ -711,21 +737,25 @@ impl App {
                     return;
                 }
                 if let Some(sensor) = self.shortcut_sensor(model) {
-                    let expected = if model == WIRED {
-                        Some(self.snap.slot)
+                    let (expected, expected_key) = if matches!(action, Adjustment::Clutch(_)) {
+                        let Some(scope) = self.sensitivity_scope(sensor) else {
+                            return;
+                        };
+                        (Some(scope.slot), scope.key)
+                    } else if model == WIRED {
+                        (Some(self.snap.slot), self.snap.active_key())
                     } else {
-                        self.active_catalog_slot(sensor.pid)
+                        (
+                            self.active_catalog_slot(sensor.pid),
+                            self.switching.identities.get(&sensor.pid).cloned(),
+                        )
                     };
                     self.send(Job::Sensitivity(crate::catalog::sensitivity::Request {
                         sensor,
                         action,
                         trigger: crate::catalog::sensitivity::Trigger::Key(key.usage),
                         expected,
-                        expected_key: if model == WIRED {
-                            self.snap.active_key()
-                        } else {
-                            self.switching.identities.get(&sensor.pid).cloned()
-                        },
+                        expected_key,
                     }));
                 }
                 return;
@@ -848,11 +878,13 @@ impl App {
         }
         // Keep portal grants across temporary pauses. The blocked branch
         // below drains notifications without dispatching them.
-        let keys = if !portal && (keyboard::listening(ctx) || self.product.calibrating_switch()) {
-            BTreeSet::new()
-        } else {
-            self.available_chords()
-        };
+        let (keys, held) =
+            if !portal && (keyboard::listening(ctx) || self.product.calibrating_switch()) {
+                Default::default()
+            } else {
+                self.active_shortcuts()
+            };
+        self.shortcuts.held_sensitivity = held;
         #[cfg(target_os = "linux")]
         let keys = if portal {
             // The desktop must approve a proposed trigger before Save can
@@ -928,6 +960,14 @@ impl App {
         // Coalesce consecutive detents while a prior adjustment is in
         // flight. Other commands still run at most once per frame.
         while let Some((key, at)) = self.shortcuts.registry.poll_timed() {
+            if self
+                .shortcuts
+                .held_sensitivity
+                .get(&key)
+                .is_some_and(|binding| at < binding.since)
+            {
+                continue;
+            }
             if let Some(link) = self
                 .global_links()
                 .iter()

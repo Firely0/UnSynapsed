@@ -393,13 +393,13 @@ impl App {
     // Background links don't own a UI completion, but must pin the same
     // physical arrival as an interactive edit.
     fn submit(&mut self, job: Job) -> anyhow::Result<RequestId> {
-        let arrival = job.profile_pid().and_then(|pid| self.hardware.arrival(pid));
+        let arrival = job.arrival_pid().and_then(|pid| self.hardware.arrival(pid));
         self.worker.submit_on(job, arrival)
     }
     fn send(&mut self, job: Job) {
         // A new UI operation invalidates a held wheel gesture. Its own
         // request temporarily takes the gesture out of Shortcuts.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.stop_fly();
         // Auto-detect on an already open route is a read. Reopening it
         // tears down local settings and would also synthesize an arrival.
@@ -1095,7 +1095,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         self.stop_fly();
                         self.msg = e;
                     }

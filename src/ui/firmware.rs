@@ -225,7 +225,7 @@ impl App {
                     self.firmware.request(ui.ctx(), p.model);
                     if selected.readable() {
                         if !self.stopped
-                            && let Ok(id) = self.worker.submit(Job::Firmware(selected))
+                            && let Ok(id) = self.submit(Job::Firmware(selected))
                         {
                             self.firmware.reading = Some(id);
                         } else {
@@ -395,16 +395,23 @@ mod tests {
     #[test]
     fn replacement_on_same_route_invalidates_firmware_results() {
         use crate::catalog::units::Unit;
+        use crate::model::{DOCK, WIRED};
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
-        let pid = 0xa8;
-        for via in [None, Some(0xa4)] {
-            app.hardware.discovered(Ok(vec![pid]));
-            if let Some(receiver) = via {
+        for (pid, via) in [(0xa8, None), (0xa8, Some(0xa4)), (WIRED, Some(DOCK))] {
+            if via == Some(DOCK) {
+                app.hardware.discovered(Ok(vec![DOCK]));
+                app.hardware.paired_routes.insert(DOCK);
+            } else {
+                app.hardware.discovered(Ok(vec![pid]));
+            }
+            if let Some(receiver) = via.filter(|&via| via != DOCK) {
                 app.hardware.radios.insert(pid, receiver);
             }
             let selected = target(&app.hardware, pid);
             let physical = via.unwrap_or(pid);
+            assert_eq!(selected.via, via);
+            assert_eq!(Job::Firmware(selected).arrival_pid(), Some(physical));
             app.hardware
                 .arrivals
                 .insert(physical, Unit::new(physical, b"port", 1));

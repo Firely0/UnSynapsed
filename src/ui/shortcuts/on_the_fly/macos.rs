@@ -43,9 +43,10 @@ struct Input {
     wake: crate::wake::Wake,
     seen: Instant,
 }
-fn detents(source: i64, continuous: i64, horizontal: i64, vertical: i64) -> Option<i32> {
+fn detents(source: i64, continuous: i64, axes: [i64; 3]) -> Option<i32> {
     // Reject synthetic events and continuous (trackpad / smooth scroll) input.
-    (source == 0 && continuous == 0 && horizontal == 0 && vertical != 0)
+    let [vertical, horizontal, third] = axes;
+    (source == 0 && continuous == 0 && horizontal == 0 && third == 0 && vertical != 0)
         .then(|| vertical.clamp(-16, 16) as i32)
 }
 unsafe extern "C-unwind" fn wheel_event(
@@ -78,8 +79,11 @@ unsafe extern "C-unwind" fn wheel_event(
     let Some(ticks) = detents(
         field(CGEventField::EventSourceUnixProcessID),
         field(CGEventField::ScrollWheelEventIsContinuous),
-        field(CGEventField::ScrollWheelEventDeltaAxis2),
-        field(CGEventField::ScrollWheelEventDeltaAxis1),
+        [
+            field(CGEventField::ScrollWheelEventDeltaAxis1),
+            field(CGEventField::ScrollWheelEventDeltaAxis2),
+            field(CGEventField::ScrollWheelEventDeltaAxis3),
+        ],
     ) else {
         return event;
     };
@@ -99,8 +103,8 @@ unsafe extern "C-unwind" fn wheel_event(
     null_mut()
 }
 pub(super) struct Wheel {
-    pub(super) alive: Arc<AtomicBool>,
-    pub(super) ticks: Arc<AtomicI32>,
+    alive: Arc<AtomicBool>,
+    ticks: Arc<AtomicI32>,
     run: CFRetained<CFRunLoop>,
     port: CFRetained<CFMachPort>,
     source: CFRetained<CFRunLoopSource>,
@@ -156,17 +160,25 @@ impl Wheel {
             state,
         })
     }
-    pub(super) fn refresh(&mut self) -> bool {
+    pub(super) fn live(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+    pub(super) fn take(&self) -> i32 {
+        self.ticks.swap(0, Ordering::AcqRel)
+    }
+    pub(super) fn lease(&self) -> std::sync::Weak<AtomicBool> {
+        Arc::downgrade(&self.alive)
+    }
+    pub(super) fn refresh(&mut self) {
         let state = self.state.get_mut();
         if !self.port.is_valid()
             || !CGEvent::tap_is_enabled(&self.port)
             || state.seen.elapsed() > Duration::from_secs(1)
         {
             self.alive.store(false, Ordering::Release);
-            return false;
+            return;
         }
         state.seen = Instant::now();
-        self.alive.load(Ordering::Acquire)
     }
 }
 impl Drop for Wheel {
@@ -183,11 +195,12 @@ mod tests {
     use super::*;
     #[test]
     fn only_physical_discrete_vertical_wheel_is_consumed() {
-        assert_eq!(detents(0, 0, 0, -3), Some(-3));
-        assert_eq!(detents(0, 0, 0, 100), Some(16));
-        assert_eq!(detents(42, 0, 0, 1), None);
-        assert_eq!(detents(0, 1, 0, 1), None);
-        assert_eq!(detents(0, 0, 1, 1), None);
-        assert_eq!(detents(0, 0, 0, 0), None);
+        assert_eq!(detents(0, 0, [-3, 0, 0]), Some(-3));
+        assert_eq!(detents(0, 0, [100, 0, 0]), Some(16));
+        assert_eq!(detents(42, 0, [1, 0, 0]), None);
+        assert_eq!(detents(0, 1, [1, 0, 0]), None);
+        assert_eq!(detents(0, 0, [1, 1, 0]), None);
+        assert_eq!(detents(0, 0, [1, 0, 1]), None);
+        assert_eq!(detents(0, 0, [0, 0, 0]), None);
     }
 }
