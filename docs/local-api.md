@@ -4,6 +4,10 @@ The experimental API is disabled by default. It is read-only, binds IPv4
 loopback only, and uses a bearer token. It has no cloud service,
 telemetry, CORS support, extra hardware polling or write endpoints.
 
+Use a local HTTP client with a single `Host` header matching `127.0.0.1` or
+`localhost` and the configured port. Browser requests with an `Origin` header
+are rejected.
+
 ## Enable in Settings
 
 Open Settings in the main workspace and use Local API. Enable the API, choose
@@ -11,15 +15,18 @@ its loopback port, and copy the generated token to your client. Regenerating
 the token invalidates the previous token. Changes are saved in the existing
 local desktop preferences and applied by the main application session without
 restarting the app. The token is stored as plain text in those local preferences;
-protect the file and clipboard and never share them. A port conflict leaves the
-API stopped; choose another port or disable and re-enable it to retry.
+protect the file and clipboard and never share them. Disabling the API removes
+the token from the active preferences file. Old backups may still contain it. A port conflict leaves the
+API stopped. The app retries every five seconds, or you can choose another port.
 Stopping or reconfiguring the server may briefly wait for an in-flight request.
 
-## Legacy environment configuration (PowerShell)
+## Environment configuration (PowerShell)
 
 Environment variables are used only until an explicit Local API preference has
 been saved. Saved preferences, including an explicit disabled setting, take
-precedence.
+precedence. The first edit to API settings creates a new token if the API is
+enabled. An environment token is never copied to the preferences file.
+Failure to read or save these settings suspends access for the session.
 
 Exit any existing UnSynapsed instance first. Run from the executable directory:
 

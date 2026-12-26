@@ -4,7 +4,7 @@
 
 ## Build and inspect
 
-1. Match the version in `Cargo.toml` to the intended release tag. Run the native checks and collect artifacts from the same commit on all platforms.
+1. Match the version in `Cargo.toml` to the intended release tag. Review and validate the [bundled changelog](changelog.md) before building. Run the native checks and collect artifacts from the same commit on all platforms.
 2. Review the test results and the [hardware testing limits](guide.md#validation-and-limits). Record which devices and connections you actually tested.
 3. Package each binary with the documentation, embedded artwork notices, license, third-party notices and verification files. Include all five optional Linux access rules from `devices/`. Check that the extracted executable matches the standalone binary byte for byte and runs with its original permissions.
 4. **Keep every binary and archive at or below 128 MiB (134,217,728 bytes) for direct updates from 0.1.0.** That version checks every size in the signed manifest before offering an update on any platform. The updater and release tools accept up to 256 MiB per file starting with 0.2.0. If any file exceeds the old limit, tell users on 0.1.0 to update manually or install 0.2.0 first.
@@ -35,7 +35,3 @@ These names specify the updater's accepted targets. The 0.3.0 release provides W
 ## Check the release
 
 Run the [offline verifier](../tools/verify-release.py) against every staged binary and archive using the trusted public key. Check that the release notes link to the correct guide and describe the builds actually provided. Publish the reviewed files, their detached signatures and both manifest files together. Download them again and repeat verification.
-
-## Prepare release notes
-
-Keep GitHub Markdown independent of application targeting. Follow the [agent guide](changelog-agent.md) and [JSON schema](changelog-schema.md). Validate the separate JSON against the intended version, then upload it as `UnSynapsed-changelog.json` alongside the release. This display-only asset does not replace the signed update manifest or executable verification. Missing or invalid JSON falls back to existing release notes.

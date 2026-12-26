@@ -178,7 +178,8 @@ impl Server {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::park_timeout(Duration::from_millis(10))
+                            // Back off when there are no waiting clients.
+                            thread::park_timeout(Duration::from_millis(50))
                         }
                         Err(_) => break,
                     }
@@ -363,6 +364,29 @@ fn device_response(path: &str, devices: &Value, age: Duration) -> (u16, Value) {
     )
 }
 
+// Require one local authority even for clients with a valid token.
+fn local_authority(request: &str, port: u16) -> bool {
+    let mut hosts = request
+        .split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.trim_matches([' ', '\t']));
+    let Some(host) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let host = match host.split_once(':') {
+        Some((name, number)) if number == port.to_string() => name,
+        None if port == 80 => host,
+        _ => return false,
+    };
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
 fn serve(
     stream: &mut TcpStream,
     token: &str,
@@ -403,7 +427,11 @@ fn serve(
         .lock()
         .map_err(|_| std::io::Error::other("snapshot unavailable"))?
         .clone();
-    let (code, mut body) = response(request, token, &devices, stamp.elapsed());
+    let (code, mut body) = if local_authority(request, stream.local_addr()?.port()) {
+        response(request, token, &devices, stamp.elapsed())
+    } else {
+        (400, json!({"error":"bad_request"}))
+    };
     if code == 200 && body.get("snapshot_age_ms").is_some() {
         attach_snapshot_metadata(&mut body, revision, session_id);
         body["snapshot_change_age_ms"] = if devices.is_array() {
@@ -437,6 +465,26 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn require_one_loopback_authority_on_the_bound_port() {
+        let request = |headers: &str| format!("GET /api/v1/devices HTTP/1.1\r\n{headers}\r\n\r\n");
+        for headers in ["Host: 127.0.0.1:8765", "hOsT: LocalHost:8765\t"] {
+            assert!(local_authority(&request(headers), 8765));
+        }
+        for headers in [
+            "",
+            "Host: localhost",
+            "Host: 127.0.0.1:8766",
+            "Host: different.invalid:8765",
+            "Host: 127.0.0.1:8765\r\nHost: 127.0.0.1:8765",
+            "Host: localhost:8765:8765",
+            "Host: localhost@invalid:8765",
+        ] {
+            assert!(!local_authority(&request(headers), 8765));
+        }
+        assert!(local_authority(&request("Host: 127.0.0.1"), 80));
+    }
+
     #[test]
     fn slow_client_does_not_block_another_client() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -483,7 +531,7 @@ mod tests {
         }
         write!(
             fast,
-            "GET /api/v1/status HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            "GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
         )
         .unwrap();
         let mut reply = String::new();
