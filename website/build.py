@@ -53,6 +53,23 @@ def transport(c):
             "Monitor": "USB", "Xbox": "Xbox", "USB": "USB"}[c["transport"]]
 
 
+def snap_tap(names, access, backend):
+    # Only the release inventory knows which connection has a native table.
+    # Older releases do not report a backend. Leave their labels untouched.
+    if backend is None:
+        return names, access
+    names = [label for label in names if label != "Snap Tap"]
+    if backend == "firmware":
+        names.append("Snap Tap (on device)")
+    elif backend == "software":
+        names.append("Snap Tap (linked game, Linux requires X11)")
+        if access == "id":
+            access = "local"
+    else:
+        raise ValueError(f"Unknown Snap Tap backend: {backend}")
+    return names, access
+
+
 def route(c, model, notes):
     kind = transport(c)
     pid = c["pid"]
@@ -121,6 +138,7 @@ def route(c, model, notes):
     if c["local_playback"]:
         names.append("Local playback")
     names.extend(c["separate_actions"])
+    names, access = snap_tap(names, access, c.get("snap_tap"))
     if not names and ready:
         raise ValueError(f"Missing control descriptions on {pid}")
     functions = [name + (" (read only)" if name in c["read_only"] else "")
@@ -177,6 +195,12 @@ def load(source, platform, records, art, notes):
     # Cross-check those records against the release's own CLI descriptions.
     lines = (source / f"{platform}.txt").read_text(encoding="utf8").splitlines()
     extras = [(r[0], r[2], r[3], r[-1]) for r in records if r[2] in ("Other", "Shared")]
+    legacy_pairs = doc.get("legacy_software_snap_tap", [])
+    legacy_ids = {pid for pid, flavor, family, _ in extras
+                  if flavor == "Other" and family in ("Keyboard", "Keypad", "Laptop")}
+    if not isinstance(legacy_pairs, list) or any(
+            not isinstance(pid, str) or pid not in legacy_ids for pid in legacy_pairs):
+        raise ValueError(f"Invalid legacy Snap Tap inventory for {platform}")
     for pid, flavor, family, name in extras:
         prefix = f"{pid}  {flavor:10} {family:12} {name:44} "
         matches = [line.split(prefix, 1)[1] for line in lines if prefix in line]
@@ -185,8 +209,11 @@ def load(source, platform, records, art, notes):
         desc = re.sub(r" · \d+ inputs$", "", matches[0])
         shared = flavor == "Shared"
         features = [] if shared or desc == "Identification only" else desc.split(" · ")
+        access = "controls" if features else "id"
+        if pid in legacy_pairs:
+            features, access = snap_tap(features, access, "software")
         path = dict(pid=pid, kind="Shared ID" if shared else "USB",
-                    features=features, access="controls" if features else "id")
+                    features=features, access=access)
         models.append(dict(id=pid, name=name, family=family, art=pid in art,
                            extra="Shared ID" if shared else "Legacy", paths=[path]))
     pids = [p["pid"] for m in models for p in m["paths"]]
