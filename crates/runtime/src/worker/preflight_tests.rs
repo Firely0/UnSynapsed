@@ -32,6 +32,122 @@ fn recording_session(mut link: Link) -> (Session, Writes) {
     (session, writes)
 }
 
+fn startup_group(out: Output, slot: u8) -> Group {
+    use crate::studio::{Program, Timeline};
+    Group {
+        pid: DOCK,
+        slot,
+        token: 7,
+        targets: [(out, Program::Layers(Timeline::default()))].into(),
+        replacing: Default::default(),
+        panels: Default::default(),
+        start: Instant::now(),
+    }
+}
+
+#[test]
+fn startup_rechecks_ownership_attachment_and_slot_before_any_live_write() -> Result<()> {
+    use crate::catalog::units::Unit;
+    use crate::studio::Program;
+    for (out, zone) in [
+        (Output::Mouse, route(DOCK).model.zones[0].0),
+        (Output::Dock, DOCK_ZONE),
+    ] {
+        let (mut s, writes) = recording_session(crate::live_effects::LiveEffects::lit_mock()?);
+        let link = s.link.as_mut().unwrap();
+        let live = link.read_light_raw(zone, 0)?;
+        let stored = link.read_light_raw(zone, 1)?;
+        let key = link.mouse_key(1)?;
+        let unit = Unit::new(DOCK, b"receiver", 1);
+        s.usb = vec![DOCK];
+        s.arrivals.insert(DOCK, unit);
+        let mut group = startup_group(out, 1);
+        let checks = BTreeMap::from([(DOCK, unit)]);
+        let job = || Job::StartupScene(group.clone(), checks.clone(), Some(key.clone()));
+        s.lighting_disabled = true;
+        assert!(s.before_lighting_change(&job()).is_err());
+        s.lighting_disabled = false;
+        #[cfg(windows)]
+        {
+            s.owners
+                .insert(DOCK, crate::catalog::dynamic_lighting::Owner::Windows);
+            assert!(matches!(s.dispatch(job())?, Reply::Scene(Err(_))));
+            s.owners.clear();
+        }
+        assert!(s.games.begin(out, DOCK, 13));
+        s.before_lighting_change(&job())?;
+        assert!(matches!(s.dispatch(job())?, Reply::Scene(Err(_))));
+        assert!(s.games.owns(out));
+        s.games = Default::default();
+        let queued = Request {
+            id: RequestId(1),
+            job: job(),
+            arrival: None,
+        };
+        assert!(s.current_request(&queued));
+        for other in [Unit::new(DOCK, b"receiver", 2), Unit::new(DOCK, b"twin", 1)] {
+            s.arrivals.insert(DOCK, other);
+            assert!(!s.current_request(&queued));
+            assert!(matches!(s.dispatch(job())?, Reply::Scene(Err(_))));
+        }
+        s.arrivals.insert(DOCK, unit);
+        assert!(s.play_startup(group.clone(), &checks, None).is_err());
+        let mut stale = key.clone();
+        stale.identity = Some([1; 16]);
+        assert!(s.play_startup(group.clone(), &checks, Some(stale)).is_err());
+        let mut invalid = group.clone();
+        invalid
+            .targets
+            .insert(out, Program::Preset(Light::default()));
+        assert!(s.play_startup(invalid, &checks, Some(key.clone())).is_err());
+        let mut linked = group.clone();
+        let other = if out == Output::Dock {
+            Output::Mouse
+        } else {
+            Output::Dock
+        };
+        linked.targets.insert(other, group.targets[&out].clone());
+        assert!(s.play_startup(linked, &checks, Some(key.clone())).is_err());
+        assert!(writes.borrow().is_empty());
+        assert!(s.scene_tokens().is_empty());
+
+        s.before_lighting_change(&job())?;
+        assert!(matches!(s.dispatch(job())?, Reply::Scene(Ok(()))));
+        assert_eq!(s.scene_tokens().get(&out), Some(&7));
+        assert_ne!(s.link.as_mut().unwrap().read_light_raw(zone, 0)?, live);
+        writes.borrow_mut().clear();
+        group.token = 8;
+        group.replacing.insert(out, 7);
+        assert!(s.play_startup(group, &checks, Some(key)).is_err());
+        assert!(writes.borrow().is_empty());
+        assert_eq!(s.scene_tokens().get(&out), Some(&7));
+        s.stop_group(7, None)?;
+        let link = s.link.as_mut().unwrap();
+        assert_eq!(link.read_light_raw(zone, 0)?, live);
+        assert_eq!(link.read_light_raw(zone, 1)?, stored);
+    }
+    Ok(())
+}
+
+#[test]
+fn startup_yields_to_an_input_lease_or_pending_game_before_the_first_tick() {
+    use crate::catalog::units::Unit;
+    let unit = Unit::new(DOCK, b"receiver", 1);
+    let mut group = startup_group(Output::Product(0x0298), 0);
+    group
+        .panels
+        .insert(0x0298, scenes::Panel::static_sample(0x0296, 5));
+    let job = Job::StartupScene(group, [(0x0296, unit)].into(), None);
+    assert!(job.check_startup(|pid| pid == DOCK, None).is_err());
+    assert!(job.check_startup(|pid| pid == 0x0296, None).is_err());
+    assert!(job.check_startup(|pid| pid == 0x022b, None).is_ok());
+    crate::chroma::testing::exercise_game(|feed, active| {
+        assert_eq!(job.check_startup(|_| false, Some(feed)).is_err(), active);
+        // The simulated game controls keyboards, then mice, never docks.
+        assert!(!Output::Dock.game_pending(&feed.snapshot()));
+    });
+}
+
 #[test]
 fn chroma_ignores_unlit_zones_and_rejected_edits_leave_the_game_running() -> Result<()> {
     use crate::chroma::{Kind, fixture};
@@ -1275,9 +1391,18 @@ fn read_only_diagnostics_block_set_before_the_transport() {
 }
 
 fn two_slot_mouse(slot: Rc<std::cell::Cell<u8>>, lose_ack: bool) -> Link {
+    two_slot_mouse_with_identity(slot, lose_ack, Rc::new(std::cell::Cell::new(47)))
+}
+
+fn two_slot_mouse_with_identity(
+    slot: Rc<std::cell::Cell<u8>>,
+    lose_ack: bool,
+    identity: Rc<std::cell::Cell<u8>>,
+) -> Link {
     struct Endpoint {
         original: Box<dyn Transport>,
         active: Rc<std::cell::Cell<u8>>,
+        identity: Rc<std::cell::Cell<u8>>,
         response: [u8; 90],
         lose_ack: bool,
     }
@@ -1327,7 +1452,7 @@ fn two_slot_mouse(slot: Rc<std::cell::Cell<u8>>, lose_ack: bool) -> Link {
                     r[5] = data[5];
                     r[8..11].copy_from_slice(&data[8..11]);
                     if data[10] == 0 {
-                        r[13] = 47;
+                        r[13] = self.identity.get();
                         r[29..35].copy_from_slice(b"Second");
                     }
                 }
@@ -1344,10 +1469,51 @@ fn two_slot_mouse(slot: Rc<std::cell::Cell<u8>>, lose_ack: bool) -> Link {
     l.io = Box::new(Endpoint {
         original: l.io,
         active: slot,
+        identity,
         response: [0; 90],
         lose_ack,
     });
     l
+}
+
+#[test]
+fn startup_does_not_restore_a_scene_over_a_reused_named_slot() -> Result<()> {
+    use crate::catalog::units::Unit;
+    use std::cell::Cell;
+    let identity = Rc::new(Cell::new(47));
+    let (mut s, writes) = recording_session(two_slot_mouse_with_identity(
+        Rc::new(Cell::new(2)),
+        false,
+        identity.clone(),
+    ));
+    let key = s.link.as_mut().unwrap().mouse_key(2)?;
+    assert_eq!(key.label, "Second");
+    let unit = Unit::new(DOCK, b"receiver", 1);
+    let checks = BTreeMap::from([(DOCK, unit)]);
+    s.arrivals = checks.clone();
+    s.usb.push(DOCK);
+    let group = startup_group(Output::Mouse, 2);
+    identity.set(48);
+    assert!(
+        s.play_startup(group.clone(), &checks, Some(key.clone()))
+            .is_err()
+    );
+    assert!(writes.borrow().is_empty());
+    identity.set(47);
+    s.play_startup(group, &checks, Some(key))?;
+    assert!(!writes.borrow().is_empty());
+    writes.borrow_mut().clear();
+    identity.set(48);
+    s.live.invalidate();
+    assert!(
+        s.live
+            .tick(s.link.as_mut().unwrap(), None, &s.lighting)
+            .is_err()
+    );
+    assert!(s.scene_tokens().is_empty());
+    s.stop_group(7, None)?;
+    assert!(writes.borrow().is_empty());
+    Ok(())
 }
 
 #[test]

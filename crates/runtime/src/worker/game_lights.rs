@@ -24,6 +24,9 @@ impl Games {
     pub fn active(&self) -> bool {
         !self.current.is_empty() || !self.yielded.is_empty()
     }
+    pub(super) fn owns(&self, out: Output) -> bool {
+        self.current.contains_key(&out)
+    }
 
     pub(super) fn owns_pid(&self, pid: u16) -> bool {
         self.current.values().any(|claim| claim.pid == pid)

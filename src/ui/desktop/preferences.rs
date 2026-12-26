@@ -1,6 +1,7 @@
 //! User-controlled desktop settings. No listeners or services outside the app.
 use super::*;
 use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
+use crate::ui::studio::Startup;
 use crate::ui::units::LightingPreference;
 mod timeline;
 use anyhow::{Result, ensure};
@@ -139,6 +140,31 @@ struct Preferences {
     stand: shortcuts::stand::Book,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     timelines: BTreeMap<String, crate::studio::Timeline>,
+    // Explicit grants live here, never in imported profiles or timelines.
+    #[serde(
+        deserialize_with = "startup_grants",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    startup_lighting: BTreeMap<crate::studio::Output, Startup>,
+}
+// Early development builds saved only a scene name. That is not a device
+// authorization. Keep unrelated desktop settings readable without arming it.
+fn startup_grants<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<crate::studio::Output, Startup>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Scoped(Startup),
+        Unbound(String),
+    }
+    Ok(BTreeMap::deserialize(d)?
+        .into_iter()
+        .filter_map(|(t, entry)| match entry {
+            Entry::Scoped(approval) => Some((t, approval)),
+            Entry::Unbound(_name) => None,
+        })
+        .collect())
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -182,10 +208,23 @@ impl Default for Preferences {
             speaker_pairs: Default::default(),
             stand: Default::default(),
             timelines: Default::default(),
+            startup_lighting: Default::default(),
         }
     }
 }
 
+#[cfg(test)]
+impl App {
+    pub(in crate::ui) fn save_test_timeline(
+        &mut self,
+        name: &str,
+        timeline: crate::studio::Timeline,
+    ) {
+        let mut next = self.desk.prefs.data.clone();
+        next.timelines.insert(name.into(), timeline);
+        assert!(self.store_preferences(next));
+    }
+}
 impl Preferences {
     fn read(path: &Path) -> Result<Self> {
         Self::decode(crate::storage::read_optional(path)?.as_deref())
@@ -195,7 +234,7 @@ impl Preferences {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
-        let value: Self = serde_json::from_slice(bytes)?;
+        let mut value: Self = serde_json::from_slice(bytes)?;
         ensure!(
             value.schema_version == 1,
             "Unsupported desktop settings version {}. Your settings were left intact.",
@@ -238,6 +277,13 @@ impl Preferences {
             );
             t.validate()?;
         }
+        // An orphaned reference must not arm a subsequent same-name import.
+        value.startup_lighting.retain(|&target, approval| {
+            value
+                .timelines
+                .get(&approval.name)
+                .is_some_and(|t| crate::studio::Program::Layers(t.clone()).startup_safe(target))
+        });
         ensure!(
             value.games.len() <= 512 && value.games.iter().all(|(n, g)| g.valid(n)),
             "Invalid game selection"
@@ -584,6 +630,10 @@ impl App {
                 if !data.welcome_complete {
                     self.welcome = Some(welcome::Welcome::new());
                 }
+                if !self.hardware.lighting_disabled {
+                    self.studio.startup = data.startup_lighting.keys().copied().collect();
+                }
+                self.studio.timelines_changed();
                 self.desk.prefs.data = data;
                 true
             }
@@ -921,6 +971,24 @@ impl App {
         next.global.retain(|link| link.mixer_is_present(bank));
         self.store_preferences(next)
     }
+    pub(in crate::ui) fn startup_lighting(&self) -> &BTreeMap<crate::studio::Output, Startup> {
+        &self.desk.prefs.data.startup_lighting
+    }
+    pub(in crate::ui) fn save_startup_lighting(
+        &mut self,
+        target: crate::studio::Output,
+        approval: Option<Startup>,
+    ) -> bool {
+        // Neither approving nor revoking should dispatch a scene in this run.
+        // A failed save also cancels any pending attempt on this device.
+        self.studio.startup.remove(&target);
+        let mut next = self.desk.prefs.data.clone();
+        match approval {
+            Some(approval) => next.startup_lighting.insert(target, approval),
+            None => next.startup_lighting.remove(&target),
+        };
+        self.store_preferences(next)
+    }
     pub(in crate::ui) fn global_links(&self) -> &[shortcuts::Link] {
         &self.desk.prefs.data.global
     }
@@ -1063,6 +1131,21 @@ impl App {
         {
             Ok(()) => {
                 let previous = &self.desk.prefs.data;
+                if data.timelines != previous.timelines {
+                    self.studio.timelines_changed();
+                }
+                // Importing, editing, deleting or renaming a scene is local.
+                // Never dispatch it as a side effect of that operation.
+                self.studio.startup.retain(|target| {
+                    previous
+                        .startup_lighting
+                        .get(target)
+                        .is_some_and(|approval| {
+                            data.startup_lighting.get(target) == Some(approval)
+                                && data.timelines.get(&approval.name)
+                                    == previous.timelines.get(&approval.name)
+                        })
+                });
                 let links_changed = previous.global != data.global;
                 if links_changed {
                     self.shortcuts.links_changed(&previous.global, &data.global);
@@ -1815,7 +1898,7 @@ impl App {
             } else {
                 &name
             },
-            crate::studio::Program::Preset(chosen),
+            &crate::studio::Program::Preset(chosen),
         );
     }
 
@@ -1930,7 +2013,7 @@ impl App {
             } else {
                 &name
             },
-            crate::studio::Program::Preset(chosen),
+            &crate::studio::Program::Preset(chosen),
         );
         let show_mouse = self.has_profile_target(Target::Mouse);
         let show_dock = self.has_profile_target(Target::Dock);

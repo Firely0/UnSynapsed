@@ -164,7 +164,7 @@ impl Plan {
 /// flag of Breathing and Starlight. Restore the shape it was sent.
 fn tartarus_v2_effect(b: &mut Vec<u8>) {
     match b[..] {
-        [0, 5, 0 | 3] => b.resize(6, 0),
+        [0, 5, 0 | 3 | 8] => b.resize(6, 0),
         [0, 5, 4, _, _] => b.push(0),
         [0, 5, 2, 0, 0, count @ 1..=2, ..] | [0, 5, 7, 0, _, count @ 1..=2, ..]
             if b.len() == 6 + 3 * usize::from(count) =>
@@ -196,8 +196,19 @@ fn effect_report(l: &mut Link, tx: u8, slot: u8, zone: u8) -> Result<Vec<u8>> {
     if (l.pid, tx, slot, zone) == (super::display::FAST, 0x1f, 0, 5) && b == [0, 5, 3] {
         b.resize(6, 0);
     }
-    if (l.pid, tx, slot, zone) == (0x022b, 0x1f, 0, 5) {
-        tartarus_v2_effect(&mut b);
+    if matches!(l.pid, 0x022b | 0x0298)
+        && (tx, slot, zone) == (0x1f, 0, 5)
+        && l.io.paired_receiver().is_none()
+    {
+        if l.pid == 0x022b {
+            tartarus_v2_effect(&mut b);
+        }
+        // A streaming echo confirms ownership only with no options or
+        // palette. The generic ID 8 decoder otherwise ignores flags/rate.
+        ensure!(
+            !b.starts_with(&[0, 5, 8]) || b[3..].iter().all(|&x| x == 0),
+            "Unknown lighting options. Select a standard effect before replacing this zone."
+        );
     }
     Ok(b)
 }
@@ -863,6 +874,11 @@ mod tests {
             let decoded = presets::decode(&report(0x22b, bytes)?, 0x1ff, 0, 5)?;
             assert_eq!(decoded, value, "{bytes:02X?}");
         }
+        // The reply after selecting live frames, also captured.
+        assert_eq!(
+            presets::decode(&report(0x22b, &[0, 5, 8])?, 0x1ff, 0, 5)?,
+            Value::Effect(8, [0; 3])
+        );
         // Other shapes, and other keypads, stay untouched.
         assert_eq!(report(0x22b, &[0, 5, 1])?, [0, 5, 1]);
         assert_eq!(report(0x244, &[0, 5, 3])?, [0, 5, 3]);
@@ -872,14 +888,28 @@ mod tests {
     #[test]
     fn tartarus_v2_does_not_repair_wrong_routes_or_incomplete_palettes() -> Result<()> {
         use crate::catalog::presets;
-        for (tx, reply) in [(0x3f, &[0, 5, 3]), (0x1f, &[1, 5, 3]), (0x1f, &[0, 4, 3])] {
+        for (tx, reply) in [
+            (0x3f, &[0, 5, 3]),
+            (0x1f, &[1, 5, 3]),
+            (0x1f, &[0, 4, 3]),
+            (0x9f, &[0, 5, 8]),
+            (0x1f, &[1, 5, 8]),
+            (0x1f, &[0, 4, 8]),
+        ] {
             let mut link = Link {
                 pid: 0x022b,
                 io: Box::new(Reply(reply, [0; 90])),
             };
             assert_eq!(effect_report(&mut link, tx, reply[0], reply[1])?, *reply);
         }
+        for pid in [0x0244, 0x02eb, 0x0298] {
+            assert_eq!(report(pid, &[0, 5, 8])?, [0, 5, 8]);
+        }
+        assert!(presets::decode(&report(0x022b, &[0, 5, 8])?, 0xff, 0, 5).is_err());
+        assert!(report(0x022b, &[0, 5, 8, 0, 1, 0]).is_err());
         for reply in [
+            &[0, 5, 8, 0][..],
+            &[0, 5, 8, 0, 0],
             &[0, 5, 2, 0, 0, 2, 1, 2, 3][..],
             &[0, 5, 7, 0, 1, 1, 0, 1],
             &[0, 5, 7, 0, 1, 3, 1, 2, 3],

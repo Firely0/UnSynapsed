@@ -124,6 +124,7 @@ mod tests {
         Panel {
             pid,
             receiver: None,
+            slot: None,
             wiring: None,
             map: Some(matrix::Map {
                 id,

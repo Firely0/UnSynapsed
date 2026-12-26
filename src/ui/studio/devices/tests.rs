@@ -1,0 +1,244 @@
+use super::*;
+use crate::studio::{Kind, Layer, Timeline};
+
+const PID: u16 = 0x28d;
+const KEYBOARD: Output = Output::Product(PID);
+
+fn online(app: &mut App, arrival: u64, slot: u8) {
+    let unit = Unit::new(PID, b"keyboard", arrival);
+    app.hardware.connected = vec![PID];
+    app.hardware.arrivals.insert(PID, unit);
+    let panel = Panel::static_sample_with_slot(PID, 5, Slot::named(slot, "Desk"));
+    app.studio.panels.insert(PID, (unit, Ok(panel)));
+}
+
+fn editor(ctx: &Context, dir: &tempfile::TempDir) -> App {
+    let mut app = App::workspace(ctx);
+    app.test_desktop(dir);
+    app.save_test_timeline("Save", Timeline::default());
+    online(&mut app, 1, 1);
+    app.open_product(PID);
+    app
+}
+
+fn pointer(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn point(out: &FullOutput, label: &str) -> Option<Pos2> {
+    out.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+        _ => None,
+    })
+}
+
+fn frame(app: &mut App, ctx: &Context, events: Vec<Event>) -> FullOutput {
+    crate::ui::offscreen_frame(
+        ctx,
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 900.))),
+            events,
+            ..Default::default()
+        },
+        |ui| app.device_scene_controls(ui, KEYBOARD, PID),
+    )
+}
+
+fn click(app: &mut App, ctx: &Context, label: &str) {
+    let pos = point(&frame(app, ctx, vec![]), label).unwrap_or_else(|| panic!("Missing {label}"));
+    frame(app, ctx, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    frame(app, ctx, vec![pointer(pos, false)]);
+}
+
+#[test]
+fn a_device_button_plays_only_its_compatible_timeline_and_stop_remains_available() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = editor(&ctx, &dir);
+    let mut other = Timeline::default();
+    other.layers[0].target = Some(Output::Dock);
+    app.save_test_timeline("A different output", other);
+    let original = app.library.clone();
+    let out = frame(&mut app, &ctx, vec![]);
+    assert!(point(&out, "Save").is_some());
+    assert!(point(&out, "A different output").is_none());
+    assert!(app.pending.is_none());
+    click(&mut app, &ctx, &trf!("Play on {0}", output_name(KEYBOARD)));
+    let Some(Pending::Start(token, run)) = &app.studio.pending else {
+        panic!("missing start")
+    };
+    assert_eq!(run.title, "Save");
+    assert_eq!(run.targets.len(), 1);
+    assert_eq!(run.routes[&KEYBOARD], (PID, Unit::new(PID, b"keyboard", 1)));
+    let token = *token;
+    app.pending = None;
+    app.scene_result(Ok(()));
+    // A different arrival's page cannot stop or replace this live token.
+    online(&mut app, 2, 1);
+    let out = frame(&mut app, &ctx, vec![]);
+    assert!(point(&out, tr("Stop")).is_none());
+    assert!(point(&out, &trf!("Play on {0}", output_name(KEYBOARD))).is_none());
+    online(&mut app, 1, 1);
+    // The Stop action doesn't depend on continued membership in the library.
+    app.test_desktop(&tempfile::tempdir().unwrap());
+    click(&mut app, &ctx, tr("Stop"));
+    assert!(matches!(app.studio.pending, Some(Pending::Stop(id, Some(KEYBOARD))) if id == token));
+    assert!(app.library == original);
+    assert!(app.startup_lighting().is_empty());
+}
+
+#[test]
+fn approval_is_explicit_and_can_be_revoked_offline_from_studio() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = editor(&ctx, &dir);
+    let label = trf!("Play on {0} when UnSynapsed opens", output_name(KEYBOARD));
+    click(&mut app, &ctx, &label);
+    assert_eq!(app.startup_lighting()[&KEYBOARD].name, "Save");
+    app.poll_startup_lighting(&ctx);
+    assert!(app.pending.is_none());
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    assert!(app.studio.startup.contains(&KEYBOARD));
+    let program = Program::Layers(app.timelines()["Save"].clone());
+    let mut draw = |events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.startup_lighting_controls(ui, Some("Save"), &program);
+            },
+        )
+    };
+    let pos = point(&draw(vec![]), &label).unwrap();
+    draw(vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    draw(vec![pointer(pos, false)]);
+    assert!(app.studio.startup.is_empty());
+    assert!(app.startup_lighting().is_empty());
+    app.test_desktop(&dir);
+    assert!(app.startup_lighting().is_empty());
+}
+
+#[test]
+fn a_press_cannot_migrate_to_another_slot_connection_or_revised_timeline() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = editor(&ctx, &dir);
+    let label = trf!("Play on {0}", output_name(KEYBOARD));
+    for n in 0..3 {
+        let pos = point(&frame(&mut app, &ctx, vec![]), &label).unwrap();
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerMoved(pos), pointer(pos, true)],
+        );
+        match n {
+            0 => online(&mut app, 1, 2),
+            1 => online(&mut app, 2, 2),
+            _ => app.save_test_timeline(
+                "Save",
+                Timeline {
+                    level: 77,
+                    ..Default::default()
+                },
+            ),
+        }
+        frame(&mut app, &ctx, vec![pointer(pos, false)]);
+        assert!(app.pending.is_none(), "stale click {n}");
+    }
+}
+
+#[test]
+fn paired_mouse_and_dock_offer_their_own_advanced_effects_without_writing() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    app.save_test_timeline("Studio Layers", Timeline::default());
+    let mut link = unsynapsed_engine::simulation::dock([2, 1, 0, 0xe8, 0, 255, 255]);
+    let slots = crate::pairing::Inventory::read(&mut link).unwrap();
+    let scan = crate::worker::Inventory {
+        arrivals: [(DOCK, Unit::new(DOCK, b"dock", 1))].into(),
+        receiver_slots: [(DOCK, slots)].into(),
+        paired_routes: [DOCK].into(),
+        usb: vec![DOCK],
+        ..Default::default()
+    };
+    app.reconnect.inventory(&scan);
+    app.hardware.refresh(Ok(scan), false);
+    app.pid = DOCK;
+    app.online = true;
+    app.snap.slot = 1;
+    app.desk.advanced = true;
+    app.zone = route(DOCK).model.zones[0].0;
+    app.p.lights.insert(app.zone, Light::default());
+    app.p.lights.insert(DOCK_ZONE, Light::default());
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+    for (page, label) in [
+        (Screen::Lighting, tr("Play on mouse")),
+        (Screen::DockLighting, tr("Play on dock")),
+    ] {
+        app.page = page;
+        let before = app.p.clone();
+        let out = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ui| app.lights(ui),
+        );
+        for text in [label, "Studio Layers"] {
+            assert!(
+                point(&out, text).is_some_and(|p| bounds.contains(p)),
+                "{text}"
+            );
+        }
+        assert_eq!(app.p, before);
+        assert!(app.pending.is_none());
+        assert!(app.startup_lighting().is_empty());
+    }
+}
+
+#[test]
+fn translated_device_controls_preserve_user_names_and_fit_narrow_cards() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = editor(&ctx, &dir);
+    let old = Language::current();
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::style::configure_fonts(&ctx);
+        ctx.set_pixels_per_point(1.5);
+        let out = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(300.);
+            app.device_scene_controls(ui, KEYBOARD, PID);
+        });
+        for label in [
+            "Save".to_owned(),
+            trf!("Play on {0}", output_name(KEYBOARD)),
+            trf!("Play on {0} when UnSynapsed opens", output_name(KEYBOARD)),
+        ] {
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == label && t.galley.size().x <= 301. && !t.galley.elided)),
+                "{lang:?} {label}"
+            );
+        }
+    }
+    old.activate();
+    let mut incompatible = Timeline::default();
+    incompatible.layers[0] = Layer::new(Kind::Battery, incompatible.length);
+    app.save_test_timeline("Save", incompatible);
+    assert!(app.compatible_timelines(KEYBOARD).is_empty());
+    assert!(app.pending.is_none());
+    assert!(app.startup_lighting().is_empty());
+}

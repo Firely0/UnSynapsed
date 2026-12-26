@@ -166,6 +166,7 @@ impl App {
         self.flush_polling_edits(ctx);
         self.poll_controls(ctx);
         self.poll_panels(ctx);
+        self.poll_startup_lighting(ctx);
         self.poll_playback(ctx);
     }
 
@@ -206,6 +207,8 @@ pub(crate) struct Window {
     peers: BTreeMap<Unit, Box<App>>,
     numbers: BTreeMap<Unit, usize>,
     active: Option<Unit>,
+    // A global opt-out also disarms numbered devices first seen later.
+    allow_startup_lighting: bool,
     // A numbered library may be the only input device at startup. Never
     // pick a winner among twins or override an explicit workspace choice.
     allow_retained: bool,
@@ -224,6 +227,7 @@ impl Window {
             api_next_publish: None,
             chroma,
             primary,
+            allow_startup_lighting: !main.hardware.lighting_disabled,
             main,
             peers: Default::default(),
             numbers: Default::default(),
@@ -246,6 +250,9 @@ impl Window {
         // Revoke capture and game access before any disk I/O. A locked or
         // stale desktop file must not keep a live session running.
         if !enabled {
+            if preference == Management {
+                self.allow_startup_lighting = false;
+            }
             for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
                 if preference == Management {
                     app.set_lighting_management(false);
@@ -315,10 +322,16 @@ impl Window {
         let mut cards = Vec::new();
         for &unit in units {
             let next = 1 + self.numbers.keys().filter(|k| k.pid == unit.pid).count();
+            let launch =
+                self.allow_startup_lighting && !self.numbers.contains_key(&unit.persistent());
             let number = *self.numbers.entry(unit.persistent()).or_insert(next);
             let app = self.peers.entry(unit).or_insert_with(|| {
-                let app = Scope::Device(unit)
+                let mut app = Scope::Device(unit)
                     .run(|| App::secondary(ctx, self.main.artwork.clone(), unit, number));
+                // Recreating a numbered editor on replug is not an app launch.
+                if !launch {
+                    app.studio.startup.clear();
+                }
                 let _ = app.worker.chroma.set(self.chroma.feed());
                 app
             });
@@ -835,6 +848,7 @@ mod tests {
             let previous = std::fs::read(&file).unwrap();
             let lock = crate::storage::lock(&file).unwrap();
             window.change_lighting(preference, false);
+            assert_eq!(window.allow_startup_lighting, preference != Management);
             assert_eq!(
                 window.peers[&unit].desk.message.as_deref(),
                 Some(preference.failure())
@@ -878,6 +892,7 @@ mod tests {
             drop(lock);
             window.change_lighting(preference, true);
             assert!(!window.main.hardware.lighting_disabled);
+            assert_eq!(window.allow_startup_lighting, preference != Management);
             assert_eq!(window.main.game_lighting_enabled(), preference == Games);
         }
     }

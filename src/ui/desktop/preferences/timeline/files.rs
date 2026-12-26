@@ -291,6 +291,16 @@ mod tests {
         let mut prefs = Preferences::default();
         let base = Timeline::default();
         prefs.timelines.insert("Color (1)".into(), base.clone());
+        prefs.startup_lighting.insert(
+            Output::Mouse,
+            Startup {
+                name: "Color (1)".into(),
+                endpoint: "test".into(),
+                profile: None,
+                local: false,
+                slot: Some(Slot::named(1, "Default")),
+            },
+        );
         let mut edited = base.clone();
         edited.level = 13;
         let entries = vec![
@@ -310,6 +320,7 @@ mod tests {
         let (after, names) = merge(&prefs, &entries);
         assert_eq!(names, ["Color (2)"]);
         assert_eq!(after.timelines["Color (1)"], base);
+        assert_eq!(after.startup_lighting, prefs.startup_lighting);
         let (last, names) = merge(&after, &entries);
         assert!(names.is_empty() && after == last);
     }

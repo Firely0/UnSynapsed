@@ -58,6 +58,13 @@ pub enum Job {
     Panel(u16),
     // Scenes can span multiple physical devices, including receiver children.
     Scene(Group, BTreeMap<u16, crate::catalog::units::Unit>),
+    // A startup grant covers one output and cannot replace another owner.
+    // Catalog panels carry their own slot. Dedicated routes use the last field.
+    StartupScene(
+        Group,
+        BTreeMap<u16, crate::catalog::units::Unit>,
+        Option<Slot>,
+    ),
     StopScene(u64, Option<Output>),
     Switch(profiles::Switch),
     InputMode(input_mode::Command),
@@ -1484,8 +1491,9 @@ impl Worker {
                             );
                             continue;
                         }
-                        if let Err(e) = state
-                            .check_keymap(&job)
+                        if let Err(e) = job
+                            .check_startup(|pid| input_modes.active(pid), events.get())
+                            .and_then(|()| state.check_keymap(&job))
                             .and_then(|()| state.before_lighting_change(&job))
                             .and_then(|()| state.extra.prepare(&job, &send))
                         {
@@ -1755,7 +1763,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         }),
         Job::Backlight(r) => Reply::Backlight(r.pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
-        Job::Scene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
+        Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
         #[cfg(windows)]
@@ -1928,7 +1936,9 @@ impl Session {
             Job::Fans(r) if r.start.is_some() => self.arrival(r.pid).is_none(),
             Job::SystemAudio(r) => self.arrival(r.pid).is_none(),
             Job::Emote(Some(_)) => self.arrival(crate::catalog::emote::PID).is_none(),
-            Job::Scene(group, arrivals) => self.scene_arrivals_match(group, arrivals),
+            Job::Scene(group, arrivals) | Job::StartupScene(group, arrivals, _) => {
+                self.scene_arrivals_match(group, arrivals)
+            }
             Job::GamePresets(presets) => presets
                 .iter()
                 .all(|(&(pid, _), &(unit, _))| self.arrival(pid) == Some(unit)),
@@ -2316,6 +2326,12 @@ impl Session {
             Job::Scene(request, arrivals) => {
                 return Ok(Reply::Scene(
                     self.play_group(request, &arrivals)
+                        .map_err(|e| format!("{e:#}")),
+                ));
+            }
+            Job::StartupScene(request, arrivals, slot) => {
+                return Ok(Reply::Scene(
+                    self.play_startup(request, &arrivals, slot)
                         .map_err(|e| format!("{e:#}")),
                 ));
             }

@@ -61,6 +61,7 @@ fn panel(l: &Link, routes: &radio::Routes) -> Result<Panel> {
     Ok(Panel {
         pid: HUB,
         receiver: None,
+        slot: None,
         map: None,
         wiring: None,
         zones: BTreeMap::from([(

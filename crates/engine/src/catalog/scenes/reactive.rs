@@ -293,6 +293,7 @@ mod tests {
                 let mut panel = Panel {
                     pid,
                     receiver: None,
+                    slot: None,
                     wiring: None,
                     map: Some(matrix::Map {
                         id,
@@ -336,6 +337,7 @@ mod tests {
         let mut panel = Panel {
             pid: 0x295,
             receiver: None,
+            slot: None,
             wiring: None,
             map: None,
             zones: [(

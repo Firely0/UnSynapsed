@@ -59,6 +59,7 @@ struct Zone {
 struct Scene {
     program: Option<Program>,
     slot: u8,
+    startup: Option<Slot>,
     start: Instant,
     meter: Option<meter::Meter>,
     zones: BTreeMap<u8, Zone>,
@@ -124,8 +125,20 @@ impl Zone {
 }
 
 impl Scene {
-    fn frame(&mut self, l: &mut Link, battery: Option<u8>, slot: u8) -> Result<usize> {
+    fn check_slot(&self, l: &mut Link, slot: u8, full: bool) -> Result<()> {
         ensure!(slot == self.slot, "Lighting slot changed");
+        if full && let Some(key) = &self.startup {
+            // A named slot can be reused without changing the active number.
+            // Slot 1 is the factory default and needs no header transfer.
+            ensure!(
+                key.id == slot && l.mouse_key(slot)? == *key && (slot == 1 || l.slot()? == slot),
+                "The profile changed. Choose the scene again."
+            );
+        }
+        Ok(())
+    }
+    fn frame(&mut self, l: &mut Link, battery: Option<u8>, slot: u8, full: bool) -> Result<usize> {
+        self.check_slot(l, slot, full)?;
         let time = self.start.elapsed().as_secs_f32();
         let peak = self
             .meter
@@ -175,7 +188,8 @@ impl Scene {
     }
     fn restore(mut self, l: &mut Link) -> Result<()> {
         l.verify()?;
-        ensure!(l.slot()? == self.slot, "Lighting slot changed");
+        let slot = l.slot()?;
+        self.check_slot(l, slot, true)?;
         let mut result = Ok(());
         for (id, z) in &mut self.zones {
             if let Err(e) = z.put(l, *id, z.original, z.raw_level) {
@@ -231,7 +245,7 @@ impl LiveEffects {
                             .as_mut()
                             .context("Missing scene")?
                             .set_brightness(n)?;
-                        s.frame(l, battery, active)?;
+                        s.frame(l, battery, active, true)?;
                         Ok(())
                     })
                     .map(Some);
@@ -253,7 +267,7 @@ impl LiveEffects {
             let light = &mut s.zones.get_mut(&id).context("Missing live effect")?.effect;
             light.level = percent(raw);
             light.disabled = false;
-            s.frame(l, battery, active)?;
+            s.frame(l, battery, active, true)?;
             Ok(())
         })?;
         Ok(Some(percent(result[0].1)))
@@ -363,12 +377,13 @@ impl LiveEffects {
         let mut s = Scene {
             program: None,
             slot,
+            startup: None,
             start: Instant::now(),
             meter,
             zones,
         };
         let active = l.slot()?;
-        if let Err(e) = s.frame(l, battery, active) {
+        if let Err(e) = s.frame(l, battery, active, true) {
             let _ = s.restore(l);
             return Err(e);
         }
@@ -426,7 +441,7 @@ impl LiveEffects {
                 .map(|(_, s)| s)
                 .or_else(|| self.scenes.get_mut(&target))
             {
-                match s.frame(l, battery, slot) {
+                match s.frame(l, battery, slot, verified_now) {
                     Ok(count) => changed += count,
                     Err(e) => {
                         if let Some((token, _)) = self.previews.get(&target) {

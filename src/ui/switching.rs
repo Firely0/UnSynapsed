@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     catalog::{PRODUCTS, Product, onboard},
+    studio::Output,
     worker::profiles::{Active, Local, Switch, Switched},
 };
 use std::collections::VecDeque;
@@ -291,6 +292,7 @@ impl App {
         match self.local_mouse_request(name) {
             Ok(request) => {
                 self.games.manual(WIRED);
+                self.studio.startup.remove(&Output::Mouse);
                 self.switching.queue.retain(|s| s.model != WIRED);
                 self.send(Job::Activate(Box::new(request), false));
             }
@@ -457,6 +459,7 @@ impl App {
         use crate::catalog::buttons::live::{Activation, Request};
         let model = PRODUCTS[&plan.pid].model;
         self.games.manual(model);
+        self.studio.startup.remove(&Output::model(model));
         self.switching.queue.retain(|s| s.model != model);
         if let Some(unit) = self.activation_unit(&plan)
             && let Some(set) = self.library.products.get(&model)
@@ -468,6 +471,7 @@ impl App {
         }
     }
     pub(super) fn select_catalog_profile(&mut self, p: &Product, name: &str) {
+        self.studio.startup.remove(&Output::model(p.model));
         if let Some(choice) = self.catalog_selection(p, name) {
             self.request_switch(choice);
             return;
@@ -614,6 +618,11 @@ impl App {
         }
         if matches!(choice.origin, Origin::Manual | Origin::Shortcut(..)) {
             self.games.manual(choice.model);
+            self.studio.startup.remove(&Output::model(choice.model));
+            if choice.model == WIRED {
+                // The paired mouse and dock share the hardware slot.
+                self.studio.startup.remove(&Output::Dock);
+            }
         }
         self.switching.queue.retain(|s| s.model != choice.model);
         self.switching.queue.push_back(choice);

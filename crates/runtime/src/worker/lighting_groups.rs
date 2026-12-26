@@ -2,6 +2,31 @@
 use super::*;
 use crate::catalog::{Control, onboard::Request as Memory, units::Unit};
 impl Job {
+    // A game or replacement test can start after the UI queues playback.
+    // Recheck both here, before the next game tick or any live writes.
+    pub(super) fn check_startup(
+        &self,
+        replacing: impl Fn(u16) -> bool,
+        feed: Option<&crate::chroma::Feed>,
+    ) -> Result<()> {
+        let Self::StartupScene(group, checks, _) = self else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            !checks
+                .iter()
+                .any(|(&pid, u)| replacing(pid) || replacing(u.pid)),
+            "Stop local replacement to refresh hardware settings."
+        );
+        if let Some(feed) = feed {
+            let frames = feed.snapshot();
+            anyhow::ensure!(
+                !group.targets.keys().any(|out| out.game_pending(&frames)),
+                "Another lighting session is active"
+            );
+        }
+        Ok(())
+    }
     pub fn writes_lighting(&self) -> bool {
         match self {
             #[cfg(windows)]
@@ -10,6 +35,7 @@ impl Job {
             | Self::DockLight(_, Some(_))
             | Self::Backlight(_)
             | Self::Scene(..)
+            | Self::StartupScene(..)
             | Self::QuickLighting(_)
             | Self::Emote(Some(_))
             | Self::Switchblade(..)
@@ -126,6 +152,85 @@ impl Session {
                     .is_some_and(|r| current(r.pid)),
             })
     }
+    /// Startup is never a takeover. Leave existing players, power settings
+    /// and dimmers untouched, including when a queued grant has gone stale.
+    pub(super) fn play_startup(
+        &mut self,
+        mut group: Group,
+        arrivals: &BTreeMap<u16, Unit>,
+        slot: Option<Slot>,
+    ) -> Result<()> {
+        use anyhow::ensure;
+        ensure!(
+            !self.lighting_disabled
+                && group.token != 0
+                && group.targets.len() == 1
+                && arrivals.len() == 1
+                && group.replacing.is_empty()
+                && self.scene_arrivals_match(&group, arrivals),
+            "Refresh the device before starting a scene."
+        );
+        let (&out, program) = group.targets.first_key_value().unwrap();
+        ensure!(
+            program.startup_safe(out),
+            "The selected scene is unavailable on this device."
+        );
+        ensure!(
+            !self.games.owns(out)
+                && self.panels.game_owner(out).is_none()
+                && !self.scene_tokens().contains_key(&out),
+            "Another lighting session is active"
+        );
+        group.route()?;
+        if let Output::Product(model) = out {
+            let panel = &group.panels[&model];
+            let pid = panel.pid;
+            ensure!(
+                group.panels.len() == 1
+                    && slot.is_none()
+                    && crate::catalog::PRODUCTS
+                        .get(&pid)
+                        .is_some_and(|p| p.model == model)
+                    && scenes::candidate(pid)
+                    && panel.supports(&group.targets[&out])
+                    && (!crate::catalog::restore::multi_slot(pid) || panel.slot().is_some()),
+                "Refresh the device before starting a scene."
+            );
+            self.catalog_lighting_scope(pid, arrivals.get(&pid).copied())?;
+            ensure!(
+                !self.adaptive.status().contains_key(&pid)
+                    && !self.extra.power_status().contains_key(&pid),
+                "Another lighting session is active"
+            );
+            // Bank::start pins the arrival, takes a fresh panel (including
+            // the full slot identity) and compares it before the first SET.
+            return self.panels.start(&group, &self.radios, arrivals);
+        }
+        let target = out.dedicated().context("The lighting target changed.")?;
+        let key = slot.context("Refresh the device before starting a scene.")?;
+        let route = route(group.pid);
+        ensure!(
+            group.panels.is_empty()
+                && key.id == group.slot
+                && self.observed_slot == Some(key.id)
+                && self.usb.contains(&route.pid)
+                && !self.radios.contains_key(&route.pid)
+                && self
+                    .arrival(route.pid)
+                    .is_some_and(|unit| unit.pid == route.pid && !unit.bluetooth),
+            "The profile changed. Choose the scene again."
+        );
+        #[cfg(windows)]
+        self.require_app_lighting(route.pid)?;
+        ensure!(
+            !self.lighting.options().contains_key(&target)
+                && self.live.game_owner(target).is_none(),
+            "Another lighting session is active"
+        );
+        let link = self.link.as_mut().context("Mouse disconnected")?;
+        let request = group.dedicated().context("The lighting target changed.")?;
+        self.live.preview_on(link, request, self.power.0, Some(key))
+    }
     pub(super) fn play_group(
         &mut self,
         mut group: Group,
@@ -195,6 +300,11 @@ impl Session {
             !self.lighting_disabled || !job.writes_lighting(),
             "This operation includes lighting. Enable Manage device lighting in Settings → UnSynapsed first."
         );
+        if matches!(job, Job::StartupScene(..)) {
+            // The worker checks ownership in play_startup without yielding
+            // a game or releasing a dimmer on the way there.
+            return Ok(());
+        }
         #[cfg(windows)]
         match job {
             Job::Backlight(r) => self.require_app_lighting(r.pid)?,

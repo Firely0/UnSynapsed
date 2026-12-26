@@ -12,6 +12,7 @@ struct State {
     variant: u8,
     regions: Vec<u8>,
     frames: bool,
+    custom_echo: Option<Vec<u8>>,
     paired: bool,
     drop_row: Option<u8>,
     slot: u8,
@@ -94,7 +95,13 @@ impl Transport for Device {
                     .find(|w| w[1] == 2)
                     .is_some_and(|w| w == &[15, 2, 0, 0, 8, 0, 0, 0]) =>
             {
-                vec![0, zone, 8, 0, 0, 0]
+                s.custom_echo.clone().unwrap_or_else(|| {
+                    if self.lights.pid == 0x022b {
+                        vec![0, 5, 8]
+                    } else {
+                        vec![0, zone, 8, 0, 0, 0]
+                    }
+                })
             }
             // BlackWidow V4 Pro startup reports, through the first edit of
             // each register. Subsequent reads go back to the mock device.
@@ -124,6 +131,7 @@ fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         variant: 0,
         regions: vec![if pid == 0xa4 { 10 } else { 5 }, 1, 3, 22, 6],
         frames: true,
+        custom_echo: None,
         paired: false,
         drop_row: None,
         slot: 1,
@@ -196,6 +204,30 @@ fn chroma_studio_probe_rejects_a_replaced_profile_without_writes() -> Result<()>
     assert_eq!(bank.probe(pid, &routes)?.lighting_map(), Some((1, true)));
     state.borrow_mut().identity += 1;
     assert!(bank.probe(pid, &routes).is_err());
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn studio_preflight_rejects_a_reused_slot_between_discovery_and_play() -> Result<()> {
+    let (mut link, state) = device(0x0298, &[3]);
+    state.borrow_mut().regions = vec![5, 0x19, 3, 6, 22];
+    let routes = radio::Routes::new();
+    let panel = Panel::capture(&mut link, &routes)?.0;
+    assert_eq!(panel.slot().unwrap().id, 1);
+    assert_eq!(panel.lighting_map(), Some((1, true)));
+    state.borrow_mut().identity += 1;
+    let group = Group {
+        pid: 0,
+        slot: 0,
+        token: 1,
+        targets: Default::default(),
+        panels: Default::default(),
+        replacing: Default::default(),
+        start: Instant::now(),
+    };
+    let program = Program::Layers(Default::default());
+    assert!(Player::prepare(link, &routes, &panel, &group, program, None).is_err());
     assert!(state.borrow().writes.is_empty());
     Ok(())
 }
@@ -474,6 +506,52 @@ fn incomplete_or_foreign_keyboard_regions_cannot_authorize_frames() -> Result<()
 }
 
 #[test]
+fn wired_tkl_and_tartarus_grid_reports_are_scoped_to_one_verified_backlight() {
+    // The TKL capture advertises 22 columns over USB. Its receiver
+    // must still report the actual 17-column layout.
+    for (pid, tx, size, expected) in [
+        (0x0298, 0x1f, [6, 22], true),
+        (0x0298, 0x1f, [6, 17], true),
+        (0x0298, 0x1f, [17, 6], true),
+        (0x0298, 0x1f, [6, 21], false),
+        (0x0298, 0x1f, [22, 6], false),
+        (0x0296, 0x9f, [6, 22], false),
+        (0x0296, 0x9f, [6, 17], true),
+        (0x022b, 0x1f, [4, 6], true),
+        (0x022b, 0x1f, [6, 4], true),
+        (0x022b, 0x1f, [4, 0], false),
+        (0x022b, 0x1f, [5, 6], false),
+        (0x022b, 0x9f, [4, 6], false),
+    ] {
+        let (mut link, state) = device(pid, &[3]);
+        let region = |id| Region {
+            tx,
+            id,
+            mask: 0x12b,
+        };
+        let mut zones = BTreeMap::from([(5, region(5))]);
+        state.borrow_mut().regions = vec![5, 0x19, 3, size[0], size[1]];
+        let valid = |l: &mut Link, z: &BTreeMap<_, _>| matrix::probe(l, z).unwrap().frames.is_ok();
+        assert_eq!(valid(&mut link, &zones), expected, "{pid:04X} {size:?}");
+        if expected && pid != 0x0296 {
+            state.borrow_mut().paired = true;
+            assert!(!valid(&mut link, &zones));
+            state.borrow_mut().paired = false;
+            state.borrow_mut().regions[2] = 1;
+            assert!(!valid(&mut link, &zones));
+            state.borrow_mut().regions[2] = 3;
+            state.borrow_mut().regions.extend([4, 1, 3, 1, 1]);
+            zones.insert(4, region(4));
+            assert!(!valid(&mut link, &zones));
+            zones.remove(&5);
+            state.borrow_mut().regions = vec![4, 0x19, 3, size[0], size[1]];
+            assert!(!valid(&mut link, &zones));
+        }
+        assert!(state.borrow().writes.is_empty());
+    }
+}
+
+#[test]
 fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()> {
     let usb = if cfg!(windows) { 2 } else { 1 };
     for (pid, rows, cols, interface, editions) in [
@@ -544,10 +622,16 @@ fn keyboard_player(
 ) -> Result<(Player, Rc<RefCell<State>>)> {
     use crate::studio::{Layer, Timeline, layout};
     let (mut link, state) = device(pid, if pid == 0x2ea { &[0, 0] } else { &[3] });
-    state.borrow_mut().regions = vec![5, 1, 3, nrows, cols];
+    state.borrow_mut().regions = match pid {
+        0x0298 => vec![5, 0x19, 3, 6, 22],
+        0x022b => vec![5, 0x19, 3, 4, 6],
+        _ => vec![5, 1, 3, nrows, cols],
+    };
     let routes = radio::Routes::new();
     let panel = Panel::capture(&mut link, &routes)?.0;
-    let key = layout::find(pid, 1)
+    let id = u8::from(pid != 0x022b);
+    assert_eq!(panel.lighting_map(), Some((id, true)));
+    let key = layout::find(pid, id)
         .unwrap()
         .visible()
         .find(|c| c.key == Some(4))
@@ -556,7 +640,7 @@ fn keyboard_player(
     let mut layer = Layer::new(Kind::Static, 4000);
     layer.target = Some(Output::Product(pid));
     layer.pixels = Some(layout::Selection {
-        layout: 1,
+        layout: id,
         cells: [key.id].into(),
     });
     layer.stops.insert(0, [12, 34, 56]);
@@ -609,6 +693,8 @@ fn staged_keyboard_frames_discard_partial_rows_and_restage_changes() -> Result<(
 #[test]
 fn keyboards_play_the_selected_us_key_at_the_verified_wire_address() -> Result<()> {
     for (pid, nrows, cols, address) in [
+        (0x0298, 6, 17, 0x61),
+        (0x022b, 4, 6, 0x41),
         (0x26c, 6, 22, 0x61),
         (0x228, 6, 22, 0x62),
         (0x21e, 6, 22, 0x62),
@@ -645,6 +731,76 @@ fn keyboards_play_the_selected_us_key_at_the_verified_wire_address() -> Result<(
             [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
         );
         assert_eq!(writes.last().unwrap(), &[15, 4, 0, 5, 127]);
+    }
+    Ok(())
+}
+
+#[test]
+fn tkl_and_tartarus_confirm_custom_before_rows_and_restore_after_a_dropped_row() -> Result<()> {
+    for (pid, rows, cols, key) in [(0x0298, 6, 17, 0x61), (0x022b, 4, 6, 0x41)] {
+        let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
+        state.borrow_mut().custom_echo = Some(vec![0, 5, 8, 1, 0, 0]);
+        assert!(player.frame().is_err());
+        player.restore()?;
+        assert_eq!(state.borrow().writes, [vec![15, 2, 0, 0, 8, 0, 0, 0]]);
+
+        let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
+        state.borrow_mut().lose_ack = true;
+        state.borrow_mut().drop_row = Some(1);
+        assert!(player.frame().is_err());
+        player.restore()?;
+        let writes = &state.borrow().writes;
+        let sent: Vec<_> = writes.iter().filter(|w| w[1] == 3).map(|w| w[4]).collect();
+        assert_eq!(sent, [0, 1]);
+        assert_eq!(
+            writes[writes.len() - 2],
+            [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
+        );
+        assert_eq!(writes.last().unwrap(), &[15, 4, 0, 5, 127]);
+    }
+    Ok(())
+}
+
+#[test]
+fn tartarus_can_reinspect_its_own_short_custom_echo_but_never_adopt_another_stream() -> Result<()> {
+    let (mut player, state) = keyboard_player(0x022b, 4, 6, 0x41)?;
+    player.frame()?;
+    let original = state.borrow().writes.clone();
+    let mut bank = Bank::default();
+    let output = Output::Product(0x022b);
+    let routes = radio::Routes::new();
+    assert!(Panel::capture(&mut player.link, &routes).is_err());
+    bank.0.insert(output, player);
+    let panel = bank.probe(0x022b, &routes)?;
+    assert_eq!(panel.lighting_map(), Some((0, true)));
+    assert_eq!(panel.slot(), None);
+    assert_eq!(state.borrow().writes, original);
+    bank.stop(None, Some(output), None)?;
+    Ok(())
+}
+
+#[test]
+fn live_key_frames_yield_on_disconnect_opt_out_or_another_controller() -> Result<()> {
+    for (pid, rows, cols, key) in [(0x0298, 6, 17, 0x61), (0x022b, 4, 6, 0x41)] {
+        for reason in ["disconnect", "opt-out", "controller"] {
+            let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
+            player.frame()?;
+            player.verified -= Duration::from_secs(2);
+            let original = state.borrow().writes.clone();
+            let mut bank = Bank::default();
+            bank.0.insert(Output::Product(pid), player);
+            match reason {
+                "disconnect" => bank.retain(&[]),
+                "opt-out" => bank.relinquish(),
+                _ => {
+                    state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+                    assert!(bank.tick().is_err());
+                }
+            }
+            assert!(bank.tokens().next().is_none());
+            bank.stop(None, None, None)?;
+            assert_eq!(state.borrow().writes, original, "{pid:04X} {reason}");
+        }
     }
     Ok(())
 }

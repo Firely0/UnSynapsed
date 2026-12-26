@@ -405,6 +405,7 @@ impl App {
     // Background links don't own a UI completion, but must pin the same
     // physical arrival as an interactive edit.
     fn submit(&mut self, job: Job) -> anyhow::Result<RequestId> {
+        self.studio.yield_startup(&job);
         let arrival = job.arrival_pid().and_then(|pid| self.hardware.arrival(pid));
         self.worker.submit_on(job, arrival)
     }

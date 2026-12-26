@@ -176,6 +176,7 @@ mod tests {
         let mut panel = Panel {
             pid: 0x28d,
             receiver: None,
+            slot: None,
             zones: [(
                 5,
                 Region {

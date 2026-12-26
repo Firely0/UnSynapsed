@@ -114,6 +114,7 @@ fn inspect(l: &mut Link, routes: &radio::Routes) -> Result<(Panel, u8)> {
     let panel = Panel {
         pid,
         receiver: None,
+        slot: None,
         zones,
         map: Some(matrix::Map {
             id: 0,

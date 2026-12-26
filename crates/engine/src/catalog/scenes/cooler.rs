@@ -10,6 +10,7 @@ pub(super) fn panel() -> Panel {
     Panel {
         pid: PID,
         receiver: None,
+        slot: None,
         wiring: None,
         map: Some(matrix::Map {
             ports: None,

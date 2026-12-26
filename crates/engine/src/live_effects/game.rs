@@ -96,6 +96,7 @@ impl LiveEffects {
                 Scene {
                     program: None,
                     slot,
+                    startup: None,
                     start: Instant::now(),
                     meter: None,
                     zones,

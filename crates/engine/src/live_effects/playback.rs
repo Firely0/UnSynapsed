@@ -33,6 +33,17 @@ impl LiveEffects {
         result
     }
     pub fn preview(&mut self, l: &mut Link, request: Request, battery: Option<u8>) -> Result<()> {
+        self.preview_on(l, request, battery, None)
+    }
+    /// A startup grant names one hardware profile. Check that full identity
+    /// both before the first live write and on subsequent device checks.
+    pub fn preview_on(
+        &mut self,
+        l: &mut Link,
+        request: Request,
+        battery: Option<u8>,
+        startup: Option<Slot>,
+    ) -> Result<()> {
         ensure!(
             request.token != 0 && !request.targets.is_empty() && l.pid == request.pid,
             "The lighting target changed."
@@ -110,6 +121,7 @@ impl LiveEffects {
                 target,
                 Scene {
                     slot,
+                    startup: startup.clone(),
                     start: request.start,
                     program: Some(program),
                     meter,
@@ -132,7 +144,7 @@ impl LiveEffects {
                 }
                 l.verify()?;
                 let active = l.slot()?;
-                scene.frame(l, battery, active)
+                scene.frame(l, battery, active, true)
             })();
             if let Err(e) = result {
                 let first = scene.restore(l);

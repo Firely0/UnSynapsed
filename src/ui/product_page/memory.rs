@@ -94,9 +94,15 @@ impl App {
     }
     pub(in crate::ui) fn linked_catalog_slot(&self, pid: u16) -> Option<u8> {
         let id = self.active_catalog_slot(pid)?;
+        let key = self.switching.identities.get(&pid).filter(|s| s.id == id)?;
+        self.catalog_slot_profile(pid, key).map(|_| id)
+    }
+    // A Studio panel has its own verified slot, even if this device's
+    // control editor hasn't been opened since the app started.
+    pub(in crate::ui) fn catalog_slot_profile(&self, pid: u16, key: &Slot) -> Option<&str> {
+        let id = key.id;
         let set = self.library.products.get(&PRODUCTS.get(&pid)?.model)?;
         let name = set.onboard.get(&id)?;
-        let key = self.switching.identities.get(&pid)?;
         let expected = if storage::bluetooth(pid) {
             Slot::named(id, &format!("Profile {id}"))
         } else {
@@ -105,7 +111,7 @@ impl App {
                 .cloned()
                 .unwrap_or_else(|| Slot::named(id, if id == 1 { "Default" } else { name }))
         };
-        expected.matches(key).then_some(id)
+        expected.matches(key).then_some(name.as_str())
     }
     pub(in crate::ui) fn live_catalog_profile(&self, pid: u16) -> bool {
         self.hardware.connected.contains(&pid)
@@ -180,6 +186,10 @@ impl App {
     pub(in crate::ui) fn catalog_slot(&mut self, pid: u16, slot: u8, key: Option<Slot>) {
         let was_local = self.live_catalog_profile(pid);
         let changed = self.switching.observe(pid, slot, key);
+        if changed {
+            self.studio
+                .check_panel_slot(pid, self.switching.identities.get(&pid));
+        }
         let linked = self.linked_catalog_slot(pid) == Some(slot);
         if !self.product.opened(pid) {
             return;

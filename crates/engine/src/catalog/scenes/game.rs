@@ -160,6 +160,7 @@ impl Bank {
                     let panel = Panel {
                         pid,
                         receiver: routes.get(&pid).copied(),
+                        slot: p.key.slot().cloned(),
                         map: matrix::probe(&mut p.link, &zones),
                         zones,
                         wiring: None,

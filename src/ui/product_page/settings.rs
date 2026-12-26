@@ -1449,6 +1449,7 @@ impl App {
                         ui,
                         tr("Create custom lighting effects in UnSynapsed Studio."),
                     );
+                    self.device_scene_controls(ui, crate::studio::Output::Product(p.model), p.pid);
                     if primary(ui, tr("Open Studio"), true) {
                         self.open_studio(crate::studio::Output::Product(p.model));
                     }
@@ -1573,7 +1574,7 @@ impl App {
 impl App {
     // Transient menus can apply on the next frame. Scope them and their
     // drafts to this connection, profile and slot, even when values match.
-    fn card_scope(&self, p: &Product) -> Id {
+    pub(in crate::ui) fn card_scope(&self, p: &Product) -> Id {
         Id::new((
             p.pid,
             self.hardware.arrival(p.pid),
@@ -1646,10 +1647,11 @@ impl App {
         let studio_in_card = section == "Lighting"
             && crate::catalog::scenes::candidate(p.pid)
             && !crate::studio::quick::handles(p.pid)
+            && !crate::catalog::quick_lighting::monochrome(p.pid)
             && groups.iter().any(|g| {
                 g.name == "Effects"
                     && !power_sources::panel(p.pid, g.name)
-                    && lighting::combined(g, has_zones)
+                    && (matrix_editor(p.pid, section, g.name) || lighting::combined(g, has_zones))
             });
         let studio_action =
             section == "Lighting" && crate::catalog::scenes::candidate(p.pid) && !studio_in_card;
@@ -1865,8 +1867,12 @@ impl App {
                                 ui.add_space(6.);
                             }
                         }
-                        if studio_action && command(ui, tr("Open Studio")).clicked() {
-                            self.open_studio(crate::studio::Output::Product(p.model));
+                        if studio_action {
+                            let target = crate::studio::Output::Product(p.model);
+                            self.device_scene_controls(ui, target, p.pid);
+                            if command(ui, tr("Open Studio")).clicked() {
+                                self.open_studio(target);
+                            }
                         }
                         if lighting_controls {
                             self.quick_lighting_apply(ui, p.pid, &mut form, lighting_profile);
@@ -2199,6 +2205,63 @@ mod tests {
                 .is_some_and(|next| next.distance(pos) <= 2.)
         );
         draw(vec![button(false)]);
+    }
+
+    #[test]
+    fn saved_studio_playback_is_available_once_on_the_keyboard_and_port_controller() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        for pid in [0x28d, crate::catalog::strips::USB] {
+            let ctx = Context::default();
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            app.save_test_timeline("Studio Layers", Default::default());
+            app.hardware.connected = vec![pid];
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"keyboard", 1));
+            app.page = Screen::GamerRoom;
+            app.poll_panels(&ctx);
+            app.pending = None;
+            app.panel_result(
+                pid,
+                Ok(Panel::static_sample_with_slot(
+                    pid,
+                    5,
+                    Slot::named(1, "Default"),
+                )),
+            );
+            app.open_product(pid);
+            let p = &PRODUCTS[&pid];
+            let mut frame = |events| {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1800.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.setting_cards(ui, p, "Lighting", false),
+                )
+            };
+            if pid == 0x28d {
+                click_label(&mut frame, tr("Advanced Effects"));
+            }
+            let out = frame(vec![]);
+            for name in ["Studio Layers", tr("Open Studio")] {
+                assert_eq!(
+                    out.shapes
+                        .iter()
+                        .filter(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == name))
+                        .count(),
+                    1,
+                    "{pid:04x} {name}"
+                );
+            }
+            assert!(app.pending.is_none());
+            assert!(app.startup_lighting().is_empty());
+        }
     }
 
     #[test]

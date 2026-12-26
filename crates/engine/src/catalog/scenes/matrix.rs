@@ -113,6 +113,16 @@ fn verify(
         }
         return Ok(());
     }
+    // The 022B and 0298 captures are for the direct USB backlight.
+    // A different selector or another region cannot share this map.
+    if matches!(l.pid, 0x022b | 0x0298) {
+        if tx != 0x1f || l.io.paired_receiver().is_some() {
+            return Err(FrameIssue::Unverified);
+        }
+        if zones.len() != 1 || !zones.contains_key(&5) {
+            return Err(FrameIssue::OtherRegions);
+        }
+    }
     let raw = l
         .request(tx, 15, 0x80, 80, &[])
         .map_err(|_| FrameIssue::Unverified)?;
@@ -134,9 +144,18 @@ fn verify(
             // Compare against the selected edition's DeviceMaxRow/Col,
             // never its visual bounds. For example, 0228 draws seven rows
             // but sends six. Neither reply order changes LED addresses.
-            let keyboard = id == 5 && PRODUCTS[&l.pid].family == "Keyboard" && layout.rows > 1;
+            let keyboard = id == 5
+                && (PRODUCTS[&l.pid].family == "Keyboard" || l.pid == 0x022b)
+                && layout.rows > 1;
             let dimensions = [r[3], r[4]];
+            // The wired DeathStalker V2 Pro TKL reported a full-size
+            // region. Accept that record only. Its actual row packets
+            // still end at column 16, as in the 0298 LED table.
+            let captured = l.pid == 0x0298
+                && r == [5, 0x19, 3, 6, 22]
+                && (layout.rows, layout.cols) == (6, 17);
             if (keyboard || !dimensions.contains(&0))
+                && !captured
                 && dimensions != [layout.cols, layout.rows]
                 && !(keyboard && dimensions == [layout.rows, layout.cols])
             {

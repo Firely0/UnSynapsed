@@ -648,6 +648,20 @@ impl App {
                 SOFT,
             );
         }
+        if self.desk.advanced {
+            // Grow the left column for translated labels and active scenes.
+            // Its bounds must also contribute to the page's scroll extent.
+            ui.scope_builder(
+                UiBuilder::new().max_rect(rect(o, 0., 431., 600., 165.)),
+                |ui| {
+                    self.device_scene_controls(
+                        ui,
+                        crate::studio::Output::Mouse,
+                        route(self.pid).pid,
+                    );
+                },
+            );
+        }
         if open_studio {
             self.open_studio(crate::studio::Output::Mouse);
         }

@@ -67,6 +67,9 @@ impl Region {
 pub struct Panel {
     pub pid: u16,
     receiver: Option<u16>,
+    // Keep the verified slot with the capability snapshot. Player::prepare
+    // compares the entire panel again before allowing a live effect.
+    slot: Option<Slot>,
     zones: BTreeMap<u8, Region>,
     map: Option<matrix::Map>,
     wiring: Option<Box<strips::Wiring>>,
@@ -112,10 +115,22 @@ impl Panel {
         Self {
             pid,
             receiver: None,
+            slot: None,
             zones: [(id, region)].into(),
             map: None,
             wiring: None,
         }
+    }
+    #[cfg(feature = "test-support")]
+    pub fn static_sample_with_slot(pid: u16, id: u8, slot: Slot) -> Self {
+        Self {
+            slot: Some(slot),
+            ..Self::static_sample(pid, id)
+        }
+    }
+    /// The active hardware profile, when this connection has several slots.
+    pub fn slot(&self) -> Option<&Slot> {
+        self.slot.as_ref()
     }
     pub fn probe(pid: u16, routes: &radio::Routes) -> Result<Self> {
         if pid == hanbo::PID {
@@ -174,6 +189,7 @@ impl Panel {
             Self {
                 pid,
                 receiver: routes.get(&pid).copied(),
+                slot: key.slot().cloned(),
                 map,
                 wiring: None,
                 zones,
@@ -281,8 +297,11 @@ impl Profile {
                 .transpose()?,
         ))
     }
+    fn slot(&self) -> Option<&Slot> {
+        self.0.as_ref().map(|k| &k.0)
+    }
     fn id(&self) -> Option<u8> {
-        self.0.as_ref().map(|k| k.0.id)
+        self.slot().map(|slot| slot.id)
     }
     fn check(&self, l: &mut Link, full: bool) -> Result<()> {
         if full {

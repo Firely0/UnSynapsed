@@ -85,6 +85,7 @@ impl App {
         self.edit_local_approvals(model, |a| a.follow(old, new));
         self.follow_restore_settings(model, old, new);
         self.follow_active_profile(model, old, new);
+        self.follow_startup_profile(model, old, new);
         let mut games = self.game_links().clone();
         for game in games.values_mut() {
             follow(game, model, old, new);
