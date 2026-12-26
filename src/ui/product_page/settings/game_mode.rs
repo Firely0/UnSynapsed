@@ -272,9 +272,7 @@ fn hybrid_toggle(ui: &mut Ui, form: &mut Form, pid: u16) -> bool {
         tr("Hybrid"),
         &mut enabled,
         false,
-        Some(crate::ui::style::FeatureDisclosure::software_with_origin(
-            true, true,
-        )),
+        Some(crate::ui::style::FeatureDisclosure::hybrid_gaming()),
     ) {
         form.set(id, Preference::Toggle(enabled));
     }

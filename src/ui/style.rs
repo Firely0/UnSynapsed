@@ -872,6 +872,9 @@ impl FeatureDisclosure {
             platform,
         )
     }
+    pub const fn hybrid_gaming() -> Self {
+        Self::software_for_platform(FeaturePlatform::Windows, true, true)
+    }
     pub const fn fly() -> Self {
         // Windows and macOS use separate wheel interception backends.
         Self::UNOFFICIAL_SOFTWARE_BETA

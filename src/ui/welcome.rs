@@ -327,6 +327,7 @@ impl Welcome {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(RichText::new(tr(feature)).color(INK).strong());
                                                 let disclosure = match (feature, native) {
+                                                    ("Hybrid Gaming Mode", _) => crate::ui::style::FeatureDisclosure::hybrid_gaming(),
                                                     ("On-the-fly Sensitivity", false) => crate::ui::style::FeatureDisclosure::fly(),
                                                     ("Smart Dimming", false) => crate::ui::style::FeatureDisclosure::software_dimming(model),
                                                     ("Sleep or Shutdown" | "Sleep" | "Shutdown", _) => crate::ui::style::FeatureDisclosure::software_with_origin(true, true),
@@ -574,6 +575,9 @@ fn feature_description(feature: &str, native: bool) -> Option<&'static str> {
         "Sleep or Shutdown" => {
             "Turn off lighting before sleep or shutdown. Brightness returns on wake."
         }
+        "Hybrid Gaming Mode" => {
+            "Uses the native Gaming Mode indicator. Optional shortcut blocking affects all keyboards."
+        }
         "Snap Tap" => {
             "Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap."
         }
@@ -660,6 +664,15 @@ fn experimental(app: &App) -> Vec<ExperimentalDevice> {
                 false,
                 crate::ui::style::official_stages(p.model),
             ));
+        }
+        if cfg!(windows)
+            && crate::catalog::gaming::hybrid::test_connection(pid)
+            && app
+                .hardware
+                .arrival(pid)
+                .is_some_and(|unit| unit.pid == pid && !unit.bluetooth)
+        {
+            features.push(("Hybrid Gaming Mode", false, true));
         }
         if crate::game_keys::unofficial(p) {
             features.push(("Snap Tap", false, crate::game_keys::official_snap_tap(p)));

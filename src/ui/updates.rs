@@ -310,7 +310,13 @@ fn tag_matches(p: &crate::catalog::Product, tag: &str) -> bool {
         "calibration" => has(|c| matches!(c, C::Surface | C::SurfaceTracking | C::Tracking)),
         "bluetooth" => p.bluetooth,
         "wireless" => p.bluetooth || p.variant == "Receiver" || p.mouse_receiver(),
-        "wired" => !p.bluetooth && p.variant == "Wired",
+        "wired" => {
+            !p.bluetooth
+                && (p.variant == "Wired"
+                    || p.variant == "Main"
+                        && matches!(p.family, "Keyboard" | "Keypad")
+                        && crate::catalog::gaming::hybrid::test_connection(p.pid))
+        }
         // No reliable HyperSpeed proof from a generic USB receiver alone.
         "hyperspeed" => false,
         "windows" => cfg!(windows),
@@ -397,6 +403,29 @@ fn matches_device(line: &str, name: &str) -> bool {
         })
 }
 
+// The optional eframe URL opener is disabled. Use the checked OS launcher.
+fn changelog_link(ui: &mut Ui, label: impl Into<eframe::egui::WidgetText>, url: &str) {
+    if ui.link(label).on_hover_text(url).clicked()
+        && let Err(e) = crate::launcher::Launch::Website(url.to_owned()).open()
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                Id::new("changelog-browser-error"),
+                format!("Could not open the browser. {e}"),
+            );
+        });
+    }
+}
+
+fn take_changelog_browser_error(ctx: &Context) -> Option<String> {
+    ctx.data_mut(|data| {
+        let id = Id::new("changelog-browser-error");
+        let error = data.get_temp::<String>(id);
+        data.remove::<String>(id);
+        error
+    })
+}
+
 // Render a bounded Markdown subset; never execute HTML or fetch remote images.
 fn inline_note(ui: &mut Ui, mut line: &str) {
     ui.horizontal_wrapped(|ui| {
@@ -408,7 +437,7 @@ fn inline_note(ui: &mut Ui, mut line: &str) {
                 && url.starts_with("https://")
                 && !url.chars().any(char::is_whitespace)
             {
-                ui.hyperlink_to(label, url);
+                changelog_link(ui, label, url);
                 line = tail;
                 continue;
             }
@@ -426,7 +455,7 @@ fn inline_note(ui: &mut Ui, mut line: &str) {
                 && url.starts_with("https://")
                 && !url.chars().any(char::is_whitespace)
             {
-                ui.hyperlink_to(label, url);
+                changelog_link(ui, label, url);
                 line = tail;
                 continue;
             }
@@ -532,21 +561,22 @@ fn note_line(ui: &mut Ui, line: &str) {
     }
 }
 
+fn username(value: &str) -> Option<&str> {
+    let value = value.trim_matches(|c: char| matches!(c, ' ' | '@' | '*' | '`' | ',' | '.'));
+    let value = value.strip_prefix("https://github.com/").unwrap_or(value);
+    (!value.is_empty()
+        && value.len() <= 39
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && !value.contains("--"))
+    .then_some(value)
+}
+
 // Only recognize explicit acknowledgements, not arbitrary mentions in release notes.
 fn contributor_names(body: &str) -> Vec<String> {
-    fn username(value: &str) -> Option<&str> {
-        let value = value.trim_matches(|c: char| matches!(c, ' ' | '@' | '*' | '`' | ',' | '.'));
-        let value = value.strip_prefix("https://github.com/").unwrap_or(value);
-        (!value.is_empty()
-            && value.len() <= 39
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !value.starts_with('-')
-            && !value.ends_with('-')
-            && !value.contains("--"))
-        .then_some(value)
-    }
     let mut names: Vec<String> = Vec::new();
     for line in body.lines() {
         let line = line.trim_start_matches([' ', '-', '*', '#']);
@@ -580,8 +610,23 @@ fn contributor_names(body: &str) -> Vec<String> {
     names
 }
 
-fn release_contributors(ui: &mut Ui, body: &str) {
-    let names = contributor_names(body);
+fn release_contributors(ui: &mut Ui, notes: &Changelog) {
+    let mut names = Vec::<String>::new();
+    if let Some(doc) = structured_notes(notes) {
+        for candidate in doc.contributors {
+            if let Some(name) = username(&candidate)
+                && !names.iter().any(|old| old.eq_ignore_ascii_case(name))
+                && names.len() < 24
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    for name in contributor_names(&notes.body) {
+        if names.len() < 24 && !names.iter().any(|old| old.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
     if names.is_empty() {
         return;
     }
@@ -596,7 +641,11 @@ fn release_contributors(ui: &mut Ui, body: &str) {
     });
     ui.horizontal_wrapped(|ui| {
         for name in names {
-            ui.hyperlink_to(format!("@{name}"), format!("https://github.com/{name}"));
+            changelog_link(
+                ui,
+                format!("@{name}"),
+                &format!("https://github.com/{name}"),
+            );
         }
     });
     ui.separator();
@@ -620,7 +669,7 @@ fn release_title(ui: &mut Ui, notes: &Changelog, artwork: &art::Artwork) {
             }
         });
     });
-    release_contributors(ui, &notes.body);
+    release_contributors(ui, notes);
 }
 
 // Convert a limited, inert HTML subset to the existing Markdown renderer.
@@ -1191,9 +1240,10 @@ fn release_link(ui: &mut Ui, notes: &Changelog) {
     if let Some(repo) = update::repository_url()
         && semver::Version::parse(notes.version.trim_start_matches(['v', 'V'])).is_ok()
     {
-        ui.hyperlink_to(
+        changelog_link(
+            ui,
             tr("View release on GitHub"),
-            format!("{repo}/releases/tag/{}", notes.version),
+            &format!("{repo}/releases/tag/{}", notes.version),
         );
     }
 }
@@ -1335,6 +1385,9 @@ impl App {
                     );
                 });
             });
+            if let Some(error) = take_changelog_browser_error(ctx) {
+                self.info(error);
+            }
             self.set_changelog_devices_expanded(expanded);
             if close || modal.should_close() {
                 if self.updates.automatic_notes
@@ -1424,6 +1477,9 @@ impl App {
                 });
             }
         });
+        if let Some(error) = take_changelog_browser_error(ctx) {
+            self.info(error);
+        }
         self.set_changelog_devices_expanded(expanded);
         if cancel || modal.should_close() {
             self.updates.cancel();
