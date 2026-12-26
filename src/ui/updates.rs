@@ -569,10 +569,11 @@ fn contributor_names(body: &str) -> Vec<String> {
             if candidate.eq_ignore_ascii_case("everyone") || candidate.eq_ignore_ascii_case("all") {
                 continue;
             }
-            if let Some(name) = username(candidate) {
-                if !names.iter().any(|old| old.eq_ignore_ascii_case(name)) && names.len() < 24 {
-                    names.push(name.to_owned());
-                }
+            if let Some(name) = username(candidate)
+                && !names.iter().any(|old| old.eq_ignore_ascii_case(name))
+                && names.len() < 24
+            {
+                names.push(name.to_owned());
             }
         }
     }
@@ -744,15 +745,14 @@ fn render_note_blocks(
             while i < lines.len() && lines[i].trim().is_empty() {
                 i += 1;
             }
-            if i < lines.len() {
-                if let Some(summary) = lines[i]
+            if i < lines.len()
+                && let Some(summary) = lines[i]
                     .trim()
                     .strip_prefix("<summary>")
                     .and_then(|s| s.strip_suffix("</summary>"))
-                {
-                    title = normalize_note(summary).replace("**", "");
-                    i += 1;
-                }
+            {
+                title = normalize_note(summary).replace("**", "");
+                i += 1;
             }
             let begin = i;
             let mut nesting = 1usize;
@@ -1001,7 +1001,8 @@ fn structured_release(
     expanded: &mut bool,
 ) {
     use update::changelog::{Change, Section};
-    let mut groups: Vec<(Vec<&str>, Vec<(&Section, &Change)>)> = Vec::new();
+    type DeviceChangeGroup<'a> = (Vec<&'a str>, Vec<(&'a Section, &'a Change)>);
+    let mut groups: Vec<DeviceChangeGroup<'_>> = Vec::new();
     for section in &doc.sections {
         for change in &section.changes {
             let mut names: Vec<_> = devices
@@ -1114,7 +1115,7 @@ fn release_notes(
         let adapted = &notes.body;
         let lines: Vec<_> = adapted
             .lines()
-            .filter(|line| !markdown_heading(line).is_some_and(|(_, text)| text == title))
+            .filter(|line| markdown_heading(line).is_none_or(|(_, text)| text != title))
             .collect();
         let relevant = relevant_notes(&lines, devices);
         if !relevant.is_empty() {
@@ -1180,7 +1181,7 @@ fn release_notes(
         }
         let original: Vec<_> = adapted
             .lines()
-            .filter(|line| !markdown_heading(line).is_some_and(|(_, text)| text == title))
+            .filter(|line| markdown_heading(line).is_none_or(|(_, text)| text != title))
             .collect();
         render_note_blocks(ui, &original, &[], 0);
     });

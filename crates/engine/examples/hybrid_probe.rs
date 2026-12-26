@@ -384,25 +384,24 @@ mod ll_keys {
             let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
             {
                 let _ = CAPTURE.try_with(|cell| {
-                    if let Ok(mut slot) = cell.try_borrow_mut() {
-                        if let Some(capture) = slot.as_mut() {
-                            capture.callbacks += 1;
-                            if !matches!(key.vkCode, 0x12 | 0xa4 | 0xa5 | 0x09 | 0x73 | 0x5b | 0x5c)
-                            {
-                                return;
-                            }
-                            capture.targets += 1;
-                            if capture.events.len() < 1024 {
-                                capture.events.push_back(Event {
-                                    elapsed: capture.start.elapsed().as_millis(),
-                                    vk: key.vkCode,
-                                    scan: key.scanCode,
-                                    flags: key.flags,
-                                    message: wparam,
-                                });
-                            } else {
-                                capture.dropped += 1;
-                            }
+                    if let Ok(mut slot) = cell.try_borrow_mut()
+                        && let Some(capture) = slot.as_mut()
+                    {
+                        capture.callbacks += 1;
+                        if !matches!(key.vkCode, 0x12 | 0xa4 | 0xa5 | 0x09 | 0x73 | 0x5b | 0x5c) {
+                            return;
+                        }
+                        capture.targets += 1;
+                        if capture.events.len() < 1024 {
+                            capture.events.push_back(Event {
+                                elapsed: capture.start.elapsed().as_millis(),
+                                vk: key.vkCode,
+                                scan: key.scanCode,
+                                flags: key.flags,
+                                message: wparam,
+                            });
+                        } else {
+                            capture.dropped += 1;
                         }
                     }
                 });

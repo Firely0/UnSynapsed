@@ -827,12 +827,12 @@ impl App {
             if !w.ready(probe, now) {
                 // The normal restore has already been consumed. A separate
                 // lighting-only attempt also covers verified local profiles.
-                if w.lighting_due
-                    && w.lighting_check_at <= now
-                    && !self.hardware.lighting_disabled
-                    && !self.game_owns_profile(pid)
-                    && !self.catalog_inactive(pid, false)
-                    && !(self.product.opened(pid) && self.product.edit_locally)
+                if !(!w.lighting_due
+                    || w.lighting_check_at > now
+                    || self.hardware.lighting_disabled
+                    || self.game_owns_profile(pid)
+                    || self.catalog_inactive(pid, false)
+                    || self.product.opened(pid) && self.product.edit_locally)
                     && (!probe || w.online == Some(true))
                 {
                     let request = self.saved_settings(unit).and_then(|saved| {

@@ -243,7 +243,7 @@ impl Editor {
                     self.bumper_error = Some(error);
                 }
                 if !trigger && s.step < 4 && let Some(error) = &self.bumper_error {
-                    caption(ui, &format!("{}: {}", tr("Left bumper unavailable. Use Next."), error));
+                    caption(ui, format!("{}: {}", tr("Left bumper unavailable. Use Next."), error));
                 }
                 let lb = self.bumper.as_ref().is_some_and(|v| v.released());
                 ui.horizontal(|ui| {

@@ -186,75 +186,6 @@ impl Rule {
         Ok(())
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn inspecting_memory_rechecks_only_the_existing_rule() -> Result<()> {
-        let pid = 515;
-        let c = control(&crate::catalog::PRODUCTS[&pid]).unwrap();
-        let mut s = Session(Some((crate::catalog::tests::fake(pid), vec![])), None, None);
-        let old = Value::Toggle(false);
-        let change = Change {
-            pid,
-            control: c,
-            previous: old,
-            next: Value::GameOnly,
-        };
-        assert!(Rule::select(&mut s, None, change, false).is_err());
-        s.0.as_mut().unwrap().1.push((c, old));
-        let mut r = Rule::select(&mut s, None, change, true)?.unwrap();
-        s.0.as_mut().unwrap().1.clear();
-        r.transition(&mut s, false)?;
-        assert!(s.0.as_ref().unwrap().1.is_empty());
-        r.transition(&mut s, true)?;
-        r.finish(&mut s)?;
-        assert_eq!(c.read(&mut s.0.as_mut().unwrap().0)?, old);
-        let mut r = Rule {
-            current: false,
-            ..r
-        };
-        c.change(&mut s.0.as_mut().unwrap().0, old, Value::Toggle(true))?;
-        assert!(r.transition(&mut s, false).is_err());
-        assert_eq!(c.read(&mut s.0.as_mut().unwrap().0)?, Value::Toggle(true));
-        Ok(())
-    }
-    #[test]
-    fn only_a_running_game_enables_an_in_game_rule() {
-        assert_eq!(desired(Value::GameOnly, false), Some(false));
-        assert_eq!(desired(Value::GameOnly, true), Some(true));
-        assert_eq!(desired(Value::FullscreenOnly, false), Some(false));
-        assert_eq!(desired(Value::FullscreenOnly, true), Some(true));
-        for game in [false, true] {
-            for on in [false, true] {
-                assert_eq!(desired(Value::Toggle(on), game), Some(on));
-            }
-        }
-    }
-    #[test]
-    fn led_does_not_prove_ownership_after_a_physical_toggle_or_slot_change() {
-        let control = Control::GameMode { live: true };
-        let mut session = Session::default();
-        let r = Rule {
-            pid: 721,
-            control,
-            slot: None,
-            mode: Value::GameOnly,
-            initial: false,
-            current: true,
-        };
-        let mut rows = vec![(control, Ok(Value::Toggle(true)))];
-        assert!(r.overlay(&session, &mut rows));
-        assert_eq!(rows[0].1, Ok(Value::GameOnly));
-        rows[0].1 = Ok(Value::Toggle(false));
-        assert!(!r.overlay(&session, &mut rows));
-        assert_eq!(rows[0].1, Ok(Value::Toggle(false)));
-        session.2 = Some(3);
-        rows[0].1 = Ok(Value::Toggle(true));
-        assert!(!r.overlay(&session, &mut rows));
-    }
-}
-
 /// Scoped Hybrid LED transport. Keeps the original USB handle;
 /// never reopens by PID after a failed read or a replacement arrival.
 #[cfg(windows)]
@@ -329,5 +260,74 @@ impl HybridLed {
         }
         ensure!(self.read()? == target, "Hybrid LED readback mismatch");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inspecting_memory_rechecks_only_the_existing_rule() -> Result<()> {
+        let pid = 515;
+        let c = control(&crate::catalog::PRODUCTS[&pid]).unwrap();
+        let mut s = Session(Some((crate::catalog::tests::fake(pid), vec![])), None, None);
+        let old = Value::Toggle(false);
+        let change = Change {
+            pid,
+            control: c,
+            previous: old,
+            next: Value::GameOnly,
+        };
+        assert!(Rule::select(&mut s, None, change, false).is_err());
+        s.0.as_mut().unwrap().1.push((c, old));
+        let mut r = Rule::select(&mut s, None, change, true)?.unwrap();
+        s.0.as_mut().unwrap().1.clear();
+        r.transition(&mut s, false)?;
+        assert!(s.0.as_ref().unwrap().1.is_empty());
+        r.transition(&mut s, true)?;
+        r.finish(&mut s)?;
+        assert_eq!(c.read(&mut s.0.as_mut().unwrap().0)?, old);
+        let mut r = Rule {
+            current: false,
+            ..r
+        };
+        c.change(&mut s.0.as_mut().unwrap().0, old, Value::Toggle(true))?;
+        assert!(r.transition(&mut s, false).is_err());
+        assert_eq!(c.read(&mut s.0.as_mut().unwrap().0)?, Value::Toggle(true));
+        Ok(())
+    }
+    #[test]
+    fn only_a_running_game_enables_an_in_game_rule() {
+        assert_eq!(desired(Value::GameOnly, false), Some(false));
+        assert_eq!(desired(Value::GameOnly, true), Some(true));
+        assert_eq!(desired(Value::FullscreenOnly, false), Some(false));
+        assert_eq!(desired(Value::FullscreenOnly, true), Some(true));
+        for game in [false, true] {
+            for on in [false, true] {
+                assert_eq!(desired(Value::Toggle(on), game), Some(on));
+            }
+        }
+    }
+    #[test]
+    fn led_does_not_prove_ownership_after_a_physical_toggle_or_slot_change() {
+        let control = Control::GameMode { live: true };
+        let mut session = Session::default();
+        let r = Rule {
+            pid: 721,
+            control,
+            slot: None,
+            mode: Value::GameOnly,
+            initial: false,
+            current: true,
+        };
+        let mut rows = vec![(control, Ok(Value::Toggle(true)))];
+        assert!(r.overlay(&session, &mut rows));
+        assert_eq!(rows[0].1, Ok(Value::GameOnly));
+        rows[0].1 = Ok(Value::Toggle(false));
+        assert!(!r.overlay(&session, &mut rows));
+        assert_eq!(rows[0].1, Ok(Value::Toggle(false)));
+        session.2 = Some(3);
+        rows[0].1 = Ok(Value::Toggle(true));
+        assert!(!r.overlay(&session, &mut rows));
     }
 }

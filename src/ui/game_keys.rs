@@ -471,7 +471,7 @@ impl App {
                         .insert(unit, HybridTransition::await_fresh(Instant::now(), true));
                     self.hardware.queue_read(unit.pid);
                 }
-                Ok(Err(e)) => self.info(trf!("Hybrid cleanup failed. {0}", notice(e.to_string()))),
+                Ok(Err(e)) => self.info(trf!("Hybrid cleanup failed. {0}", notice(&e))),
                 Err(TryRecvError::Empty) if Instant::now() < check.deadline => {
                     ctx.request_repaint_after(Duration::from_millis(125));
                     self.game_keys.hybrid_recovery.insert(unit, check);
