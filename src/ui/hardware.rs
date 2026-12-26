@@ -5055,6 +5055,11 @@ mod tests {
             if control != bundled {
                 app.hardware.radios.insert(pid, HYPERPOLLING);
             }
+            let expected = &[125, 500, 1000, 2000, 4000, 8000][..n];
+            // The available rates come from the verified control and current
+            // receiver, not from how many labels a given platform can paint.
+            assert_eq!(control.rates_for(pid), expected);
+            assert!(app.hardware.rate_limit(pid) >= *expected.last().unwrap());
             app.hardware
                 .received(pid, Ok(vec![(control, Ok(Value::Polling(current)))]));
             for (width, scale) in [(295., 1.5), (540., 1.)] {
@@ -5082,7 +5087,14 @@ mod tests {
                     .iter()
                     .filter_map(|s| s.parse::<u16>().ok())
                     .collect();
-                assert_eq!(rates, [125, 500, 1000, 2000, 4000, 8000][..n], "{labels:?}");
+                // At narrow widths some font metrics make the six-rate
+                // segmented strip fall back to a ComboBox. A closed combo
+                // paints only the selected rate, not every available option.
+                if width < 300. && rates == [current] {
+                    assert_eq!(n, 6, "Unexpected compact rate selector: {labels:?}");
+                } else {
+                    assert_eq!(rates, expected, "{labels:?}");
+                }
                 assert!(
                     caption.is_empty() || labels.iter().any(|s| s.contains(caption)),
                     "{labels:?}"
