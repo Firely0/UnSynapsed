@@ -25,19 +25,16 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     }
     if let Some(range) = k.speed() {
         let mut speed = l.motion.speed.unwrap_or_else(|| k.base_speed());
-        if ui
-            .add(Slider::new(&mut speed, range).text(tr("Speed")))
-            .changed()
-        {
+        if labeled_slider(ui, Slider::new(&mut speed, range), tr("Speed")).changed() {
             l.motion.speed = Some(speed);
             l.motion.period = None;
         }
         if k == Kind::Wave || k == Kind::Ripple {
             let min = if k == Kind::Ripple { 100 } else { 10 };
-            ui.add(
-                Slider::new(&mut l.motion.width, min..=400)
-                    .clamping(SliderClamping::Edits)
-                    .text(tr("Width")),
+            labeled_slider(
+                ui,
+                Slider::new(&mut l.motion.width, min..=400).clamping(SliderClamping::Edits),
+                tr("Width"),
             );
         }
         if matches!(k, Kind::Wave | Kind::Tidal) {
@@ -72,10 +69,10 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
         });
     }
     if k == Kind::Audio {
-        ui.add(
-            Slider::new(&mut l.motion.gain, 1..=200)
-                .suffix("%")
-                .text(tr("Gain")),
+        labeled_slider(
+            ui,
+            Slider::new(&mut l.motion.gain, 1..=200).suffix("%"),
+            tr("Gain"),
         );
     } else {
         ui.horizontal_wrapped(|ui| {
@@ -114,7 +111,11 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
         });
     }
     if k == Kind::Starlight {
-        ui.add(Slider::new(&mut l.motion.density, 1..=10).text(tr("Density")));
+        labeled_slider(
+            ui,
+            Slider::new(&mut l.motion.density, 1..=10),
+            tr("Density"),
+        );
     }
     if k.has_gradient() || k == Kind::Audio {
         ui.checkbox(&mut l.motion.palette, tr("Custom gradient"));

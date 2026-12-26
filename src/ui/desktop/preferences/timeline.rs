@@ -92,6 +92,35 @@ pub(super) struct Editor {
     properties_width: Option<f32>,
 }
 
+// Egui can wrap just the slider track, leaving the value and caption
+// past the end of a toolbar. Reserve the whole row before laying it out.
+fn labeled_slider(ui: &mut Ui, slider: Slider<'_>, label: &str) -> Response {
+    let padding = 60. + ui.spacing().item_spacing.x * 2.;
+    let label_width = text_width(ui, label, 14.) + 4.;
+    let width = ui
+        .max_rect()
+        .width()
+        .min(ui.spacing().slider_width + padding + label_width);
+    let track = width - padding - label_width;
+    let stacked = track < 72.;
+    let layout = if stacked {
+        Layout::top_down(Align::Min)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    ui.allocate_ui_with_layout(vec2(width, ui.spacing().interact_size.y), layout, |ui| {
+        if stacked {
+            let caption = ui.label(label);
+            ui.spacing_mut().slider_width = (width - padding).max(32.);
+            ui.add(slider).labelled_by(caption.id)
+        } else {
+            ui.spacing_mut().slider_width = track;
+            ui.add(slider.text(label))
+        }
+    })
+    .inner
+}
+
 fn preview_chip(ui: &mut Ui, rgb: Rgb, level: u8, label: &str) {
     let text = ui
         .painter()
@@ -299,16 +328,28 @@ impl Editor {
             FontId::proportional(13.),
             SOFT,
         );
-        for i in 0..=4 {
-            let pos = pos2(x(i * length / 4), r.center().y);
+        let span = *range.end() - *range.start();
+        let width = text_width(ui, &format!("{:.2}s", length as f32 / 1000.), 12.) + 8.;
+        let steps = if span >= 5. * width {
+            4
+        } else if span >= 3. * width {
+            2
+        } else {
+            1
+        };
+        for i in 0..=steps {
+            let time = i * length / steps;
+            let anchor = if i == 0 {
+                Align2::LEFT_CENTER
+            } else if i == steps {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::CENTER_CENTER
+            };
             ui.painter().text(
-                pos,
-                if i == 4 {
-                    Align2::RIGHT_CENTER
-                } else {
-                    Align2::LEFT_CENTER
-                },
-                format!("{:.2}s", i as f32 * length as f32 / 4000.),
+                pos2(x(time), r.center().y),
+                anchor,
+                format!("{:.2}s", time as f32 / 1000.),
                 FontId::proportional(12.),
                 SOFT,
             );
@@ -535,10 +576,10 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                Slider::new(&mut l.opacity, 0..=100)
-                    .suffix("%")
-                    .text(tr("Opacity")),
+            labeled_slider(
+                ui,
+                Slider::new(&mut l.opacity, 0..=100).suffix("%"),
+                tr("Opacity"),
             );
             if !matches!(
                 l.kind,
@@ -658,10 +699,10 @@ impl Editor {
             {
                 self.resize(length);
             }
-            ui.add(
-                Slider::new(&mut self.draft.level, 0..=100)
-                    .suffix("%")
-                    .text(tr("Brightness")),
+            labeled_slider(
+                ui,
+                Slider::new(&mut self.draft.level, 0..=100).suffix("%"),
+                tr("Brightness"),
             );
             prior
         })
@@ -673,6 +714,12 @@ impl Editor {
         let original = self.draw_toolbar(ui);
         let available = ui.available_height();
         self.draw_workspace(ui, zones, maps, battery, original, available);
+    }
+
+    fn workspace_min_width(&self) -> f32 {
+        let layers = if self.hide_layers { 0. } else { 250. + 6. };
+        let properties = if self.hide_properties { 0. } else { 254. + 6. };
+        layers + 300. + properties
     }
 
     fn draw_workspace(

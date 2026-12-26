@@ -390,11 +390,15 @@ impl App {
             .id_salt("studio-workspace")
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
-                ui.set_width(viewport.width().max(1032.));
+                // Account for each open panel, its divider and the inner
+                // card padding. A fixed 1000-point workspace hid Properties
+                // at the app's minimum window width.
+                let min_width = self.desk.prefs.studio.workspace_min_width();
+                ui.set_width(viewport.width().max(min_width + 32.));
                 let prefs = &mut self.desk.prefs;
                 let state = &mut prefs.studio;
                 compact_card(ui, |ui| {
-                    ui.set_min_width(1000.);
+                    ui.set_min_width(min_width);
                     state.draw_workspace(
                         ui,
                         &zones,
@@ -461,6 +465,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_overview_keeps_the_properties_visible_at_minimum_width() {
+        let mut missing = vec![];
+        let old = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let ctx = Context::default();
+            crate::ui::style::configure(&ctx);
+            let mut app = App::workspace(&ctx);
+            let size = vec2(920., 630.);
+            for _ in 0..2 {
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ui| app.gamer_room(ui),
+                );
+                for name in ["Brightness", "Opacity", "Visible"] {
+                    let visible = frame.shapes.iter().any(|s| {
+                        let Shape::Text(text) = &s.shape else {
+                            return false;
+                        };
+                        text.galley.text() == tr(name)
+                            && !text.galley.elided
+                            && s.clip_rect
+                                .expand(1.)
+                                .contains_rect(text.visual_bounding_rect())
+                    });
+                    if !visible {
+                        missing.push((language, name));
+                    }
+                }
+            }
+            assert!(!app.studio_dirty());
+        }
+        old.activate();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
     fn grant(target: Output, name: &str) -> Startup {
         Startup {
             name: name.into(),

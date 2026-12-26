@@ -550,3 +550,36 @@ fn ambient_palette_entry_requests_the_live_editor_without_adding_a_capture_instr
     assert!(e.rack.open_ambient);
     assert_eq!(e.draft, before);
 }
+
+#[test]
+fn room_overview_shows_zone_swatches_without_guessing_a_keyboard_layout() {
+    let ctx = Context::default();
+    let target = Output::Product(0x226);
+    let zones = Zones::from([(target, vec![(5, "Backlight")])]);
+    let maps = Maps::from([(
+        target,
+        StudioMap {
+            id: None,
+            frames: Ok(()),
+            ports: None,
+        },
+    )]);
+    let mut canvas = Canvas::default();
+    let t = Timeline::default();
+    assert!(canvas.overview_map(target, &maps, &t).is_none());
+    let selected = t.selected(target);
+    let rgb = selected.sample(0, 5, 0, None, 0.).unwrap();
+    let expected = swatch(rgb).gamma_multiply(selected.level as f32 / 100.);
+    let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+        ui.set_width(450.);
+        canvas.overview(ui, &t, &zones, &maps, (0, None));
+    });
+    assert!(
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Rect(r)
+        if r.fill==expected && r.rect.width()>6. && s.clip_rect.contains_rect(r.rect)))
+    );
+    assert_eq!(t, Timeline::default());
+}

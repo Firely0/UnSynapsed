@@ -656,6 +656,43 @@ impl Canvas {
         }
         self.arrangement_map(target, maps, t)
     }
+    // Zone-only connections have colors to preview but no key geometry.
+    fn zone_overview(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        selected: &Timeline,
+        items: &[(u8, &'static str)],
+        (position, battery): (u32, Option<u8>),
+    ) {
+        let peak = preview_level(position, selected.length);
+        let colors = items
+            .iter()
+            .enumerate()
+            .filter(|(_, (zone, _))| selected.uses(*zone))
+            .filter_map(|(rank, &(zone, _))| {
+                selected.sample(position, zone, rank, battery, peak).ok()
+            })
+            .collect::<Vec<_>>();
+        let space = rect.height() - if self.no_names { 8. } else { 26. };
+        let step = ((rect.width() - 8.) / colors.len().max(1) as f32).min(32.);
+        if step < 2. || space < 2. {
+            return;
+        }
+        let center = rect.center() - vec2(0., if self.no_names { 0. } else { 9. });
+        let start = center.x - (colors.len() as f32 - 1.) * step / 2.;
+        for (i, rgb) in colors.into_iter().enumerate() {
+            let tile = Rect::from_center_size(
+                pos2(start + step * i as f32, center.y),
+                vec2(step * 0.9, space.min(24.)),
+            );
+            painter.rect_filled(
+                tile,
+                3.,
+                swatch(rgb).gamma_multiply(selected.level as f32 / 100.),
+            );
+        }
+    }
     fn overview(
         &mut self,
         ui: &mut Ui,
@@ -703,6 +740,15 @@ impl Canvas {
                 StrokeKind::Inside,
             );
             let painter = ui.painter_at(rect);
+            let selected = t.selected(id);
+            let offline = (!zones.contains_key(&id))
+                .then(|| offline_zones(id))
+                .flatten();
+            let items = zones
+                .get(&id)
+                .map(Vec::as_slice)
+                .or(offline.as_deref())
+                .unwrap_or_default();
             if let Some(layout) = self.overview_map(id, maps, t) {
                 let art = art::get(layout.outline);
                 let logical = Rect::from_min_size(
@@ -725,20 +771,12 @@ impl Canvas {
                         scale: k,
                     };
                     art.outline(&painter, view);
-                    let selected = t.selected(id);
-                    let offline = (!zones.contains_key(&id))
-                        .then(|| offline_zones(id))
-                        .flatten();
                     let board = Board {
                         target: id,
                         id: saved_layout(t, id).unwrap_or(0),
                         layout,
                         pixels: layout.individual_lights(),
-                        zones: zones
-                            .get(&id)
-                            .map(Vec::as_slice)
-                            .or(offline.as_deref())
-                            .unwrap_or_default(),
+                        zones: items,
                     };
                     let per_cell = selected.matrix_layout().is_some()
                         || layout.preview_only()
@@ -763,6 +801,8 @@ impl Canvas {
                         }
                     }
                 }
+            } else if selected.matrix_layout().is_none() {
+                self.zone_overview(&painter, rect, &selected, items, preview);
             }
             if !self.no_names {
                 let label = input_line(ui, output_name(id), 12., (rect.width() - 8.).max(1.), INK);
