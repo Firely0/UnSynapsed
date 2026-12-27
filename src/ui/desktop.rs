@@ -67,6 +67,63 @@ enum Tile {
     Module(usize),
 }
 
+// Shared visual grouping only. Editors use the actual PID and arrival.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeviceCategory {
+    Mouse,
+    Keyboard,
+    Dock,
+    Receiver,
+    Audio,
+    Gamepad,
+    Laptop,
+    Monitor,
+    Camera,
+    Accessory,
+    Other,
+}
+
+impl DeviceCategory {
+    pub(super) fn of(pid: u16) -> Self {
+        let Some(p) = PRODUCTS.get(&pid) else {
+            return Self::Other;
+        };
+        if p.pid == DOCK || matches!(p.model, DOCK | crate::pairing::DOCK_PRO) {
+            return Self::Dock;
+        }
+        match p.family {
+            "Mouse" => Self::Mouse,
+            "Keyboard" | "Keypad" => Self::Keyboard,
+            "Receiver" => Self::Receiver,
+            "Earbuds" | "Audio" | "Audio earphones" | "Mixer" | "Microphone" | "Speaker" => {
+                Self::Audio
+            }
+            "Gamepad" | "Arcade controller" => Self::Gamepad,
+            "Laptop" => Self::Laptop,
+            "Monitor" => Self::Monitor,
+            "Camera" => Self::Camera,
+            "Accessory" | "Mouse mat" | "Argb controller" | "Stream controller" => Self::Accessory,
+            _ => Self::Other,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Mouse => tr("Mouse"),
+            Self::Keyboard => tr("Keyboard"),
+            Self::Dock => tr("Dock"),
+            Self::Receiver => tr("Receiver"),
+            Self::Audio => tr("Audio"),
+            Self::Gamepad => tr("Gamepad"),
+            Self::Laptop => tr("Laptop"),
+            Self::Monitor => tr("Monitor"),
+            Self::Camera => tr("Camera"),
+            Self::Accessory => tr("Accessory"),
+            Self::Other => tr("Other"),
+        }
+    }
+}
+
 // A verified dock route can supply a mouse without a separate USB endpoint.
 // Keep the catalog editor separate when a model also has a dedicated editor.
 pub(super) fn device_pids(browser: &hardware::Browser) -> Vec<u16> {

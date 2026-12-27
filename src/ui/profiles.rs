@@ -1,3 +1,4 @@
+use super::desktop::DeviceCategory;
 use super::*;
 use crate::catalog::PRODUCTS;
 use std::collections::BTreeSet;
@@ -34,52 +35,6 @@ impl Group {
                 }
                 true
             }
-        }
-    }
-}
-
-// Presentation only: profile identity and connection routing remain unchanged.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProfileCategory {
-    Mouse,
-    Keyboard,
-    Dock,
-    Receiver,
-    Accessory,
-    Other,
-}
-
-impl ProfileCategory {
-    const ALL: [Self; 6] = [
-        Self::Mouse,
-        Self::Keyboard,
-        Self::Dock,
-        Self::Receiver,
-        Self::Accessory,
-        Self::Other,
-    ];
-
-    fn of(model: u16) -> Self {
-        if model == DOCK || model == crate::pairing::DOCK_PRO {
-            return Self::Dock;
-        }
-        match PRODUCTS.get(&model).map(|p| p.family) {
-            Some("Mouse") => Self::Mouse,
-            Some("Keyboard" | "Keypad") => Self::Keyboard,
-            Some("Receiver") => Self::Receiver,
-            Some("Accessory" | "Mouse mat" | "Argb controller") => Self::Accessory,
-            _ => Self::Other,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Mouse => tr("Mouse"),
-            Self::Keyboard => tr("Keyboard"),
-            Self::Dock => tr("Dock"),
-            Self::Receiver => tr("Receiver"),
-            Self::Accessory => tr("Accessory"),
-            Self::Other => tr("Other"),
         }
     }
 }
@@ -785,12 +740,8 @@ impl App {
         models
     }
 
-    fn catalog_profiles(&mut self, ui: &mut Ui, category: ProfileCategory) {
-        for model in self
-            .profile_models()
-            .into_iter()
-            .filter(|&model| ProfileCategory::of(model) == category)
-        {
+    fn catalog_profiles(&mut self, ui: &mut Ui, models: Vec<u16>) {
+        for model in models {
             let connection = self.hardware.profile_connection(model);
             let catalog = self.library.products.get(&model);
             let mut names = BTreeSet::new();
@@ -1048,29 +999,27 @@ impl App {
         let mut load = None;
         compact_card(ui, |ui| {
             heading(ui, tr("Devices"));
-            for category in ProfileCategory::ALL {
-                let dedicated = (category == ProfileCategory::Mouse
-                    && self.has_profile_target(Target::Mouse))
-                    || (category == ProfileCategory::Dock && self.has_profile_target(Target::Dock));
-                if !dedicated
-                    && !self
-                        .profile_models()
-                        .into_iter()
-                        .any(|model| ProfileCategory::of(model) == category)
-                {
-                    continue;
+            let mut groups = std::collections::BTreeMap::<DeviceCategory, Vec<u16>>::new();
+            for model in self.profile_models() {
+                groups
+                    .entry(DeviceCategory::of(model))
+                    .or_default()
+                    .push(model);
+            }
+            let dedicated = [
+                (DeviceCategory::Mouse, Target::Mouse),
+                (DeviceCategory::Dock, Target::Dock),
+            ];
+            for (category, target) in dedicated {
+                if self.has_profile_target(target) {
+                    groups.entry(category).or_default();
                 }
+            }
+            for (category, models) in groups {
                 ui.add_space(3.);
                 ui.label(RichText::new(category.label()).strong());
-                for target in [Target::Mouse, Target::Dock] {
-                    if !self.has_profile_target(target)
-                        || category
-                            != if target == Target::Mouse {
-                                ProfileCategory::Mouse
-                            } else {
-                                ProfileCategory::Dock
-                            }
-                    {
+                for (group, target) in dedicated {
+                    if group != category || !self.has_profile_target(target) {
                         continue;
                     }
                     ui.push_id(("dedicated-profile", target as u8), |ui| profile_row(ui, |ui| {
@@ -1195,7 +1144,7 @@ impl App {
                         }
                     }));
                 }
-                self.catalog_profiles(ui, category);
+                self.catalog_profiles(ui, models);
             }
         });
         if let Some((target, i, switch)) = load {

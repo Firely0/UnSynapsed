@@ -16,44 +16,17 @@ struct Row {
 
 // Use catalog families for presentation only. Never identify or collapse a
 // physical device by its section, name or model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Category {
-    Mouse,
-    Keyboard,
-    Dock,
-    Receiver,
-    Accessory,
-    Other,
-}
-
-impl Category {
-    fn of(p: &Product) -> Self {
-        if p.pid == DOCK || p.model == crate::pairing::DOCK_PRO {
-            return Self::Dock;
-        }
-        match p.family {
-            "Mouse" => Self::Mouse,
-            "Keyboard" | "Keypad" => Self::Keyboard,
-            "Receiver" => Self::Receiver,
-            "Accessory" | "Mouse mat" | "Argb controller" => Self::Accessory,
-            _ => Self::Other,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Mouse => tr("Mouse"),
-            Self::Keyboard => tr("Keyboard"),
-            Self::Dock => tr("Dock"),
-            Self::Receiver => tr("Receiver"),
-            Self::Accessory => tr("Accessory"),
-            Self::Other => tr("Other"),
-        }
-    }
-}
-
 fn supports_lighting(p: &Product) -> bool {
-    p.variant != "Shared" && (p.dedicated() || p.controls.iter().any(|c| c.device_lighting()))
+    // A few screens and streaming effects have their own editors and
+    // never advertise a conventional brightness or effect control.
+    use crate::catalog::{emote, scenes, switchblade};
+    p.variant != "Shared"
+        && (p.dedicated()
+            || p.controls.iter().any(|c| c.device_lighting())
+            || scenes::candidate(p.pid)
+            || scenes::game_candidate(p.pid)
+            || p.pid == emote::PID
+            || switchblade::supported(p.pid))
 }
 
 impl App {
@@ -92,7 +65,7 @@ impl App {
             }));
         }
         rows.retain(|row| PRODUCTS.get(&row.pid).is_some_and(supports_lighting));
-        rows.sort_by_key(|row| Category::of(&PRODUCTS[&row.pid]));
+        rows.sort_by_key(|row| desktop::DeviceCategory::of(row.pid));
         rows
     }
 
@@ -358,7 +331,7 @@ impl App {
             let mut category = None;
             for row in rows {
                 let p = &PRODUCTS[&row.pid];
-                let next = Category::of(p);
+                let next = desktop::DeviceCategory::of(p.pid);
                 if category != Some(next) {
                     ui.add_space(3.);
                     ui.label(RichText::new(next.label()).strong());
@@ -431,6 +404,23 @@ impl App {
 mod tests {
     use super::*;
     use crate::ui::units::Card;
+
+    #[test]
+    fn settings_include_dedicated_lights_and_streaming_outputs_across_the_catalog() {
+        use crate::catalog::{emote, scenes, speakers, switchblade};
+        for p in PRODUCTS.values().filter(|p| p.variant != "Shared") {
+            if p.pid == emote::PID
+                || switchblade::supported(p.pid)
+                || speakers::v2::lighting(p.pid)
+                || scenes::ambient_candidate(p.pid)
+                || scenes::game_candidate(p.pid)
+                || p.dedicated()
+                || p.controls.iter().any(|c| c.device_lighting())
+            {
+                assert!(supports_lighting(p), "{:04X} {}", p.pid, p.name);
+            }
+        }
+    }
 
     #[test]
     fn lighting_settings_checkbox_follows_verified_connection_preference() {
