@@ -479,7 +479,14 @@ impl App {
             self.info("The profile changed. Select it again to review macro uploads.");
             return;
         }
-        if self.hardware.lighting_disabled && job.writes_lighting() {
+        if job.writes_lighting()
+            && (self.hardware.lighting_disabled
+                || job
+                    .lighting_pid(Some(route(self.pid).pid))
+                    .is_some_and(|pid| self.hardware.lighting_opted_out(pid))
+                || matches!(&job,Job::Scene(_,arrivals)|Job::StartupScene(_,arrivals,_)
+                   if arrivals.values().any(|unit| self.hardware.lighting_excluded.contains(&unit.folder()))))
+        {
             if matches!(
                 job,
                 Job::ReviewOnboard(_) | Job::StoreOnboard(_) | Job::Memory(_) | Job::Apply(..)

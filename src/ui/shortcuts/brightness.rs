@@ -51,7 +51,10 @@ impl App {
             }
         }
         Targets {
-            dedicated: (self.online && self.snap.slot > 0).then_some((self.pid, self.snap.slot)),
+            dedicated: (self.online
+                && self.snap.slot > 0
+                && !self.hardware.lighting_opted_out(route(self.pid).pid))
+            .then_some((self.pid, self.snap.slot)),
             products,
         }
     }

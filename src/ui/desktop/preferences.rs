@@ -276,6 +276,21 @@ impl Preferences {
             "Unsupported desktop settings version {}. Your settings were left intact.",
             value.schema_version
         );
+        // Only canonical, persistent USB identities can revoke access.
+        // Reject unreadable keys rather than silently managing that unit.
+        ensure!(
+            value.lighting_excluded.iter().all(|key| {
+                key.len() == 37
+                    && key.bytes().enumerate().all(|(i, b)| {
+                        if i == 4 {
+                            b == b'-'
+                        } else {
+                            matches!(b, b'0'..=b'9' | b'a'..=b'f')
+                        }
+                    })
+            }),
+            "Invalid lighting setting"
+        );
         ensure!(
             value
                 .pages
@@ -2545,7 +2560,7 @@ impl App {
         let mut next = selected;
         let (rect, _) =
             ui.allocate_exact_size(vec2(ui.available_width().min(337.), 36.), Sense::hover());
-        let ready = !self.hardware.lighting_disabled
+        let ready = !self.hardware.lighting_paused(pid)
             && self.pending.is_none()
             && !self.writes.in_progress();
         selectable_segments(
@@ -2635,6 +2650,14 @@ mod tests {
     fn device_lighting_preferences_survive_restart_without_changing_global_ownership() {
         let mut prefs = Preferences::decode(Some(b"{}")).unwrap();
         assert!(prefs.lighting_excluded.is_empty());
+        for key in [
+            "00c4",
+            "zzzz-00000000000000000000000000000000",
+            "bt-00c4-01",
+        ] {
+            let data = serde_json::json!({"lighting_excluded":[key]});
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&data).unwrap())).is_err());
+        }
         let first = crate::catalog::units::Unit::new(0x28d, b"first", 1);
         let second = crate::catalog::units::Unit::new(0x28d, b"second", 1);
         prefs.lighting_excluded.insert(first.folder());

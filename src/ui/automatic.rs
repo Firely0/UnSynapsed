@@ -507,10 +507,7 @@ impl App {
     }
 
     pub(super) fn queue_edit(&mut self, area: Section, before: Profile) {
-        if area == Section::Lights
-            && (self.hardware.lighting_disabled
-                || self.hardware.lighting_opted_out(route(self.pid).pid))
-        {
+        if area == Section::Lights && self.hardware.lighting_paused(route(self.pid).pid) {
             return;
         }
         let after = if before.target == Target::Dock {

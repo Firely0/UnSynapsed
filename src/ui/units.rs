@@ -59,6 +59,11 @@ pub(super) struct WindowOptions {
     pub changelog_devices_expanded: bool,
 }
 
+pub(super) enum DeviceLightingRequest {
+    Change(Unit, bool),
+    Retry,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
@@ -75,7 +80,8 @@ pub(super) struct Navigation {
     // An editor can outlive its USB arrival while a draft is still open.
     detached: bool,
     pub lighting_request: Option<(LightingPreference, bool)>,
-    pub device_lighting_request: Option<(Unit, bool)>,
+    pub device_lighting_request: Option<DeviceLightingRequest>,
+    pub device_lighting_unsaved: bool,
     pub lighting_retry: Option<LightingPreference>,
     pub language_request: Option<Language>,
     pub game_lighting: bool,
@@ -110,6 +116,27 @@ impl App {
         if &self.hardware.lighting_excluded != disabled {
             self.worker.manage_device_lighting(disabled);
             self.hardware.lighting_excluded.clone_from(disabled);
+            if !disabled.is_empty() {
+                self.studio.relinquish(disabled);
+            }
+            if self.hardware.lighting_opted_out(route(self.pid).pid) {
+                self.writes.cancel_lighting();
+                self.snap.rules.clear();
+            }
+            if self.hardware.lighting_opted_out(crate::catalog::emote::PID) {
+                self.emote_running = false;
+            }
+            let paused: Vec<_> = self
+                .hardware
+                .connected
+                .iter()
+                .copied()
+                .filter(|&pid| self.hardware.lighting_opted_out(pid))
+                .collect();
+            for pid in paused {
+                self.hardware.lighting_rules.remove(&pid);
+                self.hardware.power_rules.remove(&pid);
+            }
             let hardware = &self.hardware;
             let dedicated = route(self.pid).pid;
             self.studio.startup.retain(|target, _| {
@@ -326,6 +353,18 @@ impl Window {
             disabled.remove(&unit.folder());
         } else {
             disabled.insert(unit.folder());
+        }
+        self.persist_device_lighting(disabled, enabled);
+    }
+
+    fn persist_device_lighting(
+        &mut self,
+        disabled: std::collections::BTreeSet<String>,
+        enabling: bool,
+    ) {
+        // A failed save may never grant access. Honor a revocation at
+        // once and keep the retry available even after unplugging.
+        if !enabling {
             for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
                 app.set_device_lighting(&disabled);
             }
@@ -333,11 +372,17 @@ impl Window {
         let saved = self
             .primary
             .run(|| self.main.save_device_lighting(disabled.clone()));
-        if saved && enabled {
-            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
-                app.set_device_lighting(&disabled);
+        for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+            if saved {
+                app.devices.device_lighting_unsaved = false;
+                if enabling {
+                    app.set_device_lighting(&disabled);
+                }
+            } else if !enabling {
+                app.devices.device_lighting_unsaved = true;
             }
-        } else if !saved {
+        }
+        if !saved {
             self.foreground(|app| app.info(LightingPreference::Management.failure()));
         }
     }
@@ -486,6 +531,7 @@ impl Window {
             app.set_device_lighting(&self.main.hardware.lighting_excluded);
             app.devices.game_lighting = game_lighting;
             app.devices.lighting_retry = self.main.devices.lighting_retry;
+            app.devices.device_lighting_unsaved = self.main.devices.device_lighting_unsaved;
             if Some(unit) != active {
                 Scope::Device(unit).run(|| app.background(ctx, allow_startup));
             }
@@ -870,9 +916,19 @@ impl eframe::App for Window {
             }
             root.ctx().request_repaint();
         }
-        if let Some((unit, enabled)) = self.foreground(|a| a.devices.device_lighting_request.take())
-        {
-            self.change_device_lighting(unit, enabled);
+        if let Some(request) = self.foreground(|a| a.devices.device_lighting_request.take()) {
+            match request {
+                DeviceLightingRequest::Change(unit, enabled) => {
+                    self.change_device_lighting(unit, enabled)
+                }
+                DeviceLightingRequest::Retry if self.main.devices.device_lighting_unsaved => {
+                    self.persist_device_lighting(
+                        self.main.hardware.lighting_excluded.clone(),
+                        false,
+                    );
+                }
+                DeviceLightingRequest::Retry => {}
+            }
             root.ctx().request_repaint();
         }
         if let Some((preference, enabled)) = lighting {
@@ -975,6 +1031,47 @@ mod tests {
         assert!(window.main.window_options().show_changelog_after_updates);
         assert!(!other.path().join("desktop.json").exists());
         assert_eq!(std::fs::read(path).unwrap(), concurrent);
+    }
+
+    #[test]
+    fn a_device_opt_out_survives_a_failed_save_and_can_be_retried_unplugged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("desktop.json");
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window.main.test_desktop(&dir);
+        let pid = 0xc4;
+        let unit = Unit::new(pid, b"primary", 1);
+        let peer = Unit::new(pid, b"second", 1);
+        window.main.hardware.arrivals.insert(pid, unit);
+        window.main.hardware.units.push(peer);
+        let mut editor = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        editor.devices.current = Some((peer, 1));
+        window.peers.insert(peer, editor);
+        window.active = Some(peer);
+
+        let lock = crate::storage::lock(&file).unwrap();
+        window.change_device_lighting(unit, false);
+        window.change_device_lighting(unit, true);
+        for app in [&window.main, &window.peers[&peer]] {
+            assert!(app.devices.device_lighting_unsaved);
+            assert_eq!(app.hardware.lighting_excluded, [unit.folder()].into());
+        }
+        drop(lock);
+        window.main.hardware.arrivals.clear();
+        window.persist_device_lighting(window.main.hardware.lighting_excluded.clone(), false);
+        for app in [&window.main, &window.peers[&peer]] {
+            assert!(!app.devices.device_lighting_unsaved);
+        }
+        let mut restarted = App::workspace(&ctx);
+        restarted.test_desktop(&dir);
+        assert_eq!(restarted.hardware.lighting_excluded, [unit.folder()].into());
+        let replacement = Unit::new(pid, b"primary", 2);
+        window.main.hardware.arrivals.insert(pid, replacement);
+        window.change_device_lighting(unit, true);
+        assert!(window.main.hardware.lighting_opted_out(pid));
+        window.change_device_lighting(replacement, true);
+        assert!(!window.main.hardware.lighting_opted_out(pid));
     }
 
     #[test]

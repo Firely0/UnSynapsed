@@ -72,7 +72,7 @@ impl App {
                     && self.online
                     && route(self.pid).paired().is_some()
                     && self.snap.complete(Section::Lights)
-                    && !self.hardware.lighting_disabled)
+                    && !self.hardware.lighting_paused(route(self.pid).pid))
             {
                 let target = if mouse { Target::Mouse } else { Target::Dock };
                 for profile in self.library.profiles.iter().filter(|v| {

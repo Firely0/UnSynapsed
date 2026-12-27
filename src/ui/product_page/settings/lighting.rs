@@ -309,7 +309,9 @@ impl App {
         }
     }
     pub(in crate::ui) fn static_color_request(&self, pid: u16) -> Option<StaticColor> {
-        if self.hardware.lighting_disabled || !self.product.opened(pid) || self.catalog_preview(pid)
+        if self.hardware.lighting_paused(pid)
+            || !self.product.opened(pid)
+            || self.catalog_preview(pid)
         {
             return None;
         }
@@ -642,7 +644,7 @@ impl App {
         }
     }
     fn dock_effect(&mut self, ui: &mut Ui, pid: u16, level: Option<u8>, auto: bool) {
-        if self.hardware.lighting_disabled || self.catalog_preview(pid) {
+        if self.hardware.lighting_paused(pid) || self.catalog_preview(pid) {
             return;
         }
         let target = Output::Product(pid);
@@ -821,7 +823,7 @@ impl App {
         let ready =
             !self.catalog_preview(pid) && self.pending.is_none() && self.confirmation.is_none();
         if linked_effects
-            && !self.hardware.lighting_disabled
+            && !self.hardware.lighting_paused(pid)
             && !self.catalog_preview(pid)
             && !presets::FIELDS
                 .iter()

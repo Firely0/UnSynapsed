@@ -121,7 +121,7 @@ impl App {
                 .context("The active application changed.")
         };
         match t.action {
-            Action::Quick { .. } | Action::Scene(_) if self.hardware.lighting_disabled => {}
+            Action::Quick { .. } | Action::Scene(_) if self.hardware.lighting_paused(PID) => {}
             Action::Game(id, p) => {
                 self.stand_game(&id, &p)
                     .context("The linked game changed. Review this action.")?;

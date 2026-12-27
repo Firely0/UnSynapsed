@@ -217,6 +217,35 @@ impl State {
                 scope.with(run.scope(token))
             })
     }
+    /// A handoff gives up the old receipt without sending Stop or restoring
+    /// colors. A synchronized scene may still own its other outputs.
+    pub(super) fn relinquish(&mut self, excluded: &BTreeSet<String>) {
+        let allowed = |&(_, u): &(u16, Unit)| !excluded.contains(&u.folder());
+        let prune = |run: &mut Run| {
+            run.routes.retain(|_, route| allowed(route));
+            run.targets.retain(|out, _| run.routes.contains_key(out));
+            !run.targets.is_empty()
+        };
+        self.current.retain(|_, run| prune(run));
+        self.paused.retain(|_, run| prune(run));
+        match &mut self.pending {
+            Some(Pending::Start(_, run)) => {
+                prune(run);
+            }
+            Some(Pending::Stop(_, _, resume)) => {
+                if resume.as_mut().is_some_and(|run| !prune(run)) {
+                    *resume = None;
+                }
+            }
+            None => {}
+        }
+        // A delayed panel probe or a stale picker cannot authorize playback.
+        self.panels
+            .retain(|_, (u, _)| !excluded.contains(&u.folder()));
+        self.wanted.take_if(|r| !allowed(r));
+        self.picker = None;
+    }
+
     fn running(&self, t: Output) -> Option<(u64, &Run)> {
         self.current
             .iter()
@@ -545,9 +574,7 @@ impl App {
         v
     }
     pub(super) fn lighting_profile(&self, target: Output, name: &str) -> Option<Program> {
-        if self.hardware.lighting_disabled
-            || target.dedicated().is_some() && self.hardware.lighting_opted_out(route(self.pid).pid)
-        {
+        if self.output_paused(target) {
             return None;
         }
         let program = if let Output::Product(model) = target {
@@ -823,6 +850,19 @@ impl App {
             );
         }
     }
+    pub(super) fn output_paused(&self, target: Output) -> bool {
+        self.hardware.lighting_disabled
+            || match target {
+                Output::Mouse | Output::Dock => {
+                    self.hardware.lighting_opted_out(route(self.pid).pid)
+                }
+                Output::Product(model) => self
+                    .hardware
+                    .profile_connection(model)
+                    .is_some_and(|pid| self.hardware.lighting_opted_out(pid)),
+            }
+    }
+
     pub(super) fn can_play_target(&self, t: Output) -> bool {
         if self.hardware.lighting_disabled {
             return false;
@@ -903,7 +943,7 @@ impl App {
         self.start_scene("Quick Effects".into(), [(target, program)].into(), false)
     }
     pub(super) fn play_profile_scene(&mut self, target: Output, name: String) {
-        if self.hardware.lighting_disabled {
+        if self.output_paused(target) {
             return;
         }
         if self.can_play_target(target)
@@ -918,6 +958,9 @@ impl App {
         }
     }
     pub(super) fn toggle_shortcut_scene(&mut self, target: Output, name: String) {
+        if self.output_paused(target) {
+            return;
+        }
         let Some(program) = self.room_scenes().remove(&name) else {
             return;
         };
@@ -1660,6 +1703,46 @@ mod tests {
             start: Instant::now(),
         }
     }
+    #[test]
+    fn handing_off_a_receiver_prunes_live_pending_and_suspended_targets_only_on_that_route() {
+        let mut state = State::default();
+        let dock = Unit::new(DOCK, b"dock", 7);
+        let keyboard = Unit::new(0x28d, b"other", 1);
+        let keys = Output::Product(keyboard.pid);
+        let scene = |game| {
+            let mut r = run("Desk", &[Output::Mouse, Output::Dock, keys], game);
+            r.routes = [
+                (Output::Mouse, (DOCK, dock)),
+                (Output::Dock, (DOCK, dock)),
+                (keys, (keyboard.pid, keyboard)),
+            ]
+            .into();
+            r
+        };
+        state.started(1, scene(false));
+        state.started(2, scene(true));
+        assert_eq!(state.paused.len(), 3);
+        state.pending = Some(Pending::Start(3, scene(false)));
+        state.relinquish(&[dock.folder()].into());
+        let Some(Pending::Start(3, pending)) = &state.pending else {
+            panic!()
+        };
+        for r in [pending, &state.current[&2], &state.paused[&keys]] {
+            assert_eq!(r.targets.keys().copied().collect::<Vec<_>>(), [keys]);
+            assert_eq!(r.routes[&keys], (keyboard.pid, keyboard));
+            assert_eq!(r.routes.len(), 1);
+        }
+        assert_eq!(state.paused.len(), 1);
+        state.pending = Some(Pending::Stop(
+            2,
+            Some(keys),
+            Some(Box::new(scene(false).single(keys))),
+        ));
+        state.relinquish(&[keyboard.folder()].into());
+        assert!(matches!(state.pending, Some(Pending::Stop(_, _, None))));
+        assert!(state.current.is_empty() && state.paused.is_empty());
+    }
+
     #[test]
     fn stale_panel_reply_does_not_disable_lighting_for_a_replacement() {
         let mut app = App::workspace(&Context::default());

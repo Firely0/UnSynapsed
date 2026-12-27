@@ -261,6 +261,9 @@ impl App {
             return;
         }
         let next = self.studio.startup.iter().find_map(|(&target, &expected)| {
+            if self.output_paused(target) {
+                return Some((target, false));
+            }
             if let Some((pid, unit)) = expected
                 && (self.hardware.arrival(pid) != Some(unit)
                     || self

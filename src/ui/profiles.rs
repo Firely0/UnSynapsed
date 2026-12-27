@@ -645,7 +645,7 @@ impl App {
             && !preview
             && self.complete(Section::Lights)
             && route(self.pid).paired().is_some()
-            && !self.hardware.lighting_disabled
+            && !self.hardware.lighting_paused(route(self.pid).pid)
             && !self.library.profiles[index].lights.is_empty()
         {
             // Defer replacing the editor and local selection until the dock

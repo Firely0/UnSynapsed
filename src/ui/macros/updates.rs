@@ -270,7 +270,7 @@ impl App {
                             caption(ui, reason);
                             return;
                         }
-                        if c.model == WIRED && self.hardware.lighting_disabled {
+                        if c.model == WIRED && self.hardware.lighting_paused(route(self.pid).pid) {
                             caption(ui, tr("This update includes lighting. Enable Manage device lighting in Settings to save it to the mouse."));
                             return;
                         }

@@ -90,7 +90,9 @@ impl App {
     }
 
     pub(super) fn perform_macro_control(&mut self, r: playback::controls::Request, focused: bool) {
-        if self.hardware.lighting_disabled && r.action.lighting() {
+        if self.hardware.lighting_disabled && r.action.lighting()
+            || matches!(&r.action, Action::Lighting{target,..} if self.output_paused(*target))
+        {
             r.complete(Ok(()));
             return;
         }
@@ -160,8 +162,8 @@ impl App {
             } => {
                 // Check the scene before issuing the first request as well as
                 // when the player comes back with the confirmed profile.
-                if !self.hardware.lighting_disabled
-                    && let Some(s) = scene
+                if let Some(s) = scene
+                    && !self.output_paused(s.target)
                 {
                     self.checked_macro_scene(s.target, &s.name, s.revision)?;
                 }
@@ -342,7 +344,7 @@ mod tests {
             name: "Work".into(),
             scene: Some(link.clone()),
         };
-        for action in [profile, link.action()] {
+        for action in [profile.clone(), link.action()] {
             assert_eq!(
                 app.issue_macro_control(&action, true)
                     .unwrap_err()
@@ -351,6 +353,18 @@ mod tests {
             );
             assert!(app.pending.is_none());
         }
+        // Giving up the replacement dock skips its scene, but still
+        // validates the slot. A stale assignment cannot bypass either check.
+        let new = app.hardware.arrival(DOCK).unwrap();
+        app.set_device_lighting(&[new.folder()].into());
+        assert!(app.output_paused(Output::Dock) && app.output_paused(Output::Mouse));
+        assert_eq!(
+            app.issue_macro_control(&profile, true)
+                .unwrap_err()
+                .to_string(),
+            "The selected onboard profile changed or the device is offline."
+        );
+        assert!(app.pending.is_none());
         Ok(())
     }
 

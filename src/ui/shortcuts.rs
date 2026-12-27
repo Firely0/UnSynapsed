@@ -829,7 +829,7 @@ impl App {
                     .filter(|s| s.model == model && slot.matches(&s.slot));
                 let mut found = matched.next().filter(|_| matched.next().is_none());
                 if let Some((target, title)) = scene
-                    && !self.hardware.lighting_disabled
+                    && !self.output_paused(target)
                     && let Some(selected) = &mut found
                 {
                     selected.origin = switching::Origin::Shortcut(target, title);

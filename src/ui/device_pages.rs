@@ -322,7 +322,7 @@ impl App {
         });
     }
     pub(super) fn lights(&mut self, ui: &mut Ui) {
-        if self.hardware.lighting_disabled {
+        if self.hardware.lighting_paused(route(self.pid).pid) {
             self.lighting_paused(ui);
             return;
         }
@@ -846,7 +846,7 @@ impl App {
                     ui.checkbox(&mut self.p.eco, tr("Cap polling at the low battery threshold"));
                     hz_menu(ui, "cap", &mut self.p.eco_hz, self.hardware.mouse_rates(self.pid));
                 }
-                if !self.hardware.lighting_disabled && self.page == Screen::Lighting {
+                if !self.hardware.lighting_paused(route(self.pid).pid) && self.page == Screen::Lighting {
                     ui.horizontal(|ui| {
                         for &(k, name) in route(self.pid).model.zones {
                             ui.selectable_value(&mut self.zone, k, tr(name));
@@ -890,7 +890,7 @@ impl App {
                     {
                         self.open_onboard();
                     }
-                    if !self.hardware.lighting_disabled
+                    if !self.hardware.lighting_paused(route(self.pid).pid)
                         && self.page == Screen::Lighting
                         && !self.mouse_preview()
                         && self.needs_apply(Section::Lights)
@@ -903,7 +903,7 @@ impl App {
                             vec![],
                         ));
                     }
-                    if self.hardware.lighting_disabled {
+                    if self.hardware.lighting_paused(route(self.pid).pid) {
                         caption(ui, tr("Full profile writes include lighting. Enable Manage device lighting in Settings to use them."));
                     } else if matches!(self.page, Screen::DockLighting | Screen::Pairing) {
                         if primary(

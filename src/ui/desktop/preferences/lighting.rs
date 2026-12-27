@@ -4,7 +4,7 @@
 use super::*;
 use crate::catalog::{Product, units::Unit};
 use crate::studio::Output;
-use crate::ui::units::Destination;
+use crate::ui::units::{Destination, DeviceLightingRequest, LightingPreference};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
@@ -292,7 +292,8 @@ impl App {
                 )
                 .changed()
             {
-                self.devices.device_lighting_request = Some((unit, enabled));
+                self.devices.device_lighting_request =
+                    Some(DeviceLightingRequest::Change(unit, enabled));
             }
         }
         if ui
@@ -337,6 +338,14 @@ impl App {
                 ui,
                 tr("Devices sharing a receiver use the same lighting preference."),
             );
+            if self.devices.device_lighting_unsaved {
+                ui.horizontal_wrapped(|ui| {
+                    caption(ui, tr(LightingPreference::Management.failure()));
+                    if ui.button(tr("Retry save")).clicked() {
+                        self.devices.device_lighting_request = Some(DeviceLightingRequest::Retry);
+                    }
+                });
+            }
             if self.scan.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -358,7 +367,15 @@ impl App {
                 let connection = self.lighting_row_connection(row);
                 let playing = self.lighting_row_playing(row);
                 ui.push_id(
-                    ("lighting-device", row.workspace, row.pid, connection),
+                    (
+                        "lighting-device",
+                        row.workspace,
+                        row.pid,
+                        connection,
+                        self.lighting_row_policy_unit(row),
+                        self.lighting_row_paused(row),
+                        self.studio.playback_scope(),
+                    ),
                     |ui| {
                         Frame::new()
                             .fill(BG)

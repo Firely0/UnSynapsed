@@ -1665,9 +1665,7 @@ impl App {
             self.stream_mixer(ui, p.pid);
             return;
         }
-        if section == "Lighting"
-            && (self.hardware.lighting_disabled || self.hardware.lighting_opted_out(p.pid))
-        {
+        if section == "Lighting" && self.hardware.lighting_paused(p.pid) {
             self.lighting_paused(ui);
             return;
         }

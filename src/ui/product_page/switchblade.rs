@@ -348,7 +348,7 @@ impl App {
     }
 
     pub(super) fn switchblade_display(&mut self, ui: &mut Ui, p: &Product) {
-        if self.hardware.lighting_disabled {
+        if self.hardware.lighting_paused(p.pid) {
             self.lighting_paused(ui);
             return;
         }
