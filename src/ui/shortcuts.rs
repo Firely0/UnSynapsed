@@ -1219,7 +1219,7 @@ impl App {
                                 && !unsynapsed_engine::TEST_SUPPORT
                                 && !crate::foreground::macos::trusted()
                             {
-                                self.info("To send local shortcuts, request Accessibility in Settings → General.");
+                                self.info("To send local shortcuts, request Accessibility in Settings → Devices.");
                                 ctx.request_repaint();
                             }
                             continue;

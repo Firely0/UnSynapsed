@@ -33,7 +33,8 @@ pub(super) fn revoked() -> bool {
     })
 }
 
-pub const MANAGEMENT_DISABLED: &str = "This operation includes lighting. Enable Manage device lighting in Settings → UnSynapsed first.";
+pub const MANAGEMENT_DISABLED: &str =
+    "This operation includes lighting. Enable Manage device lighting in Settings → Lighting first.";
 
 pub(crate) fn require_management() -> anyhow::Result<()> {
     anyhow::ensure!(!revoked(), MANAGEMENT_DISABLED);

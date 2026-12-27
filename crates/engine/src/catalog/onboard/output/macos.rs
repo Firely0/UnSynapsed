@@ -94,7 +94,7 @@ impl Output {
     pub fn open(_pointer: bool, _absolute: bool) -> Result<Self> {
         ensure!(
             CGPreflightPostEventAccess(),
-            "To send local shortcuts, request Accessibility in Settings → General."
+            "To send local shortcuts, request Accessibility in Settings → Devices."
         );
         Ok(Self {
             modifiers: 0,

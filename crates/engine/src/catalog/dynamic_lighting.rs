@@ -220,7 +220,7 @@ pub fn blocked(owners: &Owners, pid: u16) -> Option<&'static str> {
     match owners.get(&pid) {
         None | Some(Owner::App) => None,
         Some(Owner::Windows) => Some(
-            "Windows Dynamic Lighting is selected. Switch to UnSynapsed in Settings → UnSynapsed → Device lighting.",
+            "Windows Dynamic Lighting is selected. Switch to UnSynapsed in Settings → Lighting → Windows Dynamic Lighting.",
         ),
         Some(Owner::Unverified) => {
             Some("Could not verify the lighting controller. Refresh the device.")

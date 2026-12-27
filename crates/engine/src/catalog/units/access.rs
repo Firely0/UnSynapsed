@@ -121,7 +121,7 @@ pub(super) fn explain(d: &DeviceInfo, e: HidError) -> anyhow::Error {
             ""
         };
         return anyhow::Error::new(e).context(format!(
-            "Linux denied access to USB 1532:{pid:04X} interface {index}. Open Settings > General > Linux device permissions for setup instructions.{alternative}"
+            "Linux denied access to USB 1532:{pid:04X} interface {index}. Open Settings > Devices > Linux device permissions for setup instructions.{alternative}"
         ));
     }
     e.into()

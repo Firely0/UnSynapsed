@@ -2250,7 +2250,7 @@ impl Session {
         );
         anyhow::ensure!(
             allowed(),
-            "Manage device lighting is off in Settings → UnSynapsed."
+            "Manage device lighting is off in Settings → Lighting."
         );
         #[cfg(windows)]
         self.require_app_lighting(DOCK)?;

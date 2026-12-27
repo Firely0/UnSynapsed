@@ -10,7 +10,7 @@
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Reopen a device or module from the dashboard, use the gear for Settings, or choose **Settings → Device controls → Restore closed tabs**.
+Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Reopen a device or module from the dashboard, use the gear for Settings, or choose **Settings > Devices > Device controls > Restore closed tabs**.
 
 Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 
@@ -445,7 +445,7 @@ If you remove the profile open in the dedicated mouse or dock editor, that edito
 
 1. Save a timeline in **Gamer Room > Studio**. If you switch away from an unnamed timeline, you can name it in the save prompt.
 2. Choose the device and profile you want to use. Open its **Lighting** page and select **Advanced Effects** where available. Pick a compatible timeline and choose **Play** to try it. Playback runs in UnSynapsed and leaves the device’s stored effect intact.
-3. Check **Play on … when UnSynapsed opens** for each device you want to start automatically. You can also change this setting in **Startup lighting** with the saved timeline selected. For playback after signing in, enable **Settings > UnSynapsed > Start UnSynapsed when I sign in**.
+3. Check **Play on … when UnSynapsed opens** for each device you want to start automatically. You can also change this setting in **Startup lighting** with the saved timeline selected. For playback after signing in, enable **Settings > General > Start UnSynapsed when I sign in**.
 
 UnSynapsed checks the device, connection, profile and active slot before starting. It skips playback if the device is busy with a game, a lighting rule or another effect. **Stop** ends playback for this session. Clear the checkbox to cancel future starts. You can clear it in **Startup lighting** even with the device unplugged.
 
@@ -636,7 +636,7 @@ On a wired DeathAdder Elite, look for **Wheel effect** and **Logo effect**. Thes
 
 The Lighting settings tab includes a read-only preview of connected lighting models. Individual management controls are not wired yet; the global preference still applies.
 
-Use one RGB controller at a time. If you prefer OpenRGB, turn off **Settings → Lighting → Device lighting → Manage device lighting**.
+Use one RGB controller per device. To leave a device to OpenRGB, [turn off lighting management](#desktop-preferences) for its connection.
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
@@ -766,7 +766,7 @@ If you edited the profile offline, reconnect the device, read its controls and c
 
 ### Game lighting
 
-1. In **Settings → Lighting → Device lighting**, leave **Manage device lighting** on and enable **Allow Chroma game lighting**. The option starts off. Close other Chroma servers first.
+1. Open **Settings > Lighting**. Leave **Manage device lighting** on for the app and the desired devices. Under **Chroma**, enable **Allow Chroma game lighting**. The option starts off. Close other Chroma servers first.
 2. Launch a game or app that uses the [Chroma REST API](https://assets.razerzone.com/dev_portal/REST/html/index.html). Keep UnSynapsed running, including in the tray. Settings shows connected apps and whether they are sending colors.
 3. Exit the game or turn off **Allow Chroma game lighting** to resume your previous lighting where the device permits it. A stalled game session expires after 15 seconds without a valid request. If another controller has changed a zone, UnSynapsed leaves that change alone.
 
@@ -778,7 +778,7 @@ Games that require Razer’s native SDK libraries or its secure WebSocket servic
 
 ### Windows Dynamic Lighting
 
-1. In UnSynapsed, enable **Settings → Lighting → Device lighting → Manage device lighting**. Connect the device directly over USB or its own compatible receiver and choose **Refresh**. Match the device name, connection and USB product ID.
+1. Connect the device directly over USB or its own compatible receiver. In **Settings > Lighting**, keep **Manage device lighting** enabled globally and for the device. Under **Windows Dynamic Lighting**, choose **Refresh** and match the device name, connection and USB product ID.
 2. On the device’s **Lighting** page or under **Device lighting**, choose **Dynamic Lighting**. UnSynapsed stops that device’s live effects and dimming rules and checks that the device released control. Other devices can stay with UnSynapsed.
 3. Select **Windows Dynamic Lighting settings**. In Windows 11, enable **Use Dynamic Lighting on my devices** and choose your effects. [Microsoft’s guide](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/lighting-dynamic-lamparray) explains how foreground apps and background controllers share control.
 
@@ -790,19 +790,25 @@ The switch appears only on supported Windows builds when the connection exposes 
 
 ### Wallpaper Engine
 
-[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings → Lighting → Device lighting → Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
+[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings > Lighting > Device lighting > Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
 
 On supported devices, [Ambient in Gamer Room](#ambient-in-gamer-room) can follow visible areas of the selected Windows display. This includes any windows covering the wallpaper. Ambient does not receive Wallpaper Engine’s LED effects or synchronize Corsair devices.
 
 ### Desktop preferences
 
-To use another RGB app, turn off **Settings → Lighting → Device lighting → Manage device lighting**. This stops effects, lighting rules and lighting shortcuts across devices without switching off LEDs or restoring earlier colors. If you want the previous effect back, stop the live scene first. The choice survives restarts. Wi-Fi lights and Philips Hue remain independent.
+In **Settings > Lighting**, choose which connections UnSynapsed can control.
+
+- To give one device to another RGB app, clear **Manage device lighting** on its row under **Devices**. Devices sharing a receiver share this choice. Two units with the same name on separate USB connections have separate choices.
+- To pause all managed USB lighting, clear **Manage device lighting** under **Device lighting**. This also turns off **Allow Chroma game lighting**. Your individual choices are kept. Wi-Fi lights and Philips Hue remain independent.
+- To end just one live Studio output, choose **Stop** on its row. Other outputs keep playing.
+
+Pausing lighting stops UnSynapsed from sending effects, automatic brightness changes and lighting shortcuts to the affected connection. It leaves the current colors in place. To restore the previous effect, stop the live scene before pausing. The preference is saved locally for the connection. Check it again if you move the device to another USB port or receiver. If saving fails, the pause still applies until exit. Choose **Retry save** to keep it across restarts.
 
 You can still edit other settings individually. Onboard saves that include lighting require turning management back on. Switching onboard slots can still recall colors stored by the firmware. UnSynapsed keeps its device connection for other controls. If the RGB app needs exclusive access, exit UnSynapsed.
 
-Use **Settings → UnSynapsed** for sign-in launch, tray startup and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
+Use **Settings > General** for sign-in launch, tray startup, language and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
 
-**General** contains language, updates, connection diagnostics, firmware and About. **Lighting** contains global lighting management, game lighting and a connected-device overview. Open an individual device to adjust its existing lighting controls. Stop a running Studio scene on a verified local connection without stopping other outputs. Numbered devices open their own workspace, and compatible Windows Dynamic Lighting controllers retain their existing verified handoff. The app-wide lighting opt-out still applies to all devices; independent third-party RGB opt-out is not implemented. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API.
+**Devices** includes connection diagnostics, device permissions and manual firmware checks. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
 
 **App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right navigate history. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
 
@@ -834,7 +840,7 @@ Smart polling checks the foreground process or app name when enabled. It does no
 
 For the mouse diagram, UnSynapsed remembers previously read slot names in `<model-key>.labels.json` beside the library. Synapse can change slot IDs when rewriting events. If an old assignment still references a missing ID, the editor displays the historical label only when exactly one current onboard macro has that name. The drawer warns about stale references. Select the current onboard copy and verify playback before relying on the assignment. Historical labels never authorize a hardware write.
 
-New installations store profiles and drafts in `UnSynapsed/library.json` under the platform’s local configuration directory. Existing libraries in that folder keep their original filenames. Find the folder under **Settings → UnSynapsed → Local storage** and back it up before moving the installation. On Wayland, keep the private `.ambient-portal` file out of shared backups and transfers. It can contain a permission for the next screen share. Profile and lighting exports already exclude it.
+New installations store profiles and drafts in `UnSynapsed/library.json` under the platform’s local configuration directory. Existing libraries in that folder keep their original filenames. Find the folder under **Settings > Profiles > Local storage** and back it up before moving the installation. On Wayland, keep the private `.ambient-portal` file out of shared backups and transfers. It can contain a permission for the next screen share. Profile and lighting exports already exclude it.
 
 ### Separate device libraries
 
@@ -885,7 +891,7 @@ Use a normal `cargo build` or `cargo run` to launch the app. Building every targ
 
 ### macOS device access
 
-Start UnSynapsed as your normal user, without `sudo`. Open **Settings → General → macOS permissions** in UnSynapsed. Request only the access needed for the feature you use.
+Start UnSynapsed as your normal user, without `sudo`. Open **Settings > Devices > macOS permissions** in UnSynapsed. Request only the access needed for the feature you use.
 
 - **Request Input Monitoring…** asks macOS to allow reading input. [Input Monitoring](https://support.apple.com/guide/mac-help/control-access-to-input-monitoring-on-mac-mchl4cedafb6/mac) can expose keystrokes in other apps.
 - **Request Accessibility…** asks macOS to allow sending local shortcuts. [Accessibility](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) can let an app control other apps. Lighting does not require this permission.
@@ -898,13 +904,13 @@ For a busy device, close other device controllers and reconnect it. Check the US
 
 ### macOS temperatures
 
-On Apple Silicon, turn on **Settings → UnSynapsed → Notifications → Show CPU and GPU temperatures in the menu bar** to keep reading temperatures while the window is hidden. This setting is off by default. The menu bar refreshes every two seconds, with orange numbers from 80 °C and red from 95 °C. Hover for tenths of a degree. When neither sensor is available the regular icon returns.
+On Apple Silicon, turn on **Settings > General > Notifications > Show CPU and GPU temperatures in the menu bar** to keep reading temperatures while the window is hidden. This setting is off by default. The menu bar refreshes every two seconds, with orange numbers from 80 °C and red from 95 °C. Hover for tenths of a degree. When neither sensor is available the regular icon returns.
 
 UnSynapsed reads the system management controller without elevated access. It displays the CPU die average where available, otherwise the reported die maximum or an estimate from active core sensors. The GPU value averages active GPU sensors. A reviewed Smart Fan Curve uses the CPU die maximum or the hottest active GPU sensor for the selected source. An estimate cannot drive a curve. If a required reading fails, the session stops and attempts to restore the previous fan setting.
 
 ### Linux device permissions
 
-If the app reports `Permission denied`, open **Settings → General → Linux device permissions**. When a USB control interface is known, the app offers a rule for that model.
+If the app reports `Permission denied`, open **Settings > Devices > Linux device permissions**. When a USB control interface is known, the app offers a rule for that model.
 
 1. Find the affected USB device or receiver, choose **Review command**, then **Copy setup command**. Copying alone doesn’t install the rule.
 2. Open a terminal on the host desktop. On Bazzite, use Desktop Mode outside Distrobox or other containers. Paste the command, press Enter and enter your password if asked. It writes a rule under `/etc/udev/rules.d/` and reloads udev. Repeat for each affected device.
@@ -925,7 +931,7 @@ Unplug and reconnect the USB device, then start UnSynapsed as your normal user. 
 
 If **Check receiver** works but scanning fails with a permission error, expand **Pairing permissions** under that receiver and repeat the steps with its separate command. Discovery uses interface 1, which can also carry keystrokes and mouse input. Only allow this on a trusted computer. After pairing you can remove just the extra `70-unsynapsed-XXXX-pairing.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect. Ordinary settings use the original rule. The [optional pairing rules](../devices/71-unsynapsed-pairing.rules) show both interfaces for each supported receiver.
 
-On the **DeathAdder Elite** (005C) and **Mamba TE** (0046), the DPI buttons use USB interface 1. Normal mouse settings use interface 0. If Linux denies access to the buttons, expand **DPI button access** under the mouse in **Settings → General → Linux device permissions**. The extra command appears only for a matching button report on the standard Linux HID driver. It lets apps in your desktop session read keyboard input from this mouse model too. Use it only on a trusted computer. Reconnect the mouse and choose **Retry playback**. To revoke that permission, remove just the matching `70-unsynapsed-005c-dpi.rules` or `70-unsynapsed-0046-dpi.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect the mouse.
+On the **DeathAdder Elite** (005C) and **Mamba TE** (0046), the DPI buttons use USB interface 1. Normal mouse settings use interface 0. If Linux denies access to the buttons, expand **DPI button access** under the mouse in **Settings > Devices > Linux device permissions**. The extra command appears only for a matching button report on the standard Linux HID driver. It lets apps in your desktop session read keyboard input from this mouse model too. Use it only on a trusted computer. Reconnect the mouse and choose **Retry playback**. To revoke that permission, remove just the matching `70-unsynapsed-005c-dpi.rules` or `70-unsynapsed-0046-dpi.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect the mouse.
 
 If Local playback reports **OpenRazer**, its [mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c#L6475-L6514) converts the DPI buttons to F13 and F14 before the reports reach UnSynapsed. Extra permissions won’t restore the original signals. UnSynapsed leaves the driver and normal keyboard input alone.
 
@@ -968,7 +974,7 @@ Opening another copy with the same local data directory brings back the existing
 
 On Windows, **X** and **Alt+F4** hide the window when the tray icon is available. Click the icon or right-click and choose **Show Window** to return. Right-click and choose **Exit** to stop UnSynapsed. Closing the window during a recording stops capture and keeps the draft open. Exiting prompts you to save unsaved macro changes.
 
-If other windows stutter when UnSynapsed has focus on a G-SYNC display, try **Settings → UnSynapsed → Display → Use Windows desktop composition**. Choose **Exit** from the tray, then reopen UnSynapsed. This changes how the app draws its window and leaves your monitor and driver settings alone.
+If other windows stutter when UnSynapsed has focus on a G-SYNC display, try **Settings > General > Display > Use Windows desktop composition**. Choose **Exit** from the tray, then reopen UnSynapsed. This changes how the app draws its window and leaves your monitor and driver settings alone.
 
 The **Display** card shows the active renderer. **DirectX 12** means the new setting took effect. **OpenGL** is the default and the fallback if DirectX setup fails. If the window won't open, run `.\UnSynapsed.exe --opengl` in PowerShell from the app folder. This uses OpenGL for one session. Clear the checkbox to keep using it.
 
@@ -995,11 +1001,13 @@ These are project signatures. Windows Authenticode and Apple Developer ID signin
 
 ### Device firmware
 
-Open **Settings → General → Device firmware**, choose the connected device and click **Check firmware**. For a second unit of the same model, open its numbered card first. The check reads the installed version where supported and compares it with Razer’s published Synapse listing. A receiver can have its own version. Check a shared dock separately.
+Open **Settings > Devices > Device firmware** and choose a connected device. For another unit of the same model, open its numbered dashboard card first. **Read installed firmware** reads the connected hardware offline where supported. **Check firmware** also looks up Razer’s published version for that model. A receiver can have its own version. Check a shared dock separately.
 
 Some audio receivers report just one component at a time. The check leaves the current connection mode alone. A receiver version only describes the USB receiver. Supported cameras on Windows and Linux can report firmware without starting a video stream. Stream Controller and Stream Controller X show their three-part installed versions without comparing them to four-part Synapse versions.
 
-The lookup requests the selected model’s public Synapse manifest from `apps.razer.com`. Serial numbers, installed versions and profile data stay local. Opening Settings alone makes no firmware request. Reconnecting the device clears its previous result.
+The online check requests the selected model’s public Synapse manifest from `apps.razer.com`. Serial numbers, installed versions and profile data stay local. Opening Settings starts no online lookup. If you hit a request limit, wait for the countdown before trying again.
+
+The app saves the last device reading per connection and the last listing per model. After a restart or reconnect, treat saved versions as history. Check again to compare the connected device against a fresh listing. A failed or expired check cannot confirm an update.
 
 Some versions require another device such as a HyperFlux V2 pad. If that connection is missing or the updater guide cannot be matched to the model, the listing stays visible without an update recommendation. The app links to reviewed Razer Support articles for the selected model. Opening a guide or support page requires a separate click.
 
@@ -1007,11 +1015,11 @@ If Razer lists an updater guide, confirm the exact model and connection on that 
 
 ### Manual updates
 
-**Settings > General > Updates > Changelog** shows the English notes bundled with the app. The first launch records the version. After upgrading from a recorded older version, **Show changelog after updates** can open the notes once. Viewing installed notes and matching connected devices work offline. If the bundle is missing or invalid, the app skips it.
+**Settings > About > Updates > Changelog** shows the English notes bundled with the app. The first launch records the version. After upgrading from a recorded older version, **Show changelog after updates** can open the notes once. Expand **Relevant to your devices** to see changes grouped by feature for your connected hardware. **Full changelog** always includes every entry and highlights matches even when the summary is closed. Both views work offline. If the bundle is missing or invalid, the app skips it.
 
 An explicit update check can also show an unsigned preview of the GitHub release text. The app never follows links in this text. Use **View release on GitHub** to open the project’s page for that version.
 
-**Settings → General → Updates → View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
+**Settings > About > Updates > View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
 
 **Check for updates** contacts GitHub only when you click it. The request does not send your installed version, hardware details, profiles or macros. UnSynapsed compares versions locally and verifies the signed manifest before offering an update. **Not now** dismisses the prompt without downloading an executable.
 
@@ -1019,7 +1027,7 @@ Save device edits first. **Yes, install and restart** downloads the matching por
 
 The portable app needs its original filename and a writable folder. The updater replaces only the executable. Use a full archive when companion files change.
 
-**Upgrading on Linux?** The in-app updater leaves installed rules unchanged. If a device or pairing scan reports a permission error, open **Settings → General → Linux device permissions**. You can review a command for that device or receiver. The Linux archive also includes the [device and pairing rules](#linux-device-permissions) and the [USB audio rules](#usb-audio-permissions).
+**Upgrading on Linux?** The in-app updater leaves installed rules unchanged. If a device or pairing scan reports a permission error, open **Settings > Devices > Linux device permissions**. You can review a command for that device or receiver. The Linux archive also includes the [device and pairing rules](#linux-device-permissions) and the [USB audio rules](#usb-audio-permissions).
 
 Maintainers can find build and signing instructions in [Preparing a release](releasing.md).
 
@@ -1027,7 +1035,7 @@ Maintainers can find build and signing instructions in [Preparing a release](rel
 
 #### Copy a device report
 
-Choose **Copy device report** beside a failed setting. If the device won't open, try **Devices & Modules > Connected hardware** or **Settings > General > Connection status**. You can also find the report in device help or **Overview** on supported pages.
+Choose **Copy device report** beside a failed setting. If the device won't open, try **Devices & Modules > Connected hardware** or **Settings > Devices > Connection status**. You can also find the report in device help or **Overview** on supported pages.
 
 Review the English report, then choose **Copy report** to put exactly that text on the clipboard. Save details shown above the report stay local. Opening or copying the report uses the current session’s information. It sends no hardware commands, runs no diagnostics and uploads nothing. To update a reading, close the preview, select **Read controls** or **Rescan USB**, then reopen the report.
 

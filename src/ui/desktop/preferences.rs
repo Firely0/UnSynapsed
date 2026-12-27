@@ -2493,7 +2493,7 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "This operation includes lighting. Enable Manage device lighting in Settings → UnSynapsed first.",
+                    "This operation includes lighting. Enable Manage device lighting in Settings → Lighting first.",
                 ),
             );
         } else {
@@ -2508,26 +2508,33 @@ impl App {
             let Some(product) = crate::catalog::PRODUCTS.get(&pid) else {
                 continue;
             };
-            ui.push_id(pid, |ui| {
-                ui.add_space(9.);
-                let connection = if product.variant == "Receiver" || product.mouse_receiver() {
-                    tr("Receiver")
-                } else {
-                    "USB"
-                };
-                ui.horizontal(|ui| {
-                    let (bounds, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
-                    if !self.photos.draw(ui, product.model, bounds) {
-                        self.artwork
-                            .device_symbol(ui, product.family, bounds.center(), 26.);
-                    }
-                    ui.add(
-                        Label::new(format!("{} · {connection} · 1532:{pid:04X}", product.name))
-                            .wrap(),
-                    );
-                });
-                self.lighting_owner_control(ui, pid, mode);
-            });
+            ui.push_id(
+                (
+                    pid,
+                    self.hardware.arrival(pid),
+                    mode == crate::catalog::dynamic_lighting::Owner::Windows,
+                ),
+                |ui| {
+                    ui.add_space(9.);
+                    let connection = if product.variant == "Receiver" || product.mouse_receiver() {
+                        tr("Receiver")
+                    } else {
+                        "USB"
+                    };
+                    ui.horizontal(|ui| {
+                        let (bounds, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+                        if !self.photos.draw(ui, product.model, bounds) {
+                            self.artwork
+                                .device_symbol(ui, product.family, bounds.center(), 26.);
+                        }
+                        ui.add(
+                            Label::new(format!("{} · {connection} · 1532:{pid:04X}", product.name))
+                                .wrap(),
+                        );
+                    });
+                    self.lighting_owner_control(ui, pid, mode);
+                },
+            );
         }
         self.lighting_owner_links(ui);
     }

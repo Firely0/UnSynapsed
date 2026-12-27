@@ -491,9 +491,9 @@ impl App {
                 job,
                 Job::ReviewOnboard(_) | Job::StoreOnboard(_) | Job::Memory(_) | Job::Apply(..)
             ) {
-                self.info("This profile includes lighting. Enable Manage device lighting in Settings → UnSynapsed to write it, or change individual settings instead.");
+                self.info("This profile includes lighting. Enable Manage device lighting in Settings → Lighting to write it, or change individual settings instead.");
             } else {
-                self.msg = "Manage device lighting is off in Settings → UnSynapsed.".into();
+                self.msg = "Manage device lighting is off in Settings → Lighting.".into();
             }
             return;
         }

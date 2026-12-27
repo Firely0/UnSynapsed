@@ -160,7 +160,7 @@ impl Link {
         let allowed = || -> Result<()> {
             ensure!(
                 permitted(),
-                "Manage device lighting is off in Settings → UnSynapsed."
+                "Manage device lighting is off in Settings → Lighting."
             );
             Ok(())
         };

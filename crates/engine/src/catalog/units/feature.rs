@@ -111,7 +111,7 @@ pub(crate) fn open(pid: u16, index: i32) -> Result<Option<Box<dyn Transport>>> {
             return anyhow::Error::new(e);
         }
         anyhow::Error::new(e).context(format!(
-            "Linux denied access to USB 1532:{pid:04X} interface {index}. Open Settings > General > Linux device permissions for setup instructions."
+            "Linux denied access to USB 1532:{pid:04X} interface {index}. Open Settings > Devices > Linux device permissions for setup instructions."
         ))
     })?;
     let d = device.device_descriptor();

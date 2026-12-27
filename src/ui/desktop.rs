@@ -1299,14 +1299,28 @@ impl App {
                 let active = route(self.pid);
                 ui.label(format!("{}   •   {}", active.model.name, tr(active.name)));
             }
-            if self.hardware.inventory_current {
-                ui.colored_label(
-                    GREEN,
-                    format!(
-                        "{} devices connected",
-                        self.hardware.connected_models().len()
-                    ),
-                );
+            if !self.msg.is_empty() {
+                ui.label(notice(&self.msg));
+            }
+            if !self.notice.is_empty() && self.notice != self.msg {
+                caption(ui, notice(&self.notice));
+            }
+            if self.inventory_available() && self.hardware.inventory_current {
+                let count = device_pids(&self.hardware).len()
+                    + self
+                        .devices
+                        .cards
+                        .iter()
+                        .filter(|card| {
+                            self.devices
+                                .current
+                                .is_none_or(|(unit, _)| unit != card.unit)
+                        })
+                        .count()
+                    + self.devices.primary.len();
+                ui.colored_label(GREEN, format!("{} · {count}", tr("Connected")));
+            } else if self.hardware.inventory_failed() {
+                caption(ui, tr("Unknown"));
             } else {
                 caption(ui, tr("Waiting for device…"));
             }
@@ -1403,10 +1417,14 @@ impl App {
                     "OOOytun",
                     "theantihero",
                 ] {
-                    ui.hyperlink_to(
-                        RichText::new(format!("@{name}")).color(GREEN),
-                        format!("https://github.com/{name}"),
-                    );
+                    let url = format!("https://github.com/{name}");
+                    if ui
+                        .link(RichText::new(format!("@{name}")).color(GREEN))
+                        .on_hover_text(&url)
+                        .clicked()
+                    {
+                        self.open_website(url);
+                    }
                 }
             });
             ui.separator();

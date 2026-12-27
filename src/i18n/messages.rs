@@ -1196,9 +1196,9 @@ mod tests {
     fn mac_permissions_keep_iohid_codes_and_the_name_of_the_affected_device() {
         let exclusive =
             "macOS refused exclusive input access. The original controls remain active.";
-        let shared = "macOS denied device access. Run without sudo and check Input Monitoring in Settings → General.";
+        let shared = "macOS denied device access. Run without sudo and check Input Monitoring in Settings → Devices.";
         let approved = "macOS denied device access. Run without sudo and reconnect the device.";
-        let post = "To send local shortcuts, request Accessibility in Settings → General.";
+        let post = "To send local shortcuts, request Accessibility in Settings → Devices.";
         for lang in [Language::Japanese, Language::German] {
             lang.activate();
             for (action, code, hint) in [
@@ -1522,7 +1522,7 @@ mod tests {
     #[test]
     fn linux_dpi_reports_explain_the_driver_or_the_separate_permission() {
         let driver = "OpenRazer converts the DPI buttons to function keys. Local playback needs the original button reports.";
-        let denied = "Linux denied access to the DPI buttons. Open Settings > General > Linux device permissions and expand DPI button access.";
+        let denied = "Linux denied access to the DPI buttons. Open Settings > Devices > Linux device permissions and expand DPI button access.";
         let other =
             "Linux denied access to this mouse’s button reports. Check USB input permissions.";
         for &language in Language::ALL {
@@ -1544,7 +1544,7 @@ mod tests {
     #[test]
     fn linux_permissions_keep_usb_identifiers_and_the_optional_rules_path() {
         Language::French.activate();
-        let warning = "Linux denied access to USB 1532:05A0 interface 3. Open Settings > General > Linux device permissions for setup instructions.";
+        let warning = "Linux denied access to USB 1532:05A0 interface 3. Open Settings > Devices > Linux device permissions for setup instructions.";
         let hint = "Or use devices/70-unsynapsed-audio.rules.";
         let localized = notice(warning);
         assert!(localized.contains("1532:05A0") && localized.contains('3'));

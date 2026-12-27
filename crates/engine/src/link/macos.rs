@@ -33,7 +33,7 @@ pub(crate) fn check(
             } else if can_listen() {
                 "macOS denied device access. Run without sudo and reconnect the device."
             } else {
-                "macOS denied device access. Run without sudo and check Input Monitoring in Settings → General."
+                "macOS denied device access. Run without sudo and check Input Monitoring in Settings → Devices."
             }
         }
         0xe000_02c5 | 0xe000_02d5 => "Device is busy. Close other device controllers and retry.",

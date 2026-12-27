@@ -233,9 +233,7 @@ impl State {
                 prune(run);
             }
             Some(Pending::Stop(_, _, resume)) => {
-                if resume.as_mut().is_some_and(|run| !prune(run)) {
-                    *resume = None;
-                }
+                resume.take_if(|run| !prune(run));
             }
             None => {}
         }

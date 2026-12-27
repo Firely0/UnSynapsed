@@ -11,7 +11,7 @@ use hidapi::{BusType, DeviceInfo, HidApi, HidDevice};
 use std::{fs, path::Path};
 
 const DRIVER: &str = "OpenRazer converts the DPI buttons to function keys. Local playback needs the original button reports.";
-const DENIED: &str = "Linux denied access to the DPI buttons. Open Settings > General > Linux device permissions and expand DPI button access.";
+const DENIED: &str = "Linux denied access to the DPI buttons. Open Settings > Devices > Linux device permissions and expand DPI button access.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
