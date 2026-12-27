@@ -35,14 +35,7 @@ impl Session {
                     Some(WriteEvidence::NotSent),
                 );
             }
-            let pid = match &job {
-                Job::Backlight(r) => Some(r.pid),
-                Job::Switchblade(unit, _) => Some(unit.pid),
-                Job::Apply(..) | Job::ReviewOnboard(_) | Job::StoreOnboard(_) => {
-                    self.link.as_ref().map(|l| l.pid)
-                }
-                _ => job.arrival_pid(),
-            };
+            let pid = job.lighting_pid(self.link.as_ref().map(|l| l.pid));
             scenes::with_management(&blocked, || match pid {
                 Some(pid) => scenes::with_device_target(pid, || self.dispatch_report(job)),
                 None => self.dispatch_report(job),

@@ -19,10 +19,10 @@ struct State {
 pub struct DeviceLighting(Arc<RwLock<State>>);
 
 impl DeviceLighting {
-    pub fn update(&self, disabled: &BTreeSet<String>) -> bool {
+    pub fn update(&self, disabled: &BTreeSet<String>) -> Option<u64> {
         let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
         if &state.disabled == disabled {
-            return false;
+            return None;
         }
         let changed: Vec<_> = state
             .disabled
@@ -32,7 +32,12 @@ impl DeviceLighting {
         state.pending.extend(changed);
         state.disabled.clone_from(disabled);
         state.generation = state.generation.wrapping_add(1);
-        true
+        Some(state.generation)
+    }
+
+    fn unrestricted(&self) -> bool {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        state.disabled.is_empty() && state.pending.is_empty()
     }
 
     fn allowed(&self, unit: Unit) -> bool {
@@ -122,10 +127,7 @@ pub fn device_pid_allowed(pid: u16) -> bool {
                 .get(&pid)
                 .copied()
                 .or_else(|| units::selected().filter(|u| u.pid == pid));
-            unit.map_or_else(
-                || c.policy.pending().is_none(),
-                |unit| c.policy.allowed(unit),
-            )
+            unit.map_or_else(|| c.policy.unrestricted(), |unit| c.policy.allowed(unit))
         })
     })
 }
@@ -176,11 +178,15 @@ mod tests {
         let policy = DeviceLighting::default();
         with_device_lighting(policy.clone(), || {
             device_lighting_routes([(a.pid, a), (b.pid, b), (0x00a4, a)].into());
-            policy.update(&[a.folder()].into());
+            policy.update(&[a.folder()].into()).unwrap();
             finish_device_lighting(device_lighting_pending().unwrap());
             assert!(require_device_management(a.pid).is_err());
             assert!(require_device_management(0x00a4).is_err());
             assert!(require_device_management(b.pid).is_ok());
+            // Missing route evidence cannot grant RGB access while any
+            // endpoint is excluded. Ordinary traffic remains available.
+            assert!(require_device_management(0x999).is_err());
+            assert!(require_transport_management(0x999).is_ok());
             assert!(require_transport_management(a.pid).is_ok());
             with_device_target(a.pid, || {
                 assert!(require_transport_management(a.pid).is_err());
@@ -198,16 +204,16 @@ mod tests {
         with_device_lighting(policy.clone(), || {
             device_lighting_routes([(a.pid, a)].into());
             assert!(device_pid_allowed(a.pid));
-            policy.update(&[a.folder()].into());
+            policy.update(&[a.folder()].into()).unwrap();
             let generation = device_lighting_pending().unwrap();
             assert!(!device_lighting_allowed(a));
             assert!(device_lighting_allowed(b));
-            policy.update(&BTreeSet::new());
+            policy.update(&BTreeSet::new()).unwrap();
             finish_device_lighting(generation);
             assert!(!device_lighting_allowed(a));
             finish_device_lighting(device_lighting_pending().unwrap());
             assert!(device_lighting_allowed(a));
-            policy.update(&[a.folder()].into());
+            policy.update(&[a.folder()].into()).unwrap();
             finish_device_lighting(device_lighting_pending().unwrap());
             assert!(!device_lighting_allowed(Unit::new(a.pid, b"first", 3)));
             assert!(device_lighting_allowed(b));

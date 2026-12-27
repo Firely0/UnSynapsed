@@ -34,6 +34,18 @@ impl Job {
         }
         Ok(())
     }
+    /// Single-device lighting operations must use the same route at
+    /// review, dispatch and on every subsequent transfer. Group operations
+    /// carry their own per-output arrival checks.
+    pub fn lighting_pid(&self, active: Option<u16>) -> Option<u16> {
+        match self {
+            Self::Backlight(r) => Some(r.pid),
+            Self::Switchblade(unit, _) => Some(unit.pid),
+            Self::Apply(..) | Self::ReviewOnboard(_) | Self::StoreOnboard(_) => active,
+            _ => self.arrival_pid(),
+        }
+    }
+
     pub fn writes_lighting(&self) -> bool {
         match self {
             #[cfg(windows)]
@@ -98,8 +110,10 @@ impl Session {
     }
 
     pub(super) fn device_lighting_allowed(&self, pid: u16) -> bool {
-        self.lighting_unit(pid)
-            .is_none_or(scenes::device_lighting_allowed)
+        self.lighting_unit(pid).map_or_else(
+            || scenes::device_pid_allowed(pid),
+            scenes::device_lighting_allowed,
+        )
     }
 
     pub(super) fn reconcile_device_lighting(&mut self) {
@@ -116,7 +130,6 @@ impl Session {
             }
         }
         scenes::device_lighting_routes(routes);
-        let pending = scenes::device_lighting_pending();
         let keep: Vec<_> = ids
             .iter()
             .copied()
@@ -141,9 +154,6 @@ impl Session {
                 self.emote = Default::default();
             }
             self.retain_lighting(&keep);
-        }
-        if let Some(generation) = pending {
-            scenes::finish_device_lighting(generation);
         }
     }
 
@@ -530,14 +540,7 @@ impl Session {
             scenes::MANAGEMENT_DISABLED
         );
         if job.writes_lighting() {
-            let target = match job {
-                Job::Backlight(r) => Some(r.pid),
-                Job::Switchblade(unit, _) => Some(unit.pid),
-                Job::Apply(..) | Job::ReviewOnboard(_) | Job::StoreOnboard(_) => {
-                    self.link.as_ref().map(|l| l.pid)
-                }
-                _ => job.arrival_pid(),
-            };
+            let target = job.lighting_pid(self.link.as_ref().map(|l| l.pid));
             if let Some(pid) = target {
                 anyhow::ensure!(
                     self.device_lighting_allowed(pid),
@@ -872,7 +875,7 @@ mod tests {
                 ..Default::default()
             };
             session.reconcile_device_lighting();
-            policy.update(&[a.folder()].into());
+            policy.update(&[a.folder()].into()).unwrap();
             session.reconcile_device_lighting();
             assert!(!session.device_lighting_allowed(a.pid));
             assert!(session.device_lighting_allowed(b.pid));

@@ -53,7 +53,7 @@ impl Script {
         loop {
             match self.commands.try_recv().ok()? {
                 Message::Request(r) => return Some((r.id, r.job, r.arrival)),
-                Message::Wake | Message::EnableLighting(_) => continue,
+                Message::Wake | Message::EnableLighting(_) | Message::DeviceLighting(_) => continue,
                 #[cfg(windows)]
                 Message::AfterHybrid(_) => panic!("Unexpected Hybrid handover"),
             }

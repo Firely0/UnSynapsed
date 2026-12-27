@@ -734,6 +734,7 @@ enum Message {
     AfterHybrid(DeferredHybrid),
     Wake,
     EnableLighting(Arc<AtomicBool>),
+    DeviceLighting(u64),
 }
 impl From<Request> for Message {
     fn from(request: Request) -> Self {
@@ -828,8 +829,10 @@ impl Worker {
         }
     }
     pub fn manage_device_lighting(&self, disabled: &std::collections::BTreeSet<String>) {
-        if self.device_lighting.update(disabled) {
-            let _ = self.tx.send(Message::Wake);
+        if let Some(generation) = self.device_lighting.update(disabled) {
+            // Revoke now, but grant only after earlier jobs have passed
+            // through the queue and the previous players have been dropped.
+            let _ = self.tx.send(Message::DeviceLighting(generation));
         }
     }
     pub fn monitor_dpi(&self, enabled: bool) {
@@ -985,7 +988,9 @@ impl Worker {
             #[cfg(windows)]
             let mut deferred: Option<DeferredHybrid> = None;
             loop {
-                state.reconcile_device_lighting();
+                if scenes::device_lighting_pending().is_some() {
+                    state.reconcile_device_lighting();
+                }
                 if let Err(e) = state.freyja.tick(&state.usb, pairing.is_some()) {
                     send(Reply::Freyja(Err(format!("Audio pulses stopped. {e:#}"))));
                 }
@@ -1115,7 +1120,9 @@ impl Worker {
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
-                state.reconcile_device_lighting();
+                if scenes::device_lighting_pending().is_some() {
+                    state.reconcile_device_lighting();
+                }
                 #[cfg(target_os = "linux")]
                 if let Some(Err(e)) = state
                     .managed_lighting(|s| s.adaptive.power_event(&mut s.panels, pairing.is_some()))
@@ -1191,6 +1198,10 @@ impl Worker {
                 }
                 let received = match received {
                     Ok(Message::Wake) => continue,
+                    Ok(Message::DeviceLighting(generation)) => {
+                        scenes::finish_device_lighting(generation);
+                        continue;
+                    }
                     #[cfg(windows)]
                     Ok(Message::AfterHybrid(d)) => {
                         let Some(request) =
@@ -2871,6 +2882,7 @@ impl Session {
                     return Ok(Reply::Raptor(Err(e.to_string())));
                 }
                 self.track_raptor();
+                self.reconcile_device_lighting();
                 self.global.forget(pid);
                 self.extra.screens.remove(&pid);
                 *self.extra.get(pid) = Default::default();
@@ -4468,6 +4480,40 @@ mod delivery_tests {
         }
         Ok(())
     }
+    #[test]
+    fn rapid_device_lighting_handoff_waits_for_the_last_queued_change() -> Result<()> {
+        use crate::catalog::units::Unit;
+        let (worker, commands) = queued_worker();
+        let receiver = Unit::new(DOCK, b"shared dock", 1);
+        let peer = Unit::new(0x028d, b"keyboard", 1);
+        let child = 0x00e8;
+        let _guard = scenes::install_device_lighting(worker.device_lighting.clone());
+        let mut state = Session {
+            usb: vec![DOCK, peer.pid],
+            arrivals: [(DOCK, receiver), (peer.pid, peer)].into(),
+            radios: [(child, DOCK)].into(),
+            ..Default::default()
+        };
+        state.reconcile_device_lighting();
+        worker.manage_device_lighting(&[receiver.folder()].into());
+        worker.manage_device_lighting(&Default::default());
+        for _ in 0..2 {
+            // An older job can still be at the head of the queue.
+            state.reconcile_device_lighting();
+            assert!(!scenes::device_pid_allowed(child));
+            assert!(!state.device_lighting_allowed(DOCK));
+            assert!(state.device_lighting_allowed(peer.pid));
+            let Message::DeviceLighting(generation) = commands.try_recv()? else {
+                panic!("Expected a lighting handoff");
+            };
+            scenes::finish_device_lighting(generation);
+        }
+        assert!(scenes::device_pid_allowed(child));
+        assert!(state.device_lighting_allowed(DOCK));
+        assert!(commands.try_recv().is_err());
+        Ok(())
+    }
+
     #[test]
     fn rapid_lighting_toggles_cannot_revive_earlier_players_or_queued_requests() -> Result<()> {
         let (mut worker, commands) = queued_worker();

@@ -97,6 +97,7 @@ impl Session {
                     .collect::<Vec<_>>();
                 self.extra.forget_removed(&keep);
                 self.retain_lighting(&keep);
+                self.reconcile_device_lighting();
             }
         }
         if removing.is_some() {
