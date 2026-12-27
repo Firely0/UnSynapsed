@@ -511,21 +511,13 @@ fn summary_heading<'a>(section: &'a changelog::Section, change: &Change) -> (&'a
             return feature;
         }
     }
-    // Legacy section names are exact aliases of the curated feature titles.
-    // Do not classify free-form change text or infer any device capability.
-    if section
-        .title
-        .eq_ignore_ascii_case("Ambient lighting and screen mapping")
-    {
-        return ("Ambient Lighting", "lighting");
+    // Section IDs survive copy edits. Use them only for display,
+    // never to infer a match or promote a device capability.
+    match section.id.as_str() {
+        "ambient" => ("Ambient Lighting", "lighting"),
+        "lighting-studio" => ("Lighting Studio", "lighting"),
+        _ => (&section.title, &section.icon),
     }
-    if section
-        .title
-        .eq_ignore_ascii_case("Gamer Room and Lighting Studio")
-    {
-        return ("Lighting Studio", "lighting");
-    }
-    (&section.title, &section.icon)
 }
 
 fn summary_priority(title: &str) -> usize {
@@ -654,7 +646,7 @@ fn relevant_summary(ui: &mut Ui, sections: &[ReleaseSection<'_>], expanded: &mut
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 4.;
-                    structured_heading(ui, group.title, group.icon);
+                    structured_heading(ui, tr(group.title), group.icon);
                     for (index, devices) in group.devices.iter().enumerate() {
                         if index != 0 {
                             ui.separator();
@@ -1364,12 +1356,12 @@ mod tests {
     }
 
     #[test]
-    fn summary_merges_ambient_aliases_and_orders_feature_groups() {
+    fn summary_uses_stable_section_ids_and_orders_feature_groups() {
         let doc: Document = serde_json::from_value(serde_json::json!({
             "schema_version": 1,
             "version": "1.2.3",
             "sections": [
-                {"id": "ambient", "title": "Ambient lighting and screen mapping", "icon": "lighting", "changes": [
+                {"id": "ambient", "title": "Ambient lighting and display selection", "icon": "lighting", "changes": [
                     {"text": "A.", "type": "bug-fix", "targets": {"capabilities": ["ambient-lighting"]}},
                     {"text": "B.", "type": "bug-fix", "targets": {"pids": ["0F1F"]}}
                 ]},
@@ -1378,6 +1370,9 @@ mod tests {
                 ]},
                 {"id": "dpi", "title": "Sensitivity & DPI", "icon": "polling", "changes": [
                     {"text": "D.", "type": "bug-fix", "targets": {"capabilities": ["dpi"]}}
+                ]},
+                {"id": "lighting-studio", "title": "Gamer Room and Studio", "icon": "lighting", "changes": [
+                    {"text": "E.", "type": "bug-fix", "targets": {"pids": ["0F1F"]}}
                 ]}
             ]
         }))
@@ -1400,12 +1395,17 @@ mod tests {
         let groups = summary_groups(&sections);
         assert_eq!(
             groups.iter().map(|g| g.title).collect::<Vec<_>>(),
-            ["Sensitivity & DPI", "Polling Rate", "Ambient Lighting"]
+            [
+                "Sensitivity & DPI",
+                "Polling Rate",
+                "Lighting Studio",
+                "Ambient Lighting"
+            ]
         );
-        assert_eq!(groups[2].devices.len(), 1);
-        assert_eq!(groups[2].devices[0].changes.len(), 2);
+        assert_eq!(groups[3].devices.len(), 1);
+        assert_eq!(groups[3].devices[0].changes.len(), 2);
         assert!(std::ptr::eq(
-            groups[2].devices[0].changes[1],
+            groups[3].devices[0].changes[1],
             &doc.sections[0].changes[1]
         ));
     }

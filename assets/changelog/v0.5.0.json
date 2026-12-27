@@ -10,20 +10,69 @@
   "sections": [
     {
       "id": "saves",
-      "title": "Verified saves and profile safety",
+      "title": "Saving settings and checking what changed",
       "icon": "sparkles",
       "changes": [
         {
-          "text": "After editing, check the save status: Saved on this computer, Live change verified or Verified in onboard slot. App-dependent rules tell you when UnSynapsed must stay running.",
+          "text": "After an edit, look for Saved on this computer, Live change verified or Verified in onboard slot. A rule that depends on UnSynapsed also tells you to keep the app running.",
           "type": "new-feature"
         },
         {
-          "text": "Sent to the device means the command was acknowledged, not independently verified. Rejected writes and timeouts explain what is known before you retry.",
+          "text": "If a device acknowledges a command without confirming the setting, you’ll see Sent to the device. If a check stopped the write or a reply timed out, the app explains what’s known before you retry.",
           "type": "new-feature"
         },
         {
-          "text": "Successful save notices clear automatically. A mismatched value stays visible for comparison, a fresh read or a device report.",
+          "text": "Successful saves clear after a moment. If the device reports a different value, the result stays visible so you can compare it with your request, read again or copy a report.",
           "type": "improvement"
+        },
+        {
+          "text": "Brightness checks follow the edited zone and profile. A stale 100% value from a different zone or an old idle rule can no longer hide the result of a backlight edit.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "brightness"
+            ]
+          }
+        },
+        {
+          "text": "The app checks the live DPI separately from saved sensitivity stages. A stage with the same number can’t verify a different live reading.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "dpi"
+            ]
+          }
+        },
+        {
+          "text": "The app distinguishes desktop and fullscreen polling. A verified 8,000 Hz setting doesn’t measure how many reports reach your PC. The Windows polling test measures delivery.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "polling-rate"
+            ]
+          }
+        },
+        {
+          "text": "A failed refresh or a conflicting rate or battery threshold can no longer arm a new automatic polling change. The app can tell two low-battery thresholds apart even when both round to the same percentage.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00E7",
+              "00E8",
+              "00F1"
+            ]
+          }
+        },
+        {
+          "text": "On Naga V3 Pro, the receiver’s live rate and the polling rate saved to an onboard slot are checked separately. Changing the temporary rate leaves the stored rate intact.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00E7",
+              "00E8",
+              "00F1"
+            ]
+          }
         },
         {
           "text": "Automatic restore skips a named mouse slot if its identifier has been erased. A different profile with the same name and slot number can’t inherit the old profile’s automatic edits.",
@@ -35,14 +84,6 @@
               "00F1"
             ]
           }
-        },
-        {
-          "text": "Background refreshes, late failures and old slot replies can’t confirm an edit on a different device, profile, receiver or side plate.",
-          "type": "improvement"
-        },
-        {
-          "text": "Timed-out reads, including Basilisk V3 Pro 35K profile reads, can retry within the existing limit. Read timeouts never trigger repeated writes.",
-          "type": "bug-fix"
         },
         {
           "text": "Controller trigger changes are checked against the newly selected trigger bank. The previous bank can’t confirm the change.",
@@ -65,16 +106,24 @@
               "1032"
             ]
           }
+        },
+        {
+          "text": "Turning off an automatic Gaming Mode or Smart Switcher rule stops it from restarting if the app accepts the change but the next panel refresh fails. A rejected edit keeps the existing rule.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Background refreshes, late failures and old slot replies can’t confirm an edit on a different device, profile, receiver or side plate.",
+          "type": "improvement"
         }
       ]
     },
     {
       "id": "reports",
-      "title": "Device diagnostics and privacy",
+      "title": "Copying a device report",
       "icon": "code",
       "changes": [
         {
-          "text": "Copy device report opens an English preview next to a failed control. Review it, then choose Copy report and decide where to share it.",
+          "text": "Choose Copy device report beside a failed control. Check the English preview, then click Copy report. You decide where to share it.",
           "type": "new-feature"
         },
         {
@@ -90,11 +139,11 @@
           "type": "bug-fix"
         },
         {
-          "text": "Reports omit serial numbers, paths, usernames, profile names, macro contents, bindings, raw errors, device replies, credentials and screen contents. Save details above the preview remain private and scoped to the reported operation.",
+          "text": "The app leaves out serial numbers, paths, usernames, profile names, macro contents, bindings, raw errors, device replies, credentials and screen contents. Save details above the preview belong to the reported operation and stay private.",
           "type": "information"
         },
         {
-          "text": "Preview and copy use the current session without uploading data or contacting hardware. For fresh readings, close the report, run Read controls or Rescan USB, then reopen it.",
+          "text": "Preview and copy use the current session. Neither action uploads data or contacts the device. For fresh readings, close the report, choose Read controls or Rescan USB and open it again.",
           "type": "information"
         }
       ]
@@ -105,7 +154,7 @@
       "icon": "download",
       "changes": [
         {
-          "text": "Settings > UnSynapsed > Portable backup > Review export collects saved profiles, supported macros, quick lighting scenes and Studio timelines from the current workspace into one file.",
+          "text": "Open Settings > UnSynapsed > Portable backup > Review export to collect saved profiles, supported macros, quick lighting scenes and Studio timelines from the current workspace into one file.",
           "type": "new-feature"
         },
         {
@@ -113,7 +162,7 @@
           "type": "new-feature"
         },
         {
-          "text": "Backups are unencrypted and may contain names and recorded keystrokes. They exclude onboard slots, credentials, permissions, automatic playback, game links and launch approvals.",
+          "text": "Keep the file private. It’s unencrypted and may contain names and recorded keystrokes. The export excludes onboard slots, credentials, permissions, automatic playback, game links and launch approvals.",
           "type": "information"
         },
         {
@@ -129,18 +178,18 @@
           "type": "new-feature"
         },
         {
-          "text": "Keep the original library. This beta supports export and restore preview only; it cannot apply a restore, merge libraries or program a device.",
+          "text": "Keep your original library. This beta can export a backup and preview it. It can’t apply a restore, merge libraries or program a device.",
           "type": "information"
         }
       ]
     },
     {
       "id": "setup",
-      "title": "Setup, updates and local integrations",
+      "title": "Setup, dashboard and local integrations",
       "icon": "code",
       "changes": [
         {
-          "text": "Guided setup lists connected devices and experimental features per connection. Continue without hardware or reopen it from Settings > UnSynapsed > Open setup.",
+          "text": "The first launch shows connected devices and experimental features for each connection. Continue without a device or reopen the guide from Settings > UnSynapsed > Open setup.",
           "type": "new-feature"
         },
         {
@@ -148,15 +197,15 @@
           "type": "improvement"
         },
         {
-          "text": "Sleeping paired devices retain their product images. Feature labels distinguish firmware, app-dependent behavior and experimental support.",
+          "text": "Sleeping paired devices keep their product images. Feature labels explain what runs in firmware, what needs the app open and what’s experimental.",
           "type": "improvement"
         },
         {
-          "text": "Settings > UnSynapsed > Updates > Changelog displays embedded English notes offline. Each change appears once, with optional connected-device highlights. After a version has been recorded, the viewer can open once after an upgrade.",
+          "text": "Read the installed English notes offline under Settings > UnSynapsed > Updates > Changelog. The viewer can highlight changes for connected devices. Once it has recorded a version, it can open automatically after future updates.",
           "type": "new-feature"
         },
         {
-          "text": "A manual update check can show a separate unsigned GitHub What’s New preview. Installation still requires a verified signed manifest and download.",
+          "text": "An explicit update check can show a separate What’s New preview from GitHub. That preview is unsigned. The updater still verifies the signed manifest and download.",
           "type": "new-feature"
         },
         {
@@ -164,7 +213,7 @@
           "type": "new-feature"
         },
         {
-          "text": "Scrollable dialogs reserve room for Thai tone marks and accents.",
+          "text": "Scrollable dialogs leave room for Thai tone marks and accents.",
           "type": "bug-fix"
         },
         {
@@ -174,18 +223,190 @@
       ]
     },
     {
-      "id": "sensitivity",
-      "title": "Sensitivity & DPI",
+      "id": "lighting-studio",
+      "title": "Gamer Room and Studio",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Gamer Room has separate tabs for Studio, Quick Effects, Lighting Scenes, Ambient and Wi-Fi Lights. Trying a quick effect leaves your scene draft alone.",
+          "type": "improvement"
+        },
+        {
+          "text": "Collapse the side panels, resize the timeline workspace and name a new timeline directly from the save prompt.",
+          "type": "improvement"
+        },
+        {
+          "text": "Adjust a color with Shade, keep eight swatches or use the eyedropper on an open Ambient preview.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Use S for Selector, P for Pen, B for Paint Bucket, M for Move and C for Clear Selection. Right-click to copy, paste or reset. Clearing the last LED leaves the selection empty.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Try a saved timeline under Lighting > Advanced Effects > Play. You can opt in to playing it when UnSynapsed opens for that device and profile. Stop ends the current session. Clear the startup checkbox to stop future starts, even while unplugged.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Startup checks the approved timeline, device, receiver, profile and slot after Linked Games settles. Existing lighting owners take priority. Screen capture, Audio Meter and Reactive still require a manual start.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "On the Tartarus V2 and wired DeathStalker V2 Pro Tenkeyless, Studio recognizes additional per-key lighting replies. You can check Tartarus V2 lighting while local playback is running.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "022B",
+              "0298"
+            ]
+          }
+        },
+        {
+          "text": "A connected keyboard cable takes priority over an idle receiver where supported. Starlight now twinkles independently on each key.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keyboards",
+              "keypads"
+            ],
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Stand actions follow renamed scenes. A newly imported scene can’t inherit a game, shortcut, stand, Hue or startup trigger by reusing an old name.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "If you have unsaved button edits, you can save, discard or keep editing before opening Studio or importing lighting.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "lighting-import",
+      "title": "Importing Synapse 3 lighting",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "Use Gamer Room > Studio > Import to open a zipped .ChromaEffects pack. Choose Review to inspect devices, effects, layer groups, opacity, LED counts and warnings before saving.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Choose individual timelines or select all. Import skips identical copies, protects existing names and leaves device lighting unchanged.",
+          "type": "improvement"
+        },
+        {
+          "text": "Scenes with more than 32 layers split across timelines. Some key-triggered effects follow the timeline clock. Tidal layers and unknown layouts are skipped.",
+          "type": "compatibility"
+        },
+        {
+          "text": "Imported layouts for BlackWidow Chroma V2, DeathAdder Elite and Firefly Hard Edition are for offline preview only in these imported timelines.",
+          "type": "compatibility"
+        },
+        {
+          "text": "Before going back to 0.4.0, export a lighting backup in 0.5.0. Custom sizes and Ambient settings need lighting backup format 2. Older builds can still open ordinary format 1 files.",
+          "type": "information"
+        },
+        {
+          "text": "If you edit a scene with hidden preview layers in 0.4.0, the older edit stays in place when you come back. The complete original can return as a separate numbered copy without links.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "ambient",
+      "title": "Ambient lighting and display selection",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Open Gamer Room > Ambient. Choose a display on Windows, macOS or X11. Use a region preset, drag the edges or enter exact percentages. On Wayland, select the monitor in the desktop picker.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Arrange devices in Studio to match your desk. Resize each one to change its share of the screen. Use One color for a shared average or Map colors to LEDs for supported individual lights and zones.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "ambient-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Preview shows the selected region without changing the lights. The image stays in memory and closes when you hide it. While running, you can see up to eight sampled colors per device before blending.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Choose a refresh limit from 2 to 30 fps. The default is 5. Actual speed depends on screen capture and the device. A still image doesn’t need repeated writes of the same colors.",
+          "type": "improvement"
+        },
+        {
+          "text": "Adjust brightness, saturation, gamma, smoothing, linear averaging and the dark threshold. Set opacity and blend mode to mix Ambient with a timeline after turning off Reactive and Audio Meter layers.",
+          "type": "improvement"
+        },
+        {
+          "text": "On supported ARGB controllers, map strips around corners or arrange LEDs on fans. Link ports or set separate regions, layouts and refresh limits. The editor checks detected LED counts. Existing presets keep their per-port averages.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "0F1F",
+              "0F2C"
+            ]
+          }
+        },
+        {
+          "text": "Include Ambient settings when saving the timeline keeps the layout and color choices. Choose your display and devices and start sharing yourself. Closing to the tray keeps Ambient running. Use Stop to end sharing.",
+          "type": "improvement"
+        },
+        {
+          "text": "Remember this display on Wayland can reuse your selection on compatible ScreenCast v4 or newer portals. Preview alone never authorizes playback. Restart Ambient after a reported lock, sleep or sharing interruption.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "mouse-and-dock",
+      "title": "Mice, receivers and calibration",
       "icon": "polling",
       "changes": [
         {
-          "text": "Live DPI is verified independently of saved sensitivity stages. Matching stage numbers cannot confirm a different live DPI reading.",
+          "text": "Naga V2 Pro checks delayed Standard and Hypershift replies in both orders. Unstable readings still block changes. A repeated layer ID alone can’t authorize a new onboard macro upload.",
           "type": "bug-fix",
           "targets": {
-            "capabilities": [
-              "dpi"
+            "pids": [
+              "00A7",
+              "00A8"
             ]
           }
+        },
+        {
+          "text": "On the original Mouse Dock Pro, scans and pairing go to the mouse connection. Customize > Check connection can distinguish an empty list, a sleeping mouse and a failed read. Charging alone doesn’t pair a mouse.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00A4"
+            ]
+          }
+        },
+        {
+          "text": "Overview distinguishes compatible receivers from the current connection. An edit queued for a wireless mouse won’t switch to the cable when you unplug its receiver.",
+          "type": "improvement"
         },
         {
           "text": "On Windows and macOS, supported mice have Performance > On-the-fly Sensitivity. Adjust live DPI with the slider, hold a mapped button while scrolling or assign a function key in App Shortcuts. Your saved stages stay in place.",
@@ -221,83 +442,81 @@
               "sensitivity-clutch"
             ]
           }
-        }
-      ]
-    },
-    {
-      "id": "polling",
-      "title": "Polling Rate",
-      "icon": "polling",
-      "changes": [
+        },
         {
-          "text": "Desktop and fullscreen polling are verified separately. A verified 8,000 Hz setting is not a delivery measurement; use the Windows polling test to measure reports reaching the PC.",
-          "type": "bug-fix",
+          "text": "Live button changes recheck the profile, side plate and focus where applicable. Recovery handles only attempted writes.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "The app reports when assigning or replacing Perfect 180 changes slot 1.",
+          "type": "improvement",
           "targets": {
-            "capabilities": [
-              "polling-rate"
+            "pids": [
+              "00EA",
+              "00EB",
+              "B005",
+              "B007"
             ]
           }
         },
         {
-          "text": "On Naga V3 Pro, the receiver’s live rate and the polling rate saved to an onboard slot are checked separately. Changing the temporary rate leaves the stored rate intact.",
-          "type": "bug-fix",
-          "targets": {
-            "pids": [
-              "00E7",
-              "00E8",
-              "00F1"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "smart-polling",
-      "title": "Smart Polling",
-      "icon": "polling",
-      "changes": [
+          "text": "Timed-out reads can retry within the existing limit, including Basilisk V3 Pro 35K profile reads. A read timeout doesn’t cause the app to repeat a write.",
+          "type": "bug-fix"
+        },
         {
-          "text": "A failed refresh or a conflicting rate or battery threshold can no longer arm a new automatic polling change. The app can tell two low-battery thresholds apart even when both round to the same percentage.",
-          "type": "bug-fix",
+          "text": "Mouse surface calibration waits for the sensor to settle and checks that the session ended.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "calibration"
+            ]
+          }
+        },
+        {
+          "text": "For USB thumbstick calibration, center the stick and press and release the left bumper or choose Next. Trigger calibration uses timed holds. Leaving the wizard cancels unsubmitted steps.",
+          "type": "improvement",
           "targets": {
             "pids": [
-              "00E7",
-              "00E8",
-              "00F1"
+              "0A45",
+              "0A4C",
+              "0A57",
+              "0A5A",
+              "0A74",
+              "0A75",
+              "0A7C",
+              "0A7D",
+              "1025",
+              "1030"
             ]
           }
         }
       ]
     },
     {
-      "id": "gaming-mode",
-      "title": "Gaming Mode",
+      "id": "inputs",
+      "title": "Keyboards, keypads and Gaming Mode",
       "icon": "sparkles",
       "changes": [
         {
-          "text": "On Windows, BlackWidow V4 Pro 75% offers Advanced Shortcut Control in Gaming Mode. Enable USB and receiver separately. Optional Alt+Tab or Alt+F4 blocking affects every keyboard. Stop it before swapping receivers.",
+          "text": "On Tartarus V2 and Pro, assign Hypershift on Standard, choose Save locally and edit the second layer for that keymap. Hold Hypershift for those actions. Unassigned keys keep their Standard actions.",
           "type": "new-feature",
           "targets": {
             "pids": [
-              "02B3",
-              "02B4"
-            ],
-            "platforms": [
-              "windows"
+              "022B",
+              "0244"
             ]
           }
         },
         {
-          "text": "Turning off an automatic Gaming Mode or Smart Switcher rule stops it from restarting if the app accepts the change but the next panel refresh fails. A rejected edit keeps the existing rule.",
-          "type": "bug-fix"
-        }
-      ]
-    },
-    {
-      "id": "snap-tap",
-      "title": "Snap Tap",
-      "icon": "sparkles",
-      "changes": [
+          "text": "Releasing a key ends its original action even if you changed direction or keymap. Save imported assignments to enable them, check Local playback and keep the app running. Replacing default keys on Windows still needs a compatible filter.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "022B",
+              "0244"
+            ]
+          }
+        },
         {
           "text": "More keyboards, laptop keyboards and keypads can use software Snap Tap with a focused linked game. Choose key pairs where supported. Check the game’s rules first. Linux requires a local X11 session.",
           "type": "new-feature",
@@ -338,266 +557,29 @@
           }
         },
         {
+          "text": "On Windows, BlackWidow V4 Pro 75% offers Advanced Shortcut Control in Gaming Mode. Enable USB and receiver separately. Optional Alt+Tab or Alt+F4 blocking affects every keyboard. Stop it before swapping receivers.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "02B3",
+              "02B4"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
           "text": "The online catalog distinguishes firmware Snap Tap from software playback. Check your specific connection before setting up a linked game.",
           "type": "improvement"
         }
       ]
     },
     {
-      "id": "button-mapping",
-      "title": "Button Mapping",
-      "icon": "code",
-      "changes": [
-        {
-          "text": "Naga V2 Pro checks delayed Standard and Hypershift replies in both orders. Unstable readings still block changes. A repeated layer ID alone can’t authorize a new onboard macro upload.",
-          "type": "bug-fix",
-          "targets": {
-            "pids": [
-              "00A7",
-              "00A8"
-            ]
-          }
-        },
-        {
-          "text": "Live button changes recheck the profile, side plate and focus where applicable. Recovery handles only attempted writes.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "The app reports when assigning or replacing Perfect 180 changes slot 1.",
-          "type": "improvement",
-          "targets": {
-            "pids": [
-              "00EA",
-              "00EB",
-              "B005",
-              "B007"
-            ]
-          }
-        },
-        {
-          "text": "On Tartarus V2 and Pro, assign Hypershift on Standard, choose Save locally and edit the second layer for that keymap. Hold Hypershift for those actions. Unassigned keys keep their Standard actions.",
-          "type": "new-feature",
-          "targets": {
-            "pids": [
-              "022B",
-              "0244"
-            ]
-          }
-        },
-        {
-          "text": "Releasing a key ends its original action even if you changed direction or keymap. Save imported assignments to enable them, check Local playback and keep the app running. Replacing default keys on Windows still needs a compatible filter.",
-          "type": "bug-fix",
-          "targets": {
-            "pids": [
-              "022B",
-              "0244"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "docks-and-receivers",
-      "title": "Docks & Receivers",
-      "icon": "polling",
-      "changes": [
-        {
-          "text": "Original Mouse Dock Pro: pairing and scans use the mouse connection. Customize > Check connection distinguishes an empty list, a sleeping mouse and a failed read. Charging does not pair a mouse.",
-          "type": "bug-fix",
-          "targets": {
-            "pids": [
-              "00A4"
-            ]
-          }
-        },
-        {
-          "text": "Overview separates compatible receivers from the active connection. Unplugging a receiver cannot redirect its queued mouse edit to a cable.",
-          "type": "improvement"
-        }
-      ]
-    },
-    {
-      "id": "calibration",
-      "title": "Calibration",
-      "icon": "polling",
-      "changes": [
-        {
-          "text": "Mouse surface calibration waits for the sensor to settle and checks that the session ended.",
-          "type": "improvement",
-          "targets": {
-            "capabilities": [
-              "calibration"
-            ]
-          }
-        },
-        {
-          "text": "For USB thumbstick calibration, center the stick and press and release the left bumper or choose Next. Trigger calibration uses timed holds. Leaving the wizard cancels unsubmitted steps.",
-          "type": "improvement",
-          "targets": {
-            "pids": [
-              "0A45",
-              "0A4C",
-              "0A57",
-              "0A5A",
-              "0A74",
-              "0A75",
-              "0A7C",
-              "0A7D",
-              "1025",
-              "1030"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "lighting-studio",
-      "title": "Lighting Studio",
+      "id": "lighting-audio",
+      "title": "Brightness, power and audio",
       "icon": "lighting",
       "changes": [
-        {
-          "text": "Switch between Studio, Quick Effects, Lighting Scenes, Ambient and Wi-Fi Lights. Trying a quick effect preserves the scene draft.",
-          "type": "improvement"
-        },
-        {
-          "text": "Collapse side panels, resize the timeline workspace or name a new timeline directly in the save prompt.",
-          "type": "improvement"
-        },
-        {
-          "text": "Fine-tune colors with Shade, keep eight swatches or sample a color with the eyedropper in an open Ambient preview.",
-          "type": "new-feature"
-        },
-        {
-          "text": "Canvas shortcuts: S (Selector), P (Pen), B (Paint Bucket), M (Move), C (Clear Selection). Right-click to copy, paste or reset. Clearing the last LED keeps the selection empty.",
-          "type": "new-feature"
-        },
-        {
-          "text": "Try a saved timeline under Lighting > Advanced Effects > Play. You can opt in to playing it when UnSynapsed opens for that device and profile. Stop ends the current session. Clear the startup checkbox to stop future starts, even while unplugged.",
-          "type": "new-feature",
-          "targets": {
-            "capabilities": [
-              "studio-lighting"
-            ]
-          }
-        },
-        {
-          "text": "Startup checks the approved timeline, device, receiver, profile and slot after Linked Games settles. Existing lighting owners take priority. Screen capture, Audio Meter and Reactive still require a manual start.",
-          "type": "improvement",
-          "targets": {
-            "capabilities": [
-              "studio-lighting"
-            ]
-          }
-        },
-        {
-          "text": "On the Tartarus V2 and wired DeathStalker V2 Pro Tenkeyless, Studio recognizes additional per-key lighting replies. You can check Tartarus V2 lighting while local playback is running.",
-          "type": "bug-fix",
-          "targets": {
-            "pids": [
-              "022B",
-              "0298"
-            ]
-          }
-        },
-        {
-          "text": "Stand actions follow renamed scenes. A newly imported scene can’t inherit a game, shortcut, stand, Hue or startup trigger by reusing an old name.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "If you have unsaved button edits, you can save, discard or keep editing before opening Studio or importing lighting.",
-          "type": "bug-fix"
-        }
-      ]
-    },
-    {
-      "id": "ambient",
-      "title": "Ambient Lighting",
-      "icon": "lighting",
-      "changes": [
-        {
-          "text": "Gamer Room > Ambient supports display selection on Windows, macOS and X11. Choose a region preset, drag its edges or enter percentages. Wayland uses the desktop monitor picker.",
-          "type": "new-feature"
-        },
-        {
-          "text": "Arrange devices in Studio to match your desk. Resize each one to change its share of the screen. Use One color for a shared average or Map colors to LEDs for supported individual lights and zones.",
-          "type": "new-feature",
-          "targets": {
-            "capabilities": [
-              "ambient-lighting"
-            ]
-          }
-        },
-        {
-          "text": "Preview the selected region without writing to the lights. The image stays in memory and closes when hidden. During playback, view up to eight sampled colors per device before blending.",
-          "type": "new-feature"
-        },
-        {
-          "text": "Set a refresh limit of 2–30 fps (default 5). Actual speed depends on capture and hardware; unchanged colors do not need repeated writes.",
-          "type": "improvement"
-        },
-        {
-          "text": "Adjust brightness, saturation, gamma, smoothing, linear averaging and the dark threshold. Set opacity and blend mode to mix Ambient with a timeline after turning off Reactive and Audio Meter layers.",
-          "type": "improvement"
-        },
-        {
-          "text": "On supported ARGB controllers, map strips around corners or arrange LEDs on fans. Link ports or set separate regions, layouts and refresh limits. The editor checks detected LED counts. Existing presets keep their per-port averages.",
-          "type": "new-feature",
-          "targets": {
-            "pids": [
-              "0F1F",
-              "0F2C"
-            ]
-          }
-        },
-        {
-          "text": "Include Ambient settings when saving the timeline keeps the layout and color choices. Choose your display and devices and start sharing yourself. Closing to the tray keeps Ambient running. Use Stop to end sharing.",
-          "type": "improvement"
-        },
-        {
-          "text": "Remember this display on Wayland can reuse your selection on compatible ScreenCast v4 or newer portals. Preview alone never authorizes playback. Restart Ambient after a reported lock, sleep or sharing interruption.",
-          "type": "new-feature",
-          "targets": {
-            "platforms": [
-              "linux"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "rgb-lighting",
-      "title": "RGB Lighting",
-      "icon": "lighting",
-      "changes": [
-        {
-          "text": "A connected keyboard cable takes priority over an idle receiver where supported. Starlight now twinkles independently on each key.",
-          "type": "bug-fix",
-          "targets": {
-            "categories": [
-              "keyboards",
-              "keypads"
-            ],
-            "capabilities": [
-              "rgb-lighting"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "id": "brightness-dimming",
-      "title": "Brightness & Dimming",
-      "icon": "lighting",
-      "changes": [
-        {
-          "text": "Brightness verification follows the edited zone and profile. A stale 100% reading from another zone or old idle rule no longer hides the outcome.",
-          "type": "bug-fix",
-          "targets": {
-            "capabilities": [
-              "brightness"
-            ]
-          }
-        },
         {
           "text": "Single-backlight keyboards such as BlackWidow Elite follow the active profile even when responses arrive late. The brightness slider stays in place during a refresh.",
           "type": "bug-fix",
@@ -654,14 +636,7 @@
               "00AB"
             ]
           }
-        }
-      ]
-    },
-    {
-      "id": "lighting-power",
-      "title": "Lighting & Power",
-      "icon": "lighting",
-      "changes": [
+        },
         {
           "text": "Under Lighting > Switch Off Lighting, supported devices can turn off lighting at sleep on Windows and macOS and at shutdown on Windows. These optional rules need the app open. Windows may shut down before the device responds.",
           "type": "new-feature",
@@ -672,49 +647,11 @@
           }
         },
         {
-          "text": "Disabling Manage device lighting cancels pending lighting work, including delayed backlight edits and brightness restoration. Other supported settings can still be saved.",
+          "text": "When you turn off Manage device lighting, the app cancels pending lighting work, including delayed backlight changes and brightness restoration. You can still save other supported settings.",
           "type": "bug-fix"
-        }
-      ]
-    },
-    {
-      "id": "lighting-import",
-      "title": "Synapse 3 lighting import",
-      "icon": "download",
-      "changes": [
-        {
-          "text": "Gamer Room > Studio > Import opens zipped .ChromaEffects packs. Review devices, effects, layer groups, opacity, LED counts and warnings before saving.",
-          "type": "new-feature"
         },
         {
-          "text": "Import selected timelines or all of them. Identical copies are skipped, existing names are protected and hardware lighting is unchanged.",
-          "type": "improvement"
-        },
-        {
-          "text": "Scenes with more than 32 layers split across timelines. Some key-triggered effects follow the timeline clock. Tidal layers and unknown layouts are skipped.",
-          "type": "compatibility"
-        },
-        {
-          "text": "Imported layouts for BlackWidow Chroma V2, DeathAdder Elite and Firefly Hard Edition are for offline preview only in these imported timelines.",
-          "type": "compatibility"
-        },
-        {
-          "text": "Before downgrading to 0.4.0, export a lighting backup in 0.5.0. Custom sizes and Ambient settings require lighting backup format 2; ordinary format 1 files still open in older builds.",
-          "type": "information"
-        },
-        {
-          "text": "If you edit a scene with hidden preview layers in 0.4.0, the older edit stays in place when you come back. The complete original can return as a separate numbered copy without links.",
-          "type": "bug-fix"
-        }
-      ]
-    },
-    {
-      "id": "audio-haptics",
-      "title": "Audio & Haptics",
-      "icon": "sparkles",
-      "changes": [
-        {
-          "text": "EQ edits wait for the preceding edit. Failed EQ or haptic changes request a fresh read to verify what the device kept.",
+          "text": "EQ changes wait for the previous edit to finish. A failed EQ or haptic edit gets a fresh read to check what the device kept.",
           "type": "bug-fix"
         },
         {
@@ -742,7 +679,7 @@
     },
     {
       "id": "testing",
-      "title": "Testing and acknowledgments",
+      "title": "Testing and contributors",
       "icon": "code",
       "changes": [
         {
@@ -755,7 +692,7 @@
         },
         {
           "type": "information",
-          "text": "Thank you to everyone who tested builds on physical hardware, shared device replies or returned with retest results."
+          "text": "Thanks to everyone who tested builds on real hardware, shared device replies or came back with retest results."
         }
       ]
     }

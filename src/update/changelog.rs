@@ -133,7 +133,7 @@ pub struct Document {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
-    id: String,
+    pub(crate) id: String,
     pub title: String,
     pub icon: String,
     #[serde(deserialize_with = "objects")]
