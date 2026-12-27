@@ -341,6 +341,39 @@ impl Control {
                 extended: true,
                 zone: 0,
             } if l.pid == 0x67 => trinity_brightness(l, slot),
+            Self::Brightness {
+                tx: 0x1f,
+                extended: true,
+                zone: 0,
+            } if l.pid == 0x00cc && l.io.paired_receiver().is_none() => {
+                match l.request(0x1f, 15, 0x84, 3, &[slot, 0]) {
+                    Ok(b) => {
+                        ensure!(
+                            b.len() == 3 && b[..2] == [slot, 0],
+                            "Invalid brightness response"
+                        );
+                        Ok(Value::Brightness(b[2]))
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<crate::link::DeviceStatus>()
+                            .and_then(|status| status.code_for(l.pid))
+                            == Some(3) =>
+                    {
+                        let mut common = None;
+                        for zone in [1, 4, 10] {
+                            let level = Control::Zone { tx: 0x1f, zone }.read_at(l, slot)?;
+                            ensure!(
+                                common.is_none_or(|v| v == level),
+                                "Wheel, logo and underglow brightness differ. Check the individual zones"
+                            );
+                            common = Some(level);
+                        }
+                        common.context("No Basilisk brightness reading")
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             super::gamepad::STRIP_BRIGHTNESS => super::gamepad::strip_brightness(l, slot),
             Self::Brightness {
                 tx,

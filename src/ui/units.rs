@@ -64,6 +64,7 @@ pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
     pub(super) desktop_unavailable: bool,
     pub primary: Vec<u16>,
+    pub primary_lighting: BTreeMap<u16, Unit>,
     #[cfg(target_os = "macos")]
     pub menu_temperatures: bool,
     #[cfg(target_os = "macos")]
@@ -74,6 +75,7 @@ pub(super) struct Navigation {
     // An editor can outlive its USB arrival while a draft is still open.
     detached: bool,
     pub lighting_request: Option<(LightingPreference, bool)>,
+    pub device_lighting_request: Option<(Unit, bool)>,
     pub lighting_retry: Option<LightingPreference>,
     pub language_request: Option<Language>,
     pub game_lighting: bool,
@@ -104,6 +106,22 @@ impl Navigation {
 }
 
 impl App {
+    pub(super) fn set_device_lighting(&mut self, disabled: &std::collections::BTreeSet<String>) {
+        if &self.hardware.lighting_excluded != disabled {
+            self.worker.manage_device_lighting(disabled);
+            self.hardware.lighting_excluded.clone_from(disabled);
+            let hardware = &self.hardware;
+            let dedicated = route(self.pid).pid;
+            self.studio.startup.retain(|target, _| {
+                let pid = match *target {
+                    crate::studio::Output::Product(model) => hardware.profile_connection(model),
+                    _ => Some(dedicated),
+                };
+                pid.is_none_or(|pid| !hardware.lighting_opted_out(pid))
+            });
+        }
+    }
+
     pub(super) fn set_lighting_management(&mut self, enabled: bool) {
         let disabled = !enabled;
         if self.hardware.lighting_disabled == disabled {
@@ -293,6 +311,37 @@ impl Window {
             self.primary.run(|| f(&mut self.main))
         }
     }
+    fn change_device_lighting(&mut self, unit: Unit, enabled: bool) {
+        // Never accept a cached model or a previous arrival as permission.
+        if unit.bluetooth
+            || !self.main.inventory_available()
+            || !self.main.hardware.units.contains(&unit)
+                && !self.main.hardware.arrivals.values().any(|&u| u == unit)
+        {
+            self.foreground(|app| app.info("The device reconnected. Read the settings again."));
+            return;
+        }
+        let mut disabled = self.main.hardware.lighting_excluded.clone();
+        if enabled {
+            disabled.remove(&unit.folder());
+        } else {
+            disabled.insert(unit.folder());
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                app.set_device_lighting(&disabled);
+            }
+        }
+        let saved = self
+            .primary
+            .run(|| self.main.save_device_lighting(disabled.clone()));
+        if saved && enabled {
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                app.set_device_lighting(&disabled);
+            }
+        } else if !saved {
+            self.foreground(|app| app.info(LightingPreference::Management.failure()));
+        }
+    }
+
     fn change_lighting(&mut self, preference: LightingPreference, enabled: bool) {
         use LightingPreference::{Games, Management};
         if preference == Games && self.main.hardware.lighting_disabled {
@@ -434,6 +483,7 @@ impl Window {
                 app
             });
             app.set_lighting_management(!self.main.hardware.lighting_disabled);
+            app.set_device_lighting(&self.main.hardware.lighting_excluded);
             app.devices.game_lighting = game_lighting;
             app.devices.lighting_retry = self.main.devices.lighting_retry;
             if Some(unit) != active {
@@ -469,6 +519,18 @@ impl Window {
             }
         }
         let primary = desktop::device_pids(&self.main.hardware);
+        let primary_lighting = primary
+            .iter()
+            .filter_map(|&pid| {
+                let actual = self
+                    .main
+                    .hardware
+                    .dock_route(pid)
+                    .map_or(pid, |route| route.pid);
+                self.main.hardware.arrival(actual).map(|unit| (pid, unit))
+            })
+            .collect();
+
         if let Some(unit) = active {
             let app = self.peers.get_mut(&unit).unwrap();
             app.devices.detached = !root_available || !units.contains(&unit);
@@ -482,6 +544,7 @@ impl Window {
                 welcome.other_features = other_features;
             }
             app.devices.primary = primary;
+            app.devices.primary_lighting = primary_lighting;
             app.devices.cards.clone_from(&cards);
         } else if let Some(welcome) = &mut self.main.welcome {
             welcome.other_features = other_features;
@@ -805,6 +868,11 @@ impl eframe::App for Window {
             {
                 self.foreground(|app| app.info("Could not save the display preference."));
             }
+            root.ctx().request_repaint();
+        }
+        if let Some((unit, enabled)) = self.foreground(|a| a.devices.device_lighting_request.take())
+        {
+            self.change_device_lighting(unit, enabled);
             root.ctx().request_repaint();
         }
         if let Some((preference, enabled)) = lighting {

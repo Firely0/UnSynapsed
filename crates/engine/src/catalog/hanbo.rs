@@ -214,7 +214,7 @@ impl<T: Wire> Controller<T> {
         // Brightness changes and their rollback share this command. A
         // handoff must leave the independent radiator feed usable.
         if cmd == 0x70 {
-            crate::catalog::scenes::require_management()?;
+            crate::catalog::scenes::require_device_management(PID)?;
         }
         let reply = self.device.exchange(cmd, args);
         self.healthy = reply.as_ref().is_ok_and(|r| r[..2] == [cmd + 1, 2]);

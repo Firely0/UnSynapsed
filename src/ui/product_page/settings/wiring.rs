@@ -188,15 +188,15 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
                 remove = Some(0);
             }
             ui.end_row();
-            for i in 1..count {
+            for (i, length) in entry.lengths.iter_mut().enumerate().skip(1) {
                 ui.label(format!(
                     "{} {}",
                     if fan { tr("Fan") } else { tr("LED Strip") },
                     i + 1
                 ));
                 ui.push_id(i, |ui| {
-                    let max = max_for(entry.lengths[i]);
-                    count_field(ui, fan, &mut entry.lengths[i], max);
+                    let max = max_for(*length);
+                    count_field(ui, fan, length, max);
                 });
                 if small(ui, tr("Remove")).clicked() {
                     remove = Some(i);

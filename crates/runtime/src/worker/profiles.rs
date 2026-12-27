@@ -168,7 +168,7 @@ fn select_existing(
     };
     ticket.check(&before, &dest)?;
     if old != id {
-        lighting_groups::temporary_lighting(blocked, || {
+        lighting_groups::temporary_device_lighting(link.pid, blocked, || {
             live.end_games(link, &Default::default())?;
             live.stop_preview(link, None)
         })?;
@@ -284,7 +284,7 @@ impl Session {
         {
             active.release(l, &selected)?;
             if active.lighting.is_some() {
-                lighting_groups::temporary_lighting(&self.lighting_revoked, || {
+                lighting_groups::temporary_device_lighting(l.pid, &self.lighting_revoked, || {
                     self.lighting.stop(l, Target::Mouse)?;
                     self.live.stop(l, Target::Mouse)
                 })?;

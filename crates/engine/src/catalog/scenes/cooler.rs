@@ -145,6 +145,10 @@ impl Cooler {
         Ok(())
     }
     pub(super) fn stop(&mut self) -> Result<()> {
+        if !super::device_pid_allowed(PID) {
+            self.lights.relinquish();
+            return Ok(());
+        }
         self.lights.stop()
     }
     pub(super) fn relinquish(&mut self) {

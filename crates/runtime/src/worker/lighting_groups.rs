@@ -75,7 +75,78 @@ pub(super) fn temporary_lighting(
     while_managed(blocked, action).unwrap_or(Ok(()))
 }
 
+pub(super) fn temporary_device_lighting(
+    pid: u16,
+    blocked: &Arc<AtomicBool>,
+    action: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !scenes::device_pid_allowed(pid) {
+        return Ok(());
+    }
+    let result = temporary_lighting(blocked, || scenes::with_device_target(pid, action));
+    if scenes::device_pid_allowed(pid) {
+        result
+    } else {
+        Ok(())
+    }
+}
+
 impl Session {
+    fn lighting_unit(&self, pid: u16) -> Option<Unit> {
+        let pid = ROUTES.iter().find(|r| r.id == pid).map_or(pid, |r| r.pid);
+        self.arrival(pid)
+    }
+
+    pub(super) fn device_lighting_allowed(&self, pid: u16) -> bool {
+        self.lighting_unit(pid)
+            .is_none_or(scenes::device_lighting_allowed)
+    }
+
+    pub(super) fn reconcile_device_lighting(&mut self) {
+        let ids: Vec<_> = self.usb.iter().chain(self.radios.keys()).copied().collect();
+        let mut routes = self.arrivals.clone();
+        for &pid in &ids {
+            if let Some(unit) = self.lighting_unit(pid) {
+                routes.insert(pid, unit);
+            }
+        }
+        for r in ROUTES {
+            if let Some(unit) = self.lighting_unit(r.id) {
+                routes.insert(r.id, unit);
+            }
+        }
+        scenes::device_lighting_routes(routes);
+        let pending = scenes::device_lighting_pending();
+        let keep: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&pid| self.device_lighting_allowed(pid))
+            .collect();
+        if keep.len() != ids.len() {
+            // The dedicated editor shares one physical transport for mouse
+            // and dock. Drop only its lighting players, not polling/input.
+            if self
+                .link
+                .as_ref()
+                .is_some_and(|l| !self.device_lighting_allowed(l.pid))
+            {
+                self.live = Default::default();
+                self.lighting = Default::default();
+                self.games.forget_dedicated();
+                if let Some(local) = &mut self.local_profile {
+                    local.lighting = None;
+                }
+            }
+            if !keep.contains(&crate::catalog::emote::PID) {
+                self.emote = Default::default();
+            }
+            self.retain_lighting(&keep);
+        }
+        if let Some(generation) = pending {
+            scenes::finish_device_lighting(generation);
+        }
+    }
+
     /// Drop stale frames and dimming rules without writing a restoration
     /// over a new controller. Preserve every unrelated device.
     pub(super) fn retain_lighting(&mut self, ids: &[u16]) {
@@ -171,6 +242,7 @@ impl Session {
         let master = receiver.unwrap_or(pid);
         anyhow::ensure!(
             !self.lighting_disabled
+                && self.device_lighting_allowed(pid)
                 && self.usb.contains(&master)
                 && (receiver.is_none()
                     || (!self.usb.contains(&pid) && crate::pairing::supports(master, pid))),
@@ -457,6 +529,31 @@ impl Session {
             !self.lighting_disabled || !job.writes_lighting(),
             scenes::MANAGEMENT_DISABLED
         );
+        if job.writes_lighting() {
+            let target = match job {
+                Job::Backlight(r) => Some(r.pid),
+                Job::Switchblade(unit, _) => Some(unit.pid),
+                Job::Apply(..) | Job::ReviewOnboard(_) | Job::StoreOnboard(_) => {
+                    self.link.as_ref().map(|l| l.pid)
+                }
+                _ => job.arrival_pid(),
+            };
+            if let Some(pid) = target {
+                anyhow::ensure!(
+                    self.device_lighting_allowed(pid),
+                    scenes::MANAGEMENT_DISABLED
+                );
+            }
+            if let Job::Scene(_, arrivals) | Job::StartupScene(_, arrivals, _) = job {
+                anyhow::ensure!(
+                    arrivals
+                        .values()
+                        .copied()
+                        .all(scenes::device_lighting_allowed),
+                    scenes::MANAGEMENT_DISABLED
+                );
+            }
+        }
         if matches!(job, Job::StartupScene(..)) {
             // The worker checks ownership in play_startup without yielding
             // a game or releasing a dimmer on the way there.
@@ -502,6 +599,12 @@ impl Session {
         }
         if let Job::Scene(group, arrivals) = job {
             self.check_screen_group(group, arrivals)?;
+        }
+        if let Some(pid) = job.arrival_pid()
+            && !self.device_lighting_allowed(pid)
+            && !job.writes_lighting()
+        {
+            return Ok(());
         }
         self.yield_game_lights(job)?;
         let pid = match job {
@@ -685,6 +788,9 @@ impl Session {
                 return report;
             };
             for target in [Target::Mouse, Target::Dock] {
+                if !self.device_lighting_allowed(connection.pid) {
+                    continue;
+                }
                 if target == Target::Dock && connection.paired().is_none() {
                     continue;
                 }
@@ -721,6 +827,9 @@ impl Session {
         }
         let managed = self.extra.power_status();
         for (pid, (unit, slot)) in request.targets.products {
+            if !self.device_lighting_allowed(pid) {
+                continue;
+            }
             let result = (|| {
                 ensure!(scenes::adaptive::candidate(pid), "No live lighting channel");
                 let scope = self.catalog_lighting_scope(pid, Some(unit))?;
@@ -751,6 +860,37 @@ impl Session {
 mod tests {
     use super::*;
     use crate::brightness::{Request, Targets, Turns};
+    #[test]
+    fn device_lighting_reconciliation_preserves_other_arrivals() {
+        let a = Unit::new(0x025d, b"keyboard", 1);
+        let b = Unit::new(0x0f1f, b"accessory", 2);
+        let policy = scenes::DeviceLighting::default();
+        scenes::with_device_lighting(policy.clone(), || {
+            let mut session = Session {
+                usb: vec![a.pid, b.pid],
+                arrivals: [(a.pid, a), (b.pid, b)].into(),
+                ..Default::default()
+            };
+            session.reconcile_device_lighting();
+            policy.update(&[a.folder()].into());
+            session.reconcile_device_lighting();
+            assert!(!session.device_lighting_allowed(a.pid));
+            assert!(session.device_lighting_allowed(b.pid));
+            let blocked = Arc::default();
+            temporary_device_lighting(a.pid, &blocked, || panic!("paused device restoration"))
+                .unwrap();
+            temporary_device_lighting(b.pid, &blocked, || Ok(())).unwrap();
+            let next = Unit::new(a.pid, b"keyboard", 3);
+            session.arrivals.insert(a.pid, next);
+            session.reconcile_device_lighting();
+            assert!(!session.device_lighting_allowed(a.pid));
+            let replacement = Unit::new(a.pid, b"different keyboard", 4);
+            session.arrivals.insert(a.pid, replacement);
+            session.reconcile_device_lighting();
+            assert!(session.device_lighting_allowed(a.pid));
+        });
+    }
+
     #[test]
     fn starting_and_stopping_rules_never_acquires_a_later_arrival() {
         let pid = 0x025d;

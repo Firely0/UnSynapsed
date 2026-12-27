@@ -25,6 +25,7 @@ use crate::product::{Preference, StageOptions, preference_key};
 #[derive(Default)]
 pub(super) struct Browser {
     pub lighting_disabled: bool,
+    pub lighting_excluded: std::collections::BTreeSet<String>,
     // A valid empty scan is different from startup or an inventory outage.
     pub(super) inventory_current: bool,
     // Only for comparing the next successful scan with the worker's retained
@@ -314,8 +315,13 @@ impl Browser {
         }
         ids
     }
+    pub(super) fn lighting_opted_out(&self, pid: u16) -> bool {
+        let pid = self.dock_route(pid).map_or(pid, |route| route.pid);
+        self.arrival(pid)
+            .is_some_and(|unit| self.lighting_excluded.contains(&unit.folder()))
+    }
     pub(super) fn allows_lighting(&self, pid: u16) -> bool {
-        if self.lighting_disabled {
+        if self.lighting_disabled || self.lighting_opted_out(pid) {
             return false;
         }
         #[cfg(windows)]
@@ -329,7 +335,7 @@ impl Browser {
         _pid: u16,
         paused: &'static str,
     ) -> Option<&'static str> {
-        if self.lighting_disabled {
+        if self.lighting_disabled || self.lighting_opted_out(_pid) {
             return Some(paused);
         }
         #[cfg(windows)]
@@ -1452,7 +1458,7 @@ impl App {
                     && (show_single || !matches!(c, Control::Dpi { .. }))
             }) {
                 ui.push_id((pid, &name, "draft", i), |ui| {
-                    if self.hardware.lighting_disabled && c.device_lighting() {
+                    if (self.hardware.lighting_disabled || self.hardware.lighting_opted_out(pid)) && c.device_lighting() {
                         caption(ui, trf!("{0} · Manage device lighting is off in Settings.", tr(c.label())));
                         return;
                     }
@@ -1626,6 +1632,8 @@ impl App {
             pid,
             self.hardware.readings.iter().map(|(c, _, _)| *c),
         );
+        let lighting_blocked =
+            self.hardware.lighting_disabled || self.hardware.lighting_opted_out(pid);
         for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
             if keyboard_backlight.is_some() && matches!(c, Control::Zone { zone: 5, .. }) {
                 continue;
@@ -1648,7 +1656,7 @@ impl App {
                 continue;
             }
             ui.push_id((pid, &name, prefer_saved, i), |ui| {
-                if self.hardware.lighting_disabled && c.device_lighting() {
+                if lighting_blocked && c.device_lighting() {
                     caption(ui, trf!("{0} · Manage device lighting is off in Settings.", tr(c.label())));
                     return;
                 }

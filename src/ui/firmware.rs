@@ -11,14 +11,87 @@ use crate::catalog::{
 };
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+const CACHE_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedPublication {
+    checked: u64,
+    publication: Publication,
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn cache_path(model: u16) -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::storage::directory()?.join(format!("firmware-{model:04x}.json")))
+}
+
+fn load_cache(model: u16) -> Option<CachedPublication> {
+    let bytes = crate::storage::read_optional(&cache_path(model).ok()?).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_cache(model: u16, entry: &CachedPublication) -> anyhow::Result<()> {
+    let path = cache_path(model)?;
+    let _lock = crate::storage::lock(&path)?;
+    let original = crate::storage::read_optional(&path)?;
+    crate::storage::persist_checked(&path, original.as_deref(), entry)
+}
+
+// A persisted reading is historical, not proof of the currently attached firmware.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedInstalled {
+    checked: u64,
+    device: Option<Version>,
+    receiver: Option<Version>,
+    stream: Option<[u8; 3]>,
+}
+
+fn installed_path(target: Target, unit: Unit) -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::storage::directory()?.join(format!(
+        "firmware-installed-{:04x}-{:04x}-{}.json",
+        target.pid,
+        target.transport(),
+        unit.persistent().folder()
+    )))
+}
+
+fn load_installed(target: Target, unit: Unit) -> Option<CachedInstalled> {
+    let bytes = crate::storage::read_optional(&installed_path(target, unit).ok()?).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_installed(target: Target, unit: Unit, entry: &CachedInstalled) -> anyhow::Result<()> {
+    let path = installed_path(target, unit)?;
+    let _lock = crate::storage::lock(&path)?;
+    let original = crate::storage::read_optional(&path)?;
+    crate::storage::persist_checked(&path, original.as_deref(), entry)
+}
+
+fn remaining(checked: u64, now: u64) -> u64 {
+    if checked > now {
+        return 0;
+    }
+    CACHE_SECONDS.saturating_sub(now - checked)
+}
+
 #[derive(Default)]
 pub(super) struct State {
     target: Option<Target>,
+    checked: Option<u64>,
+    cache_model: Option<u16>,
     unit: Option<Unit>,
     incoming: Option<Receiver<Result<Publication, String>>>,
     reference: Option<Result<Publication, String>>,
+    lookup_error: Option<String>,
     reading: Option<RequestId>,
     installed: Option<Result<Installed, String>>,
+    historical: Option<CachedInstalled>,
+    installed_cache: Vec<(Target, Unit, Installed)>,
 }
 
 impl State {
@@ -28,9 +101,27 @@ impl State {
     fn select(&mut self, browser: &hardware::Browser, target: Option<Target>) {
         let unit = target.and_then(|t| browser.arrivals.get(&t.transport()).copied());
         if self.target != target || self.unit != unit {
+            let mut installed_cache = std::mem::take(&mut self.installed_cache);
+            installed_cache.retain(|(t, u, _)| browser.arrivals.get(&t.transport()) == Some(u));
+            if let (Some(t), Some(u), Some(Ok(value))) =
+                (self.target, self.unit, self.installed.take())
+                && browser.arrivals.get(&t.transport()) == Some(&u)
+            {
+                installed_cache.retain(|(key, arrival, _)| *key != t || *arrival != u);
+                installed_cache.push((t, u, value));
+            }
+            let installed = target.zip(unit).and_then(|(t, u)| {
+                let index = installed_cache
+                    .iter()
+                    .position(|(key, arrival, _)| *key == t && *arrival == u)?;
+                Some(Ok(installed_cache.swap_remove(index).2))
+            });
             *self = Self {
                 target,
                 unit,
+                installed,
+                installed_cache,
+                historical: target.zip(unit).and_then(|(t, u)| load_installed(t, u)),
                 ..Self::default()
             };
         }
@@ -38,25 +129,47 @@ impl State {
     fn request(&mut self, ctx: &Context, model: u16) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
-        self.installed = None;
-        self.reference = None;
+        self.cache_model = Some(model);
+        self.lookup_error = None;
         match std::thread::Builder::new()
             .name("firmware-check".into())
             .spawn(move || {
-                let _ = tx.send(publication::check(model).map_err(|e| e.to_string()));
+                let result = publication::check(model).map_err(|e| e.to_string());
+                if let Ok(info) = &result {
+                    // Persist even if the settings page has been closed.
+                    if let Ok(bytes) = serde_json::to_vec(info)
+                        && let Ok(publication) = serde_json::from_slice(&bytes)
+                    {
+                        let _ = save_cache(
+                            model,
+                            &CachedPublication {
+                                checked: now_seconds(),
+                                publication,
+                            },
+                        );
+                    }
+                }
+                let _ = tx.send(result);
                 ctx.request_repaint();
             }) {
             Ok(_) => self.incoming = Some(rx),
-            Err(e) => self.reference = Some(Err(e.to_string())),
+            Err(e) => self.lookup_error = Some(e.to_string()),
         }
     }
     fn poll(&mut self) {
         if let Some(rx) = &self.incoming {
-            self.reference = Some(match rx.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Disconnected) => Err("Firmware lookup stopped.".into()),
+            match rx.try_recv() {
+                Ok(Ok(info)) => {
+                    self.checked = Some(now_seconds());
+                    self.reference = Some(Ok(info));
+                    self.lookup_error = None;
+                }
+                Ok(Err(reason)) => self.lookup_error = Some(reason),
+                Err(TryRecvError::Disconnected) => {
+                    self.lookup_error = Some("Firmware lookup stopped.".into())
+                }
                 Err(TryRecvError::Empty) => return,
-            });
+            }
             self.incoming = None;
         }
     }
@@ -68,11 +181,26 @@ impl State {
     ) {
         if request.is_some() && self.reading == request && self.target == Some(target) {
             self.reading = None;
-            self.installed = Some(result);
+            if let (Some(unit), Ok(value)) = (self.unit, &result)
+                && (value.device.is_some() || value.receiver.is_some() || value.stream.is_some())
+            {
+                let entry = CachedInstalled {
+                    checked: now_seconds(),
+                    device: value.device,
+                    receiver: value.receiver,
+                    stream: value.stream,
+                };
+                let _ = save_installed(target, unit, &entry);
+                self.historical = Some(entry);
+            }
+            // A failed refresh must not erase a successful read for this arrival.
+            if result.is_ok() || !matches!(&self.installed, Some(Ok(_))) {
+                self.installed = Some(result);
+            }
         }
     }
     pub(super) fn stopped(&mut self, reason: &str) {
-        if self.reading.take().is_some() {
+        if self.reading.take().is_some() && !matches!(&self.installed, Some(Ok(_))) {
             self.installed = Some(Err(reason.into()));
         }
     }
@@ -212,59 +340,43 @@ impl App {
             let selected = target(&self.hardware, pid);
             self.firmware.select(&self.hardware, Some(selected));
             self.firmware.poll();
-            let published = publication::available(p.model);
-            if published {
-                caption(
-                    ui,
-                    tr(
-                        "Checking sends the model ID to Razer. Use Razer’s updater to install firmware.",
-                    ),
-                );
-            } else {
-                caption(
-                    ui,
-                    tr("Use Razer Support to check for firmware for this model."),
-                );
-            }
-            if p.family == "Laptop" {
-                caption(
-                    ui,
-                    tr("Check BIOS and embedded controller updates separately on Razer Support."),
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                if published
-                    && primary(
-                        ui,
-                        tr("Check firmware"),
-                        !self.firmware.busy() && self.pending.is_none() && !self.pair.busy(),
-                    )
-                {
-                    self.firmware.request(ui.ctx(), p.model);
-                    if selected.readable() {
-                        if !self.stopped
-                            && self.firmware.unit.is_some_and(|u| !u.bluetooth)
-                            && let Ok(id) = self.submit(Job::Firmware(selected))
-                        {
-                            self.firmware.reading = Some(id);
-                        } else {
-                            self.firmware.installed =
-                                Some(Err("Reconnect the device and try again.".into()));
-                        }
-                    }
+            if self.firmware.cache_model != Some(p.model) {
+                self.firmware.cache_model = Some(p.model);
+                if let Some(entry) = load_cache(p.model) {
+                    self.firmware.checked = Some(entry.checked);
+                    self.firmware.reference = Some(Ok(entry.publication));
                 }
-                self.website_link(ui, tr("Razer Support"), support(p));
-            });
+            }
+            let wait = self
+                .firmware
+                .checked
+                .map_or(0, |t| remaining(t, now_seconds()));
+            let cooldown = publication::cooldown_remaining(p.model);
+            if cooldown > 0 {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            let online_available = publication::available(p.model);
+            if let Some(reason) = &self.firmware.lookup_error {
+                caption(
+                    ui,
+                    trf!("Couldn’t check Razer’s listing. {0}", notice(reason)),
+                );
+            }
             if self.firmware.busy() {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     caption(ui, tr("Checking firmware…"));
                 });
-                return;
             }
-            let Some(reference) = &self.firmware.reference else {
-                return;
-            };
+            let empty = Ok(Publication::default());
+            let reference = self.firmware.reference.as_ref().unwrap_or(&empty);
+            let historical = self.firmware.historical.as_ref().map(|entry| Installed {
+                device: entry.device,
+                receiver: entry.receiver,
+                stream: entry.stream,
+            });
+            let live = matches!(&self.firmware.installed, Some(Ok(_)));
             let current = match &self.firmware.installed {
                 Some(Ok(versions)) => Some(versions),
                 Some(Err(reason)) => {
@@ -272,13 +384,16 @@ impl App {
                         ui,
                         trf!("Couldn’t read the installed version. {0}", notice(reason)),
                     );
-                    None
+                    historical.as_ref()
                 }
-                None => None,
+                None => historical.as_ref(),
             };
             let published = match reference {
                 Ok(info) => {
-                    if info.device.is_none() && info.receiver.is_none() {
+                    if self.firmware.reference.is_some()
+                        && info.device.is_none()
+                        && info.receiver.is_none()
+                    {
                         caption(
                             ui,
                             tr(
@@ -296,6 +411,40 @@ impl App {
                     None
                 }
             };
+            let version_text =
+                |v: Option<Version>| v.map_or_else(|| tr("Unknown").to_owned(), |v| v.to_string());
+            let current_text = current
+                .and_then(|i| i.stream)
+                .map(|[a, b, c]| format!("{a}.{b}.{c}"))
+                .unwrap_or_else(|| version_text(current.and_then(|i| i.device)));
+            let latest_text = version_text(published.and_then(|p| p.device));
+            for (label, value) in [
+                (tr("Current firmware"), current_text),
+                (tr("Latest listed firmware"), latest_text),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.with_layout(
+                        eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(value).strong());
+                        },
+                    );
+                });
+            }
+            if let Some(entry) = &self.firmware.historical {
+                let age = now_seconds().saturating_sub(entry.checked) / 60;
+                let label = if age == 0 {
+                    "Last read: Just now".to_owned()
+                } else {
+                    format!("Last read: {age} min ago")
+                };
+                ui.label(if live {
+                    label
+                } else {
+                    format!("{label} · Cached — read again to verify")
+                });
+            }
             let needs = published.map_or(&[][..], |v| v.requires.as_slice());
             let applicable = prerequisites_met(&self.hardware, needs);
             if !applicable {
@@ -319,15 +468,25 @@ impl App {
             let guide = published
                 .filter(|_| applicable)
                 .and_then(|p| p.guide.clone());
-            if let Some([major, minor, build]) = current.and_then(|i| i.stream) {
-                ui.label(format!("{} {major}.{minor}.{build}", tr("Device")));
-            } else if let Some(line) = comparison(
-                tr(selected.device_label()),
-                current.and_then(|i| i.device),
-                published.and_then(|p| p.device),
-                guide.is_some(),
-            ) {
-                ui.label(line);
+            if live
+                && applicable
+                && current.and_then(|i| i.stream).is_none()
+                && let (Some(now), Some(latest)) = (
+                    current.and_then(|i| i.device),
+                    published.and_then(|p| p.device),
+                )
+            {
+                if guide.is_some() {
+                    if now == latest {
+                        ui.colored_label(GREEN, "Firmware is up to date");
+                    } else if now < latest {
+                        ui.colored_label(Color32::from_rgb(235, 160, 65), "Update available");
+                    } else {
+                        ui.colored_label(GREEN, "Installed firmware is newer");
+                    }
+                } else if now > latest {
+                    caption(ui, "Installed version is higher than the listed version");
+                }
             }
             if let Some(line) = comparison(
                 tr("Receiver"),
@@ -335,17 +494,86 @@ impl App {
                 published
                     .filter(|_| selected.has_receiver())
                     .and_then(|p| p.receiver),
-                guide.is_some(),
+                live && guide.is_some(),
             ) {
                 ui.label(line);
             }
-            if let Some(link) = guide {
-                self.website_link(ui, tr("Razer firmware updater guide"), link);
-                caption(
-                    ui,
-                    tr("Confirm your exact model and connection on Razer’s page before updating."),
-                );
-            }
+            ui.separator();
+            ui.vertical(|ui| {
+                let mut read_requested = false;
+                if online_available && {
+                    let enabled = !self.firmware.busy()
+                        && self.pending.is_none()
+                        && !self.pair.busy()
+                        && cooldown == 0;
+                    let width = ui.available_width();
+                    ui.add_enabled(
+                        enabled,
+                        Raised(
+                            Button::new(
+                                RichText::new(if cooldown > 0 {
+                                    format!("{} ({cooldown}s)", tr("Check firmware"))
+                                } else {
+                                    tr("Check firmware").to_owned()
+                                })
+                                .color(if enabled {
+                                    BG
+                                } else {
+                                    INK
+                                }),
+                            )
+                            .fill(if enabled { GREEN } else { TILE })
+                            .min_size(vec2(width, 32.)),
+                            false,
+                        ),
+                    )
+                    .clicked()
+                } {
+                    self.firmware.request(ui.ctx(), p.model);
+                    read_requested = true;
+                }
+                let width = ui.available_width();
+                let read_clicked = ui
+                    .add_enabled(
+                        selected.readable()
+                            && !self.firmware.busy()
+                            && self.pending.is_none()
+                            && !self.pair.busy(),
+                        Button::new(tr("Read installed firmware")).min_size(vec2(width, 28.)),
+                    )
+                    .clicked();
+                if selected.readable() && (read_requested || read_clicked) {
+                    {
+                        if !self.stopped
+                            && self.firmware.unit.is_some_and(|u| !u.bluetooth)
+                            && let Ok(id) = self.submit(Job::Firmware(selected))
+                        {
+                            self.firmware.reading = Some(id);
+                        } else {
+                            if !matches!(&self.firmware.installed, Some(Ok(_))) {
+                                self.firmware.installed =
+                                    Some(Err("Reconnect the device and try again.".into()));
+                            }
+                        }
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(checked) = self.firmware.checked {
+                    let age = now_seconds().saturating_sub(checked) / 60;
+                    let label = if age == 0 {
+                        "Last checked: Just now".to_owned()
+                    } else {
+                        format!("Last checked: {age} min ago")
+                    };
+                    ui.label(label).on_hover_text(if wait > 0 {
+                        "Cached result · Within 24 hours"
+                    } else {
+                        "Cached result · Refresh recommended"
+                    });
+                }
+                self.website_link(ui, tr("Razer Support"), guide.unwrap_or_else(|| support(p)));
+            });
         });
     }
 }
@@ -353,6 +581,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_cache_expires_after_one_day() {
+        assert_eq!(remaining(100, 100), 86400);
+        assert_eq!(remaining(100, 86499), 1);
+        assert_eq!(remaining(100, 86500), 0);
+        assert_eq!(remaining(100, 99), 0);
+    }
 
     #[test]
     fn comparison_requires_a_known_version_and_matching_prerequisites() {

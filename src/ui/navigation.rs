@@ -21,6 +21,9 @@ pub(super) enum Screen {
     LinkedDevices = 16,
     General = 17,
     Product = 18,
+    LightingSettings = 19,
+    Integrations = 20,
+    AboutSettings = 29,
 }
 
 /// The active top-level tab. These groups are UI state, never persisted IDs.
@@ -43,7 +46,12 @@ impl Screen {
             }
             Self::Macro => Workspace::Macros,
             Self::Games | Self::LinkedDevices => Workspace::Games,
-            Self::Settings | Self::Profiles | Self::General => Workspace::Settings,
+            Self::Settings
+            | Self::Profiles
+            | Self::General
+            | Self::LightingSettings
+            | Self::Integrations
+            | Self::AboutSettings => Workspace::Settings,
             Self::DockLighting | Self::Pairing => Workspace::Dock,
             Self::Product => Workspace::Product,
             Self::Customize

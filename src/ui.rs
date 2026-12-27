@@ -2549,6 +2549,12 @@ impl App {
                     Screen::Pairing => self.pairing(ui),
                     Screen::Games => self.games(ui),
                     Screen::Settings => self.preferences(ui),
+                    Screen::General => self.device_preferences(ui),
+                    Screen::AboutSettings => self.about_preferences(ui),
+                    Screen::LightingSettings => self.lighting_preferences(ui),
+                    Screen::Profiles => self.profile_preferences(ui),
+                    Screen::Integrations => self.integration_preferences(ui),
+                    Screen::Shortcuts => self.shortcuts(ui),
                     Screen::Lighting | Screen::DockLighting => self.lights(ui),
                     Screen::Power => self.power(ui),
                     Screen::Calibration => self.calibration(ui),
@@ -2565,7 +2571,6 @@ impl App {
                                             .allocate_exact_size(vec2(660., 646.), Sense::hover());
                                         self.scroll_panel(ui, r.min + vec2(30., 0.));
                                     }
-                                    Screen::Profiles => self.profiles(ui),
                                     _ => self.settings(ui),
                                 }
                             });

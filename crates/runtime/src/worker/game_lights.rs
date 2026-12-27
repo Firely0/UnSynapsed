@@ -224,6 +224,7 @@ impl Session {
             let mut ambiguous = BTreeSet::new();
             for &pid in self.usb.iter().chain(self.radios.keys()) {
                 if !scenes::game_candidate(pid)
+                    || !self.device_lighting_allowed(pid)
                     || power.contains_key(&pid)
                     || adaptive.contains_key(&pid)
                 {
@@ -260,6 +261,9 @@ impl Session {
                     (Output::Mouse, Target::Mouse, Kind::Mouse),
                     (Output::Dock, Target::Dock, Kind::Link),
                 ] {
+                    if !self.device_lighting_allowed(r.pid) {
+                        continue;
+                    }
                     if target == Target::Dock && r.paired().is_none() {
                         continue;
                     }

@@ -3062,6 +3062,12 @@ impl Session {
         evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
         *evidence = None;
+        let _lighting = if c.control.device_lighting() {
+            scenes::require_device_management(c.pid)?;
+            Some(scenes::device_target(c.pid))
+        } else {
+            None
+        };
         if let Some(SpecialSession::Hanbo(s)) = &mut self.1 {
             return s.apply(c);
         }

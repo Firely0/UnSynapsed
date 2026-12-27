@@ -528,7 +528,9 @@ impl App {
         v
     }
     pub(super) fn lighting_profile(&self, target: Output, name: &str) -> Option<Program> {
-        if self.hardware.lighting_disabled {
+        if self.hardware.lighting_disabled
+            || target.dedicated().is_some() && self.hardware.lighting_opted_out(route(self.pid).pid)
+        {
             return None;
         }
         let program = if let Output::Product(model) = target {
@@ -809,8 +811,17 @@ impl App {
             return false;
         }
         match t {
-            Output::Mouse => self.online && self.snap.slot > 0,
-            Output::Dock => self.online && self.snap.slot > 0 && route(self.pid).paired().is_some(),
+            Output::Mouse => {
+                self.online
+                    && self.snap.slot > 0
+                    && !self.hardware.lighting_opted_out(route(self.pid).pid)
+            }
+            Output::Dock => {
+                self.online
+                    && self.snap.slot > 0
+                    && route(self.pid).paired().is_some()
+                    && !self.hardware.lighting_opted_out(route(self.pid).pid)
+            }
             Output::Product(model) => self.panel(model).is_some(),
         }
     }
@@ -1194,6 +1205,51 @@ mod tests {
         }
         assert!(app.pending.is_none());
         assert_eq!(app.studio.running(target).unwrap().0, 17);
+    }
+
+    #[test]
+    fn lighting_settings_stop_is_only_shown_on_the_original_arrival() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"original", 1);
+        app.hardware.connected.push(pid);
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio.started(
+            17,
+            Run {
+                startup: None,
+                title: "Existing".into(),
+                targets: BTreeMap::from([(target, Program::Preset(Light::default()))]),
+                routes: BTreeMap::from([(target, (pid, unit))]),
+                game: false,
+                start: Instant::now(),
+            },
+        );
+        for (fresh, disabled) in [(true, false), (true, true), (false, false)] {
+            app.hardware.lighting_disabled = disabled;
+            if !fresh {
+                app.hardware
+                    .arrivals
+                    .insert(pid, Unit::new(pid, b"original", 2));
+            }
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                    ..Default::default()
+                },
+                |ui| app.lighting_preferences(ui),
+            );
+            let stop = frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape,
+                Shape::Text(text) if text.galley.text() == tr("Stop"))
+            });
+            assert_eq!(stop, fresh && !disabled);
+            assert!(app.pending.is_none());
+            assert_eq!(app.studio.running(target).unwrap().0, 17);
+        }
     }
 
     #[test]

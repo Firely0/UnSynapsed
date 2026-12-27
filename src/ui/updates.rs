@@ -436,90 +436,323 @@ fn structured_change(ui: &mut Ui, change: &Change) {
     );
 }
 
-type Highlights<'a> =
-    std::collections::BTreeMap<Vec<&'static str>, Vec<(&'a changelog::Section, &'a Change)>>;
+// Match each authored change once. Both the summary and the full notes
+// borrow the same entries, including the exact connected-device matches.
+struct ReleaseEntry<'a> {
+    change: &'a Change,
+    devices: Vec<&'static str>,
+}
 
-fn highlights<'a>(doc: &'a Document, devices: &[&Product]) -> Highlights<'a> {
-    let mut groups = Highlights::new();
-    for section in &doc.sections {
-        for change in &section.changes {
-            let mut names: Vec<_> = devices
+struct ReleaseSection<'a> {
+    section: &'a changelog::Section,
+    entries: Vec<ReleaseEntry<'a>>,
+}
+
+fn release_sections<'a>(doc: &'a Document, devices: &[&Product]) -> Vec<ReleaseSection<'a>> {
+    doc.sections
+        .iter()
+        .map(|section| ReleaseSection {
+            section,
+            entries: section
+                .changes
                 .iter()
-                .filter(|p| relevant(p, &change.targets))
-                .map(|p| p.name)
-                .collect();
-            names.sort_unstable();
-            names.dedup();
-            if !names.is_empty() {
-                groups.entry(names).or_default().push((section, change));
+                .map(|change| {
+                    let mut names: Vec<_> = devices
+                        .iter()
+                        .filter(|p| relevant(p, &change.targets))
+                        .map(|p| p.name)
+                        .collect();
+                    names.sort_unstable();
+                    names.dedup();
+                    ReleaseEntry {
+                        change,
+                        devices: names,
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+// Group related, explicitly targeted capabilities without guessing from prose.
+// A change spanning unrelated capabilities (or only PIDs/models) keeps its
+// authored section. This affects presentation only, never target eligibility.
+fn feature_heading(capability: &Capability) -> (&'static str, &'static str) {
+    match capability {
+        Capability::SmartPolling => ("Smart Polling", "polling"),
+        Capability::PollingRate | Capability::HighPollingRate => ("Polling Rate", "polling"),
+        Capability::Dpi
+        | Capability::SensitivityStages
+        | Capability::OnTheFlySensitivity
+        | Capability::SensitivityClutch => ("Sensitivity & DPI", "polling"),
+        Capability::SnapTap | Capability::SoftwareSnapTap => ("Snap Tap", "sparkles"),
+        Capability::StudioLighting => ("Lighting Studio", "lighting"),
+        Capability::AmbientLighting => ("Ambient Lighting", "lighting"),
+        Capability::SleepLighting | Capability::IdleLighting => ("Lighting & Power", "lighting"),
+        Capability::RgbLighting | Capability::LightingEffects => ("RGB Lighting", "lighting"),
+        Capability::Brightness | Capability::SmartDimming => ("Brightness & Dimming", "lighting"),
+        Capability::SmartReel => ("Smart-Reel", "polling"),
+        Capability::ScrollWheel => ("Scroll Wheel", "polling"),
+        Capability::ButtonMapping => ("Button Mapping", "code"),
+        Capability::Battery => ("Battery", "sparkles"),
+        Capability::Oled => ("OLED", "sparkles"),
+        Capability::Calibration => ("Calibration", "polling"),
+    }
+}
+
+fn summary_heading<'a>(section: &'a changelog::Section, change: &Change) -> (&'a str, &'a str) {
+    let capabilities = &change.targets.capabilities;
+    if let Some(first) = capabilities.first() {
+        let feature = feature_heading(first);
+        if capabilities
+            .iter()
+            .all(|cap| feature_heading(cap) == feature)
+        {
+            return feature;
+        }
+    }
+    // Legacy section names are exact aliases of the curated feature titles.
+    // Do not classify free-form change text or infer any device capability.
+    if section
+        .title
+        .eq_ignore_ascii_case("Ambient lighting and screen mapping")
+    {
+        return ("Ambient Lighting", "lighting");
+    }
+    if section
+        .title
+        .eq_ignore_ascii_case("Gamer Room and Lighting Studio")
+    {
+        return ("Lighting Studio", "lighting");
+    }
+    (&section.title, &section.icon)
+}
+
+fn summary_priority(title: &str) -> usize {
+    [
+        "Sensitivity & DPI",
+        "Polling Rate",
+        "Smart Polling",
+        "Gaming Mode",
+        "Snap Tap",
+        "Button Mapping",
+        "Scroll Wheel",
+        "Smart-Reel",
+        "Lighting Studio",
+        "Ambient Lighting",
+        "RGB Lighting",
+        "Brightness & Dimming",
+        "Lighting & Power",
+        "Docks & Receivers",
+        "Calibration",
+        "Battery",
+        "OLED",
+        "Audio & Haptics",
+    ]
+    .iter()
+    .position(|name| title.eq_ignore_ascii_case(name))
+    .unwrap_or(usize::MAX)
+}
+
+struct DeviceGroup<'a> {
+    names: &'a [&'static str],
+    changes: Vec<&'a Change>,
+}
+
+struct SummaryGroup<'a> {
+    title: &'a str,
+    icon: &'a str,
+    devices: Vec<DeviceGroup<'a>>,
+}
+
+fn summary_groups<'a>(sections: &'a [ReleaseSection<'_>]) -> Vec<SummaryGroup<'a>> {
+    let mut groups: Vec<SummaryGroup<'a>> = Vec::new();
+    for section in sections {
+        for entry in &section.entries {
+            if entry.devices.is_empty() {
+                continue;
+            }
+            let (title, icon) = summary_heading(section.section, entry.change);
+            let index = groups
+                .iter()
+                .position(|g| g.title.eq_ignore_ascii_case(title))
+                .unwrap_or_else(|| {
+                    groups.push(SummaryGroup {
+                        title,
+                        icon,
+                        devices: Vec::new(),
+                    });
+                    groups.len() - 1
+                });
+            let devices = &mut groups[index].devices;
+            if let Some(group) = devices
+                .iter_mut()
+                .find(|g| g.names == entry.devices.as_slice())
+            {
+                group.changes.push(entry.change);
+            } else {
+                devices.push(DeviceGroup {
+                    names: &entry.devices,
+                    changes: vec![entry.change],
+                });
             }
         }
     }
+    // Stable sorting keeps unrecognized headings and the authored entries
+    // in their original relative order.
+    groups.sort_by_key(|group| summary_priority(group.title));
     groups
 }
 
-fn structured_release(ui: &mut Ui, doc: &Document, devices: &[&Product], expanded: &mut bool) {
-    if let Some(date) = &doc.published_at {
-        caption(ui, date);
+const DEVICE_NOTE_FILL: Color32 = Color32::from_rgb(34, 43, 32);
+
+fn device_names(ui: &mut Ui, names: &[&str]) {
+    ui.add(Label::new(RichText::new(names.join(" · ")).color(GREEN)).wrap());
+}
+
+// Ordinary entries stay compact; only caution-worthy types get an extra label.
+// The kind remains available to the JSON author and validation tools.
+fn release_change(ui: &mut Ui, change: &Change) {
+    let caution = match change.kind {
+        Kind::BreakingChange => Some("Breaking change"),
+        Kind::Compatibility => Some("Compatibility"),
+        _ => None,
+    };
+    if let Some(label) = caution {
+        ui.add(Label::new(RichText::new(tr(label)).strong().color(SOFT)).wrap());
     }
-    if !doc.contributors.is_empty() {
-        ui.label(RichText::new(tr("Thanks to our contributors")).strong());
-        ui.add(
-            Label::new(
-                doc.contributors
-                    .iter()
-                    .map(|s| format!("@{s}"))
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            )
-            .wrap(),
-        );
-        ui.separator();
+    structured_change(ui, change);
+}
+
+fn relevant_summary(ui: &mut Ui, sections: &[ReleaseSection<'_>], expanded: &mut bool) {
+    let count = sections
+        .iter()
+        .flat_map(|section| &section.entries)
+        .filter(|entry| !entry.devices.is_empty())
+        .count();
+    if count == 0 {
+        return;
     }
-    let groups = highlights(doc, devices);
-    let count: usize = groups.values().map(Vec::len).sum();
-    if count > 0 {
-        let arrow = if *expanded { "−" } else { "+" };
-        let label = format!("{arrow}  {} ({count})", tr("Relevant to your devices"));
-        if ui
-            .add(
-                Button::new(RichText::new(label).color(GREEN))
-                    .wrap()
-                    .frame(false),
-            )
-            .clicked()
-        {
-            *expanded = !*expanded;
-        }
-        if *expanded {
-            for (names, entries) in groups {
-                Frame::new()
-                    .fill(Color32::from_rgb(34, 43, 32))
-                    .corner_radius(5)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.colored_label(GREEN, names.join(" · "));
-                        let mut previous = None;
-                        for (section, change) in entries {
-                            if previous != Some(&section.title) {
-                                structured_heading(ui, &section.title, &section.icon);
-                                previous = Some(&section.title);
-                            }
-                            structured_change(ui, change);
+    let arrow = if *expanded { "▾" } else { "▸" };
+    let label = format!("{arrow}  {} ({count})", tr("Relevant to your devices"));
+    if ui
+        .add(
+            Button::new(RichText::new(label).color(GREEN))
+                .wrap()
+                .frame(false),
+        )
+        .clicked()
+    {
+        *expanded = !*expanded;
+    }
+    if *expanded {
+        for group in summary_groups(sections) {
+            Frame::new()
+                .fill(DEVICE_NOTE_FILL)
+                .corner_radius(5)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    structured_heading(ui, group.title, group.icon);
+                    for (index, devices) in group.devices.iter().enumerate() {
+                        if index != 0 {
+                            ui.separator();
                         }
-                    });
-            }
+                        device_names(ui, devices.names);
+                        for change in &devices.changes {
+                            release_change(ui, change);
+                        }
+                    }
+                });
+            ui.add_space(4.);
         }
+    }
+    ui.separator();
+}
+
+// Preserve authored order. Consecutive entries for the same connected devices
+// share a highlight card; general notes cannot be swallowed by a device card.
+fn full_section(ui: &mut Ui, section: &ReleaseSection<'_>) {
+    structured_heading(ui, &section.section.title, &section.section.icon);
+    let mut entries = section.entries.as_slice();
+    while let Some((first, rest)) = entries.split_first() {
+        if first.devices.is_empty() {
+            release_change(ui, first.change);
+            entries = rest;
+            continue;
+        }
+        let count = 1 + rest
+            .iter()
+            .take_while(|entry| entry.devices == first.devices)
+            .count();
+        Frame::new()
+            .fill(DEVICE_NOTE_FILL)
+            .corner_radius(5)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                device_names(ui, &first.devices);
+                for entry in &entries[..count] {
+                    release_change(ui, entry.change);
+                }
+            });
+        entries = &entries[count..];
+    }
+}
+
+fn contributor_heart(ui: &mut Ui) {
+    // Draw the original green heart independently of the selected font.
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+    let c = rect.center();
+    let points = [
+        (0., -3.),
+        (-3., -7.),
+        (-6., -7.),
+        (-8., -4.),
+        (-8., -1.),
+        (-6., 2.),
+        (0., 7.),
+        (6., 2.),
+        (8., -1.),
+        (8., -4.),
+        (6., -7.),
+        (3., -7.),
+        (0., -3.),
+    ];
+    ui.painter().add(Shape::line(
+        points.into_iter().map(|(x, y)| c + vec2(x, y)).collect(),
+        Stroke::new(1.5, GREEN),
+    ));
+}
+
+fn structured_release(ui: &mut Ui, doc: &Document, devices: &[&Product], expanded: &mut bool) {
+    if !doc.contributors.is_empty() {
+        ui.horizontal(|ui| {
+            contributor_heart(ui);
+            ui.add(Label::new(RichText::new(tr("Thanks to our contributors")).strong()).wrap());
+        });
+        ui.horizontal_wrapped(|ui| {
+            for name in &doc.contributors {
+                ui.label(RichText::new(format!("@{name}")).color(GREEN));
+            }
+        });
         ui.separator();
     }
+    let sections = release_sections(doc, devices);
+    relevant_summary(ui, &sections, expanded);
     heading(ui, tr("Full changelog"));
-    for section in &doc.sections {
-        ui.add_space(8.);
-        structured_heading(ui, &section.title, &section.icon);
-        for change in &section.changes {
-            structured_change(ui, change);
-        }
+    for section in &sections {
+        Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(5)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.;
+                full_section(ui, section);
+            });
+        ui.add_space(6.);
     }
 }
 
@@ -541,6 +774,31 @@ fn preview_body(ui: &mut Ui, preview: &Preview) {
     }
 }
 
+// The release date belongs to the validated bundled document, not the
+// system clock or a remote preview. Wrap only when the header is narrow.
+fn release_header(ui: &mut Ui, artwork: &art::Artwork, version: &str, date: Option<&str>) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+        artwork.draw(ui, "home", rect);
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("UnSynapsed {version}"))
+                            .strong()
+                            .size(21.),
+                    )
+                    .wrap(),
+                );
+                if let Some(date) = date {
+                    caption(ui, date);
+                }
+            });
+        });
+    });
+}
+
 fn release_notes(
     ui: &mut Ui,
     view: Notes,
@@ -548,6 +806,7 @@ fn release_notes(
     devices: &[&Product],
     expanded: &mut bool,
     open: &mut Option<String>,
+    artwork: &art::Artwork,
 ) -> bool {
     let offered = matches!(view, Notes::Offered);
     heading(
@@ -566,6 +825,7 @@ fn release_notes(
     } else {
         Some(changelog::TAG)
     };
+    let doc = if offered { None } else { changelog::current() };
     ScrollArea::vertical()
         .id_salt(("changelog", tag))
         .max_height((ui.ctx().content_rect().height() - 168.).clamp(48., 510.))
@@ -573,20 +833,18 @@ fn release_notes(
             ui.set_width(ui.available_width());
             if let Some(tag) = tag {
                 let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
-                ui.add(
-                    Label::new(
-                        RichText::new(format!("UnSynapsed {version}"))
-                            .strong()
-                            .size(21.),
-                    )
-                    .wrap(),
+                release_header(
+                    ui,
+                    artwork,
+                    version,
+                    doc.and_then(|doc| doc.published_at.as_deref()),
                 );
             }
             if offered {
                 if let Some(preview) = preview {
                     preview_body(ui, preview);
                 }
-            } else if let Some(doc) = changelog::current() {
+            } else if let Some(doc) = doc {
                 structured_release(ui, doc, devices, expanded);
             }
         });
@@ -658,7 +916,7 @@ impl App {
                 self.updates.notes = Some(Notes::AfterUpdate);
             }
         }
-        if (self.page != Screen::Settings && self.updates.notes != Some(Notes::AfterUpdate))
+        if (self.page != Screen::AboutSettings && self.updates.notes != Some(Notes::AfterUpdate))
             || self.closing
         {
             if self.updates.incoming.is_some() || self.updates.modal() {
@@ -703,6 +961,7 @@ impl App {
                     &devices,
                     &mut expanded,
                     &mut open,
+                    &self.artwork,
                 )
             });
             if let Some(url) = open {
@@ -790,6 +1049,21 @@ impl App {
 mod tests {
     use super::*;
     use eframe::egui;
+
+    #[test]
+    fn manual_notes_follow_the_about_settings_tab() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.updates.startup_checked = true;
+        app.updates.notes = Some(Notes::Installed);
+        app.page = Screen::AboutSettings;
+        offscreen_frame(&ctx, RawInput::default(), |ui| app.poll_update(ui.ctx()));
+        assert!(app.updates.notes == Some(Notes::Installed));
+        app.page = Screen::LightingSettings;
+        offscreen_frame(&ctx, RawInput::default(), |ui| app.poll_update(ui.ctx()));
+        assert!(!app.updates.modal());
+        assert_eq!(app.updates.tasks_started, 0);
+    }
 
     #[test]
     fn release_table_syntax() {
@@ -892,16 +1166,281 @@ mod tests {
         // releases can cover other devices without changing this fixture.
         let notes: Document =
             serde_json::from_slice(include_bytes!("../../assets/changelog/v0.4.0.json")).unwrap();
-        let preview = highlights(&notes, &[&products[&0xe8], &products[&0xe8]]);
-        assert!(preview.keys().all(|names| names.len() == 1));
+        let preview = release_sections(&notes, &[&products[&0xe8], &products[&0xe8]]);
         assert!(
             preview
-                .values()
-                .flatten()
-                .any(|(_, change)| change.text.starts_with("Naga V3 Pro"))
+                .iter()
+                .flat_map(|s| &s.entries)
+                .all(|entry| entry.devices.len() <= 1)
         );
-        let bluetooth = highlights(&notes, &[&products[&0xe9]]);
-        assert!(bluetooth.is_empty());
+        assert!(preview.iter().flat_map(|s| &s.entries).any(|entry| {
+            !entry.devices.is_empty() && entry.change.text.starts_with("Naga V3 Pro")
+        }));
+        let bluetooth = release_sections(&notes, &[&products[&0xe9]]);
+        assert!(
+            bluetooth
+                .iter()
+                .flat_map(|s| &s.entries)
+                .all(|entry| entry.devices.is_empty())
+        );
+    }
+
+    #[test]
+    fn release_sections_keep_each_change_once_with_local_device_tags() {
+        let doc: Document =
+            serde_json::from_slice(include_bytes!("../../assets/changelog/v0.5.0.json")).unwrap();
+        let products = &crate::catalog::PRODUCTS;
+        let connected = [
+            &products[&0xe8],
+            &products[&0xe8],
+            &products[&0x02b3],
+            &products[&0x0f1f],
+        ];
+        let view = release_sections(&doc, &connected);
+        assert_eq!(view.len(), doc.sections.len());
+        for (display, source) in view.iter().zip(&doc.sections) {
+            assert!(std::ptr::eq(display.section, source));
+            assert_eq!(display.entries.len(), source.changes.len());
+            for (entry, change) in display.entries.iter().zip(&source.changes) {
+                assert!(std::ptr::eq(entry.change, change));
+                let mut expected: Vec<_> = connected
+                    .iter()
+                    .filter(|p| relevant(p, &change.targets))
+                    .map(|p| p.name)
+                    .collect();
+                expected.sort_unstable();
+                expected.dedup();
+                assert_eq!(entry.devices, expected);
+            }
+        }
+        assert!(
+            view.iter()
+                .flat_map(|s| &s.entries)
+                .any(|e| !e.devices.is_empty())
+        );
+        let grouped = summary_groups(&view);
+        let displayed: Vec<_> = grouped
+            .iter()
+            .flat_map(|group| &group.devices)
+            .flat_map(|devices| &devices.changes)
+            .copied()
+            .collect();
+        for entry in view.iter().flat_map(|section| &section.entries) {
+            assert_eq!(
+                displayed
+                    .iter()
+                    .filter(|&&change| std::ptr::eq(change, entry.change))
+                    .count(),
+                usize::from(!entry.devices.is_empty())
+            );
+        }
+        let offline = release_sections(&doc, &[]);
+        assert!(
+            offline
+                .iter()
+                .flat_map(|s| &s.entries)
+                .all(|e| e.devices.is_empty())
+        );
+        assert_eq!(
+            offline.iter().map(|s| s.entries.len()).sum::<usize>(),
+            doc.sections.iter().map(|s| s.changes.len()).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn release_view_keeps_full_highlights_when_summary_is_closed() {
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "version": "1.2.3",
+            "sections": [{
+                "id": "lighting",
+                "title": "Lighting changes",
+                "icon": "lighting",
+                "changes": [
+                    {"text": "Mouse fix.", "type": "bug-fix", "targets": {"pids": ["00E8"]}},
+                    {"text": "Keyboard fix.", "type": "bug-fix", "targets": {"pids": ["02B3"]}},
+                    {"text": "General improvement.", "type": "improvement"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let products = &crate::catalog::PRODUCTS;
+        let devices = [&products[&0xe8], &products[&0xe8], &products[&0x02b3]];
+        let ctx = Context::default();
+        configure(&ctx);
+        for mut expanded in [true, false] {
+            let frame = offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 1000.))),
+                    ..Default::default()
+                },
+                |ui| structured_release(ui, &doc, &devices, &mut expanded),
+            );
+            let count = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+                    .count()
+            };
+            for label in ["Lighting changes", "• Mouse fix.", "• Keyboard fix."] {
+                assert_eq!(count(label), 1 + usize::from(expanded), "{label}");
+            }
+            assert_eq!(count("• General improvement."), 1);
+            for product in [&products[&0xe8], &products[&0x02b3]] {
+                assert_eq!(count(product.name), 1 + usize::from(expanded));
+            }
+            assert_eq!(count(tr("Bug fix")), 0);
+            assert_eq!(count(tr("Improvement")), 0);
+            assert!(frame.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Rect(rect) if rect.fill == DEVICE_NOTE_FILL)
+            }));
+            assert!(frame.platform_output.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn summary_groups_features_before_exact_device_sets() {
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "version": "1.2.3",
+            "sections": [
+                {"id": "first", "title": "Input controls", "icon": "code", "changes": [
+                    {"text": "A.", "type": "bug-fix", "targets": {"capabilities": ["dpi"]}},
+                    {"text": "B.", "type": "bug-fix", "targets": {"capabilities": ["dpi"]}},
+                    {"text": "C.", "type": "bug-fix", "targets": {"capabilities": ["dpi", "brightness"]}},
+                    {"text": "D.", "type": "information"}
+                ]},
+                {"id": "second", "title": "Mouse controls", "icon": "polling", "changes": [
+                    {"text": "E.", "type": "improvement", "targets": {"capabilities": ["sensitivity-stages"]}},
+                    {"text": "F.", "type": "bug-fix", "targets": {"capabilities": ["dpi"]}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let sections = vec![
+            ReleaseSection {
+                section: &doc.sections[0],
+                entries: doc.sections[0]
+                    .changes
+                    .iter()
+                    .zip([
+                        vec!["Mouse A", "Mouse B"],
+                        vec!["Mouse B"],
+                        vec!["Mouse A"],
+                        vec![],
+                    ])
+                    .map(|(change, devices)| ReleaseEntry { change, devices })
+                    .collect(),
+            },
+            ReleaseSection {
+                section: &doc.sections[1],
+                entries: doc.sections[1]
+                    .changes
+                    .iter()
+                    .zip([vec!["Mouse A", "Mouse B"], vec!["Mouse B"]])
+                    .map(|(change, devices)| ReleaseEntry { change, devices })
+                    .collect(),
+            },
+        ];
+        let groups = summary_groups(&sections);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].title, "Sensitivity & DPI");
+        assert_eq!(groups[0].devices.len(), 2);
+        assert_eq!(groups[0].devices[0].names, ["Mouse A", "Mouse B"]);
+        assert_eq!(groups[0].devices[1].names, ["Mouse B"]);
+        let texts = |group: &DeviceGroup<'_>| {
+            group
+                .changes
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&groups[0].devices[0]), ["A.", "E."]);
+        assert_eq!(texts(&groups[0].devices[1]), ["B.", "F."]);
+        assert_eq!(groups[1].title, "Input controls");
+        assert_eq!(texts(&groups[1].devices[0]), ["C."]);
+    }
+
+    #[test]
+    fn summary_merges_ambient_aliases_and_orders_feature_groups() {
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "version": "1.2.3",
+            "sections": [
+                {"id": "ambient", "title": "Ambient lighting and screen mapping", "icon": "lighting", "changes": [
+                    {"text": "A.", "type": "bug-fix", "targets": {"capabilities": ["ambient-lighting"]}},
+                    {"text": "B.", "type": "bug-fix", "targets": {"pids": ["0F1F"]}}
+                ]},
+                {"id": "polling", "title": "Polling Rate", "icon": "polling", "changes": [
+                    {"text": "C.", "type": "bug-fix", "targets": {"capabilities": ["polling-rate"]}}
+                ]},
+                {"id": "dpi", "title": "Sensitivity & DPI", "icon": "polling", "changes": [
+                    {"text": "D.", "type": "bug-fix", "targets": {"capabilities": ["dpi"]}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let sections: Vec<_> = doc
+            .sections
+            .iter()
+            .map(|section| ReleaseSection {
+                section,
+                entries: section
+                    .changes
+                    .iter()
+                    .map(|change| ReleaseEntry {
+                        change,
+                        devices: vec!["Device A"],
+                    })
+                    .collect(),
+            })
+            .collect();
+        let groups = summary_groups(&sections);
+        assert_eq!(
+            groups.iter().map(|g| g.title).collect::<Vec<_>>(),
+            ["Sensitivity & DPI", "Polling Rate", "Ambient Lighting"]
+        );
+        assert_eq!(groups[2].devices.len(), 1);
+        assert_eq!(groups[2].devices[0].changes.len(), 2);
+        assert!(std::ptr::eq(
+            groups[2].devices[0].changes[1],
+            &doc.sections[0].changes[1]
+        ));
+    }
+
+    #[test]
+    fn release_header_shows_date_beside_version_when_space_allows() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let artwork = art::Artwork::load(&ctx);
+        for width in [280., 620.] {
+            let frame = offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 240.))),
+                    ..Default::default()
+                },
+                |ui| release_header(ui, &artwork, "1.2.3", Some("2026-12-27")),
+            );
+            let version = text_position(&frame, "UnSynapsed 1.2.3");
+            let date = text_position(&frame, "2026-12-27");
+            assert!(date.x <= width);
+            if width == 620. {
+                assert!(date.x > version.x);
+                assert!((date.y - version.y).abs() < 12.);
+            }
+        }
+        let frame = offscreen_frame(&ctx, RawInput::default(), |ui| {
+            release_header(ui, &artwork, "1.2.3", None);
+        });
+        assert!(
+            !frame
+                .shapes
+                .iter()
+                .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "2026-12-27") })
+        );
     }
 
     #[test]
@@ -940,6 +1479,7 @@ mod tests {
         let ctx = Context::default();
         configure(&ctx);
         let original = Language::current();
+        let artwork = art::Artwork::load(&ctx);
         let preview = Preview {
             tag: "v1.2.3".into(),
             body: Some("## Notes\n[Click](file:///tmp) <img src=\"https://example.org\">".into()),
@@ -980,7 +1520,8 @@ mod tests {
                         Some(&preview),
                         &devices,
                         &mut expanded,
-                        &mut open
+                        &mut open,
+                        &artwork,
                     ));
                     assert!(
                         ui.min_size().x <= width + 1.,
@@ -1044,6 +1585,7 @@ mod tests {
     fn unsigned_text_is_inert_and_never_visible_in_the_install_prompt() {
         let ctx = Context::default();
         configure(&ctx);
+        let artwork = art::Artwork::load(&ctx);
         let external = "[Get the update](https://example.invalid/download)";
         let html = r#"<a href="https://example.invalid">Install</a>"#;
         let preview = Preview {
@@ -1067,6 +1609,7 @@ mod tests {
                         &[],
                         &mut true,
                         &mut open,
+                        &artwork,
                     );
                 },
             )

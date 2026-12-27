@@ -6,7 +6,7 @@ HTTP client. It is off by default and binds only to IPv4 loopback
 
 ## Enable in Settings
 
-1. In the main workspace, open **Settings > UnSynapsed > Local API**. Choose
+1. In the main workspace, open **Settings > Integrations > Local API**. Choose
    a port, select **Enable Local API** and wait for **Running**.
 2. Use **Copy API token** to configure the client. Send
    `Authorization: Bearer TOKEN` on every request. Keep the token out of

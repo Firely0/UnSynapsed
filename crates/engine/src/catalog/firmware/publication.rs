@@ -4,10 +4,16 @@
 use super::{PRODUCT_HOST, PRODUCTS, Version};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, de};
-use std::{collections::BTreeMap, fmt, io::Read, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::Read,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use ureq::Agent;
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Publication {
     pub device: Option<Version>,
     pub receiver: Option<Version>,
@@ -31,16 +37,85 @@ fn manifest_url(model: u16) -> Option<String> {
     available(model).then(|| format!("{PRODUCT_HOST}/{model}/mw/manifest.json"))
 }
 
+#[derive(Default)]
+struct Cooldowns {
+    models: BTreeMap<u16, Instant>,
+    global: Option<Instant>,
+}
+
+impl Cooldowns {
+    fn remaining(&self, model: u16, now: Instant) -> u64 {
+        let left = self
+            .models
+            .get(&model)
+            .copied()
+            .into_iter()
+            .chain(self.global)
+            .map(|until| until.saturating_duration_since(now))
+            .max()
+            .unwrap_or_default();
+        left.as_secs() + u64::from(left.subsec_nanos() != 0)
+    }
+
+    fn reserve(&mut self, model: u16, now: Instant) -> bool {
+        if self.remaining(model, now) != 0 {
+            return false;
+        }
+        self.models.retain(|_, until| *until > now);
+        self.models.insert(model, now + Duration::from_secs(30));
+        true
+    }
+
+    fn rate_limit(&mut self, now: Instant, delay: u64) {
+        let until = now
+            .checked_add(Duration::from_secs(delay))
+            .unwrap_or(now + Duration::from_secs(300));
+        self.global = Some(self.global.map_or(until, |old| old.max(until)));
+    }
+}
+
+static COOLDOWNS: std::sync::LazyLock<Mutex<Cooldowns>> =
+    std::sync::LazyLock::new(|| Mutex::new(Cooldowns::default()));
+
+pub fn cooldown_remaining(model: u16) -> u64 {
+    COOLDOWNS
+        .lock()
+        .map_or(30, |state| state.remaining(model, Instant::now()))
+}
+
 pub fn check(model: u16) -> Result<Publication> {
     let url = manifest_url(model).context("Unknown firmware target")?;
+    {
+        let mut state = COOLDOWNS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Firmware cooldown unavailable"))?;
+        ensure!(
+            state.reserve(model, Instant::now()),
+            "Firmware check cooldown active"
+        );
+    }
     let agent = Agent::config_builder()
         .https_only(true)
+        .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(12)))
         .user_agent("UnSynapsed")
         .build()
         .new_agent();
     let mut response = agent.get(&url).call().context("Could not reach Razer")?;
+    if response.status() == 429 {
+        let delay = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(300)
+            .max(30);
+        if let Ok(mut state) = COOLDOWNS.lock() {
+            state.rate_limit(Instant::now(), delay);
+        }
+        anyhow::bail!("Razer rate limit (429); retry in {delay} seconds");
+    }
     ensure!(
         response.status() == 200,
         "Razer returned {}",
@@ -514,5 +589,28 @@ mod tests {
         assert!(support_guide(0x2b3).is_none());
         assert!(support_guide(0x51a).is_none());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+
+    #[test]
+    fn firmware_cooldown_is_per_model_and_rate_limit_is_global() {
+        let now = Instant::now();
+        let mut state = Cooldowns::default();
+        assert!(state.reserve(1, now));
+        assert_eq!(state.remaining(1, now), 30);
+        assert!(!state.reserve(1, now));
+        assert!(state.reserve(2, now));
+        assert_eq!(state.remaining(3, now), 0);
+        assert!(state.reserve(1, now + Duration::from_secs(30)));
+        state.rate_limit(now, 300);
+        assert_eq!(state.remaining(3, now), 300);
+        assert!(!state.reserve(3, now));
+        state.rate_limit(now, 60);
+        assert_eq!(state.remaining(3, now), 300);
+        assert!(state.reserve(3, now + Duration::from_secs(300)));
     }
 }

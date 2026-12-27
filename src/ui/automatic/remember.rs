@@ -627,7 +627,9 @@ impl App {
 
     fn restored_edit(&self, o: &Owner, area: Section, book: &Book) -> Option<Edit> {
         if self.owner_of(o.target).as_ref() != Some(o)
-            || area == Section::Lights && self.hardware.lighting_disabled
+            || area == Section::Lights
+                && (self.hardware.lighting_disabled
+                    || self.hardware.lighting_opted_out(route(self.pid).pid))
         {
             return None;
         }

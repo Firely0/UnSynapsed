@@ -1346,7 +1346,7 @@ impl App {
                 })
         };
         let mut remove = None;
-        card(ui, |ui| {
+        compact_card(ui, |ui| {
             heading(ui, tr("Global shortcuts"));
             #[cfg(target_os = "linux")]
             if portal {
@@ -1478,7 +1478,7 @@ impl App {
                             }
                         });
                     ComboBox::from_id_salt("global-action")
-                        .width(330.)
+                        .width(ui.available_width().clamp(1., 330.))
                         .truncate()
                         .selected_text(
                             d.action
@@ -1675,7 +1675,14 @@ impl App {
                 if close {
                     self.shortcuts.editing = None;
                 }
-            } else if next.len() < 64 && command(ui, tr("Add shortcut")).clicked() {
+            } else if next.len() < 64
+                && ui
+                    .add(Raised(
+                        Button::new(tr("Add shortcut")).min_size(vec2(ui.available_width(), 28.)),
+                        false,
+                    ))
+                    .clicked()
+            {
                 let key = (0..8)
                     .flat_map(|mods| (104..=115).map(move |usage| Chord { mods, usage }))
                     .find(|k| {

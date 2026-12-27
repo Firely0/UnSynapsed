@@ -750,6 +750,7 @@ pub struct Worker {
     #[cfg_attr(not(windows), allow(dead_code))]
     hybrid_automatic: HybridAutomatic,
     lighting_disabled: Arc<AtomicBool>,
+    device_lighting: scenes::DeviceLighting,
     pub rx: Receiver<Delivery>,
     last_id: u64,
     handle: Option<thread::JoinHandle<()>>,
@@ -826,6 +827,11 @@ impl Worker {
             let _ = self.tx.send(Message::Wake);
         }
     }
+    pub fn manage_device_lighting(&self, disabled: &std::collections::BTreeSet<String>) {
+        if self.device_lighting.update(disabled) {
+            let _ = self.tx.send(Message::Wake);
+        }
+    }
     pub fn monitor_dpi(&self, enabled: bool) {
         self.monitor_dpi
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -899,9 +905,12 @@ impl Worker {
         let automatic_pending = hybrid_automatic.clone();
         let lighting_disabled = Arc::new(AtomicBool::new(false));
         let initial_lighting = lighting_disabled.clone();
+        let device_lighting = scenes::DeviceLighting::default();
+        let device_policy = device_lighting.clone();
         let chroma = std::sync::Arc::new(std::sync::OnceLock::<crate::chroma::Feed>::new());
         let events = chroma.clone();
         let handle = thread::spawn(crate::catalog::units::scoped(move || {
+            let _device_policy = scenes::install_device_lighting(device_policy);
             let deliver = |completed, reply, status, write| {
                 let _ = res.send(Delivery {
                     completed,
@@ -976,6 +985,7 @@ impl Worker {
             #[cfg(windows)]
             let mut deferred: Option<DeferredHybrid> = None;
             loop {
+                state.reconcile_device_lighting();
                 if let Err(e) = state.freyja.tick(&state.usb, pairing.is_some()) {
                     send(Reply::Freyja(Err(format!("Audio pulses stopped. {e:#}"))));
                 }
@@ -1105,6 +1115,7 @@ impl Worker {
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
+                state.reconcile_device_lighting();
                 #[cfg(target_os = "linux")]
                 if let Some(Err(e)) = state
                     .managed_lighting(|s| s.adaptive.power_event(&mut s.panels, pairing.is_some()))
@@ -1907,6 +1918,7 @@ impl Worker {
             gaming_watch,
             hybrid_automatic,
             lighting_disabled,
+            device_lighting,
             handle: Some(handle),
         }
     }
@@ -2214,8 +2226,11 @@ impl Session {
         blocked: &std::sync::atomic::AtomicBool,
         open: impl FnOnce() -> Result<Link>,
     ) -> Result<crate::device::DockLight> {
-        let allowed =
-            || !self.lighting_disabled && !blocked.load(std::sync::atomic::Ordering::Acquire);
+        let allowed = || {
+            !self.lighting_disabled
+                && !blocked.load(std::sync::atomic::Ordering::Acquire)
+                && scenes::device_lighting_allowed(unit)
+        };
         anyhow::ensure!(
             unit.pid == DOCK && !unit.bluetooth && self.arrival(DOCK) == Some(unit),
             "The device reconnected. Read the settings again."
@@ -2230,7 +2245,9 @@ impl Session {
             self.link.as_ref().is_none_or(|l| l.pid != DOCK),
             "Wake the paired Naga V3 Pro and select its dock connection to edit lighting."
         );
-        on_unit(Some(unit), || open()?.standalone_dock_light(edit, allowed))
+        on_unit(Some(unit), || {
+            scenes::with_device_target(unit.pid, || open()?.standalone_dock_light(edit, allowed))
+        })
     }
     fn forget_slot(&mut self) {
         // Do not restore the previous scene or rate into a different profile.
@@ -2398,6 +2415,7 @@ impl Session {
         self.radios.clone_from(&radios);
         self.receiver_slots.clone_from(&receiver_slots);
         self.shared_dock = shared_dock;
+        self.reconcile_device_lighting();
         let mut battery = std::collections::BTreeMap::new();
         for &pid in &devices {
             if let Ok(power) = self.extra.battery(pid, &radios) {
@@ -3032,6 +3050,7 @@ impl Session {
                 let receiver = self.radios.get(&pid).copied().unwrap_or(pid);
                 let result = if let Some(&master) = self.arrivals.get(&receiver) {
                     let lighting = !self.lighting_disabled
+                        && scenes::device_lighting_allowed(master)
                         && !self.lighting_revoked.load(Ordering::Acquire)
                         && !self.adaptive.recovering(pid)
                         && !self.games.owns_pid(pid)
@@ -3072,7 +3091,9 @@ impl Session {
                     self.extra
                         .restore_settings(*request, master, &self.radios, lighting, &mut activated)
                         .and_then(|count| {
-                            if let Some(settings) = dim {
+                            if let Some(settings) = dim
+                                && scenes::device_lighting_allowed(master)
+                            {
                                 crate::catalog::units::Scope::Device(master).run(|| {
                                     self.lighting_request(|state| {
                                         // Rule::start binds the full slot and mode on the
@@ -3382,10 +3403,14 @@ impl Session {
                     return Ok(Reply::ActivationUpload(request));
                 };
                 if local_lights {
-                    lighting_groups::temporary_lighting(&self.lighting_revoked, || {
-                        self.lighting.stop(l, Target::Mouse)?;
-                        self.live.stop(l, Target::Mouse)
-                    })?;
+                    lighting_groups::temporary_device_lighting(
+                        l.pid,
+                        &self.lighting_revoked,
+                        || {
+                            self.lighting.stop(l, Target::Mouse)?;
+                            self.live.stop(l, Target::Mouse)
+                        },
+                    )?;
                 }
                 review = Some(Review::Activation(
                     request.profile.stages[request.profile.active],
@@ -3578,17 +3603,24 @@ impl Session {
                         .map_or(0, |s| s.lighting.unwrap_or_default() | fields.zones);
                     // The profile transfer above can outlast lighting
                     // permission. Never start a new live effect in that case.
-                    lighting_groups::temporary_lighting(&self.lighting_revoked, || {
-                        self.live
-                            .start_with_local_zones(l, &p, self.power.0, zones)?;
-                        if let Err(e) = self.lighting.enable(l, &p) {
-                            let _ = self.live.stop(l, p.target);
-                            return Err(e)
-                                .context("Lighting applied. Automatic brightness could not start");
-                        }
-                        Ok(())
-                    })?;
-                    if let Some(state) = local {
+                    lighting_groups::temporary_device_lighting(
+                        l.pid,
+                        &self.lighting_revoked,
+                        || {
+                            self.live
+                                .start_with_local_zones(l, &p, self.power.0, zones)?;
+                            if let Err(e) = self.lighting.enable(l, &p) {
+                                let _ = self.live.stop(l, p.target);
+                                return Err(e).context(
+                                    "Lighting applied. Automatic brightness could not start",
+                                );
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if let Some(state) = local
+                        && scenes::device_pid_allowed(l.pid)
+                    {
                         state.lighting = Some(zones);
                     }
                 }

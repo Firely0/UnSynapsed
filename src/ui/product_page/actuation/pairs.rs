@@ -235,18 +235,18 @@ impl Capture {
         ui.add_space(8.);
         let count = rule.rows.len();
         let pending = self.row == Some(count);
-        for i in 0..count + if pending { 1 } else { 0 } {
-            let mut draft = Row {
-                first: 0,
-                second: 0,
-                mode: 0,
-            };
+        let mut draft = Row {
+            first: 0,
+            second: 0,
+            mode: 0,
+        };
+        for (i, row) in rule
+            .rows
+            .iter_mut()
+            .chain(pending.then_some(&mut draft))
+            .enumerate()
+        {
             let is_new = i == count;
-            let row = if is_new {
-                &mut draft
-            } else {
-                &mut rule.rows[i]
-            };
             let recording = self.row == Some(i);
             ui.push_id(("pair", i), |ui| {
                 Frame::new()

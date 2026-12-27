@@ -631,10 +631,13 @@ impl App {
 
             Workspace::Settings => {
                 tabs.extend([
-                    (Screen::Settings, crate::APP_NAME, 104.),
-                    (Screen::General, "GENERAL", 75.),
+                    (Screen::Settings, "GENERAL", 75.),
+                    (Screen::General, "DEVICES", 75.),
+                    (Screen::LightingSettings, "LIGHTING", 75.),
+                    (Screen::Profiles, "PROFILES", 85.),
+                    (Screen::Integrations, "INTEGRATIONS", 110.),
+                    (Screen::AboutSettings, "ABOUT", 75.),
                 ]);
-                tabs.push((Screen::Profiles, "PROFILES", 85.));
             }
             Workspace::Dock => tabs.extend([
                 (Screen::Pairing, "PAIRING", 90.),
@@ -662,13 +665,24 @@ impl App {
                 .layout_no_wrap((*title).into(), FontId::proportional(12.), INK);
             *width = f32::max(*width, text.size().x.ceil() + 20.);
         }
-        let total = tabs.iter().map(|t| t.2 + 20.).sum::<f32>() - 20.;
-        let mut x = ((w - total) / 2.).max(357.);
+        let gap = if group == Workspace::Settings {
+            let labels = tabs.iter().map(|t| t.2).sum::<f32>();
+            ((w - labels - 16.) / tabs.len().saturating_sub(1).max(1) as f32).clamp(4., 20.)
+        } else {
+            20.
+        };
+        let total = tabs.iter().map(|t| t.2 + gap).sum::<f32>() - gap;
+        let margin = if group == Workspace::Settings {
+            8.
+        } else {
+            357.
+        };
+        let mut x = ((w - total) / 2.).max(margin);
         for (page, t, width) in tabs {
             if tab(ui, rect(o, x, 87., width, 28.), t, self.page == page) {
                 self.go(page);
             }
-            x += width + 20.;
+            x += width + gap;
         }
         if matches!(group, Workspace::Mouse | Workspace::Dock) {
             self.artwork.symbol(ui, "layers", o + vec2(21., 101.), 21.);
@@ -1226,84 +1240,144 @@ impl App {
             Screen::GamerRoom => self.gamer_room(ui),
             Screen::Shortcuts => self.shortcuts(ui),
             _ => {
-                card(ui, |ui| {
-                    heading(ui, tr("Connection status"));
-                    if self.online {
-                        let active = route(self.pid);
-                        ui.label(format!("{}   •   {}", active.model.name, tr(active.name)));
-                    }
-                    ui.label(notice(&self.msg));
-                    caption(ui, notice(&self.notice));
-                    if self.online {
-                        ui.label(trf!(
-                            "Onboard profile {0}    •    {1} × {2} DPI    •    {3}",
-                            self.snap.slot,
-                            self.snap.dpi[0],
-                            self.snap.dpi[1],
-                            self.reported_rate()
-                        ));
-                    }
-                    ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if command(ui, tr("Auto detect")).clicked() {
-                                self.detect_devices()
-                            }
-                            for r in ROUTES {
-                                if !self.hardware.connected.contains(&r.pid)
-                                    || (r.paired().is_some()
-                                        && !self.hardware.paired_routes.contains(&r.id))
-                                {
-                                    continue;
-                                }
-                                let label = if r.paired().is_some() {
-                                    tr("Paired dock")
-                                } else {
-                                    tr(r.name)
-                                };
-                                if command(ui, label).clicked() {
-                                    self.send(Job::Open(r.id));
-                                }
-                            }
-                        });
-                    });
-                    if let Some(e) = &self.load_error {
-                        ui.colored_label(GREEN, notice(e));
-                    }
-                    self.device_report_button(ui, None);
-                });
-                #[cfg(target_os = "linux")]
-                self.linux_permissions(ui);
-                #[cfg(target_os = "macos")]
-                mac_permissions::show(ui);
-                card(ui, |ui| {
-                    heading(ui, tr("About"));
-                    ui.label(tr(
-                        "UnSynapsed is an open-source control panel for Razer devices.",
-                    ));
-                    caption(
-                        ui,
-                        tr(
-                            "Profiles and macros stay on this computer. UnSynapsed runs without a cloud login, automatic update checks or telemetry.",
-                        ),
-                    );
-                    if command(ui, tr("Import or export macros")).clicked() {
-                        self.go(Screen::Macro);
-                        self.open_files();
-                    }
-                    ui.collapsing(tr("Headphone audio measurements"), |ui| {
-                        ui.label("Bill Gardner and Keith Martin, HRTF Measurements of a KEMAR Dummy-Head Microphone. Copyright 1994 MIT Media Laboratory.");
-                    });
-                    ui.collapsing(tr("Unicode character data"), |ui| {
-                        ui.label(include_str!("../../assets/unicode-license.txt"));
-                    });
-                    ui.collapsing(tr("Fonts and flags"), |ui| {
-                        ui.label(include_str!("../../assets/languages/fonts/OFL.txt"));
-                        ui.separator();
-                        ui.label(include_str!("../../assets/languages/flags/LICENSE.md"));
-                    });
-                });
+                self.general_connection_settings(ui);
+                self.about_settings(ui);
             }
         }
+    }
+    fn general_connection_settings(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            heading(ui, tr("Connection status"));
+            if self.online {
+                let active = route(self.pid);
+                ui.label(format!("{}   •   {}", active.model.name, tr(active.name)));
+            }
+            if self.hardware.inventory_current {
+                ui.colored_label(
+                    GREEN,
+                    format!(
+                        "{} devices connected",
+                        self.hardware.connected_models().len()
+                    ),
+                );
+            } else {
+                caption(ui, tr("Waiting for device…"));
+            }
+            if self.online {
+                ui.label(trf!(
+                    "Onboard profile {0}    •    {1} × {2} DPI    •    {3}",
+                    self.snap.slot,
+                    self.snap.dpi[0],
+                    self.snap.dpi[1],
+                    self.reported_rate()
+                ));
+            }
+            ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(Raised(
+                            Button::new(tr("Auto detect"))
+                                .min_size(vec2(ui.available_width(), 28.)),
+                            false,
+                        ))
+                        .clicked()
+                    {
+                        self.detect_devices()
+                    }
+                    for r in ROUTES {
+                        if !self.hardware.connected.contains(&r.pid)
+                            || (r.paired().is_some()
+                                && !self.hardware.paired_routes.contains(&r.id))
+                        {
+                            continue;
+                        }
+                        let label = if r.paired().is_some() {
+                            tr("Paired dock")
+                        } else {
+                            tr(r.name)
+                        };
+                        if command(ui, label).clicked() {
+                            self.send(Job::Open(r.id));
+                        }
+                    }
+                });
+            });
+            if let Some(e) = &self.load_error {
+                ui.colored_label(GREEN, notice(e));
+            }
+            self.device_report_button(ui, None);
+        });
+        #[cfg(target_os = "linux")]
+        self.linux_permissions(ui);
+        #[cfg(target_os = "macos")]
+        mac_permissions::show(ui);
+    }
+
+    fn about_settings(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(6.);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(70.), Sense::hover());
+                self.artwork.draw(ui, "home", rect);
+                ui.label(
+                    RichText::new(format!("UnSynapsed {}", crate::update::CURRENT))
+                        .size(22.)
+                        .strong(),
+                );
+                ui.add_space(8.);
+            });
+            ui.label(tr(
+                "UnSynapsed is an open-source control panel for Razer devices.",
+            ));
+            caption(
+                ui,
+                tr(
+                    "Profiles and macros stay on this computer. UnSynapsed runs without a cloud login, automatic update checks or telemetry.",
+                ),
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("♡").color(GREEN).strong());
+                ui.label(
+                    RichText::new(tr("Thanks to our contributors"))
+                        .color(GREEN)
+                        .strong(),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                for name in [
+                    "remesis",
+                    "MChirodea",
+                    "dudedagger42",
+                    "Firely0",
+                    "MDecru",
+                    "AnuragSakharkar",
+                    "ipsi",
+                    "OOOytun",
+                    "theantihero",
+                ] {
+                    ui.hyperlink_to(
+                        RichText::new(format!("@{name}")).color(GREEN),
+                        format!("https://github.com/{name}"),
+                    );
+                }
+            });
+            ui.separator();
+            ui.collapsing("MIT", |ui| {
+                ui.label(include_str!("../../LICENSE"));
+            });
+            ui.collapsing(tr("Headphone audio measurements"), |ui| {
+                ui.label("Bill Gardner and Keith Martin, HRTF Measurements of a KEMAR Dummy-Head Microphone. Copyright 1994 MIT Media Laboratory.");
+            });
+            ui.collapsing(tr("Unicode character data"), |ui| {
+                ui.label(include_str!("../../assets/unicode-license.txt"));
+            });
+            ui.collapsing(tr("Fonts and flags"), |ui| {
+                ui.label(include_str!("../../assets/languages/fonts/OFL.txt"));
+                ui.separator();
+                ui.label(include_str!("../../assets/languages/flags/LICENSE.md"));
+            });
+        });
     }
 }
 fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) -> bool {
@@ -1426,6 +1500,44 @@ mod tests {
             _ => None,
         })
         .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn settings_v2_tabs_fit_all_languages() {
+        let ctx = Context::default();
+        style::configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.page = Screen::Integrations;
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for width in [920., 1280.] {
+                let frame = offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., width, 630.)),
+                        ..Default::default()
+                    },
+                    |ui| app.header(ui),
+                );
+                for label in [
+                    "GENERAL",
+                    "DEVICES",
+                    "LIGHTING",
+                    "PROFILES",
+                    "INTEGRATIONS",
+                    "ABOUT",
+                ] {
+                    assert!(
+                        frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                            Shape::Text(t) if t.galley.text() == tr(label)
+                                && shape.clip_rect.expand(0.5).contains_rect(t.visual_bounding_rect()))),
+                        "{} {label} at {width}",
+                        language.code()
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 # Application changelog schema 1
 
-The [parser](../src/update/changelog.rs) accepts a UTF-8 JSON document up to 256 KiB. The [offline validator](../tools/validate-changelog.py) checks the same limits. Use named JSON objects, distinct keys and only the fields below. Length limits count UTF-8 bytes. Omit unused fields.
+The [parser](../src/update/changelog.rs) accepts a UTF-8 JSON document up to 256 KiB. The [offline validator](../tools/validate-changelog.py) checks the same limits and additionally rejects section titles and change text repeated after case and whitespace normalization. Strong word overlap is a review warning only; it does not alter the document. Use named JSON objects, distinct keys and only the fields below. Length limits count UTF-8 bytes. Omit unused fields.
 
 | Object | Required fields | Optional fields |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ Choose `new-feature`, `improvement`, `bug-fix`, `compatibility`, `breaking-chang
 
 ## Device highlights
 
-Each field in `targets` contains 1–32 distinct strings. An entry matches when **one connected catalog endpoint** matches at least one alternative from each supplied group and the current operating system matches any platform restriction. A platform alone or an empty object leaves an entry in **Full changelog** only. Invalid targets reject the document.
+Each field in `targets` contains 1–32 distinct strings. An entry matches when **one connected catalog endpoint** matches at least one alternative from each supplied group and the current operating system matches any platform restriction. A platform alone or an empty object leaves an entry without a device highlight. All entries remain in **Full changelog**. The V2.2 viewer shows an optional summary grouped by feature and then exact matching model set, with known features in a stable order. PID-only entries inherit their authored section heading. The header shows the optional bundled release date beside the version when space allows. Each entry occurs once per reading area; full notes retain matching green highlights even when the summary is closed. Model names are deduplicated by display name. Invalid targets reject the document.
 
 | Field | Supported values |
 | --- | --- |

@@ -224,7 +224,7 @@ A [USB ID](controller-input.md) can identify a controller even when the system p
 
 UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. Use the flag in setup or beside the nine-dot menu to change it. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
 
-Start on **Connected hardware**. Choose **Continue to Dashboard** to start fresh, even if no devices are connected. If **Experimental features** appears, you can review what is available for your devices and open **About feature labels**. Viewing this list leaves your settings unchanged. You can reopen setup under **Settings → UnSynapsed → Open setup**.
+Start on **Connected hardware**. Choose **Continue to Dashboard** to start fresh, even if no devices are connected. If **Experimental features** appears, you can review what is available for your devices and open **About feature labels**. Viewing this list leaves your settings unchanged. You can reopen setup under **Settings → Profiles → Open setup**.
 
 To bring over existing settings, choose **Import profiles and macros…**. Select **Device profiles**, **Macros**, both, or **Skip for now**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
 
@@ -242,7 +242,7 @@ Exit Synapse and copy this entire folder, including `CURRENT`, to the destinatio
 
 If you see `https_apps.razer.com_0.indexeddb.blob` beside the database, copy that folder too. Keep the two folders together so setup can read large records.
 
-On the destination computer, open **Settings → UnSynapsed → Open setup** and choose **Import profiles and macros…**. If a database is already detected, select **Use a backup**. Drop the `.leveldb` folder or paste its path, then choose **Review import**.
+On the destination computer, open **Settings → Profiles → Open setup** and choose **Import profiles and macros…**. If a database is already detected, select **Use a backup**. Drop the `.leveldb` folder or paste its path, then choose **Review import**.
 
 The **Import Razer profiles** buttons in Settings and on device pages use a detected database for the preview. If none is available, drop the copied folder or paste its full path and select **Import** to read it. A catalog device page imports only the selected model. The dedicated mouse and dock profile menus use the same all-device import as Settings. Review the changes and choose **Import** to save them locally.
 
@@ -426,7 +426,7 @@ The library, button labels, desktop settings and Wi-Fi light list use separate w
 
 **Keep the original workspace.** This beta exports files and previews a restore in a temporary library. It cannot replace or merge your library.
 
-1. Open **Settings > UnSynapsed > Portable backup** and choose **Review export**. The review captures this workspace’s saved profiles, macros, quick lighting scenes and Studio timelines. If you make more edits, start a new review to include them.
+1. Open **Settings > Profiles > Portable backup** and choose **Review export**. The review captures this workspace’s saved profiles, macros, quick lighting scenes and Studio timelines. If you make more edits, start a new review to include them.
 2. Check **Skipped**. The app counts skipped assignments and settings separately from entire profiles and macros.
 3. Choose an existing private local folder and select **Export**. UnSynapsed verifies the file before saving it as `UnSynapsed Backup.unsynapsed-backup`. It adds a number if that name is taken. The file is unencrypted and can contain names and recorded keystrokes.
 4. Choose **Preview restore**, select a local `.unsynapsed-backup` file up to 16 MiB and click **Preview**. This checks the file and compares names with the current workspace. Previewing leaves your files, settings and devices unchanged.
@@ -634,7 +634,9 @@ Both Nagas need readings for **Logo brightness**, **Wheel brightness** and **Bac
 
 On a wired DeathAdder Elite, look for **Wheel effect** and **Logo effect**. These controls appear only when both zones report supported effects and brightness. Changes apply live to one zone and are checked against both readings. They stay out of profile saves and automatic restore. If only brightness is available, close other RGB apps and read controls again. Firmware that cannot report both effects keeps the brightness controls.
 
-Use one RGB controller at a time. If you prefer OpenRGB, turn off **Settings → UnSynapsed → Device lighting → Manage device lighting**.
+The Lighting settings tab includes a read-only preview of connected lighting models. Individual management controls are not wired yet; the global preference still applies.
+
+Use one RGB controller at a time. If you prefer OpenRGB, turn off **Settings → Lighting → Device lighting → Manage device lighting**.
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
@@ -751,7 +753,7 @@ If you edited the profile offline, reconnect the device, read its controls and c
 
 ### Game lighting
 
-1. In **Settings → UnSynapsed → Device lighting**, leave **Manage device lighting** on and enable **Allow Chroma game lighting**. The option starts off. Close other Chroma servers first.
+1. In **Settings → Lighting → Device lighting**, leave **Manage device lighting** on and enable **Allow Chroma game lighting**. The option starts off. Close other Chroma servers first.
 2. Launch a game or app that uses the [Chroma REST API](https://assets.razerzone.com/dev_portal/REST/html/index.html). Keep UnSynapsed running, including in the tray. Settings shows connected apps and whether they are sending colors.
 3. Exit the game or turn off **Allow Chroma game lighting** to resume your previous lighting where the device permits it. A stalled game session expires after 15 seconds without a valid request. If another controller has changed a zone, UnSynapsed leaves that change alone.
 
@@ -763,7 +765,7 @@ Games that require Razer’s native SDK libraries or its secure WebSocket servic
 
 ### Windows Dynamic Lighting
 
-1. In UnSynapsed, enable **Settings → UnSynapsed → Device lighting → Manage device lighting**. Connect the device directly over USB or its own compatible receiver and choose **Refresh**. Match the device name, connection and USB product ID.
+1. In UnSynapsed, enable **Settings → Lighting → Device lighting → Manage device lighting**. Connect the device directly over USB or its own compatible receiver and choose **Refresh**. Match the device name, connection and USB product ID.
 2. On the device’s **Lighting** page or under **Device lighting**, choose **Dynamic Lighting**. UnSynapsed stops that device’s live effects and dimming rules and checks that the device released control. Other devices can stay with UnSynapsed.
 3. Select **Windows Dynamic Lighting settings**. In Windows 11, enable **Use Dynamic Lighting on my devices** and choose your effects. [Microsoft’s guide](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/lighting-dynamic-lamparray) explains how foreground apps and background controllers share control.
 
@@ -773,17 +775,19 @@ The switch appears only on supported Windows builds when the connection exposes 
 
 ### Wallpaper Engine
 
-[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings → UnSynapsed → Device lighting → Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
+[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings → Lighting → Device lighting → Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
 
 On supported devices, [Ambient in Gamer Room](#ambient-in-gamer-room) can follow visible areas of the selected Windows display. This includes any windows covering the wallpaper. Ambient does not receive Wallpaper Engine’s LED effects or synchronize Corsair devices.
 
 ### Desktop preferences
 
-To use another RGB app, turn off **Settings → UnSynapsed → Device lighting → Manage device lighting**. This stops effects, lighting rules and lighting shortcuts across devices without switching off LEDs or restoring earlier colors. If you want the previous effect back, stop the live scene first. The choice survives restarts. Wi-Fi lights and Philips Hue remain independent.
+To use another RGB app, turn off **Settings → Lighting → Device lighting → Manage device lighting**. This stops effects, lighting rules and lighting shortcuts across devices without switching off LEDs or restoring earlier colors. If you want the previous effect back, stop the live scene first. The choice survives restarts. Wi-Fi lights and Philips Hue remain independent.
 
 You can still edit other settings individually. Onboard saves that include lighting require turning management back on. Switching onboard slots can still recall colors stored by the firmware. UnSynapsed keeps its device connection for other controls. If the RGB app needs exclusive access, exit UnSynapsed.
 
 Use **Settings → UnSynapsed** for sign-in launch, tray startup and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
+
+**General** contains language, updates, connection diagnostics, firmware and About. **Lighting** contains global lighting management, game lighting and a connected-device overview. Open an individual device to adjust its existing lighting controls. Stop a running Studio scene on a verified local connection without stopping other outputs. Numbered devices open their own workspace, and compatible Windows Dynamic Lighting controllers retain their existing verified handoff. The app-wide lighting opt-out still applies to all devices; independent third-party RGB opt-out is not implemented. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API.
 
 **App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right navigate history. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
 
@@ -976,7 +980,7 @@ These are project signatures. Windows Authenticode and Apple Developer ID signin
 
 ### Device firmware
 
-Open **Settings → UnSynapsed → Device firmware**, choose the connected device and click **Check firmware**. For a second unit of the same model, open its numbered card first. The check reads the installed version where supported and compares it with Razer’s published Synapse listing. A receiver can have its own version. Check a shared dock separately.
+Open **Settings → General → Device firmware**, choose the connected device and click **Check firmware**. For a second unit of the same model, open its numbered card first. The check reads the installed version where supported and compares it with Razer’s published Synapse listing. A receiver can have its own version. Check a shared dock separately.
 
 Some audio receivers report just one component at a time. The check leaves the current connection mode alone. A receiver version only describes the USB receiver. Supported cameras on Windows and Linux can report firmware without starting a video stream. Stream Controller and Stream Controller X show their three-part installed versions without comparing them to four-part Synapse versions.
 
@@ -988,11 +992,11 @@ If Razer lists an updater guide, confirm the exact model and connection on that 
 
 ### Manual updates
 
-**Settings > UnSynapsed > Updates > Changelog** shows the English notes bundled with the app. The first launch records the version. After upgrading from a recorded older version, **Show changelog after updates** can open the notes once. Viewing installed notes and matching connected devices work offline. If the bundle is missing or invalid, the app skips it.
+**Settings > General > Updates > Changelog** shows the English notes bundled with the app. The first launch records the version. After upgrading from a recorded older version, **Show changelog after updates** can open the notes once. Viewing installed notes and matching connected devices work offline. If the bundle is missing or invalid, the app skips it.
 
 An explicit update check can also show an unsigned preview of the GitHub release text. The app never follows links in this text. Use **View release on GitHub** to open the project’s page for that version.
 
-**Settings → UnSynapsed → Updates → View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
+**Settings → General → Updates → View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
 
 **Check for updates** contacts GitHub only when you click it. The request does not send your installed version, hardware details, profiles or macros. UnSynapsed compares versions locally and verifies the signed manifest before offering an update. **Not now** dismisses the prompt without downloading an executable.
 

@@ -37,6 +37,31 @@ pub const MANAGEMENT_DISABLED: &str = "This operation includes lighting. Enable 
 
 pub(crate) fn require_management() -> anyhow::Result<()> {
     anyhow::ensure!(!revoked(), MANAGEMENT_DISABLED);
+    anyhow::ensure!(
+        super::device_management::current_allowed(BLOCKED.with_borrow(Option::is_some)),
+        MANAGEMENT_DISABLED
+    );
+    Ok(())
+}
+
+// Explicit RGB transfers (including streaming rows) are always guarded.
+pub(crate) fn require_device_management(pid: u16) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !revoked()
+            && super::device_pid_allowed(pid)
+            && super::device_management::target_pid().is_none_or(super::device_pid_allowed),
+        MANAGEMENT_DISABLED
+    );
+    Ok(())
+}
+
+// Link is also used for DPI, buttons and polling; never gate their SETs
+// unless the surrounding operation is a lighting transaction.
+pub(crate) fn require_transport_management(pid: u16) -> anyhow::Result<()> {
+    anyhow::ensure!(!revoked(), MANAGEMENT_DISABLED);
+    if BLOCKED.with_borrow(Option::is_some) || super::device_management::target_pid().is_some() {
+        require_device_management(pid)?;
+    }
     Ok(())
 }
 

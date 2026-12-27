@@ -11,12 +11,21 @@ pub use ambient::{
     configured_plan as ambient_layers, monitors, plan as ambient_plan, select_display,
 };
 mod cooler;
+mod device_management;
 pub mod dock;
 mod game;
 mod kraken;
+pub(crate) use device_management::target as device_target;
+pub use device_management::{
+    DeviceLighting, device_lighting_allowed, device_lighting_pending, device_lighting_routes,
+    device_pid_allowed, finish_device_lighting, install_device_lighting, with_device_lighting,
+    with_device_target,
+};
 mod management;
-pub(crate) use management::require_management;
 pub use management::{MANAGEMENT_DISABLED, with_management};
+pub(crate) use management::{
+    require_device_management, require_management, require_transport_management,
+};
 mod matrix;
 pub use matrix::FrameIssue;
 pub(crate) use matrix::supports_edition;
@@ -618,6 +627,9 @@ impl Player {
         self.frame_in(&mut ambient::Batch::default())
     }
     fn frame_in(&mut self, batch: &mut ambient::Batch) -> Result<()> {
+        with_device_target(self.link.pid, || self.frame_managed(batch))
+    }
+    fn frame_managed(&mut self, batch: &mut ambient::Batch) -> Result<()> {
         require_management()?;
         let full = self.verified.elapsed() >= Duration::from_secs(1);
         self.key.check(&mut self.link, full)?;
@@ -713,7 +725,13 @@ impl Player {
         }
         Ok(())
     }
-    fn restore(mut self) -> Result<()> {
+    fn restore(self) -> Result<()> {
+        if !device_pid_allowed(self.link.pid) {
+            return Ok(());
+        }
+        with_device_target(self.link.pid, || self.restore_managed())
+    }
+    fn restore_managed(mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.ambient.interrupt();
         if management::revoked() {

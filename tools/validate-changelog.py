@@ -82,6 +82,31 @@ def check_targets(targets, products, models):
         )
 
 
+def normalized(value):
+    """Ignore case and whitespace, but keep technical punctuation intact."""
+    return " ".join(value.casefold().split())
+
+
+def review_warnings(doc):
+    """Flag strong word overlap for human review; never merge or reject by similarity."""
+    previous = []
+    warnings = []
+    for section in doc["sections"]:
+        for index, change in enumerate(section["changes"], 1):
+            where = f"{section['id']} change {index}"
+            terms = set(re.findall(r"[\w]+", change["text"].casefold()))
+            if len(terms) >= 8:
+                for old_where, old_terms in previous:
+                    common = len(terms & old_terms)
+                    union = len(terms | old_terms)
+                    if common >= 8 and common / union >= 0.80:
+                        warnings.append(f"Possible repeated change: {old_where} / {where}")
+                        if len(warnings) == 20:
+                            return warnings + ["Further similarity warnings omitted."]
+                previous.append((where, terms))
+    return warnings
+
+
 def validate(raw, tag):
     require(len(raw) <= MAX_BYTES, "File exceeds 256 KiB")
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
@@ -108,22 +133,31 @@ def validate(raw, tag):
     }
     models = set(products.values())
     ids = set()
+    titles = {}
+    entries = {}
     total = 0
     for section in doc["sections"]:
         fields(section, ["id", "title", "icon", "changes"])
         require(slug(section["id"]) and section["id"] not in ids, "Invalid or duplicate section ID")
         ids.add(section["id"])
         require(slug(section["icon"]) and text(section["title"], 120), "Invalid heading")
+        title = normalized(section["title"])
+        require(title not in titles, f"Duplicate section title: {section['title']} ({titles.get(title)}, {section['id']})")
+        titles[title] = section["id"]
         changes = section["changes"]
         require(isinstance(changes, list) and 1 <= len(changes) <= 64, "Invalid change count")
         total += len(changes)
         require(total <= 256, "Too many changes")
-        for change in changes:
+        for index, change in enumerate(changes, 1):
             fields(change, ["text", "type"], ["targets"])
             value = change["text"]
             require(text(value, 2048, True) and len(value.removesuffix("\n").split("\n")) <= 24, "Invalid change text")
             require(change["type"] in KINDS, "Invalid change type")
             check_targets(change.get("targets", {}), products, models)
+            key = normalized(value)
+            where = f"{section['id']} change {index}"
+            require(key not in entries, f"Duplicate change text: {entries.get(key)} / {where}")
+            entries[key] = where
     return doc
 
 
@@ -134,7 +168,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         with args.file.open("rb") as source:
-            validate(source.read(MAX_BYTES + 1), args.tag)
+            doc = validate(source.read(MAX_BYTES + 1), args.tag)
     except (ValueError, OSError, TypeError, RecursionError) as exc:
         parser.exit(1, f"Invalid changelog: {exc}\n")
+    for warning in review_warnings(doc):
+        print(f"Review warning: {warning}")
     print("Changelog authoring checks passed.")

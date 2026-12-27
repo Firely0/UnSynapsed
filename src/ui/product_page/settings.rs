@@ -1665,13 +1665,18 @@ impl App {
             self.stream_mixer(ui, p.pid);
             return;
         }
-        if section == "Lighting" && self.hardware.lighting_disabled {
+        if section == "Lighting"
+            && (self.hardware.lighting_disabled || self.hardware.lighting_opted_out(p.pid))
+        {
             self.lighting_paused(ui);
             return;
         }
         #[cfg(windows)]
-        if section == "Lighting" && self.device_lighting_owner(ui, p.pid) {
-            return;
+        if section == "Lighting" && self.hardware.owners.contains_key(&p.pid) {
+            let lighting_groups = groups(self, p, section);
+            if self.aligned_lighting_owner(ui, p, &lighting_groups) {
+                return;
+            }
         }
         if section == crate::catalog::Control::Dynamic.tab_for(p.pid)
             && p.controls.contains(&crate::catalog::Control::Dynamic)

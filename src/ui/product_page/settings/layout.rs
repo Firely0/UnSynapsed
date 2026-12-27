@@ -412,6 +412,32 @@ impl App {
         }
         ui.add_space((20. - ui.spacing().item_spacing.y).max(0.));
     }
+    #[cfg(windows)]
+    pub(super) fn aligned_lighting_owner(
+        &mut self,
+        ui: &mut Ui,
+        p: &Product,
+        groups: &[Group],
+    ) -> bool {
+        let available = ui.available_width();
+        let left = ((available - 1220.) / 2.).max(16.);
+        let full = available - 2. * left;
+        let cols = Columns::new(plan(p.model, "Lighting"), groups);
+        let two = full >= 880. && !cols.left.is_empty() && !cols.right.is_empty();
+        let width = if two || !cols.wide.is_empty() {
+            full
+        } else {
+            full.min(600.)
+        };
+        let column_width = if two { (full - 20.) * 0.5 } else { width };
+        let inset = ((column_width - 430.) / 4.).clamp(18., 40.) as i8;
+        let mut blocked = false;
+        strip(ui, width, |ui| {
+            blocked = self.device_lighting_owner(ui, p.pid, inset);
+        });
+        blocked
+    }
+
     pub(super) fn render_columns(
         &mut self,
         ui: &mut Ui,

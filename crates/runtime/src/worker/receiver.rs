@@ -134,7 +134,7 @@ impl Session {
                 "Check the receiver again."
             );
         }
-        lighting_groups::temporary_lighting(&self.lighting_revoked, || {
+        lighting_groups::temporary_device_lighting(link.pid, &self.lighting_revoked, || {
             for target in [Target::Mouse, Target::Dock] {
                 if !blocked.load(Ordering::Acquire) {
                     self.lighting.stop(link, target)?;

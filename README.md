@@ -48,7 +48,7 @@ On first launch, review **Connected hardware** and choose **Import profiles and 
 
 Choose **Review import** to see what will be added or skipped. You can select individual macros from a detected library without exporting them first, or open an export file. Your original files and device settings stay unchanged.
 
-Prefer to start fresh? Choose **Continue to Dashboard** on the hardware page. You can [reopen setup](docs/guide.md#first-launch) anytime under **Settings → UnSynapsed → Open setup**.
+Prefer to start fresh? Choose **Continue to Dashboard** on the hardware page. You can [reopen setup](docs/guide.md#first-launch) anytime under **Settings → Profiles → Open setup**.
 
 You can also [export a portable backup](docs/guide.md#portable-backup-beta) of saved profiles, macros and lighting. The beta can preview a restore. Keep your original workspace.
 

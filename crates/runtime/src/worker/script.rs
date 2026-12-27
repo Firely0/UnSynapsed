@@ -20,6 +20,7 @@ impl Worker {
             gaming_watch: Default::default(),
             hybrid_automatic: Default::default(),
             lighting_disabled: Default::default(),
+            device_lighting: Default::default(),
             last_id: 0,
             handle: None,
         };

@@ -732,7 +732,10 @@ impl Request {
             }
             _ => None,
         };
-        let lighting_blocked = || lighting.is_none_or(|flag| flag.load(Ordering::Acquire));
+        let lighting_blocked = || {
+            !scenes::device_lighting_allowed(master)
+                || lighting.is_none_or(|flag| flag.load(Ordering::Acquire))
+        };
         if lighting_blocked() {
             self.skip_lighting();
         }

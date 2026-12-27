@@ -51,7 +51,7 @@ impl<T: Wire> Lights<T> {
         Ok([cap != 0, fans != 0, fans != 0])
     }
     fn switch(&mut self, which: usize, on: bool) -> Result<()> {
-        crate::catalog::scenes::require_management()?;
+        crate::catalog::scenes::require_device_management(PID)?;
         let ack = self.pipe.exchange(0x80, &[which as u8, u8::from(on), 0]);
         let mut expected = self.owned;
         expected[which] = on;
@@ -114,7 +114,7 @@ impl<T: Wire> Lights<T> {
             if !refresh && self.last[row] == Some(command) {
                 continue;
             }
-            crate::catalog::scenes::require_management()?;
+            crate::catalog::scenes::require_device_management(PID)?;
             self.pipe
                 .frame(if row == 0 { 0x32 } else { 0x40 }, &command)?;
             self.last[row] = Some(command)
@@ -134,7 +134,7 @@ impl<T: Wire> Lights<T> {
         let mut result = Ok(());
         for (i, ours) in owned.into_iter().enumerate() {
             if ours && self.flags()?[i] {
-                crate::catalog::scenes::require_management()?;
+                crate::catalog::scenes::require_device_management(PID)?;
                 let ack = self.pipe.exchange(0x80, &[i as u8, 0, 0])?;
                 if ack[..3] != [0x81, 2, 1] || self.flags()?[i] {
                     result = Err(anyhow::anyhow!(

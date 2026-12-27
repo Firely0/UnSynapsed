@@ -317,7 +317,7 @@ impl App {
                 ),
             );
             if command(ui, tr("Open device lighting settings")).clicked() {
-                self.go(Screen::Settings);
+                self.go(Screen::LightingSettings);
             }
         });
     }

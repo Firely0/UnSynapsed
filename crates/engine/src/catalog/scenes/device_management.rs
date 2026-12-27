@@ -1,0 +1,218 @@
+//! Local RGB ownership, scoped to a worker and its verified USB arrivals.
+//! A pending handoff stays revoked even if the UI enables it again before
+//! the worker drops the old effect. Never use a product/model ID as a key.
+use crate::catalog::units::{self, Unit};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, RwLock},
+};
+
+#[derive(Default)]
+struct State {
+    disabled: BTreeSet<String>,
+    pending: BTreeSet<String>,
+    generation: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct DeviceLighting(Arc<RwLock<State>>);
+
+impl DeviceLighting {
+    pub fn update(&self, disabled: &BTreeSet<String>) -> bool {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if &state.disabled == disabled {
+            return false;
+        }
+        let changed: Vec<_> = state
+            .disabled
+            .symmetric_difference(disabled)
+            .cloned()
+            .collect();
+        state.pending.extend(changed);
+        state.disabled.clone_from(disabled);
+        state.generation = state.generation.wrapping_add(1);
+        true
+    }
+
+    fn allowed(&self, unit: Unit) -> bool {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        if state.disabled.is_empty() && state.pending.is_empty() {
+            return true;
+        }
+        let key = unit.persistent().folder();
+        !state.disabled.contains(&key) && !state.pending.contains(&key)
+    }
+
+    fn pending(&self) -> Option<u64> {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        (!state.pending.is_empty()).then_some(state.generation)
+    }
+
+    fn finish(&self, generation: u64) {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation == generation {
+            state.pending.clear();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Context {
+    policy: DeviceLighting,
+    routes: BTreeMap<u16, Unit>,
+}
+thread_local! {
+    static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    static TARGET: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+pub struct DeviceLightingGuard(Option<Context>, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for DeviceLightingGuard {
+    fn drop(&mut self) {
+        CONTEXT.set(self.0.take());
+    }
+}
+
+pub fn install_device_lighting(policy: DeviceLighting) -> DeviceLightingGuard {
+    DeviceLightingGuard(
+        CONTEXT.replace(Some(Context {
+            policy,
+            routes: Default::default(),
+        })),
+        std::marker::PhantomData,
+    )
+}
+
+pub fn with_device_lighting<T>(policy: DeviceLighting, action: impl FnOnce() -> T) -> T {
+    let _guard = install_device_lighting(policy);
+    action()
+}
+
+pub fn device_lighting_routes(routes: BTreeMap<u16, Unit>) {
+    CONTEXT.with_borrow_mut(|context| {
+        if let Some(context) = context {
+            context.routes = routes;
+        }
+    });
+}
+
+pub fn device_lighting_pending() -> Option<u64> {
+    CONTEXT.with_borrow(|c| c.as_ref().and_then(|c| c.policy.pending()))
+}
+
+pub fn finish_device_lighting(generation: u64) {
+    CONTEXT.with_borrow(|c| {
+        if let Some(c) = c {
+            c.policy.finish(generation);
+        }
+    });
+}
+
+pub fn device_lighting_allowed(unit: Unit) -> bool {
+    CONTEXT.with_borrow(|c| c.as_ref().is_none_or(|c| c.policy.allowed(unit)))
+}
+
+pub fn device_pid_allowed(pid: u16) -> bool {
+    CONTEXT.with_borrow(|c| {
+        c.as_ref().is_none_or(|c| {
+            let unit = c
+                .routes
+                .get(&pid)
+                .copied()
+                .or_else(|| units::selected().filter(|u| u.pid == pid));
+            unit.map_or_else(
+                || c.policy.pending().is_none(),
+                |unit| c.policy.allowed(unit),
+            )
+        })
+    })
+}
+
+// Explicit lighting routes can contain non-Link transports. Keep the
+// target across their internal verification reads and multiple writes.
+pub(crate) struct TargetGuard(Option<u16>);
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        TARGET.set(self.0);
+    }
+}
+pub(crate) fn target(pid: u16) -> TargetGuard {
+    TargetGuard(TARGET.replace(Some(pid)))
+}
+pub fn with_device_target<T>(pid: u16, action: impl FnOnce() -> T) -> T {
+    let _guard = target(pid);
+    action()
+}
+pub(super) fn target_pid() -> Option<u16> {
+    TARGET.get()
+}
+
+pub(super) fn current_allowed(managed: bool) -> bool {
+    if let Some(pid) = target_pid() {
+        return device_pid_allowed(pid);
+    }
+    if !managed {
+        return true;
+    }
+    if let Some(unit) = units::selected() {
+        return device_lighting_allowed(unit);
+    }
+    // An unscoped protocol guard must not send a second transfer during
+    // handoff. At the next worker iteration only the selected device's
+    // leases are discarded; unrelated output can continue.
+    device_lighting_pending().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn physical_handoff_blocks_rgb_but_not_unrelated_device_settings() {
+        use crate::catalog::scenes::{require_device_management, require_transport_management};
+        let a = Unit::new(0x28d, b"first", 1);
+        let b = Unit::new(0x025d, b"second", 1);
+        let policy = DeviceLighting::default();
+        with_device_lighting(policy.clone(), || {
+            device_lighting_routes([(a.pid, a), (b.pid, b), (0x00a4, a)].into());
+            policy.update(&[a.folder()].into());
+            finish_device_lighting(device_lighting_pending().unwrap());
+            assert!(require_device_management(a.pid).is_err());
+            assert!(require_device_management(0x00a4).is_err());
+            assert!(require_device_management(b.pid).is_ok());
+            assert!(require_transport_management(a.pid).is_ok());
+            with_device_target(a.pid, || {
+                assert!(require_transport_management(a.pid).is_err());
+                assert!(require_transport_management(b.pid).is_err());
+            });
+            assert!(require_transport_management(a.pid).is_ok());
+        });
+    }
+
+    #[test]
+    fn device_lighting_handoff_is_scoped_and_cannot_revive_a_pending_lease() {
+        let a = Unit::new(0x28d, b"first", 1);
+        let b = Unit::new(0x28d, b"second", 2);
+        let policy = DeviceLighting::default();
+        with_device_lighting(policy.clone(), || {
+            device_lighting_routes([(a.pid, a)].into());
+            assert!(device_pid_allowed(a.pid));
+            policy.update(&[a.folder()].into());
+            let generation = device_lighting_pending().unwrap();
+            assert!(!device_lighting_allowed(a));
+            assert!(device_lighting_allowed(b));
+            policy.update(&BTreeSet::new());
+            finish_device_lighting(generation);
+            assert!(!device_lighting_allowed(a));
+            finish_device_lighting(device_lighting_pending().unwrap());
+            assert!(device_lighting_allowed(a));
+            policy.update(&[a.folder()].into());
+            finish_device_lighting(device_lighting_pending().unwrap());
+            assert!(!device_lighting_allowed(Unit::new(a.pid, b"first", 3)));
+            assert!(device_lighting_allowed(b));
+            device_lighting_routes([(b.pid, b)].into());
+            assert!(device_pid_allowed(b.pid));
+        });
+    }
+}

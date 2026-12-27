@@ -287,7 +287,7 @@ impl Transport for Radio {
         }
         // The child checks above can block after the original Link check.
         if report[7] < 128 {
-            crate::catalog::scenes::require_management()?;
+            crate::catalog::scenes::require_transport_management(self.pid)?;
         }
         self.receiver.io.send_observed(report, written)
     }

@@ -26,18 +26,7 @@ impl Session {
         // An opt-out can arrive during preflight GETs, long before the
         // next worker message. Keep the same permission through each SET.
         // Mixed reconnect requests scope it to individual fields instead.
-        let (mut result, status, write) = if matches!(
-            job,
-            Job::Backlight(_)
-                | Job::Emote(Some(_))
-                | Job::Switchblade(..)
-                | Job::QuickLighting(_)
-                | Job::Change(_)
-                | Job::PowerLight(_)
-                | Job::Edit(_, _, Area::Lights, ..)
-                | Job::Apply(Area::Lights, ..)
-        ) && job.writes_lighting()
-        {
+        let (mut result, status, write) = if job.writes_lighting() {
             let blocked = self.lighting_revoked.clone();
             if self.lighting_disabled || blocked.load(Ordering::Acquire) {
                 return (
@@ -46,7 +35,18 @@ impl Session {
                     Some(WriteEvidence::NotSent),
                 );
             }
-            scenes::with_management(&blocked, || self.dispatch_report(job))
+            let pid = match &job {
+                Job::Backlight(r) => Some(r.pid),
+                Job::Switchblade(unit, _) => Some(unit.pid),
+                Job::Apply(..) | Job::ReviewOnboard(_) | Job::StoreOnboard(_) => {
+                    self.link.as_ref().map(|l| l.pid)
+                }
+                _ => job.arrival_pid(),
+            };
+            scenes::with_management(&blocked, || match pid {
+                Some(pid) => scenes::with_device_target(pid, || self.dispatch_report(job)),
+                None => self.dispatch_report(job),
+            })
         } else {
             self.dispatch_report(job)
         };
@@ -1041,9 +1041,9 @@ impl Devices {
             }
         }
         while let Some((pid, mut rule)) = take_rule(&mut self.power, only) {
-            if let Err(e) =
-                lighting_groups::temporary_lighting(lighting, || rule.restore(self.get(pid)))
-            {
+            if let Err(e) = lighting_groups::temporary_device_lighting(pid, lighting, || {
+                rule.restore(self.get(pid))
+            }) {
                 result = Err(e);
             }
         }
@@ -1399,7 +1399,11 @@ impl Session {
                 let Some(session) = devices.linked.get_mut(&pid) else {
                     return false;
                 };
-                let result = rule.tick(session, supply, activity);
+                if !scenes::device_pid_allowed(pid) {
+                    return false;
+                }
+                let result =
+                    scenes::with_device_target(pid, || rule.tick(session, supply, activity));
                 if state.lighting_revoked.load(Ordering::Acquire) {
                     return false;
                 }
@@ -1411,8 +1415,7 @@ impl Session {
                         true
                     }
                     Err(e) => {
-                        let more = rule
-                            .restore(session)
+                        let more = scenes::with_device_target(pid, || rule.restore(session))
                             .err()
                             .map_or(String::new(), |e| format!("\n{e:#}"));
                         send(Reply::Error(format!("Power lighting stopped. {e:#}{more}")));

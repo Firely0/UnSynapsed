@@ -107,6 +107,15 @@ pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
         model_fields: vec![],
     });
 }
+// The card heading already discloses the software backend.
+fn show_rule_beta(ui: &mut Ui) {
+    use crate::ui::style::{BETA_TOOLTIP, beta_galley, beta_size, paint_beta};
+    let galley = beta_galley(ui);
+    let (rect, response) = ui.allocate_exact_size(beta_size(&galley), eframe::egui::Sense::hover());
+    paint_beta(ui, rect, galley);
+    response.on_hover_text(tr(BETA_TOOLTIP));
+}
+
 fn pref(group: &str, label: &str) -> String {
     key("Lighting", group, label)
 }
@@ -247,7 +256,7 @@ impl App {
                             form.set(k.clone(), Preference::Toggle(on));
                         }
                         response.on_hover_text(tr(power_description(label)));
-                        crate::ui::style::FeatureDisclosure::software_with_origin(true, true).show(ui);
+                        show_rule_beta(ui);
                     });
                 });
             }
@@ -293,7 +302,7 @@ impl App {
                                 {
                                     ui.horizontal_wrapped(|ui| {
                                         let changed = check_option(ui, &mut on, label).changed();
-                                        crate::ui::style::FeatureDisclosure::software_with_origin(true, true).show(ui);
+                                        show_rule_beta(ui);
                                         changed
                                     }).inner
                                 } else {

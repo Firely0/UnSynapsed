@@ -12,7 +12,9 @@ pub mod publication;
 
 const PRODUCT_HOST: &str = "https://apps.razer.com/synapse/products";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Version([u16; 4]);
 
 impl fmt::Display for Version {

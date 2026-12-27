@@ -196,8 +196,8 @@ impl Editor {
         }
         let paint = ui.painter();
         paint.line_segment([r.left_bottom(), r.right_bottom()], (1., BG));
-        for i in 0..3 {
-            let active = row.points[i] == Trigger::Hold;
+        for (i, trigger) in row.points.iter().take(3).enumerate() {
+            let active = *trigger == Trigger::Hold;
             paint.line_segment(
                 [point(i), point(i + 1)],
                 if active { (5., GREEN) } else { (1., EDGE) },
