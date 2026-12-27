@@ -22,16 +22,26 @@ fn trinity_brightness(l: &mut Link, slot: u8) -> Result<Value> {
         .collect::<Vec<_>>();
     zones.sort_unstable();
     ensure!(zones == [1, 4, 17], "Unexpected Trinity lighting regions");
-    let mut common = None;
-    for zone in zones {
-        let level = Control::Zone { tx, zone }.read_at(l, slot)?;
-        ensure!(
-            common.is_none_or(|v| v == level),
-            "Wheel, logo and side brightness differ. Check the individual zones"
-        );
-        common = Some(level);
+    matching_levels(
+        l,
+        slot,
+        [1, 4, 17],
+        "Wheel, logo and side brightness differ. Check the individual zones",
+    )
+}
+
+fn matching_levels(
+    l: &mut Link,
+    slot: u8,
+    [first, second, third]: [u8; 3],
+    mismatch: &'static str,
+) -> Result<Value> {
+    let read = |l: &mut Link, zone| Control::Zone { tx: 0x1f, zone }.read_at(l, slot);
+    let level = read(l, first)?;
+    for zone in [second, third] {
+        ensure!(read(l, zone)? == level, mismatch);
     }
-    common.context("No Trinity brightness reading")
+    Ok(level)
 }
 
 /// Resolve linked values with the same rounding and link switches for
@@ -341,39 +351,6 @@ impl Control {
                 extended: true,
                 zone: 0,
             } if l.pid == 0x67 => trinity_brightness(l, slot),
-            Self::Brightness {
-                tx: 0x1f,
-                extended: true,
-                zone: 0,
-            } if l.pid == 0x00cc && l.io.paired_receiver().is_none() => {
-                match l.request(0x1f, 15, 0x84, 3, &[slot, 0]) {
-                    Ok(b) => {
-                        ensure!(
-                            b.len() == 3 && b[..2] == [slot, 0],
-                            "Invalid brightness response"
-                        );
-                        Ok(Value::Brightness(b[2]))
-                    }
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::link::DeviceStatus>()
-                            .and_then(|status| status.code_for(l.pid))
-                            == Some(3) =>
-                    {
-                        let mut common = None;
-                        for zone in [1, 4, 10] {
-                            let level = Control::Zone { tx: 0x1f, zone }.read_at(l, slot)?;
-                            ensure!(
-                                common.is_none_or(|v| v == level),
-                                "Wheel, logo and underglow brightness differ. Check the individual zones"
-                            );
-                            common = Some(level);
-                        }
-                        common.context("No Basilisk brightness reading")
-                    }
-                    Err(error) => Err(error),
-                }
-            }
             super::gamepad::STRIP_BRIGHTNESS => super::gamepad::strip_brightness(l, slot),
             Self::Brightness {
                 tx,
@@ -381,7 +358,28 @@ impl Control {
                 zone,
             }
             | Self::Zone { tx, zone } => {
-                let b = l.request(tx, 15, 0x84, 3, &[slot, zone])?;
+                let b = match l.request(tx, 15, 0x84, 3, &[slot, zone]) {
+                    Ok(b) => b,
+                    // The wired Basilisk V3 Pro 35K can reject the aggregate
+                    // GET with status 3. DeviceManifest_204_0 names all three
+                    // LEDs. Other editions (e.g. 214) have different maps.
+                    Err(e)
+                        if (l.pid, tx, zone) == (0x00cc, 0x1f, 0)
+                            && matches!(self, Self::Brightness { .. })
+                            && l.io.paired_receiver().is_none()
+                            && e.downcast_ref::<crate::link::DeviceStatus>()
+                                .and_then(|status| status.code_for(l.pid))
+                                == Some(3) =>
+                    {
+                        return matching_levels(
+                            l,
+                            slot,
+                            [1, 4, 10],
+                            "Wheel, logo and underglow brightness differ. Check the individual zones",
+                        );
+                    }
+                    Err(e) => return Err(e),
+                };
                 ensure!(
                     b.len() == 3 && b[..2] == [slot, zone],
                     "Invalid brightness response"
@@ -1076,6 +1074,77 @@ mod tests {
             target: Value::Brightness(50),
         });
         assert!(plan.has_lighting());
+    }
+
+    #[test]
+    fn basilisk_35k_rejected_master_read_needs_three_matching_levels_on_the_same_usb_slot() {
+        struct Levels {
+            paired: bool,
+            reply: [u8; 90],
+            // Each step accepts only this exact zone, then returns its
+            // status and brightness. No other requests or writes are valid.
+            expected: std::collections::VecDeque<(u8, u8, u8)>,
+        }
+        impl crate::link::Transport for Levels {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                self.paired.then_some((crate::pairing::DOCK_PRO, false))
+            }
+            fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+                let (zone, status, level) = self.expected.pop_front().expect("unexpected request");
+                assert_eq!(packet[1], 0x1f);
+                assert_eq!(packet[5..10], [3, 15, 0x84, 2, zone]);
+                self.reply = *packet;
+                self.reply[0] = status;
+                self.reply[10] = level;
+                self.reply[88] = self.reply[2..88].iter().fold(0, |a, b| a ^ b);
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.reply)
+            }
+        }
+        let read = |pid, paired, steps: &[(u8, u8, u8)]| {
+            let mut link = Link {
+                pid,
+                io: Box::new(Levels {
+                    paired,
+                    reply: [0; 90],
+                    expected: steps.iter().copied().collect(),
+                }),
+            };
+            Control::Brightness {
+                tx: 0x1f,
+                extended: true,
+                zone: 0,
+            }
+            .read_at(&mut link, 2)
+        };
+        assert_eq!(
+            read(0xcc, false, &[(0, 2, 93)]).unwrap(),
+            Value::Brightness(93)
+        );
+        for value in [0, 77, 255] {
+            let mut steps = [(0, 3, 0), (1, 2, value), (4, 2, value), (10, 2, value)];
+            assert_eq!(read(0xcc, false, &steps).unwrap(), Value::Brightness(value));
+            steps[3].2 ^= 1;
+            assert!(
+                read(0xcc, false, &steps)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("differ")
+            );
+            steps[3].1 = 3;
+            assert!(read(0xcc, false, &steps).is_err());
+        }
+        for (pid, paired, status) in [
+            (0xcc, false, 5),
+            (0xcc, true, 3),
+            (0xcd, false, 3),
+            (0xaa, false, 3),
+            (0xd6, false, 3),
+        ] {
+            assert!(read(pid, paired, &[(0, status, 0)]).is_err());
+        }
     }
 
     #[test]
