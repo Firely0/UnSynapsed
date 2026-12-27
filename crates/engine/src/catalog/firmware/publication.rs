@@ -14,9 +14,12 @@ use std::{
 use ureq::Agent;
 
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Publication {
     pub device: Option<Version>,
     pub receiver: Option<Version>,
+    // Only the pinned manifest parser can supply an external link.
+    #[serde(skip)]
     pub guide: Option<String>,
     pub requires: Vec<u16>,
 }
@@ -88,10 +91,10 @@ pub fn check(model: u16) -> Result<Publication> {
     {
         let mut state = COOLDOWNS
             .lock()
-            .map_err(|_| anyhow::anyhow!("Firmware cooldown unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("Firmware lookup stopped."))?;
         ensure!(
             state.reserve(model, Instant::now()),
-            "Firmware check cooldown active"
+            "Razer is limiting firmware checks. Try again later."
         );
     }
     let agent = Agent::config_builder()
@@ -110,11 +113,11 @@ pub fn check(model: u16) -> Result<Publication> {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(300)
-            .max(30);
+            .clamp(30, 86400);
         if let Ok(mut state) = COOLDOWNS.lock() {
             state.rate_limit(Instant::now(), delay);
         }
-        anyhow::bail!("Razer rate limit (429); retry in {delay} seconds");
+        anyhow::bail!("Razer is limiting firmware checks. Try again later.");
     }
     ensure!(
         response.status() == 200,

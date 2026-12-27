@@ -36,7 +36,8 @@ pub struct Target {
     pub via: Option<u16>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Installed {
     pub device: Option<Version>,
     pub receiver: Option<Version>,
