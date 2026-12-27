@@ -71,6 +71,11 @@ pub(super) fn interactive_region(
     live: Option<(&BTreeMap<u64, Run>, scenes::AmbientDisplay)>,
 ) {
     ui.label(tr("Screen region"));
+    presets(ui, selection);
+    edit_region(ui, selection, display, live);
+}
+
+pub(super) fn presets(ui: &mut Ui, selection: &mut [i32; 4]) {
     let mut rect = *selection;
     // Let the presets share one row or break into equal rows in a narrow card.
     let available = ui.available_width().max(1.);
@@ -107,6 +112,17 @@ pub(super) fn interactive_region(
             }
         });
     }
+    *selection = rect;
+}
+
+pub(super) fn edit_region(
+    ui: &mut Ui,
+    selection: &mut [i32; 4],
+    display: Option<scenes::Monitor>,
+    live: Option<(&BTreeMap<u64, Run>, scenes::AmbientDisplay)>,
+) {
+    let mut rect = *selection;
+    let available = ui.available_width().max(1.);
 
     // Translated edge labels do not have to match the original preference
     // keys. Keep each label and value together when the layout reflows.

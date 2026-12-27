@@ -258,7 +258,7 @@ fn a_studio_button_press_does_not_cross_a_profile_or_controller_change() {
                 events,
                 ..Default::default()
             },
-            |ui| app.scene_play_controls(ui, "Save", &Program::Layers(Timeline::default())),
+            |ui| app.scene_play_controls(ui, "Save", &Program::Layers(Timeline::default()), None),
         )
     };
     for n in 0..3 {

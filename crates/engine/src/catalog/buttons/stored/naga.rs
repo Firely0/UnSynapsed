@@ -1,4 +1,4 @@
-//! Fixed-selector replies on the modular Naga mice. Use the requested
+//! Fixed-selector replies on Naga mice. Use the requested
 //! address to decode the action only after verifying both selectors.
 //! A saved slot never vouches for the live bank (or conversely).
 use super::{Link, PRODUCTS, Record, Route, physical, spec};
@@ -12,8 +12,16 @@ pub(super) fn v2(link: &Link) -> bool {
     }
 }
 
-pub(super) fn paired(link: &Link) -> bool {
-    v2(link) || (matches!(link.pid, 0x008f | 0x0090) && link.io.paired_receiver().is_none())
+// Product 150 reads 02/8C with [profile, button, mode] and decodes
+// the action using the requested mode. #53 reports a fixed 1 for slot 1.
+// This says nothing about Naga X live mappings or other single-slot mice.
+pub(super) fn bank_proof(link: &Link, slot: u8) -> bool {
+    v2(link) || (link.pid == 0x0096 && slot == 1 && link.io.paired_receiver().is_none())
+}
+
+pub(super) fn paired(link: &Link, slot: u8) -> bool {
+    bank_proof(link, slot)
+        || (matches!(link.pid, 0x008f | 0x0090) && link.io.paired_receiver().is_none())
 }
 
 // A length byte or leftover padding is not independent evidence. A
@@ -69,7 +77,7 @@ impl BankCheck {
     ) -> Result<Vec<Record>> {
         let pair = route.observe_layers(link, slot, id, |_, _, _| Ok(()))?;
         if let [a, b] = pair.as_slice()
-            && v2(link)
+            && bank_proof(link, slot)
             && a.reported == b.reported
         {
             let key = (link.pid, slot, a.reported);
@@ -143,7 +151,7 @@ pub(super) fn projected(
     actions: [[u8; 7]; 2],
     exclude: &[u8],
 ) -> Result<()> {
-    if !v2(link) {
+    if !bank_proof(link, slot) {
         return super::distinct(id, actions[0], actions[1]);
     }
     let [a, b] = old else {

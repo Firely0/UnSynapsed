@@ -57,6 +57,21 @@ impl Backup {
     }
 }
 
+fn clean_label(name: &str, limit: usize) -> String {
+    // Scene and pack names can be user-defined. Keep text, without invisible
+    // direction overrides or line breaks that could disguise other rows.
+    name.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(limit)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 pub struct Entry {
     pub title: String,
     pub data: Option<Timeline>,
@@ -80,13 +95,7 @@ impl Entry {
 
     fn new(title: &str) -> Self {
         Self {
-            title: title
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(96)
-                .collect::<String>()
-                .trim()
-                .to_owned(),
+            title: clean_label(title, 96),
             data: None,
             notes: BTreeSet::new(),
             selected: false,
@@ -121,7 +130,7 @@ impl Entry {
     }
 }
 
-fn parse(bytes: &[u8], native: bool) -> Result<Vec<Entry>> {
+fn parse(bytes: &[u8], native: bool, xml_left: &mut u64) -> Result<Vec<Entry>> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     if native {
         let b: Backup = serde_json::from_slice(bytes)?;
@@ -133,29 +142,84 @@ fn parse(bytes: &[u8], native: bool) -> Result<Vec<Entry>> {
                 entry
             })
             .collect())
+    } else if bytes.starts_with(b"PK") {
+        chroma::legacy::read(bytes, xml_left)
     } else {
         chroma::parse(bytes)
     }
 }
 
-pub fn open(path: &Path) -> Result<Vec<Entry>> {
+pub const MAX_FILES: usize = 32;
+pub const BATCH_LIMIT: &str =
+    "Drop up to 32 lighting files at once (16 MiB and 256 timelines total).";
+
+/// Source headings belong to the review, never to the saved scene title.
+#[derive(Default)]
+pub struct Review {
+    pub entries: Vec<Entry>,
+    pub sources: BTreeMap<usize, String>,
+}
+
+pub fn review(paths: &[PathBuf]) -> Result<Review> {
+    ensure!((1..=MAX_FILES).contains(&paths.len()), BATCH_LIMIT);
     ensure!(
-        accepts(path) && crate::storage::local(path) && fs::symlink_metadata(path)?.is_file(),
+        paths.iter().all(|p| accepts(p) && crate::storage::local(p)),
         "Choose a local .ChromaEffects file or lighting backup."
     );
-    let f = fs::File::open(path)?;
-    let mut data = Vec::new();
-    f.take(LIMIT + 1).read_to_end(&mut data)?;
-    ensure!(
-        data.len() as u64 <= LIMIT,
-        "Choose a lighting file under 16 MiB."
-    );
-    parse(
-        &data,
-        path.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case(EXT)),
-    )
+    // Separate budgets for bytes from disk and expanded Synapse 3 XML.
+    // Never carry any partial changes into the user's library.
+    let mut left = LIMIT;
+    let mut xml_left = LIMIT;
+    let mut out = Review::default();
+    for path in paths {
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "Choose a local .ChromaEffects file or lighting backup."
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(left + 1)
+            .read_to_end(&mut bytes)?;
+        let count = bytes.len() as u64;
+        if paths.len() == 1 {
+            ensure!(count <= LIMIT, "Choose a lighting file under 16 MiB.");
+        }
+        ensure!(count <= left, BATCH_LIMIT);
+        left -= count;
+        let native = path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case(EXT));
+        let parsed = parse(&bytes, native, &mut xml_left);
+        if paths.len() > 1 {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            let label = clean_label(&file, 128);
+            out.sources.insert(out.entries.len(), label);
+            match parsed {
+                Ok(mut rows) => {
+                    for row in &mut rows {
+                        row.selected = false;
+                    }
+                    out.entries.extend(rows);
+                }
+                Err(error) => {
+                    let mut entry = Entry::new(&file);
+                    entry.finish(Err(error));
+                    out.entries.push(entry);
+                }
+            }
+        } else {
+            out.entries = parsed?;
+        }
+        ensure!(out.entries.len() <= 256, BATCH_LIMIT);
+    }
+    Ok(out)
 }
+
+/// Review a single file with the original selection defaults.
+pub fn open(path: &Path) -> Result<Vec<Entry>> {
+    Ok(review(&[path.to_owned()])?.entries)
+}
+
 pub fn export(folder: &Path, scenes: BTreeMap<String, Timeline>) -> Result<PathBuf> {
     ensure!(crate::storage::local(folder), "Choose a local folder.");
     let bytes = serde_json::to_vec(&Backup::new(scenes)?)?;
@@ -184,6 +248,28 @@ pub fn export(folder: &Path, scenes: BTreeMap<String, Timeline>) -> Result<PathB
 mod tests {
     use super::*;
     #[test]
+    fn files_share_the_review_limits_and_cannot_disguise_following_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dusk\u{202e}.ChromaEffects");
+        fs::write(&path, br#"{"profiles":[{}]}"#)?;
+        let files = [path.clone(), path.clone()];
+        assert_eq!(review(&files)?.sources[&0], "dusk.ChromaEffects");
+        fs::write(
+            &path,
+            format!(r#"{{"profiles":[{}]}}"#, vec!["{}"; 129].join(",")),
+        )?;
+        assert_eq!(review(&files).err().unwrap().to_string(), BATCH_LIMIT);
+
+        let large = dir.path().join("second.ChromaEffects");
+        fs::File::create(&large)?.set_len(LIMIT)?;
+        assert_eq!(
+            review(&[path, large]).err().unwrap().to_string(),
+            BATCH_LIMIT
+        );
+        Ok(())
+    }
+
+    #[test]
     fn backup_roundtrip_does_not_overwrite_other_files_or_use_scene_names_as_paths() -> Result<()> {
         let d = tempfile::tempdir()?;
         let mut t = Timeline::default();
@@ -204,7 +290,8 @@ mod tests {
         let entries = open(&main)?;
         assert_eq!(entries[0].data.as_ref(), Some(&t));
         assert!(entries[0].selected);
-        assert!(parse(br#"{"version":3,"timelines":{}}"#, true).is_err());
+        let mut remaining = LIMIT;
+        assert!(parse(br#"{"version":3,"timelines":{}}"#, true, &mut remaining).is_err());
         Ok(())
     }
 

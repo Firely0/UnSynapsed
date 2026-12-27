@@ -30,4 +30,8 @@ windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm"] }
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
 x11rb.workspace = true

@@ -32,6 +32,18 @@ impl Default for Tuning {
     }
 }
 impl Tuning {
+    /// Blend percent is the UI scale for the smoothing time constant:
+    /// 0% is unfiltered and 100% is the 2000 ms maximum, so more Blend is
+    /// smoother and laggier. The stored field stays raw milliseconds.
+    pub fn blend_percent(self) -> u8 {
+        ((u32::from(self.smoothing_ms) + 10) / 20).min(100) as u8
+    }
+
+    /// Set the smoothing time constant from a 0-100% Blend slider.
+    pub fn set_blend_percent(&mut self, percent: u8) {
+        self.smoothing_ms = u16::from(percent.min(100)) * 20;
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         ensure!(
             self.brightness <= 200

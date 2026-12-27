@@ -1,11 +1,11 @@
+//! Per-effect properties and playback rows, dispatched from the shared
+//! right-column controls so each Kind keeps its timing semantics.
+use super::panel;
 use super::*;
 
-pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
+pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     let k = l.kind;
-    if matches!(k, Kind::Battery | Kind::Static) {
-        return;
-    }
-    ui.separator();
+    let spec = panel::spec(k);
     if k == Kind::Reactive {
         ui.label(tr("Fade duration"));
         ui.horizontal_wrapped(|ui| {
@@ -29,7 +29,7 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
             l.motion.speed = Some(speed);
             l.motion.period = None;
         }
-        if k == Kind::Wave || k == Kind::Ripple {
+        if spec.width {
             let min = if k == Kind::Ripple { 100 } else { 10 };
             labeled_slider(
                 ui,
@@ -37,7 +37,7 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
                 tr("Width"),
             );
         }
-        if matches!(k, Kind::Wave | Kind::Tidal) {
+        if spec.split {
             ui.checkbox(&mut l.motion.split, tr("Split"));
         }
         if k == Kind::Wave {
@@ -74,7 +74,23 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
             Slider::new(&mut l.motion.gain, 1..=200).suffix("%"),
             tr("Gain"),
         );
-    } else {
+    }
+    if k == Kind::Starlight {
+        labeled_slider(
+            ui,
+            Slider::new(&mut l.motion.density, 1..=10),
+            tr("Density"),
+        );
+    }
+    if k.has_gradient() || k == Kind::Audio {
+        ui.checkbox(&mut l.motion.palette, tr("Custom gradient"));
+    }
+}
+
+pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
+    let k = l.kind;
+    let spec = panel::spec(k);
+    if spec.timed {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Duration"));
             let mut p = l.period().max(1);
@@ -95,6 +111,7 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
                 l.motion.speed = None;
             }
         });
+
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Playback"));
             let mut repeat = l.motion.cycles == 0;
@@ -109,15 +126,5 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
                 );
             }
         });
-    }
-    if k == Kind::Starlight {
-        labeled_slider(
-            ui,
-            Slider::new(&mut l.motion.density, 1..=10),
-            tr("Density"),
-        );
-    }
-    if k.has_gradient() || k == Kind::Audio {
-        ui.checkbox(&mut l.motion.palette, tr("Custom gradient"));
     }
 }

@@ -14,7 +14,7 @@ pub(in crate::ui) enum Leave {
     Page(Screen),
     Studio(crate::studio::Output),
     Ambient(crate::ui::studio::AmbientEntry),
-    LightingFile(Option<std::path::PathBuf>),
+    LightingFiles(Vec<std::path::PathBuf>),
     CloseTab(String),
     ConfigureMacro(Option<String>),
     Device(u16),
@@ -226,7 +226,7 @@ impl App {
             Leave::Page(page) => self.go(page),
             Leave::Studio(target) => self.open_studio(target),
             Leave::Ambient(entry) => self.follow_ambient_entry(entry),
-            Leave::LightingFile(path) => self.drop_lighting(path.as_slice()),
+            Leave::LightingFiles(paths) => self.drop_lighting(&paths),
             Leave::CloseTab(key) => self.close_active_tab(key),
             Leave::ConfigureMacro(name) => self.configure_macro(name),
             Leave::Device(pid) => self.open_product(pid),
@@ -403,7 +403,7 @@ mod lighting_navigation {
         app.drop_lighting(&files);
         assert_eq!(
             app.desk.changes.destination,
-            Some(Leave::LightingFile(Some(path)))
+            Some(Leave::LightingFiles(vec![path]))
         );
         assert!(app.desk.changes.asking());
         assert!(!app.studio_modal_open());
@@ -413,6 +413,10 @@ mod lighting_navigation {
         app.desk.changes.destination = None;
         assert!(app.assignment_pending() && !app.studio_modal_open());
         app.drop_lighting(&files);
+        assert_eq!(
+            app.desk.changes.destination,
+            Some(Leave::LightingFiles(files.to_vec()))
+        );
         let destination = app.desk.changes.destination.take().unwrap();
         app.follow_assignment(destination);
         assert!(app.page == Screen::GamerRoom);

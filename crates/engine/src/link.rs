@@ -77,6 +77,12 @@ fn control_collection(
 ) -> bool {
     // Windows lists individual HID collections. A pointer or keyboard
     // collection cannot carry this route's 90-byte feature reports.
+    // Windows gives a USB LampArray its own HID path, sometimes with
+    // the same interface number as the vendor control collection. It is
+    // evidence for Dynamic Lighting, never a Razer feature transport.
+    if cfg!(windows) && usage == (0x59, 1) {
+        return false;
+    }
     if cfg!(windows)
         && let Some(r) = ROUTES.iter().find(|r| r.pid == pid)
     {
@@ -165,6 +171,15 @@ fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
     b[88] = crc(&b);
     Ok(b)
 }
+/// rzDevice25 rotates the transaction counters in the low five bits.
+/// Only for devices addressed directly on the base transaction channel.
+pub(crate) fn fresh_transaction() -> u8 {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static NEXT: AtomicU8 = AtomicU8::new(0);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v + 1) % 31))
+        .unwrap()
+}
+
 pub struct Link {
     pub pid: u16,
     pub io: Box<dyn Transport>,
@@ -367,6 +382,8 @@ impl Link {
     ) -> Result<Vec<u8>> {
         let cmd = packet(tx, class, op, len, args)?;
         #[cfg(any(windows, test))]
+        let mut cmd = cmd;
+        #[cfg(any(windows, test))]
         let _gate = hybrid_report_gate(self.pid)
             .map(|gate| {
                 gate.lock()
@@ -396,6 +413,18 @@ impl Link {
             1
         };
         for attempt in 1..=attempts {
+            // A receiver can keep returning a stale Force Chroma reply.
+            // Retain the registered ID on the first try, then spend only
+            // the remaining GET attempts with fresh rzDevice25 IDs. The
+            // transaction is outside the report checksum.
+            #[cfg(any(windows, test))]
+            if attempt > 1
+                && (class, op, len) == (15, 0x90, 1)
+                && args.is_empty()
+                && crate::catalog::dynamic_lighting::receiver_query(self, tx)
+            {
+                cmd[1] = fresh_transaction();
+            }
             // A live lighting job may lose permission during a preceding
             // read. Never interrupt a GET, an acknowledgement or readback.
             if op < 128 {
@@ -451,7 +480,7 @@ impl Link {
                     }));
                 }
                 let b = self.io.recv()?;
-                if b[1] != tx || b[6..8] != cmd[6..8] || b[5] > 80 {
+                if b[1] != cmd[1] || b[6..8] != cmd[6..8] || b[5] > 80 {
                     continue;
                 }
                 if !valid_checksum(&b) {
@@ -793,6 +822,27 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn lamp_array_never_competes_for_the_vendor_control_path() {
+        for (pid, interface) in [(0xab, 0), (0xcd, 0), (0x25c, 2)] {
+            assert!(!control_collection(
+                pid,
+                interface,
+                None,
+                interface,
+                (0x59, 1)
+            ));
+            assert!(control_collection(pid, interface, None, interface, (1, 3)));
+            assert!(!control_collection(
+                pid,
+                interface,
+                None,
+                interface + 1,
+                (1, 3)
+            ));
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn emote_only_uses_the_display_consumer_collection() {

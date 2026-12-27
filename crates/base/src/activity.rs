@@ -1,5 +1,5 @@
 //! Read-only desktop state for local lighting rules. The worker samples only
-//! while rules are active. No event stream, keyboard data or pointer history.
+//! while rules are active. No keystrokes, button events or pointer history.
 use std::time::Duration;
 
 #[derive(Clone, Copy, Default)]
@@ -15,6 +15,8 @@ pub use platform::sample;
 pub fn stop() {
     #[cfg(target_os = "windows")]
     platform::stop();
+    #[cfg(target_os = "linux")]
+    wayland::stop();
 }
 
 #[cfg(target_os = "windows")]
@@ -203,12 +205,20 @@ mod platform {
 }
 
 #[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+pub use wayland::release_unused;
+
+#[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     use crate::foreground::x11;
     use x11rb::protocol::{dpms, screensaver, xproto};
 
     pub fn sample() -> Activity {
+        if crate::foreground::LINUX_SESSION.wayland {
+            return super::wayland::sample();
+        }
         x11::query(|desktop| {
             let conn = &desktop.conn;
             // This core query also detects a disconnected server. Optional

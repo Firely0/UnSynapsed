@@ -37,8 +37,8 @@ pub(super) fn distinct(id: u8, a: [u8; 7], b: [u8; 7]) -> Result<()> {
     Ok(())
 }
 
-fn fixed_naga(link: &Link, layers: &[Record]) -> bool {
-    naga_layer_pair(link) && matches!(layers, [a, b] if a.reported == b.reported)
+fn fixed_naga(link: &Link, slot: u8, layers: &[Record]) -> bool {
+    naga_layer_pair(link, slot) && matches!(layers, [a, b] if a.reported == b.reported)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,11 +114,9 @@ impl Route {
     fn sample(self, link: &mut Link, address: [u8; 3]) -> Result<(u8, Record)> {
         // rzDevice25._getTransactionId cycles through 0..30. Fresh IDs
         // distinguish successive replies even when the mode byte is fixed.
-        let tx = if self.pid == TRINITY || naga_layer_pair(link) {
-            use std::sync::atomic::{AtomicU8, Ordering};
-            static NEXT: AtomicU8 = AtomicU8::new(0);
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v + 1) % 31))
-                .unwrap()
+        let paired = naga_layer_pair(link, address[0]);
+        let tx = if self.pid == TRINITY || paired {
+            crate::link::fresh_transaction()
         } else {
             self.tx
         };
@@ -129,7 +127,7 @@ impl Route {
             "Incorrect profile, input or layer echo. Expected {address:?}, got {echo:?} ({} bytes)",
             reply.len()
         );
-        if self.pid == TRINITY || naga_layer_pair(link) || reply[2] != address[2] {
+        if self.pid == TRINITY || paired || reply[2] != address[2] {
             ensure!(reply.len() == 10, "Invalid assignment size");
         }
         let body = reply.get(3..10).context("Short assignment reply")?;
@@ -221,13 +219,13 @@ impl Route {
         id: u8,
         mut observe: impl FnMut(u8, u8, Record) -> Result<()>,
     ) -> Result<Vec<Record>> {
-        // The Naga Pro and Trinity storage engines index the action by the
+        // The Naga and Trinity storage engines index the action by the
         // requested layer. Firmware can echo one mode for both requests
-        // (#13, #17). A single inverted response is never sufficient.
-        let naga = naga_layer_pair(link);
-        let v2 = naga::v2(link);
-        let require_distinct = naga && !v2;
+        // (#13, #17, #53). A single inverted response is never sufficient.
+        let naga = naga_layer_pair(link, slot);
+        let require_distinct = naga && !naga::bank_proof(link, slot);
         let paired = (self.pid == TRINITY && slot != 0) || naga;
+        let v2 = naga::v2(link);
         let mut sample = |address: [u8; 3]| {
             let (tx, value) = self.sample(link, address)?;
             observe(tx, address[2], value)?;
@@ -503,13 +501,13 @@ impl super::Target {
     pub(super) fn live_read(self, link: &mut Link) -> Result<super::LiveReading> {
         let route = self.live_route();
         route.check(link, route.tx)?;
-        if naga_layer_pair(link) {
+        if naga_layer_pair(link, 0) {
             let pair = route.layers(link, 0, self.id)?;
             let layer = usize::from(self.shift);
             Ok(super::LiveReading {
                 action: pair[layer].action,
                 other: Some(pair[1 - layer].action),
-                fixed_mode: fixed_naga(link, &pair).then_some(pair[0].reported),
+                fixed_mode: fixed_naga(link, 0, &pair).then_some(pair[0].reported),
             })
         } else {
             Ok(super::LiveReading {
@@ -569,7 +567,7 @@ pub(crate) fn review_stored(
             let pair = bank
                 .read(route, link, slot, id)
                 .with_context(|| format!("Cannot read input {id} in slot {slot}"))?;
-            if fixed_naga(link, &pair) {
+            if fixed_naga(link, slot, &pair) {
                 // Verify intermediate states too. A first edit that would
                 // hide its sibling cannot be confirmed before the second.
                 let mut actions = [Some(pair[0].action), Some(pair[1].action)];
@@ -588,7 +586,8 @@ pub(crate) fn review_stored(
                 // An earlier key can no longer be used as proof once
                 // its two actions are the same. Do not approve a batch
                 // whose edits depend on each other's old differences.
-                if naga::v2(link) && !matches!(actions, [Some(a), Some(b)] if naga::different(a,b))
+                if naga::bank_proof(link, slot)
+                    && !matches!(actions, [Some(a), Some(b)] if naga::different(a,b))
                 {
                     lost_differences.push(id);
                 }
@@ -682,7 +681,7 @@ impl StoredKeys {
                 if next.matches(expected[layer]) {
                     continue;
                 }
-                if fixed_naga(link, &expected) {
+                if fixed_naga(link, self.slot, &expected) {
                     naga::projected(
                         route,
                         link,
@@ -760,7 +759,7 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
             })?;
             // A paired read can verify a remap while still being too
             // ambiguous to authorize a new macro allocation.
-            if naga_layer_pair(link) {
+            if naga_layer_pair(link, slot) {
                 ensure!(
                     verified
                         .iter()

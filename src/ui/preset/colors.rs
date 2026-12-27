@@ -23,6 +23,45 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+/// The guarded `#RRGGBB` entry shared by the preset and Studio color
+/// pickers. The draft stays outside the profile until Set or Enter; commit
+/// nothing on blur, Tab, redraw, Escape or an invalid string.
+pub(in crate::ui) fn hex_field(ui: &mut Ui, id: Id, current: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let initial = current
+        .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
+        .unwrap_or_default();
+    let mut text = ui
+        .data_mut(|d| d.remove_temp::<(u64, Option<[u8; 3]>, String)>(id))
+        .filter(|(last, source, _)| *last + 1 >= frame && *source == current)
+        .map_or_else(|| initial.clone(), |(_, _, v)| v);
+    let field = ui.add(
+        TextEdit::singleline(&mut text)
+            .id(id.with("input"))
+            .desired_width(82.)
+            .font(TextStyle::Monospace)
+            .hint_text("#RRGGBB")
+            .char_limit(24),
+    );
+    let escaped = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let parsed = parse_hex(&text);
+    let set = ui
+        .add_enabled(
+            parsed.is_some() && parsed != current,
+            Button::new(tr("Set")),
+        )
+        .clicked();
+    let mut choice = None;
+    if !escaped && (set || enter) && parsed.is_some() {
+        choice = parsed;
+    }
+    if !escaped && text != initial && choice.is_none() && ui.is_enabled() {
+        ui.data_mut(|d| d.insert_temp(id, (frame, current, text)));
+    }
+    choice.filter(|rgb| ui.is_enabled() && current != Some(*rgb))
+}
+
 pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Option<[u8; 3]> {
     swatches(ui, current, "Static")
 }
@@ -69,36 +108,8 @@ pub(super) fn swatches(ui: &mut Ui, current: Option<[u8; 3]>, label: &str) -> Op
         }
         // The hex draft stays outside both the profile and the hardware
         // gesture until Set or Enter. Never commit on blur, Tab or redraw.
-        let frame = ui.ctx().cumulative_frame_nr();
-        let initial = current
-            .map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))
-            .unwrap_or_default();
-        let mut text = ui
-            .data_mut(|d| d.remove_temp::<(u64, Option<[u8; 3]>, String)>(id))
-            .filter(|(last, source, _)| *last + 1 >= frame && *source == current)
-            .map_or_else(|| initial.clone(), |(_, _, v)| v);
-        let field = ui.add(
-            TextEdit::singleline(&mut text)
-                .id(id.with("input"))
-                .desired_width(82.)
-                .font(TextStyle::Monospace)
-                .hint_text("#RRGGBB")
-                .char_limit(24),
-        );
-        let escaped = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
-        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        let parsed = parse_hex(&text);
-        let set = ui
-            .add_enabled(
-                parsed.is_some() && parsed != current,
-                Button::new(tr("Set")),
-            )
-            .clicked();
-        if !escaped && (set || enter) && parsed.is_some() {
-            choice = parsed;
-        }
-        if !escaped && text != initial && choice.is_none() && ui.is_enabled() {
-            ui.data_mut(|d| d.insert_temp(id, (frame, current, text)));
+        if let Some(rgb) = hex_field(ui, id, current) {
+            choice = Some(rgb);
         }
     });
     choice.filter(|rgb| ui.is_enabled() && current != Some(*rgb))

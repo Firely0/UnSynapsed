@@ -10,9 +10,9 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 enum Phase {
     Choose,
-    Reading(Pending<Vec<Entry>>),
+    Reading(Pending<exchange::Review>),
     Writing(Pending<PathBuf>),
-    Review(Vec<Entry>),
+    Review(exchange::Review),
     Done(String),
 }
 pub(super) struct Transfer {
@@ -76,7 +76,7 @@ fn review_layers(ui: &mut Ui, timeline: &Timeline) {
             }
         }
         let details = |ui: &mut Ui| {
-            let label = tr(layer.kind.label());
+            let label = effect_label(layer.kind);
             let name = if layer.name == label {
                 label.to_owned()
             } else {
@@ -202,11 +202,14 @@ impl Transfer {
             phase: Phase::Choose,
         })
     }
-    fn read(&mut self, path: PathBuf) {
-        self.path = path.display().to_string();
+    fn read(&mut self, paths: Vec<PathBuf>) {
+        self.path = match paths.as_slice() {
+            [path] => path.display().to_string(),
+            _ => String::new(),
+        };
         self.error = None;
         self.browser.close();
-        match Pending::spawn(move || exchange::open(&path)) {
+        match Pending::spawn(move || exchange::review(&paths)) {
             Ok(p) => self.phase = Phase::Reading(p),
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -237,6 +240,7 @@ impl Transfer {
             ui.label(tr(
                 "Choose a .ChromaEffects file or .unsynapsed-lighting backup.",
             ));
+            caption(ui, tr(exchange::BATCH_LIMIT));
         }
         let hint = if mode == Kind::Folder {
             tr("Destination folder")
@@ -284,26 +288,26 @@ impl Editor {
 
 impl App {
     pub(in crate::ui) fn drop_lighting(&mut self, files: &[PathBuf]) {
-        if self.studio_modal_open() {
+        let studio = &mut self.desk.prefs.studio;
+        if studio.pending.is_some() {
             return;
         }
-        // Keep the path, not a running import, until Save or Discard.
-        // More than one file opens the ordinary single-file warning.
-        let file = match files {
-            [path] => Some(path.clone()),
-            _ => None,
-        };
-        if self.defer_assignment(assignment::Leave::LightingFile(file)) {
+        // Don't start work until an open button assignment is resolved.
+        // Keep the over-limit case bounded even when deferring a large drop.
+        let paths = files[..files.len().min(exchange::MAX_FILES + 1)].to_vec();
+        if let Some(transfer) = &mut studio.files {
+            if transfer.exports.is_none() && matches!(transfer.phase, Phase::Choose) {
+                transfer.read(paths);
+            }
+            return;
+        }
+        if self.defer_assignment(assignment::Leave::LightingFiles(paths.clone())) {
             return;
         }
         self.go(Screen::GamerRoom);
         self.desk.prefs.room_tab = super::super::RoomTab::Studio;
         let mut transfer = Transfer::picker(None);
-        if let [path] = files {
-            transfer.read(path.clone());
-        } else {
-            transfer.error = Some("Drop one lighting file at a time.".into());
-        }
+        transfer.read(paths);
         self.desk.prefs.studio.files = Some(transfer);
     }
     pub(in crate::ui) fn studio_writing(&self) -> bool {
@@ -341,7 +345,7 @@ impl App {
                                     Err(e) => x.error = Some(e.to_string()),
                                 }
                             } else {
-                                x.read(path);
+                                x.read(vec![path]);
                             }
                         }
                         close = command(ui, tr("Cancel")).clicked();
@@ -357,7 +361,7 @@ impl App {
                     ui.label(tr("Saving lighting backup…"));
                 }
                 Phase::Done(text) => close = transfer_done(ui, text),
-                Phase::Review(entries) => {
+                Phase::Review(exchange::Review { entries, sources }) => {
                     ui.label(tr("Import into Studio. Identical copies are skipped. Different effects with the same name get a new name."));
                     caption(ui, tr("This saves locally. It won't start playback or change the devices."));
                     pack_selection(ui, entries);
@@ -366,6 +370,10 @@ impl App {
                         .max_height((remaining - 125.).clamp(76., 420.))
                         .show(ui, |ui| {
                             for (i, e) in entries.iter_mut().enumerate() {
+                                if let Some(file) = sources.get(&i) {
+                                    ui.add_space(6.);
+                                    ui.add(Label::new(RichText::new(file.as_str()).strong()).wrap());
+                                }
                                 ui.push_id(i, |ui| review_entry(ui, e));
                             }
                         });

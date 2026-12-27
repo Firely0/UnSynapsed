@@ -9,6 +9,11 @@ const RAMP: &str = "<Colors><RzColor><IsBlank>true</IsBlank><Alpha>0</Alpha></Rz
 const KEYBOARD: &str =
     "<Device><Product_ID>599</Product_ID><Layout>1</Layout><Vendor_ID>5426</Vendor_ID></Device>";
 
+fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
+    let mut remaining = LIMIT;
+    read(bytes, &mut remaining)
+}
+
 fn archive(items: &[(&str, &str)]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for &(name, xml) in items {
@@ -92,6 +97,57 @@ fn only_chroma_effects_opens_the_archive_and_only_root_profiles_are_read() -> Re
         assert!(open(&other).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn a_batch_preserves_pack_names_and_timeline_titles_but_never_preselects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = xml(KEYBOARD, &solid(&[0, 1]));
+    let mut paths = Vec::new();
+    for name in ["day", "damaged", "night"] {
+        let path = dir.path().join(format!("{name}.ChromaEffects"));
+        let bytes = if name == "damaged" {
+            b"PK".to_vec()
+        } else {
+            archive(&[("a.xml", &data), ("b.xml", &data)])
+        };
+        fs::write(&path, &bytes)?;
+        paths.push(path);
+    }
+    paths.push(export(
+        dir.path(),
+        BTreeMap::from([("Backup".into(), Timeline::default())]),
+    )?);
+    let pack = review(&paths)?;
+    assert_eq!(
+        pack.sources.keys().copied().collect::<Vec<_>>(),
+        [0, 2, 3, 5]
+    );
+    assert_eq!(pack.sources[&3], "night.ChromaEffects");
+    assert_eq!(pack.entries.len(), 6);
+    assert_eq!(pack.entries[0].title, "Save & Go");
+    assert_eq!(pack.entries[0].data, pack.entries[3].data);
+    assert!(pack.entries[0].data.is_some());
+    assert!(pack.entries[2].data.is_none() && pack.entries[2].notes.contains(BAD_FILE));
+    assert_eq!(pack.entries[5].title, "Backup");
+    assert!(pack.entries.iter().all(|e| !e.selected));
+    assert!(review(&[]).is_err());
+    assert!(review(&vec![paths[0].clone(); MAX_FILES + 1]).is_err());
+    paths.push(dir.path().join("wrong.xml"));
+    assert!(review(&paths).is_err());
+    Ok(())
+}
+
+#[test]
+fn expanded_xml_budget_spans_separate_archives() {
+    let data = xml(KEYBOARD, &solid(&[0, 1]));
+    let pack = archive(&[("a.xml", &data)]);
+    let mut remaining = 2 * data.len() as u64 - 1;
+    assert_eq!(read(&pack, &mut remaining).unwrap().len(), 1);
+    assert_eq!(
+        read(&pack, &mut remaining).err().unwrap().to_string(),
+        TOO_LARGE
+    );
 }
 
 #[test]

@@ -171,7 +171,7 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
             id,
             layout: map,
             pixels: true,
-            zones: &[],
+            zones: Vec::new(),
         };
         board.set(layer, map.all());
         assert!(layer.pixels.is_some());
@@ -216,7 +216,7 @@ fn disconnected_zone_previews_keep_the_two_speaker_rings_and_the_dock_separate()
         id: 0,
         layout: layout::find(0x0517, 0).unwrap(),
         pixels: false,
-        zones: &zones,
+        zones: zones.clone(),
     };
     let mut editor = Editor::default();
     let mut right = Layer::new(Kind::Static, editor.draft.length);
@@ -287,7 +287,7 @@ fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
         id: 12,
         layout: map,
         pixels: true,
-        zones: &[],
+        zones: Vec::new(),
     };
     let mut audio = Layer::new(Kind::Audio, editor.draft.length);
     audio.motion.palette = true;
@@ -322,7 +322,7 @@ fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
         id: 0,
         layout: layout::find(0x007e, 0).unwrap(),
         pixels: false,
-        zones: &labels,
+        zones: labels.clone(),
     };
     let cell = board.layout.visible().next().unwrap();
     audio.target = Some(zone);
@@ -583,7 +583,7 @@ fn ambient_palette_entry_requests_the_live_editor_without_adding_a_capture_instr
     let frame = run(&ctx, &mut e, vec![], plain);
     let before = e.draft.clone();
     assert!(!e.rack.open_ambient);
-    click(&ctx, &mut e, label(&frame, tr("Ambient")), plain);
+    click(&ctx, &mut e, label(&frame, tr("Ambient Awareness")), plain);
     assert!(e.rack.open_ambient);
     assert_eq!(e.draft, before);
 }
@@ -622,6 +622,19 @@ fn room_overview_shows_zone_swatches_without_guessing_a_keyboard_layout() {
 }
 
 #[test]
+fn quick_selections_follow_the_single_device_visible_on_the_canvas() {
+    let mut editor = keyboard();
+    let zones = Zones::from([(Output::Product(619), vec![]), (Output::Mouse, vec![])]);
+    let maps = Maps::new();
+    assert!(editor.quick_board(&zones, &maps).is_some());
+    editor.canvas.tool = Tool::Move;
+    assert!(editor.quick_board(&zones, &maps).is_none());
+    editor.canvas.tool = Tool::Select;
+    editor.draft.layers[0].target = None;
+    assert!(editor.quick_board(&zones, &maps).is_none());
+}
+
+#[test]
 fn canvas_tools_use_synapse_labels_and_clear_selection_removes_lights() {
     let ctx = Context::default();
     let mut e = keyboard();
@@ -634,7 +647,7 @@ fn canvas_tools_use_synapse_labels_and_clear_selection_removes_lights() {
         "Paint Bucket",
         "Move",
         "Clear Selection",
-        "Fit",
+        "Fit all",
     ] {
         let _ = label(&frame, name);
     }
@@ -830,7 +843,7 @@ fn clear_is_distinct_from_a_real_zone_zero_in_the_editor_and_saved_scenes() {
         id: 0,
         layout: layout::find(0x007e, 0).unwrap(),
         pixels: false,
-        zones: &zones,
+        zones: zones.clone(),
     };
     let mut t = Editor::default().draft;
     let l = &mut t.layers[0];

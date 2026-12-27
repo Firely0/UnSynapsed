@@ -60,6 +60,13 @@ pub(super) fn address(pid: u16) -> Option<Endpoint> {
     tx.next().is_none().then_some(Endpoint::Report(id))
 }
 
+pub(crate) fn receiver_query(l: &Link, tx: u8) -> bool {
+    tx == 0x1f
+        && l.io.paired_receiver().is_none()
+        && address(l.pid) == Some(Endpoint::Report(tx))
+        && PRODUCTS[&l.pid].mouse_receiver()
+}
+
 fn request(l: &mut Link, tx: u8, write: Option<bool>) -> Result<bool> {
     ensure!(
         l.io.paired_receiver().is_none(),
@@ -69,9 +76,22 @@ fn request(l: &mut Link, tx: u8, write: Option<bool>) -> Result<bool> {
         l.request(tx, 15, 0x10, 1, &[u8::from(enabled)])?;
         return Ok(enabled);
     }
-    match l.request(tx, 15, 0x90, 1, &[])?.as_slice() {
+    let reply = l.request(tx, 15, 0x90, 1, &[])?;
+    match reply.as_slice() {
         [0] => Ok(false),
         [1] => Ok(true),
+        // rzDevice25.getForceChromaCtrl reads data[0] on a nonempty
+        // success. Accept padding on mouse receivers only after an
+        // independent read confirms the entire zero-padded response.
+        [value @ 0..=1, padding @ ..]
+            if receiver_query(l, tx) && padding.iter().all(|&v| v == 0) =>
+        {
+            ensure!(
+                l.request(crate::link::fresh_transaction(), 15, 0x90, 1, &[])? == reply,
+                "Unstable lighting control reply"
+            );
+            Ok(*value == 1)
+        }
         _ => anyhow::bail!("Invalid lighting control reply"),
     }
 }
@@ -99,6 +119,9 @@ fn operate(
     match endpoint {
         Endpoint::Report(tx) => {
             let mut link = PRODUCTS[&pid].open_controls()?;
+            if expected.is_none() {
+                link.io = Box::new(crate::link::ReadOnly(link.io));
+            }
             run(&mut |value| request(&mut link, tx, value))
         }
         Endpoint::Kraken => {
@@ -208,16 +231,45 @@ pub fn blocked(owners: &Owners, pid: u16) -> Option<&'static str> {
 #[cfg(windows)]
 fn lamps() -> Result<Vec<u16>> {
     let api = hidapi::HidApi::new()?;
+    let mut paths = std::collections::BTreeSet::new();
     Ok(api
         .device_list()
-        .filter(|d| crate::catalog::units::hid(d))
         .filter(|d| {
             d.vendor_id() == 0x1532
                 && matches!(d.bus_type(), hidapi::BusType::Usb)
                 && (d.usage_page(), d.usage()) == (0x59, 1)
+                && crate::catalog::units::hid(d)
+                && paths.insert(d.path())
         })
         .map(|d| d.product_id())
         .collect())
+}
+
+/// Read-only support output. Keep paths, serials and raw reports out.
+#[cfg(windows)]
+pub fn diagnostic(pid: u16) -> Option<&'static str> {
+    let endpoint = address(pid)?;
+    if !supported() || crate::TEST_SUPPORT {
+        return None;
+    }
+    let Ok(unit) = super::units::unique_usb(pid) else {
+        return Some("No unique USB attachment");
+    };
+    super::units::Scope::Device(unit).run(|| {
+        let Ok(lamps) = lamps() else {
+            return Some("Cannot enumerate LampArrays");
+        };
+        match lamps.iter().filter(|&&id| id == pid).count() {
+            0 => Some("No USB LampArray"),
+            1 => Some(match operate(pid, endpoint, None, || Ok(())) {
+                Ok(Owner::App) => "UnSynapsed",
+                Ok(Owner::Windows) => "Windows",
+                Err(e) if e.is::<crate::link::DeviceStatus>() => "Device declined control query",
+                _ => "No verified control reply",
+            }),
+            _ => Some("Multiple USB LampArrays"),
+        }
+    })
 }
 
 #[cfg(windows)]
@@ -343,6 +395,78 @@ mod tests {
             assert_eq!(address(pid), None);
         }
     }
+    #[test]
+    fn a_wireless_owner_can_retry_a_read_but_never_guess_or_retry_a_write() {
+        struct Receiver {
+            records: VecDeque<(u8, Vec<u8>)>,
+            ids: Rc<RefCell<Vec<u8>>>,
+            last: [u8; 90],
+            paired: bool,
+        }
+        impl crate::link::Transport for Receiver {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                self.paired.then_some((0xa4, false))
+            }
+            fn send(&mut self, report: &[u8; 90]) -> Result<()> {
+                assert!(crate::link::valid_checksum(report));
+                assert_eq!(&report[5..8], &[1, 15, 0x90]);
+                let (status, data) = self.records.pop_front().unwrap();
+                self.ids.borrow_mut().push(report[1]);
+                let mut b = *report;
+                b[0] = status;
+                b[5] = data.len() as u8;
+                b[8..8 + data.len()].copy_from_slice(&data);
+                b[88] = b[2..88].iter().fold(0, |a, b| a ^ b);
+                self.last = b;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.last)
+            }
+        }
+        let read = |pid, paired, records: Vec<(u8, Vec<u8>)>| {
+            let ids = Rc::new(RefCell::new(vec![]));
+            let mut l = Link {
+                pid,
+                io: Box::new(Receiver {
+                    ids: ids.clone(),
+                    records: records.into(),
+                    last: [0; 90],
+                    paired,
+                }),
+            };
+            (request(&mut l, 0x1f, None), ids.take())
+        };
+        for pid in [0xab, 0xcd, 0xd7, 0xb0, 0x7d] {
+            for v in 0..=1 {
+                let padded = (2, vec![v, 0, 0]);
+                let (value, ids) = read(pid, false, vec![padded.clone(), padded.clone()]);
+                assert_eq!(value.unwrap(), v == 1);
+                assert!(matches!(ids.as_slice(), [31, 0..=30]));
+                let (value, ids) = read(pid, false, vec![(4, vec![]), (2, vec![v])]);
+                assert_eq!(value.unwrap(), v == 1);
+                assert!(matches!(ids.as_slice(), [31, 0..=30]));
+                for other in [vec![1 - v, 0, 0], vec![v], vec![v, 1, 0]] {
+                    assert!(
+                        read(pid, false, vec![padded.clone(), (2, other)])
+                            .0
+                            .is_err()
+                    );
+                }
+            }
+            let (value, ids) = read(pid, false, vec![(4, vec![]); 4]);
+            assert!(value.is_err());
+            assert_eq!(ids.len(), 4);
+            for malformed in [vec![], vec![1, 5], vec![2], vec![2, 0]] {
+                assert!(read(pid, false, vec![(2, malformed)]).0.is_err());
+            }
+            assert!(read(pid, true, vec![]).0.is_err());
+        }
+        for pid in [0xaa, 0x25a, 0x56d] {
+            assert!(read(pid, false, vec![(2, vec![1, 0])]).0.is_err());
+        }
+    }
+
     struct Mock {
         replies: VecDeque<u8>,
         writes: Rc<RefCell<Vec<u8>>>,

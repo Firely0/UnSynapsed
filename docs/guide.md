@@ -101,7 +101,7 @@ If the keyboard wheel scrolls, close Synapse and open **Customize → Volume whe
 
 ### Add WiFi Device
 
-Use **Dashboard → Add WiFi Device** or **Gamer Room**. Open the dialog explicitly and select **Search** to browse the local lighting service for five seconds. **Add by IP** accepts a numeric, directly connected private or link-local IPv4 address. A search result alone never saves a device. Select **Verify and add** to check the product number and hardware address. **Identify**, **Read settings** and **Apply** reconnect and check the identity again. After a DHCP address change, add the light again to update its address. **Forget locally** removes the saved record without resetting the light.
+Use **Dashboard > Add WiFi Device** or **Wi-Fi lights**. Open the dialog explicitly and select **Search** to browse the local lighting service for five seconds. **Add by IP** accepts a numeric, directly connected private or link-local IPv4 address. A search result alone never saves a device. Select **Verify and add** to check the product number and hardware address. **Identify**, **Read settings** and **Apply** reconnect and check the identity again. After a DHCP address change, add the light again to update its address. **Forget locally** removes the saved record without resetting the light.
 
 - For a new **Key Light Chroma**, join the light's setup Wi-Fi from your operating system. Select **Set up Key Light → Identify Key Light** and check that your light flashes. Its setup protocol sends the home Wi-Fi name and password in clear text on that network. Only continue on the isolated network you trust. After setup, rejoin the home network and select **Search**. UnSynapsed never stores the password in its configuration or runs a shell command with it.
 - For **Aether Lamp Pro, Lamp, Light Bulb, Light Strip, Monitor Light Bar and Standing Light Bars**, complete initial Matter commissioning separately. Use **Find lights** once the light has joined your network. UnSynapsed does not implement Matter commissioning or cloud accounts.
@@ -111,7 +111,7 @@ These paths are experimental. The Windows hardware check read the actual V3 pair
 
 ### Philips Hue
 
-Choose **Gamer Room → Wi-Fi lights → Philips Hue** or **Add WiFi Device → Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
+Choose **Wi-Fi lights > Philips Hue** or **Add WiFi Device > Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
 
 For a room effect, create an Entertainment area in the Philips Hue app first. Open **Entertainment areas**, select the area and an effect or compatible saved Studio scene, then choose **Start streaming**. If the bridge needs a new streaming key, disconnect and pair again using its link button. The effect keeps running when you close the panel. Choose **Stop** or exit UnSynapsed to end it.
 
@@ -443,11 +443,11 @@ If you remove the profile open in the dedicated mouse or dock editor, that edito
 
 ## Lighting at startup
 
-1. Save a timeline in **Gamer Room**. If you switch away from an unnamed timeline, you can name it in the save prompt.
+1. Save a timeline in **Gamer Room > Studio**. If you switch away from an unnamed timeline, you can name it in the save prompt.
 2. Choose the device and profile you want to use. Open its **Lighting** page and select **Advanced Effects** where available. Pick a compatible timeline and choose **Play** to try it. Playback runs in UnSynapsed and leaves the device’s stored effect intact.
-3. Check **Play on … when UnSynapsed opens** for each device you want to start automatically. You can also change this setting in Studio with the saved timeline open. For playback after signing in, enable **Settings > UnSynapsed > Start UnSynapsed when I sign in**.
+3. Check **Play on … when UnSynapsed opens** for each device you want to start automatically. You can also change this setting in **Startup lighting** with the saved timeline selected. For playback after signing in, enable **Settings > UnSynapsed > Start UnSynapsed when I sign in**.
 
-UnSynapsed checks the device, connection, profile and active slot before starting. It skips playback if the device is busy with a game, a lighting rule or another effect. **Stop** ends playback for this session. Clear the checkbox to cancel future starts. You can clear it in Studio even with the device unplugged.
+UnSynapsed checks the device, connection, profile and active slot before starting. It skips playback if the device is busy with a game, a lighting rule or another effect. **Stop** ends playback for this session. Clear the checkbox to cancel future starts. You can clear it in **Startup lighting** even with the device unplugged.
 
 Start **Audio Meter** and **Reactive** manually. Startup playback never opens an audio or key listener or shares your screen.
 
@@ -659,7 +659,7 @@ On mice with custom surface calibration, choose your own mat under **Calibration
 
 Automatic edits require a known lighting zone. To replace an unknown effect, use **… > Device options > Replace mouse lighting** or apply the dock lighting profile and confirm the replacement. Failed reads, malformed data and mismatched zones block that write. Full-profile writes and temporary live effects require a recognized effect. Static settings for Off, Spectrum and Wave accept complete unused color entries. Temporary effects require a restorable live scene. Animation leaves 75–100 ms after a frame for other work and skips missed frames. It checks the active profile and reads the zone before each change. Other device commands invalidate cached identity checks.
 
-- **Gamer Room** saves named lighting scenes. Load a scene into the editor. Confirm **Replace mouse lighting** for the mouse or **Write dock lighting** on the dock page.
+- In **Lighting scenes**, select a saved scene or edit a preset. **Sync lighting** lets you stage it for a compatible mouse, dock or both. Review each device separately on its **Lighting** page.
 - **Lighting** can turn off V3 or dock lighting when the display goes off or the session is idle. Smart Dimming uses the mouse setting if it can be read and verified. The local fallback responds to movement on any pointing device and restores brightness after three seconds of inactivity. Host effects require the app to remain open. Battery Level, Fire and Tidal approximate the effect using one live color per zone. Audio response uses the Windows output level meter. After a disconnect or error, recheck the device.
 
 For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Lighting page. After a successful start, UnSynapsed resumes the live color on the same connection and profile when a compatible mouse reports its charge. Mouse Dock Chroma needs one unambiguous mouse. Mouse Dock Pro uses the mouse paired to that dock. **Stop live effect** cancels automatic playback. The dock can show its own effect until the app starts.
@@ -671,11 +671,13 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 
 ### Gamer Room
 
-Gamer Room separates Studio, Quick Effects, Lighting Scenes, Ambient and Wi-Fi Lights. Quick Effects has its own temporary preset draft, separate from the named Lighting Scenes editor. In Studio, click **Effect layers** or **Properties** to collapse a side panel. Drag the divider above the timeline to adjust preview height, or double-click it to restore the default. These layout changes do not edit the timeline. Live sessions can be stopped from any room tab.
+Choose **Gamer Room** for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three tabs.
+
+You can also open **Lighting scenes**, **Sync lighting**, **Startup lighting** and **Wi-Fi lights** from the main navigation bar. If a tab doesn’t fit, open the **•••** menu at the end of the row.
 
 ### Import Studio lighting
 
-1. In **Gamer Room > Studio**, choose **Import** and select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
+1. In **Gamer Room > Studio**, open **•••** next to the timeline name and choose **Import** and select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. To review several packs together, drop them on the app or the import window. Each file has its own heading. A batch starts with nothing selected and shares the 16 MiB file and XML limits, with up to 32 files and 256 timelines in all. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
 2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
 3. Synapse 3 timelines start unchecked. Pick the ones you want or choose **Select all**, then **Import selected**. Studio skips identical copies and gives different timelines with the same name unique names. Import saves your choices locally without starting playback or changing the hardware.
 
@@ -693,13 +695,18 @@ Keep the file under 16 MiB. For Synapse 3, each XML profile can be up to 4 MiB, 
 
 ### Edit a Studio effect
 
-In **Gamer Room > Studio**, select a layer. The canvas tools are **Selector** (S), **Pen** (P), **Paint Bucket** (B), **Move** (M) and **Clear Selection** (C). Hover over **?** for the shortcuts. Press Esc to leave Move mode.
+In **Gamer Room > Studio**, select a timeline or start a new one. Use **•••** beside the timeline selector to rename, copy, remove, import or export. Each layer has its own **•••** menu.
 
+- Choose an effect on the left to add a layer. **More effects** includes Gradient, Tidal and Battery Level. **Ambient Awareness** opens the Ambient editor.
+- **Effect layers** and **Properties** show or hide the side panels. Drag a divider to resize a panel. Drag the divider above the timeline to adjust preview height. Double-click a divider to reset it. These changes leave the timeline intact.
+- Use **Selector** (S), **Pen** (P), **Paint Bucket** (B), **Move** (M) or **Clear Selection** (C). Hover over **?** for shortcuts. Press Esc to leave Move mode.
 - Use **Clear Selection** on the toolbar to remove the effect from individual lights. Right-click the canvas and choose **Clear Selection** to clear the layer’s selection on that device. Choose **All** to select the full layout again. At least one enabled layer needs a selection to play the scene.
 - Right-click the canvas to copy or paste an effect, move a device, restore the effect’s defaults or refresh lighting controls.
-- In **Properties**, select a color stop or choose **Color 1** or **Color 2** on a two-color effect. **Shade** darkens or lightens that color. Set it to 50 to return to the original shade.
+- In **Properties**, select a color stop or choose **Color 1** or **Color 2** on a two-color effect. Enter a six-digit hex color such as `#20D060` and choose **Set** or press Enter. **Shade** darkens or lightens that color. Set it to 50 to return to the original shade.
 - **+** saves the active color as a swatch. Click a swatch to use it or right-click to remove it. You can save up to eight swatches in your preferences.
 - To pick a color from your screen, expand **Ambient preview** in **Properties** and choose **Preview**. Once the image appears, turn on **Eyedropper** and click a pixel. The picker changes the active color. The preview closes when you leave the panel, scroll the image out of view or choose **Stop preview**.
+
+**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Play preview** animates the canvas. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
 
 ### Ambient in Gamer Room
 
@@ -707,19 +714,19 @@ Ambient uses the visible colors on a display to light one or more devices while 
 
 1. **Arrange the devices.** In Studio, use **Move** to put each device where it sits on your desk. Drag its lower-right corner to resize its share of the display. **Reset size** restores the default proportions. Moving a device also changes the path of waves and ripples.
 2. **Select the devices in Ambient.** With **Map colors to LEDs**, the outer edges of the selected devices span the screen region. A keyboard on the left samples the left side, down to individual keys where supported. A mouse labeled **Zones** on the right uses one average of the right side. **One color** gives all selected devices the same average.
-3. **Choose what to sample.** On Windows, macOS and X11, select a **Display**. Use **Refresh** after changing monitors. On Wayland the desktop asks for a monitor when you start. Choose a region preset, drag on the diagram or enter the four edges as percentages. For the left half, set the left and top edges to 0%, right to 50% and bottom to 100%. Choose **Preview** to see the selected area without starting the lights. Choose **Stop preview** to close the image.
-4. **Set a refresh limit.** Move the **Refresh Rate** slider to choose 2 to 30 frames per second (default 5). These are limits. Device checks, transfer time and the capture service can reduce the actual rate. A still desktop needs no repeated writes of the same colors.
+3. **Choose what to sample.** On Windows, macOS and X11, select a **Display**. Use **Refresh** after changing monitors. On Wayland the desktop asks for a monitor when you start. Under **Presets**, choose a region, drag on the diagram or enter the four edges as percentages. For the left half, set the left and top edges to 0%, right to 50% and bottom to 100%. Choose **Preview** to see the selected area without starting the lights. Choose **Stop preview** to close the image.
+4. **Set a refresh limit.** Open **Advanced** and move the **Refresh Rate** slider to choose 2 to 30 frames per second (default 5). These are limits. Device checks, transfer time and the capture service can reduce the actual rate. A still desktop needs no repeated writes of the same colors.
 5. **Start Ambient.** Review the selected devices first. Opening the editor or loading a scene never starts screen sharing. While running, the diagram shows the LED layout with up to eight representative colors per device before blending. The app keeps only temporary color samples and a small image for an open preview in memory. It saves no screen images.
 
-**Ambient colors** adjusts brightness, saturation, gamma and smoothing. Higher smoothing values slow color changes. **Average tile colors in linear light** gives bright pixels more weight. **Use black for dark areas** applies the black threshold before blending. An underlying effect can still show through.
+**Blend** smooths color changes. At 0% colors change immediately. At 100% the smoothing time is 2,000 ms. Under **Advanced**, set the exact smoothing time, brightness, saturation and gamma. **Average tile colors in linear light** gives bright pixels more weight. **Use black for dark areas** applies the black threshold before blending. An underlying effect can still show through.
 
-To combine Ambient with an existing timeline, load it and enable **Blend Ambient over this timeline**. Choose a blend mode and opacity. Turn off **Audio Meter** and **Reactive** layers first. Changes to the region, arrangement and color settings take effect on the next start.
+To combine Ambient with an existing timeline, load it and open **Advanced** and enable **Blend Ambient over this timeline**. Choose a blend mode and opacity. Turn off **Audio Meter** and **Reactive** layers first. Changes to the region, arrangement and color settings take effect on the next start.
 
 **Stop** beside a running session ends it. Closing the window to the tray keeps Ambient running. Use **Stop Ambient** on a supported device page to stop that output. If a game takes over lighting, the idle dimmer turns it off, global brightness reaches zero or the display becomes unavailable, check the device and start Ambient again. After a sharing interruption the lights may keep their last colors.
 
 #### Saving and moving a scene
 
-Choose **Include Ambient settings when saving the timeline** to keep the region, mapping, refresh limit, color adjustments and blend settings. The timeline remembers positions and custom sizes. It cannot select devices, choose a display, grant access or start Ambient automatically. Linked games, shortcuts and macros can still play the ordinary timeline.
+Choose **Advanced > Include Ambient settings when saving the timeline** to keep the region, mapping, refresh limit, color adjustments and blend settings. The timeline remembers positions and custom sizes. It cannot select devices, choose a display, grant access or start Ambient automatically. Linked games, shortcuts and macros can still play the ordinary timeline.
 
 Lighting backups containing custom sizes or Ambient settings use format 2. Older builds can open ordinary format 1 backups. Export a copy before editing a scene in an older build. Renaming or editing it there can detach the extra settings. If you use numbered device libraries, each workspace keeps its own Studio scenes and game links. Import the lighting backup and reconnect any game links in the new workspace.
 
@@ -744,6 +751,12 @@ Wayland capture needs a local session with logind, a desktop portal supporting S
 On supported devices, open **Lighting → Switch Off Lighting**. When desktop power notifications are available, Windows offers **Sleep or Shutdown** and macOS offers **Sleep**. These experimental rules are off by default. Keep UnSynapsed running so it can respond to system notifications.
 
 UnSynapsed tries to switch off live lighting when the system signals sleep or, on Windows, shutdown. Windows can finish shutting down before the device responds. After waking, check the brightness if the device disconnected, you changed profiles or another rule or controller adjusted the level.
+
+### Display and idle rules on Wayland
+
+**When display is turned off** turns the lighting off once every active display is asleep. Waking one display restores the lighting unless another rule still applies. UnSynapsed reads the compositor’s output power state or Umbriel’s local output list. Where neither is available, it checks for connected Linux DRM outputs whose names match the desktop. Missing or ambiguous information can leave this option unavailable.
+
+**When idle** uses Wayland idle notifications. It starts counting when the rule starts, respects the desktop’s idle inhibitors and resets after input. This works independently of display power. Neither rule requires screen sharing, root access or a new driver.
 
 ### Linux sleep and shutdown
 
@@ -770,6 +783,8 @@ Games that require Razer’s native SDK libraries or its secure WebSocket servic
 3. Select **Windows Dynamic Lighting settings**. In Windows 11, enable **Use Dynamic Lighting on my devices** and choose your effects. [Microsoft’s guide](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/lighting-dynamic-lamparray) explains how foreground apps and background controllers share control.
 
 Choose **UnSynapsed** to edit effects in the app again. If the controller could not be verified, reconnect and choose **Refresh** before retrying. While Windows controls the device, UnSynapsed also pauses Chroma game lighting and blocks saves that would replace its lighting. You can still save profiles without lighting changes.
+
+If the controller cannot be verified over wireless, wake the device and refresh. For a direct receiver, run `UnSynapsed --read-controls 00AB` with the receiver’s own USB product ID (here, the original Basilisk V3 Pro). The **Lighting controller** line distinguishes a missing LampArray from a failed ownership check. A missing LampArray by itself is normal on older firmware.
 
 The switch appears only on supported Windows builds when the connection exposes a USB HID LampArray and a verified, reversible controller setting. Support can differ between a cable and a receiver. For example, the Kraken V4 Pro checks the headset over its cable or OLED hub. This setting does not control the hub’s screen. The wired Kraken V4 X, Kraken V4 X Sensa HD Haptics, Kraken Kitty V3 and Kitsune each use their own control connection. Bluetooth, paired receiver children and devices with no verified handoff do not get a switch. The portable executable does not register itself as a Windows background lighting controller.
 
@@ -1035,6 +1050,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --audit-catalog` | Emits the compiled model and connection inventory as JSON. No device access or profile reads. |
 | `UnSynapsed --read-controls PID` | Reads controls by hexadecimal connection ID. On supported models it also checks button layers, the active slot or the special-key report format without recording input. A supported Bluetooth ID requests a scan of the paired device family. Use the desktop app for network lights. |
 | `UnSynapsed --test-polling PID` | Windows only. Use the USB ID of the connected mouse, receiver or dock from `--inventory`. Keep the test window active and move in wide, fast circles until it closes. The first second is excluded. The next ten measure reports delivered to Windows. Motion, foreground focus and Smart Polling can affect the result. |
+| `UnSynapsed --read-controls 0096` | Checks the Naga X scroll click and side buttons in slot 1. The layer check reports which selectors the mouse echoed without printing the assignments. |
 | `UnSynapsed --read-controls 00B7 --via 00B3` | Checks a paired DeathAdder V3 Pro through its HyperPolling Wireless Dongle. Substitute the mouse and receiver IDs for another supported pair. Reports the polling source and available rates when the receiver answers. |
 | `UnSynapsed --read-controls 0116` | Checks Switchblade key and display access separately, without sending images or reading keystrokes. Use `0114` for the DeathStalker Ultimate. |
 | `UnSynapsed --read-controls 02A7` | Checks actuation, Rapid Trigger and Continuous Rapid Trigger on a wired Huntsman V3 Pro Tenkeyless. The switch checks report counts and availability, without individual settings or profile names. Use `02A6` for the full-size keyboard or `02B0` for the Mini. |

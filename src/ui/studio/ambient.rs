@@ -218,6 +218,20 @@ impl State {
     }
 }
 
+fn slider_rail(ui: &Ui, label: &str, value: &str) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let text_width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let spacing = ui.spacing().item_spacing.x;
+    let padding = ui.spacing().button_padding.x * 2.;
+    let reserve = text_width(tr(label)) + text_width(value) + padding + spacing * 2. + 2.;
+    (ui.available_width() - reserve).clamp(24., ui.spacing().slider_width.max(24.))
+}
+
 pub(in crate::ui) fn ambient_rate(
     ui: &mut Ui,
     label: &str,
@@ -227,21 +241,7 @@ pub(in crate::ui) fn ambient_rate(
     let mut fps = selected.unwrap_or_default().fps() as u8;
     // Leave room for the label and the value so the rail still fits narrow
     // windows and every translation.
-    let font = TextStyle::Body.resolve(ui.style());
-    let text_width = |ui: &Ui, text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
-            .size()
-            .x
-    };
-    let spacing = ui.spacing().item_spacing.x;
-    let padding = ui.spacing().button_padding.x * 2.;
-    let reserve = text_width(ui, tr(label))
-        + text_width(ui, &format!("{FPS_MAX} fps"))
-        + padding
-        + spacing * 2.
-        + 2.;
-    let rail = (ui.available_width() - reserve).clamp(24., ui.spacing().slider_width);
+    let rail = slider_rail(ui, label, &format!("{FPS_MAX} fps"));
     let changed = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = rail;
@@ -357,26 +357,42 @@ impl Controls {
     }
 
     fn adjust(&mut self, ui: &mut Ui) {
-        ui.collapsing(tr("Ambient colors"), |ui| {
+        {
+            // Advanced labels have their own line. Size each rail for the value
+            // independently rather than shrinking every following control.
+            fn adjust_value(ui: &mut Ui, label: &str, slider: Slider<'_>) -> Response {
+                let caption = ui.label(tr(label));
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = ui
+                        .spacing()
+                        .slider_width
+                        .min((ui.available_width() - 88.).max(24.));
+                    ui.add(slider).labelled_by(caption.id)
+                })
+                .inner
+            }
             let tone = &mut self.tuning;
-            ui.spacing_mut().slider_width = (ui.available_width() - 80.).clamp(72., 220.);
             for (label, field) in [
                 ("Brightness", &mut tone.brightness),
                 ("Saturation", &mut tone.saturation),
             ] {
-                ui.label(tr(label));
-                ui.add(Slider::new(field, 0..=200).suffix("%"));
+                adjust_value(ui, label, Slider::new(field, 0..=200).suffix("%"));
             }
             let mut gamma = f32::from(tone.gamma) / 100.;
-            ui.label(tr("Gamma"));
-            if ui
-                .add(Slider::new(&mut gamma, 0.5..=2.5).fixed_decimals(2))
-                .changed()
+            if adjust_value(
+                ui,
+                "Gamma",
+                Slider::new(&mut gamma, 0.5..=2.5).fixed_decimals(2),
+            )
+            .changed()
             {
                 tone.gamma = (gamma * 100.).round() as u16;
             }
-            ui.label(tr("Smoothing"));
-            ui.add(Slider::new(&mut tone.smoothing_ms, 0..=2000).suffix(" ms"));
+            adjust_value(
+                ui,
+                "Smoothing",
+                Slider::new(&mut tone.smoothing_ms, 0..=2000).suffix(" ms"),
+            );
             ui.checkbox(&mut tone.linear, tr("Average tile colors in linear light"));
             let mut threshold = tone.black.is_some();
             if ui
@@ -386,13 +402,15 @@ impl Controls {
                 tone.black = threshold.then_some(8);
             }
             if let Some(level) = &mut tone.black {
-                ui.label(tr("Black threshold"));
-                ui.add(Slider::new(level, 0..=64));
+                adjust_value(ui, "Black threshold", Slider::new(level, 0..=64));
             }
             if ui.button(tr("Reset")).clicked() {
                 *tone = Tuning::default();
             }
-        });
+        }
+        if let Some(rate) = ambient_rate(ui, "Refresh Rate", Some(self.rate)) {
+            self.rate = rate;
+        }
         ui.checkbox(&mut self.overlay, tr("Blend Ambient over this timeline"));
         if self.overlay {
             ui.horizontal_wrapped(|ui| {
@@ -414,6 +432,10 @@ impl Controls {
                 ),
             );
         }
+        ui.checkbox(
+            &mut self.keep,
+            tr("Include Ambient settings when saving the timeline"),
+        );
     }
 
     /// Explicit, in-memory preview of the selected display. Capture runs
@@ -562,20 +584,40 @@ impl Controls {
         // A saved Wayland display can always be forgotten, including after
         // the last light is unplugged or management has been turned off.
         let found = (wayland || has_devices) && self.displays.draw(ui, wayland);
-        region::interactive_region(
-            ui,
-            &mut self.area,
-            self.displays.selected(),
-            found.then(|| (runs, self.displays.choice(wayland))),
-        );
+        ui.label(tr("Region"));
         if found {
             self.screen_preview(ui, wayland, self.area, None);
         } else {
             self.preview = None;
         }
-        if let Some(rate) = ambient_rate(ui, "Refresh Rate", Some(self.rate)) {
-            self.rate = rate;
+        ui.label(tr("Presets"));
+        region::presets(ui, &mut self.area);
+        ui.label(tr("Edit region"));
+        region::edit_region(
+            ui,
+            &mut self.area,
+            self.displays.selected(),
+            found.then(|| (runs, self.displays.choice(wayland))),
+        );
+        let mut blend = self.tuning.blend_percent();
+        let changed = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = slider_rail(ui, "Blend", "100%");
+                ui.add(
+                    Slider::new(&mut blend, 0..=100)
+                        .suffix("%")
+                        .text(tr("Blend")),
+                )
+                .on_hover_text(tr("Higher values smooth color changes over a longer time."))
+                .changed()
+            })
+            .inner;
+        if changed {
+            self.tuning.set_blend_percent(blend);
         }
+        CollapsingHeader::new(tr("Advanced"))
+            .default_open(false)
+            .show(ui, |ui| self.adjust(ui));
         found
     }
 
@@ -607,11 +649,6 @@ impl Controls {
             ui.separator();
             self.region_controls(ui, wayland, runs, !choices.is_empty())
         };
-        self.adjust(ui);
-        ui.checkbox(
-            &mut self.keep,
-            tr("Include Ambient settings when saving the timeline"),
-        );
         caption(ui, ambient_notice(wayland));
         // A press made under a different set of permissions must not start a new capture.
         let request = (
@@ -806,6 +843,22 @@ impl App {
 }
 
 #[cfg(test)]
+pub(super) fn panel_for_test(ui: &mut Ui) {
+    let mut controls = Controls::default();
+    let _ = controls.draw(
+        ui,
+        &BTreeMap::new(),
+        AmbientView {
+            ready: false,
+            wayland: false,
+            scope: Id::NULL,
+            runs: &BTreeMap::new(),
+        },
+        |_, _| {},
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::studio::{Kind, Layer, Timeline, quick::Live};
@@ -825,6 +878,7 @@ mod tests {
     #[test]
     fn only_the_start_button_can_request_capture_and_a_replacement_needs_reselection() {
         let ctx = Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.);
         let pid = 0x026c;
         let target = Output::Product(pid);
         let current = Unit::new(pid, b"test", 1);
@@ -837,7 +891,7 @@ mod tests {
             let frame = crate::ui::offscreen_frame(
                 &ctx,
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 1200.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 1800.))),
                     events,
                     ..Default::default()
                 },
@@ -882,12 +936,21 @@ mod tests {
         assert!(!click(&mut controls, current, true, output_name(target)));
         assert_eq!(controls.checked.get(&target), Some(&current));
         assert_eq!(controls.rate.fps(), 5);
+        // Refresh Rate now lives behind the Advanced disclosure.
+        assert!(!click(&mut controls, current, true, "Advanced"));
         let frame = draw(&mut controls, current, true, vec![]).0;
+        let rate_y = point(&frame, tr("Refresh Rate")).y;
         let rail = frame
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                Shape::Rect(r) if r.rect.height() <= 14. && r.rect.width() >= 24. => Some(r.rect),
+                Shape::Rect(r)
+                    if r.rect.height() <= 14.
+                        && r.rect.width() >= 24.
+                        && (r.rect.center().y - rate_y).abs() < 14. =>
+                {
+                    Some(r.rect)
+                }
                 _ => None,
             })
             .max_by(|a, b| a.width().total_cmp(&b.width()))
@@ -1338,19 +1401,31 @@ mod tests {
         ctx.global_style_mut(|s| s.animation_time = 0.);
         let mut app = App::workspace(&ctx);
         let before = app.ambient_draft().clone();
-        let mut draw = |add_layer| {
+        let mut draw = |add_layer, events| {
             crate::ui::offscreen_frame(
                 &ctx,
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 1650.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 1800.))),
+                    events,
                     ..Default::default()
                 },
                 |ui| app.studio_ambient(ui, &BTreeMap::new(), add_layer),
             )
         };
-        draw(false);
-        draw(true);
-        let frame = draw(false);
+        draw(false, vec![]);
+        draw(true, vec![]);
+        let frame = draw(false, vec![]);
+        // Overlay opacity lives behind the Advanced disclosure.
+        let at = point(&frame, tr("Advanced"));
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(false, vec![Event::PointerMoved(at), pointer(at, true)]);
+        draw(false, vec![pointer(at, false)]);
+        let frame = draw(false, vec![]);
         point(&frame, tr("Opacity"));
         assert!(app.studio.ambient.overlay);
         assert!(app.studio.ambient.checked.is_empty());
@@ -1418,40 +1493,59 @@ mod tests {
 
     #[test]
     fn translated_ambient_controls_fit_narrow_windows_without_starting_capture() {
-        let ctx = Context::default();
         let old = Language::current();
         let mut controls = Controls::default();
         let target = Output::Product(0x78);
-        let choices = [(target, (Unit::new(0x78, b"test", 1), 0))].into();
+        let choices: BTreeMap<Output, (Unit, usize)> =
+            [(target, (Unit::new(0x78, b"test", 1), 0))].into();
         for &lang in Language::ALL {
             lang.activate();
-            crate::ui::style::configure_fonts(&ctx);
-            ctx.set_pixels_per_point(1.5);
             for wayland in [false, true] {
-                let out = crate::ui::offscreen_frame(
-                    &ctx,
-                    RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 1300.))),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        ui.set_width(280.);
-                        assert!(!controls.draw(
-                            ui,
-                            &choices,
-                            AmbientView {
-                                ready: true,
-                                wayland,
-                                scope: Id::NULL,
-                                runs: &BTreeMap::new()
-                            },
-                            |_, _| {}
-                        ));
-                    },
-                );
+                let ctx = Context::default();
+                crate::ui::style::configure_fonts(&ctx);
+                ctx.global_style_mut(|s| s.animation_time = 0.);
+                ctx.set_pixels_per_point(1.5);
+                let mut draw = |events: Vec<Event>| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 1800.))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_max_width(280.);
+                            ui.set_width(280.);
+                            assert!(!controls.draw(
+                                ui,
+                                &choices,
+                                AmbientView {
+                                    ready: true,
+                                    wayland,
+                                    scope: Id::NULL,
+                                    runs: &BTreeMap::new()
+                                },
+                                |_, _| {}
+                            ));
+                        },
+                    )
+                };
+                let fits = |out: &FullOutput, label: &str| {
+                    out.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Text(t)
+                        if t.galley.text() == label && t.galley.size().x <= 281.)
+                    })
+                };
+                let out = draw(vec![]);
                 for label in [
+                    tr("Region"),
+                    tr("Presets"),
+                    tr("Edit region"),
+                    tr("Blend"),
+                    tr("Advanced"),
                     ambient_notice(wayland),
                     tr("Map colors to LEDs"),
+                    tr("One color"),
                     tr("Start Ambient"),
                     tr("Left edge"),
                     tr("Right edge"),
@@ -1461,11 +1555,44 @@ mod tests {
                         "Use Studio > Move to arrange the devices. Devices limited to zones show one color.",
                     ),
                 ] {
+                    assert!(fits(&out, label), "{lang:?} {wayland}: {label}");
+                }
+                // The moved controls stay out of the default view.
+                for label in [
+                    tr("Refresh Rate"),
+                    tr("Brightness"),
+                    tr("Saturation"),
+                    tr("Gamma"),
+                    tr("Smoothing"),
+                    tr("Blend Ambient over this timeline"),
+                    tr("Include Ambient settings when saving the timeline"),
+                ] {
                     assert!(
-                        out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
-                        if t.galley.text() == label && t.galley.size().x <= 281.)),
-                        "{lang:?} {label}"
+                        !out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                            if t.galley.text() == label)),
+                        "{lang:?} {wayland}: {label} must stay behind Advanced"
                     );
+                }
+                let at = point(&out, tr("Advanced"));
+                let pointer = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(vec![Event::PointerMoved(at), pointer(at, true)]);
+                draw(vec![pointer(at, false)]);
+                let out = draw(vec![]);
+                for label in [
+                    tr("Refresh Rate"),
+                    tr("Brightness"),
+                    tr("Saturation"),
+                    tr("Gamma"),
+                    tr("Smoothing"),
+                    tr("Blend Ambient over this timeline"),
+                    tr("Include Ambient settings when saving the timeline"),
+                ] {
+                    assert!(fits(&out, label), "{lang:?} {wayland}: {label}");
                 }
             }
         }

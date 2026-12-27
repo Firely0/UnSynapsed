@@ -15,6 +15,7 @@ struct Palette<'a> {
 mod controls;
 mod effect;
 mod files;
+mod panel;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
 use std::time::Instant;
@@ -98,6 +99,14 @@ pub(super) struct Editor {
     hide_layers: bool,
     hide_properties: bool,
     properties_width: Option<f32>,
+    /// The misc menu asked for the timeline name field to take focus.
+    focus_name: bool,
+}
+
+// Keep Visibility and Opacity above the palette in a narrow window.
+// Undo the app's automatic zoom to recover the native logical width.
+fn studio_narrow(ui: &Ui) -> bool {
+    ui.ctx().content_rect().width() * ui.ctx().zoom_factor() < 1000.
 }
 
 // Egui can wrap just the slider track, leaving the value and caption
@@ -178,10 +187,46 @@ fn panel(
     }
 }
 
+/// The COLOR section of the right column (overline, stops editor and the
+/// Ambient eyedropper). Split out so narrow windows can draw it after the
+/// core properties, keeping Visible and Opacity above the fold.
+fn color_section(
+    ui: &mut Ui,
+    l: &mut Layer,
+    colors: &mut colors::Stops,
+    position: u32,
+    selected: usize,
+    ambient: Option<crate::studio::ambient::Preset>,
+    palette: &mut Palette<'_>,
+) {
+    if panel::color(l.kind, l.motion.palette) == panel::ColorMode::None {
+        *colors = colors::Stops::default();
+        return;
+    }
+    overline(ui, &crate::i18n::uppercase(tr("Color")));
+    ui.add_space(4.);
+    colors.show(
+        ui,
+        l,
+        position,
+        selected,
+        palette.swatches,
+        palette.studio.ambient_preview_open(),
+    );
+    if colors.active_color(l).is_some()
+        && let Some(rgb) = palette
+            .studio
+            .color_preview(ui, ambient, colors.eyedropper_armed())
+    {
+        colors.apply_picked(l, rgb);
+    }
+    ui.add_space(6.);
+}
+
 fn workspace_height(available: f32) -> f32 {
     // Allow a compact but usable editor on short windows; the outer
     // workspace can scroll if even that minimum does not fit.
-    (available - 64.).clamp(440., 720.)
+    (available - 36.).clamp(344., 720.)
 }
 
 fn title_field(ui: &mut Ui, title: &mut String, placeholder: &str, width: f32) -> Response {
@@ -214,9 +259,17 @@ fn swatch(rgb: Rgb) -> Color32 {
 }
 // The engine treats a layer with the effect's built-in name as unnamed
 // and follows effect changes. Never change a stored name just to render it.
+fn effect_label(kind: Kind) -> &'static str {
+    if kind == Kind::Spectrum {
+        tr("Spectrum Cycling")
+    } else {
+        tr(kind.label())
+    }
+}
+
 fn layer_label(layer: &Layer) -> &str {
     if layer.name == layer.kind.label() {
-        tr(layer.kind.label())
+        effect_label(layer.kind)
     } else {
         &layer.name
     }
@@ -306,13 +359,36 @@ impl Editor {
         {
             self.animation = (!playing).then(|| (Instant::now(), self.position));
         }
-        if command(ui, tr("Rewind")).clicked() {
-            self.animation = None;
-            self.position = 0;
-        }
-        ui.label(format!("{:.2} s", self.position as f32 / 1000.));
-        self.selected = self.selected.min(self.draft.layers.len() - 1);
-        self.position = self.position.min(self.draft.length - 1);
+    }
+    /// Rewind, play position, duration and brightness stay with the timeline
+    /// strip under the canvas.
+    fn timeline_controls(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if command(ui, tr("Rewind")).clicked() {
+                self.animation = None;
+                self.position = 0;
+            }
+            ui.label(format!("{:.2} s", self.position as f32 / 1000.));
+            let mut length = self.draft.length;
+            ui.label(tr("Duration"));
+            if ui
+                .add(
+                    DragValue::new(&mut length)
+                        .range(100..=300000)
+                        .speed(10)
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                self.resize(length);
+            }
+            ui.spacing_mut().slider_width = 135.;
+            labeled_slider(
+                ui,
+                Slider::new(&mut self.draft.level, 0..=100).suffix("%"),
+                tr("Brightness"),
+            );
+        });
     }
     fn tracks(&mut self, ui: &mut Ui) {
         let length = self.draft.length;
@@ -540,7 +616,7 @@ impl Editor {
     }
     fn properties(&mut self, ui: &mut Ui, zones: &Zones, palette: &mut Palette<'_>) {
         let l = &mut self.draft.layers[self.selected];
-        overline(ui, &crate::i18n::uppercase(tr(l.kind.label())));
+        overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
         ui.add_space(7.);
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
@@ -557,13 +633,13 @@ impl Editor {
         });
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("kind")
-                .width((text_width(ui, tr(l.kind.label()), 14.) + 44.).clamp(84., 224.))
-                .selected_text(tr(l.kind.label()))
+                .width((text_width(ui, effect_label(l.kind), 14.) + 44.).clamp(84., 224.))
+                .selected_text(effect_label(l.kind))
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
                         if (kind != Kind::Audio || crate::meter::AVAILABLE)
                             && ui
-                                .selectable_label(l.kind == kind, tr(kind.label()))
+                                .selectable_label(l.kind == kind, effect_label(kind))
                                 .clicked()
                         {
                             l.change(kind);
@@ -580,6 +656,20 @@ impl Editor {
                     }
                 });
         });
+        let narrow = studio_narrow(ui);
+        if !narrow {
+            color_section(
+                ui,
+                l,
+                &mut self.colors,
+                self.position,
+                self.selected,
+                self.draft.ambient,
+                palette,
+            );
+        }
+        overline(ui, tr("PROPERTIES"));
+        ui.add_space(4.);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(l.editor_visible_mut(), tr("Visible"));
             if small(ui, tr("Reset effect")).clicked() {
@@ -592,38 +682,20 @@ impl Editor {
                 Slider::new(&mut l.opacity, 0..=100).suffix("%"),
                 tr("Opacity"),
             );
-            if !matches!(
-                l.kind,
-                Kind::Static | Kind::Battery | Kind::Audio | Kind::Reactive
-            ) {
-                ui.checkbox(
-                    &mut l.reverse,
-                    if l.kind == Kind::Wheel {
-                        tr("Counterclockwise")
-                    } else {
-                        tr("Reverse")
-                    },
-                );
+            let spec = panel::spec(l.kind);
+            match spec.reverse {
+                panel::ReverseRule::Hidden => {}
+                panel::ReverseRule::Reverse => {
+                    ui.checkbox(&mut l.reverse, tr("Reverse"));
+                }
+                panel::ReverseRule::Counterclockwise => {
+                    ui.checkbox(&mut l.reverse, tr("Counterclockwise"));
+                }
             }
-            if matches!(l.kind, Kind::Wave | Kind::Tidal | Kind::Fire) {
+            if spec.angle {
                 ui.label(tr("Angle"));
                 ui.add(DragValue::new(&mut l.angle).range(0..=359).suffix("°"));
             }
-        });
-        Grid::new("layer-time").num_columns(2).show(ui, |ui| {
-            ui.label(tr("Start time"));
-            ui.add(
-                DragValue::new(&mut l.start)
-                    .range(0..=l.end - 1)
-                    .suffix(" ms"),
-            );
-            ui.end_row();
-            ui.label(tr("End time"));
-            ui.add(
-                DragValue::new(&mut l.end)
-                    .range(l.start + 1..=self.draft.length)
-                    .suffix(" ms"),
-            );
         });
         ui.horizontal_wrapped(|ui| {
             if let Some(Output::Product(model)) = l.target
@@ -669,23 +741,36 @@ impl Editor {
                 }
             }
         });
-        effect::motion(ui, l, &mut self.canvas.center);
-        self.colors.show(
-            ui,
-            l,
-            self.position,
-            self.selected,
-            palette.swatches,
-            palette.studio.ambient_preview_open(),
-        );
-        if self.colors.active_color(l).is_some()
-            && let Some(rgb) =
-                palette
-                    .studio
-                    .color_preview(ui, self.draft.ambient, self.colors.eyedropper_armed())
-        {
-            self.colors.apply_picked(l, rgb);
+        if narrow {
+            color_section(
+                ui,
+                l,
+                &mut self.colors,
+                self.position,
+                self.selected,
+                self.draft.ambient,
+                palette,
+            );
         }
+        effect::properties(ui, l, &mut self.canvas.center);
+        overline(ui, tr("PLAYBACK"));
+        ui.add_space(4.);
+        Grid::new("layer-time").num_columns(2).show(ui, |ui| {
+            ui.label(tr("Start time"));
+            ui.add(
+                DragValue::new(&mut l.start)
+                    .range(0..=l.end - 1)
+                    .suffix(" ms"),
+            );
+            ui.end_row();
+            ui.label(tr("End time"));
+            ui.add(
+                DragValue::new(&mut l.end)
+                    .range(l.start + 1..=self.draft.length)
+                    .suffix(" ms"),
+            );
+        });
+        effect::playback(ui, l);
     }
     fn zone_preview(&self, ui: &mut Ui, target: Output, items: &[(u8, &str)], battery: Option<u8>) {
         let selected = self.draft.selected(target);
@@ -704,7 +789,15 @@ impl Editor {
             }
         });
     }
-    fn draw_toolbar(&mut self, ui: &mut Ui) -> Timeline {
+    /// Keep the save and device controls above the scrollable canvas.
+    /// Capture the draft after undo/redo and before any selection change.
+    fn shell(
+        &mut self,
+        ui: &mut Ui,
+        p: &Preferences,
+        zones: &Zones,
+        maps: &canvas::Maps,
+    ) -> (bool, bool, Option<controls::Intent>, Timeline) {
         // A tab/device change can interrupt a gesture while the Studio is
         // hidden. Commit that edit once, but never reorder on a later click.
         if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -718,38 +811,66 @@ impl Editor {
                 % u128::from(self.draft.length)) as u32;
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
+        self.selected = self.selected.min(self.draft.layers.len() - 1);
+        self.position = self.position.min(self.draft.length - 1);
+        let mut save = false;
+        let mut copy = false;
+        let mut request: Option<controls::Intent> = None;
+        let mut original = None;
+        ui.spacing_mut().item_spacing.x = 5.;
+        ui.spacing_mut().button_padding.x = 8.;
         ui.horizontal_wrapped(|ui| {
+            let (enter, duplicated, action) = self.header(ui, p);
+            save |= enter;
+            copy = duplicated;
+            request = action;
             self.toolbar(ui);
-            let prior = self.draft.clone();
-            let mut length = self.draft.length;
-            ui.label(tr("Duration"));
-            if ui
-                .add(
-                    DragValue::new(&mut length)
-                        .range(100..=300000)
-                        .speed(10)
-                        .suffix(" ms"),
-                )
-                .changed()
-            {
-                self.resize(length);
+            original = Some(self.draft.clone());
+            self.canvas
+                .choose(ui, &mut self.draft.layers[self.selected], zones);
+            if self.hide_properties {
+                save |= self.save_button(ui, p);
             }
-            labeled_slider(
+        });
+        ui.horizontal_wrapped(|ui| {
+            self.canvas.tools(
                 ui,
-                Slider::new(&mut self.draft.level, 0..=100).suffix("%"),
-                tr("Brightness"),
+                self.draft.layers[self.selected].target.is_none() && zones.len() > 1,
             );
-            prior
-        })
-        .inner
+            if let Some(board) = self.quick_board(zones, maps) {
+                board.quick(ui, &mut self.draft.layers[self.selected]);
+            }
+            ui.separator();
+            if ui
+                .selectable_label(!self.hide_layers, tr("EFFECT LAYERS"))
+                .clicked()
+            {
+                self.hide_layers = !self.hide_layers;
+            }
+            let properties = if studio_narrow(ui) {
+                tr("Properties")
+            } else {
+                tr("PROPERTIES")
+            };
+            if ui
+                .selectable_label(!self.hide_properties, properties)
+                .clicked()
+            {
+                self.hide_properties = !self.hide_properties;
+            }
+        });
+        let original = original.expect("the studio shell draws its first row");
+        (save, copy, request, original)
     }
 
     #[cfg(test)]
     fn draw(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
-        let original = self.draw_toolbar(ui);
+        let prefs = Preferences::default();
         let available = ui.available_height();
-        self.draw_workspace(
+        let (_, _, _, original) = self.shell(ui, &prefs, zones, maps);
+        let _ = self.draw_workspace(
             ui,
+            &prefs,
             zones,
             maps,
             battery,
@@ -772,27 +893,15 @@ impl Editor {
     fn draw_workspace(
         &mut self,
         ui: &mut Ui,
+        p: &Preferences,
         zones: &Zones,
         maps: &canvas::Maps,
         battery: Option<u8>,
         original: Timeline,
         available: f32,
         mut palette: Palette<'_>,
-    ) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(!self.hide_layers, tr("EFFECT LAYERS"))
-                .clicked()
-            {
-                self.hide_layers = !self.hide_layers;
-            }
-            if ui
-                .selectable_label(!self.hide_properties, tr("PROPERTIES"))
-                .clicked()
-            {
-                self.hide_properties = !self.hide_properties;
-            }
-        });
+    ) -> bool {
+        let mut save = false;
         if self
             .draft
             .layers
@@ -844,7 +953,10 @@ impl Editor {
                         self.rack.width = 250.;
                     }
                 }
-                panel(ui, "canvas-panel", middle, height, false, |ui| {
+                panel(ui, "canvas-panel", middle, height, true, |ui| {
+                    // Allow scrolling if a translated control wraps, even when
+                    // the timeline and preview already use all the space.
+                    ui.set_max_height((height - 20.).max(1.));
                     self.canvas(ui, zones, maps, battery);
                     // Vertical divider: resize the preview without editing the timeline.
                     let (r, handle) = ui.allocate_exact_size(
@@ -869,6 +981,8 @@ impl Editor {
                         self.canvas.preview_height =
                             Some((drawn + ui.input(|i| i.pointer.delta().y)).clamp(80., 640.));
                     }
+                    ui.add_space(5.);
+                    self.timeline_controls(ui);
                     self.tracks(ui);
                 });
                 if !self.hide_properties {
@@ -884,8 +998,19 @@ impl Editor {
                         self.properties_width =
                             Some((side - ui.input(|i| i.pointer.delta().x)).clamp(254., 410.));
                     }
-                    panel(ui, "properties-panel", side, height, true, |ui| {
-                        self.properties(ui, zones, &mut palette);
+                    panel(ui, "properties-panel", side, height, false, |ui| {
+                        let footer = ui.spacing().interact_size.y + 34.;
+                        let scroll = (ui.available_height() - footer).max(80.);
+                        ScrollArea::vertical()
+                            .id_salt("panel-scroll")
+                            .max_height(scroll)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let scope = ui.id().with(("timeline", &self.loaded, self.origin));
+                                ui.push_id(scope, |ui| self.properties(ui, zones, &mut palette));
+                            });
+                        ui.separator();
+                        save |= self.save_button(ui, p);
                     });
                 }
             });
@@ -914,6 +1039,7 @@ impl Editor {
         }
 
         self.record_edit(original, ui.input(|i| i.pointer.primary_down()));
+        save
     }
 
     fn record_edit(&mut self, original: Timeline, dragging: bool) {
@@ -964,9 +1090,19 @@ mod tests {
     }
 
     #[test]
+    fn spectrum_keeps_the_existing_stored_name_and_respects_custom_names() {
+        let mut layer = Layer::new(Kind::Spectrum, 4000);
+        assert_eq!(layer.name, "Spectrum");
+        assert_eq!(layer_label(&layer), tr("Spectrum Cycling"));
+        layer.name = "Spectrum Cycling".into();
+        layer.change(Kind::Wave);
+        assert_eq!(layer.name, "Spectrum Cycling");
+    }
+
+    #[test]
     fn gamer_room_workspace_height_tracks_available_viewport() {
-        assert_eq!(workspace_height(200.), 440.);
-        assert_eq!(workspace_height(600.), 536.);
+        assert_eq!(workspace_height(200.), 344.);
+        assert_eq!(workspace_height(600.), 564.);
         assert_eq!(workspace_height(900.), 720.);
     }
 
@@ -1107,5 +1243,261 @@ mod tests {
         assert_eq!(s.draft.layers[1].start, 99);
         s.remember(old);
         assert_eq!(s.history.len(), 1);
+    }
+    const COMMON: &[&str] = &[
+        "PROPERTIES",
+        "PLAYBACK",
+        "Visible",
+        "Reset effect",
+        "Opacity",
+        "Zones",
+        "All zones",
+        "Start time",
+        "End time",
+    ];
+    const COLOR_GRADIENT: &[&str] = &[
+        "COLOR",
+        "Color",
+        "Shade",
+        "Swatches",
+        "Eyedropper",
+        "Remove",
+        "Add color at playhead",
+    ];
+    const COLOR_SOLID: &[&str] = &["COLOR", "Color", "Shade", "Swatches", "Eyedropper"];
+    const COLOR_PAIR: &[&str] = &[
+        "COLOR",
+        "Color 1",
+        "Color 2",
+        "Shade",
+        "Swatches",
+        "Eyedropper",
+    ];
+    const PLAYBACK_ROWS: &[&str] = &["Duration", "Fit clip", "Playback", "Loop"];
+    const TRACKED: &[&str] = &[
+        "COLOR",
+        "PROPERTIES",
+        "PLAYBACK",
+        "Visible",
+        "Reset effect",
+        "Opacity",
+        "Reverse",
+        "Counterclockwise",
+        "Angle",
+        "Zones",
+        "All zones",
+        "Start time",
+        "End time",
+        "Color",
+        "Color 1",
+        "Color 2",
+        "Shade",
+        "Swatches",
+        "Eyedropper",
+        "Remove",
+        "Add color at playhead",
+        "Fade duration",
+        "Fast",
+        "Medium",
+        "Slow",
+        "Random color",
+        "Speed",
+        "Width",
+        "Split",
+        "Pause",
+        "Gain",
+        "Density",
+        "Custom gradient",
+        "Duration",
+        "Fit clip",
+        "Playback",
+        "Loop",
+        "Region",
+        "Presets",
+        "Edit region",
+        "Blend",
+        "Advanced",
+        "Preview",
+        "Map colors to LEDs",
+        "One color",
+        "Start Ambient",
+        "Left edge",
+        "Top edge",
+        "Right edge",
+        "Bottom edge",
+        "Refresh Rate",
+        "Brightness",
+        "Saturation",
+        "Gamma",
+        "Smoothing",
+        "Ambient colors",
+        "Blend Ambient over this timeline",
+        "Include Ambient settings when saving the timeline",
+        "Screen region",
+    ];
+
+    fn panel_labels(target: Option<Kind>) -> std::collections::BTreeSet<String> {
+        let ctx = Context::default();
+        let out = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 1800.))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(300.);
+                if let Some(kind) = target {
+                    let mut e = Editor::default();
+                    let length = e.draft.length;
+                    e.draft.layers[0] = Layer::new(kind, length);
+                    let mut swatches = Vec::new();
+                    let mut studio = crate::ui::studio::State::default();
+                    e.properties(
+                        ui,
+                        &Zones::new(),
+                        &mut Palette {
+                            swatches: &mut swatches,
+                            studio: &mut studio,
+                        },
+                    );
+                } else {
+                    crate::ui::studio::ambient_panel_for_test(ui);
+                }
+            },
+        );
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if TRACKED.contains(&t.galley.text()) => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    const AMBIENT: &[&str] = &[
+        "Region",
+        "Presets",
+        "Edit region",
+        "Blend",
+        "Advanced",
+        "Map colors to LEDs",
+        "One color",
+        "Start Ambient",
+        "Left edge",
+        "Top edge",
+        "Right edge",
+        "Bottom edge",
+    ];
+
+    #[test]
+    fn right_column_dispatches_one_label_set_per_kind_and_the_ambient_tile() {
+        use Kind::*;
+        let expected: [(Option<Kind>, &[&[&str]]); 14] = [
+            (
+                Some(Gradient),
+                &[COMMON, COLOR_GRADIENT, &["Reverse"], PLAYBACK_ROWS],
+            ),
+            (Some(Static), &[COMMON, COLOR_SOLID]),
+            (
+                Some(Breathing),
+                &[COMMON, COLOR_GRADIENT, &["Reverse"], PLAYBACK_ROWS],
+            ),
+            (
+                Some(Spectrum),
+                &[COMMON, &["Custom gradient", "Reverse"], PLAYBACK_ROWS],
+            ),
+            (
+                Some(Wave),
+                &[
+                    COMMON,
+                    &[
+                        "Custom gradient",
+                        "Reverse",
+                        "Angle",
+                        "Speed",
+                        "Width",
+                        "Split",
+                        "Pause",
+                    ],
+                    PLAYBACK_ROWS,
+                ],
+            ),
+            (
+                Some(Wheel),
+                &[
+                    COMMON,
+                    &["Custom gradient", "Counterclockwise", "Speed"],
+                    PLAYBACK_ROWS,
+                ],
+            ),
+            (
+                Some(Reactive),
+                &[
+                    COMMON,
+                    COLOR_SOLID,
+                    &["Fade duration", "Fast", "Medium", "Slow", "Random color"],
+                ],
+            ),
+            (
+                Some(Ripple),
+                &[
+                    COMMON,
+                    COLOR_GRADIENT,
+                    &["Reverse", "Speed", "Width"],
+                    PLAYBACK_ROWS,
+                ],
+            ),
+            (
+                Some(Starlight),
+                &[
+                    COMMON,
+                    COLOR_GRADIENT,
+                    &["Reverse", "Density"],
+                    PLAYBACK_ROWS,
+                ],
+            ),
+            (
+                Some(Fire),
+                &[COMMON, COLOR_PAIR, &["Reverse", "Angle"], PLAYBACK_ROWS],
+            ),
+            (
+                Some(Tidal),
+                &[
+                    COMMON,
+                    COLOR_PAIR,
+                    &["Reverse", "Angle", "Speed", "Split"],
+                    PLAYBACK_ROWS,
+                ],
+            ),
+            (Some(Battery), &[COMMON]),
+            (
+                Some(Audio),
+                &[COMMON, COLOR_PAIR, &["Gain", "Custom gradient"]],
+            ),
+            (None, &[AMBIENT]),
+        ];
+        for kind in Kind::ALL {
+            assert_eq!(
+                expected.iter().filter(|(k, _)| *k == Some(kind)).count(),
+                1,
+                "{kind:?} must have exactly one dispatch row"
+            );
+        }
+        for (target, groups) in expected {
+            let want: std::collections::BTreeSet<String> = groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .map(|s| (*s).to_owned())
+                .collect();
+            let got = panel_labels(target);
+            let missing: Vec<_> = want.difference(&got).collect();
+            let extra: Vec<_> = got.difference(&want).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{target:?}: missing {missing:?} extra {extra:?}"
+            );
+        }
     }
 }

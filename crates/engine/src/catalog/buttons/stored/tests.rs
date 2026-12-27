@@ -35,7 +35,11 @@ impl Transport for Device {
         let mut state = self.state.borrow_mut();
         self.reply = *cmd;
         self.reply[0] = 2;
-        if matches!(self.pid, TRINITY | 0x8f | 0x90 | 0x99 | MOUSE_PID | 0xa8) && cmd[6] != 2 {
+        if matches!(
+            self.pid,
+            TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8
+        ) && cmd[6] != 2
+        {
             match (cmd[1], cmd[5], cmd[6], cmd[7]) {
                 (tx, 4, 0, 0x87) => {
                     assert_eq!(tx, if self.pid == TRINITY { 0xff } else { 0x1f });
@@ -50,7 +54,10 @@ impl Transport for Device {
             }
         } else {
             assert_eq!(cmd[6], 2);
-            if matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8) && cmd[7] == 0x8c {
+            if cmd[7] == 0x8c
+                && (matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8)
+                    || (self.pid == 0x96 && cmd[8] == 1 && state.via.is_none()))
+            {
                 assert!(cmd[1] < 31);
             } else {
                 assert_eq!(cmd[1], spec(self.pid).unwrap().tx);
@@ -60,6 +67,7 @@ impl Transport for Device {
             assert_eq!(cmd[5], 80);
             match self.pid {
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
+                0x96 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 64, 65]),
                 0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
                 MOUSE_PID | 0xa8 => {
                     let mut ids = vec![1, 64, 65];
@@ -71,7 +79,7 @@ impl Transport for Device {
             }
         } else if cmd[6] == 2 {
             let expected = match self.pid {
-                TRINITY | 0x8f | 0x90 | 0x99 | MOUSE_PID | 0xa8 | 0xa4c => 0x0c,
+                TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xa4c => 0x0c,
                 0x266 => 0x12,
                 _ => 0x0d,
             };
@@ -194,6 +202,91 @@ fn fixed_mode(_: usize, reply: &mut [u8; 90]) {
         2 => reply[10] = 0,
         _ => (),
     }
+}
+
+#[test]
+fn naga_x_exports_and_patches_slot_one_only_with_verified_layers() -> Result<()> {
+    let (mut link, state) = device(0x96);
+    let click = [1, 1, 3, 0, 0, 0, 0];
+    let alternate = [2, 2, 0, 5, 0, 0, 0];
+    let edit = edit("ScrollButton", ActionKind::Mouse, 104);
+    {
+        let mut st = state.borrow_mut();
+        st.alter_read = Some(fixed_mode);
+        for layer in 0..=1 {
+            st.actions.insert([1, 3, layer], click);
+        }
+        st.actions.insert([1, 64, 0], [2, 2, 0, 4, 0, 0, 0]);
+        st.actions.insert([1, 64, 1], alternate);
+    }
+    let saved = snapshot_keys(&mut link, 1, &mut vec![])?;
+    for layer in &saved {
+        assert_eq!(layer["ScrollButton"].binding.value, 3);
+    }
+    let plan = review_stored(&mut link, 0x1f, 1, &edit)?;
+    // The only independently distinguishable key changed since review.
+    state.borrow_mut().actions.insert([1, 64, 0], alternate);
+    assert!(
+        plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(snapshot_keys(&mut link, 1, &mut vec![]).is_err());
+    assert!(state.borrow().writes.is_empty());
+    state
+        .borrow_mut()
+        .actions
+        .insert([1, 64, 0], [2, 2, 0, 4, 0, 0, 0]);
+    state.borrow_mut().last_write_mode = true;
+    let plan = review_stored(&mut link, 0x1f, 1, &edit)?;
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    let st = state.borrow();
+    assert_eq!(st.writes, [[1, 3, 0, 1, 1, 104, 0, 0, 0, 0]]);
+    assert_eq!(st.actions[&[1, 3, 1]], click);
+    assert!(
+        st.reads
+            .iter()
+            .all(|(tx, address)| *tx < 31 && address[0] == 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn naga_x_diagnostic_shows_slot_one_layer_evidence_without_actions() {
+    let (link, state) = device(0x96);
+    state.borrow_mut().alter_read = Some(fixed_mode);
+    state
+        .borrow_mut()
+        .actions
+        .insert([1, 64, 1], [2, 2, 0, 112, 0, 0, 0]);
+    let summary = crate::catalog::Session::from_controls(link, vec![], None)
+        .button_layer_diagnostic()
+        .unwrap();
+    assert!(summary.contains("[1, 3, 0] fixed mode, no independent difference"));
+    assert!(summary.contains("[1, 64, 1] verified pair (fixed mode)"));
+    assert!(!summary.contains("112"));
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn naga_x_rejects_unstable_inverted_live_or_relayed_selectors() -> Result<()> {
+    let (mut link, state) = device(0x96);
+    let route = Route::new(&PRODUCTS[&link.pid], *spec(link.pid).unwrap())?;
+    state
+        .borrow_mut()
+        .actions
+        .insert([1, 3, 1], [1, 1, 3, 0, 0, 0, 0]);
+    state.borrow_mut().alter_read = Some(fixed_mode);
+    state.borrow_mut().corrupt_at = Some(7);
+    assert!(route.layers(&mut link, 1, 3).is_err());
+    state.borrow_mut().alter_read = Some(|_, b| b[10] ^= 1);
+    assert!(route.layers(&mut link, 1, 3).is_err());
+    state.borrow_mut().alter_read = Some(|_, b| b[10] = 1);
+    assert!(route.layers(&mut link, 0, 3).is_err());
+    state.borrow_mut().via = Some(0xa4);
+    assert!(route.layers(&mut link, 1, 3).is_err());
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
 }
 
 #[test]

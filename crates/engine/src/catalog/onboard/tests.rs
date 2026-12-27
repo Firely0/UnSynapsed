@@ -94,6 +94,7 @@ struct State {
     reject_name: Option<(u8, u8, u8)>,
     wrong_count: bool,
     mode_reply: Option<Vec<u8>>,
+    short_mode: bool,
     directory: Option<Vec<u8>>,
     first_directory: Option<Vec<u8>>,
     fixed_echo: Option<u8>,
@@ -138,7 +139,7 @@ impl Transport for Device {
             (0, 0x82) => vec![s.serial; 22],
             (0, 0xb9) => vec![s.plate],
             (0, 0x84) if s.mode_reply.is_some() => s.mode_reply.clone().unwrap(),
-            (0, 0x84) if matches!(self.pid, 0x0228 | 0x028d | 0x0295 | 0x02b3 | 0x02b4) => {
+            (0, 0x84) if s.short_mode => {
                 assert_eq!(a, [0, 0]);
                 vec![if s.driver { 3 } else { 0 }]
             }
@@ -290,6 +291,7 @@ fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
         changed_macro: false,
         wrong_count: false,
         mode_reply: None,
+        short_mode: matches!(pid, 0x0228 | 0x028d | 0x0295 | 0x02b3 | 0x02b4),
         directory: None,
         first_directory: None,
         fixed_echo: None,
@@ -587,8 +589,12 @@ fn mouse_control_identity_does_not_depend_on_device_mode() {
 
 #[test]
 fn keyboard_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Result<()> {
-    for pid in [0x0228, 0x028d, 0x0295, 0x02b3, 0x02b4] {
+    for pid in [
+        0x0226, 0x0228, 0x0257, 0x0269, 0x026b, 0x026c, 0x028d, 0x0295, 0x02a6, 0x02b3, 0x02b4,
+        0x02d1, 0x02ea,
+    ] {
         let (mut link, state) = device(pid);
+        state.borrow_mut().short_mode = true;
         let inv = inspect(&mut link)?;
         assert_eq!(inv.active, 1);
         assert!(inv.driver);
@@ -604,9 +610,38 @@ fn keyboard_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Result<
 }
 
 #[test]
-fn elite_and_deathstalker_keep_short_mode_scoped_to_the_profile_route() -> Result<()> {
-    for pid in [0x0228, 0x0295] {
+fn huntsman_profile_save_pins_the_short_mode_and_still_verifies_keys() -> Result<()> {
+    let (mut link, state) = device(0x0257);
+    state.borrow_mut().short_mode = true;
+    let mut local = sample(link.pid);
+    local.settings.clear();
+    let mut binding = Binding::new(ActionKind::Shortcut);
+    binding.value = 5;
+    local.layers[0].insert(
+        "KEY_A".into(),
+        Assignment {
+            binding,
+            name: None,
+        },
+    );
+    let plan = Review::read(&mut link, local, 1)?;
+    assert_eq!(plan.key_count(), 1);
+    assert!(button_mode(&mut link, 0).is_err());
+    state.borrow_mut().short_mode = false;
+    assert!(plan.store(&mut link).is_err());
+    assert!(state.borrow().writes.is_empty());
+    state.borrow_mut().short_mode = true;
+    let saved = plan.store(&mut link)?;
+    assert!(saved.short_mode && !saved.driver);
+    assert_eq!(state.borrow().writes, [(2, 0x0d), (0, 4)]);
+    Ok(())
+}
+
+#[test]
+fn keyboard_short_mode_is_scoped_to_the_profile_route() -> Result<()> {
+    for pid in [0x0228, 0x0257, 0x026c, 0x0295] {
         let (mut link, state) = device(pid);
+        state.borrow_mut().short_mode = true;
         let inv = inspect(&mut link)?;
         assert!(inv.driver);
         // A profile reply doesn't authorize local media key interception.

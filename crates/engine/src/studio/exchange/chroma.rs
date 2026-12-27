@@ -5,7 +5,7 @@ use super::*;
 use crate::catalog::{PRODUCTS, Product};
 use serde_json::Value;
 
-mod legacy;
+pub(super) mod legacy;
 
 fn number(v: &Value) -> Option<u32> {
     if let Some(x) = v.as_u64() {
@@ -416,9 +416,6 @@ fn scene(
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
-    if bytes.starts_with(b"PK") {
-        return legacy::parse(bytes);
-    }
     let input: Value = serde_json::from_slice(bytes)?;
     let profiles = contents(&input["profiles"])?;
     ensure!(

@@ -1,7 +1,7 @@
 //! Profile and window transitions all share one unsaved-changes check.
 use super::*;
 
-pub(super) enum Intent {
+pub(in super::super) enum Intent {
     New(Option<Output>),
     Load(String),
     Delete(String),
@@ -114,41 +114,43 @@ impl Editor {
         }
         Ok(())
     }
-    fn header(&mut self, ui: &mut Ui, p: &Preferences) -> (bool, bool, Option<Intent>) {
+    /// Row A of the Studio shell: the Chroma Effect selector, its misc menu
+    /// and the timeline name field.
+    pub(super) fn header(&mut self, ui: &mut Ui, p: &Preferences) -> (bool, bool, Option<Intent>) {
         let mut action = None;
         let mut save = false;
         let mut copy = false;
-        ui.horizontal_wrapped(|ui| {
-            overline(ui, tr("STUDIO"));
-            let width = (text_width(ui, tr("New timeline"), 14.) + 44.).max(175.);
-            ComboBox::from_id_salt("scene-list")
-                .width(width)
-                .truncate()
-                .selected_text(self.loaded.as_deref().unwrap_or(tr("New timeline")))
-                .show_ui(ui, |ui| {
+        overline(ui, tr("STUDIO"));
+        let width = (text_width(ui, tr("New timeline"), 14.) + 44.).max(175.);
+        ComboBox::from_id_salt("scene-list")
+            .width(width)
+            .truncate()
+            .selected_text(self.loaded.as_deref().unwrap_or(tr("New timeline")))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.loaded.is_none(), tr("New timeline"))
+                    .clicked()
+                {
+                    action = Some(Intent::New(None));
+                }
+                for name in p.timelines.keys() {
                     if ui
-                        .selectable_label(self.loaded.is_none(), tr("New timeline"))
+                        .selectable_label(self.loaded.as_ref() == Some(name), name)
                         .clicked()
+                        && self.loaded.as_ref() != Some(name)
                     {
-                        action = Some(Intent::New(None));
+                        action = Some(Intent::Load(name.clone()));
                     }
-                    for name in p.timelines.keys() {
-                        if ui
-                            .selectable_label(self.loaded.as_ref() == Some(name), name)
-                            .clicked()
-                            && self.loaded.as_ref() != Some(name)
-                        {
-                            action = Some(Intent::Load(name.clone()));
-                        }
-                    }
-                });
-            let width = (text_width(ui, tr("Timeline name"), 14.) + 16.).max(175.);
-            let field = title_field(ui, &mut self.name, "Timeline name", width);
-            let can_save = self.changed(p) && self.validate(p).is_ok();
-            save = primary(ui, tr("Save"), can_save)
-                || can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if small(ui, tr("+ New")).clicked() {
+                }
+            });
+        ui.menu_button("•••", |ui| {
+            if ui.button(tr("New timeline")).clicked() {
                 action = Some(Intent::New(None));
+                ui.close();
+            }
+            if ui.button(tr("Rename")).clicked() {
+                self.focus_name = true;
+                ui.close();
             }
             copy = ui
                 .add_enabled(
@@ -157,13 +159,27 @@ impl Editor {
                 )
                 .clicked();
             if let Some(name) = &self.loaded
-                && small(ui, tr("Remove")).clicked()
+                && ui.button(tr("Remove")).clicked()
             {
                 action = Some(Intent::Delete(name.clone()));
+                ui.close();
             }
+            ui.separator();
             self.transfer_buttons(ui, p);
         });
+        let width = (text_width(ui, tr("Timeline name"), 14.) + 16.).max(175.);
+        let field = title_field(ui, &mut self.name, "Timeline name", width);
+        if std::mem::take(&mut self.focus_name) {
+            field.request_focus();
+        }
+        let can_save = self.changed(p) && self.validate(p).is_ok();
+        save |= can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         (save, copy, action)
+    }
+    /// The primary Save button sits at the bottom of the right column.
+    pub(super) fn save_button(&mut self, ui: &mut Ui, p: &Preferences) -> bool {
+        let can_save = self.changed(p) && self.validate(p).is_ok();
+        primary(ui, tr("Save"), can_save)
     }
 }
 impl App {
@@ -374,8 +390,12 @@ impl App {
         let original = {
             let prefs = &mut self.desk.prefs;
             compact_card(ui, |ui| {
-                (save, copy, request) = prefs.studio.header(ui, &prefs.data);
-                prefs.studio.draw_toolbar(ui)
+                let (enter, duplicated, action, original) =
+                    prefs.studio.shell(ui, &prefs.data, &zones, &maps);
+                save = enter;
+                copy = duplicated;
+                request = action;
+                original
             })
         };
         // Keep the stop controls reachable while editing or scrolling.
@@ -400,8 +420,9 @@ impl App {
                 let mut swatches = prefs.data.color_swatches.clone();
                 compact_card(ui, |ui| {
                     ui.set_min_width(min_width);
-                    state.draw_workspace(
+                    save |= state.draw_workspace(
                         ui,
+                        &prefs.data,
                         &zones,
                         &maps,
                         self.snap.battery,
@@ -445,6 +466,11 @@ impl App {
                 } else {
                     true
                 };
+                let editing = !save
+                    && !copy
+                    && request.is_none()
+                    && !open_ambient
+                    && !self.studio_modal_open();
                 if saved && let Some(action) = request {
                     self.studio_request(action);
                 }
@@ -456,9 +482,15 @@ impl App {
                         state.name.clone()
                     };
                     let program = crate::ui::studio::saved_playback(&state.draft);
-                    let saved = state.loaded.clone().filter(|_| !self.studio_dirty());
-                    self.scene_play_controls(ui, &name, &program);
-                    self.startup_lighting_controls(ui, saved.as_deref(), &program);
+                    let can_save = editing
+                        && self.studio_dirty()
+                        && state.validate(&self.desk.prefs.data).is_ok();
+                    self.scene_play_controls(
+                        ui,
+                        name.trim(),
+                        &program,
+                        can_save.then_some(Self::store_timeline),
+                    );
                 }
                 crate::ui::focus::reveal(ui);
             });
@@ -933,5 +965,86 @@ mod tests {
         }
         assert!(!app.confirming_studio_exit());
         assert!(!app.closing && app.studio_dirty());
+    }
+
+    #[test]
+    fn saving_is_local_and_explicit_playback_checks_the_connection_and_reports_failures() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio
+            .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        app.open_studio(target);
+        app.desk.prefs.studio.name = "Save apply".into();
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1450.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let click = |app: &mut App, label: &str, replace: bool| {
+            let out = frame(app, vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"));
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(app, vec![Event::PointerMoved(pos), button(true)]);
+            if replace {
+                let other = Unit::new(pid, b"replacement", 2);
+                app.hardware.arrivals.insert(pid, other);
+                app.studio
+                    .test_panel(pid, other, Panel::static_sample(pid, 5));
+            }
+            frame(app, vec![button(false)]);
+        };
+        click(&mut app, tr("Save"), false);
+        assert_eq!(app.timelines()["Save apply"], app.desk.prefs.studio.draft);
+        assert!(!app.studio.test_pending());
+        app.desk.prefs.studio.draft.level = 40;
+        let play = tr("Save and play on all");
+        click(&mut app, play, true);
+        assert!(!app.studio.test_pending());
+        assert!(app.studio_dirty());
+        click(&mut app, play, false);
+        assert_eq!(app.timelines()["Save apply"].level, 40);
+        assert!(app.studio.test_pending());
+        app.pending = None;
+        app.scene_result(Ok(()));
+        assert!(app.playing_on(target));
+
+        app.desk.prefs.studio.draft.level = 50;
+        click(&mut app, play, false);
+        assert_eq!(app.timelines()["Save apply"].level, 50);
+        assert!(app.studio.test_pending());
+        app.pending = None;
+        app.scene_result(Err("Simulated device write failed".into()));
+        assert_eq!(
+            app.desk.message.as_deref(),
+            Some("Simulated device write failed")
+        );
     }
 }

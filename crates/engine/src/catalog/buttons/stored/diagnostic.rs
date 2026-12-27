@@ -15,6 +15,7 @@ impl Session {
         let (tx, buttons): (u8, &[u8]) = match link.pid {
             TRINITY => (0xff, &[11, 12, 52, 53]),
             0x008f | 0x0090 => (0x1f, &[3, 9, 10, 11, 12, 52, 53]),
+            0x0096 => (0x1f, &[3, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75]),
             0x00a7 | 0x00a8 => (
                 0x1f,
                 &[
@@ -41,7 +42,9 @@ impl Session {
             "{:04X}  firmware {firmware}, mode {mode}",
             link.pid
         )];
-        let Some(active) = self.2.filter(|_| onboard::guard(&mut link, self.2).is_ok()) else {
+        // Single-slot products have no active-profile register.
+        let active = self.2.or_else(|| (spec.slots == 1).then_some(1));
+        let Some(active) = active.filter(|_| onboard::guard(&mut link, self.2).is_ok()) else {
             rows.push("Layer check stopped. Active profile changed or unavailable".into());
             return Some(rows.join("\n"));
         };
@@ -54,7 +57,7 @@ impl Session {
         // compare the volatile bank to the active saved one without
         // changing the selected slot or device mode.
         let mut slots = BTreeSet::from([1, active]);
-        if super::super::mouse_dpi(&PRODUCTS[&link.pid]).is_some() {
+        if spec.slots > 1 && super::super::mouse_dpi(&PRODUCTS[&link.pid]).is_some() {
             slots.insert(0);
         }
         for &id in buttons {
@@ -85,7 +88,7 @@ impl Session {
                 });
                 let status = match result.as_deref() {
                     Ok([a, b])
-                        if super::naga::v2(&link)
+                        if super::naga::bank_proof(&link, slot)
                             && a.reported == b.reported
                             && !super::naga::different(a.action, b.action) =>
                     {

@@ -46,7 +46,7 @@ impl Review {
     }
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
+pub(in crate::studio::exchange) fn read(bytes: &[u8], remaining: &mut u64) -> Result<Vec<Entry>> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| anyhow::anyhow!(BAD_FILE))?;
     // Check local names, flags, sizes and CRCs against the directory too.
     // This also rejects duplicates, overlaps and unlisted local headers.
@@ -54,7 +54,6 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
         (1..=MAX_PROFILES).contains(&zip.len()) && zip.validate_header_consistency().is_ok(),
         BAD_FILE
     );
-    let mut remaining = LIMIT;
     let mut names = BTreeSet::new();
     let mut result = Vec::new();
     for i in 0..zip.len() {
@@ -73,8 +72,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
             BAD_FILE
         );
         let size = item.size();
-        ensure!(size <= remaining.min(MAX_XML), TOO_LARGE);
-        remaining -= size;
+        ensure!(size <= (*remaining).min(MAX_XML), TOO_LARGE);
+        *remaining -= size;
         drop(item);
         let mut data = Vec::new();
         let n = zip
@@ -142,18 +141,7 @@ fn field<T: FromStr>(node: Xml<'_>, key: &str) -> Result<Option<T>> {
 }
 
 fn clean(name: &str) -> String {
-    // A scene name can be user-defined. Keep text, without invisible
-    // direction overrides or line breaks that could disguise other rows.
-    name.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
-        .take(48)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    clean_label(name, 48)
 }
 
 // roxmltree's node limit does not count attributes or the namespace bindings

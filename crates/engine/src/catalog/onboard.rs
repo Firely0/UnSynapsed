@@ -307,26 +307,44 @@ enum ModeRead {
     Lighting,
 }
 
-// Synapse 2.5 getDeviceMode (e.g. product 661, rzDevice25) decodes
-// 00:84 as a mode and a separate parameter. Only normal and driver
-// modes are eligible. In particular, 02 is a factory test mode.
+// rzDevice25.getDeviceMode decodes mode and param separately. For example,
+// product 599 (Huntsman Mini) can omit param on 00/84. Synapse compares
+// mode alone and still sends [mode, 0] on SET. Never infer a missing byte
+// on a different route or extend profile permission to input interception.
+fn accepts_mode_only(l: &Link, tx: u8, purpose: ModeRead) -> bool {
+    let Some(s) = spec(l.pid).filter(|s| s.tx == tx) else {
+        return false;
+    };
+    let p = &PRODUCTS[&l.pid];
+    if p.family != "Keyboard" {
+        return false;
+    }
+    // V4 Pro and V4 Pro 75% have separate evidence for live input sessions.
+    if matches!((l.pid, tx), (0x028d | 0x02b3 | 0x02b4, 0)) {
+        return true;
+    }
+    match purpose {
+        ModeRead::Lighting => matches!(s.protocol, "rz25" | "oled"),
+        ModeRead::Inputs => false,
+        ModeRead::Buttons => matches!((l.pid, tx, s.protocol), (0x0228 | 0x0295, 0, "rz25")),
+        // Restrict short profile replies to wired-only keyboards. Dual-link
+        // models can use a separate handler even on a cable.
+        ModeRead::Profiles => {
+            s.protocol == "rz25"
+                && tx == 0
+                && p.variant == "Main"
+                && l.io.paired_receiver().is_none()
+                && !PRODUCTS
+                    .values()
+                    .any(|other| other.model == p.model && other.variant == "Receiver")
+        }
+    }
+}
+
 fn mode_bytes(l: &mut Link, tx: u8, purpose: ModeRead) -> Result<(u8, Option<u8>)> {
     let data = l.request(tx, 0, 0x84, 2, &[])?;
-    // BlackWidow V4 Pro (#20) and V4 Pro 75% (#26) can return the
-    // mode alone. Products 653 and 691 compare only jsonData.mode and
-    // still send two bytes for SET. The wired and receiver variants of
-    // 691 share the same decoder. Keep the reply shape for live checks.
-    // Products 552 (BlackWidow Elite, #30) and 661 (DeathStalker V2,
-    // #16) compare only mode before sending [3, 0] or [0, 0] on their
-    // USB route. Profiles and temporary media controls pin the shape.
     let lighting = matches!(purpose, ModeRead::Lighting);
-    let short = matches!((l.pid, tx), (0x028d | 0x02b3 | 0x02b4, 0))
-        || (matches!(purpose, ModeRead::Profiles | ModeRead::Buttons)
-            && matches!((l.pid, tx), (0x0228 | 0x0295, 0))
-            && spec(l.pid).is_some_and(|s| s.protocol == "rz25" && s.tx == tx))
-        || (lighting
-            && PRODUCTS[&l.pid].family == "Keyboard"
-            && spec(l.pid).is_some_and(|s| s.tx == tx && matches!(s.protocol, "rz25" | "oled")));
+    let short = data.len() != 2 && accepts_mode_only(l, tx, purpose);
     let (mode, param) = match data[..] {
         [mode, param] => (mode, Some(param)),
         [mode] if short => (mode, None),

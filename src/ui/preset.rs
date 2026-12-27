@@ -7,7 +7,7 @@ use crate::{
     product::Preference,
 };
 use std::collections::BTreeMap;
-mod colors;
+pub(in crate::ui) mod colors;
 pub(super) use colors::static_color;
 
 const NAMES: &[(u16, &str)] = &[

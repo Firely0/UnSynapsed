@@ -614,6 +614,10 @@ impl App {
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
                 (Screen::GamerRoom, "GAMER ROOM", 98.),
+                (Screen::WifiLights, "WI-FI LIGHTS", 92.),
+                (Screen::LightingScenes, "LIGHTING SCENES", 124.),
+                (Screen::SyncLighting, "SYNC LIGHTING", 108.),
+                (Screen::StartupLighting, "STARTUP LIGHTING", 126.),
                 (Screen::Devices, "DEVICES & MODULES", 136.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
@@ -658,31 +662,13 @@ impl App {
                 ]);
             }
         }
-        for (_, title, width) in &mut tabs {
-            *title = tr(title);
-            let text = ui
-                .painter()
-                .layout_no_wrap((*title).into(), FontId::proportional(12.), INK);
-            *width = f32::max(*width, text.size().x.ceil() + 20.);
-        }
-        let gap = if group == Workspace::Settings {
-            let labels = tabs.iter().map(|t| t.2).sum::<f32>();
-            ((w - labels - 16.) / tabs.len().saturating_sub(1).max(1) as f32).clamp(4., 20.)
-        } else {
-            20.
+        let min_x = match group {
+            Workspace::Dashboard => 24.,
+            Workspace::Settings => 8.,
+            _ => 357.,
         };
-        let total = tabs.iter().map(|t| t.2 + gap).sum::<f32>() - gap;
-        let margin = if group == Workspace::Settings {
-            8.
-        } else {
-            357.
-        };
-        let mut x = ((w - total) / 2.).max(margin);
-        for (page, t, width) in tabs {
-            if tab(ui, rect(o, x, 87., width, 28.), t, self.page == page) {
-                self.go(page);
-            }
-            x += width + gap;
+        if let Some(page) = page_tabs(ui, o, w, min_x, &mut tabs, self.page) {
+            self.go(page);
         }
         if matches!(group, Workspace::Mouse | Workspace::Dock) {
             self.artwork.symbol(ui, "layers", o + vec2(21., 101.), 21.);
@@ -1238,6 +1224,10 @@ impl App {
                 })
             }
             Screen::GamerRoom => self.gamer_room(ui),
+            Screen::WifiLights => self.wifi_lights(ui),
+            Screen::LightingScenes => self.lighting_scenes(ui),
+            Screen::SyncLighting => self.sync_lighting(ui),
+            Screen::StartupLighting => self.startup_lighting_page(ui),
             Screen::Shortcuts => self.shortcuts(ui),
             _ => {
                 self.general_connection_settings(ui);
@@ -1471,6 +1461,73 @@ pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
         },
     );
     resp.clicked()
+}
+
+fn page_tabs(
+    ui: &mut Ui,
+    o: Pos2,
+    w: f32,
+    min_x: f32,
+    tabs: &mut [(Screen, &str, f32)],
+    current: Screen,
+) -> Option<Screen> {
+    for (_, title, width) in tabs.iter_mut() {
+        *title = tr(title);
+        let text = ui
+            .painter()
+            .layout_no_wrap((*title).into(), FontId::proportional(12.), INK);
+        *width = f32::max(*width, text.size().x.ceil() + 20.);
+    }
+    let total = tabs.iter().map(|t| t.2 + 20.).sum::<f32>() - 20.;
+    let start = ((w - total) / 2.).max(min_x);
+    let right = (w - 16.).max(start);
+    // Each tab below includes its trailing gap. Only spend that gap
+    // when the overflow menu is actually needed.
+    let room = if start + total <= right {
+        right - start + 20.
+    } else {
+        (right - start - 46.).max(0.)
+    };
+    let mut left = room
+        - tabs
+            .iter()
+            .filter(|t| t.0 == current)
+            .map(|t| t.2 + 20.)
+            .sum::<f32>();
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for &(page, title, width) in tabs.iter() {
+        let needed = width + 20.;
+        if page == current || needed <= left {
+            if page != current {
+                left -= needed;
+            }
+            visible.push((page, title, width));
+        } else {
+            hidden.push((page, title));
+        }
+    }
+    let mut action = None;
+    let mut x = start;
+    for (page, title, width) in visible {
+        if tab(ui, rect(o, x, 87., width, 28.), title, current == page) {
+            action = Some(page);
+        }
+        x += width + 20.;
+    }
+    if !hidden.is_empty() {
+        let mut menu = child(ui, rect(o, x, 87., 42., 28.), "more-pages");
+        menu.menu_button(RichText::new("•••").size(14.), |ui| {
+            ui.set_max_width(240.);
+            for (page, title) in hidden {
+                if ui.selectable_label(current == page, title).clicked() {
+                    action = Some(page);
+                    ui.close();
+                }
+            }
+        });
+    }
+    action
 }
 
 #[cfg(test)]
@@ -1778,6 +1835,53 @@ mod tests {
                     "{language:?}: {original}"
                 );
             }
+            for (draw, source) in [
+                (App::gamer_room as fn(&mut App, &mut Ui), "EFFECT LAYERS"),
+                (App::wifi_lights, "Wi-Fi lights"),
+                (App::lighting_scenes, "Lighting scenes"),
+                (App::startup_lighting_page, "Startup lighting"),
+            ] {
+                let out = offscreen_frame(&ctx, RawInput::default(), |ui| draw(&mut app, ui));
+                let visible: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                let label = crate::i18n::uppercase(tr(source));
+                assert!(
+                    visible.iter().any(|s| s == &label),
+                    "{language:?}: {source}"
+                );
+                if language == Language::Japanese {
+                    assert_ne!(tr(source), source, "{source}");
+                }
+            }
+            if language == Language::Japanese {
+                for source in [
+                    "Add Group",
+                    "Higher values smooth color changes over a longer time.",
+                    "Ambient Awareness",
+                    "Blend",
+                    "Edit region",
+                    "Fit all",
+                    "More effects",
+                    "PLAYBACK",
+                    "Presets",
+                    "Properties",
+                    "Region",
+                    "Trash",
+                    "WI-FI LIGHTS",
+                    "LIGHTING SCENES",
+                    "SYNC LIGHTING",
+                    "STARTUP LIGHTING",
+                    "Startup lighting",
+                ] {
+                    assert_ne!(tr(source), source, "Japanese: {source}");
+                }
+            }
         }
         Language::English.activate();
     }
@@ -2038,5 +2142,51 @@ mod tests {
         assert_eq!(device_pids(&browser).len(), 2);
         assert_eq!(Screen::dedicated(0xe9), None);
         assert_eq!(Screen::dedicated(DONGLE), Some(Screen::Customize));
+    }
+
+    #[test]
+    fn lighting_extras_have_their_own_navigation_tabs() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 600.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let r = ui.max_rect();
+                    app.header(&mut child(ui, r.with_max_y(r.top() + 126.), "header"));
+                },
+            )
+        };
+        for (label, page) in [
+            ("WI-FI LIGHTS", Screen::WifiLights),
+            ("LIGHTING SCENES", Screen::LightingScenes),
+            ("SYNC LIGHTING", Screen::SyncLighting),
+            ("STARTUP LIGHTING", Screen::StartupLighting),
+        ] {
+            let pos = frame(&mut app, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing tab {label}"));
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
+            frame(&mut app, vec![button(false)]);
+            assert_eq!(app.page, page, "{label}");
+        }
     }
 }

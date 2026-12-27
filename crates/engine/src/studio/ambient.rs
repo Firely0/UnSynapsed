@@ -665,4 +665,44 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn blend_percent_is_monotonic_onto_smoothing_and_round_trips_through_preset_serde() -> Result<()>
+    {
+        let mut previous = 0;
+        for percent in 0..=100u8 {
+            let mut tuning = Tuning::default();
+            tuning.set_blend_percent(percent);
+            assert_eq!(
+                tuning.smoothing_ms,
+                u16::from(percent) * 20,
+                "blend {percent}"
+            );
+            assert!(
+                tuning.smoothing_ms >= previous,
+                "blend {percent} must not smooth less than the previous step"
+            );
+            previous = tuning.smoothing_ms;
+            assert_eq!(tuning.blend_percent(), percent);
+            let preset = Preset {
+                region: [0, 0, 100, 100],
+                spatial: true,
+                rate: Rate::default(),
+                tuning,
+                overlay: None,
+            };
+            let encoded = serde_json::to_vec(&preset)?;
+            let decoded: Preset = serde_json::from_slice(&encoded)?;
+            assert_eq!(decoded, preset, "blend {percent}");
+            assert_eq!(decoded.tuning.blend_percent(), percent);
+        }
+        let mut gentler = Tuning::default();
+        gentler.set_blend_percent(25);
+        let mut smoother = Tuning::default();
+        smoother.set_blend_percent(75);
+        assert!(smoother.smoothing_ms > gentler.smoothing_ms);
+        assert_eq!(Tuning::default().blend_percent(), 0);
+        assert_eq!(Tuning::default().smoothing_ms, 0);
+        Ok(())
+    }
 }

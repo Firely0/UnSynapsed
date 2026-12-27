@@ -211,6 +211,12 @@ fn main() -> eframe::Result {
                     println!("{summary}");
                 }
                 let mut session = catalog::Session::default();
+                #[cfg(windows)]
+                if receiver.is_none()
+                    && let Some(controller) = catalog::dynamic_lighting::diagnostic(pid)
+                {
+                    println!("Lighting controller: {controller}");
+                }
                 let direct = catalog::polling::diagnostic::direct(pid);
                 let rows = if let Some(rx) = receiver {
                     let (rows, info) = catalog::read_paired_mouse(pid, rx)?;

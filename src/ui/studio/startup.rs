@@ -328,6 +328,9 @@ impl App {
                 .iter()
                 .filter_map(|(&t, s)| (Some(s.name.as_str()) == saved).then_some(t)),
         );
+        if targets.is_empty() {
+            caption(ui, tr("No compatible lighting zones"));
+        }
         for target in targets {
             self.startup_checkbox(ui, target, saved, program.startup_safe(target));
         }

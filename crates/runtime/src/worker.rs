@@ -1916,6 +1916,8 @@ impl Worker {
                                 format!("{e:#}"),
                             ));
                         }
+                        #[cfg(target_os = "linux")]
+                        crate::activity::release_unused();
                     }
                 }
             }

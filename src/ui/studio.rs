@@ -6,6 +6,10 @@ mod battery;
 mod devices;
 #[cfg(test)]
 pub(super) use ambient::ambient_notice;
+#[cfg(test)]
+pub(in crate::ui) fn ambient_panel_for_test(ui: &mut Ui) {
+    ambient::panel_for_test(ui);
+}
 pub(super) use ambient::{ambient_rate, screen_region};
 mod selection;
 mod startup;
@@ -191,6 +195,14 @@ impl State {
         self.picker = None;
         self.revision = self.revision.wrapping_add(1);
     }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_panel(&mut self, pid: u16, unit: Unit, panel: Panel) {
+        self.panels.insert(pid, (unit, Ok(panel)));
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_pending(&self) -> bool {
+        self.pending.is_some()
+    }
 
     pub(in crate::ui) fn ambient_preview_open(&self) -> bool {
         self.ambient.preview_open()
@@ -374,7 +386,12 @@ impl App {
         }
         let editing = matches!(
             self.page,
-            Screen::GamerRoom | Screen::Shortcuts | Screen::Games | Screen::LinkedDevices
+            Screen::GamerRoom
+                | Screen::LightingScenes
+                | Screen::StartupLighting
+                | Screen::Shortcuts
+                | Screen::Games
+                | Screen::LinkedDevices
         ) || self.desk.games_open;
         let wanted = self.studio.wanted.take();
         for &pid in &self.hardware.connected {
@@ -955,7 +972,13 @@ impl App {
         stop
     }
 
-    pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: &Program) {
+    pub(super) fn scene_play_controls(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        program: &Program,
+        save: Option<fn(&mut Self) -> bool>,
+    ) {
         if self.hardware.lighting_disabled {
             caption(
                 ui,
@@ -988,9 +1011,12 @@ impl App {
         let mut launch = None;
         let mut stop = None;
         let ready = self.scene_ready();
+        let mut save_first = None;
+        // The displayed list can include devices we can only stop. Bind a
+        // press to the eligible set as well as the visible connections.
         let scope = self
             .scene_command_scope(displayed.iter().copied())
-            .with(name);
+            .with((name, &targets));
         compact_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 heading(ui, tr("Devices"));
@@ -999,6 +1025,17 @@ impl App {
                         .push_id(scope, |ui| primary(ui, tr("Play in sync"), ready))
                         .inner
                 {
+                    launch = Some(targets.clone());
+                }
+                if save.is_some()
+                    && !targets.is_empty()
+                    && ui
+                        .push_id(scope.with("save-and-play"), |ui| {
+                            primary(ui, tr("Save and play on all"), ready)
+                        })
+                        .inner
+                {
+                    save_first = save;
                     launch = Some(targets.clone());
                 }
             });
@@ -1117,7 +1154,9 @@ impl App {
         });
         if let Some((id, target)) = stop {
             self.stop_scene(id, Some(target));
-        } else if let Some(targets) = launch {
+        } else if let Some(targets) = launch
+            && save_first.is_none_or(|store| store(self))
+        {
             self.start_scene(
                 name.into(),
                 targets.into_iter().map(|t| (t, program.clone())).collect(),
@@ -1196,7 +1235,7 @@ mod tests {
         );
         let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(700.);
-            app.scene_play_controls(ui, "New", &program);
+            app.scene_play_controls(ui, "New", &program, None);
         });
         for label in ["Play", "Stop"] {
             assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
@@ -1416,6 +1455,28 @@ mod tests {
         }
         assert!(resolve(&app, "other.exe").is_empty());
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn scene_and_startup_pages_discover_panels_without_visiting_studio_first() {
+        let ctx = Context::default();
+        for page in [
+            Screen::LightingScenes,
+            Screen::StartupLighting,
+            Screen::WifiLights,
+        ] {
+            let mut app = App::workspace(&ctx);
+            let pid = 0x28d;
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.page = page;
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.poll_panels(&ctx);
+            assert_eq!(
+                app.studio.probing,
+                (page != Screen::WifiLights).then_some((pid, unit))
+            );
+        }
     }
 
     #[test]
