@@ -31,6 +31,10 @@ fn choose_brightness(ctx: &Context, app: &mut App, pid: u16, percent: u8) {
         bar.left() + 8. + (bar.width() - 16.) * f32::from(percent) / 100.,
         bar.center().y,
     );
+    click_lighting(ctx, app, pid, pos);
+}
+
+fn click_lighting(ctx: &Context, app: &mut App, pid: u16, pos: Pos2) {
     for pressed in [true, false] {
         lighting(
             ctx,
@@ -70,6 +74,60 @@ fn inspect(
     }
     script.deliver(Some(id), Reply::Controls(pid, Ok(rows)));
     app.replies();
+}
+
+#[test]
+fn verified_keyboard_level_without_header_is_current_only() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let pid = 0x0228;
+        let unit = Unit::new(pid, b"keyboard without profile headers", 1);
+        let (mut app, script) = editor(&ctx, &dir, unit);
+        let mut device = Session::default();
+        let panel = |session: &mut Session, raw| {
+            with_control_links(vec![keyboard(1, raw, |_| {})], || {
+                session.read_via(pid, &Default::default()).unwrap()
+            })
+        };
+        app.open_product(pid);
+        // The selected bank is readable, but no durable profile identity
+        // reached the editor. This must never authorize reconnect writes.
+        script.deliver(None, Reply::CatalogSlot(pid, 1, None));
+        inspect(&ctx, &mut app, &script, unit, None, panel(&mut device, 127));
+        for (step, raw) in [56, 0, 56].into_iter().enumerate() {
+            if step == 0 {
+                choose_brightness(&ctx, &mut app, pid, 22);
+            } else {
+                let switch = lighting(&ctx, &mut app, pid, Vec::new())
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.rect.size() == vec2(32., 18.) => Some(r.rect.center()),
+                        _ => None,
+                    })
+                    .expect("brightness switch");
+                click_lighting(&ctx, &mut app, pid, switch);
+            }
+            let Some((id, Job::QuickLighting(plan), Some(arrival))) = script.next_request() else {
+                panic!("Expected a completed brightness edit")
+            };
+            assert_eq!(arrival, unit);
+            let [change] = plan.live_edits() else {
+                panic!("Expected one level")
+            };
+            assert_eq!(change.next, Value::Brightness(raw));
+            device.apply_quick_lighting(plan).unwrap();
+            let fresh = panel(&mut device, raw);
+            script.deliver(Some(id), Reply::QuickLighting(pid, None, Ok(fresh)));
+            app.replies();
+            let receipt = app.last_save_summary(pid, None).unwrap();
+            assert!(app.failed_report_control(pid).is_none(), "{receipt}");
+            assert!(receipt.contains("Device confirmed"), "{receipt}");
+            assert!(!receipt.contains("Slot"), "{receipt}");
+            assert!(app.saved_settings(unit).is_none());
+        }
+    });
 }
 
 #[test]

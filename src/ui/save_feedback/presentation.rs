@@ -114,6 +114,7 @@ impl Receipt {
                 );
                 if matches!(c, Control::Brightness { extended: true, .. })
                     && let Editor::Catalog(t) = &self.scope.editor
+                    && t.verified_slot()
                     && let Some(slot) = t.slot
                 {
                     format!("{} · {result}", trf!("Slot {0}", slot))
