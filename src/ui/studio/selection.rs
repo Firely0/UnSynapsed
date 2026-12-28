@@ -58,7 +58,7 @@ impl App {
         });
         let Some(index) = choice.select(&options, current.map(|r| r.title.as_str())) else {
             self.msg = if room.is_empty() {
-                "Save a lighting scene in Gamer Room first."
+                "Save a lighting scene in Chroma Studio first."
             } else {
                 "Connect a compatible lighting device and check the selected scene."
             }

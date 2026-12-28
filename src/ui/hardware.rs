@@ -959,7 +959,8 @@ impl App {
         }
     }
     pub(super) fn hardware_page(&mut self, ui: &mut Ui) {
-        let height = (ui.ctx().content_rect().height() - 342.).max(240.);
+        // Keep Wi-Fi setup visible below the independently scrolling catalog.
+        let height = (ui.ctx().content_rect().height() - 478.).max(240.);
         ui.add_space(20.);
         ui.horizontal_top(|ui| {
             ui.add_space(22.);
@@ -967,6 +968,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(width);
                 card(ui, |ui| self.hardware.list(ui, height, &mut self.photos));
+                self.wifi_lights(ui);
             });
             ui.add_space(4.);
             ui.vertical(|ui| {
@@ -1107,7 +1109,7 @@ impl App {
             return;
         }
         if crate::catalog::room_lights::supported(pid) {
-            caption(ui, tr("Gamer Room   ·   Local Wi-Fi"));
+            caption(ui, tr("Wi-Fi lights"));
             if primary(ui, tr("Add WiFi Device"), true) {
                 self.wifi.open = true;
             }

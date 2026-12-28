@@ -423,7 +423,7 @@ impl App {
             self.page,
             Screen::GamerRoom
                 | Screen::LightingScenes
-                | Screen::StartupLighting
+                | Screen::LightingSettings
                 | Screen::Shortcuts
                 | Screen::Games
                 | Screen::LinkedDevices
@@ -1146,6 +1146,9 @@ impl App {
                     save_first = save;
                     launch = Some(targets.clone());
                 }
+                if self.page.in_studio() && command(ui, tr("Device lighting")).clicked() {
+                    self.go(Screen::LightingSettings);
+                }
             });
             if displayed.is_empty() {
                 caption(ui, tr("No compatible lighting zones"));
@@ -1608,20 +1611,26 @@ mod tests {
     fn scene_and_startup_pages_discover_panels_without_visiting_studio_first() {
         let ctx = Context::default();
         for page in [
+            Screen::GamerRoom,
             Screen::LightingScenes,
+            Screen::LightingSettings,
             Screen::StartupLighting,
+            Screen::Shortcuts,
+            Screen::Games,
             Screen::WifiLights,
+            Screen::Dashboard,
         ] {
             let mut app = App::workspace(&ctx);
             let pid = 0x28d;
             let unit = Unit::new(pid, b"keyboard", 1);
-            app.page = page;
+            app.go(page);
             app.hardware.connected = vec![pid];
             app.hardware.arrivals.insert(pid, unit);
             app.poll_panels(&ctx);
             assert_eq!(
                 app.studio.probing,
-                (page != Screen::WifiLights).then_some((pid, unit))
+                (!matches!(page, Screen::WifiLights | Screen::Dashboard)).then_some((pid, unit)),
+                "{page:?}"
             );
         }
     }

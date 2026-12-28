@@ -2538,7 +2538,7 @@ impl App {
         }
         if self.page == Screen::Macro {
             body.add_enabled_ui(!self.editor.loading, |ui| self.macros(ui));
-        } else if self.page == Screen::GamerRoom {
+        } else if self.page.in_studio() {
             body.add_space(12.);
             self.gamer_room(&mut body);
         } else {

@@ -149,7 +149,7 @@ def route(c, model, notes):
                      "Battery (read only)", "HyperShift"]
     names.extend(pairing_features(c))
     if c["wifi"]:
-        names += ["Wi-Fi lighting", "Gamer Room"]
+        names.append("Wi-Fi lighting")
     if c["hue_bridge"]:
         names += ["Light selection", "Power", "Brightness on dimmable lights"]
     if profile == "ble-selection":

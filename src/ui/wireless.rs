@@ -400,7 +400,7 @@ impl WifiDialog {
                     self.select(ctx, light);
                     self.address.clear();
                     self.discovered.clear();
-                    self.message = format!("Added {} to Gamer Room.", light.name());
+                    self.message = format!("Added {} to Wi-Fi lights.", light.name());
                 }
             }
             Ok(Response::Identified(l)) => {
