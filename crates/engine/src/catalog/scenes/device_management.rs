@@ -35,6 +35,16 @@ impl DeviceLighting {
         Some(state.generation)
     }
 
+    /// The worker has stopped the selected device. Never replace the whole
+    /// exclusion list with an older copy or complete a different handoff.
+    /// After timeout the editor takes over revocation and any later re-enable.
+    pub fn revoke_after_release(&self, unit: Unit, deadline: std::time::Instant) {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if std::time::Instant::now() < deadline {
+            state.disabled.insert(unit.folder());
+        }
+    }
+
     fn unrestricted(&self) -> bool {
         let state = self.0.read().unwrap_or_else(|e| e.into_inner());
         state.disabled.is_empty() && state.pending.is_empty()
@@ -101,6 +111,16 @@ pub fn device_lighting_routes(routes: BTreeMap<u16, Unit>) {
             context.routes = routes;
         }
     });
+}
+
+// Capture only the verified physical arrival, not a PID-only permission.
+#[cfg(windows)]
+pub(super) fn frame_context(pid: u16) -> Option<(DeviceLighting, Unit)> {
+    CONTEXT.with_borrow(|context| {
+        let c = context.as_ref()?;
+        let unit = *c.routes.get(&pid)?;
+        c.policy.allowed(unit).then(|| (c.policy.clone(), unit))
+    })
 }
 
 pub fn device_lighting_pending() -> Option<u64> {
@@ -170,6 +190,23 @@ pub(super) fn current_allowed(managed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_late_release_cannot_overwrite_a_newer_handoff() {
+        use std::time::{Duration, Instant};
+        let first = Unit::new(0x28d, b"one", 1);
+        let second = Unit::new(0x28d, b"two", 1);
+        let policy = DeviceLighting::default();
+        let pending = policy.update(&[second.folder()].into()).unwrap();
+        policy.revoke_after_release(first, Instant::now() + Duration::from_secs(5));
+        assert!(!policy.allowed(first) && !policy.allowed(second));
+        assert_eq!(policy.pending(), Some(pending));
+        policy.finish(pending);
+        let enable = policy.update(&[second.folder()].into()).unwrap();
+        policy.finish(enable);
+        policy.revoke_after_release(first, Instant::now());
+        assert!(policy.allowed(first) && !policy.allowed(second));
+    }
+
     #[test]
     fn physical_handoff_blocks_rgb_but_not_unrelated_device_settings() {
         use crate::catalog::scenes::{require_device_management, require_transport_management};

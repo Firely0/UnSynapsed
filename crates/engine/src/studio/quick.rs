@@ -10,11 +10,13 @@ pub struct Live {
     pub screen: Option<Area>,
     pub rate: ambient::Rate,
     pub random: bool,
+    pub argb_fps: Option<u8>,
 }
 #[derive(Clone, Copy, Default, Debug, PartialOrd, Ord, PartialEq, Eq)]
 pub struct Area(pub [u8; 4]);
 pub const SIZE_KEYS: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
 pub const FPS_KEY: &str = "Frame rate";
+pub const ARGB_FPS_KEY: &str = "Animation frame rate";
 pub const MAP_KEY: &str = "Map colors to LEDs";
 
 pub fn ambient_settings<'a>(
@@ -96,7 +98,9 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
         number("Wave Direction", 2)
     };
     let kind = match effect {
-        "Static" | "Ambient" => Kind::Static,
+        "Static" | "Ambient" | "None" | "Off" => Kind::Static,
+        "Reactive" => Kind::Reactive,
+        "Ripple" => Kind::Ripple,
         "Breathing" => Kind::Breathing,
         "Spectrum Cycling" => Kind::Spectrum,
         "Wheel" => Kind::Wheel,
@@ -124,9 +128,20 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
         screen,
         rate,
         random,
+        argb_fps: None,
     });
-    if !random && !ambient && matches!(kind, Kind::Static | Kind::Breathing | Kind::Starlight) {
-        let a = rgb("Color").context("Choose a color.")?;
+    if !random
+        && !ambient
+        && matches!(
+            kind,
+            Kind::Static | Kind::Breathing | Kind::Starlight | Kind::Reactive | Kind::Ripple
+        )
+    {
+        let a = if matches!(effect, "None" | "Off") {
+            [0; 3]
+        } else {
+            rgb("Color").context("Choose a color.")?
+        };
         let b = if text("Color Mode") == "Two colors" {
             rgb("Second Color").context("Choose a second color.")?
         } else {
@@ -157,6 +172,7 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
             15 | 16 => 1500,
             _ => 4000,
         },
+        Kind::Reactive => REACTIVE_DURATIONS[(number("Duration", 2).clamp(1, 3) - 1) as usize],
         Kind::Starlight => match number("Duration", 2) {
             1 => 3000,
             3 => 10000,
@@ -191,6 +207,106 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
     }
     Ok(layer)
 }
+/// Auto affects sampling only, not the animation period. The choices
+/// match the actual duration / inverse wave-rate encoding above.
+pub fn argb_animation(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Wave | Kind::Wheel | Kind::Tidal | Kind::Starlight | Kind::Breathing | Kind::Spectrum
+    )
+}
+
+pub fn argb_auto_fps(kind: Kind, period: Option<u32>) -> u8 {
+    match kind {
+        Kind::Wave | Kind::Wheel => match period.unwrap_or(4000) {
+            10000.. => 30,
+            6000.. => 40,
+            4001.. => 45,
+            2500 => 50,
+            _ => 60,
+        },
+        Kind::Starlight => match period.unwrap_or(6000) {
+            10000.. => 30,
+            6000.. => 45,
+            _ => 60,
+        },
+        Kind::Spectrum => 30,
+        _ => 60,
+    }
+}
+
+pub fn argb_animation_fps(t: &Timeline) -> Option<u8> {
+    let mut fps = 0;
+    for layer in t.layers.iter().filter(|l| l.enabled()) {
+        let quick = layer.quick?;
+        if quick.screen.is_some() || layer.projection.is_some() || layer.ambient_average.is_some() {
+            return None;
+        }
+        if argb_animation(layer.kind) {
+            fps = fps.max(match quick.argb_fps {
+                Some(n @ (30 | 40 | 45 | 50 | 60)) => n,
+                _ => argb_auto_fps(layer.kind, layer.motion.period),
+            });
+        } else if layer.kind != Kind::Static {
+            return None;
+        }
+    }
+    (fps > 0).then_some(fps)
+}
+
+/// Software quick effects allowed on a verified, restorable Studio frame route.
+pub const FRAME_EFFECTS: &[&str] = &[
+    "None",
+    "Off",
+    "Static",
+    "Breathing",
+    "Spectrum Cycling",
+    "Wave",
+    "Starlight",
+    "Fire",
+    "Tidal",
+    "Wheel",
+    "Reactive",
+    "Ripple",
+    "Audio Meter",
+];
+
+pub fn make_frame<'a>(
+    pid: u16,
+    id: u8,
+    map: &layout::Layout,
+    get: impl Fn(&str) -> Option<&'a Preference>,
+) -> Result<Program> {
+    ensure!(
+        !handles(pid) && map.frames,
+        "Check the lighting layout and live frame support"
+    );
+    ensure!(
+        matches!(get("Quick Effect"), Some(Preference::Choice(name)) if FRAME_EFFECTS.contains(&name.as_str())),
+        "Choose a supported Studio effect"
+    );
+    let target = Output::Product(PRODUCTS.get(&pid).context("Unknown lighting target")?.model);
+    let mut l = layer(target, &get)?;
+    l.pixels = Some(layout::Selection {
+        layout: id,
+        cells: map.all(),
+    });
+    let fps = match get(ARGB_FPS_KEY) {
+        None | Some(Preference::Number(0)) => 10,
+        Some(Preference::Number(n @ (10 | 15 | 20 | 30))) => *n as u8,
+        _ => bail!("Invalid lighting frame rate"),
+    };
+    l.quick.as_mut().unwrap().argb_fps = Some(fps);
+    let timeline = Timeline {
+        length: DURATION,
+        level: 100,
+        layers: vec![l],
+        ..Default::default()
+    };
+    timeline.validate()?;
+    Ok(Program::Layers(timeline))
+}
+
 pub fn make<'a>(
     pid: u16,
     ids: &[u8],
@@ -219,7 +335,34 @@ pub fn make<'a>(
         }
         let zone =
             (!linked && get(&presets::port_key(Some(id), "Quick Effect")).is_some()).then_some(id);
-        let mut l = layer(output, |k| get(&presets::port_key(zone, k)))?;
+        let read = |k: &str| get(&presets::port_key(zone, k));
+        // Preserve the port editor's existing supported preset surface.
+        ensure!(
+            !matches!(read("Quick Effect"), Some(Preference::Choice(name))
+            if matches!(name.as_str(), "None" | "Off" | "Reactive" | "Ripple")),
+            "Unsupported port effect"
+        );
+        let mut l = layer(output, read)?;
+        if pid == strips::USB && argb_animation(l.kind) {
+            let selected = get(&presets::port_key(zone, ARGB_FPS_KEY));
+            let fps = match selected {
+                Some(Preference::Number(n @ (30 | 45 | 60))) => *n as u8,
+                None | Some(Preference::Number(0)) => {
+                    if l.name == "Wave"
+                        && get(&presets::port_key(zone, "Wave Rate"))
+                            == Some(&Preference::Number(40))
+                    {
+                        45
+                    } else {
+                        argb_auto_fps(l.kind, l.motion.period)
+                    }
+                }
+                _ => bail!("Invalid lighting frame rate"),
+            };
+            if let Some(q) = &mut l.quick {
+                q.argb_fps = Some(fps);
+            }
+        }
         if l.quick.is_some_and(|q| q.screen.is_some()) {
             // Stale preferences can name an effect missing from the menu.
             // Only expose a route that can relinquish live ownership.
@@ -260,6 +403,121 @@ pub fn make<'a>(
 mod tests {
     use super::ambient::Rate;
     use super::*;
+    #[test]
+    fn argb_startup_only_allows_non_capturing_quick_effects() -> Result<()> {
+        use crate::product::Preferences;
+        let target = Output::Product(strips::USB);
+        let ports = strips::Ports {
+            physical: [3, 0, 0, 0, 0, 0],
+            configured: [3, 0, 0, 0, 0, 0],
+        };
+        let map = strips::Wiring::default().layout(strips::USB, Some(&ports))?;
+        for (effect, allowed) in [
+            ("Static", true),
+            ("Wave", true),
+            ("Breathing", true),
+            ("Starlight", true),
+            ("Tidal", true),
+            ("Spectrum Cycling", true),
+            ("Ambient", false),
+            ("Audio Meter", false),
+        ] {
+            let prefs = Preferences::from([
+                (
+                    presets::port_key(None, "Quick Effect"),
+                    Preference::Choice(effect.into()),
+                ),
+                (
+                    presets::port_key(None, "Color"),
+                    Preference::Color([1, 2, 3]),
+                ),
+            ]);
+            let program = make(strips::USB, &[26], Some(&map), |k| prefs.get(k))?;
+            assert_eq!(program.argb_startup_safe(target), allowed, "{effect}");
+            assert!(!program.startup_safe(target));
+            assert!(!program.argb_startup_safe(Output::Mouse));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn argb_animation_rates_follow_speed_without_retiming_the_effect() -> Result<()> {
+        use crate::product::Preferences;
+        for (effect, key, setting, period, expected) in [
+            ("Wave", "Wave Rate", 33, 4000, 60),
+            ("Wave", "Wave Rate", 75, 10000, 30),
+            ("Wave", "Wave Rate", 55, 6000, 40),
+            ("Wave", "Wave Rate", 40, 4000, 45),
+            ("Wave", "Wave Rate", 25, 2500, 50),
+            ("Wave", "Wave Rate", 15, 1500, 60),
+            ("Starlight", "Duration", 1, 3000, 60),
+            ("Starlight", "Duration", 2, 6000, 45),
+            ("Starlight", "Duration", 3, 10000, 30),
+        ] {
+            let mut prefs = Preferences::from([
+                (
+                    presets::port_key(None, "Quick Effect"),
+                    Preference::Choice(effect.into()),
+                ),
+                (presets::port_key(None, key), Preference::Number(setting)),
+                (
+                    presets::port_key(None, "Color Mode"),
+                    Preference::Choice("Random".into()),
+                ),
+            ]);
+            let make_program = |p: &Preferences| make(strips::USB, &[26], None, |k| p.get(k));
+            let Program::Layers(auto) = make_program(&prefs)? else {
+                unreachable!()
+            };
+            assert_eq!(auto.layers[0].motion.period, Some(period));
+            assert_eq!(argb_animation_fps(&auto), Some(expected));
+            for fps in [30, 45, 60] {
+                prefs.insert(
+                    presets::port_key(None, ARGB_FPS_KEY),
+                    Preference::Number(fps),
+                );
+                let Program::Layers(manual) = make_program(&prefs)? else {
+                    unreachable!()
+                };
+                assert_eq!(manual.layers[0].motion.period, auto.layers[0].motion.period);
+                assert_eq!(argb_animation_fps(&manual), Some(fps as u8));
+            }
+            prefs.insert(
+                presets::port_key(None, ARGB_FPS_KEY),
+                Preference::Number(120),
+            );
+            assert!(make_program(&prefs).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn argb_animation_mixed_ports_use_the_fastest_rate_but_not_capture() {
+        let mut a = Layer::new(Kind::Wave, DURATION);
+        a.quick = Some(Live {
+            argb_fps: Some(30),
+            ..Default::default()
+        });
+        let mut b = Layer::new(Kind::Starlight, DURATION);
+        b.quick = Some(Live {
+            argb_fps: Some(60),
+            ..Default::default()
+        });
+        let mut t = Timeline {
+            length: DURATION,
+            layers: vec![a, b],
+            ..Default::default()
+        };
+        assert_eq!(argb_animation_fps(&t), Some(60));
+        t.layers[1].kind = Kind::Static;
+        assert_eq!(argb_animation_fps(&t), Some(30));
+        t.layers[1].kind = Kind::Audio;
+        assert_eq!(argb_animation_fps(&t), None);
+        t.layers[1].kind = Kind::Static;
+        t.layers[1].quick.as_mut().unwrap().screen = Some(Area([0, 0, 100, 100]));
+        assert_eq!(argb_animation_fps(&t), None);
+    }
+
     #[test]
     fn ambient_preferences_preserve_existing_rates_and_reject_invalid_data() -> Result<()> {
         let full = Area([0, 0, 100, 100]);

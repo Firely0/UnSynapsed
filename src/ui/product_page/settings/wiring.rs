@@ -5,10 +5,13 @@ use crate::catalog::{
     strips::{self, FANS, KEY, Port, Wiring},
 };
 
+const PREVIEW_SIZE: f32 = 96.;
+const PORT_COLUMN_GAP: f32 = 12.;
+
 // A compact, drawn preview (not a hardware image). The strip follows its
 // saved geometry; the fan symbol indicates the number of fans.
 fn layout_preview(ui: &mut Ui, port: &Port) {
-    let (area, _) = ui.allocate_exact_size(vec2(96., 96.), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(Vec2::splat(PREVIEW_SIZE), Sense::hover());
     let painter = ui.painter();
     let frame = area.shrink(4.);
     painter.rect_filled(frame, 5., Color32::from_gray(30));
@@ -237,7 +240,7 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
         {
             divide(entry);
         }
-        if (entry.fan || entry.lengths.len() > 1) && small(ui, tr("Straight strip")).clicked() {
+        if !entry.fan && entry.lengths.len() > 1 && small(ui, tr("Straight strip")).clicked() {
             let total = entry.count().clamp(1, u32::from(limit)) as u8;
             straight(entry, total);
         }
@@ -249,8 +252,10 @@ fn edit_port(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
     if entry.lengths.is_empty() {
         straight(entry, n);
     }
-    if ui.available_width() >= 354. {
-        let fields = ui.available_width() - 106.;
+    // Account for the actual horizontal gap as well as the preview.
+    // Stack on narrower cards so the editor cannot widen its column.
+    let fields = ui.available_width() - PREVIEW_SIZE - ui.spacing().item_spacing.x;
+    if fields >= 300. {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(fields);
@@ -295,15 +300,13 @@ impl App {
         let Some((_, rows, limit)) = strips::spec(p.pid) else {
             return;
         };
-        let online = self.hardware.selected == Some(p.pid)
-            && self.hardware.connected.contains(&p.pid)
-            && !self.catalog_preview(p.pid);
+        let online = self.hardware.connected.contains(&p.pid) && !self.catalog_preview(p.pid);
         let row = self
             .hardware
             .readings
             .iter()
             .find(|(c, _, _)| *c == Control::Ports)
-            .filter(|_| online);
+            .filter(|_| online && self.hardware.selected == Some(p.pid));
         let pair = match row {
             Some((_, Ok(Value::Ports(live)), Some(Value::Ports(draft))))
                 if live.limits(p.pid).is_ok() && live.physical == draft.physical =>
@@ -340,9 +343,9 @@ impl App {
                     tr("Read the controller to see connected strips and their LED counts."),
                 );
             }
-            // The page already has a Read button for a wholly empty inventory.
+            // Failed live reads offer a retry instead of local placeholder cards.
             if online
-                && !self.hardware.readings.is_empty()
+                && self.hardware.selected == Some(p.pid)
                 && ui
                     .push_id((id, "ports-retry"), |ui| {
                         primary(ui, tr("Read controls"), idle)
@@ -350,6 +353,9 @@ impl App {
                     .inner
             {
                 self.send(Job::Inspect(p.pid));
+            }
+            if online && ports.is_none() {
+                return;
             }
         }
         let mut layout = match form.get(KEY) {
@@ -433,29 +439,7 @@ impl App {
                                     layout = candidate;
                                     form.set(KEY.into(), Preference::Wiring(Box::new(layout.clone())));
                                 }
-                                if let Some((live, draft)) = pair {
-                                    let pending = draft.length(i) != live.length(i);
-                                    if pending {
-                                        caption(ui, trf!("Controller {0} LEDs · Pending {1}", live.length(i), draft.length(i)));
-                                    } else if leds != u32::from(n) {
-                                        caption(ui, trf!("Controller · {0} LEDs", n));
-                                    }
-                                    if leds != u32::from(n) {
-                                        caption(ui, tr("Studio uses a straight strip until the controller count matches this layout."));
-                                    }
-                                    if leds != u32::from(draft.length(i)) {
-                                        let possible = staged_count(p.pid, live, draft, i, leds).is_some();
-                                        if ui.add_enabled(ready && possible, Button::new(tr("Use layout count")).small())
-                                            .on_hover_text(tr("Stage the total for review. The controller is unchanged until you confirm."))
-                                            .clicked()
-                                        {
-                                            request = Some((i, leds));
-                                        }
-                                        if ready && !possible {
-                                            caption(ui, tr("The controller LED limit would be exceeded."));
-                                        }
-                                    }
-                                }
+
                             });
                         });
                     });
@@ -475,10 +459,10 @@ impl App {
                 ui.set_width(content_width);
                 let active: Vec<_> = (0..usize::from(rows)).filter(|&i| connected(i)).collect();
                 if content_width >= 760. {
-                    let w = (content_width - 12.) * 0.5;
+                    let w = (content_width - PORT_COLUMN_GAP) * 0.5;
                     for chunk in active.chunks(2) {
                         ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.;
+                            ui.spacing_mut().item_spacing.x = PORT_COLUMN_GAP;
                             for &i in chunk {
                                 ui.vertical(|ui| {
                                     ui.set_width(w);
@@ -523,6 +507,53 @@ impl App {
                         open_studio |= command(ui, tr("Open Studio")).clicked();
                     }
                 });
+            }
+            if let Some((live, draft)) = pair {
+                for i in 0..usize::from(rows) {
+                    if !connected(i) {
+                        continue;
+                    }
+                    let n = live.length(i);
+                    let leds = if layout.0[i].lengths.is_empty() {
+                        u32::from(n)
+                    } else {
+                        layout.0[i].count()
+                    };
+                    if live.physical[i] == n && leds == u32::from(n) && draft.length(i) == n {
+                        continue;
+                    }
+                    ui.push_id((id, "count-summary", i), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            // The centered outer layout deliberately has zero
+                            // horizontal spacing; restore it inside each row.
+                            ui.spacing_mut().item_spacing.x = 12.;
+                            overline(ui, &trf!("Port {0}", i + 1));
+                            if draft.length(i) != n {
+                                caption(ui, trf!("Controller {0} LEDs · Pending {1}", n, draft.length(i)));
+                            } else {
+                                caption(ui, trf!("Controller · {0} LEDs", n));
+                            }
+                            if live.physical[i] != n {
+                                caption(ui, trf!("{0} detected", live.physical[i]));
+                            }
+                            if leds != u32::from(draft.length(i)) {
+                                let possible = staged_count(p.pid, live, draft, i, leds).is_some();
+                                if ui.add_enabled(ready && possible, Button::new(tr("Use layout count")).small())
+                                    .on_hover_text(tr("Stage the total for review. The controller is unchanged until you confirm."))
+                                    .clicked()
+                                {
+                                    request = Some((i, leds));
+                                }
+                                if ready && !possible {
+                                    caption(ui, tr("The controller LED limit would be exceeded."));
+                                }
+                            }
+                        });
+                        if leds != u32::from(n) {
+                            caption(ui, tr("Studio uses a straight strip until the controller count matches this layout."));
+                        }
+                    });
+                }
             }
             if pending || request.is_some() {
                 caption(
@@ -591,6 +622,55 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn port_columns_keep_the_controller_card_edges() {
+        for width in [760., 1080.] {
+            let ctx = Context::default();
+            let mut port = Port {
+                fan: true,
+                lengths: vec![6, 6, 6],
+                ..Default::default()
+            };
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = PORT_COLUMN_GAP;
+                            for i in 0..2 {
+                                ui.push_id(i, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width((width - PORT_COLUMN_GAP) * 0.5);
+                                        compact_card(ui, |ui| edit_port(ui, &mut port, 18, 80));
+                                    });
+                                });
+                            }
+                        });
+                        compact_card(ui, |ui| ui.label(tr("Controller LED counts")));
+                    });
+                },
+            );
+            let cards: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == PANEL => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards.len(), 3);
+            let (left, right, bottom) = (cards[0], cards[1], cards[2]);
+            assert!((left.left() - bottom.left()).abs() < 1.);
+            assert!((right.right() - bottom.right()).abs() < 1.);
+            assert!((bottom.width() - width).abs() < 1.);
+        }
+    }
+
     #[test]
     fn staging_changes_only_the_requested_active_port() {
         let live = strips::Ports {

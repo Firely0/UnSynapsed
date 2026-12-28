@@ -104,7 +104,7 @@ pub(super) fn temporary_device_lighting(
 }
 
 impl Session {
-    fn lighting_unit(&self, pid: u16) -> Option<Unit> {
+    pub(super) fn lighting_unit(&self, pid: u16) -> Option<Unit> {
         let pid = ROUTES.iter().find(|r| r.id == pid).map_or(pid, |r| r.pid);
         self.arrival(pid)
     }
@@ -342,7 +342,9 @@ impl Session {
         );
         let (&out, program) = group.targets.first_key_value().unwrap();
         ensure!(
-            program.startup_safe(out),
+            program.startup_safe(out)
+                || program.argb_startup_safe(out)
+                || program.frame_quick_startup_safe(out),
             "The selected scene is unavailable on this device."
         );
         let owners = self.scene_tokens();
@@ -557,6 +559,14 @@ impl Session {
                 );
             }
         }
+        if let Job::StartupScene(_, arrivals, _) = job {
+            anyhow::ensure!(
+                !arrivals
+                    .iter()
+                    .any(|(&pid, &u)| self.reset_lighting.contains(&(pid, u))),
+                "Lighting operation cancelled"
+            );
+        }
         if matches!(job, Job::StartupScene(..)) {
             // The worker checks ownership in play_startup without yielding
             // a game or releasing a dimmer on the way there.
@@ -609,7 +619,28 @@ impl Session {
         {
             return Ok(());
         }
+        if let Job::Scene(_, arrivals) = job {
+            for (&pid, &unit) in arrivals {
+                self.reset_lighting.remove(&(pid, unit));
+            }
+        } else if matches!(
+            job,
+            Job::QuickLighting(_) | Job::Change(_) | Job::LightingRule(_) | Job::Backlight(_)
+        ) && job.writes_lighting()
+            && let Some(pid) = job.lighting_pid(self.link.as_ref().map(|l| l.pid))
+            && let Some(unit) = self.lighting_unit(pid)
+        {
+            self.reset_lighting.remove(&(pid, unit));
+        }
         self.yield_game_lights(job)?;
+        let live_argb = match job {
+            Job::Change(c) => self.panels.argb_live_levels(std::slice::from_ref(c)),
+            Job::QuickLighting(plan) => self.panels.argb_live_levels(plan.live_edits()),
+            _ => false,
+        };
+        if live_argb {
+            return Ok(());
+        }
         let pid = match job {
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => {
                 self.adaptive.stop(Some(r.pid), &mut self.panels)?;
@@ -646,6 +677,22 @@ impl Session {
             self.adaptive.stop(Some(pid), &mut self.panels)?;
         } else {
             self.adaptive.release(pid, &mut self.panels)?;
+        }
+        if scenes::frame_debug(pid)
+            && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
+            && self
+                .panels
+                .tokens()
+                .any(|(target, _)| target == Output::Product(p.model))
+        {
+            let reason = match job {
+                Job::QuickLighting(_) => "QuickLighting",
+                Job::Change(_) => "Change",
+                Job::Switch(_) => "Switch",
+                Job::Memory(_) => "Memory",
+                _ => "other lighting job",
+            };
+            eprintln!("[FRAME {pid:04X}] worker stopped playback before {reason}");
         }
         self.panels.stop(None, None, Some(pid))
     }

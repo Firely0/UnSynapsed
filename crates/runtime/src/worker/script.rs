@@ -21,6 +21,7 @@ impl Worker {
             hybrid_automatic: Default::default(),
             lighting_disabled: Default::default(),
             device_lighting: Default::default(),
+            release_pending: Default::default(),
             last_id: 0,
             handle: None,
         };
@@ -29,6 +30,18 @@ impl Worker {
 }
 
 impl Script {
+    /// A scripted device must acknowledge its own exit and reset work.
+    pub fn acknowledge_lighting(&self, result: Result<(), String>) -> LightingRelease {
+        let Message::ReleaseLighting(action, _, ack) =
+            self.commands.try_recv().expect("expected a release")
+        else {
+            panic!("unexpected operation before lighting release");
+        };
+        ack.send(result)
+            .expect("lighting transition is still waiting");
+        action
+    }
+
     /// Check a queued UI operation against the worker's latest inventory.
     /// Never dispatch it or open a device.
     pub fn next_request_is_current(&self, devices: &Inventory) -> bool {
@@ -52,8 +65,11 @@ impl Script {
     pub fn next_request(&self) -> Option<(RequestId, Job, Option<Unit>)> {
         loop {
             match self.commands.try_recv().ok()? {
-                Message::Request(r) => return Some((r.id, r.job, r.arrival)),
+                Message::Request(r) | Message::CancelLighting(r) => {
+                    return Some((r.id, r.job, r.arrival));
+                }
                 Message::Wake | Message::EnableLighting(_) | Message::DeviceLighting(_) => continue,
+                Message::ReleaseLighting(..) => panic!("Unexpected lighting release"),
                 #[cfg(windows)]
                 Message::AfterHybrid(_) => panic!("Unexpected Hybrid handover"),
             }

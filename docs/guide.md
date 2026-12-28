@@ -197,6 +197,8 @@ On supported catalog pages, open **?** to review **Restore profile settings on r
 3. To edit live settings, exit other controllers and choose **Read controls**. Click a control or release a slider to send the change. **Load saved value** previews a stored setting. Use **Write preview to device** to send it. Expand **Saved model preferences** to inspect imported fields that share a panel with hardware controls. A saved value for this connection takes precedence over the model preference. Calibration, write-only controls and replacement of custom lighting can require confirmation. Writing DPI stages or dynamic Chroma zones requires a valid device read. Each connection exposes its own subset of polling, sensor, power, scrolling, gaming mode, lighting and receiver options.
 4. On a compatible mouse, opening a button requests its current assignment. **Save** updates the local profile and writes the button after checking it again. When activating a local profile, supported mice can use a DPI clutch assignment within their sensor limit. Holding the clutch temporarily changes sensitivity. With no verified reading, **Save locally** changes only the profile. Use **Read button** to retry. A live mouse assignment requires a matching onboard macro. To upload missing macros or store keyboard assignments, use the memory chip.
 
+Quick Effects uses the device’s built-in effects when available. If a device accepts custom frames and has a verified LED layout, Studio can play additional linked effects. Look for **Software-based** next to the playback and frame rate controls. Stop playback to restore the previous native effect. Optional startup playback applies only to the saved connection and profile. Effects that need live screen, audio or input data require a manual start.
+
 Under **Lighting → Quick Effects**, supported **Breathing** and **Starlight** effects can use two colors. Clear **Random color** and select **Color 2**. Choose the colored square to open the picker, or use **Tab** to focus the hex value and **Enter** to open the swatches. Type a six-digit hex color and choose **Set** to apply it.
 
 When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
@@ -460,6 +462,8 @@ If you remove the profile open in the dedicated mouse or dock editor, that edito
 3. Check **Play on … when UnSynapsed opens** for each device you want to start automatically. You can also change this setting in **Settings > Lighting > Startup lighting** with the saved timeline selected. For playback after signing in, enable **Settings > General > Start UnSynapsed when I sign in**.
 
 UnSynapsed checks the device, connection, profile and active slot before starting. It skips playback if the device is busy with a game, a lighting rule or another effect. **Stop** ends playback for this session. Clear the checkbox to cancel future starts. You can clear it in **Settings > Lighting > Startup lighting** even with the device unplugged.
+
+For the USB Chroma Addressable RGB Controller, **Lighting > Quick Effects** also offers **Play on … when UnSynapsed opens**. This starts the approved local profile's saved per-port effects after checking the connected LED layout, without opening the device page. It replaces any startup Studio timeline for that controller. **Stop live effect** stops playback for the current session. Clear the checkbox to prevent playback on future launches.
 
 Start **Audio Meter** and **Reactive** manually. Startup playback never opens an audio or key listener or shares your screen.
 
@@ -866,9 +870,13 @@ In **Settings > Lighting**, choose which connections UnSynapsed can control.
 - To pause all managed USB lighting, clear **Manage device lighting** under **Device lighting**. This also turns off **Allow Chroma game lighting**. Your individual choices are kept. Wi-Fi lights and Philips Hue remain independent.
 - To end just one live Studio output, choose **Stop** on its row. Other outputs keep playing.
 
-Pausing lighting stops UnSynapsed from sending effects, automatic brightness changes and lighting shortcuts to the affected connection. It leaves the current colors in place. To restore the previous effect, stop the live scene before pausing. The preference is saved locally for the connection. Check it again if you move the device to another USB port or receiver. If saving fails, the pause still applies until exit. Choose **Retry save** to keep it across restarts.
+Pausing lighting stops UnSynapsed from sending effects, automatic brightness changes and lighting shortcuts to the affected connection. It waits for its live players to stop and restores the verified previous native effect when safe. If another controller has taken over, it leaves that controller alone. UnSynapsed reports any effect it could not restore. The preference is saved locally for the connection. Check it again if you move the device to another USB port or receiver. If saving fails, the pause still applies until exit. Choose **Retry save** to keep it across restarts.
 
 You can still edit other settings individually. Onboard saves that include lighting require turning management back on. Switching onboard slots can still recall colors stored by the firmware. UnSynapsed keeps its device connection for other controls. If the RGB app needs exclusive access, exit UnSynapsed.
+
+When you quit the app, including from the tray, UnSynapsed waits up to 10 seconds for lighting to stop and the devices to confirm restoration. If restoration fails, choose **Cancel** to stay in the app or **Exit anyway** to quit. If restoration fails during an update, the restart is canceled. Retry the update after checking the device. Your saved lighting and startup preferences are kept. Closing the window to the tray leaves playback running.
+
+For catalog devices that expose a verified native effect list, **Reset Lighting** in the device row is an explicit recovery action, including when management is paused. Close other RGB apps first. Reset stops software playback on that connection, selects supported native Static lighting and verifies the live readback. It does not change saved profiles, brightness, polling or other device settings.
 
 Use **Settings > General** for sign-in launch, tray startup, language and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
 
@@ -1119,6 +1127,23 @@ When a mouse profile fails to activate, **Activation step** can identify the che
 Review the English report, then choose **Copy report** to put exactly that text on the clipboard. Save details shown above the report stay local. Opening or copying the report uses the current session’s information. It sends no hardware commands, runs no diagnostics and uploads nothing. To update a reading, close the preview, select **Read controls** or **Rescan USB**, then reopen the report.
 
 The report includes the build, OS family and inventory result. Where available it also includes the catalog model and connection IDs, route, active slot number, last matching operation, read counts and a numeric device status. An `unknown` field means the app could not verify it. The report omits serials, paths, usernames, profile names, macros, assignments, tokens, screen contents, raw error text and device replies.
+
+#### Trace lighting playback
+
+To trace a lighting problem, exit UnSynapsed from the tray and open PowerShell in the source checkout. Use the [build prerequisites](../README.md#build-from-source) and run the app with tracing enabled.
+
+```powershell
+$env:UNSYNAPSED_FRAME_DEBUG = "00CD"
+cargo run --locked
+```
+
+Use the hexadecimal connection PID from `--inventory`, or `1` to trace all
+connections. The trace is off by default and is read once per process. It
+reports playback events, ownership or profile-check failures, brightness
+changes and restoration results where available. USB ARGB also reports frame
+statistics. For ARGB statistics alone, set `UNSYNAPSED_ARGB_FRAME_STATS=1` instead. Review output before sharing it. To disable the trace,
+exit the app and run `Remove-Item Env:UNSYNAPSED_FRAME_DEBUG` in PowerShell.
+Ordinary app startup can resume saved automations even when tracing is enabled. Use the read-only commands below for hardware checks.
 
 #### Run a diagnostic
 

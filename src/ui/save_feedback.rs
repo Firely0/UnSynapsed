@@ -113,6 +113,7 @@ enum Operation {
     Switch,
     Controls(Vec<Change>),
     Acknowledge,
+    VerifiedQuick,
     StaticColor(u8),
     Button(buttons::Target, Outcome),
     StoredButton(buttons::Target, u8),
@@ -313,6 +314,13 @@ impl Operation {
                     result => result,
                 }
             }
+            (Self::VerifiedQuick, QuickLighting(p, None, Ok(_))) if *p == pid => {
+                if event.write == Some(WriteEvidence::NotSent) {
+                    Outcome::NoWrite
+                } else {
+                    Outcome::Confirmed(None)
+                }
+            }
             (Self::StaticColor(slot), QuickLighting(p, Some(saved), Ok(_)))
                 if *p == pid && slot == saved =>
             {
@@ -439,12 +447,13 @@ impl App {
                 (c.pid, Acknowledge)
             }
             Job::Change(c) | Job::ManualRate(c, _) => (c.pid, Controls(vec![*c])),
+            Job::QuickLighting(plan) if plan.shared_argb_native() => (plan.pid, VerifiedQuick),
             Job::QuickLighting(plan) if plan.write_only() => (plan.pid, Acknowledge),
             Job::QuickLighting(plan) => (
                 plan.pid,
                 match plan.storage() {
                     Some(request) => StaticColor(request.slot.id),
-                    None => Controls(plan.live_edits().to_vec()),
+                    None => Controls(plan.observed_edits().to_vec()),
                 },
             ),
             Job::Button(t, Some(edit), _) => (

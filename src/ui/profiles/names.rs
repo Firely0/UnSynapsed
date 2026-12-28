@@ -67,6 +67,13 @@ impl Group {
             "That name identifies live settings. Choose another name."
         );
         let rename = op == Action::Rename;
+        if rename && name == old {
+            ensure!(
+                self.contains(lib, old),
+                "This profile was removed. Reopen Profiles."
+            );
+            return Ok(());
+        }
         ensure!(
             !self.name_taken(lib, name, (rename && old != name).then_some(old)),
             "That profile already exists for this device."
@@ -236,6 +243,9 @@ impl App {
         if close || response.should_close() {
             return;
         }
+        if submit && d.op == Action::Rename && d.name.trim() == d.old {
+            return;
+        }
         if submit && self.save_profile_edits() {
             match self.save_profile_name(d.group, d.op, &d.old, d.name.trim(), None) {
                 Ok(()) => return,
@@ -254,6 +264,13 @@ impl App {
         name: &str,
         menu_pid: Option<u16>,
     ) -> Result<()> {
+        if op == Action::Rename && old == name {
+            ensure!(
+                group.contains(&self.library, old),
+                "This profile was removed. Reopen Profiles."
+            );
+            return Ok(());
+        }
         let mut next = self.library.clone();
         let menu_product = match (group, menu_pid) {
             (Group::Catalog(model), Some(pid)) => {
@@ -320,6 +337,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_name_is_a_no_op_even_with_case_sensitive_imports() {
+        let mut lib = Library::default();
+        let p = lib.products.entry(NAGA_V2).or_default();
+        p.entries.insert("default".into(), Default::default());
+        let before = lib.clone();
+        let group = Group::Catalog(NAGA_V2);
+        group
+            .change(&mut lib, Action::Rename, "Default", "Default")
+            .unwrap();
+        assert_eq!(lib, before);
+        assert!(
+            group
+                .change(&mut lib, Action::Rename, "Missing", "Missing")
+                .is_err()
+        );
+    }
 
     #[test]
     fn changing_case_cannot_overwrite_a_separate_imported_profile() {

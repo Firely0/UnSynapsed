@@ -6,6 +6,21 @@ use crate::product::{Preference, Preferences, Profiles, preference_key};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
+// A rejected aggregate GET does not establish a stored master value.
+#[derive(Debug)]
+pub(super) struct BasiliskMixedStoredBrightness(pub [u8; 3]);
+
+impl std::fmt::Display for BasiliskMixedStoredBrightness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Stored wheel, logo and underglow brightness differ: {:?}",
+            self.0
+        )
+    }
+}
+impl std::error::Error for BasiliskMixedStoredBrightness {}
+
 const ALL_LEVELS: &str = "Lighting brightness";
 const ALL_EFFECTS: &str = "Quick effect";
 
@@ -351,6 +366,50 @@ impl Control {
                 extended: true,
                 zone: 0,
             } if l.pid == 0x67 => trinity_brightness(l, slot),
+            Self::Brightness {
+                tx: 0x1f,
+                extended: true,
+                zone: 0,
+            } if matches!(
+                (l.pid, l.io.paired_receiver()),
+                (0x00cc, None) | (0x00cd, Some((0x00a4, _)))
+            ) =>
+            {
+                match l.request(0x1f, 15, 0x84, 3, &[slot, 0]) {
+                    Ok(b) => {
+                        ensure!(
+                            b.len() == 3 && b[..2] == [slot, 0],
+                            "Invalid brightness response"
+                        );
+                        Ok(Value::Brightness(b[2]))
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<crate::link::DeviceStatus>()
+                            .and_then(|status| status.code_for(l.pid))
+                            == Some(3) =>
+                    {
+                        // The dock child rejects the same master GET. Read
+                        // the requested profile, never live slot zero as a
+                        // substitute for an unreadable stored value.
+                        let mut levels = [0; 3];
+                        for (i, zone) in [1, 4, 10].into_iter().enumerate() {
+                            let Value::Brightness(raw) =
+                                (Control::Zone { tx: 0x1f, zone }).read_at(l, slot)?
+                            else {
+                                bail!("Invalid Basilisk brightness response");
+                            };
+                            levels[i] = raw;
+                        }
+                        if levels.iter().all(|&v| v == levels[0]) {
+                            Ok(Value::Brightness(levels[0]))
+                        } else {
+                            Err(BasiliskMixedStoredBrightness(levels).into())
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             super::gamepad::STRIP_BRIGHTNESS => super::gamepad::strip_brightness(l, slot),
             Self::Brightness {
                 tx,
@@ -358,28 +417,7 @@ impl Control {
                 zone,
             }
             | Self::Zone { tx, zone } => {
-                let b = match l.request(tx, 15, 0x84, 3, &[slot, zone]) {
-                    Ok(b) => b,
-                    // The wired Basilisk V3 Pro 35K can reject the aggregate
-                    // GET with status 3. DeviceManifest_204_0 names all three
-                    // LEDs. Other editions (e.g. 214) have different maps.
-                    Err(e)
-                        if (l.pid, tx, zone) == (0x00cc, 0x1f, 0)
-                            && matches!(self, Self::Brightness { .. })
-                            && l.io.paired_receiver().is_none()
-                            && e.downcast_ref::<crate::link::DeviceStatus>()
-                                .and_then(|status| status.code_for(l.pid))
-                                == Some(3) =>
-                    {
-                        return matching_levels(
-                            l,
-                            slot,
-                            [1, 4, 10],
-                            "Wheel, logo and underglow brightness differ. Check the individual zones",
-                        );
-                    }
-                    Err(e) => return Err(e),
-                };
+                let b = l.request(tx, 15, 0x84, 3, &[slot, zone])?;
                 ensure!(
                     b.len() == 3 && b[..2] == [slot, zone],
                     "Invalid brightness response"
@@ -387,7 +425,18 @@ impl Control {
                 Ok(Value::Brightness(b[2]))
             }
             Self::Effect { tx, zone, mask } => {
-                super::presets::decode(&effect_report(l, tx, slot, zone)?, mask, slot, zone)
+                let bytes = effect_report(l, tx, slot, zone)?;
+                // A global Wave GET is valid without changing the advertised
+                // individual-zone write mask or stored-slot capabilities.
+                let decode_mask = if slot == 0
+                    && bytes.get(2) == Some(&4)
+                    && super::quick_lighting::global_wave_readback(l, tx, zone, mask)
+                {
+                    mask | (1 << 4)
+                } else {
+                    mask
+                };
+                super::presets::decode(&bytes, decode_mask, slot, zone)
             }
             Self::Scroll(s) => s.read(l, slot),
             Self::FreeSpin | Self::Acceleration | Self::SmartReel => {
@@ -881,6 +930,78 @@ mod tests {
             io: Box::new(Reply(bytes, [0; 90])),
         };
         effect_report(&mut link, 0x1f, 0, 5)
+    }
+
+    #[test]
+    fn basilisk_35k_master_read_is_scoped_to_usb_and_mouse_dock() {
+        struct BrightnessReply {
+            receiver: Option<(u16, bool)>,
+            levels: [u8; 3],
+            status: u8,
+            response: [u8; 90],
+        }
+        impl crate::link::Transport for BrightnessReply {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                self.receiver
+            }
+            fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+                assert_eq!(&packet[5..9], &[3, 15, 0x84, 1]);
+                assert_eq!(packet[1], 0x1f);
+                let mut reply = *packet;
+                reply[0] = 2;
+                match packet[9] {
+                    0 => reply[0] = self.status,
+                    zone => {
+                        let i = [1, 4, 10].iter().position(|&id| id == zone).unwrap();
+                        reply[10] = self.levels[i];
+                    }
+                }
+                reply[88] = reply[2..88].iter().fold(0, |a, b| a ^ b);
+                self.response = reply;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.response)
+            }
+        }
+        let control = Control::Brightness {
+            tx: 0x1f,
+            extended: true,
+            zone: 0,
+        };
+        let read = |pid, receiver, levels, status| {
+            let mut link = Link {
+                pid,
+                io: Box::new(BrightnessReply {
+                    receiver,
+                    levels,
+                    status,
+                    response: [0; 90],
+                }),
+            };
+            control.read_at(&mut link, 1)
+        };
+        for (pid, receiver) in [
+            (0x00cc, None),
+            (0x00cd, Some((0x00a4, false))),
+            (0x00cd, Some((0x00a4, true))),
+        ] {
+            assert_eq!(
+                read(pid, receiver, [84; 3], 3).unwrap(),
+                Value::Brightness(84)
+            );
+            let mixed = read(pid, receiver, [84, 85, 84], 3).unwrap_err();
+            assert_eq!(
+                mixed
+                    .downcast_ref::<BasiliskMixedStoredBrightness>()
+                    .unwrap()
+                    .0,
+                [84, 85, 84]
+            );
+            assert!(read(pid, receiver, [84; 3], 5).is_err());
+        }
+        assert!(read(0x00cd, None, [84; 3], 3).is_err());
+        assert!(read(0x00cd, Some((0x00a5, false)), [84; 3], 3).is_err());
     }
 
     #[test]

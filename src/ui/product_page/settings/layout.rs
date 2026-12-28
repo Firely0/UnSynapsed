@@ -265,6 +265,15 @@ impl App {
             ("Lighting", "Brightness") => {
                 Some(tr("Adjust the lighting brightness for supported zones."))
             }
+            ("Lighting", "Effects") if crate::catalog::speakers::v2::lighting(p.pid) => Some(tr(
+                "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.",
+            )),
+            ("Lighting", "Effects") if crate::studio::quick::handles(p.pid) => Some(tr(
+                "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
+            )),
+            ("Lighting", "Effects") if crate::catalog::scenes::candidate(p.pid) => Some(tr(
+                "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
+            )),
             ("Lighting", "Effects") => Some(tr(
                 "Choose a quick effect or edit individual lighting zones.",
             )),

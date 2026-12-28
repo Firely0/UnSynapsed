@@ -1604,7 +1604,7 @@ impl App {
                     self.notify_map(pid, id);
                 }
                 Reply::Memory(pid, result) => {
-                    if !self.finish_cycle(pid, &result)
+                    if !self.finish_cycle(pid, event.completed, &result)
                         && let Some(result) = self.macro_review_reply(pid, result)
                     {
                         self.catalog_memory_received(pid, result);

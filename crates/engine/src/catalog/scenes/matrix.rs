@@ -90,7 +90,12 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     } else if zones.values().any(|z| z.mask & (1 << 8) == 0) {
         Err(FrameIssue::NoCustomFrame)
     } else {
-        verify(l, tx, zones, geometry)
+        verify(l, tx, zones, geometry, ports)
+    };
+    let ports = if l.pid == strips::USB {
+        ports.map(strips::Ports::playback_inventory)
+    } else {
+        ports
     };
     Some(Map { id, frames, ports })
 }
@@ -100,6 +105,7 @@ fn verify(
     tx: u8,
     zones: &BTreeMap<u8, Region>,
     layout: &Layout,
+    inventory: Option<strips::Ports>,
 ) -> Result<(), FrameIssue> {
     if let Some(spec) = legacy_matrix::find(l.pid) {
         let (&id, zone) = zones.first_key_value().ok_or(FrameIssue::OtherRegions)?;
@@ -126,11 +132,51 @@ fn verify(
             return Err(FrameIssue::OtherRegions);
         }
     }
-    let raw = l
-        .request(tx, 15, 0x80, 80, &[])
-        .map_err(|_| FrameIssue::Unverified)?;
+    let raw = l.request(tx, 15, 0x80, 80, &[]).map_err(|e| {
+        if frame_debug(l.pid) {
+            eprintln!("[FRAME {:04X}] 0F/80 layout GET FAILED: {e:#}", l.pid);
+        }
+        FrameIssue::Unverified
+    })?;
     let raw = crate::catalog::region_records(&raw).map_err(|_| FrameIssue::Unverified)?;
-    if zones.is_empty() || raw.len() != zones.len() * 5 {
+    if super::super::aggregate_argb(l.pid, tx, raw) {
+        // One 6 x 80 report describes the full controller, not a single
+        // port. Require precisely the active ports and the same dimensions
+        // as the long-frame transport before taking ownership.
+        if l.io.paired_receiver().is_some() || (layout.rows, layout.cols) != (6, 80) {
+            return Err(FrameIssue::Unverified);
+        }
+        let shared = zones.values().any(|r| r.shared_argb);
+        let ports = if shared {
+            inventory.ok_or(FrameIssue::Unverified)?
+        } else {
+            strips::Ports::read(l).map_err(|_| FrameIssue::Unverified)?
+        };
+        ports.limits(l.pid).map_err(|_| FrameIssue::Unverified)?;
+        let active = (0..6)
+            .filter(|&i| ports.length(i) > 0)
+            .map(|i| 26 + i as u8)
+            .collect::<Vec<_>>();
+        if active.is_empty() || !zones.keys().copied().eq(active) {
+            return Err(FrameIssue::OtherRegions);
+        }
+        if shared {
+            let ids = zones.keys().copied().collect::<Vec<_>>();
+            let mask = shared_argb_effect_mask(l, tx, &ids).map_err(|_| FrameIssue::Unverified)?;
+            if !zones.values().all(|r| r.shared_argb && r.mask == mask) {
+                return Err(FrameIssue::Unverified);
+            }
+        } else {
+            for (&id, region) in zones {
+                if effect_control(l, tx, id).map_err(|_| FrameIssue::Unverified)? != region.color()
+                {
+                    return Err(FrameIssue::Unverified);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if zones.values().any(|r| r.shared_argb) || zones.is_empty() || raw.len() != zones.len() * 5 {
         return Err(FrameIssue::OtherRegions);
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -177,6 +223,36 @@ fn verify(
     Ok(())
 }
 
+// One confirmed selector-zero transition belongs to every active port.
+// Track it atomically before validating their independent brightness.
+pub(super) fn confirm_shared_argb_activation(
+    l: &mut Link,
+    zones: &mut BTreeMap<u8, Zone>,
+    ack: Result<Vec<u8>>,
+) -> Result<()> {
+    let r = zones.values().next().context("No ARGB ports")?.region;
+    ensure!(
+        zones
+            .values()
+            .all(|z| z.region.shared_argb && z.region.mask == r.mask),
+        "Shared ARGB ownership changed"
+    );
+    if read_shared_argb(l, r.tx, r.mask)? != CUSTOM {
+        ack?;
+        bail!("ARGB controller did not confirm custom mode");
+    }
+    for z in zones.values_mut() {
+        z.last.color = CUSTOM;
+    }
+    for z in zones.values() {
+        ensure!(
+            z.region.read(l)? == z.last,
+            "ARGB brightness changed during activation"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn zone(cell: &Cell, ids: &[u8]) -> u8 {
     if ids.contains(&cell.region) {
         cell.region
@@ -185,6 +261,92 @@ pub(super) fn zone(cell: &Cell, ids: &[u8]) -> u8 {
     } else {
         ids.first().copied().unwrap_or(0)
     }
+}
+
+// Read every region before adopting any level. An effect change still
+// rejects the complete observation, and no hardware brightness is written.
+pub(super) fn follow_unowned_levels(l: &mut Link, zones: &mut BTreeMap<u8, Zone>) -> Result<()> {
+    let mut observed = Vec::with_capacity(zones.len());
+    for (&id, z) in zones.iter() {
+        let current = z.region.read(l)?;
+        ensure!(
+            z.unowned_level_matches(current),
+            "Zone {id} changed in another controller"
+        );
+        observed.push((id, current));
+    }
+    for (id, current) in observed {
+        let z = zones.get_mut(&id).unwrap();
+        if frame_debug(l.pid) && z.last.level != current.level {
+            eprintln!(
+                "[FRAME {:04X}] zone {id:02X} hardware brightness {:?} -> {:?} (custom mode unchanged)",
+                l.pid, z.last.level, current.level
+            );
+        }
+        z.follow_level(current);
+    }
+    Ok(())
+}
+
+// Shared USB ARGB has one effect register, but independent brightness
+// registers. Verify all of them without reading the same mode per port.
+pub(super) fn verify_shared_argb_current(l: &mut Link, zones: &BTreeMap<u8, Zone>) -> Result<()> {
+    let first = zones.values().next().context("No ARGB ports")?;
+    let r = first.region;
+    ensure!(
+        l.pid == strips::USB
+            && r.shared_argb
+            && zones.values().all(|z| {
+                z.region.shared_argb
+                    && z.region.tx == r.tx
+                    && z.region.mask == r.mask
+                    && z.last.color == CUSTOM
+            }),
+        "Shared ARGB ownership changed"
+    );
+    for z in zones.values() {
+        let actual = z.region.level().read_at(l, 0)?;
+        if frame_debug(l.pid) && actual != z.last.level {
+            eprintln!(
+                "[FRAME {:04X}] ARGB zone {:02X} brightness actual={actual:?} expected={:?}",
+                l.pid, z.region.id, z.last.level
+            );
+        }
+        ensure!(
+            actual == z.last.level,
+            "Zone {} changed in another controller",
+            z.region.id
+        );
+    }
+    // Check ownership immediately before returning to the frame sender.
+    let actual = read_shared_argb(l, r.tx, r.mask)?;
+    if frame_debug(l.pid) && actual != CUSTOM {
+        eprintln!(
+            "[FRAME {:04X}] ARGB shared effect actual={actual:?} expected={CUSTOM:?}",
+            l.pid
+        );
+    }
+    ensure!(actual == CUSTOM, "Shared ARGB effect changed");
+    Ok(())
+}
+
+// Pure renderer shared by the independently clocked port sender. The
+// checked layout defines every LED address; do not infer new ports.
+#[cfg(windows)]
+pub(super) fn render_argb(t: &Timeline, layout: &Layout, ids: &[u8], ms: u32) -> Result<Vec<u8>> {
+    let mut image = vec![0; layout.rows as usize * layout.cols as usize * 3];
+    for cell in &layout.cells {
+        let rgb = t.pixel(ms, zone(cell, ids), layout, cell, 0.)?;
+        for &address in &cell.leds {
+            let at =
+                ((address / 128) as usize * layout.cols as usize + (address % 128) as usize) * 3;
+            image
+                .get_mut(at..at + 3)
+                .context("Invalid ARGB LED address")?
+                .copy_from_slice(&rgb);
+        }
+    }
+    Ok(image)
 }
 
 pub(super) struct Stream {
@@ -196,6 +358,8 @@ pub(super) struct Stream {
     pub(super) reactive: Option<reactive::Input>,
     last: Vec<u8>,
     refresh: Option<Instant>,
+    #[cfg(windows)]
+    fast: Option<port::Animation>,
 }
 pub(super) struct Levels {
     pub(super) override_level: Option<u8>,
@@ -213,6 +377,15 @@ impl Levels {
     }
 }
 impl Stream {
+    // Linked software quick effects use a single verified matrix. Keep
+    // its output and input handles when only animation parameters change.
+    pub(super) fn matches_frame_panel(&self, panel: &Panel) -> bool {
+        self.ports.is_none()
+            && panel.lighting_map() == Some((self.id, true))
+            && panel.zones.keys().copied().eq(self.ids.iter().copied())
+            && panel.zones.values().all(|r| r.tx == self.tx)
+    }
+
     pub(super) fn create(panel: &Panel, program: &Program) -> Result<Option<Self>> {
         let Program::Layers(t) = program else {
             return Ok(None);
@@ -257,6 +430,8 @@ impl Stream {
             ids: panel.zones.keys().copied().collect(),
             last: Vec::new(),
             refresh: None,
+            #[cfg(windows)]
+            fast: None,
         })
     }
     pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
@@ -316,6 +491,9 @@ impl Stream {
             6
         };
         let ack = l.request(self.tx, 15, 2, length, &[0, 0, 8]);
+        if zones.values().any(|z| z.region.shared_argb) {
+            return confirm_shared_argb_activation(l, zones, ack);
+        }
         let mut all = true;
         for z in zones.values_mut() {
             if z.region.read(l).is_ok_and(|actual| {
@@ -340,6 +518,119 @@ impl Stream {
         }
         Ok(())
     }
+    /// Stop and join before a local control write, game takeover or rollback.
+    /// A failed sender does not prevent guarded restoration of the old mode.
+    pub(super) fn stop_fast(&mut self) {
+        #[cfg(windows)]
+        if let Some(fast) = self.fast.take() {
+            drop(fast);
+            // The background sender owns the last image, not this cache.
+            self.last.clear();
+            self.refresh = None;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn fast_active(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn fast_frame(
+        &mut self,
+        l: &mut Link,
+        key: &Profile,
+        zones: &mut BTreeMap<u8, Zone>,
+        timing: (&Timeline, Instant, u8),
+        level: Levels,
+        full: bool,
+    ) -> Result<()> {
+        let (t, start, fps) = timing;
+        ensure!(
+            l.pid == strips::USB && self.reactive.is_none(),
+            "Invalid ARGB frame stream"
+        );
+        let changed = zones
+            .values()
+            .try_fold(false, |changed, z| -> Result<bool> {
+                Ok(changed || level.for_port(z.saved.level)? != z.last.level)
+            })?;
+        if let Some(fast) = &mut self.fast {
+            fast.check().context("Independent ARGB sender stopped")?;
+        }
+        if changed {
+            self.stop_fast();
+        }
+        if self.fast.is_none() {
+            // This is the existing verified, synchronous activation path.
+            // Do not start a second sender until custom mode is confirmed.
+            let elapsed = (start.elapsed().as_millis() % u128::from(t.length.max(1))) as u32;
+            let image = self.render(t, elapsed, 0.)?;
+            self.update(l, key, zones, image, Some(level), full)?;
+            let (ports, output) = self
+                .ports
+                .as_ref()
+                .context("Missing ARGB frame interface")?;
+            self.fast = port::Animation::launch(
+                output,
+                *ports,
+                t.clone(),
+                self.layout.clone(),
+                self.ids.clone(),
+                start,
+                fps,
+            )?;
+            return Ok(());
+        }
+        if full
+            || self
+                .refresh
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            let check_started = Instant::now();
+            // The independent interface-1 sender keeps its bounded lease
+            // while interface-0 reads complete. Renew only after checking
+            // every previously required ownership/layout/brightness field.
+            let result = (|| {
+                let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
+                ensure!(
+                    probe(l, &regions)
+                        == Some(Map {
+                            id: self.id,
+                            frames: Ok(()),
+                            ports: self.ports.as_ref().map(|(p, _)| *p),
+                        }),
+                    "Lighting layout changed"
+                );
+                verify_shared_argb_current(l, zones)?;
+                self.fast
+                    .as_mut()
+                    .context("ARGB frame worker unavailable")?
+                    .renew()
+                    .context("Independent ARGB sender lease renewal failed")?;
+                self.refresh = Some(Instant::now());
+                Ok(())
+            })();
+            if check_started.elapsed() >= Duration::from_millis(100) && frame_stats(l.pid) {
+                eprintln!(
+                    "[ARGB 0F1F checks] {:.1} ms",
+                    check_started.elapsed().as_secs_f64() * 1000.
+                );
+            }
+            if let Err(e) = &result {
+                if frame_debug(l.pid) {
+                    eprintln!(
+                        "[FRAME {:04X}] ARGB independent verification FAILED: {e:#}",
+                        l.pid
+                    );
+                }
+                self.stop_fast();
+            }
+            return result;
+        }
+        Ok(())
+    }
+
     pub(super) fn update(
         &mut self,
         l: &mut Link,
@@ -349,6 +640,7 @@ impl Stream {
         level: Option<Levels>,
         full: bool,
     ) -> Result<()> {
+        self.stop_fast();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
         let refresh = full
             || (staged.is_some() && self.last != image)
@@ -357,33 +649,61 @@ impl Stream {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if refresh {
             let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
-            ensure!(
-                probe(l, &regions)
-                    == Some(Map {
-                        id: self.id,
-                        frames: Ok(()),
-                        ports: self.ports.as_ref().map(|(p, _)| *p)
-                    }),
-                "Lighting layout changed"
-            );
+            let observed = probe(l, &regions);
+            let expected = Some(Map {
+                id: self.id,
+                frames: Ok(()),
+                ports: self.ports.as_ref().map(|(p, _)| *p),
+            });
+            if frame_debug(l.pid) && observed != expected {
+                eprintln!(
+                    "[FRAME {:04X}] layout check FAILED observed={observed:?} expected={expected:?}",
+                    l.pid
+                );
+            }
+            ensure!(observed == expected, "Lighting layout changed");
         }
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
+        }
+        let shared_refresh =
+            refresh && l.pid == strips::USB && zones.values().any(|z| z.region.shared_argb);
+        if shared_refresh {
+            verify_shared_argb_current(l, zones)?;
+        }
+        let follow_levels = !shared_refresh
+            && !crate::studio::quick::handles(l.pid)
+            && level
+                .as_ref()
+                .is_some_and(|level| level.override_level.is_none() && level.scale == 100)
+            && !zones.is_empty()
+            && zones.values().all(Zone::unowned_level);
+        if refresh && follow_levels {
+            follow_unowned_levels(l, zones)?;
         }
         for z in zones.values_mut() {
             let level = match &level {
                 Some(level) => level.for_port(z.saved.level)?,
                 None => z.last.level,
             };
-            if refresh || z.last.level != level {
-                z.put(
+            if (refresh && !shared_refresh && !follow_levels) || z.last.level != level {
+                let result = z.put(
                     l,
                     key,
                     Frame {
                         level,
                         color: CUSTOM,
                     },
-                )?;
+                );
+                if frame_debug(l.pid)
+                    && let Err(e) = &result
+                {
+                    eprintln!(
+                        "[FRAME {:04X}] zone {:02X} periodic level/effect check FAILED: {e:#}",
+                        l.pid, z.region.id
+                    );
+                }
+                result?;
             }
         }
         if staged.is_some() {
@@ -411,7 +731,13 @@ impl Stream {
                 key.check(l, false)?;
                 guard = Instant::now();
             }
-            l.lighting_row(self.tx, i as u8, row)?;
+            let result = l.lighting_row(self.tx, i as u8, row);
+            if frame_debug(l.pid)
+                && let Err(e) = &result
+            {
+                eprintln!("[FRAME {:04X}] 0F/03 row={i} FAILED: {e:#}", l.pid);
+            }
+            result?;
         }
         self.last = image;
         if refresh {
@@ -691,6 +1017,103 @@ mod tests {
         assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
         Ok(())
     }
+    // Reproduce the live brightness readback reported on the Basilisk:
+    // 19 -> 38 while the device remains in effect 8. The simulator exercises
+    // the shared matrix implementation without touching physical hardware.
+    #[test]
+    fn unscaled_quick_frame_follows_hardware_brightness_and_restores_only_effect() -> Result<()> {
+        let state = Rc::new(RefCell::new(State {
+            levels: [(5, 19)].into(),
+            ..Default::default()
+        }));
+        let mut player = start(&state)?;
+        let Program::Layers(t) = &mut player.program else {
+            unreachable!()
+        };
+        t.layers[0].quick = Some(crate::studio::quick::Live::default());
+        player.frame()?;
+        assert!(player.follows_frame_levels());
+        state.borrow_mut().levels.insert(5, 38);
+        player.verified = Instant::now() - Duration::from_secs(2);
+        player.frame()?;
+        assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
+        assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
+        // A refresh before the next periodic frame must also accept the
+        // new readback, but only for this already-owned custom mode.
+        state.borrow_mut().levels.insert(5, 19);
+        let (panel, key, frames) = Panel::capture_playing(
+            &mut player.link,
+            &radio::Routes::new(),
+            Some(&player.zones),
+            true,
+            false,
+        )?;
+        player.check_previous(&panel, &key, &frames)?;
+        assert!(Panel::capture(&mut player.link, &radio::Routes::new()).is_err());
+        // Stop before another periodic tick: preserve current 38 and
+        // restore only the native static effect.
+        state.borrow_mut().levels.insert(5, 38);
+        player.restore()?;
+        let s = state.borrow();
+        assert_eq!(s.levels[&5], 38);
+        assert_eq!(s.effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        assert!(s.writes.iter().all(|w| w[1] != 4));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_reset_recovers_custom_without_writing_brightness_or_flash() -> Result<()> {
+        for supported in [false, true] {
+            let state = Rc::new(RefCell::new(State {
+                custom_only: !supported,
+                levels: [(5, 38)].into(),
+                effects: [(5, vec![0, 5, 8, 0, 0, 0])].into(),
+                ..Default::default()
+            }));
+            let mut link = simulated_link(&state);
+            let routes = radio::Routes::new();
+            assert!(Panel::capture(&mut link, &routes).is_err());
+            let result = super::super::reset_static_on(&mut link, &routes);
+            assert_eq!(result.is_ok(), supported);
+            let s = state.borrow();
+            assert_eq!(s.levels[&5], 38);
+            assert_eq!(s.writes.len(), supported as usize);
+            assert_eq!(s.effects[&5][2], if supported { 1 } else { 8 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quick_frame_still_rejects_foreign_effect_and_scaled_brightness_changes() -> Result<()> {
+        for scaled in [false, true] {
+            let state = Rc::new(RefCell::new(State {
+                levels: [(5, 38)].into(),
+                ..Default::default()
+            }));
+            let mut player = start(&state)?;
+            let Program::Layers(t) = &mut player.program else {
+                unreachable!()
+            };
+            t.layers[0].quick = Some(crate::studio::quick::Live::default());
+            if scaled {
+                player.scale = 50;
+            }
+            player.frame()?;
+            let count = state.borrow().writes.len();
+            if scaled {
+                assert_eq!(state.borrow().levels[&5], 19);
+                state.borrow_mut().levels.insert(5, 38);
+            } else {
+                state.borrow_mut().external = true;
+            }
+            player.verified = Instant::now() - Duration::from_secs(2);
+            assert!(player.frame().is_err());
+            assert!(player.restore().is_err());
+            assert_eq!(state.borrow().writes.len(), count);
+        }
+        Ok(())
+    }
+
     #[test]
     fn custom_frame_routes_pixels_and_restores_color_and_raw_brightness() -> Result<()> {
         let state = Rc::new(RefCell::new(State::default()));

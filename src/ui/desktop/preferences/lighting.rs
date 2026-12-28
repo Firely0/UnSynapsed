@@ -255,7 +255,7 @@ impl App {
     }
 
     fn lighting_row_actions(&mut self, ui: &mut Ui, row: Row, playing: bool) {
-        let ready = self.pending.is_none() && !self.writes.in_progress();
+        let ready = self.scene_ready();
         if let Some(unit) = self.lighting_row_policy_unit(row) {
             let mut enabled = !self.hardware.lighting_excluded.contains(&unit.folder());
             if ui
@@ -277,6 +277,19 @@ impl App {
             .clicked()
         {
             self.open_lighting_row(row);
+        }
+        if let Some(unit) = self.lighting_row_policy_unit(row) {
+            let pid = self
+                .lighting_row_connection(row)
+                .map_or(row.pid, |(pid, _)| pid);
+            if crate::catalog::scenes::reset_candidate(pid)
+                && ui
+                    .add_enabled(ready, Button::new(tr("Reset Lighting")))
+                    .clicked()
+            {
+                self.devices.device_lighting_request =
+                    Some(DeviceLightingRequest::Reset(pid, unit));
+            }
         }
         if playing
             && ui
@@ -361,6 +374,15 @@ impl App {
                                     + 35.
                                     + if self.lighting_row_policy_unit(row).is_some() {
                                         text_width(ui, tr("Manage device lighting"), 14.) + 35.
+                                    } else {
+                                        0.
+                                    }
+                                    + if self.lighting_row_policy_unit(row).is_some()
+                                        && crate::catalog::scenes::reset_candidate(
+                                            connection.map_or(row.pid, |(pid, _)| pid),
+                                        )
+                                    {
+                                        text_width(ui, tr("Reset Lighting"), 14.) + 35.
                                     } else {
                                         0.
                                     }

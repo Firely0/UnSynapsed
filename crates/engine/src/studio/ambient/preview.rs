@@ -234,6 +234,7 @@ mod tests {
         layer.quick = Some(Live {
             screen: Some(Area([25, 5, 75, 90])),
             random: false,
+            argb_fps: None,
             rate: Rate::FIVE,
         });
         layer.projection = Some(Projection::new(View::WHOLE, map, true, Rate::FIVE));

@@ -278,6 +278,7 @@ pub fn configured_plan(
             rate: options.rate,
             screen: Some(area),
             random: false,
+            argb_fps: None,
         });
         if let (Some(panel), Some(&(id, ref layout))) = (panel, surface.pixels.as_ref()) {
             layer.pixels = Some(Selection {

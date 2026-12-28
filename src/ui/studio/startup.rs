@@ -26,6 +26,40 @@ pub(in crate::ui) struct Scope {
 }
 
 impl Startup {
+    // Empty names are forbidden for saved timelines. Reserve this versioned
+    // marker for an explicit opt-in to the approved ARGB profile's live presets.
+    // Old builds will discard it as an orphan, not play a different timeline.
+    const ARGB_QUICK: [u8; 32] = *b"UnSynapsed ARGB quick startup v1";
+    const FRAME_QUICK: [u8; 32] = *b"UnSynapsed frame quick start v1!";
+
+    pub(in crate::ui) fn is_frame_quick(&self, target: Output) -> bool {
+        matches!(target, Output::Product(model) if model != crate::catalog::strips::USB)
+            && self.name.is_empty()
+            && self.content == Self::FRAME_QUICK
+    }
+
+    fn frame_quick(scope: Scope) -> Self {
+        Self {
+            name: String::new(),
+            scope,
+            content: Self::FRAME_QUICK,
+        }
+    }
+
+    pub(in crate::ui) fn is_argb_quick(&self, target: Output) -> bool {
+        target == Output::Product(crate::catalog::strips::USB)
+            && self.name.is_empty()
+            && self.content == Self::ARGB_QUICK
+    }
+
+    fn argb_quick(scope: Scope) -> Self {
+        Self {
+            name: String::new(),
+            scope,
+            content: Self::ARGB_QUICK,
+        }
+    }
+
     // Earlier versions preserve foreign preferences, including grants, but
     // may delete a timeline and create another one with the same name.
     // Bind to this output's saved playback data, never to editor state.
@@ -113,6 +147,51 @@ impl App {
                     renamed
                 }),
             );
+        }
+    }
+
+    // Explicitly granting lighting management again permits one fresh attempt
+    // for an already approved Quick Effect, not arbitrary Studio timelines.
+    pub(in crate::ui) fn paused_quick_outputs(&self) -> Vec<Output> {
+        self.startup_lighting()
+            .iter()
+            .filter_map(|(&target, approval)| {
+                ((approval.is_frame_quick(target) || approval.is_argb_quick(target))
+                    && self.output_paused(target))
+                .then_some(target)
+            })
+            .collect()
+    }
+
+    pub(in crate::ui) fn rearm_quick_outputs(&mut self, paused: Vec<Output>) {
+        for target in paused {
+            if self.output_paused(target) {
+                continue;
+            }
+            let Output::Product(model) = target else {
+                continue;
+            };
+            let Some(pid) = self.hardware.profile_connection(model) else {
+                continue;
+            };
+            let Some(unit) = self.hardware.arrival(pid) else {
+                continue;
+            };
+            if !self.hardware.connected.contains(&pid)
+                || self.devices.current.is_some_and(|(peer, _)| peer != unit)
+                || self.hardware.units.iter().any(|peer| peer.pid == unit.pid)
+                || !self
+                    .startup_lighting()
+                    .get(&target)
+                    .is_some_and(|approval| {
+                        (approval.is_frame_quick(target) || approval.is_argb_quick(target))
+                            && approval.scope.endpoint == unit.endpoint(pid).folder()
+                    })
+            {
+                continue;
+            }
+            self.studio.refresh_panel(pid);
+            self.studio.startup.insert(target, Some((pid, unit)));
         }
     }
 
@@ -256,12 +335,145 @@ impl App {
             || self.worker.chroma.get().is_some_and(|feed| target.game_pending(&feed.snapshot()))
     }
 
+    fn argb_startup_program(&self, target: Output) -> Option<Program> {
+        let pid = crate::catalog::strips::USB;
+        if target != Output::Product(pid) {
+            return None;
+        }
+        let panel = self.prepared_panel(pid)?;
+        if panel.pid != pid || panel.frame_check().is_err() {
+            return None;
+        }
+        let map = panel.port_map()?;
+        let (name, _) = self.panel_playback_profile(&panel)?;
+        let prefs = self.library.products.get(&pid)?.preferences.get(name)?;
+        if prefs.get(&crate::catalog::presets::port_key(
+            None,
+            crate::catalog::presets::LINK_PORTS,
+        )) != Some(&crate::product::Preference::Toggle(false))
+            && crate::catalog::presets::from_preferences(|k| {
+                prefs.get(&crate::catalog::presets::port_key(None, k))
+            })
+            .ok()
+            .flatten()
+            .is_some_and(|v| panel.argb_native_plan(v).is_some())
+        {
+            return None;
+        }
+        let ids: Vec<_> = map
+            .visible()
+            .map(|c| c.region)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let program = crate::studio::quick::make(pid, &ids, Some(&map), |k| prefs.get(k)).ok()?;
+        (program.argb_startup_safe(target) && panel.supports(&program)).then_some(program)
+    }
+
+    fn quick_startup_scope(&self, target: Output) -> Option<Scope> {
+        let mut scope = self.startup_target(target)?;
+        // For devices with no onboard profile slots, a local editor's
+        // session-only activation flag must not change its saved profile identity.
+        if scope.slot.is_none() {
+            scope.local = false;
+        }
+        Some(scope)
+    }
+
+    pub(in crate::ui) fn argb_startup_controls(&mut self, ui: &mut Ui, target: Output) {
+        let mut on = self
+            .startup_lighting()
+            .get(&target)
+            .is_some_and(|approval| approval.is_argb_quick(target));
+        let scope = self
+            .argb_startup_program(target)
+            .and_then(|_| self.quick_startup_scope(target));
+        let label = tr("Auto play on startup");
+        let changed = ui
+            .push_id(("argb-quick-startup", self.scene_scope(target)), |ui| {
+                ui.add_enabled(on || scope.is_some(), Checkbox::new(&mut on, label))
+                    .on_hover_text(tr("Startup playback uses this device, connection and profile."))
+                    .on_disabled_hover_text(tr(
+                        "The current device layout can’t play this effect. Refresh and check the connected ports.",
+                    ))
+                    .changed()
+            })
+            .inner;
+        if changed {
+            if !on {
+                self.save_startup_lighting(target, None);
+            } else if let Some(scope) = scope {
+                self.save_startup_lighting(target, Some(Startup::argb_quick(scope)));
+            }
+        }
+    }
+
+    fn frame_quick_startup_program(&self, target: Output) -> Option<Program> {
+        let Output::Product(model) = target else {
+            return None;
+        };
+        let panel = self.prepared_panel(model)?;
+        let (name, _) = self.panel_playback_profile(&panel)?;
+        let prefs = self.library.products.get(&model)?.preferences.get(name)?;
+        if !crate::catalog::presets::together(model, false, |k| prefs.get(k)) {
+            return None;
+        }
+        let program =
+            panel.quick_frame(|k| prefs.get(&crate::catalog::presets::port_key(None, k)))?;
+        program.frame_quick_startup_safe(target).then_some(program)
+    }
+
+    // Successful explicit play opts the saved linked Quick Effect into
+    // startup for the exact reviewed profile. Never approve audio/screen
+    // capture or replace an existing explicit Studio scene grant.
+    pub(super) fn remember_frame_quick_startup(&mut self, target: Output, program: &Program) {
+        if !program.frame_quick_startup_safe(target)
+            || self.frame_quick_startup_program(target).as_ref() != Some(program)
+            || self
+                .startup_lighting()
+                .get(&target)
+                .is_some_and(|a| !a.is_frame_quick(target))
+        {
+            return;
+        }
+        if let Some(scope) = self.quick_startup_scope(target) {
+            let approval = Startup::frame_quick(scope);
+            if self.startup_lighting().get(&target) != Some(&approval) {
+                self.save_startup_lighting(target, Some(approval));
+            }
+        }
+    }
+
+    pub(in crate::ui) fn forget_frame_quick_startup(&mut self, target: Output) {
+        if self
+            .startup_lighting()
+            .get(&target)
+            .is_some_and(|a| a.is_frame_quick(target))
+        {
+            self.save_startup_lighting(target, None);
+        }
+    }
+
+    pub(in crate::ui) fn forget_argb_quick_startup(&mut self, target: Output) {
+        if self
+            .startup_lighting()
+            .get(&target)
+            .is_some_and(|a| a.is_argb_quick(target))
+        {
+            self.save_startup_lighting(target, None);
+        }
+    }
+
     pub(in crate::ui) fn poll_startup_lighting(&mut self, ctx: &Context) {
         if !self.startup_ready(ctx) {
             return;
         }
         let next = self.studio.startup.iter().find_map(|(&target, &expected)| {
-            if self.output_paused(target) {
+            if self.output_paused(target)
+                || self
+                    .scene_route(target)
+                    .is_some_and(|route| self.devices.reset_lighting.contains(&route))
+            {
                 return Some((target, false));
             }
             if let Some((pid, unit)) = expected
@@ -292,19 +504,38 @@ impl App {
             return;
         }
         let approval = self.startup_lighting()[&target].clone();
-        let Some(timeline) = self.timelines().get(&approval.name) else {
-            return;
+        let (title, program) = if approval.is_argb_quick(target) {
+            if self.quick_startup_scope(target).as_ref() != Some(&approval.scope) {
+                return;
+            }
+            let Some(program) = self.argb_startup_program(target) else {
+                return;
+            };
+            ("Quick Effects".into(), program)
+        } else if approval.is_frame_quick(target) {
+            if self.quick_startup_scope(target).as_ref() != Some(&approval.scope) {
+                return;
+            }
+            let Some(program) = self.frame_quick_startup_program(target) else {
+                return;
+            };
+            ("Quick Effects".into(), program)
+        } else {
+            let Some(timeline) = self.timelines().get(&approval.name) else {
+                return;
+            };
+            let program = saved_playback(timeline);
+            if self
+                .startup_approval(target, &approval.name, &program)
+                .as_ref()
+                != Some(&approval)
+            {
+                return;
+            }
+            (approval.name.clone(), program)
         };
-        let program = saved_playback(timeline);
-        if self
-            .startup_approval(target, &approval.name, &program)
-            .as_ref()
-            != Some(&approval)
-        {
-            return;
-        }
         self.play_scene(Run {
-            title: approval.name.clone(),
+            title,
             startup: Some(Box::new(approval)),
             targets: [(target, program)].into(),
             routes: BTreeMap::new(),

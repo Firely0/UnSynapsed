@@ -319,4 +319,64 @@ mod tests {
         assert_eq!(changes, [Value::Effect(1, [2, 16, 254])]);
         assert_eq!(value, changes[0]);
     }
+
+    #[test]
+    fn static_hex_only_changes_color_on_explicit_commit() {
+        let ctx = Context::default();
+        let mut value = Value::Effect(1, [0; 3]);
+        let mut changes = vec![];
+        let mut frame = |focus: bool, event: Option<Event>| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events: event.into_iter().collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 280.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(ui.id().with("solid-hex").with("input")));
+                    }
+                    let old = value;
+                    super::super::zone(ui, 0xa7, 0x10f, &mut value);
+                    if crate::ui::hardware::finished_edit(
+                        ui,
+                        ui.id().with("zone"),
+                        Some(old),
+                        Some(value),
+                    ) {
+                        changes.push(value);
+                    }
+                },
+            );
+            (value, changes.len())
+        };
+        let key = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        frame(false, None);
+        for (rgb, end) in [("#ff0000", Key::Escape), ("0210Fe", Key::Enter)] {
+            frame(true, None);
+            // The field displays the current #RRGGBB. Replace it as a user would.
+            frame(false, Some(key(Key::A, true, Modifiers::COMMAND)));
+            frame(false, Some(key(Key::A, false, Modifiers::COMMAND)));
+            let unchanged = (Value::Effect(1, [0; 3]), 0);
+            assert_eq!(frame(false, Some(Event::Paste(rgb.into()))), unchanged);
+            assert_eq!(frame(false, None), unchanged);
+            let result = frame(false, Some(key(end, true, Modifiers::NONE)));
+            if end == Key::Enter {
+                assert_eq!(result, (Value::Effect(1, [2, 16, 254]), 1));
+            } else {
+                assert_eq!(result, unchanged);
+            }
+            frame(false, Some(key(end, false, Modifiers::NONE)));
+        }
+        frame(false, None);
+        assert_eq!(changes, [Value::Effect(1, [2, 16, 254])]);
+        assert_eq!(value, changes[0]);
+    }
 }

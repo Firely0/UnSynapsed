@@ -52,8 +52,17 @@ impl Player {
                     .all(|z| !z.lit() || z.region.mask & 2 != 0),
             "This device cannot display game colors on the active zones"
         );
+        ensure!(
+            !self.zones.values().any(|z| z.region.shared_argb)
+                || self.stream.is_some()
+                || stream.is_some(),
+            "Shared ARGB effects need a verified full-controller stream"
+        );
         // The game can release ownership before its first lighting tick.
         self.ambient.interrupt();
+        if let Some(stream) = &mut self.stream {
+            stream.stop_fast();
+        }
         self.game = Some(Layer {
             paint: paint.clone(),
             stream,

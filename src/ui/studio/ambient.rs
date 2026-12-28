@@ -1026,6 +1026,7 @@ mod tests {
             rate: Default::default(),
             screen: Some(Area([0, 0, 100, 100])),
             random: false,
+            argb_fps: None,
         });
         Program::Layers(Timeline {
             layers: vec![layer],

@@ -326,11 +326,42 @@ mod tests {
         input
     }
 
-    // Exercise the same handoff as Window::tick instead of assuming that
-    // one editor alone is allowed to close the whole process.
-    fn finish(app: App, ctx: &Context) {
-        assert!(app.closing);
-        assert!(Window::create(|| app).tick(ctx));
+    // Even a clean exit may take several frames to get acknowledgements.
+    fn finish_tray_exit(app: App, ctx: &Context, input: RawInput) {
+        assert!(app.tray.is_some());
+        finish_close(app, ctx, input);
+    }
+
+    fn finish_close(app: App, ctx: &Context, mut input: RawInput) {
+        let mut window = Window::create(|| app);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut done = false;
+            let output = ctx.run_logic(&input, |ctx| done = window.tick(ctx));
+            let commands = output
+                .viewport_commands
+                .get(&ViewportId::ROOT)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if done {
+                assert_eq!(commands, [ViewportCommand::Close]);
+                return;
+            }
+            if input.viewports[&ViewportId::ROOT]
+                .events
+                .contains(&ViewportEvent::Close)
+            {
+                assert_eq!(commands, [ViewportCommand::CancelClose]);
+            } else {
+                assert!(commands.is_empty(), "{commands:?}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Exit did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            input = RawInput::default();
+        }
     }
 
     #[test]
@@ -345,14 +376,10 @@ mod tests {
         );
         assert!(!app.closing);
         app.seq.steps.clear();
-        let output = ctx.run_logic(&RawInput::default(), |ctx| {
-            app.close_window(ctx);
-            finish(app, ctx);
-        });
-        assert_eq!(
-            output.viewport_commands[&ViewportId::ROOT].as_slice(),
-            &[ViewportCommand::Close]
-        );
+        let output = ctx.run_logic(&RawInput::default(), |ctx| app.close_window(ctx));
+        assert!(output.viewport_commands.is_empty());
+        assert!(app.closing);
+        finish_close(app, &ctx, RawInput::default());
     }
 
     #[test]
@@ -400,19 +427,21 @@ mod tests {
             let early = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
             assert!(early.viewport_commands.is_empty());
             assert!(!app.closing && !app.exit_after_io);
+            if !dirty {
+                finish_tray_exit(app, &ctx, close_event());
+                continue;
+            }
             let out = ctx.run_logic(&close_event(), |ctx| {
                 app.poll_tray(ctx);
-                assert_eq!(app.closing, !dirty);
+                assert!(!app.closing);
                 assert!(app.tray.is_some());
-                if !dirty {
-                    finish(app, ctx);
-                }
             });
             let cmds = &out.viewport_commands[&ViewportId::ROOT];
             assert!(!cmds.contains(&ViewportCommand::Visible(false)));
-            assert_eq!(cmds.contains(&ViewportCommand::Visible(true)), dirty);
-            assert_eq!(cmds.contains(&ViewportCommand::CancelClose), dirty);
-            assert_eq!(cmds.contains(&ViewportCommand::Close), !dirty);
+            assert!(cmds.contains(&ViewportCommand::Visible(true)));
+            assert!(cmds.contains(&ViewportCommand::CancelClose));
+            assert!(!cmds.contains(&ViewportCommand::Close));
+            assert_eq!(app.seq.steps, [Step::Delay(100)]);
         }
     }
 
@@ -432,16 +461,8 @@ mod tests {
             [ViewportCommand::CancelClose]
         );
         assert!(app.exit_after_io && !app.closing);
-        app.pending = None;
-        let output = ctx.run_logic(&RawInput::default(), |ctx| {
-            app.tick(ctx);
-            assert!(app.tray.is_some());
-            finish(app, ctx);
-        });
-        assert_eq!(
-            output.viewport_commands[&ViewportId::ROOT],
-            [ViewportCommand::Close]
-        );
+        assert!(app.pending.is_some() && app.tray.is_some());
+        finish_tray_exit(app, &ctx, RawInput::default());
     }
 
     #[test]
@@ -535,12 +556,9 @@ mod tests {
             app.poll_tray(ctx);
             assert!(app.closing);
             app.guard_window_close(ctx);
-            finish(app, ctx);
         });
-        assert_eq!(
-            output.viewport_commands[&ViewportId::ROOT].as_slice(),
-            &[ViewportCommand::Close]
-        );
+        assert!(output.viewport_commands.is_empty());
+        finish_tray_exit(app, &ctx, RawInput::default());
     }
 
     #[cfg(target_os = "linux")]
@@ -621,10 +639,7 @@ mod tests {
         app.seq.steps.clear();
         let out = ctx.run_logic(&close_event(), |ctx| app.guard_window_close(ctx));
         assert!(out.viewport_commands.is_empty());
-        let out = ctx.run_logic(&RawInput::default(), |ctx| finish(app, ctx));
-        assert_eq!(
-            out.viewport_commands[&ViewportId::ROOT],
-            [ViewportCommand::Close]
-        );
+        assert!(app.closing);
+        finish_close(app, &ctx, RawInput::default());
     }
 }

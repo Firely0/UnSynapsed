@@ -169,6 +169,7 @@ impl Run {
 enum Pending {
     Start(u64, Run),
     Stop(u64, Option<Output>, Option<Box<Run>>),
+    Restart(u64, Output, Id, Box<Run>),
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -186,7 +187,7 @@ pub(super) struct State {
     // must still see the exact device arrival paused by that game.
     pub(super) startup: BTreeMap<Output, Option<(u16, Unit)>>,
     // A device page asked for this connection's lighting capabilities.
-    wanted: Option<(u16, Unit)>,
+    pub(super) wanted: Option<(u16, Unit)>,
     picker: Option<devices::Picker>,
     revision: u64,
 }
@@ -220,7 +221,12 @@ impl State {
     /// A handoff gives up the old receipt without sending Stop or restoring
     /// colors. A synchronized scene may still own its other outputs.
     pub(super) fn relinquish(&mut self, excluded: &BTreeSet<String>) {
-        let allowed = |&(_, u): &(u16, Unit)| !excluded.contains(&u.folder());
+        self.relinquish_routes(|&(_, u)| !excluded.contains(&u.folder()));
+    }
+    pub(super) fn relinquish_endpoint(&mut self, pid: u16, unit: Unit) {
+        self.relinquish_routes(|&route| route != (pid, unit));
+    }
+    fn relinquish_routes(&mut self, allowed: impl Fn(&(u16, Unit)) -> bool) {
         let prune = |run: &mut Run| {
             run.routes.retain(|_, route| allowed(route));
             run.targets.retain(|out, _| run.routes.contains_key(out));
@@ -235,11 +241,13 @@ impl State {
             Some(Pending::Stop(_, _, resume)) => {
                 resume.take_if(|run| !prune(run));
             }
+            Some(Pending::Restart(_, _, _, run)) => {
+                prune(run);
+            }
             None => {}
         }
         // A delayed panel probe or a stale picker cannot authorize playback.
-        self.panels
-            .retain(|_, (u, _)| !excluded.contains(&u.folder()));
+        self.panels.retain(|&pid, (u, _)| allowed(&(pid, *u)));
         self.wanted.take_if(|r| !allowed(r));
         self.picker = None;
     }
@@ -722,6 +730,16 @@ impl App {
                 if !run.targets.is_empty() {
                     self.notify_scene(&run.title);
                     self.msg = format!("Playing “{}”", run.title);
+                    if run.startup.is_none() && !run.game && run.title == "Quick Effects" {
+                        for (&target, program) in &run.targets {
+                            self.remember_frame_quick_startup(target, program);
+                        }
+                    }
+                    if !run.game && run.startup.is_none() {
+                        for route in run.routes.values() {
+                            self.devices.reset_lighting.remove(route);
+                        }
+                    }
                     self.studio.started(token, run);
                 }
             }
@@ -729,6 +747,10 @@ impl App {
                 for (target, (pid, unit)) in run.routes {
                     if matches!(target, Output::Product(_))
                         && self.hardware.arrival(pid) == Some(unit)
+                        // A rejected update can leave the verified owner
+                        // running. Keep its panel and Stop until the worker
+                        // reports a changed token or the device is replaced.
+                        && (crate::studio::quick::handles(pid) || !self.quick_port_playing(target, pid))
                     {
                         self.studio.refresh_panel(pid);
                     }
@@ -736,6 +758,17 @@ impl App {
             }
             // A failed preflight can leave the player running. Keep Stop
             // available until success or a confirmed change of worker tokens.
+            Pending::Restart(token, target, scope, mut run) if result.is_ok() => {
+                self.studio.stopped(token, Some(target));
+                if run.targets.contains_key(&target)
+                    && self.scene_scope(target) == scope
+                    && run.routes.get(&target).copied() == self.scene_route(target)
+                    && !self.playing_on(target)
+                {
+                    run.start = Instant::now();
+                    self.play_scene(*run);
+                }
+            }
             Pending::Stop(token, only, resume) if result.is_ok() => {
                 self.studio.stopped(token, only);
                 if let (Some(target), Some(previous)) = (only, resume)
@@ -767,7 +800,11 @@ impl App {
             for (&target, name) in rule.profile_lighting.iter().chain(&rule.scenes) {
                 // A target still waiting for its connection must not block
                 // the other links or be marked requested before it can play.
-                if !self.can_play_target(target) || self.scene_route(target).is_none() {
+                if !self.can_play_target(target)
+                    || self
+                        .scene_route(target)
+                        .is_none_or(|route| self.devices.reset_lighting.contains(&route))
+                {
                     continue;
                 }
                 let program = if rule.profile_lighting.contains_key(&target) {
@@ -932,11 +969,41 @@ impl App {
                 .is_some_and(|(_, run)| run.routes.get(&target) == Some(&(pid, unit)))
         })
     }
+    // A port preference edit may update its own quick preview, but must
+    // not implicitly replace a Studio scene or game lighting session.
+    pub(super) fn quick_port_playing(&self, target: Output, pid: u16) -> bool {
+        self.scene_on_connection(target, pid)
+            && self.studio.running(target).is_some_and(|(_, run)| {
+                !run.game
+                    && run.title == "Quick Effects"
+                    && matches!(&run.targets[&target], Program::Layers(t)
+                        if !t.layers.is_empty() && t.layers.iter().all(|l| l.quick.is_some()))
+            })
+    }
     pub(super) fn stop_playing_on(&mut self, target: Output) {
         if let Some((id, _)) = self.studio.running(target) {
             self.stop_scene(id, Some(target))
         }
     }
+    // Restart is deliberately different from a live parameter edit. Stop
+    // and verify restoration first; never start after a failed stop.
+    pub(super) fn restart_quick_lighting(&mut self, target: Output, pid: u16, program: Program) {
+        if !self.scene_ready() || !self.quick_port_playing(target, pid) {
+            return;
+        }
+        let Some((token, current)) = self.studio.running(target) else {
+            return;
+        };
+        let mut run = current.single(target);
+        run.startup = None;
+        run.targets.insert(target, program);
+        let scope = self.scene_scope(target);
+        self.stop_scene(token, Some(target));
+        if matches!(self.studio.pending, Some(Pending::Stop(..))) {
+            self.studio.pending = Some(Pending::Restart(token, target, scope, Box::new(run)));
+        }
+    }
+
     pub(super) fn run_port_lighting(&mut self, target: Output, program: Program) {
         self.start_scene("Quick Effects".into(), [(target, program)].into(), false)
     }
@@ -1226,6 +1293,45 @@ fn room_tile_grid(width: f32, gap: f32) -> (usize, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn argb_quick_edits_only_replace_the_matching_quick_session() {
+        use crate::catalog::{presets::port_key, strips};
+        use crate::product::{Preference, Preferences};
+        let mut app = App::workspace(&Context::default());
+        let pid = strips::USB;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"argb", 1);
+        app.hardware.arrivals.insert(pid, unit);
+        let prefs = Preferences::from([
+            (
+                port_key(None, "Quick Effect"),
+                Preference::Choice("Static".into()),
+            ),
+            (port_key(None, "Color"), Preference::Color([255, 0, 0])),
+        ]);
+        let program = crate::studio::quick::make(pid, &[26], None, |k| prefs.get(k)).unwrap();
+        for (title, game, is_quick, expected) in [
+            ("Studio scene", false, true, false),
+            ("Quick Effects", true, true, false),
+            ("Quick Effects", false, false, false),
+            ("Quick Effects", false, true, true),
+        ] {
+            app.studio.current.clear();
+            let mut run = run(title, &[target], game);
+            run.routes.insert(target, (pid, unit));
+            if is_quick {
+                run.targets.insert(target, program.clone());
+            }
+            app.studio.started(17, run);
+            assert_eq!(app.quick_port_playing(target, pid), expected);
+        }
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"argb", 2));
+        assert!(!app.quick_port_playing(target, pid));
+        assert!(app.pending.is_none());
+    }
+
     #[test]
     fn gamer_room_action_row_respects_theme_height() {
         for minimum in [18., 24., 32., 44., 56.] {

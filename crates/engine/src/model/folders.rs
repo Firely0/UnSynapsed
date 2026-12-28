@@ -265,7 +265,9 @@ impl Folders {
         true
     }
     pub fn attach(&mut self, name: &str, p: &[String]) {
-        if !self.include_path(p) {
+        // An existing assignment wins. Do not create an unused branch
+        // (or consume folder capacity) for a path that will be ignored.
+        if self.entries.contains_key(name) || !self.include_path(p) {
             return;
         }
         self.entries
@@ -326,6 +328,15 @@ impl Folders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attaching_a_reused_macro_does_not_create_ghost_folders() {
+        let mut folders = Folders::default();
+        folders.attach("Tap", &["My macros".into()]);
+        let before = folders.clone();
+        folders.attach("Tap", &["Old import".into(), "Nested".into()]);
+        assert_eq!(folders, before);
+    }
 
     #[test]
     fn reused_entries_leave_no_empty_folders_but_backups_keep_empty_branches() -> Result<()> {

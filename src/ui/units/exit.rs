@@ -3,7 +3,7 @@
 use super::*;
 use std::time::Instant;
 
-const RECOVERY_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const RECOVERY_LIMIT: Duration = Duration::from_secs(10);
 const RECOVERY_MESSAGE: &str = "Could not confirm that all keyboard settings were restored. Reconnect the keyboard before using it again.";
 
 #[derive(Default, PartialEq, Eq)]
@@ -77,8 +77,16 @@ impl Window {
 
     fn cancel_exit(&mut self, reason: Option<&'static str>) {
         self.exit = Exit::Open;
+        if self.lighting_exit.take().is_some() {
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                if !app.hardware.lighting_disabled {
+                    app.worker.resume_lighting_after_release();
+                }
+            }
+        }
         self.foreground(|app| {
             app.closing = false;
+            app.finishing_exit = false;
             app.exit_after_io = false;
             app.updates.finalize_install(false);
             if let Some(reason) = reason {
@@ -95,6 +103,11 @@ impl Window {
         if !self.foreground(|app| app.updates.finalize_install(restored)) {
             self.cancel_exit(Some("Could not schedule a restart."));
             return false;
+        }
+        if !restored {
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                app.worker.abandon_stalled_lighting();
+            }
         }
         self.exit = Exit::Complete;
         #[cfg(windows)]
@@ -125,13 +138,21 @@ impl Window {
                     self.cancel_exit(Some(reason));
                     return false;
                 }
+                // This path only runs for an actual exit. Minimize and hide
+                // to tray keep their players. Direct close and restart need
+                // the same acknowledgements as Exit from the tray.
+                self.lighting_exit =
+                    self.start_lighting_release(crate::worker::LightingRelease::All);
                 let now = Instant::now();
                 self.exit = Exit::Checking(now);
                 now
             }
             Exit::Checking(since) => since,
         };
-        let progress = self.check_editors(|app, progress| app.stop_for_exit(ctx, progress));
+        let mut progress = self.check_editors(|app, progress| app.stop_for_exit(ctx, progress));
+        if let Some(transition) = &mut self.lighting_exit {
+            progress.observe(transition.poll());
+        }
         self.resolve_exit(ctx, progress, since.elapsed())
     }
 
@@ -150,12 +171,22 @@ impl Window {
         progress
     }
 
+    fn lighting_unconfirmed(&self) -> bool {
+        self.lighting_exit
+            .as_ref()
+            .is_some_and(|release| !release.confirmed())
+    }
+
     fn resolve_exit(&mut self, ctx: &Context, progress: Recovery, elapsed: Duration) -> bool {
         if progress.pending && elapsed < RECOVERY_LIMIT {
             ctx.request_repaint_after(Duration::from_millis(30));
         } else if progress.failed || progress.pending {
             if self.foreground(|app| app.updates.staged.is_some()) {
-                self.cancel_exit(Some(RECOVERY_MESSAGE));
+                self.cancel_exit(Some(if self.lighting_unconfirmed() {
+                    "Could not confirm lighting or keyboard restoration."
+                } else {
+                    RECOVERY_MESSAGE
+                }));
             } else {
                 self.exit = Exit::Unconfirmed;
                 self.foreground(|app| {
@@ -178,7 +209,11 @@ impl Window {
                 Modal::new(Id::new("restoring-keyboard")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(tr("Restoring keyboard settings…"));
+                        ui.label(tr(if self.lighting_unconfirmed() {
+                            "Stopping lighting…"
+                        } else {
+                            "Restoring keyboard settings…"
+                        }));
                     });
                 });
             }
@@ -186,7 +221,11 @@ impl Window {
                 let decision = Modal::new(Id::new("exit-without-restore")).show(ctx, |ui| {
                     ui.set_width(420.);
                     heading(ui, crate::APP_NAME);
-                    ui.label(tr(RECOVERY_MESSAGE));
+                    ui.label(tr(if self.lighting_unconfirmed() {
+                        "Could not confirm lighting or keyboard restoration."
+                    } else {
+                        RECOVERY_MESSAGE
+                    }));
                     ui.horizontal_wrapped(|ui| {
                         if command(ui, tr("Cancel")).clicked() {
                             Some(false)
@@ -221,6 +260,45 @@ mod tests {
         peer.devices.current = Some((unit, 2));
         window.peers.insert(unit, peer);
         (window, unit)
+    }
+
+    // Script both workers so exit cannot pass just because one happened
+    // to finish before the test checked the window.
+    fn pending_lighting(window: &mut Window, ctx: &Context) -> Vec<crate::worker::script::Script> {
+        let scripts = std::iter::once(&mut window.main)
+            .chain(window.peers.values_mut())
+            .map(|app| {
+                let (worker, script) = crate::worker::Worker::scripted();
+                app.worker = worker;
+                script
+            })
+            .collect::<Vec<_>>();
+        assert!(!window.finish_exit(ctx));
+        assert!(matches!(window.exit, Exit::Checking(_)));
+        assert!(window.lighting_unconfirmed());
+        scripts
+    }
+
+    fn confirm_lighting(window: &mut Window, ctx: &Context) {
+        let scripts = pending_lighting(window, ctx);
+        for script in scripts {
+            assert!(matches!(
+                script.acknowledge_lighting(Ok(())),
+                crate::worker::LightingRelease::All
+            ));
+        }
+    }
+
+    #[test]
+    fn cancelling_deferred_exit_allows_the_editor_to_draw_again() {
+        let ctx = Context::default();
+        let (mut window, _) = editors(&ctx);
+        window.main.finishing_exit = true;
+        window.main.closing = true;
+        window.main.exit_after_io = true;
+        window.cancel_exit(None);
+        assert!(!window.main.finishing_exit && !window.main.closing);
+        assert!(!window.main.exit_after_io);
     }
 
     #[test]
@@ -258,6 +336,7 @@ mod tests {
         window.cancel_exit(None);
         assert!(!window.main.closing && window.exit == Exit::Open);
         window.main.closing = true;
+        confirm_lighting(&mut window, &ctx);
         let out = ctx.run_logic(&RawInput::default(), |ctx| assert!(window.tick(ctx)));
         assert!(out.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Close));
         #[cfg(windows)]
@@ -308,6 +387,7 @@ mod tests {
             });
             // An ordinary retry still needs explicit consent. Even forcing
             // that exit must not revive the abandoned installer.
+            confirm_lighting(&mut window, &ctx);
             assert!(!window.tick(&ctx));
             assert!(window.exit == Exit::Unconfirmed);
             assert!(window.close_after_recovery(&ctx, false));
@@ -348,6 +428,7 @@ mod tests {
         assert!(!window.main.closing && window.main.updates.staged.is_none());
         assert_eq!(window.main.desk.message.as_deref(), Some(RECOVERY_MESSAGE));
         window.main.finish_exit(&ctx);
+        confirm_lighting(&mut window, &ctx);
         assert!(!window.tick(&ctx));
         assert!(window.exit == Exit::Unconfirmed);
         assert!(window.close_after_recovery(&ctx, false));
@@ -378,6 +459,7 @@ mod tests {
                 .main
                 .info("Ordinary information must not prevent restart.");
             window.main.closing = true;
+            confirm_lighting(&mut window, &ctx);
             let clean = failure == "none";
             assert_eq!(window.tick(&ctx), clean, "{failure}");
             assert_eq!(receive.try_recv().is_ok(), clean);
@@ -385,6 +467,7 @@ mod tests {
                 assert!(window.exit == Exit::Open);
                 assert!(window.main.updates.staged.is_none());
                 window.main.closing = true;
+                confirm_lighting(&mut window, &ctx);
                 assert!(!window.tick(&ctx));
                 assert!(window.exit == Exit::Unconfirmed);
                 assert!(window.close_after_recovery(&ctx, false));
@@ -458,9 +541,37 @@ mod tests {
                 assert!(!app.closing && app.updates.staged.is_none());
                 app.closing = true;
             });
+            confirm_lighting(&mut window, &ctx);
             assert!(window.finish_exit(&ctx));
             assert!(receive.try_recv().is_err());
             assert_eq!(std::fs::read(dir.path().join("app")).unwrap(), b"old");
+        }
+    }
+
+    #[test]
+    fn a_failed_lighting_release_cancels_an_update_or_asks_before_direct_exit() {
+        for staged in [false, true] {
+            let ctx = Context::default();
+            let (mut window, _) = editors(&ctx);
+            let dir = tempfile::tempdir().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            if staged {
+                window.main.updates.install = Some(send);
+                window.main.updates.staged = Some(crate::update::test_staged(&dir));
+            }
+            window.main.closing = true;
+            let scripts = pending_lighting(&mut window, &ctx);
+            scripts[0].acknowledge_lighting(Ok(()));
+            scripts[1].acknowledge_lighting(Err("disconnected".into()));
+            assert!(!window.tick(&ctx));
+            assert!(receive.try_recv().is_err());
+            assert!(window.main.updates.staged.is_none());
+            if staged {
+                assert!(window.exit == Exit::Open);
+                assert!(!window.main.closing);
+            } else {
+                assert!(window.exit == Exit::Unconfirmed);
+            }
         }
     }
 
@@ -473,6 +584,11 @@ mod tests {
         window.main.updates.install = Some(send);
         window.main.updates.staged = Some(crate::update::test_staged(&dir));
         window.main.closing = true;
+        let scripts = pending_lighting(&mut window, &ctx);
+        scripts[0].acknowledge_lighting(Ok(()));
+        assert!(!window.tick(&ctx));
+        assert!(receive.try_recv().is_err());
+        scripts[1].acknowledge_lighting(Ok(()));
         assert!(window.tick(&ctx));
         assert!(receive.try_recv().is_ok());
         assert!(window.tick(&ctx));

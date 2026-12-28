@@ -413,6 +413,100 @@ impl App {
         }
     }
 
+    fn linked_frame_panel(&self, p: &Product) -> Option<crate::catalog::scenes::Panel> {
+        self.prepared_panel(p.model).filter(|panel| {
+            panel.pid == p.pid
+                && panel.frame_check().is_ok()
+                && !crate::studio::quick::handles(p.pid)
+                && !self.catalog_preview(p.pid)
+        })
+    }
+
+    pub(super) fn linked_frame_program(
+        &self,
+        p: &Product,
+        form: &Form,
+    ) -> Option<crate::studio::Program> {
+        if !form.linked(p.model, false) {
+            return None;
+        }
+        let actual = self.live_rows(p.pid);
+        let live = Live::read(p.pid, &actual);
+        let mask =
+            matrix::mask(p.pid, &actual).or_else(|| live.as_ref().and_then(|l| l.common_mask));
+        if form.preset().ok().flatten().is_some_and(|v| {
+            (matches!(v, Value::Effect(1, _)) && static_frame::available(p.pid, &actual))
+                || mask.is_some_and(|m| {
+                    presets::supported_on(p.pid, m, v, live.as_ref().and_then(|l| l.effect))
+                })
+                || (presets::supported(1 << 4, v)
+                    && crate::catalog::quick_lighting::global_wave_available(
+                        p.pid,
+                        self.hardware.radios.get(&p.pid).copied(),
+                        &actual,
+                    ))
+        }) {
+            return None;
+        }
+        self.linked_frame_panel(p)?
+            .quick_frame(|k| form.get(&effects(k)))
+    }
+
+    fn frame_quick_controls(&mut self, ui: &mut Ui, p: &Product, form: &Form, restart: bool) {
+        let target = Output::Product(p.model);
+        let started = self.quick_port_playing(target, p.pid);
+        let program = self.linked_frame_program(p, form);
+        if program.is_none() && !started {
+            return;
+        }
+        let ready = self.scene_ready()
+            && self.can_play_target(target)
+            && !self.catalog_preview(p.pid)
+            && !form
+                .draft
+                .keys()
+                .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"));
+
+        if started {
+            self.studio.live_regions(ui, target);
+        }
+        let mut stop = false;
+        let mut play = false;
+        ui.push_id(
+            (
+                "frame-quick",
+                p.pid,
+                self.scene_scope(target),
+                self.studio.playback_scope(),
+            ),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if started {
+                        stop = primary(ui, tr("Stop live effect"), self.scene_ready());
+                    }
+                    if program.is_some() {
+                        play = if started {
+                            ui.add_enabled(ready, Button::new(tr("Restart effect")))
+                                .clicked()
+                        } else {
+                            primary(ui, tr("Play effect"), ready && !self.playing_on(target))
+                        };
+                    }
+                });
+            },
+        );
+        if stop {
+            self.forget_frame_quick_startup(target);
+            self.stop_playing_on(target);
+        } else if let Some(program) = program {
+            if play && started {
+                self.restart_quick_lighting(target, p.pid, program);
+            } else if play || (restart && ready && (started || !self.playing_on(target))) {
+                self.run_port_lighting(target, program);
+            }
+        }
+    }
+
     pub(super) fn edit_quick_lighting(
         &mut self,
         ui: &mut Ui,
@@ -488,6 +582,37 @@ impl App {
             return;
         }
         let mut mask = standard.or_else(|| live.as_ref().and_then(|state| state.common_mask));
+        let receiver = self.hardware.radios.get(&p.pid).copied();
+        let global_wave = !level
+            && crate::catalog::quick_lighting::global_wave_available(p.pid, receiver, &actual);
+        if global_wave {
+            mask = mask.map(|m| m | (1 << 4));
+        }
+        let panel = (!level && together)
+            .then(|| self.linked_frame_panel(p))
+            .flatten();
+        let software_frame = panel.is_some();
+        if !level
+            && together
+            && !preview
+            && !software_frame
+            && can_write
+            && let Some(unit) = self.hardware.arrival(p.pid)
+            && crate::catalog::scenes::candidate(p.pid)
+            && crate::studio::layout::variants(p.model).any(|(_, layout)| layout.frames)
+        {
+            self.studio.wanted = Some((p.pid, unit));
+            if !self.hardware.pending_read(p.pid)
+                && !form.preset().ok().flatten().is_some_and(|v| {
+                    mask.is_some_and(|m| {
+                        presets::supported_on(p.pid, m, v, live.as_ref().and_then(|l| l.effect))
+                    })
+                })
+                && form.get(&effects("Quick Effect")).is_some()
+            {
+                self.studio.show_panel_error(ui, p.pid);
+            }
+        }
         if frame && can_write {
             mask = Some(mask.unwrap_or_default() | 2);
             caption(
@@ -543,15 +668,48 @@ impl App {
                     );
                 }
             } else {
-                form.effect_fields(ui, "Lighting", g, mask);
+                let was_wave =
+                    form.get(&effects("Quick Effect")) == Some(&Preference::Choice("Wave".into()));
+                if software_frame {
+                    let field = g.fields.iter().copied().find(|f| f.label == "Quick Effect");
+                    let mut ed = Editor::read(|k| form.get(&effects(k)));
+                    let fps_key = crate::studio::quick::ARGB_FPS_KEY;
+                    for k in [fps_key, "Color boost"] {
+                        if let Some(v) = form.get(&effects(k)) {
+                            ed.0.insert(k, v.clone());
+                        }
+                    }
+                    let prior = ed.clone();
+                    ed.show_frame(ui, field, mask, p.pid, live.as_ref().and_then(|l| l.effect));
+                    if ed != prior {
+                        for (k, v) in ed.0 {
+                            form.set(effects(k), v);
+                        }
+                    }
+                } else {
+                    form.effect_fields(ui, "Lighting", g, mask);
+                }
+                if global_wave
+                    && !was_wave
+                    && form.get(&effects("Quick Effect"))
+                        == Some(&Preference::Choice("Wave".into()))
+                    && matches!(
+                        form.get(&effects("Wave Rate")),
+                        None | Some(Preference::Number(33))
+                    )
+                {
+                    // Use the captured/native driver's default speed for a
+                    // newly selected global Wave; later explicit edits stay.
+                    form.set(effects("Wave Rate"), Preference::Number(40));
+                }
                 if battery_effect(p.pid, form.get(&effects("Quick Effect"))) {
                     crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
-                    caption(
-                        ui,
-                        tr(
-                            "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
-                        ),
-                    );
+                    return;
+                }
+                if panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.quick_frame(|k| form.get(&effects(k))).is_some())
+                {
                     return;
                 }
                 match form.preset() {
@@ -580,6 +738,9 @@ impl App {
         };
         if !can_write || !together || (!level && mask.is_none()) {
             self.local_gesture(ui, p, form, show);
+            if !level && together {
+                self.frame_quick_controls(ui, p, form, false);
+            }
             return;
         }
         let ready = self.pending.is_none() && self.confirmation.is_none();
@@ -590,18 +751,39 @@ impl App {
         });
         let id = ui.id().with(("zones", p.pid, profile, level));
         if !ready || hardware::completed_edit(ui, id, before, form.draft.clone()).is_none() {
+            if !level {
+                self.frame_quick_controls(ui, p, form, false);
+            }
             return;
         }
         let keys = if level {
             vec![brightness("Enabled"), brightness("Brightness")]
         } else {
-            presets::FIELDS.map(effects).to_vec()
+            presets::FIELDS
+                .into_iter()
+                .chain([crate::studio::quick::ARGB_FPS_KEY, "Color boost"])
+                .map(effects)
+                .collect()
         };
         let changed = form.completed(&keys);
         if changed.is_empty() || !self.save_completed_preferences(p, form, &keys) {
+            if !level {
+                self.frame_quick_controls(ui, p, form, false);
+            }
             return;
         }
         self.product.saved_lighting.include(&changed);
+        if !level
+            && self.linked_frame_program(p, form).is_some()
+            && !form.preset().ok().flatten().is_some_and(|v| {
+                mask.is_some_and(|m| {
+                    presets::supported_on(p.pid, m, v, live.as_ref().and_then(|l| l.effect))
+                })
+            })
+        {
+            self.frame_quick_controls(ui, p, form, true);
+            return;
+        }
         if battery_effect(p.pid, form.get(&effects("Quick Effect")))
             && (!level || self.playing_dock_battery(p.pid))
         {
@@ -612,6 +794,20 @@ impl App {
                 true,
             );
             return;
+        }
+        if !level
+            && !form.preset().ok().flatten().is_some_and(|v| {
+                (frame && matches!(v, Value::Effect(1, _)))
+                    || mask.is_some_and(|m| {
+                        presets::supported_on(p.pid, m, v, live.as_ref().and_then(|l| l.effect))
+                    })
+            })
+        {
+            self.frame_quick_controls(ui, p, form, false);
+            return;
+        }
+        if !level {
+            self.forget_frame_quick_startup(Output::Product(p.model));
         }
         let (raw, effect) = if level {
             (
@@ -630,14 +826,15 @@ impl App {
         };
         if raw.is_none() && effect.is_none() {
             if !level
-                && self.playing_dock_battery(p.pid)
+                && (self.playing_dock_battery(p.pid)
+                    || self.quick_port_playing(Output::Product(p.model), p.pid))
                 && form.preset().is_ok_and(|v| v.is_some())
             {
                 self.stop_playing_on(Output::Product(p.model));
             }
             return;
         }
-        match Plan::build(p.pid, &actual, raw, effect) {
+        match Plan::build_with_receiver(p.pid, receiver, &actual, raw, effect) {
             Ok(plan) if plan.external() => self.confirmation = Some(Job::QuickLighting(plan)),
             Ok(plan) => self.send(Job::QuickLighting(plan)),
             Err(e) => self.hardware.message = e.to_string(),
@@ -705,9 +902,10 @@ impl App {
         edited.include(&form.draft);
         let battery_running = self.playing_dock_battery(pid)
             && battery_effect(pid, form.saved.get(&self::effects("Quick Effect")));
+        let frame_running = self.quick_port_playing(Output::Product(product.model), pid);
         let source = &mut self.product.saved_lighting;
         source.brightness &= available.brightness;
-        source.effects = available.effects && (source.effects || battery_running);
+        source.effects = available.effects && (source.effects || battery_running || frame_running);
         form.show_device(
             &live,
             SavedLighting {
@@ -809,7 +1007,9 @@ impl App {
         if battery {
             self.dock_effect(ui, pid, None, false);
         }
-        let effect = if linked_effects && !battery {
+        let software = self.linked_frame_program(product, form).is_some()
+            || self.quick_port_playing(Output::Product(product.model), pid);
+        let effect = if linked_effects && !battery && !software {
             form.preset()
         } else {
             Ok(None)
@@ -877,8 +1077,15 @@ impl App {
             && (level.is_some() || edit_effect)
             && ui.ctx().dragged_id().is_none()
         {
-            let plan =
-                effect.and_then(|value| Plan::build(pid, &actual, level.filter(|_| !frame), value));
+            let plan = effect.and_then(|value| {
+                Plan::build_with_receiver(
+                    pid,
+                    self.hardware.radios.get(&pid).copied(),
+                    &actual,
+                    level.filter(|_| !frame),
+                    value,
+                )
+            });
             ui.horizontal_wrapped(|ui| {
                 match plan {
                     Ok(plan) => {

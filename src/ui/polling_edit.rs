@@ -254,6 +254,13 @@ impl App {
         }
         let d = self.polling_edits.waiting.take().unwrap();
         let pid = d.target.pid;
+        // Re-selecting the live rate can still update the saved profile.
+        // Require the same bank identity even if no HID transfer is needed.
+        if matches!(d.edit, Edit::Manual { .. }) && !d.target.verified_slot() {
+            self.hardware.message =
+                "Read the active profile before changing the polling rate.".into();
+            return;
+        }
         let valid = |hz| hz <= d.target.limit && d.control.rates_for(pid).contains(&hz);
         let job = match d.edit {
             Edit::Manual { old, next }
@@ -269,11 +276,6 @@ impl App {
                         .iter()
                         .any(|(c, v, _)| *c == d.control && *v == Ok(Value::Polling(old))) =>
             {
-                if !d.target.verified_slot() {
-                    self.hardware.message =
-                        "Read the active profile before changing the polling rate.".into();
-                    return;
-                }
                 Job::ManualRate(
                     Change {
                         pid,
@@ -720,11 +722,16 @@ mod tests {
             if let Some(key) = key {
                 app.switching.identities.insert(pid, key);
             }
-            app.queue_manual_rate(pid, control, 1000, 500);
-            app.polling_edits.waiting.as_mut().unwrap().due = Instant::now();
-            app.flush_polling_edits(&ctx);
-            assert!(!app.rate_queued(pid) && app.pending.is_none());
-            assert!(app.hardware.message.contains("Read the active profile"));
+            for rate in [500, 1000] {
+                app.hardware.message.clear();
+                let before = app.library.clone();
+                app.queue_manual_rate(pid, control, 1000, rate);
+                app.polling_edits.waiting.as_mut().unwrap().due = Instant::now();
+                app.flush_polling_edits(&ctx);
+                assert!(!app.rate_queued(pid) && app.pending.is_none());
+                assert!(app.hardware.message.contains("Read the active profile"));
+                assert!(app.library == before);
+            }
         }
     }
 
