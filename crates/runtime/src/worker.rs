@@ -1216,7 +1216,9 @@ impl Worker {
                 {
                     send(Reply::Error(format!("{e:#}")));
                 }
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                #[cfg(target_os = "linux")]
+                let power_blocked = state.adaptive.power_preparing();
+                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
                 let power_blocked = false;
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 let power_blocked = {

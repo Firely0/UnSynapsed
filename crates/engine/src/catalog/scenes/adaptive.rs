@@ -1299,6 +1299,13 @@ impl Rules {
             }
         }
     }
+    /// Query after power_event so exit and manual resets cannot restore
+    /// brightness over a pending logind sleep or shutdown.
+    #[cfg(target_os = "linux")]
+    pub fn power_preparing(&self) -> bool {
+        self.power.as_ref().is_some_and(power::Monitor::preparing)
+    }
+
     // Requests can keep the worker busy past its regular timer. Poll
     // only the channel on these wakes and leave ordinary rules on schedule.
     #[cfg(target_os = "linux")]
@@ -2330,6 +2337,7 @@ mod tests {
             probe.set_nonblocking(true)?;
             send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
             rules.power_event(&mut scenes, pairing)?;
+            assert_eq!(rules.power_preparing(), !pairing);
             assert_eq!(probe.read(&mut [0])?, 0);
             rules.tick(&mut scenes)?;
             assert_eq!(
@@ -2338,6 +2346,7 @@ mod tests {
             );
             send.send(None)?;
             rules.power_event(&mut scenes, false)?;
+            assert!(!rules.power_preparing());
             assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [127; 2]);
         }
         Ok(())
