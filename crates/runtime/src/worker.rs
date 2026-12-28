@@ -1293,15 +1293,13 @@ impl Worker {
                         continue;
                     }
                     Ok(Message::ReleaseLighting(action, deadline, completion)) => {
-                        let result = if pairing.is_some() || power_blocked {
-                            Err(anyhow::anyhow!(
-                                "Lighting recovery unavailable during pairing or suspend"
-                            ))
-                        } else {
-                            scenes::with_recovery_deadline(deadline, || {
-                                state.release_local_lighting(&action, deadline)
-                            })
-                        };
+                        let result = scenes::with_recovery_deadline(deadline, || {
+                            state.release_local_lighting(
+                                &action,
+                                deadline,
+                                pairing.is_some() || power_blocked,
+                            )
+                        });
                         // Revoke only AFTER the old senders have been joined.
                         // On an unsuccessful release fail closed as well.
                         match &action {

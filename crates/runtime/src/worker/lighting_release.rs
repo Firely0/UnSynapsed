@@ -89,6 +89,7 @@ impl Session {
         &mut self,
         action: &LightingRelease,
         deadline: Instant,
+        hardware_blocked: bool,
     ) -> Result<()> {
         let expected = action.unit();
         if self.lighting_disabled && !matches!(action, LightingRelease::Reset(..)) {
@@ -128,6 +129,12 @@ impl Session {
             );
             return Ok(());
         }
+        // A pairing or suspend in progress forbids USB work. An idle worker
+        // has nothing to restore and must not block exit on another device.
+        anyhow::ensure!(
+            !hardware_blocked,
+            "Lighting recovery unavailable during pairing or suspend"
+        );
         // An expired request must never start a late native reset, even if it
         // was queued behind a device read that outlived the confirmation dialog.
         let check_time = || {
@@ -336,13 +343,13 @@ mod tests {
         };
         assert!(
             state
-                .release_local_lighting(&LightingRelease::All, Instant::now())
+                .release_local_lighting(&LightingRelease::All, Instant::now(), false)
                 .is_ok()
         );
         let reset = LightingRelease::Reset(unit.pid, unit);
         assert!(
             state
-                .release_local_lighting(&reset, Instant::now())
+                .release_local_lighting(&reset, Instant::now(), false)
                 .is_err()
         );
     }
@@ -365,24 +372,51 @@ mod tests {
         // opt-out nor exit should try to wake the receiver.
         let deadline = Instant::now() + Duration::from_secs(10);
         state
-            .release_local_lighting(&LightingRelease::All, deadline)
+            .release_local_lighting(&LightingRelease::All, deadline, false)
             .unwrap();
         state
-            .release_local_lighting(&LightingRelease::Device(unit), deadline)
+            .release_local_lighting(&LightingRelease::Device(unit), deadline, false)
             .unwrap();
         let stale = Unit::new(DOCK, b"shared", 2);
         assert!(
             state
-                .release_local_lighting(&LightingRelease::Device(stale), deadline)
+                .release_local_lighting(&LightingRelease::Device(stale), deadline, false)
                 .is_err()
         );
 
         assert!(state.games.begin(Output::Product(0x02d5), 0x02d5, 7));
         let error = state
-            .release_local_lighting(&LightingRelease::All, deadline)
+            .release_local_lighting(&LightingRelease::All, deadline, false)
             .unwrap_err();
         assert!(error.to_string().contains("Receiver pairings changed"));
         assert!(!state.games.owns_pid(0x02d5));
+    }
+
+    #[test]
+    fn blocked_worker_only_acknowledges_idle_releases() {
+        let unit = Unit::new(0x0f1f, b"argb", 1);
+        let mut state = Session {
+            usb: vec![unit.pid],
+            arrivals: [(unit.pid, unit)].into(),
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let release = LightingRelease::All;
+        state
+            .release_local_lighting(&release, deadline, true)
+            .unwrap();
+        let reset = LightingRelease::Reset(unit.pid, unit);
+        assert!(
+            state
+                .release_local_lighting(&reset, deadline, true)
+                .is_err()
+        );
+        assert!(state.reset_lighting.is_empty());
+        assert!(state.games.begin(Output::Product(unit.pid), unit.pid, 7));
+        let error = state
+            .release_local_lighting(&release, deadline, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("pairing or suspend"));
     }
 
     #[test]
@@ -395,7 +429,7 @@ mod tests {
         };
         let reset = LightingRelease::Reset(unit.pid, unit);
         let error = state
-            .release_local_lighting(&reset, Instant::now())
+            .release_local_lighting(&reset, Instant::now(), false)
             .unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert!(state.reset_lighting.is_empty());
