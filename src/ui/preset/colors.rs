@@ -1,5 +1,5 @@
-//! Solid-color controls for Static and effect-specific palettes.
-//! Only an explicit choice returns RGB.
+//! A direct route to a solid color, including while Spectrum or Off hides
+//! the effect's regular color picker. Only an explicit choice returns RGB.
 use super::*;
 
 const SWATCHES: [(&str, [u8; 3]); 8] = [
@@ -271,22 +271,53 @@ mod tests {
         }
     }
     #[test]
-    fn spectrum_does_not_show_static_swatches() {
+    fn spectrum_hex_only_switches_to_static_on_explicit_commit() {
         let ctx = Context::default();
         let mut value = Value::Effect(3, [0; 3]);
-        let frame = crate::ui::offscreen_frame(
-            &ctx,
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 280.))),
-                ..Default::default()
-            },
-            |ui| super::super::zone(ui, 0xa7, 0x10f, &mut value),
-        );
-        assert!(!frame.shapes.iter().any(|s| matches!(
-            &s.shape,
-            Shape::Rect(r) if r.fill == Color32::BLUE
-        )));
-        assert_eq!(value, Value::Effect(3, [0; 3]));
+        let mut changes = vec![];
+        let mut frame = |focus: bool, event: Option<Event>| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events: event.into_iter().collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 280.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(ui.id().with("solid-hex").with("input")));
+                    }
+                    let old = value;
+                    super::super::zone(ui, 0xa7, 0x10f, &mut value);
+                    if crate::ui::hardware::finished_edit(
+                        ui,
+                        ui.id().with("zone"),
+                        Some(old),
+                        Some(value),
+                    ) {
+                        changes.push(value);
+                    }
+                },
+            );
+        };
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(false, None);
+        for (rgb, end) in [("#ff0000", Key::Escape), ("0210Fe", Key::Enter)] {
+            frame(true, None);
+            frame(false, Some(Event::Paste(rgb.into())));
+            frame(false, None);
+            frame(false, Some(key(end, true)));
+            frame(false, Some(key(end, false)));
+        }
+        frame(false, None);
+        assert_eq!(changes, [Value::Effect(1, [2, 16, 254])]);
+        assert_eq!(value, changes[0]);
     }
 
     #[test]

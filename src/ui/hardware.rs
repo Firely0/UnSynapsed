@@ -4654,9 +4654,7 @@ fn value_editor(
                     ui.color_edit_button_srgb(rgb);
                 }
             });
-            if *id == 1
-                && let Some(new) = super::preset::static_color(ui, Some(*rgb))
-            {
+            if let Some(new) = super::preset::static_color(ui, (*id == 1).then_some(*rgb)) {
                 *id = 1;
                 *rgb = new;
             }

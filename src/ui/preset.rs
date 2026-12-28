@@ -360,12 +360,12 @@ impl Editor {
                     .or_insert(Preference::Color([0, 255, 0]));
             }
         }
-        if can_select_static && self.name() == "Static" {
+        if can_select_static {
             let current = match (self.name(), self.0.get("Color")) {
                 ("Static", Some(Preference::Color(c))) => Some(*c),
                 _ => None,
             };
-            // Only show the solid-color controls for the selected Static effect.
+            // Keep the one-click solid color and hex shortcut from every effect.
             if let Some(rgb) = static_color(ui, current) {
                 self.0
                     .insert("Quick Effect", Preference::Choice("Static".into()));
@@ -663,9 +663,7 @@ pub(super) fn headset(ui: &mut Ui, v: &mut crate::catalog::nxp::Effect) {
         }
     });
     ui.add_space(6.);
-    if let Static(c) = *v
-        && let Some(rgb) = static_color(ui, Some(c))
-    {
+    if let Some(rgb) = static_color(ui, if let Static(c) = *v { Some(c) } else { None }) {
         *v = Static(rgb);
     }
     if let Breathing(p) = v {

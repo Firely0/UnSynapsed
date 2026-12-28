@@ -133,9 +133,10 @@ impl App {
                                 }
                             });
                             ui.add_space(6.);
-                            if light.effect == 1
-                                && let Some(rgb) = preset::static_color(ui, Some(light.rgb))
-                            {
+                            // A direct swatch or hex commit must still switch
+                            // Spectrum (or any supported effect) to Static.
+                            let current = (light.effect == 1).then_some(light.rgb);
+                            if let Some(rgb) = preset::static_color(ui, current) {
                                 light.effect = 1;
                                 light.rgb = rgb;
                                 light.random = false;

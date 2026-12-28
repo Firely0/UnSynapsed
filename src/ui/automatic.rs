@@ -1047,10 +1047,13 @@ mod tests {
 
     #[test]
     fn static_swatch_changes_only_target_mouse_zones_on_release() {
-        for (advanced, already_blue, expected) in [
-            (true, false, 1 << 4),
-            (false, false, (1 << 4) | (1 << 1)),
-            (false, true, 1 << 1),
+        // Keep the direct shortcut from Spectrum as well as Static to Static.
+        for (advanced, effect, already_blue, expected) in [
+            (true, 3, false, 1 << 4),
+            (false, 3, false, (1 << 4) | (1 << 1)),
+            (true, 1, false, 1 << 4),
+            (false, 1, false, (1 << 4) | (1 << 1)),
+            (false, 1, true, 1 << 1),
         ] {
             let ctx = Context::default();
             let mut app = connected(&ctx);
@@ -1061,8 +1064,8 @@ mod tests {
             };
             let dim = Light {
                 level: 8,
-                effect: 1,
-                rgb: if already_blue {
+                effect,
+                rgb: if already_blue || effect == 3 {
                     [0, 0, 255]
                 } else {
                     [0, 255, 0]
