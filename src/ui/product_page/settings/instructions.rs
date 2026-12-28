@@ -70,16 +70,10 @@ fn figure(ui: &mut Ui, art: &mut photos::Photos, id: u16, w: f32, h: f32) {
 }
 fn sleep_keys(ui: &mut Ui, art: &mut photos::Photos, k: u16) {
     if matches!(k, 691 | 717 | 756) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("FN").monospace().strong());
-            ui.label("+");
-            ui.label(
-                RichText::new(if k == 756 { tr("BACKSPACE") } else { "ESC" })
-                    .monospace()
-                    .strong(),
-            );
-        });
-        ui.add_space(10.);
+        crate::ui::style::shortcut_keycaps(
+            ui,
+            &["FN", if k == 756 { tr("BACKSPACE") } else { "ESC" }],
+        );
     } else {
         ui.vertical_centered(|ui| figure(ui, art, k, 176., 111.));
     }
@@ -113,7 +107,9 @@ fn sleep_keys(ui: &mut Ui, art: &mut photos::Photos, k: u16) {
 impl App {
     pub(super) fn device_instructions(&mut self, ui: &mut Ui, p: &Product, name: &str) {
         let model = p.model;
-        ui.add_space(8.);
+        if name != "Activate Power Saving Mode" {
+            ui.add_space(8.);
+        }
         match name {
             "Volume Level" => {
                 use crate::catalog::levels::{Flow, binding};
@@ -124,10 +120,10 @@ impl App {
                 {
                     let ready =
                         self.confirmation.is_none() && self.pending.is_none() && ui.is_enabled();
-                    let shown = self
-                        .hardware
-                        .mixer
-                        .show(ui, p.pid, b, ready, (None, None), false);
+                    let shown =
+                        self.hardware
+                            .mixer
+                            .show(ui, p.pid, b, ready, (None, None), (false, None));
                     self.channel_report_button(ui, p.pid, Flow::Playback);
                     if ready && let Some(request) = shown.request {
                         self.send(Job::SystemAudio(request));

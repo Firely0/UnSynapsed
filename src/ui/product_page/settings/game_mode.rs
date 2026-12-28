@@ -36,16 +36,19 @@ fn switch_row_disclosed(
     if filled {
         ui.painter().rect_filled(r, 4, ROW_FILL);
     }
-    let label_end = r.left() + ROW_INSET + label.size().x;
+    let label_end = r.left() + ROW_INSET + 44. + label.size().x;
     ui.painter().galley(
-        pos2(r.left() + ROW_INSET, r.center().y - label.size().y / 2.),
+        pos2(
+            r.left() + ROW_INSET + 44.,
+            r.center().y - label.size().y / 2.,
+        ),
         label,
         INK,
     );
     if let Some(disclosure) = disclosure {
         // Optical alignment with the larger feature title (11 pt disclosure).
         let at = pos2(label_end + 7., r.center().y + 1.5);
-        let room = (r.right() - ROW_INSET - 44. - at.x).max(0.);
+        let room = (r.right() - ROW_INSET - at.x).max(0.);
         if !disclosure.try_inline(ui, at, room, "gaming-hybrid-disclosure") {
             ui.horizontal(|ui| {
                 ui.add_space(ROW_INSET);
@@ -54,7 +57,7 @@ fn switch_row_disclosed(
         }
     }
     let area = Rect::from_min_size(
-        pos2(r.right() - ROW_INSET - 32., r.center().y - 13.),
+        pos2(r.left() + ROW_INSET, r.center().y - 13.),
         vec2(32., 26.),
     );
     if loading {
@@ -83,11 +86,14 @@ fn shortcut_row(ui: &mut Ui, title: &str, on: &mut bool, mandatory: bool) -> boo
     let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     ui.painter().rect_filled(r, 4, ROW_FILL);
     ui.painter().galley(
-        pos2(r.left() + ROW_INSET, r.center().y - label.size().y / 2.),
+        pos2(
+            r.left() + ROW_INSET + 44.,
+            r.center().y - label.size().y / 2.,
+        ),
         label,
         INK,
     );
-    let center = pos2(r.right() - ROW_INSET - 16., r.center().y);
+    let center = pos2(r.left() + ROW_INSET + 16., r.center().y);
     let area = Rect::from_center_size(center, vec2(20., 26.));
     if mandatory {
         let bounds = Rect::from_center_size(center, vec2(20., 20.));

@@ -92,8 +92,8 @@ impl Editor {
         if self.port == Port::Joystick {
             let old = self.axes;
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.axes, false, tr("Button"));
-                ui.radio_value(&mut self.axes, true, tr("Direction"));
+                radio_value(ui, &mut self.axes, false, tr("Button"));
+                radio_value(ui, &mut self.axes, true, tr("Direction"));
             });
             if self.axes != old {
                 self.selected = None;

@@ -41,8 +41,7 @@ impl Editor {
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = entry.is_some();
-                    if ui
-                        .checkbox(&mut enabled, trf!("Disable combination {0}", i + 1))
+                    if check_option(ui, &mut enabled, trf!("Disable combination {0}", i + 1))
                         .changed()
                     {
                         *entry = enabled.then(Combo::default);
@@ -107,7 +106,7 @@ impl Editor {
                             continue;
                         }
                         let mut on = value.unwrap_or_default();
-                        if ui.checkbox(&mut on, trf!("Disable {0}", name)).changed() {
+                        if check_option(ui, &mut on, trf!("Disable {0}", name)).changed() {
                             *target = Some(on);
                         }
                     }

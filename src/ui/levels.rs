@@ -169,8 +169,9 @@ impl State {
         b: Binding,
         ready: bool,
         saved: (Option<u8>, Option<bool>),
-        automatic: bool,
+        presentation: (bool, Option<CardHeaderSwitch>),
     ) -> Shown {
+        let (automatic, volume_header) = presentation;
         let mut shown = Shown::default();
         let Some((active, percent, request)) =
             self.choose(ui, pid, b.flow, b.enable_key.is_some(), ready, &mut shown)
@@ -191,7 +192,12 @@ impl State {
                 } else {
                     tr("Microphone on")
                 };
-                if ui.checkbox(&mut on, label).changed() {
+                let changed = if let Some(slot) = volume_header {
+                    slot.show(ui, &mut on, label).changed()
+                } else {
+                    field_switch(ui, &mut on, label).changed()
+                };
+                if changed {
                     change = Some(Change::Mute(!on));
                 }
                 if let Some(want) = saved.1
@@ -442,10 +448,14 @@ impl App {
                             let ready = self.confirmation.is_none()
                                 && self.pending.is_none()
                                 && ui.is_enabled();
-                            let shown =
-                                self.hardware
-                                    .mixer
-                                    .show(ui, p.pid, b, ready, (None, None), false);
+                            let shown = self.hardware.mixer.show(
+                                ui,
+                                p.pid,
+                                b,
+                                ready,
+                                (None, None),
+                                (false, None),
+                            );
                             self.channel_report_button(ui, p.pid, flow);
                             if ready && let Some(request) = shown.request {
                                 self.send(Job::SystemAudio(request));
@@ -559,7 +569,7 @@ mod tests {
             let mut shown = Shown::default();
             crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
                 ui.set_width(width);
-                shown = state.show(ui, INLINE, b, true, (None, None), false);
+                shown = state.show(ui, INLINE, b, true, (None, None), (false, None));
                 assert!(ui.min_rect().width() <= width + 1.);
             });
             shown

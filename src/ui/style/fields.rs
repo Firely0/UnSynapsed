@@ -9,17 +9,33 @@ fn option(
     label: &str,
     switch: bool,
     accessible_label: &str,
+    header_gap: bool,
 ) -> Response {
     let w = if switch { 32. } else { 20. };
-    let gap = if label.is_empty() { 0. } else { 10. };
+    let gap = if label.is_empty() {
+        0.
+    } else if header_gap {
+        HEADER_SWITCH_GAP
+    } else {
+        10.
+    };
+    let reserve = if header_gap && !label.is_empty() {
+        take_card_header_space(ui)
+    } else {
+        0.
+    };
+    let ink = if header_gap { GREEN } else { INK };
     let text = ui.painter().layout(
         label.to_owned(),
-        FontId::proportional(14.),
-        INK,
-        (ui.available_width() - w - gap).max(48.),
+        FontId::proportional(if header_gap { 15. } else { 14. }),
+        ink,
+        (ui.available_width() - w - gap - reserve).max(1.),
     );
     let size = vec2(text.size().x + w + gap, text.size().y.max(26.));
     let (r, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if reserve > 0. {
+        card_header_center(ui, r.center().y);
+    }
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -33,7 +49,7 @@ fn option(
         )
     });
     if ui.is_rect_visible(r) {
-        let left = if switch { r.right() - w } else { r.left() };
+        let left = r.left();
         let center = pos2(left + w / 2., r.center().y);
         let bounds = Rect::from_center_size(center, vec2(w, if switch { 18. } else { 20. }));
         if switch {
@@ -41,7 +57,7 @@ fn option(
                 .rect_filled(bounds, 9, if *value { GREEN } else { EDGE });
             ui.painter()
                 .circle_filled(center + vec2(if *value { 7. } else { -7. }, 0.), 7., PANEL);
-            if response.hovered() {
+            if response.hovered() || response.has_focus() {
                 border(ui, bounds, 9, INK);
             }
         } else {
@@ -49,7 +65,7 @@ fn option(
                 ui,
                 bounds,
                 2,
-                if response.hovered() || *value {
+                if response.hovered() || response.has_focus() || *value {
                     GREEN
                 } else {
                     Color32::from_gray(112)
@@ -66,27 +82,84 @@ fn option(
                 ));
             }
         }
-        let origin = pos2(
-            if switch {
-                r.left()
-            } else {
-                bounds.right() + gap
-            },
-            r.center().y - text.size().y / 2.,
-        );
-        ui.painter().galley(origin, text, INK);
+        let origin = pos2(bounds.right() + gap, r.center().y - text.size().y / 2.);
+        ui.painter().galley(origin, text, ink);
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 pub(in crate::ui) fn field_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    option(ui, value, label, true, label)
+    option(ui, value, label, true, label, false)
 }
 /// A separate heading already displays the setting name.
 pub(in crate::ui) fn header_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    option(ui, value, "", true, label).on_hover_text(label)
+    option(ui, value, "", true, label, true).on_hover_text(label)
 }
-pub(in crate::ui) fn check_option(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    option(ui, value, label, false, label)
+/// A clickable, fixed heading with its switch directly before the label.
+pub(in crate::ui) fn leading_header_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
+    option(ui, value, label, true, label, true)
+}
+pub(in crate::ui) fn check_option(
+    ui: &mut Ui,
+    value: &mut bool,
+    label: impl AsRef<str>,
+) -> Response {
+    let label = label.as_ref();
+    option(ui, value, label, false, label, false)
+}
+
+/// Exclusive choices use the same font and row spacing as switches. A radio
+/// never toggles itself off; the caller remains responsible for the value.
+pub(in crate::ui) fn radio_choice(ui: &mut Ui, selected: bool, label: impl AsRef<str>) -> Response {
+    let label = label.as_ref();
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(14.),
+        INK,
+        (ui.max_rect().width() - 36.).max(1.),
+    );
+    let size = vec2(galley.size().x + 36., galley.size().y.max(26.) + 4.);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, label)
+    });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected || response.hovered() {
+            painter.rect_filled(rect, 5, if selected { SELECTED } else { TILE });
+        }
+        if response.has_focus() {
+            border(ui, rect, 5, GREEN);
+        }
+        let center = pos2(rect.left() + 13., rect.center().y);
+        painter.circle_stroke(
+            center,
+            8.,
+            Stroke::new(1.5, if selected { GREEN } else { SOFT }),
+        );
+        if selected {
+            painter.circle_filled(center, 4., GREEN);
+        }
+        painter.galley(
+            pos2(rect.left() + 28., rect.center().y - galley.size().y * 0.5),
+            galley,
+            INK,
+        );
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(in crate::ui) fn radio_value<T: PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    choice: T,
+    label: impl AsRef<str>,
+) -> Response {
+    let mut response = radio_choice(ui, *value == choice, label);
+    if response.clicked() && *value != choice {
+        *value = choice;
+        response.mark_changed();
+    }
+    response
 }
 
 fn snap(n: i32, lo: i32, hi: i32, step: i32) -> i32 {
@@ -103,8 +176,47 @@ pub(in crate::ui) fn amount<T: Copy + Into<i32> + TryFrom<i32>>(
     unit: &str,
     enabled: bool,
 ) -> bool {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.), 70.), Sense::hover());
-    placed(ui, r, id, value, bounds, step, unit, enabled)
+    let width = ui.available_width().max(60.);
+    let (lo, hi) = ((*bounds.start()).into(), (*bounds.end()).into());
+    let compact = compact_numeric_fits(ui, width, lo, hi, unit);
+    let height = if compact { 50. } else { 70. };
+    let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    placed_labels(
+        ui,
+        r,
+        id,
+        value,
+        bounds,
+        step,
+        (unit, None),
+        enabled,
+        compact,
+    )
+}
+
+fn scale_label(n: i32, unit: &str) -> String {
+    if unit == " min" {
+        trf!("{0} min", n)
+    } else {
+        format!("{n}{unit}")
+    }
+}
+
+fn badge_width(lo: i32, hi: i32) -> f32 {
+    ((lo.to_string().len().max(hi.to_string().len()) as f32 * 8.) + 12.).max(26.)
+}
+
+/// Use a stable central value badge and put both endpoints on its row.
+/// If the translated endpoint labels cannot clear the badge, keep the
+/// traditional three-row layout rather than truncating a range.
+fn compact_numeric_fits(ui: &Ui, width: f32, lo: i32, hi: i32, unit: &str) -> bool {
+    let label_width = |n| {
+        ui.painter()
+            .layout_no_wrap(scale_label(n, unit), FontId::proportional(14.), INK)
+            .size()
+            .x
+    };
+    width >= badge_width(lo, hi) + 2. * (label_width(lo).max(label_width(hi)) + 8.)
 }
 
 // Numeric entry commits only on Enter or focus loss. In particular, typing
@@ -123,7 +235,7 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
     unit: &str,
     enabled: bool,
 ) -> bool {
-    placed_labels(ui, r, id, value, bounds, step, (unit, None), enabled)
+    placed_labels(ui, r, id, value, bounds, step, (unit, None), enabled, false)
 }
 
 /// Five discrete wheel steps, with keyboard and pointer access.
@@ -154,7 +266,7 @@ pub(in crate::ui) fn labeled_level(
             .x
     });
     let labels = (r.width() >= 2. * lo.max(hi) + mid + 12.).then_some(labels);
-    placed_labels(ui, r, name, level, 1..=max, 1, ("", labels), true)
+    placed_labels(ui, r, name, level, 1..=max, 1, ("", labels), true, false)
 }
 
 #[expect(
@@ -170,6 +282,7 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
     step: i32,
     (unit, labels): (&str, Option<[&str; 3]>),
     enabled: bool,
+    compact: bool,
 ) -> bool {
     let (lo, hi) = ((*bounds.start()).into(), (*bounds.end()).into());
     if hi <= lo || step <= 0 || r.width() <= 16. {
@@ -191,11 +304,14 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
     if changed {
         n = snap((lo as f32 + fraction * span).round() as i32, lo, hi, step);
     }
-    // Clamp the value field to the card while leaving the thumb at the endpoint.
-    let width = ((lo.to_string().len().max(hi.to_string().len()) as f32 * 8.) + 12.)
-        .max(26.)
-        .min(r.width());
-    let x = r.left() + 8. + (r.width() - 16.) * ((n as f32 - lo as f32) / span);
+    // Compact cards use a fixed value position, independent of the
+    // current thumb. Positioned legacy sliders retain their original layout.
+    let width = badge_width(lo, hi).min(r.width());
+    let x = if compact {
+        r.center().x
+    } else {
+        r.left() + 8. + (r.width() - 16.) * ((n as f32 - lo as f32) / span)
+    };
     let badge = Rect::from_min_size(
         pos2(
             (x - width / 2.).clamp(r.left(), (r.right() - width).max(r.left())),
@@ -223,13 +339,9 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
         ] {
             text(
                 ui,
-                pos2(x, r.top() + 57.),
+                pos2(x, r.top() + if compact { 11. } else { 57. }),
                 a,
-                if unit == " min" {
-                    trf!("{0} min", n)
-                } else {
-                    format!("{n}{unit}")
-                },
+                scale_label(n, unit),
                 14.,
                 ink,
             );
@@ -323,6 +435,140 @@ fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Opt
 mod tests {
     use super::*;
     #[test]
+    fn shared_radio_rows_select_once_and_respect_disabled_state() {
+        use std::cell::Cell;
+        let ctx = Context::default();
+        let target = Cell::new(Pos2::ZERO);
+        let mut picked = 0;
+        let mut changes = 0;
+        let mut draw = |enabled, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 350.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    radio_value(ui, &mut picked, 0, "Always On");
+                    let row = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            radio_value(ui, &mut picked, 1, "Smart Switcher")
+                        })
+                        .inner;
+                    target.set(row.rect.center());
+                    changes += usize::from(row.changed());
+                },
+            );
+        };
+        for enabled in [false, true, true] {
+            draw(enabled, vec![]);
+            let pos = target.get();
+            draw(enabled, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    enabled,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            draw(enabled, vec![]);
+        }
+        assert_eq!(picked, 1);
+        assert_eq!(changes, 1);
+    }
+
+    #[test]
+    fn inline_fixed_header_switch_is_painted_before_the_label() {
+        let ctx = Context::default();
+        for label in ["SMART DIMMING", "SMART POLLING RATE SWITCHER"] {
+            let mut on = true;
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                leading_header_switch(ui, &mut on, label);
+            });
+            let text = frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Text(t) if t.galley.text() == label => Some(t),
+                    _ => None,
+                })
+                .expect("header label");
+            let toggle = frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Rect(r)
+                        if r.fill == GREEN && (r.rect.size() - vec2(32., 18.)).length() < 0.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("header switch");
+            assert!((text.pos.x - toggle.right() - HEADER_SWITCH_GAP).abs() < 0.5);
+            assert!(on);
+        }
+    }
+
+    #[test]
+    fn compact_amount_keeps_the_value_and_endpoints_on_one_row() {
+        let ctx = Context::default();
+        for (width, compact) in [(80., false), (240., true), (520., true)] {
+            for mut value in [0, 50, 100] {
+                let original = value;
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    let mut card =
+                        child(ui, rect(Pos2::ZERO, 0., 0., width, 200.), "numeric-layout");
+                    assert_eq!(compact_numeric_fits(&card, width, 0, 100, "%"), compact);
+                    let start = card.cursor().top();
+                    assert!(!amount(
+                        &mut card,
+                        "numeric",
+                        &mut value,
+                        0..=100,
+                        1,
+                        "%",
+                        true,
+                    ));
+                    let height = card.cursor().top() - start;
+                    assert!(height >= if compact { 50. } else { 70. });
+                    assert!(height < if compact { 65. } else { 85. });
+                });
+                assert_eq!(value, original);
+                let find = |label: &str| {
+                    frame
+                        .shapes
+                        .iter()
+                        .find_map(|item| match &item.shape {
+                            Shape::Text(t) if t.galley.text() == label => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .expect("numeric slider label")
+                };
+                let (lo, badge, hi) = (find("0%"), find(&value.to_string()), find("100%"));
+                if compact {
+                    assert!(lo.right() + 4. < badge.left());
+                    assert!(badge.right() + 4. < hi.left());
+                    assert!((lo.center().y - badge.center().y).abs() < 3.);
+                    assert!((hi.center().y - badge.center().y).abs() < 3.);
+                    assert!((badge.center().x - width / 2.).abs() < 2.);
+                } else {
+                    assert!(lo.top() > badge.bottom());
+                    assert!(hi.top() > badge.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn typed_values_commit_once_and_escape_discards_an_unfinished_edit() {
         let ctx = Context::default();
         let mut n = 40u8;
@@ -360,6 +606,59 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         for (x, input, end) in [(142., "100", Key::Enter), (302., "25", Key::Escape)] {
+            let pos = pos2(x, 31.);
+            frame(Some(Event::PointerMoved(pos)));
+            for pressed in [true, false] {
+                frame(Some(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }));
+            }
+            frame(None);
+            for digit in input.chars() {
+                frame(Some(Event::Text(digit.to_string())))
+            }
+            frame(Some(key(end, true)));
+            frame(Some(key(end, false)));
+            frame(None);
+        }
+        assert_eq!(commits, [100]);
+        assert_eq!(n, 100);
+    }
+
+    #[test]
+    fn compact_numeric_entry_commits_once_and_escape_discards() {
+        let ctx = Context::default();
+        let mut n = 40u8;
+        let mut commits = vec![];
+        let mut frame = |event: Option<Event>| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events: event.into_iter().collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut card =
+                        child(ui, rect(Pos2::ZERO, 20., 20., 300., 120.), "compact-entry");
+                    if amount(&mut card, "level", &mut n, 0..=100, 1, "%", true) {
+                        commits.push(n)
+                    }
+                },
+            );
+        };
+        frame(None);
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (x, input, end) in [(170., "100", Key::Enter), (170., "25", Key::Escape)] {
             let pos = pos2(x, 31.);
             frame(Some(Event::PointerMoved(pos)));
             for pressed in [true, false] {

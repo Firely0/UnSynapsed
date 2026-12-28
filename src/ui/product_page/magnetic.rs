@@ -486,8 +486,7 @@ impl Editor {
                         .then_some(first)
                 });
                 ui.add_enabled_ui(selected, |ui| {
-                    if ui
-                        .radio(current == Some(Switch::Razer), "Razer   ·   4.0 mm")
+                    if radio_choice(ui, current == Some(Switch::Razer), "Razer   ·   4.0 mm")
                         .clicked()
                         && current != Some(Switch::Razer)
                     {
@@ -503,20 +502,20 @@ impl Editor {
                     } else {
                         None
                     };
-                    if ui
-                        .radio(
-                            mm.is_some(),
-                            mm.map_or_else(
-                                || tr("Generic").to_string(),
-                                |n| {
-                                    trf!(
-                                        "Generic   ·   {0} mm",
-                                        format_args!("{:.1}", f32::from(n) / 10.)
-                                    )
-                                },
-                            ),
-                        )
-                        .clicked()
+                    if radio_choice(
+                        ui,
+                        mm.is_some(),
+                        mm.map_or_else(
+                            || tr("Generic").to_string(),
+                            |n| {
+                                trf!(
+                                    "Generic   ·   {0} mm",
+                                    format_args!("{:.1}", f32::from(n) / 10.)
+                                )
+                            },
+                        ),
+                    )
+                    .clicked()
                     {
                         self.travel = mm.unwrap_or(40);
                         self.prompt = Dialog::Generic;

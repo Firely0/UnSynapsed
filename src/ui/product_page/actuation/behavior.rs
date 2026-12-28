@@ -18,8 +18,8 @@ impl Editor {
     ) -> Option<Interrupt> {
         let mut edit = None;
         card(ui, |ui| {
-            heading(ui, tr("MACRO & KEYSTROKE INTERRUPTION"));
             if let Some(e) = snapshot.and_then(|s| s.interruption_error.as_ref()) {
+                heading(ui, tr("MACRO & KEYSTROKE INTERRUPTION"));
                 caption(
                     ui,
                     trf!("Unable to read interruption settings. {0}", notice(e)),
@@ -29,6 +29,7 @@ impl Editor {
             let mixed = snapshot.is_some_and(|s| s.mixed_interruption);
             let original = values.interruption.clone().unwrap_or_default();
             let mut rule = self.pending.take().unwrap_or_else(|| original.clone());
+            let header = CardHeaderSwitch::reserve(ui, tr("MACRO & KEYSTROKE INTERRUPTION"), None);
             caption(
                 ui,
                 tr("Stop a macro or dynamic keystroke by pressing another key."),
@@ -38,16 +39,13 @@ impl Editor {
             }
             let mut cancel = false;
             ui.add_enabled_ui(ready, |ui| {
-                ui.checkbox(&mut rule.enabled, tr("Enable interruption"));
+                header.show(ui, &mut rule.enabled, tr("Enable interruption"));
                 ui.add_enabled_ui(rule.enabled, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .radio_value(&mut rule.dedicated, false, tr("Any key"))
-                            .changed()
-                        {
+                        if radio_value(ui, &mut rule.dedicated, false, tr("Any key")).changed() {
                             rule.keys.clear();
                         }
-                        ui.radio_value(&mut rule.dedicated, true, tr("Dedicated keys"));
+                        radio_value(ui, &mut rule.dedicated, true, tr("Dedicated keys"));
                     });
                 });
                 let keys: BTreeMap<_, _> = p
@@ -123,30 +121,29 @@ impl Editor {
             return (!delta.empty()).then_some(delta);
         }
         let have_keys = interrupts(p.pid);
-        ui.columns(if have_keys { 2 } else { 1 }, |cols| {
-            card(&mut cols[0], |ui| {
-                heading(ui, tr("SWITCH DEAD-ZONE"));
-                if let Some(e) = snapshot.and_then(|s| s.zone_error.as_ref()) {
-                    caption(ui, trf!("Unable to read switch dead-zone. {0}", notice(e)));
-                    return;
-                }
-                caption(
-                    ui,
-                    tr("Choose how the switches respond near the bottom of a press."),
-                );
-                ui.add_enabled_ui(ready, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let mut zone = values.dead_zone.unwrap_or_default();
-                        for v in Zone::ALL {
-                            if ui.selectable_value(&mut zone, v, v.label()).changed() {
-                                delta.dead_zone = Some(zone);
-                            }
+        let split = have_keys || super::super::controller::available(p);
+        shared_card_columns(ui, if have_keys { 2 } else { 1 }, split, |ui, index| {
+            if index == 0 {
+                card(ui, |ui| {
+                    heading(ui, tr("SWITCH DEAD-ZONE"));
+                    if let Some(e) = snapshot.and_then(|s| s.zone_error.as_ref()) {
+                        caption(ui, trf!("Unable to read switch dead-zone. {0}", notice(e)));
+                        return;
+                    }
+                    caption(
+                        ui,
+                        tr("Choose how the switches respond near the bottom of a press."),
+                    );
+                    ui.add_enabled_ui(ready, |ui| {
+                        let zone = values.dead_zone.unwrap_or_default();
+                        let labels = Zone::ALL.map(|v| tr(v.label()));
+                        if let Some(index) = option_strip(ui, &labels, zone as usize) {
+                            delta.dead_zone = Some(Zone::ALL[index]);
                         }
                     });
                 });
-            });
-            if have_keys {
-                delta.interruption = self.interruption(&mut cols[1], p, values, snapshot, ready);
+            } else {
+                delta.interruption = self.interruption(ui, p, values, snapshot, ready);
             }
         });
         (!delta.empty()).then_some(delta)

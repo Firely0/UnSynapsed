@@ -349,10 +349,9 @@ fn stages(ui: &mut Ui, w: &mut Wheel) {
 fn options(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) {
     card(ui, |ui| {
         heading(ui, tr("Scroll Options"));
-        ui.add_enabled(
-            draft.wheel.active == 4,
-            Checkbox::new(&mut draft.accel, tr(ACCEL)),
-        );
+        ui.add_enabled_ui(draft.wheel.active == 4, |ui| {
+            field_switch(ui, &mut draft.accel, tr(ACCEL));
+        });
         caption(ui, tr("Select Smooth Scroll to adjust acceleration."));
         if editor.live.as_ref().is_some_and(|s| s.accel.is_none()) {
             caption(
@@ -428,7 +427,7 @@ fn haptics(ui: &mut Ui, w: &mut Wheel, dir: &mut usize) {
         let custom = w.active == CUSTOM;
         if custom {
             ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut w.linked, tr("Link curves")).changed() && w.linked {
+                if check_option(ui, &mut w.linked, tr("Link curves")).changed() && w.linked {
                     w.curves[1 - *dir] = w.curves[*dir].reflected();
                 }
                 ui.selectable_value(dir, 0, tr("Scroll up"));

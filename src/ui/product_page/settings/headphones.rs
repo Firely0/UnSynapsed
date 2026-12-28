@@ -15,6 +15,17 @@ use eframe::egui;
 const ENHANCE: &str = "Enhancement";
 const COMBO: &str = "Audio Enhancement";
 const SPATIAL: &str = "Enabled";
+
+/// Demo and calibration edit the same existing spatial preference. The
+/// master is implicit in the editor, not a separate field in the card data.
+pub(super) fn spatial_master(p: &Product, section: &str, name: &str) -> bool {
+    spatial::supported(p.pid)
+        && matches!(
+            (section, name),
+            ("Demo", HEADPHONES) | ("Calibration", CALIBRATION)
+        )
+}
+
 pub(super) fn enhancement(name: &str) -> bool {
     matches!(
         name,
@@ -153,7 +164,15 @@ fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
     }
 }
 
-fn enhance(ui: &mut Ui, g: &Group, form: &mut Form, section: &str) {
+fn enhance(
+    ui: &mut Ui,
+    g: &Group,
+    form: &mut Form,
+    section: &str,
+    header: Option<CardHeaderSwitch>,
+) {
+    let header = header
+        .filter(|_| g.name != COMBO && g.fields.iter().filter(|f| f.kind == "range").count() == 1);
     for f in &g.fields {
         if f.kind != "range" {
             continue;
@@ -172,8 +191,9 @@ fn enhance(ui: &mut Ui, g: &Group, form: &mut Form, section: &str) {
         let amount_key = key(section, g.name, &f.label);
         let mut value = num(form, &amount_key, 55).clamp(f.min, f.max);
         ui.push_id(&k, |ui| {
-            if field_switch(
+            if master_switch(
                 ui,
+                header,
                 &mut enabled,
                 if g.name == COMBO {
                     tr(name)
@@ -336,8 +356,13 @@ fn panel(
     height: bool,
     focus: &mut Focus,
     playing: Option<u8>,
+    header: Option<CardHeaderSwitch>,
 ) {
-    switch(ui, form, &spatial::field(SPATIAL), "Spatial Audio", true);
+    let key = spatial::field(SPATIAL);
+    let mut on = yes(form, &key, true);
+    if master_switch(ui, header, &mut on, tr("Spatial Audio")).changed() {
+        form.set(key, Preference::Toggle(on));
+    }
     if height {
         if let Some(i) = option_strip(
             ui,
@@ -385,7 +410,7 @@ fn panel(
             if amount(ui, "distance", &mut distance, 1..=100, 1, "", true) {
                 form.set(k, Preference::Number(distance));
             }
-            if command(ui, tr("Reset calibration")).clicked() {
+            if card_action_row(ui, None, &[tr("Reset calibration")]) == Some(0) {
                 for pos in POINTS {
                     form.set(
                         spatial::field(pos.code),
@@ -423,10 +448,10 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
         (1, "Playback source", &mut r.source),
     ] {
         ui.label(tr(title));
-        egui::ComboBox::from_id_salt(("headphone-route", n))
-            .width(ui.available_width().min(410.))
-            .truncate()
-            .selected_text(slot.map_or(
+        card_combo(
+            ui,
+            ("headphone-route", n),
+            slot.map_or(
                 if n == 0 {
                     tr("Choose output")
                 } else {
@@ -437,29 +462,30 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
                     }
                 },
                 |id| list.label(id),
-            ))
-            .show_ui(ui, |ui| {
-                if n == 1 {
-                    ui.selectable_value(
-                        slot,
-                        None,
-                        if software {
-                            tr("Choose source")
-                        } else {
-                            tr("Test sounds only")
-                        },
-                    );
-                }
-                for o in &list.available {
-                    if if n == 0 {
-                        target.render_product(o.pid)
+            ),
+        )
+        .show_ui(ui, |ui| {
+            if n == 1 {
+                ui.selectable_value(
+                    slot,
+                    None,
+                    if software {
+                        tr("Choose source")
                     } else {
-                        o.pid != Some(target.pid) && target.rear != Some(o.key)
-                    } {
-                        ui.selectable_value(slot, Some(o.key), &o.label);
-                    }
+                        tr("Test sounds only")
+                    },
+                );
+            }
+            for o in &list.available {
+                if if n == 0 {
+                    target.render_product(o.pid)
+                } else {
+                    o.pid != Some(target.pid) && target.rear != Some(o.key)
+                } {
+                    ui.selectable_value(slot, Some(o.key), &o.label);
                 }
-            });
+            }
+        });
     }
     if !list.available.iter().any(|o| target.render_product(o.pid)) {
         caption(ui, tr("Connect this device to select a playback output."));
@@ -607,16 +633,23 @@ impl App {
             }
         }
     }
-    pub(super) fn playback_effect(&mut self, ui: &mut Ui, p: &Product, form: &mut Form, g: &Group) {
+    pub(super) fn playback_effect(
+        &mut self,
+        ui: &mut Ui,
+        p: &Product,
+        form: &mut Form,
+        g: &Group,
+        header: Option<CardHeaderSwitch>,
+    ) {
         self.local_gesture(ui, p, form, |ui, form| {
             if g.name == FOCUS {
                 let k = key(SOUND, FOCUS, "Enabled");
                 let mut enabled = yes(form, &k, false);
-                if field_switch(ui, &mut enabled, tr("Enabled")).changed() {
+                if master_switch(ui, header, &mut enabled, tr("Enabled")).changed() {
                     form.set(k, Preference::Toggle(enabled));
                 }
             } else {
-                enhance(ui, g, form, SOUND);
+                enhance(ui, g, form, SOUND, header);
             }
         });
         caption(
@@ -624,9 +657,16 @@ impl App {
             tr("Applies to the monitored audio. Start local audio processing under Game Profiles."),
         );
     }
-    pub(super) fn headphone_card(&mut self, ui: &mut Ui, p: &Product, form: &mut Form, g: &Group) {
+    pub(super) fn headphone_card(
+        &mut self,
+        ui: &mut Ui,
+        p: &Product,
+        form: &mut Form,
+        g: &Group,
+        header: Option<CardHeaderSwitch>,
+    ) {
         if enhancement(g.name) {
-            self.local_gesture(ui, p, form, |ui, f| enhance(ui, g, f, ENHANCE));
+            self.local_gesture(ui, p, form, |ui, f| enhance(ui, g, f, ENHANCE, header));
             return;
         }
         let profile = self
@@ -648,7 +688,7 @@ impl App {
             .filter(|s| s.route.pid == p.pid)
             .and_then(|s| s.channel());
         self.local_gesture(ui, p, form, |ui, f| {
-            panel(ui, g, f, height, &mut focus, playing)
+            panel(ui, g, f, height, &mut focus, playing, header)
         });
         ui.data_mut(|d| d.insert_temp(id, focus));
         if self.processing_apps() {
@@ -774,6 +814,74 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn spatial_master_in_header_preserves_the_shared_preference() {
+        let p = &crate::catalog::PRODUCTS[&1398];
+        assert!(spatial_master(p, "Demo", HEADPHONES));
+        assert!(spatial_master(p, "Calibration", CALIBRATION));
+        assert!(!spatial_master(p, "Enhancement", "Bass Boost"));
+        let group = Group {
+            name: HEADPHONES,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        };
+        let ctx = Context::default();
+        let mut form = Form::default();
+        let mut focus = Focus::default();
+        let center = std::cell::Cell::new(Pos2::ZERO);
+        let mut draw = |form: &mut Form, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 600., 500.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut card =
+                        child(ui, rect(Pos2::ZERO, 0., 0., 350., 500.), "spatial-master");
+                    let slot = CardHeaderSwitch::reserve(&mut card, tr(HEADPHONES), None);
+                    center.set(slot.switch_center());
+                    panel(&mut card, &group, form, false, &mut focus, None, Some(slot));
+                },
+            )
+        };
+        let first = draw(&mut form, vec![]);
+        assert!(form.draft.is_empty());
+        assert!(yes(&form, &spatial::field(SPATIAL), true));
+        let title = crate::i18n::uppercase(tr(HEADPHONES));
+        assert_eq!(
+            first
+                .shapes
+                .iter()
+                .filter(|item| matches!(
+                    &item.shape, Shape::Text(t)
+                        if t.galley.text() == title || t.galley.text() == tr("Spatial Audio")
+                ))
+                .count(),
+            1
+        );
+        let pos = center.get();
+        draw(&mut form, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw(
+                &mut form,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(
+            form.get(&spatial::field(SPATIAL)),
+            Some(&Preference::Toggle(false))
+        );
+        assert_eq!(form.draft.len(), 1);
+    }
+
     #[test]
     fn rear_angles_never_flip_across_the_seam() {
         assert_eq!(drag_angle(direction(-176.), 3), 180);

@@ -59,8 +59,8 @@ impl Panel {
             field_switch(ui, &mut s.media, tr("Media information"));
             ui.add_enabled_ui(s.media, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut s.bottom, false, tr("Top"));
-                    ui.radio_value(&mut s.bottom, true, tr("Bottom"));
+                    radio_value(ui, &mut s.bottom, false, tr("Top"));
+                    radio_value(ui, &mut s.bottom, true, tr("Bottom"));
                 });
             });
         });

@@ -6,10 +6,12 @@ mod chart;
 mod fields;
 pub(super) use chart::frequency_chart;
 pub(super) use fields::{
-    amount, check_option, field_switch, header_switch, labeled_level, wheel_amount,
+    amount, check_option, field_switch, header_switch, labeled_level, leading_header_switch,
+    radio_choice, radio_value, wheel_amount,
 };
 
 const WORKSPACE_WIDTH: f32 = 1280.;
+pub(super) const HEADER_SWITCH_GAP: f32 = 6.;
 
 /// Editing text must leave the menu open. Its command buttons call close
 /// explicitly after a selection.
@@ -202,26 +204,154 @@ pub(super) fn input_line(
     ui.painter().layout_job(job)
 }
 
+// Flow cards share the same surface, readable gutters and spacing. Width is
+// chosen by the page, not by shrinking fonts, sliders or hit targets.
+pub(super) const CARD_COLUMN_GAP: f32 = 20.;
+pub(super) const CARD_GRID_BREAKPOINT: f32 = 880.;
+
+pub(super) fn card_column_width(full: f32, pair: bool) -> f32 {
+    if pair {
+        (full - CARD_COLUMN_GAP) / 2.
+    } else {
+        full
+    }
+}
+
+pub(super) fn centered_card_grid(ui: &mut Ui, width: f32, show: impl FnOnce(&mut Ui)) {
+    let indent = ((ui.available_width() - width) / 2.).max(0.);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
+        ui.add_space(indent);
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 10.;
+            show(ui);
+        });
+    });
+}
+
+pub(super) fn shared_card_columns(
+    ui: &mut Ui,
+    count: usize,
+    split: bool,
+    mut render: impl FnMut(&mut Ui, usize),
+) {
+    let full = ui.available_width();
+    if split && full >= CARD_GRID_BREAKPOINT {
+        let width = card_column_width(full, true);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_COLUMN_GAP;
+            for i in 0..count {
+                ui.push_id(i, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        render(ui, i);
+                    });
+                });
+            }
+        });
+    } else {
+        for i in 0..count {
+            ui.push_id(i, |ui| render(ui, i));
+        }
+    }
+}
+pub(super) const CARD_GAP: f32 = 16.;
+pub(super) const CARD_PADDING: i8 = 24;
+const CARD_RADIUS: u8 = 7;
+pub(super) const CARD_HEADER_HEIGHT: f32 = 26.;
+const CARD_HEADER_GAP: f32 = 6.;
+
+// Reserve room for the first header in a profile card only. Later
+// headings and controls can use the full interior width.
+const CARD_HEADER_ACCESSORIES: f32 = 52.;
+fn card_header_id() -> Id {
+    Id::new("shared-card-heading")
+}
+pub(super) fn begin_card_header(ui: &Ui) {
+    ui.data_mut(|d| d.insert_temp(card_header_id(), (true, None::<f32>)));
+}
+fn card_header_pending(ui: &Ui) -> bool {
+    ui.data(|d| {
+        d.get_temp::<(bool, Option<f32>)>(card_header_id())
+            .is_some_and(|s| s.0)
+    })
+}
+fn take_card_header_space(ui: &Ui) -> f32 {
+    if !card_header_pending(ui) {
+        return 0.;
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(
+            card_header_id(),
+            (false, Some(ui.cursor().top() + CARD_HEADER_HEIGHT / 2.)),
+        )
+    });
+    CARD_HEADER_ACCESSORIES
+}
+fn card_header_center(ui: &Ui, center: f32) {
+    ui.data_mut(|d| d.insert_temp(card_header_id(), (false, Some(center))));
+}
+pub(super) fn finish_card_header(ui: &Ui) -> Option<f32> {
+    ui.data_mut(|d| {
+        d.remove_temp::<(bool, Option<f32>)>(card_header_id())
+            .and_then(|s| s.1)
+    })
+}
+
+pub(super) fn header_row<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+    let reserve = take_card_header_space(ui);
+    if reserve == 0. {
+        return ui.horizontal_wrapped(inside);
+    }
+    let width = (ui.available_width() - reserve).max(1.);
+    let row = ui.allocate_ui_with_layout(
+        vec2(width, CARD_HEADER_HEIGHT),
+        Layout::left_to_right(Align::Center).with_main_wrap(true),
+        |ui| {
+            ui.set_width(width);
+            inside(ui)
+        },
+    );
+    card_header_center(ui, row.response.rect.top() + CARD_HEADER_HEIGHT / 2.);
+    row
+}
+
+pub(super) fn card_frame<R>(
+    ui: &mut Ui,
+    padding: i8,
+    inside: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<R> {
+    Frame::new()
+        .fill(PANEL)
+        .corner_radius(CARD_RADIUS)
+        .inner_margin(Margin::same(padding))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(8., 7.);
+            inside(ui)
+        })
+}
+
 pub(super) fn card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
-    card_with_margin(ui, 24, 12., inside);
+    card_frame(ui, CARD_PADDING, inside);
+    ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.));
 }
 
 pub(super) fn compact_card<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> R {
-    card_with_margin(ui, 16, 8., inside)
-}
-
-fn card_with_margin<R>(ui: &mut Ui, margin: i8, gap: f32, inside: impl FnOnce(&mut Ui) -> R) -> R {
-    let frame = Frame::new()
-        .fill(PANEL)
-        .corner_radius(5)
-        .inner_margin(Margin::same(margin))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            inside(ui)
-        });
-    ui.add_space(gap);
+    let frame = card_frame(ui, 16, inside);
+    ui.add_space((12. - ui.spacing().item_spacing.y).max(0.));
     frame.inner
 }
+
+// Shared status row; callers own the busy condition and its recovery action.
+pub(super) fn loading_row(ui: &mut Ui, label: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spinner();
+        caption(ui, label);
+    });
+}
+
 /// A main device card whose heading is also its disclosure control.
 pub(super) fn expandable_card(
     ui: &mut Ui,
@@ -233,8 +363,10 @@ pub(super) fn expandable_card(
         let id = ui.make_persistent_id(state_key);
         let mut state =
             collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(ui.available_width(), CARD_HEADER_HEIGHT),
+            Sense::click(),
+        );
         if response.clicked() {
             state.set_open(!state.is_open());
         }
@@ -387,6 +519,19 @@ pub(super) fn heading_with_live_status(
 }
 fn polling_heading(ui: &mut Ui, title: &str, saved: Option<&str>, live: Option<(&str, &str)>) {
     let title = uppercase(title);
+    if card_header_pending(ui) {
+        header_row(ui, |ui| {
+            ui.label(RichText::new(title.as_str()).size(15.).color(GREEN));
+            if let Some((live, detail)) = live {
+                header_status(ui, live, true).on_hover_text(detail);
+            }
+            if let Some(saved) = saved {
+                header_status(ui, saved, false);
+            }
+        });
+        ui.add_space(CARD_HEADER_GAP);
+        return;
+    }
     let measure = |label: &str, size, color| {
         ui.painter()
             .layout_no_wrap(label.to_owned(), FontId::proportional(size), color)
@@ -422,25 +567,211 @@ fn polling_heading(ui: &mut Ui, title: &str, saved: Option<&str>, live: Option<(
             header_status(ui, live, true).on_hover_text(detail);
         }
     }
-    ui.add_space(6.);
+    ui.add_space(CARD_HEADER_GAP);
 }
 pub(super) fn software_heading(ui: &mut Ui, title: &str) {
-    ui.horizontal_wrapped(|ui| {
+    header_row(ui, |ui| {
         ui.label(RichText::new(uppercase(title)).size(15.).color(GREEN));
-        FeatureDisclosure::software_with_origin(true, false).show(ui);
+        FeatureDisclosure::software_with_origin(true, false).show_inline(ui);
     });
-    ui.add_space(6.);
+    ui.add_space(CARD_HEADER_GAP);
 }
 pub(super) fn product_heading(ui: &mut Ui, name: &str) {
     draw_heading(ui, name.to_uppercase());
 }
 fn draw_heading(ui: &mut Ui, title: String) {
-    ui.label(RichText::new(title).size(15.).color(GREEN));
-    ui.add_space(6.);
+    if card_header_pending(ui) {
+        header_row(ui, |ui| {
+            ui.label(RichText::new(title).size(15.).color(GREEN))
+        });
+    } else {
+        ui.label(RichText::new(title).size(15.).color(GREEN));
+    }
+    ui.add_space(CARD_HEADER_GAP);
 }
+/// All master switches lead the heading, including dynamic mode titles.
+#[derive(Clone, Copy)]
+pub(super) struct CardHeaderSwitch {
+    title: Rect,
+    rect: Rect,
+    shape: eframe::egui::layers::ShapeIdx,
+}
+impl CardHeaderSwitch {
+    pub(super) fn reserve(ui: &mut Ui, title: &str, alternate: Option<&str>) -> Self {
+        let reserve = take_card_header_space(ui);
+        let room = (ui.available_width() - 32. - HEADER_SWITCH_GAP - reserve.max(18.)).max(1.);
+        let layout = |ui: &Ui, name: &str| {
+            ui.painter()
+                .layout(uppercase(name), FontId::proportional(15.), GREEN, room)
+        };
+        let normal = layout(ui, title);
+        let other = alternate.map(|name| layout(ui, name));
+        let height = other
+            .as_ref()
+            .map_or(normal.size().y, |g| g.size().y.max(normal.size().y))
+            .max(CARD_HEADER_HEIGHT);
+        let (row, _) =
+            ui.allocate_exact_size(vec2(32. + HEADER_SWITCH_GAP + room, height), Sense::hover());
+        if reserve > 0. {
+            card_header_center(ui, row.center().y);
+        }
+        let (title_x, title_width, switch_x) =
+            (row.left() + 32. + HEADER_SWITCH_GAP, room, row.left());
+        let rect = Rect::from_min_size(pos2(switch_x, row.center().y - 13.), vec2(32., 26.));
+        let title = Rect::from_min_size(pos2(title_x, row.top()), vec2(title_width, height));
+        let at = pos2(title.left(), title.center().y - normal.size().y / 2.);
+        let shape = ui
+            .painter()
+            .with_clip_rect(title)
+            .add(Shape::galley(at, normal, GREEN));
+        ui.add_space(CARD_HEADER_GAP);
+        Self { title, rect, shape }
+    }
+
+    #[cfg(test)]
+    pub(super) fn switch_center(self) -> Pos2 {
+        self.rect.center()
+    }
+
+    pub(super) fn show(self, ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+        let mut header = child(ui, self.rect, "card-header-switch");
+        header_switch(&mut header, on, label)
+    }
+
+    /// Preserve the indeterminate display for multi-key selections.
+    pub(super) fn show_mixed(
+        self,
+        ui: &mut Ui,
+        on: &mut bool,
+        label: &str,
+        mixed: bool,
+    ) -> Response {
+        if !mixed {
+            return self.show(ui, on, label);
+        }
+        let mut header = child(ui, self.rect, "card-header-mixed");
+        let response = header.add(Checkbox::new(on, "").indeterminate(true));
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *on, label)
+        });
+        response.on_hover_text(label)
+    }
+
+    pub(super) fn dynamic(
+        self,
+        ui: &mut Ui,
+        on: &mut bool,
+        off_title: &str,
+        on_title: &str,
+    ) -> Response {
+        let response = self.show(ui, on, on_title);
+        let title = if *on || response.hovered() {
+            on_title
+        } else {
+            off_title
+        };
+        let galley = ui.painter().layout(
+            uppercase(title),
+            FontId::proportional(15.),
+            GREEN,
+            self.title.width(),
+        );
+        let at = pos2(
+            self.title.left(),
+            self.title.center().y - galley.size().y / 2.,
+        );
+        ui.painter()
+            .with_clip_rect(self.title)
+            .set(self.shape, Shape::galley(at, galley, GREEN));
+        response
+    }
+}
+pub(super) fn master_switch(
+    ui: &mut Ui,
+    slot: Option<CardHeaderSwitch>,
+    on: &mut bool,
+    label: &str,
+) -> Response {
+    if let Some(slot) = slot {
+        slot.show(ui, on, label)
+    } else {
+        field_switch(ui, on, label)
+    }
+}
+/// Non-interactive key legends for physical shortcut instructions.
+pub(super) fn shortcut_keycaps(ui: &mut Ui, keys: &[&str]) {
+    ui.horizontal_wrapped(|ui| {
+        for (index, key) in keys.iter().enumerate() {
+            if index != 0 {
+                ui.label("+");
+            }
+            let visuals = ui.visuals().widgets.inactive;
+            Frame::new()
+                .fill(visuals.bg_fill)
+                .stroke(visuals.bg_stroke)
+                .corner_radius(4)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(*key).monospace().strong());
+                });
+        }
+    });
+}
+
 pub(super) fn caption(ui: &mut Ui, t: impl Into<String>) {
     ui.label(RichText::new(t).size(13.).color(SOFT));
 }
+// A single centered row for a caption and trailing actions. Long
+// translations can put the caption above the actions instead of clipping.
+pub(super) fn card_action_row(ui: &mut Ui, label: Option<&str>, actions: &[&str]) -> Option<usize> {
+    let gap = ui.spacing().item_spacing.x;
+    let needed: f32 = actions
+        .iter()
+        .map(|text| {
+            (text_width(ui, text, 14.) + 2. * ui.spacing().button_padding.x)
+                .max(ui.spacing().interact_size.x)
+                + gap
+        })
+        .sum();
+    let inline =
+        label.is_none_or(|text| text_width(ui, text, 13.) + gap + needed <= ui.available_width());
+    if !inline && let Some(text) = label {
+        caption(ui, text);
+    }
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        if inline && let Some(text) = label {
+            caption(ui, text);
+        }
+        trailing_card_actions(ui, |ui| {
+            for (i, &text) in actions.iter().enumerate() {
+                if command(ui, text).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+    });
+    clicked
+}
+
+pub(super) fn card_combo(
+    ui: &Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    selected: impl Into<WidgetText>,
+) -> ComboBox {
+    ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width((ui.available_width() - 24.).max(1.))
+        .truncate()
+}
+
+pub(super) fn trailing_card_actions(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
+    ui.with_layout(
+        Layout::right_to_left(Align::Center).with_main_wrap(true),
+        actions,
+    );
+}
+
 pub(super) fn overline(ui: &mut Ui, t: &str) {
     ui.label(RichText::new(t).size(14.).color(GREEN));
 }
@@ -455,10 +786,10 @@ impl Widget for Raised<'_> {
     }
 }
 pub(super) fn command<'a>(ui: &mut Ui, t: impl IntoAtoms<'a>) -> Response {
-    ui.add(Raised(Button::new(t), false))
+    ui.add(Raised(Button::new(t).corner_radius(4), false))
 }
 pub(super) fn small<'a>(ui: &mut Ui, t: impl IntoAtoms<'a>) -> Response {
-    ui.add(Raised(Button::new(t).small(), false))
+    ui.add(Raised(Button::new(t).small().corner_radius(4), false))
 }
 pub(super) fn primary(ui: &mut Ui, t: &str, enabled: bool) -> bool {
     let b = Button::new(
@@ -467,7 +798,8 @@ pub(super) fn primary(ui: &mut Ui, t: &str, enabled: bool) -> bool {
             .color(if enabled { BG } else { INK }),
     )
     .fill(if enabled { GREEN } else { TILE })
-    .min_size(vec2(130., 32.));
+    .corner_radius(4)
+    .min_size(vec2(32., 32.));
     ui.add_enabled(enabled, Raised(b, false)).clicked()
 }
 
@@ -535,29 +867,47 @@ pub(super) fn line(ui: &Ui, a: Pos2, b: Pos2, c: Color32) {
 pub(super) fn help(ui: &mut Ui, at: Pos2, tip: &str) {
     let r = Rect::from_center_size(at, Vec2::splat(16.));
     let response = ui.interact(r, ui.auto_id_with(tip), Sense::hover());
-    ui.painter().circle_filled(
-        at,
-        7.,
-        if response.hovered() {
-            EDGE
-        } else {
-            Color32::from_gray(71)
-        },
-    );
-    text(ui, at, Align2::CENTER_CENTER, "?", 12., Color32::WHITE);
+    paint_card_icon(ui, at, response.hovered(), true);
     response.on_hover_text(tip);
 }
+
+pub(super) fn paint_card_icon(ui: &Ui, at: Pos2, hovered: bool, help: bool) {
+    if hovered || help {
+        ui.painter().circle_filled(
+            at,
+            8.,
+            if hovered {
+                EDGE
+            } else {
+                Color32::from_gray(71)
+            },
+        );
+    }
+    if help {
+        text(ui, at, Align2::CENTER_CENTER, "?", 12., Color32::WHITE);
+    } else {
+        for dx in [-5., 0., 5.] {
+            ui.painter().circle_filled(at + vec2(dx, 0.), 1.5, INK);
+        }
+    }
+}
 pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
+    panel_at_offset(ui, r, title, tip, 40.)
+}
+pub(super) fn panel_at_switch(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
+    panel_at_offset(ui, r, title, tip, 40. + 32. + HEADER_SWITCH_GAP)
+}
+fn panel_at_offset(ui: &mut Ui, r: Rect, title: &str, tip: &str, x: f32) -> Rect {
     ui.painter().rect_filled(r, 5, PANEL);
     let bounds = text(
         ui,
-        r.min + vec2(40., 42.),
+        r.min + vec2(x, 42.),
         Align2::LEFT_CENTER,
         title,
         15.,
         GREEN,
     );
-    help(ui, r.right_top() + vec2(-17., 17.), tip);
+    help(ui, r.right_top() + vec2(-17., 42.), tip);
     bounds
 }
 pub(super) fn toggle(ui: &mut Ui, at: Pos2, id: &str, value: &mut bool) {
@@ -621,6 +971,9 @@ pub(super) fn numeric_strip_click(
     names: &[&str],
     selected: Option<usize>,
 ) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
     let bounds = Rect::from_min_size(Pos2::ZERO, vec2(ui.available_width(), 36.));
     let columns = (1..=names.len())
         .map(|rows| names.len().div_ceil(rows))
@@ -644,6 +997,17 @@ pub(super) fn numeric_strip_click(
 }
 
 fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
+    enabled_option_strip_click(ui, names, selected, |_| true)
+}
+
+/// Explicit choice (including the already selected item), optionally gated
+/// per option. Hardware editors keep their existing availability checks.
+pub(super) fn enabled_option_strip_click(
+    ui: &mut Ui,
+    names: &[&str],
+    selected: usize,
+    enabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
     if names.is_empty() {
         return None;
     }
@@ -661,7 +1025,7 @@ fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<us
             .sum::<f32>();
     let mut index = selected;
     let (r, row) = ui.allocate_exact_size(
-        vec2(ui.available_width().min(width.max(210.)), 36.),
+        vec2(ui.available_width().min(width.max(472.)), 36.),
         Sense::hover(),
     );
     // Two rows can have the same labels in one editor. Scope both
@@ -672,7 +1036,7 @@ fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<us
         &format!("choices-{}", row.id.value()),
         names,
         &mut index,
-        |_| true,
+        enabled,
     )
 }
 
@@ -737,33 +1101,49 @@ pub(super) fn segment_click(
     let mut clicked = None;
     let Some(cells) = segment_rects(ui, r, names) else {
         let mut sub = child(ui, r, id);
-        ComboBox::from_id_salt(id)
-            .width(r.width())
-            .truncate()
-            .selected_text(names.get(*value).copied().unwrap_or(tr("Select…")))
-            .show_ui(&mut sub, |ui| {
-                for (i, name) in names.iter().enumerate() {
-                    ui.add_enabled_ui(enabled(i), |ui| {
-                        if ui.selectable_value(value, i, *name).clicked() {
-                            clicked = Some(i);
-                        }
-                    });
-                }
-            });
+        card_combo(
+            &sub,
+            id,
+            names.get(*value).copied().unwrap_or(tr("Select…")),
+        )
+        .show_ui(&mut sub, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                ui.add_enabled_ui(enabled(i), |ui| {
+                    if ui.selectable_value(value, i, *name).clicked() {
+                        clicked = Some(i);
+                    }
+                });
+            }
+        });
         return clicked;
     };
     ui.painter().rect_filled(r, 18, PANEL);
     border(ui, r, 18, EDGE);
     for (i, (s, b)) in names.iter().zip(cells).enumerate() {
-        let active = enabled(i);
+        let active = ui.is_enabled() && enabled(i);
         let res = active.then(|| hit(ui, b, (id, i)));
+        if let Some(response) = &res {
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, true, *value == i, *s)
+            });
+        }
         if res.as_ref().is_some_and(Response::clicked) {
             *value = i;
             clicked = Some(i);
         }
         if *value == i || res.as_ref().is_some_and(Response::hovered) {
-            ui.painter()
-                .rect_filled(b, 14, if *value == i { GREEN } else { BG });
+            ui.painter().rect_filled(
+                b,
+                14,
+                if *value == i {
+                    if active { GREEN } else { SELECTED }
+                } else {
+                    BG
+                },
+            );
+        }
+        if res.as_ref().is_some_and(Response::has_focus) {
+            border(ui, b, 14, GREEN);
         }
         text(
             ui,
@@ -772,7 +1152,7 @@ pub(super) fn segment_click(
             s,
             14.,
             if !active {
-                EDGE
+                SOFT
             } else if *value == i {
                 BLACK
             } else {
@@ -847,16 +1227,7 @@ pub(super) fn slider(
     bounds: std::ops::RangeInclusive<u8>,
     enabled: bool,
 ) {
-    let step = match id {
-        "threshold" => 5,
-        "nari-intensity" => 10,
-        _ => 1,
-    };
-    let unit = if matches!(id, "threshold" | "threshold-atheris" | "nari-intensity") {
-        "%"
-    } else {
-        ""
-    };
+    let (step, unit) = slider_scale(id);
     fields::placed(
         ui,
         Rect::from_min_size(at, vec2(width, 70.)),
@@ -868,6 +1239,33 @@ pub(super) fn slider(
         enabled,
     );
 }
+// Flow-layout cards share the compact numeric slider. Dedicated views with
+// fixed coordinates still use slider() so their surrounding layout is unchanged.
+pub(super) fn card_slider(
+    ui: &mut Ui,
+    id: &str,
+    v: &mut u8,
+    bounds: std::ops::RangeInclusive<u8>,
+    enabled: bool,
+) {
+    let (step, unit) = slider_scale(id);
+    amount(ui, id, v, bounds, step, unit, enabled);
+}
+
+fn slider_scale(id: &str) -> (i32, &'static str) {
+    let step = match id {
+        "threshold" => 5,
+        "nari-intensity" => 10,
+        _ => 1,
+    };
+    let unit = if matches!(id, "threshold" | "threshold-atheris" | "nari-intensity") {
+        "%"
+    } else {
+        ""
+    };
+    (step, unit)
+}
+
 pub(super) fn link_at(ui: &mut Ui, o: Pos2, t: &str) -> bool {
     let r = text(ui, o, Align2::LEFT_CENTER, t, 14., INK);
     let res = hit(ui, r, t);
@@ -883,6 +1281,148 @@ pub(super) fn link_at(ui: &mut Ui, o: Pos2, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_card_columns_use_the_same_width_at_each_breakpoint() {
+        assert_eq!(card_column_width(1060., true), 520.);
+        assert_eq!(card_column_width(CARD_GRID_BREAKPOINT, true), 430.);
+        assert_eq!(card_column_width(520., false), 520.);
+    }
+
+    #[test]
+    fn card_action_row_orders_caption_and_actions_left_to_right() {
+        let ctx = Context::default();
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 600., 400.)),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(472.);
+                assert_eq!(
+                    card_action_row(ui, Some("Gain (dB)"), &["Reset bands", "Restore preset"]),
+                    None
+                );
+            },
+        );
+        let position = |label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() / 2.)
+                    }
+                    _ => None,
+                })
+                .expect("visible footer text")
+        };
+        let gain = position("Gain (dB)");
+        let reset = position("Reset bands");
+        let restore = position("Restore preset");
+        assert!(gain.x < restore.x && restore.x < reset.x);
+        assert!((gain.y - reset.y).abs() <= 2.);
+        assert!((restore.y - reset.y).abs() <= 2.);
+    }
+
+    #[test]
+    fn fixed_card_header_switch_precedes_the_title_at_narrow_and_wide_widths() {
+        for width in [160., 520.] {
+            for label in ["Volume", "Macro & Keystroke Interruption"] {
+                let ctx = Context::default();
+                let mut on = false;
+                let center = std::cell::Cell::new(Pos2::ZERO);
+                let draw = |on: &mut bool, events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            screen_rect: Some(rect(Pos2::ZERO, 0., 0., 600., 400.)),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let mut card =
+                                child(ui, rect(Pos2::ZERO, 0., 0., width, 400.), "fixed-header");
+                            let slot = CardHeaderSwitch::reserve(&mut card, label, None);
+                            assert!(
+                                (slot.title.left() - slot.rect.right() - HEADER_SWITCH_GAP).abs()
+                                    < 0.5
+                            );
+                            assert!(slot.rect.right() <= width);
+                            center.set(slot.switch_center());
+                            slot.show(&mut card, on, label);
+                        },
+                    )
+                };
+                let frame = draw(&mut on, vec![]);
+                let name = uppercase(label);
+                let title = frame
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        Shape::Text(t) if t.galley.text() == name => Some(t),
+                        _ => None,
+                    })
+                    .expect("fixed title");
+                let pos = center.get();
+                assert!((title.pos.x - pos.x - 16. - HEADER_SWITCH_GAP).abs() < 0.5);
+                draw(&mut on, vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    draw(
+                        &mut on,
+                        vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                    );
+                }
+                assert!(on);
+                assert_eq!(center.get(), pos);
+            }
+        }
+    }
+
+    #[test]
+    fn alternate_card_header_switch_stays_before_both_titles() {
+        let ctx = Context::default();
+        for width in [160., 520.] {
+            for (off, on) in [
+                ("Sensitivity", "Sensitivity Stages"),
+                ("Smart Tracking", "Asymmetric Cut-Off"),
+                ("Focus", "Auto Focus"),
+                ("Exposure", "Auto Exposure"),
+            ] {
+                crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    let mut card = child(ui, rect(Pos2::ZERO, 0., 0., width, 400.), "mode-header");
+                    let slot = CardHeaderSwitch::reserve(&mut card, off, Some(on));
+                    assert!(
+                        (slot.title.left() - slot.rect.right() - HEADER_SWITCH_GAP).abs() < 0.5
+                    );
+                    assert_eq!(slot.rect.left(), 0.);
+                    assert!(slot.title.right() <= width);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn shared_header_reserves_accessories_only_once_and_aligns_switch() {
+        let ctx = Context::default();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(420.);
+            begin_card_header(ui);
+            let left = ui.cursor().left();
+            let slot = CardHeaderSwitch::reserve(ui, "A long shared card heading", None);
+            assert!((slot.rect.left() - left).abs() < 0.5);
+            assert!(slot.title.right() <= left + 420. - CARD_HEADER_ACCESSORIES + 0.5);
+            assert_eq!(take_card_header_space(ui), 0.);
+            assert_eq!(finish_card_header(ui), Some(slot.rect.center().y));
+            assert_eq!(finish_card_header(ui), None);
+        });
+    }
 
     #[test]
     fn polling_status_headers_do_not_fill_vertical_space() {
@@ -951,6 +1491,56 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn shared_mode_strip_preserves_disabled_and_explicit_reselection() {
+        let ctx = Context::default();
+        let bounds = Rect::from_min_size(pos2(20., 20.), vec2(472., 36.));
+        let names = ["Balanced", "Performance", "Custom"];
+        let mut selected = 0;
+        let cells = std::cell::RefCell::new(Vec::new());
+        let clicked = std::cell::Cell::new(None);
+        let draw = |selected: &mut usize, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    *cells.borrow_mut() = segment_rects(ui, bounds, &names).unwrap();
+                    clicked.set(segment_click(
+                        ui,
+                        bounds,
+                        "locked-mode-test",
+                        &names,
+                        selected,
+                        |i| i != 1,
+                    ));
+                },
+            );
+        };
+        draw(&mut selected, vec![]);
+        assert_eq!(clicked.get(), None);
+        for (i, expected) in [(1, None), (0, Some(0)), (2, Some(2))] {
+            let pos = cells.borrow()[i].center();
+            draw(&mut selected, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    &mut selected,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(clicked.get(), expected);
+            assert_eq!(selected, if i == 2 { 2 } else { 0 });
+        }
     }
 
     #[test]
@@ -1249,26 +1839,36 @@ impl FeatureDisclosure {
         labels
     }
     pub fn show(self, ui: &mut Ui) {
+        let (unofficial, software, beta) = self.presentation();
+        if !unofficial && software.is_none() && !beta {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| self.show_inline(ui));
+    }
+
+    /// For an existing, wrapping header row. Do not allocate a second row
+    /// container for status labels; the current row decides when to wrap.
+    pub(super) fn show_inline(self, ui: &mut Ui) {
         let labels = self.labels();
         let beta = self.presentation().2;
         if labels.is_empty() && !beta {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            for (label, tooltip) in labels {
-                let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
-                if let Some(tooltip) = tooltip {
-                    response.on_hover_text(tr(tooltip));
-                }
+        let spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 3.;
+        for (label, tooltip) in labels {
+            let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
+            if let Some(tooltip) = tooltip {
+                response.on_hover_text(tr(tooltip));
             }
-            if beta {
-                let galley = beta_galley(ui);
-                let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
-                paint_beta(ui, rect, galley);
-                response.on_hover_text(tr(BETA_TOOLTIP));
-            }
-        });
+        }
+        if beta {
+            let galley = beta_galley(ui);
+            let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
+            paint_beta(ui, rect, galley);
+            response.on_hover_text(tr(BETA_TOOLTIP));
+        }
+        ui.spacing_mut().item_spacing.x = spacing;
     }
     /// Fixed-height cards can’t grow a second row. Keep the full disclosure
     /// available on the badge or help target if the labels would collide.

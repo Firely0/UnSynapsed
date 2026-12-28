@@ -451,7 +451,7 @@ pub(super) fn panel(ui: &mut Ui, o: Pos2, p: &mut Profile, ruler: Ruler) {
         area,
         p,
         ruler,
-        (true, true, false),
+        (true, true, false, false),
         false,
         None,
     );
@@ -462,7 +462,7 @@ fn rows(
     area: Rect,
     p: &mut Profile,
     ruler: Ruler,
-    (stages, resizable, two_way): (bool, bool, bool),
+    (stages, resizable, two_way, header_stages): (bool, bool, bool, bool),
     local: bool,
     local_pid: Option<u16>,
 ) {
@@ -475,14 +475,17 @@ fn rows(
     let multi = stages && p.disabled_stages.is_empty();
     let can_edit = stages && resizable;
     if can_edit {
-        if !two_way {
+        if !two_way && !header_stages {
             let inset = if compact { 0. } else { 20. };
-            label_at(ui, o, inset, 16., tr("Sensitivity Stages"));
+            let label_x = inset + 32. + HEADER_SWITCH_GAP;
+            label_at(ui, o, label_x, 16., tr("Sensitivity Stages"));
             let mut next = multi;
-            let toggle_x = inset + (12. + text_width(ui, tr("Sensitivity Stages"), 14.)).max(120.);
-            toggle(ui, o + vec2(toggle_x, 7.), "stages", &mut next);
+            toggle(ui, o + vec2(inset, 7.), "stages", &mut next);
             if local {
-                let at = o + vec2(toggle_x + 40., 16.);
+                let at = o + vec2(
+                    label_x + text_width(ui, tr("Sensitivity Stages"), 14.) + 8.,
+                    16.,
+                );
                 // Reserve the native counter and Add stage button positions.
                 let right = if next { width - 174. } else { width - 20. };
                 let room = o.x + right - at.x;
@@ -494,6 +497,18 @@ fn rows(
             if next != multi {
                 toggle_stages(p);
             }
+        }
+        if header_stages && local {
+            let at = o + vec2(0., 16.);
+            let right = if p.disabled_stages.is_empty() {
+                width - 174.
+            } else {
+                width - 20.
+            };
+            local_pid
+                .map(crate::ui::style::FeatureDisclosure::stages)
+                .unwrap_or(crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA)
+                .show_compact(ui, at, right, "software-stages-note");
         }
         if p.disabled_stages.is_empty() {
             let n = p.stages.len();
@@ -531,7 +546,7 @@ fn rows(
         }
     }
 
-    let top = if can_edit {
+    let top = if can_edit && (!header_stages || p.disabled_stages.is_empty() || local) {
         if compact { 48. } else { 55. }
     } else {
         25.
@@ -703,6 +718,7 @@ pub(super) fn catalog(
     limit: u16,
     edit: &mut crate::catalog::Value,
     options: &mut StageOptions,
+    header: Option<CardHeaderSwitch>,
 ) {
     use crate::catalog::{Value, can_resize_stages};
     let local = crate::catalog::local_stages(pid) && matches!(edit, Value::Dpi(..));
@@ -761,6 +777,15 @@ pub(super) fn catalog(
             }
             p
         });
+    let stage_header = header.filter(|_| resizable && two_way.is_none());
+    if let Some(header) = stage_header {
+        let before = p.disabled_stages.is_empty();
+        let mut on = before;
+        header.dynamic(ui, &mut on, tr("Sensitivity"), tr("Sensitivity Stages"));
+        if on != before {
+            toggle_stages(&mut p);
+        }
+    }
     let mut show_table = true;
     if let Some(field) = two_way {
         // Never clamp a reading just because this panel was opened.
@@ -791,14 +816,19 @@ pub(super) fn catalog(
         let width = ui.available_width().max(330.);
         let h = height(&p)
             - if resizable { 126. } else { 156. }
-            - if resizable && width < 540. { 7. } else { 0. };
+            - if resizable && width < 540. { 7. } else { 0. }
+            - if stage_header.is_some() && !local && !p.disabled_stages.is_empty() {
+                if width < 540. { 23. } else { 30. }
+            } else {
+                0.
+            };
         let (area, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
         rows(
             ui,
             area,
             &mut p,
             Ruler::new(pid, limit),
-            (stages, resizable, two_way.is_some()),
+            (stages, resizable, two_way.is_some(), stage_header.is_some()),
             local,
             Some(pid),
         );

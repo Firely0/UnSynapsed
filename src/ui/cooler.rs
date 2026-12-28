@@ -5,7 +5,7 @@ use crate::catalog::hanbo::{Mode, Part, Setting};
 pub(super) fn levels(ui: &mut Ui, x: &mut u8, y: &mut u8) {
     let key = ui.id().with("unified-levels");
     let mut linked = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(true) && x == y;
-    if ui.checkbox(&mut linked, tr("Global Brightness")).changed() && linked {
+    if field_switch(ui, &mut linked, tr("Global Brightness")).changed() && linked {
         *y = *x;
     }
     ui.data_mut(|d| d.insert_temp(key, linked));
@@ -21,10 +21,7 @@ pub(super) fn levels(ui: &mut Ui, x: &mut u8, y: &mut u8) {
         ui.push_id(i, |ui| {
             let memory = ui.id().with("before-off");
             let mut on = *n > 0;
-            if ui
-                .checkbox(&mut on, if linked { tr("Enabled") } else { title })
-                .changed()
-            {
+            if field_switch(ui, &mut on, if linked { tr("Enabled") } else { title }).changed() {
                 *n = if on {
                     ui.data(|d| d.get_temp::<u8>(memory)).unwrap_or(100)
                 } else {
@@ -48,21 +45,20 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
     if v.mode == Mode::Advanced {
         ui.data_mut(|d| d.insert_temp(memory, *v));
     }
-    ui.horizontal_wrapped(|ui| {
-        for mode in Mode::ALL {
-            if ui
-                .selectable_label(v.mode == mode, tr(mode.label()))
-                .clicked()
-            {
-                *v = if mode == Mode::Advanced {
-                    ui.data(|d| d.get_temp::<Setting>(memory))
-                        .unwrap_or_else(|| Setting::new(part, mode))
-                } else {
-                    Setting::new(part, mode)
-                };
-            }
-        }
-    });
+    let labels = Mode::ALL.map(|mode| tr(mode.label()));
+    let selected = Mode::ALL
+        .iter()
+        .position(|mode| *mode == v.mode)
+        .unwrap_or(labels.len());
+    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |_| true) {
+        let mode = Mode::ALL[i];
+        *v = if mode == Mode::Advanced {
+            ui.data(|d| d.get_temp::<Setting>(memory))
+                .unwrap_or_else(|| Setting::new(part, mode))
+        } else {
+            Setting::new(part, mode)
+        };
+    }
     if v.mode != Mode::Advanced {
         return;
     }

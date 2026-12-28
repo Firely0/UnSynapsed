@@ -4,24 +4,24 @@ use crate::catalog::display::{
 };
 
 fn choose(ui: &mut Ui, label: &str, v: &mut u8, items: &[&str]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        ComboBox::from_id_salt(("display", label))
-            .selected_text(tr(items.get(*v as usize).copied().unwrap_or_default()))
-            .width(ui.available_width().min(195.))
-            .show_ui(ui, |ui| {
-                for (i, text) in items.iter().enumerate() {
-                    ui.selectable_value(v, i as u8, tr(text));
-                }
-            });
-    });
+    ui.label(label);
+    let names: Vec<&str> = items.iter().map(|text| tr(text)).collect();
+    if let Some(index) = option_strip(ui, &names, usize::from(*v)) {
+        *v = index as u8;
+    }
 }
 fn level(ui: &mut Ui, n: &mut u8, label: &str) {
     ui.label(label);
     amount(ui, label, n, 0..=100, 1, "%", true);
 }
 
-pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
+pub(super) fn editor(
+    ui: &mut Ui,
+    pid: u16,
+    f: Field,
+    v: &mut Panel,
+    header: Option<CardHeaderSwitch>,
+) {
     match v {
         Panel::Gaming(g) => {
             let key = ui.id().with("custom-gaming");
@@ -86,7 +86,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
         Panel::Input(n) => choose(ui, tr("Input Source"), n, &INPUTS),
         Panel::Counter(n) => {
             let mut enabled = *n > 0;
-            field_switch(ui, &mut enabled, tr("Show refresh rate"));
+            master_switch(ui, header, &mut enabled, tr("Show refresh rate"));
             if enabled {
                 let mut index = n.saturating_sub(1);
                 choose(ui, tr("Position"), &mut index, &CORNERS);
@@ -96,8 +96,9 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, v: &mut Panel) {
             }
         }
         Panel::Enabled(on) => {
-            field_switch(
+            master_switch(
                 ui,
+                header,
                 on,
                 match f {
                     Field::Hdr => tr("Automatic HDR"),

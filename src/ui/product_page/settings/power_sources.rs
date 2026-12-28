@@ -35,15 +35,12 @@ pub(super) fn choose(ui: &mut Ui, id: Id, actual: Option<Source>) -> Source {
         .map(|(s, _)| s)
         .or(actual)
         .unwrap_or(Source::Plugged);
-    let mut i = usize::from(selected == Source::Battery);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(345.), 36.), Sense::hover());
-    segments(
+    let i = option_strip(
         ui,
-        r,
-        "power-source",
         &[tr(Source::Plugged.label()), tr(Source::Battery.label())],
-        &mut i,
-    );
+        usize::from(selected == Source::Battery),
+    )
+    .unwrap_or(usize::from(selected == Source::Battery));
     let source = [Source::Plugged, Source::Battery][i];
     ui.data_mut(|d| d.insert_temp(id, (source, actual)));
     source

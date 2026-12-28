@@ -2682,12 +2682,7 @@ impl App {
             return false;
         };
         ui.add_space(18.);
-        Frame::new()
-            .fill(PANEL)
-            .corner_radius(5)
-            .inner_margin(Margin::symmetric(inset, 30))
-            .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        card_frame(ui, inset, |ui| {
             heading(ui, tr("Windows Dynamic Lighting"));
             if mode == Owner::App {
                 caption(

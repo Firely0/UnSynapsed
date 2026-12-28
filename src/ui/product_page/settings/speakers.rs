@@ -1,7 +1,6 @@
 //! The first endpoint must belong to this USB product. Endpoint names are
 //! for display only. Recheck both identities when the switch is pressed.
 use super::*;
-use eframe::egui;
 type Choices = [Option<crate::catalog::levels::outputs::Key>; 2];
 use crate::catalog::levels::outputs::{Action, List, Pair, ROUTE};
 pub(super) const TITLE: &str = "Toggle PC Audio Devices";
@@ -30,17 +29,18 @@ fn picker(ui: &mut Ui, list: &List, pid: u16, form: &mut Form, profile: &str) {
         (1, "Switch playback to", &mut second),
     ] {
         ui.label(tr(title));
-        egui::ComboBox::from_id_salt(("sound-route", pid, i))
-            .width(ui.available_width().min(360.))
-            .truncate()
-            .selected_text(out.map_or(tr("Select device"), |k| list.label_or(k, tr("Unavailable"))))
-            .show_ui(ui, |ui| {
-                for item in &list.available {
-                    if (item.pid == Some(pid)) == (i == 0) {
-                        ui.selectable_value(out, Some(item.key), &item.label);
-                    }
+        card_combo(
+            ui,
+            ("sound-route", pid, i),
+            out.map_or(tr("Select device"), |k| list.label_or(k, tr("Unavailable"))),
+        )
+        .show_ui(ui, |ui| {
+            for item in &list.available {
+                if (item.pid == Some(pid)) == (i == 0) {
+                    ui.selectable_value(out, Some(item.key), &item.label);
                 }
-            });
+            }
+        });
     }
     if before != (first, second) {
         ui.data_mut(|d| d.insert_temp(id, [first, second]));
@@ -108,10 +108,10 @@ impl App {
         let mut armed = pair.is_some_and(|k| self.authorized_speakers().contains(&k));
         let can_switch = usable && pair.is_some() && self.hardware.connected.contains(&p.pid);
         if ui
-            .add_enabled(
-                armed || can_switch,
-                egui::Checkbox::new(&mut armed, tr("Use speaker button on this computer")),
-            )
+            .add_enabled_ui(armed || can_switch, |ui| {
+                check_option(ui, &mut armed, tr("Use speaker button on this computer"))
+            })
+            .inner
             .changed()
         {
             self.speaker_consent(p.pid, if armed { pair } else { None });
@@ -130,13 +130,13 @@ impl App {
                 self.retry_speaker(p.pid);
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            if primary(ui, tr("Switch now"), can_switch && self.pending.is_none())
-                && let Some(k) = pair
-            {
+        trailing_card_actions(ui, |ui| {
+            let refresh = command(ui, tr("Refresh devices")).clicked();
+            let switch = primary(ui, tr("Switch now"), can_switch && self.pending.is_none());
+            if switch && let Some(k) = pair {
                 self.send(Job::Speakers(Some(Action::Speaker(k))));
             }
-            if command(ui, tr("Refresh devices")).clicked() {
+            if refresh {
                 self.refresh_speakers();
                 self.retry_speaker(p.pid);
             }
