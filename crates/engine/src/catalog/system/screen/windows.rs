@@ -2,6 +2,7 @@ use super::*;
 use crate::catalog::display::{monitor_pid, target_name};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{Devices::Display::*, Foundation::LUID, Graphics::Gdi::*};
+pub(crate) mod brightness;
 mod profiles;
 
 struct Output {

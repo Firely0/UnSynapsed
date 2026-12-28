@@ -108,7 +108,11 @@ impl Applied {
         // can be replaced without a switch to another slot.
         let key = slot
             .filter(|&id| id > 1)
-            .map(|id| onboard::active_key(&mut link, id).map(|(key, _)| key))
+            .map(|id| {
+                onboard::active_key(&mut link, id)
+                    .map(|(key, _)| key)
+                    .context(Step::Slot)
+            })
             .transpose()?;
         if let Some(expected) = expected_key {
             ensure!(
@@ -119,7 +123,7 @@ impl Applied {
         let previous = previous.filter(|s| s.slot == slot && s.key == key);
         let old_dpi = previous.and_then(|s| s.dpi);
         if keys.is_empty() && previous.is_none_or(|s| s.buttons.is_empty()) {
-            let dpi = change_dpi(&mut link, slot.unwrap_or(1), old_dpi, dpi)?;
+            let dpi = change_dpi(&mut link, slot.unwrap_or(1), old_dpi, dpi).context(Step::Dpi)?;
             return Ok(Self {
                 name,
                 slot,
@@ -129,12 +133,12 @@ impl Applied {
             });
         }
 
-        let driver = onboard::driver_mode(&mut link, MOUSE)?;
+        let driver = onboard::driver_mode(&mut link, MOUSE).context(Step::Mode)?;
         let previous = previous.filter(|s| s.driver.is_none_or(|mode| mode == driver));
         // A top-button-only profile can replace one that used a side plate.
         // Check the current plate before releasing any earlier side keys.
         let check_plate = if plate.is_none() && previous.is_some_and(|s| s.plate.is_some()) {
-            Some(crate::wheel::plate(&mut link)?)
+            Some(crate::wheel::plate(&mut link).context(Step::Inventory)?)
         } else {
             plate
         };
@@ -162,7 +166,8 @@ impl Applied {
                 slot.unwrap_or(1),
                 previous.and_then(|s| s.dpi),
                 dpi,
-            )?;
+            )
+            .context(Step::Dpi)?;
             Ok(Self {
                 name,
                 slot,
@@ -173,15 +178,7 @@ impl Applied {
                 dpi,
             })
         });
-        match result {
-            Ok(next) => Ok(next),
-            Err(e) => {
-                if let Err(restore) = live.restore() {
-                    bail!("{e:#}. {restore:#}");
-                }
-                Err(e)
-            }
-        }
+        result.map_err(|error| live.rollback(error))
     }
 
     pub fn release(&self, pid: u16, routes: &radio::Routes, id: u8) -> Result<()> {

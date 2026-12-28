@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 pub mod gesture;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 // Software-only preferences, scoped to the selected local profile.
 pub const FLY_STEP: &str = "on-the-fly-dpi-step";
@@ -402,6 +404,29 @@ impl LiveDpi {
     }
 }
 
+/// Keep a queued wheel adjustment tied to the same held shortcut.
+/// Wayland cannot query global key state. Even a second press of the
+/// same function key has a different activation.
+#[derive(Clone)]
+pub enum WheelKey {
+    Function(u8),
+    #[cfg(target_os = "linux")]
+    Activation(crate::hotkeys::wayland::Hold),
+}
+impl WheelKey {
+    pub fn pressed(&self) -> Result<bool> {
+        match self {
+            Self::Function(k) => crate::controls::pressed(*k),
+            #[cfg(target_os = "linux")]
+            Self::Activation(hold) => Ok(hold.pressed()),
+        }
+    }
+}
+impl From<u8> for WheelKey {
+    fn from(key: u8) -> Self {
+        Self::Function(key)
+    }
+}
 /// A program may temporarily hold the live DPI just like a clutch key.
 /// Dropping the session invalidates even a request still in the worker queue.
 pub enum Trigger {
@@ -410,18 +435,31 @@ pub enum Trigger {
     /// A single-step action can finish after key-up, but never after the
     /// registration moved to another device, profile or stage table.
     Registered(u8, std::sync::Weak<()>),
+    #[cfg(target_os = "linux")]
+    Portal(crate::hotkeys::wayland::Hold, std::sync::Weak<()>),
     Manual([u16; 2], [u16; 2]),
-    Wheel(u8, std::sync::Weak<std::sync::atomic::AtomicBool>, i32, i32),
+    Wheel(
+        WheelKey,
+        std::sync::Weak<std::sync::atomic::AtomicBool>,
+        i32,
+        i32,
+    ),
     Focus(crate::foreground::Target, std::sync::Weak<()>),
 }
 impl Trigger {
     fn registered(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Self::Portal(hold, lease) = self {
+            return hold.valid() && lease.upgrade().is_some();
+        }
         !matches!(self, Self::Registered(_, lease) if lease.upgrade().is_none())
     }
     fn pressed(&self) -> Result<bool> {
         match self {
             Self::Manual(..) => Ok(true),
             Self::Key(key) => crate::controls::pressed(*key),
+            #[cfg(target_os = "linux")]
+            Self::Portal(hold, _) => Ok(self.registered() && hold.pressed()),
             Self::Registered(key, _) => {
                 Ok(self.registered() && crate::controls::pressed(*key)? && self.registered())
             }
@@ -431,7 +469,7 @@ impl Trigger {
                     return Ok(false);
                 };
                 // A cancelled hold must not pass a delayed OS key query.
-                Ok(alive.load(Acquire) && crate::controls::pressed(*key)? && alive.load(Acquire))
+                Ok(alive.load(Acquire) && key.pressed()? && alive.load(Acquire))
             }
             Self::Focus(target, lease) => Ok(lease.upgrade().is_some() && target.focused()),
         }
@@ -886,7 +924,7 @@ mod tests {
     #[test]
     fn a_released_wheel_lease_cannot_execute_queued_dpi_work() -> Result<()> {
         let lease = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let trigger = Trigger::Wheel(104, std::sync::Arc::downgrade(&lease), 1, 100);
+        let trigger = Trigger::Wheel(104.into(), std::sync::Arc::downgrade(&lease), 1, 100);
         assert!(!trigger.pressed()?);
         drop(lease);
         assert!(!trigger.pressed()?);
@@ -968,7 +1006,7 @@ mod tests {
                 (Action::OnTheFly, Trigger::Manual([800; 2], [900; 2])),
                 (
                     Action::OnTheFly,
-                    Trigger::Wheel(104, Default::default(), 1, 100),
+                    Trigger::Wheel(104.into(), Default::default(), 1, 100),
                 ),
             ] {
                 let mouse = Rc::new(RefCell::new(Mouse {
@@ -1068,7 +1106,7 @@ mod tests {
             (Action::Clutch([1200; 2]), Trigger::Key(104)),
             (
                 Action::OnTheFly,
-                Trigger::Wheel(104, Default::default(), 1, 100),
+                Trigger::Wheel(104.into(), Default::default(), 1, 100),
             ),
         ] {
             let mut r = request(Some(key.clone()));

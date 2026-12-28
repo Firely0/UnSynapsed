@@ -1,4 +1,4 @@
-//! Fixed-selector replies on Naga mice. Use the requested
+//! Fixed-selector mouse replies. Use the requested
 //! address to decode the action only after verifying both selectors.
 //! A saved slot never vouches for the live bank (or conversely).
 use super::{Link, PRODUCTS, Record, Route, physical, spec};
@@ -16,7 +16,13 @@ pub(super) fn v2(link: &Link) -> bool {
 // the action using the requested mode. #53 reports a fixed 1 for slot 1.
 // This says nothing about Naga X live mappings or other single-slot mice.
 pub(super) fn bank_proof(link: &Link, slot: u8) -> bool {
-    v2(link) || (link.pid == 0x0096 && slot == 1 && link.io.paired_receiver().is_none())
+    // Basilisk V3 uses the same rzDevice25 single-button mapping engine
+    // (product 153, getSingleButtonAssignment). Its live bank is profile 0.
+    // Verify a fixed echo from the two real actions or another independent
+    // pair in that same bank. Never extend this to a saved Basilisk slot.
+    v2(link)
+        || (matches!((link.pid, slot), (0x0096, 1) | (0x0099, 0))
+            && link.io.paired_receiver().is_none())
 }
 
 pub(super) fn paired(link: &Link, slot: u8) -> bool {

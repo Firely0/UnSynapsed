@@ -133,6 +133,7 @@ pub enum Job {
     QuickLighting(crate::catalog::quick_lighting::Plan),
     Wheel(u16, Option<Box<crate::wheel::Change>>),
     Open(u16),
+    ReadSlots(u16),
     ExportOnboard(u16, u8),
     ReviewOnboard(Box<OnboardRequest>),
     StoreOnboard(Box<OnboardReview>),
@@ -277,7 +278,7 @@ pub enum Reply {
     ),
     GamePresets(Vec<crate::catalog::game_audio::Report>),
     Sensitivity(Result<sensitivity::Change, String>),
-    LiveButtons(Result<side_buttons::Plan, String>),
+    LiveButtons(Result<side_buttons::Plan, LiveButtonFailure>),
     LiveButtonUpload(Box<side_buttons::Activation>),
     ActivationUpload(Box<profiles::Local>),
     Activated(Box<profiles::Local>, Box<Snapshot>, KeyRead),
@@ -311,6 +312,7 @@ pub enum Reply {
     ),
     PowerChanged(u16, Vec<(crate::catalog::Control, crate::catalog::Value)>),
     LightingRule(u16, Result<bool, String>),
+    Slots(u16, Result<Vec<Slot>, String>),
     Switched(Result<profiles::Switched, String>),
     Dock(Result<crate::pairing::Inventory, String>),
     ReleasedRadio(crate::catalog::units::Unit, u16),
@@ -524,7 +526,7 @@ impl Job {
     // but cannot change the gaming profile or consume its transition barrier.
     pub fn profile_pid(&self) -> Option<u16> {
         match self {
-            Self::Firmware(_) | Self::Controller(..) => None,
+            Self::ReadSlots(_) | Self::Firmware(_) | Self::Controller(..) => None,
             _ => self.arrival_pid(),
         }
     }
@@ -534,7 +536,7 @@ impl Job {
         match self {
             Self::Switch(s) => Some(s.pid),
             Self::Activate(s, _) => Some(s.pid),
-            Self::ReadKeys(pid, _) => Some(*pid),
+            Self::ReadKeys(pid, _) | Self::ReadSlots(pid) => Some(*pid),
             Self::Firmware(target) => Some(target.transport()),
             Self::LiveButtons(s) => Some(s.plan.pid),
             Self::ActivateButtons(s) => Some(s.plan().pid),
@@ -559,6 +561,19 @@ impl Job {
         }
     }
 }
+pub struct LiveButtonFailure {
+    pub message: String,
+    pub step: Option<side_buttons::Step>,
+}
+impl From<String> for LiveButtonFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            step: None,
+        }
+    }
+}
+
 fn device_error(error: anyhow::Error, status: &mut Option<DeviceStatus>) -> String {
     *status = error.downcast_ref().copied();
     format!("{error:#}")
@@ -1406,7 +1421,7 @@ impl Worker {
                             keys.release_focus()
                         };
                         if let Err(e) = result {
-                            send(Reply::LiveButtons(Err(format!("{e:#}"))));
+                            send(Reply::LiveButtons(Err(format!("{e:#}").into())));
                         }
                     }
                 }
@@ -1620,9 +1635,10 @@ impl Worker {
                         arrival,
                     }) => {
                         let pid = job.profile_pid().expect("mouse input request");
+                        let mut status = None;
                         let result = (|| -> Result<_> {
                             if let Some(previous) = side_keys.take() {
-                                previous.restore()?;
+                                previous.restore().context(side_buttons::Step::Restore)?;
                             }
                             anyhow::ensure!(
                                 state.usb.contains(&pid) || state.radios.contains_key(&pid),
@@ -1651,9 +1667,14 @@ impl Worker {
                             })
                         })()
                         .unwrap_or_else(|e| {
-                            Reply::LiveButtons(Err(format!("Live mouse profile failed. {e:#}")))
+                            let step = e.downcast_ref::<side_buttons::Step>().copied();
+                            let reason = device_error(e, &mut status);
+                            Reply::LiveButtons(Err(LiveButtonFailure {
+                                message: format!("Live mouse profile failed. {reason}"),
+                                step,
+                            }))
                         });
-                        finish(id, result);
+                        deliver(Some(id), result, status, None);
                     }
                     Ok(Request {
                         id,
@@ -2085,7 +2106,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Discover => Reply::Products(Err(reason), true),
         Job::Firmware(target) => Reply::Firmware(target, Err(reason)),
         Job::Sensitivity(_) => Reply::Sensitivity(Err(reason)),
-        Job::LiveButtons(_) | Job::ActivateButtons(_) => Reply::LiveButtons(Err(reason)),
+        Job::LiveButtons(_) | Job::ActivateButtons(_) => Reply::LiveButtons(Err(reason.into())),
         Job::CalibrateKeys(r) => Reply::CalibrateKeys(r.pid, Err(reason)),
         Job::Actuation(r) => Reply::Actuation(r.pid, Err(reason)),
         Job::GlobalBrightness(_) => Reply::GlobalBrightness(crate::brightness::Report {
@@ -2093,6 +2114,7 @@ fn aborted(job: Job, reason: String) -> Reply {
             ..Default::default()
         }),
         Job::Backlight(r) => Reply::Backlight(r.pid, Err(reason)),
+        Job::ReadSlots(pid) => Reply::Slots(pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
         Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
         #[cfg(windows)]
@@ -2263,6 +2285,24 @@ impl Session {
     }
 
     fn current_request(&self, request: &Request) -> bool {
+        // The user reviewed a pair. A refreshed editor cannot authorize
+        // a new Blade or pad that arrived while the prompt was open.
+        if let Job::Cooling(r) = &request.job
+            && let Some((
+                crate::catalog::system::cooling::session::Policy::HyperBoost { blade, pad },
+                _,
+            )) = &r.plan
+        {
+            return request.arrival == Some(*blade)
+                && blade.pid == r.pid
+                && pad.pid == crate::catalog::vent::PAD
+                && [blade, pad].into_iter().all(|u| {
+                    !u.bluetooth
+                        && self.usb.contains(&u.pid)
+                        && !self.radios.contains_key(&u.pid)
+                        && self.arrival(u.pid) == Some(*u)
+                });
+        }
         if let Job::Change(c) = &request.job
             && c.control == crate::catalog::Control::SmartDimming
         {
@@ -2339,7 +2379,7 @@ impl Session {
             // Keyboard shortcuts, like linked and manual DPI changes, must
             // never adopt a different mouse that appeared after dispatch.
             Job::Sensitivity(_) | Job::Button(_, _, Some(_)) => false,
-            Job::ActivateButtons(_) => false,
+            Job::ActivateButtons(_) | Job::ReadSlots(_) => false,
             #[cfg(windows)]
             Job::LightingOwner(..) => false,
             #[cfg(windows)]
@@ -2889,6 +2929,12 @@ impl Session {
                 return Ok(Reply::Scene(
                     self.lighting_request(|s| s.stop_group(token, only))
                         .map_err(|e| format!("{e:#}")),
+                ));
+            }
+            Job::ReadSlots(pid) => {
+                return Ok(Reply::Slots(
+                    pid,
+                    self.read_slots(pid).map_err(|e| device_error(e, status)),
                 ));
             }
             Job::Switch(ticket) => {
@@ -3510,6 +3556,11 @@ impl Session {
                     change.control,
                     edit,
                     |pid| {
+                        // The user can hand lighting to another controller
+                        // during USB preflight or while a read is in flight.
+                        if change.control.keyboard_backlight(pid) {
+                            scenes::require_management()?;
+                        }
                         self.read_base_controls(pid).inspect_err(|e| {
                             // A failed recovery read must not replace the original rejection.
                             if applied {
@@ -4886,7 +4937,7 @@ mod delivery_tests {
                 make(Action::OnTheFly, Trigger::Manual([800; 2], [900; 2])),
                 make(
                     Action::OnTheFly,
-                    Trigger::Wheel(106, Arc::downgrade(&wheel), 1, 100),
+                    Trigger::Wheel(106.into(), Arc::downgrade(&wheel), 1, 100),
                 ),
                 Job::Button(
                     target,
@@ -4973,7 +5024,7 @@ mod delivery_tests {
             dpi(Action::Increase, Trigger::Key(105)),
             dpi(
                 Action::OnTheFly,
-                Trigger::Wheel(104, Default::default(), 1, 100),
+                Trigger::Wheel(104.into(), Default::default(), 1, 100),
             ),
             dpi(Action::OnTheFly, Trigger::Manual([800; 2], [1000; 2])),
         ] {

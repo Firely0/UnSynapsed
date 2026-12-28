@@ -42,6 +42,10 @@ pub struct Game {
     pub cover: Option<[u8; 32]>,
     pub removed: bool,
     pub devices: BTreeMap<u16, Slot>,
+    // Only explicit picks from the device directory may switch without a
+    // linked library profile. Removing a local copy must not grant this.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub direct_slots: BTreeSet<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<LocalKeys>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,6 +175,12 @@ impl Game {
             && !self.title.chars().any(char::is_control)
             && self.audio.iter().all(|(&model, item)| item.valid(model))
             && self.devices.values().all(|s| (1..=8).contains(&s.id))
+            && self.direct_slots.iter().all(|model| {
+                self.devices
+                    .get(model)
+                    .is_some_and(|s| valid_profile(&s.label))
+                    && !self.local_inputs().any(|k| k.model == *model)
+            })
             && (!self.local_dpi || self.mouse.is_some())
             && self
                 .local_inputs()

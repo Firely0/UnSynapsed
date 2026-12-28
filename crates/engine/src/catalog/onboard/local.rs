@@ -33,6 +33,8 @@ pub use player::desktop;
 #[cfg(windows)]
 pub mod raw_wheel;
 mod replacement;
+#[cfg(target_os = "linux")]
+pub use replacement::physical;
 #[cfg(test)]
 mod tests;
 pub use super::output::{supports as supports_key, supports_media};

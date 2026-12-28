@@ -1,7 +1,6 @@
-//! Optional shared shortcut suppression. Unlike a linked key assignment,
-//! this never injects, routes or retains keystrokes. Only fixed shortcuts
-//! selected explicitly on the visible card can be suppressed. Authorization
-//! is in memory, never read from a profile or an imported assignment.
+//! Optional fixed shortcut suppression with in-memory approval. On
+//! Wayland, unselected events on the approved USB interface pass through
+//! a matching virtual device. No shortcuts are recorded or played back.
 use anyhow::{Result, ensure};
 pub mod hybrid;
 #[cfg(windows)]
@@ -203,7 +202,9 @@ impl Session {
                 .transpose()?;
             #[cfg(windows)]
             let guard = Guard::start(self.keys, self.hybrid_backend.clone())?;
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            let guard = Guard::start(self.keys, self.pid, self.origin.as_ref().map(|o| o.unit))?;
+            #[cfg(target_os = "macos")]
             let guard = Guard::start(self.keys)?;
             self.guard = Some(guard);
             self.claim = claim;
@@ -213,13 +214,11 @@ impl Session {
 }
 // The first press owns the matching release. Alt can change during
 // autorepeat, but swallowing a repeat must not strand a forwarded press.
-#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Held {
     pressed: u8,
     blocked: u8,
 }
-#[cfg(any(windows, target_os = "macos", test))]
 impl Held {
     pub(super) fn stop(&mut self, mask: u8, down: bool, block: bool) -> bool {
         let blocked = self.blocked & mask != 0;

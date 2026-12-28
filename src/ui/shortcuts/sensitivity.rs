@@ -4,7 +4,7 @@ use crate::catalog::sensitivity::{shared_wheel_source, wheel_choices};
 use std::sync::Arc;
 use std::time::Instant;
 mod wheel;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use wheel::WheelAccess;
 pub(in crate::ui) use wheel::WheelButton;
 pub(super) use wheel::WheelReadings;
@@ -119,14 +119,25 @@ impl App {
             return;
         };
         if action == Adjustment::OnTheFly {
-            #[cfg(any(windows, target_os = "macos"))]
-            self.start_fly(link.clone(), scope);
+            self.start_fly(link.clone(), scope, at);
             return;
         }
+        let registration = &self.shortcuts.sensitivity[&key];
+        #[cfg(target_os = "linux")]
+        let trigger = if crate::hotkeys::wayland::session() {
+            let Some(hold) = self.shortcuts.registry.portal_hold(key, at) else {
+                return;
+            };
+            crate::catalog::sensitivity::Trigger::Portal(hold, Arc::downgrade(&registration.lease))
+        } else {
+            registration.trigger(key.usage)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let trigger = registration.trigger(key.usage);
         self.send(Job::Sensitivity(crate::catalog::sensitivity::Request {
             sensor: scope.sensor,
             action,
-            trigger: self.shortcuts.sensitivity[&key].trigger(key.usage),
+            trigger,
             expected: Some(scope.slot),
             expected_key: scope.key,
             power_generation: scope.generation,
@@ -380,6 +391,8 @@ pub(super) const HOLD_KEY: &str = if cfg!(target_os = "macos") {
 };
 pub(in crate::ui) const WHEEL_SCOPE: &str = if cfg!(target_os = "macos") {
     "While held, any mouse wheel can adjust this mouse’s DPI. Continuous and horizontal scrolling pass through."
+} else if cfg!(target_os = "linux") {
+    "Only this mouse’s vertical wheel adjusts DPI. Apps still scroll. UnSynapsed needs read access to this mouse’s input events."
 } else {
     "Hold the shortcut and turn this mouse’s wheel. With multiple mice, apps also scroll."
 };

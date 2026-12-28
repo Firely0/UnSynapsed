@@ -372,6 +372,8 @@ impl Test {
     }
 }
 struct Shared {
+    #[cfg(target_os = "linux")]
+    filter: Option<super::linux::wayland::Filter>,
     typing: bool,
     toggle: bool,
     results: Vec<Test>,
@@ -392,6 +394,8 @@ impl Stream {
     pub(super) fn start(plan: Plan, path: Option<PathBuf>, host: Host) -> Result<Self> {
         let names = plan.rows.iter().map(|a| a.name.clone()).collect();
         let status = Arc::new(Mutex::new(Shared {
+            #[cfg(target_os = "linux")]
+            filter: None,
             typing: false,
             toggle: false,
             results: vec![Test::default(); plan.rows.len()],
@@ -448,6 +452,12 @@ impl Stream {
     }
     pub(super) fn pair_priority(&self, allowed: bool) {
         self.state().pair_priority = allowed;
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind(&self, guard: Option<&super::linux::Guard>) {
+        let mut s = self.state();
+        s.target = None;
+        s.filter = guard.and_then(|g| g.filter.clone());
     }
     pub fn poll(&mut self, target: Option<&Target>, update: bool) -> Result<()> {
         if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
@@ -672,7 +682,10 @@ fn read(
                 s.enabled || start.elapsed() < Duration::from_secs(90),
                 "Depth test timed out. Press and release each selected switch."
             );
-            (s.target.clone(), s.typing || s.toggle, s.pair_priority)
+            let target = s.target.clone();
+            #[cfg(target_os = "linux")]
+            let target = target.filter(|_| s.filter.as_ref().is_none_or(|f| f.ready()));
+            (target, s.typing || s.toggle, s.pair_priority)
         };
         mode.check()?;
         let focused = target.filter(|t| path.is_some() && t.focused());

@@ -1169,7 +1169,7 @@ impl FeatureDisclosure {
         Self::UNOFFICIAL_WINDOWS_SOFTWARE_BETA
     }
     pub const fn fly() -> Self {
-        // Windows and macOS use separate wheel interception backends.
+        // Each desktop handles wheel input separately.
         Self::UNOFFICIAL_SOFTWARE_BETA
     }
     pub fn software_dimming(model: u16) -> Self {

@@ -27,10 +27,41 @@ class SnapTapTests(unittest.TestCase):
                          (["Lighting", "Snap Tap (on device)"], "controls"))
         for access, expected in [("id", "local"), ("read", "read"), ("controls", "controls")]:
             labels, result = build.snap_tap(old, access, "software")
-            self.assertEqual(labels, ["Lighting", "Snap Tap (linked game, Linux requires X11)"])
+            self.assertEqual(labels, ["Lighting", "Snap Tap (linked game)"])
             self.assertEqual(result, expected)
         with self.assertRaises(ValueError):
             build.snap_tap(old, "controls", "unknown")
+
+    def test_wayland_requires_the_linux_inventory_and_the_specific_usb_route(self):
+        current = dict(connection="USB 1532:0228", transport="Main", wayland_usb_game_input=True)
+        for platform in ("windows", "macos", "linux"):
+            path = {"pid": "0228"}
+            build.game_input(path, platform, current, True)
+            self.assertEqual(path.get("gameInput"), "usb-or-x11" if platform == "linux" else None)
+        path = {"pid": "0228"}
+        build.game_input(path, "linux", None, False)
+        self.assertNotIn("gameInput", path)
+        for unsupported in (dict(connection="Bluetooth 0228"), dict(transport="Shared"), dict(connection="USB 1532:0001")):
+            with self.assertRaises(ValueError):
+                build.game_input(path, "linux", current | unsupported, True)
+        path["desktop"] = 5
+        build.game_input(path, "linux", None, False)
+        self.assertEqual(path["gameInput"], "x11")
+        build.game_input(path, "linux", current, False)
+        self.assertEqual(path["gameInput"], "usb-or-x11")
+
+    def test_onboard_editor_also_supports_linked_assignments_without_a_pair_table(self):
+        for pid, transport in (("0099", "Main"), ("00AB", "Receiver")):
+            with self.subTest(pid=pid):
+                path = {"pid": pid, "access": "controls"}
+                record = dict(connection=f"USB 1532:{pid}", transport=transport)
+                build.game_input(path, "linux", record, False)
+                self.assertNotIn("gameInput", path)
+                build.game_input(path, "linux", record | {"wayland_usb_game_input": True}, False)
+                self.assertEqual(path["gameInput"], "usb-or-x11")
+                self.assertNotIn("desktop", path)
+                with self.assertRaises(ValueError):
+                    build.game_input(path, "linux", record | {"wayland_usb_game_input": True, "transport": "Shared"}, False)
 
     def legacy(self, **extra):
         records = [
@@ -59,7 +90,7 @@ class SnapTapTests(unittest.TestCase):
             self.assertEqual(old[pid]["features"], [])
             self.assertEqual(old[pid]["access"], "id")
             self.assertEqual(current[pid]["access"], "local")
-            self.assertEqual(current[pid]["features"], ["Snap Tap (linked game, Linux requires X11)"])
+            self.assertEqual(current[pid]["features"], ["Snap Tap (linked game)"])
         self.assertEqual(current["010D"]["access"], "controls")
         self.assertEqual(current["010D"]["features"][0], "Lighting")
         for pid in ["0013", "FFFF"]:
@@ -85,6 +116,7 @@ class SnapTapTests(unittest.TestCase):
                                 reports=desc, input_test=pid == "0900",
                                 has_controls=bool(local), desktop_inputs=local))
             listing.append(f"{address:26}  {model}  {flavor:10} {family:12} {name:44} {desc} · {len(local)} inputs")
+        records[0]["wayland_usb_game_input"] = True
         doc = dict(platform="linux", products=0, models=[],
                    additional_connections=records,
                    legacy_software_snap_tap=["0113", "010D"])
@@ -96,8 +128,11 @@ class SnapTapTests(unittest.TestCase):
         self.assertEqual(paths["0113"]["access"], "local")
         self.assertEqual(paths["010D"]["access"], "controls")
         self.assertEqual(paths["010D"]["desktop"], 1)
+        self.assertEqual(paths["0113"]["gameInput"], "usb-or-x11")
+        self.assertEqual(paths["010D"]["gameInput"], "x11")
+        self.assertNotIn("gameInput", paths["0900"])
         for pid in ["0113", "010D"]:
-            self.assertIn("Snap Tap (linked game, Linux requires X11)", paths[pid]["features"])
+            self.assertIn("Snap Tap (linked game)", paths[pid]["features"])
         self.assertEqual(paths["0900"]["access"], "read")
         self.assertEqual(paths["0900"]["features"], ["Optional input test (read only)"])
 

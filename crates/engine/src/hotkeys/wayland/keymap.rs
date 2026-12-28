@@ -2,31 +2,58 @@
 //! For example many evdev layouts call F13 XF86Tools. Ask the compositor
 //! for its map on a connection with no surfaces and no keyboard focus.
 use super::Chord;
-use std::{collections::BTreeSet, ffi::CString, fs::File, io::Read};
+use crate::wayland::{self, Queue};
+use anyhow::Context as _;
+use std::{collections::BTreeSet, ffi::CString, fs::File, os::unix::fs::FileExt};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
-    protocol::{wl_keyboard, wl_registry, wl_seat},
+    protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat},
 };
 use xkbcommon_dl as xkb;
 
 #[derive(Default)]
-pub(super) struct Keymap(BTreeSet<(u8, String)>);
+pub(super) struct Keymap(BTreeSet<(u8, String)>, bool);
+
+impl Dispatch<wl_callback::WlCallback, ()> for Keymap {
+    fn event(
+        map: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        map.1 = true;
+    }
+}
 impl Keymap {
-    pub fn current() -> Self {
-        let mut map = Self::default();
-        if !crate::foreground::LINUX_SESSION.inherited_socket
-            && let Ok(bus) = Connection::connect_to_env()
-        {
-            let mut queue = bus.new_event_queue();
-            bus.display().get_registry(&queue.handle(), ());
-            // Registry, seat capabilities, then the keyboard map.
-            for _ in 0..3 {
-                if queue.roundtrip(&mut map).is_err() {
-                    break;
-                }
+    pub async fn current() -> Self {
+        if crate::TEST_SUPPORT || crate::foreground::LINUX_SESSION.inherited_socket {
+            return Self::default();
+        }
+        tokio::time::timeout(std::time::Duration::from_millis(800), Self::load())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+    async fn load() -> anyhow::Result<Self> {
+        let path = wayland::display().context("No local Wayland display")?;
+        let (socket, _) = wayland::connect(&path).await?;
+        let mut client = Queue::open(socket, Self::default())?;
+        // Registry, seat capabilities, then the keyboard map. An interrupted
+        // round trip must discard the whole sample, including partial seats.
+        for _ in 0..3 {
+            client.state.1 = false;
+            client.bus.display().sync(&client.handle(), ());
+            while !client.state.1 {
+                client.dispatch().await?;
             }
         }
-        map
+        Ok(client.state)
+    }
+    pub(super) fn known(&self, usage: u8) -> bool {
+        self.0.iter().any(|&(u, _)| u == usage)
     }
     pub fn trigger(&self, chord: Chord) -> Option<String> {
         // No map means the portal can still offer the requested standard
@@ -159,7 +186,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Keymap {
             && (1..=4_194_304).contains(&size)
         {
             let mut data = vec![0; size as usize];
-            if File::from(fd).read_exact(&mut data).is_ok()
+            let file = File::from(fd);
+            if file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() >= u64::from(size))
+                && file.read_exact_at(&mut data, 0).is_ok()
                 && let Ok(text) = CString::from_vec_with_nul(data)
             {
                 state.read(&text);

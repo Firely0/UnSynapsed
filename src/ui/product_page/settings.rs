@@ -694,8 +694,8 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
 
 pub(in crate::ui) fn local_keyboard_session() -> bool {
     #[cfg(target_os = "linux")]
-    return !crate::foreground::LINUX_SESSION.wayland
-        && crate::foreground::x11::local_display(&std::env::var("DISPLAY").unwrap_or_default());
+    return crate::foreground::LINUX_SESSION.wayland
+        || crate::foreground::x11::local_display(&std::env::var("DISPLAY").unwrap_or_default());
     #[cfg(not(target_os = "linux"))]
     cfg!(any(windows, target_os = "macos"))
 }
@@ -1048,6 +1048,11 @@ impl App {
             #[cfg(target_os = "linux")]
             if !local_keyboard_session() {
                 caption(ui, tr("Local key playback requires a local X11 session"));
+                return;
+            }
+            #[cfg(target_os="linux")]
+            if crate::game_input::device_scoped() && !crate::games::wayland::available() {
+                caption(ui,tr("Wayland needs a compatible focus provider. On GNOME or KDE, enable UnSynapsed Focus."));
                 return;
             }
             if rule.enabled {
@@ -1518,6 +1523,50 @@ impl App {
         }
         if section == "Customize" && g.name == "Function Key Primary" && g.hardware.is_none() {
             let current = self.function_row(p, None);
+            #[cfg(any(windows, target_os = "linux"))]
+            if crate::product::function_row::software_media(p) {
+                let labels = ["Function Keys", "Multimedia Keys"];
+                let k = key(section, g.name, g.name);
+                let idx = usize::from(current.multimedia);
+                let choice = option_strip(ui, &labels.map(tr), idx);
+                caption(
+                    ui,
+                    tr(
+                        "Multimedia Keys registers F1–F11 without modifiers on all keyboards while UnSynapsed runs. Existing shortcuts take priority. Fn and F12 keep their normal behavior.",
+                    ),
+                );
+                if let Some(choice) = choice {
+                    form.set(k.clone(), Preference::Choice(labels[choice].into()));
+                    if self.save_completed_preferences(p, form, &[k])
+                        && !self.product.preview
+                        && self.hardware.arrival(p.pid).is_some()
+                        && let Some(s) = self.library.products.get(&p.model)
+                    {
+                        self.approve_media(p.pid, s.selected.clone(), choice == 1);
+                    }
+                } else if current.multimedia
+                    && !self.product.preview
+                    && let Some(s) = self.library.products.get(&p.model)
+                {
+                    let approved = self.media_approved(p.pid, &s.selected);
+                    let label = if approved {
+                        tr("Pause multimedia shortcuts")
+                    } else {
+                        tr("Enable multimedia shortcuts")
+                    };
+                    if command(ui, label).clicked() {
+                        self.approve_media(p.pid, s.selected.clone(), !approved);
+                    }
+                    let unavailable = self.media_unavailable(p.pid);
+                    if !unavailable.is_empty() {
+                        caption(
+                            ui,
+                            trf!("Unavailable shortcuts · {0}", unavailable.join(", ")),
+                        );
+                    }
+                }
+                return;
+            }
             self.local_gesture(ui, p, form, |ui, form| {
                 let labels = ["Function Keys", "Multimedia Keys"];
                 let k = key(section, g.name, g.name);
@@ -2220,7 +2269,7 @@ mod tests {
                     .iter()
                     .filter(|g| g.name == "On-the-fly Sensitivity")
                     .count(),
-                cfg!(any(windows, target_os = "macos")) as usize,
+                1,
             );
             assert!(
                 !groups(&app, p, "Customize")
@@ -2482,6 +2531,110 @@ mod tests {
         draw(vec![button(false)]);
     }
 
+    #[test]
+    fn hyperboost_reviews_the_verified_pad_and_setting_only_after_an_explicit_click() {
+        use crate::catalog::{
+            Control, Value,
+            system::{
+                banks::{Source, Supply},
+                cooling::{Setting, session::Policy},
+            },
+            units::Unit,
+            vent::PAD,
+        };
+        use std::time::Instant;
+        const PID: u16 = 0x02b7;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&PID];
+        app.hardware.selected = Some(PID);
+        app.hardware.connected = vec![PID, PAD];
+        app.hardware
+            .arrivals
+            .insert(PID, Unit::new(PID, b"blade", 1));
+        app.hardware.inventory_current = true;
+        let pad = Unit::new(PAD, b"pad", 2);
+        let cards = groups(&app, p, "Performance");
+        let group = cards
+            .iter()
+            .find(|g| g.name == "Performance Modes")
+            .unwrap();
+        let reading = |max_fan: Option<bool>| -> Setting {
+            serde_json::from_value(serde_json::json!({
+                "pid": PID, "battery": false, "adapter": [17,17], "code": 0, "max_fan": max_fan,
+                "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+                "limits": {"min":33,"default":43,"max":54}, "levels": null
+            })).unwrap()
+        };
+        let mut form = Form::default();
+        let mut draw = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            Id::new("current system supply"),
+                            (
+                                Instant::now(),
+                                Supply {
+                                    source: Some(Source::Plugged),
+                                    percent: None,
+                                },
+                            ),
+                        )
+                    });
+                    ui.set_width(360.);
+                    app.cooling_card(ui, p, group, &mut form);
+                },
+            )
+        };
+        let start = tr("Start HyperBoost…");
+        let ready = reading(Some(false));
+        app.hardware.readings = vec![(
+            Control::PerformanceMode,
+            Ok(Value::PerformanceMode(ready)),
+            None,
+        )];
+        let prompt = "Connect one Razer Laptop Cooling Pad";
+        let unverified = draw(&mut app, vec![]);
+        assert!(shows(&unverified, tr(Source::Plugged.label())));
+        if !cfg!(any(windows, target_os = "linux")) {
+            // Hosts without a GPU probe should never offer a session,
+            // even when both USB devices have been identified.
+            assert!(!shows(&unverified, start) && !shows(&unverified, prompt));
+            app.hardware.arrivals.insert(PAD, pad);
+            let paired = draw(&mut app, vec![]);
+            assert!(shows(&paired, tr(Source::Plugged.label())));
+            assert!(!shows(&paired, start) && !shows(&paired, prompt));
+            assert!(app.confirmation.is_none() && app.pending.is_none());
+            return;
+        }
+        assert!(shows(&unverified, prompt));
+        click_label(&mut |events| draw(&mut app, events), start);
+        assert!(app.confirmation.is_none());
+        app.hardware.arrivals.insert(PAD, pad);
+        app.hardware.readings[0].1 = Ok(Value::PerformanceMode(reading(None)));
+        let blocked = draw(&mut app, vec![]);
+        assert!(shows(&blocked, "Could not read Max fan status"));
+        assert!(!shows(&blocked, "Stop other fan rules first"));
+        click_label(&mut |events| draw(&mut app, events), start);
+        assert!(app.confirmation.is_none());
+        app.hardware.readings[0].1 = Ok(Value::PerformanceMode(ready));
+        click_label(&mut |events| draw(&mut app, events), start);
+        let Some(Job::Cooling(request)) = app.confirmation else {
+            panic!("missing review")
+        };
+        assert_eq!(request.pid, PID);
+        assert!(
+            matches!(request.plan, Some((Policy::HyperBoost { blade, pad: unit },before))
+                if blade == Unit::new(PID, b"blade", 1) && unit == pad && before == ready)
+        );
+        assert!(app.pending.is_none());
+    }
     #[test]
     fn saved_studio_playback_is_available_once_on_the_keyboard_and_port_controller() {
         use crate::catalog::{Control, Value, scenes::Panel, strips, units::Unit};

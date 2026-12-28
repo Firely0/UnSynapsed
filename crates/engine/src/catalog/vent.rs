@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 mod hardware;
 pub use hardware::Reading;
-pub(super) use hardware::{pwm, read};
+pub(super) use hardware::{pad_power, pwm, read};
 pub mod session;
 #[cfg(test)]
 mod tests;

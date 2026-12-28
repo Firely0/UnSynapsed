@@ -299,10 +299,17 @@ impl App {
             };
             (
                 label,
-                trf!(
-                    "Stop blocking shortcuts on all keyboards · {0}",
-                    labels::blocked(keys)
-                ),
+                if crate::game_input::device_scoped() {
+                    trf!(
+                        "Stop blocking shortcuts on this keyboard · {0}",
+                        labels::blocked(keys)
+                    )
+                } else {
+                    trf!(
+                        "Stop blocking shortcuts on all keyboards · {0}",
+                        labels::blocked(keys)
+                    )
+                },
             )
         };
         #[cfg(windows)]
@@ -1630,7 +1637,7 @@ impl App {
                     });
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(labels) = config.blocked_labels() {
                 ui.label(trf!("Disabled    {0}", labels));
             }

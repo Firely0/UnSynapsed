@@ -1,8 +1,11 @@
 //! Limit wheel interception and queued changes to the lifetime of a
 //! deliberate held shortcut on the same mouse and profile.
 use super::*;
+use crate::catalog::sensitivity::WheelKey;
 #[cfg(windows)]
 use crate::catalog::sensitivity::gesture::Wheel;
+#[cfg(target_os = "linux")]
+use crate::catalog::sensitivity::linux::Wheel;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -37,6 +40,7 @@ pub(super) struct Gesture {
     sensor: Sensor,
     step: i32,
     wheel: Wheel,
+    key: WheelKey,
     // Fields drop in declaration order. The old native callback must
     // already pass through before a different window can acquire input.
     _owner: WheelOwner,
@@ -47,7 +51,12 @@ impl Gesture {
     pub(super) fn pid(&self) -> u16 {
         self.sensor.pid
     }
-    fn start(app: &App, link: Link, scope: sensitivity::Scope) -> anyhow::Result<Self> {
+    fn start(
+        app: &App,
+        link: Link,
+        scope: sensitivity::Scope,
+        key: WheelKey,
+    ) -> anyhow::Result<Self> {
         let owner = WheelOwner::acquire().ok_or_else(|| {
             anyhow::anyhow!("Wheel adjustment is already active in another window.")
         })?;
@@ -57,7 +66,7 @@ impl Gesture {
             !app.fly_shared_source(sensor),
             "This receiver can’t identify the wheel. Use the DPI slider or DPI up and down."
         );
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let unit = scope.unit;
         Ok(Self {
             link: link.clone(),
@@ -69,6 +78,9 @@ impl Gesture {
             wheel: Wheel::start(link.chord.usage, unit, app.wake.clone())?,
             #[cfg(target_os = "macos")]
             wheel: Wheel::start(link.chord.usage, app.wake.clone())?,
+            #[cfg(target_os = "linux")]
+            wheel: Wheel::start(key.clone(), unit, app.wake.clone())?,
+            key,
             _owner: owner,
             start: Instant::now(),
             pending: None,
@@ -89,11 +101,11 @@ impl Gesture {
             && self.same_target(app)
             && self.step == sensitivity::fly_step(app, self.sensor.model)
             && (app.pending.is_none() || app.pending == self.pending)
-            && crate::controls::pressed(self.link.chord.usage).unwrap_or(false)
+            && self.key.pressed().unwrap_or(false)
     }
 }
 impl App {
-    pub(super) fn start_fly(&mut self, link: Link, scope: sensitivity::Scope) {
+    pub(super) fn start_fly(&mut self, link: Link, scope: sensitivity::Scope, at: Instant) {
         if unsynapsed_engine::TEST_SUPPORT
             || self.shortcuts.fly.is_some()
             || !self.scene_ready()
@@ -103,7 +115,20 @@ impl App {
         {
             return;
         }
-        match Gesture::start(self, link, scope) {
+        if at.elapsed() > crate::hotkeys::TRIGGER_LIFETIME {
+            return;
+        }
+        let key = WheelKey::Function(link.chord.usage);
+        #[cfg(target_os = "linux")]
+        let key = if crate::hotkeys::wayland::session() {
+            let Some(hold) = self.shortcuts.registry.portal_hold(link.chord, at) else {
+                return;
+            };
+            WheelKey::Activation(hold)
+        } else {
+            key
+        };
+        match Gesture::start(self, link, scope, key) {
             Ok(gesture) => self.shortcuts.fly = Some(gesture),
             Err(e) => self.info(format!("{e:#}")),
         }
@@ -114,7 +139,7 @@ impl App {
         };
         gesture.wheel.refresh();
         if !gesture.current(self) {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(e) = gesture.wheel.error() {
                 self.info(format!("{e:#}"));
             }
@@ -130,7 +155,7 @@ impl App {
                     sensor: gesture.sensor,
                     action: Adjustment::OnTheFly,
                     trigger: crate::catalog::sensitivity::Trigger::Wheel(
-                        gesture.link.chord.usage,
+                        gesture.key.clone(),
                         gesture.wheel.lease(),
                         ticks,
                         gesture.step,

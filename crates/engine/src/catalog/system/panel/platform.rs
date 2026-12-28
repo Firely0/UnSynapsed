@@ -28,7 +28,7 @@ fn classify(pid: u16, id: Option<&str>) -> SystemId {
 }
 
 #[cfg(windows)]
-fn identity(field: &str) -> Option<String> {
+pub(in crate::catalog::system) fn identity(field: &str) -> Option<String> {
     use windows_sys::{Win32::System::Registry::*, core::w};
     let name = field.encode_utf16().chain([0]).collect::<Vec<_>>();
     let mut data = [0u16; 256];
@@ -139,7 +139,7 @@ fn toggle(_: Pad) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn identity(field: &str) -> Option<String> {
+pub(in crate::catalog::system) fn identity(field: &str) -> Option<String> {
     std::fs::read_to_string(if field == "SystemFamily" {
         "/sys/class/dmi/id/product_family"
     } else {
@@ -199,7 +199,7 @@ fn toggle(after: Pad) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn identity(_: &str) -> Option<String> {
+pub(in crate::catalog::system) fn identity(_: &str) -> Option<String> {
     None
 }
 #[cfg(target_os = "macos")]

@@ -166,6 +166,52 @@ pub fn single_backlight(pid: u16, controls: impl IntoIterator<Item = Control>) -
     })
 }
 
+impl Control {
+    pub fn keyboard_backlight(self, pid: u16) -> bool {
+        matches!(
+            self,
+            Self::Brightness {
+                extended: true,
+                zone: 5,
+                ..
+            }
+        ) && PRODUCTS
+            .get(&pid)
+            .is_some_and(|p| p.family == "Keyboard" && p.controls.contains(&self))
+    }
+
+    /// A profile backlight SET can take effect before the keyboard can
+    /// answer either GET (active slot or level). Only retry the reads on
+    /// this handle. Any observed bank switch or competing edit is final.
+    pub(super) fn backlight_after_write(self, l: &mut Link, slot: u8, old: Value) -> Result<Value> {
+        let pid = l.pid;
+        let mut delays = [15, 100, 320, 700].into_iter();
+        let mut read = || -> Result<Option<Value>> {
+            if self.edit_slot(l)? != slot {
+                return Ok(None);
+            }
+            let value = self.read_at(l, slot)?;
+            Ok((self.edit_slot(l)? == slot).then_some(value))
+        };
+        loop {
+            super::scenes::require_management()?;
+            let result = read();
+            let retry = match &result {
+                Ok(value) => *value == Some(old),
+                Err(e) => e
+                    .downcast_ref::<crate::link::DeviceStatus>()
+                    .is_none_or(|s| s.code_for(pid) == Some(4)),
+            };
+            let Some(delay) = delays.next().filter(|_| retry) else {
+                return result?.context("The active profile changed. Read controls again.");
+            };
+            if !crate::TEST_SUPPORT {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Zone {
     pub tx: u8,
@@ -537,7 +583,7 @@ impl Plan {
             attempted();
             control.write_at(l, slot, old, new)?;
             ensure!(
-                super::settled_value(old, || control.read_at(l, slot))? == new,
+                control.backlight_after_write(l, slot, old)? == new,
                 "Device did not confirm the new value"
             );
             Ok(())

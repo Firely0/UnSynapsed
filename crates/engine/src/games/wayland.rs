@@ -1,59 +1,370 @@
-//! Foreground links for stored profiles, audio and lighting. No compositor
-//! observation here is a foreground::Target or grants input playback.
+//! One native desktop observer shared by Linked Games, fullscreen rules
+//! and approved foreground input. An output link only needs a verified
+//! executable. Input additionally requires a stable window ID and an
+//! active, unlocked login. No title or app-ID matching.
 use super::{Games, Path, PathBuf, Wake};
+use crate::foreground::wayland::{Use, Window};
+use crate::wayland::{Peer, connect, display};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::unix::fs::MetadataExt,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::{net::UnixStream, sync::watch, time::timeout};
+use tokio::{
+    net::UnixStream,
+    sync::{Notify, watch},
+    time::timeout,
+};
+mod foreign;
+mod geometry;
+mod hypr;
 mod ipc;
+mod mouse;
+pub use mouse::mouse_status;
+mod shell;
+pub use shell::export;
 #[cfg(test)]
 mod tests;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(750);
 const REFRESH: Duration = Duration::from_secs(3);
-type Update = (Instant, Option<PathBuf>);
+const INPUT_REFRESH: Duration = Duration::from_millis(250);
+const LIFETIME: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct View {
+    pid: i32,
+    id: Option<u64>,
+    fullscreen: Option<bool>,
+}
+type Snapshot = (Option<View>, Option<[i32; 10]>);
+#[derive(Default)]
+struct Sample {
+    at: Option<Instant>,
+    view: Option<View>,
+    window: Window,
+    pointer: Option<crate::pointer::Geometry>,
+}
+#[derive(Default)]
+struct Requests {
+    login: Notify,
+    sample: Notify,
+}
+#[derive(Clone, Default)]
+struct Demand {
+    requests: Arc<Requests>,
+    last: Option<Instant>,
+    input: Option<Instant>,
+    pointer: Option<(u64, Instant)>,
+    wake: Wake,
+}
+impl Demand {
+    fn request_input(&mut self, now: Instant) {
+        // A settings check may have started an output-only observer. Do
+        // not wait for the idle refresh (up to 3 s), or poll faster just
+        // because a shortcut is held. A new sample must still pass login.
+        if !self.wants_input() {
+            self.requests.login.notify_one();
+            self.requests.sample.notify_one();
+        }
+        self.input = Some(now);
+    }
+    fn wants_input(&self) -> bool {
+        self.input.is_some_and(|t| t.elapsed() < LIFETIME)
+    }
+}
 
 #[derive(Default)]
-pub struct Focus {
-    updates: Option<watch::Receiver<Update>>,
+struct Focus {
+    updates: Option<watch::Receiver<Sample>>,
     retry: Option<Instant>,
+    demand: Arc<Mutex<Demand>>,
 }
+
+static DESKTOP: LazyLock<Mutex<Focus>> = LazyLock::new(Mutex::default);
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Register the provider without starting any desktop activity.
+pub fn install() {
+    if !crate::TEST_SUPPORT && !crate::foreground::LINUX_SESSION.inherited_socket {
+        crate::pointer::install_wayland(geometry::sample);
+        crate::foreground::wayland::install(|purpose| {
+            DESKTOP.lock().ok()?.sample(purpose == Use::Input, None)
+        });
+    }
+}
+
+pub fn available() -> bool {
+    !crate::foreground::LINUX_SESSION.inherited_socket && Backend::detect(false).is_some()
+}
+
+/// One read of the regular output-only observer. Never request a window
+/// token, pointer sample or a login permission to run a settings check.
+pub(crate) fn sees_application() -> bool {
+    available()
+        && DESKTOP
+            .lock()
+            .ok()
+            .and_then(|mut s| s.sample(false, None))
+            .is_some_and(|w| w.program.is_some())
+}
+
+/// A different program and a compositor between two windows both end
+/// input consent immediately. Only the latter may defer output restoration.
+pub struct LinkSample {
+    pub active: Vec<String>,
+    pub input: Option<PathBuf>,
+    pub has_program: bool,
+}
+
+pub fn links(wake: &Wake, games: &Games, running: &[String]) -> LinkSample {
+    let need_input = games
+        .values()
+        .any(|g| !g.removed && g.local_inputs().next().is_some());
+    let observation = DESKTOP
+        .lock()
+        .ok()
+        .and_then(|mut s| s.sample(need_input, Some(wake)));
+    let (active, input) = effective(games, running, observation.as_ref());
+    LinkSample {
+        active,
+        input,
+        has_program: observation.is_some_and(|window| window.program.is_some()),
+    }
+}
+
+fn effective(
+    games: &Games,
+    running: &[String],
+    window: Option<&Window>,
+) -> (Vec<String>, Option<PathBuf>) {
+    let path = window
+        .and_then(|w| w.program.as_deref())
+        .map(PathBuf::as_path);
+    let mut active = super::effective(games, running, path);
+    active.retain(|name| !games[name].while_focused || games[name].has_outputs());
+    let focus = path
+        .filter(|p| {
+            window.is_some_and(|w| w.id.is_some())
+                && games
+                    .iter()
+                    .any(|(name, g)| g.local_inputs().next().is_some() && g.matches_focus(name, p))
+        })
+        .map(Path::to_path_buf);
+    (active, focus)
+}
+
 impl Focus {
-    pub fn active(&mut self, wake: &Wake, games: &Games, running: &[String]) -> Vec<String> {
-        let needed = games
-            .values()
-            .any(|g| !g.removed && g.while_focused && g.has_outputs());
-        if !needed {
-            *self = Self::default();
-        } else if self.updates.is_none() && self.retry.is_none_or(|t| t <= Instant::now()) {
-            self.retry = Some(Instant::now() + REFRESH);
-            if !crate::TEST_SUPPORT
-                && !crate::foreground::LINUX_SESSION.inherited_socket
-                && let Some(endpoint) = Endpoint::from_env(|key| std::env::var_os(key))
-            {
-                self.updates = endpoint.watch(wake.clone());
+    fn sample(&mut self, input: bool, wake: Option<&Wake>) -> Option<Window> {
+        let now = Instant::now();
+        {
+            let mut demand = self.demand.lock().ok()?;
+            demand.last = Some(now);
+            if input {
+                demand.request_input(now);
+            }
+            if let Some(wake) = wake {
+                demand.wake = wake.clone();
             }
         }
-        let path = self.updates.as_ref().and_then(|rx| {
-            let update = rx.borrow();
-            (update.0.elapsed() < REFRESH + REQUEST_TIMEOUT * 2)
-                .then(|| update.1.clone())
-                .flatten()
-        });
         if self
             .updates
             .as_ref()
             .is_some_and(|rx| rx.has_changed().is_err())
         {
             self.updates = None;
-            return super::effective(games, running, None);
         }
-        let mut active = super::effective(games, running, path.as_deref());
-        active.retain(|name| !games[name].while_focused || games[name].has_outputs());
-        active
+        if self.updates.is_none()
+            && self.retry.is_none_or(|t| t <= now)
+            && !crate::TEST_SUPPORT
+            && !crate::foreground::LINUX_SESSION.inherited_socket
+            && let Some(backend) = Backend::detect(!input && wake.is_none())
+        {
+            self.retry = Some(now + REFRESH);
+            self.updates = backend.watch(self.demand.clone());
+        }
+        let rx = self.updates.as_ref()?;
+        let sample = rx.borrow();
+        let elapsed = sample.at?.elapsed();
+        if elapsed >= REFRESH + REQUEST_TIMEOUT * 2 || rx.has_changed().is_err() {
+            return None;
+        }
+        let mut window = sample.window.clone();
+        if !input || elapsed >= INPUT_REFRESH * 2 {
+            window.id = None;
+        }
+        Some(window)
+    }
+}
+
+struct Publisher {
+    requests: Arc<Requests>,
+    tx: watch::Sender<Sample>,
+    demand: Arc<Mutex<Demand>>,
+    unlocked: std::sync::atomic::AtomicBool,
+}
+impl Publisher {
+    fn wake(&self) {
+        let wake = self.demand.lock().ok().map(|d| d.wake.clone());
+        if let Some(wake) = wake {
+            wake.now();
+        }
+    }
+    fn input(&self) -> bool {
+        self.demand.lock().is_ok_and(|d| d.wants_input())
+    }
+    fn refresh(&self) -> Duration {
+        if self.input() { INPUT_REFRESH } else { REFRESH }
+    }
+    fn revoke(&self) {
+        self.tx.send_modify(|s| {
+            s.window.id = None;
+            s.pointer = None;
+        });
+    }
+    fn publish(&self, view: Option<View>, uid: u32) {
+        self.report(view, uid, None);
+    }
+    fn report(&self, view: Option<View>, uid: u32, geometry: Option<[i32; 10]>) {
+        // Don't expose a new focus token with the previous window's coordinates.
+        let target = geometry.and_then(|g| Some((self.pointer_token()?, geometry::bounds(g)?)));
+        let program = view.and_then(|v| process(v.pid, uid)).map(Arc::new);
+        let eligible = self.input()
+            && self.unlocked.load(Ordering::Acquire)
+            && program.is_some()
+            && view.is_some_and(|v| v.id.is_some() && v.pid != std::process::id() as i32);
+        let changed = self.tx.send_if_modified(|s| {
+            let previous = s.window.id.filter(|_| {
+                s.view.map(|v| (v.pid, v.id)) == view.map(|v| (v.pid, v.id))
+                    && s.window.program == program
+                    && s.at.is_some_and(|t| t.elapsed() < INPUT_REFRESH * 2)
+            });
+            let window = Window {
+                program,
+                id: eligible.then(|| {
+                    previous.unwrap_or_else(|| NEXT_TOKEN.fetch_add(1, Ordering::Relaxed))
+                }),
+                fullscreen: view.and_then(|v| v.fullscreen),
+            };
+            let changed = s.window != window || s.at.is_none();
+            *s = Sample {
+                at: Some(Instant::now()),
+                view,
+                pointer: target
+                    .filter(|(id, _)| window.id == Some(*id))
+                    .map(|(_, g)| g),
+                window,
+            };
+            changed
+        });
+        if changed {
+            self.wake();
+        }
+    }
+
+    async fn login(&self) {
+        loop {
+            if !self.input() {
+                self.requests.login.notified().await;
+                continue;
+            }
+            if let Ok(Ok(Some(stop))) = timeout(
+                Duration::from_secs(5),
+                crate::screencast::login_monitor(false, false),
+            )
+            .await
+            {
+                self.unlocked.store(true, Ordering::Release);
+                self.requests.sample.notify_one();
+                stop.await;
+                self.unlocked.store(false, Ordering::Release);
+                self.revoke();
+                self.wake();
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    async fn unused(&self) {
+        loop {
+            tokio::time::sleep(REFRESH).await;
+            if !self
+                .demand
+                .lock()
+                .is_ok_and(|d| d.last.is_some_and(|t| t.elapsed() < LIFETIME))
+            {
+                return;
+            }
+        }
+    }
+}
+
+enum Backend {
+    Socket(Endpoint),
+    Shell(shell::Desktop, PathBuf),
+    Fullscreen(PathBuf),
+}
+impl Backend {
+    fn detect(fullscreen: bool) -> Option<Self> {
+        if let Some(endpoint) = Endpoint::from_env(|key| std::env::var_os(key)) {
+            return Some(Self::Socket(endpoint));
+        }
+        let display = display()?;
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        if let Some(shell) = shell::Desktop::detect(&desktop) {
+            return crate::screencast::available().then_some(Self::Shell(shell, display));
+        }
+        fullscreen.then_some(Self::Fullscreen(display))
+    }
+    fn watch(self, demand: Arc<Mutex<Demand>>) -> Option<watch::Receiver<Sample>> {
+        let requests = demand.lock().ok()?.requests.clone();
+        let (tx, rx) = watch::channel(Sample::default());
+        std::thread::Builder::new()
+            .name("Wayland focus".into())
+            .spawn(move || {
+                let source = Publisher {
+                    requests,
+                    tx,
+                    demand,
+                    unlocked: false.into(),
+                };
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async {
+                        let listen = async {
+                            match self {
+                                Self::Socket(endpoint) => endpoint.listen(&source).await,
+                                Self::Fullscreen(display) => {
+                                    foreign::listen(&display, &source).await
+                                }
+                                Self::Shell(shell, display) => {
+                                    shell.listen(&display, &source).await
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = source.tx.closed() => {}
+                            _ = source.unused() => {}
+                            _ = source.login() => {}
+                            _ = listen => {}
+                        }
+                    });
+                }
+                let wake = source.demand.lock().ok().map(|d| d.wake.clone());
+                drop(source);
+                if let Some(wake) = wake {
+                    wake.now();
+                }
+            })
+            .ok()?;
+        Some(rx)
     }
 }
 
@@ -114,32 +425,7 @@ impl Endpoint {
         })
     }
 
-    fn watch(self, wake: Wake) -> Option<watch::Receiver<Update>> {
-        let (tx, rx) = watch::channel((Instant::now(), None));
-        std::thread::Builder::new()
-            .name("linked game focus".into())
-            .spawn(move || {
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            _ = tx.closed() => {}
-                            _ = self.listen(&tx, &wake) => {}
-                        }
-                    });
-                }
-                // A broken stream must release the previous profile even if
-                // the focused program itself is still running.
-                drop(tx);
-                wake.now();
-            })
-            .ok()?;
-        Some(rx)
-    }
-
-    async fn listen(&self, tx: &watch::Sender<Update>, wake: &Wake) -> Result<()> {
+    async fn listen(&self, source: &Publisher) -> Result<()> {
         let (peer, mut events) = timeout(REQUEST_TIMEOUT, async {
             // The display connection is only used to check the server's
             // kernel credentials. Never consume an inherited WAYLAND_SOCKET.
@@ -150,53 +436,33 @@ impl Endpoint {
         })
         .await??;
         loop {
-            let pid = timeout(REQUEST_TIMEOUT, async {
+            let (view, position) = timeout(REQUEST_TIMEOUT, async {
                 let stream = peer.connect(&self.command).await?;
-                self.desktop.focused_pid(stream).await
+                self.desktop
+                    .focused(stream, source.pointer_token().is_some())
+                    .await
             })
             .await??;
-            let path = pid.and_then(|id| process(id, peer.uid));
-            let changed = tx.send_if_modified(|(at, current)| {
-                *at = Instant::now();
-                if *current == path {
-                    return false;
-                }
-                *current = path;
-                true
-            });
-            if changed {
-                wake.now();
+            source.report(view, peer.uid, position);
+            // Avoid continuous synchronous IPC. Only the active recorder
+            // or a relative movement step can request short-lived samples.
+            let refresh = if self.desktop == Desktop::Hyprland && source.pointer_token().is_some() {
+                geometry::INTERVAL
+            } else {
+                source.refresh()
+            };
+            if self
+                .desktop
+                .wait_for_focus(&mut events, refresh, view, &source.requests.sample)
+                .await?
+            {
+                // A focus change can be followed immediately by a return
+                // to the same window. Cancel the old gesture either way.
+                source.revoke();
+                self.desktop.drain(&mut events).await?;
             }
-            // Notifications are hints only. Read the authoritative focused
-            // PID on the command socket, including after a missed event.
-            self.desktop.wait_for_focus(&mut events).await?;
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Peer {
-    uid: u32,
-    pid: i32,
-}
-impl Peer {
-    async fn connect(self, path: &Path) -> Result<UnixStream> {
-        let (stream, actual) = connect(path).await?;
-        ensure!(actual == self);
-        Ok(stream)
-    }
-}
-
-async fn connect(path: &Path) -> Result<(UnixStream, Peer)> {
-    // SAFETY: geteuid has no arguments or memory preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(meta.file_type().is_socket() && meta.uid() == uid);
-    let stream = UnixStream::connect(path).await?;
-    let cred = stream.peer_cred()?;
-    let pid = cred.pid().context("No compositor PID")?;
-    ensure!(cred.uid() == uid && pid > 0);
-    Ok((stream, Peer { uid, pid }))
 }
 
 fn process(pid: i32, uid: u32) -> Option<PathBuf> {

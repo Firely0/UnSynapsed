@@ -40,6 +40,10 @@ impl Virtual {
         name: &[u8],
         configure: impl FnOnce(RawFd) -> Result<()>,
     ) -> Result<Self> {
+        ensure!(
+            !crate::TEST_SUPPORT,
+            "Local input is unavailable in test builds"
+        );
         let file = File::options()
             .write(true)
             .open("/dev/uinput")
@@ -103,7 +107,7 @@ impl Output {
                     // SAFETY: configure only the new uinput device with integer ioctls.
                     unsafe {
                         check(libc::ioctl(fd, UI_SET_EVBIT, i32::from(EV_KEY)))?;
-                        for button in 0x110..=0x114 {
+                        for button in 0x110..=0x115 {
                             check(libc::ioctl(fd, UI_SET_KEYBIT, button))?;
                         }
                         check(libc::ioctl(fd, UI_SET_EVBIT, i32::from(EV_REL)))?;
@@ -137,6 +141,12 @@ impl Output {
         self.keyboard.event(EV_KEY, key, i32::from(pressed))
     }
 
+    /// A reviewed shortcut output already uses an evdev code. Only keys
+    /// from the same compiled table were enabled when creating this node.
+    pub(crate) fn shortcut(&mut self, key: u16, pressed: bool) -> Result<()> {
+        self.keyboard.event(EV_KEY, key, i32::from(pressed))
+    }
+
     pub fn media(&mut self, usage: u16, pressed: bool) -> Result<()> {
         let key = media_code(usage).context("Unsupported media control")?;
         self.keyboard.event(EV_KEY, key, i32::from(pressed))
@@ -154,7 +164,7 @@ impl Output {
             .pointer
             .as_ref()
             .context("Mouse output is unavailable")?;
-        if (1..=5).contains(&button) {
+        if (1..=6).contains(&button) {
             pointer.event(EV_KEY, 0x110 + u16::from(button - 1), i32::from(pressed))
         } else {
             let (y, x) = scroll_step(button)

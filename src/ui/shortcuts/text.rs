@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::ui) struct Block {
     name: String,
-    body: String,
+    pub(super) body: String,
 }
 impl Block {
     pub(super) fn valid(&self) -> bool {

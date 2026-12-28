@@ -1,4 +1,6 @@
 //! USB feature reports. All transfers for a session run on one worker thread.
+#[cfg(any(test, windows, target_os = "macos"))]
+pub(crate) mod collections;
 pub mod commands;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod macos;
@@ -75,8 +77,8 @@ fn control_collection(
     index: i32,
     usage: (u16, u16),
 ) -> bool {
-    // Windows lists individual HID collections. A pointer or keyboard
-    // collection cannot carry this route's 90-byte feature reports.
+    // Windows lists individual HID collections. Some mouse receivers
+    // include their unnumbered control report in a pointer collection.
     // Windows gives a USB LampArray its own HID path, sometimes with
     // the same interface number as the vendor control collection. It is
     // evidence for Dynamic Lighting, never a Razer feature transport.
@@ -139,8 +141,22 @@ pub fn open_interface(
     let d = first.with_context(|| {
         format!("No matching USB control interface {interface} on 1532:{pid:04X}. Check --inventory after reconnecting the device.")
     })?;
+    #[cfg(windows)]
+    if let Some(other) = found.next() {
+        // A receiver can expose two mouse collections. Don't use the
+        // first one arbitrarily or move to another interface to probe it.
+        ensure!(
+            fallback.is_none()
+                && interface == 0
+                && crate::catalog::dynamic_lighting::mouse_receiver(pid)
+                && found.next().is_none(),
+            "Multiple matching interfaces. Connect only one receiver of this type"
+        );
+        return collections::receiver(&api, pid, [d, other]);
+    }
+    #[cfg(target_os = "linux")]
     ensure!(
-        found.all(|other| cfg!(target_os = "linux") && d.path() == other.path()),
+        found.all(|other| d.path() == other.path()),
         "Multiple matching interfaces. Connect only one receiver of this type"
     );
     Ok(Box::new(crate::catalog::units::open_hid(d, &api).context(
@@ -412,17 +428,20 @@ impl Link {
         } else {
             1
         };
+        #[cfg(any(windows, test))]
+        let receiver_owner = tx <= 0x1f
+            && (class, op, len) == (15, 0x90, 1)
+            && args.is_empty()
+            && crate::catalog::dynamic_lighting::receiver_query(self);
+        #[cfg(not(any(windows, test)))]
+        let receiver_owner = false;
         for attempt in 1..=attempts {
             // A receiver can keep returning a stale Force Chroma reply.
             // Retain the registered ID on the first try, then spend only
             // the remaining GET attempts with fresh rzDevice25 IDs. The
             // transaction is outside the report checksum.
             #[cfg(any(windows, test))]
-            if attempt > 1
-                && (class, op, len) == (15, 0x90, 1)
-                && args.is_empty()
-                && crate::catalog::dynamic_lighting::receiver_query(self, tx)
-            {
+            if attempt > 1 && receiver_owner && tx == 0x1f {
                 cmd[1] = fresh_transaction();
             }
             // A live lighting job may lose permission during a preceding
@@ -459,12 +478,24 @@ impl Link {
             let profile_write = class == 5 && op < 128;
             let dock_write =
                 (assignment || profile_write || (class, op) == (0, 4)) && self.pid == DOCK;
-            for poll in 0..if dock_write { 10 } else { 22 } {
+            // Give the wireless lighting owner query one radio round trip
+            // before HidD_GetFeature, within the existing polling budget
+            // (35 + 16 * 6 ms instead of 22 * 6 ms).
+            let polls = if dock_write {
+                10
+            } else if receiver_owner {
+                17
+            } else {
+                22
+            };
+            for poll in 0..polls {
                 // Scripted replies are ready when recv() is called. Keep the
                 // real transport's timing and every retry limit unchanged.
                 if !crate::TEST_SUPPORT {
                     thread::sleep(Duration::from_millis(if profile_write && poll == 0 {
                         50
+                    } else if receiver_owner && poll == 0 {
+                        35
                     } else if dock_write {
                         25
                     } else if assignment || catalog_button {

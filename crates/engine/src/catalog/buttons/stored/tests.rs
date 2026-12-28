@@ -56,7 +56,7 @@ impl Transport for Device {
             assert_eq!(cmd[6], 2);
             if cmd[7] == 0x8c
                 && (matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8)
-                    || (self.pid == 0x96 && cmd[8] == 1 && state.via.is_none()))
+                    || (matches!((self.pid, cmd[8]), (0x96, 1) | (0x99, 0)) && state.via.is_none()))
             {
                 assert!(cmd[1] < 31);
             } else {

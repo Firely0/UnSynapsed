@@ -6,8 +6,12 @@ use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::wayland_canvas;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::brightness::step as step_brightness;
 
 pub mod report;
 pub const MONITOR_RATE: &str = "Refresh Rate";

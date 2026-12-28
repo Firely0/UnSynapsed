@@ -124,7 +124,8 @@ impl Transport for Device {
             (0x67, 15, _) => 0x1f,
             _ => self.spec.tx,
         };
-        if matches!(self.pid, 0x0067 | 0x008f | 0x0090 | 0x00a7 | 0x00a8)
+        if (matches!(self.pid, 0x0067 | 0x008f | 0x0090 | 0x00a7 | 0x00a8)
+            || (self.pid == 0x0099 && req[8] == 0))
             && (class, op) == (2, 0x8c)
         {
             assert!(req[1] < 31);

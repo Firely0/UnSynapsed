@@ -141,6 +141,25 @@ pub(crate) fn unique_usb(pid: u16) -> Result<Unit> {
     Ok(unit)
 }
 
+// A two-device operation starts inside one selected editor. Validate
+// the exact, unambiguous physical pair independently of that editor's
+// filter, without ever granting unrestricted transport access.
+pub(super) fn attached_pair(first: Unit, second: Unit) -> Result<bool> {
+    let all = physical()?;
+    Ok(single_pair(&all, first, second))
+}
+fn single_pair(all: &[Unit], first: Unit, second: Unit) -> bool {
+    first.pid != second.pid
+        && [first, second].into_iter().all(|expected| {
+            !expected.bluetooth
+                && all
+                    .iter()
+                    .filter(|u| !u.bluetooth && u.pid == expected.pid)
+                    .copied()
+                    .eq([expected])
+        })
+}
+
 // Keep the survivor in its own workspace when a twin is unplugged. Remember
 // the split across restarts as soon as a unit has its own saved data.
 fn partition(
@@ -302,6 +321,8 @@ pub fn discover() -> Result<Discovery> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) mod sysfs;
+#[cfg(target_os = "linux")]
 pub(super) fn linux_usb(path: &std::path::Path) -> Option<Unit> {
     use std::{
         fs,
@@ -372,6 +393,13 @@ fn windows_unit(pid: u16, container: [u8; 16]) -> Option<Unit> {
 }
 
 #[cfg(windows)]
+pub(super) fn usb_hid_unit(d: &hidapi::DeviceInfo) -> Option<Unit> {
+    windows_unit(
+        d.product_id(),
+        super::devnode::interface_container(d.path().to_str().ok()?).ok()?,
+    )
+}
+#[cfg(windows)]
 pub(crate) fn matches_input(pid: u16, path: &str, token: [u8; 24]) -> bool {
     token == [0; 24]
         || super::devnode::interface_container(path)
@@ -431,10 +459,7 @@ pub fn hid(d: &hidapi::DeviceInfo) -> bool {
     accepts(pid, || {
         #[cfg(windows)]
         {
-            windows_unit(
-                pid,
-                super::devnode::interface_container(d.path().to_str().ok()?).ok()?,
-            )
+            usb_hid_unit(d)
         }
         #[cfg(target_os = "linux")]
         {
@@ -465,6 +490,19 @@ pub fn apple(pid: u16, identity: impl FnOnce() -> Option<Unit>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn usb_pair_rejects_a_second_unit_or_a_replug_at_the_same_location() {
+        let a = Unit::new(0x2b7, b"laptop", 1);
+        let b = Unit::new(0xf43, b"fan", 1);
+        let next = Unit::new(b.pid, b"fan", 2);
+        let other = Unit::new(b.pid, b"other", 1);
+        assert!(single_pair(&[b, a], a, b));
+        assert!(!single_pair(&[a], a, b));
+        assert!(!single_pair(&[a, next], a, b));
+        assert!(!single_pair(&[a, b, other], a, b));
+        assert!(!single_pair(&[a, b], a, a));
+        assert!(!single_pair(&[a, b], a, Unit::paired(b.pid, b"fan")));
+    }
     #[test]
     fn legacy_usb_interfaces_can_identify_a_product_without_enabling_control() {
         let ids = [0x0b00, 0x0f00, 0x0f01, 0x1010, 0x1011];
@@ -650,7 +688,18 @@ mod tests {
         let a = linux_usb(&port).unwrap();
         Scope::Device(a).run(|| {
             assert!(usb_parent(a.pid, &port));
+            let hid = port.join("1-3:1.1/0003:1532:00A4.0004");
+            let event = hid.join("input/input9/event12");
+            assert_eq!(sysfs::hid(a, &event), Some(hid.as_path()));
+            assert!(
+                sysfs::hid(
+                    a,
+                    &port.join("1-3:1.1/0003:1532:0099.0004/input/input9/event12")
+                )
+                .is_none()
+            );
             std::fs::write(port.join("devnum"), "18").unwrap();
+            assert!(sysfs::hid(a, &event).is_none());
             assert!(!usb_parent(a.pid, &port));
             assert_eq!(a.folder(), linux_usb(&port).unwrap().folder());
             std::fs::write(port.join("serial"), "other").unwrap();

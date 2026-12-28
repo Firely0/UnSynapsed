@@ -205,6 +205,8 @@ fn registrations(keys: &BTreeSet<Chord>, mouse: &BTreeSet<Chord>, failed: &Error
 pub struct Registry {
     #[cfg(target_os = "linux")]
     portal: Option<wayland::Listener>,
+    #[cfg(target_os = "linux")]
+    source: Option<crate::catalog::units::Unit>,
     owner: Option<platform::Owner>,
     requested: BTreeSet<Chord>,
     mouse: BTreeSet<Chord>,
@@ -242,6 +244,20 @@ impl Registry {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn set_wayland_source(&mut self, source: Option<crate::catalog::units::Unit>) {
+        if self.source != source {
+            self.portal = None;
+            self.retire_input();
+            self.requested.clear();
+            self.errors.clear();
+            self.source = source;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn wayland_source(&self) -> Option<crate::catalog::units::Unit> {
+        self.source
+    }
+    #[cfg(target_os = "linux")]
     pub fn prepare_portal(&mut self, wake: &Wake, routes: BTreeSet<(Chord, wayland::Kind)>) {
         let keys = routes
             .into_iter()
@@ -254,9 +270,13 @@ impl Registry {
         self.retire_input();
         if !keys.is_empty() {
             let (events, rx) = self.channel(wake);
-            self.portal = Some(wayland::Listener::start(keys, events));
+            self.portal = Some(wayland::Listener::start(keys, events, self.source));
             self.input = Some(rx);
         }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn portal_hold(&self, chord: Chord, at: Instant) -> Option<wayland::Hold> {
+        self.portal.as_ref()?.hold(chord, at)
     }
     #[cfg(target_os = "linux")]
     pub fn portal(&self, chord: Chord) -> Option<wayland::Access> {
@@ -271,7 +291,7 @@ impl Registry {
         self.portal.as_ref().is_some_and(|listener| {
             listener.keys.get(&chord) == Some(&kind)
                 && listener.error(chord).is_none()
-                && (kind != wayland::Kind::Macro || listener.access(chord).is_some())
+                && (!kind.playback() || listener.access(chord).is_some())
         })
     }
     pub fn set(&mut self, wake: &Wake, keys: BTreeSet<Chord>) {

@@ -74,6 +74,9 @@ fn read_package() -> Option<u16> {
     }
 }
 fn discrete() -> Option<u16> {
+    adapter(true)?.1
+}
+pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
     let mut adapters = D3DKMT_ENUMADAPTERS::default();
     // SAFETY: enumeration uses the SDK's fixed-size structure. All returned
     // handles are closed exactly once, including unselected adapters.
@@ -89,10 +92,13 @@ fn discrete() -> Option<u16> {
             query::<D3DKMT_QUERY_DEVICE_IDS>(info.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS)
             && ids.DeviceIds.VendorID == 0x10de
         {
-            readings.push(
+            let value = if temperature {
                 query::<D3DKMT_ADAPTER_PERFDATA>(info.hAdapter, KMTQAITYPE_ADAPTERPERFDATA)
-                    .and_then(|p| deci(f64::from(p.Temperature) / 10.)),
-            );
+                    .and_then(|p| deci(f64::from(p.Temperature) / 10.))
+            } else {
+                None
+            };
+            readings.push((ids.DeviceIds.DeviceID, value));
         }
         // SAFETY: each adapter is an open enumeration handle.
         unsafe {
@@ -102,7 +108,7 @@ fn discrete() -> Option<u16> {
         }
     }
     match readings.as_slice() {
-        [one] => *one,
+        [one] => Some(*one),
         _ => None,
     }
 }

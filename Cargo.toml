@@ -192,6 +192,7 @@ futures-lite = "2.7"
 rustix = { version = "1.1", features = ["event", "net", "process"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon-dl = "0.4"
 x11rb = { version = "0.13", features = ["dpms", "screensaver", "xtest", "randr", "xinput"] }
@@ -202,7 +203,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["blocking-ap
 
 [package]
 name = "unsynapsed"
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 description = "Offline control panel for Razer devices"

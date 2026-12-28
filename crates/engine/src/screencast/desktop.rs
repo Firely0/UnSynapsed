@@ -32,7 +32,10 @@ fn still_active(message: &Message, stop_on_idle: bool) -> bool {
 
 // X11 also has native blanking and DPMS signals on desktops without a
 // login manager. Never try to activate a service just to detect a lock.
-async fn monitor(stop_on_idle: bool, x11: bool) -> Result<Option<impl Future<Output = ()>>> {
+pub(crate) async fn monitor(
+    stop_on_idle: bool,
+    x11: bool,
+) -> Result<Option<impl Future<Output = ()>>> {
     ensure!(!crate::TEST_SUPPORT, "{DESKTOP}");
     let builder = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
         Ok(address) if super::portal::local_bus(&address) => {

@@ -525,9 +525,12 @@ impl App {
             gaming::automatic(mode),
             mode == Value::FullscreenOnly,
         );
-        ui.push_id(start, |ui| command(ui, tr("Start on all keyboards")))
-            .inner
-            .clicked()
+        let label = if crate::game_input::device_scoped() {
+            tr("Start on this keyboard")
+        } else {
+            tr("Start on all keyboards")
+        };
+        ui.push_id(start, |ui| command(ui, label)).inner.clicked()
     }
 
     fn shortcut_origin(&self, pid: u16) -> Option<Origin> {
@@ -930,8 +933,6 @@ impl App {
                 self.stop_keyboard_blocks();
             }
         } else if keys != Keys::default() && mode != CHOICES[0] {
-            // Wayland has no all-keyboard blocker. Keep native Gaming Mode
-            // available, without offering a session that can never activate.
             if !local_keyboard_session() {
                 caption(ui, tr("Local shortcut blocking requires an X11 session."));
                 return;
@@ -943,13 +944,24 @@ impl App {
                 );
                 return;
             }
-            caption(
-                ui,
-                trf!(
-                    "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {0}.",
-                    crate::ui::game_keys::labels::blocked(keys)
-                ),
-            );
+            let blocked = crate::ui::game_keys::labels::blocked(keys);
+            if crate::game_input::device_scoped() {
+                caption(
+                    ui,
+                    trf!(
+                        "On Wayland, this keyboard uses evdev and /dev/uinput until you stop, change profiles or exit. Blocked shortcuts include {0}.",
+                        blocked
+                    ),
+                );
+            } else {
+                caption(
+                    ui,
+                    trf!(
+                        "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {0}.",
+                        blocked
+                    ),
+                );
+            }
             if connected
                 && self.shortcut_session_allowed()
                 && self.hardware.selected == Some(pid)

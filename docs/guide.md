@@ -127,7 +127,9 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
 
 - **BlackShark V3 X HyperSpeed**, including the PlayStation and Xbox editions, reports battery percentage and charging status over a USB cable or HyperSpeed receiver. A dash means the app could not read the charge. Wake the headset, check its connection to the receiver and select **Refresh**. Bluetooth and Xbox console mode are excluded. USB controls also include Do Not Disturb, power saving and 15, 30, 45 or 60 minute timeouts.
 - Selected **Leviathan V2, Nommo V2 and Seiren V3** connections use numbered lighting reports. **Clio, Clio X, Kraken Kitty V3 BT and Barracuda V2 X** have battery, power saving after silence and timeout controls on specific USB connections. Other connections can have different controls.
+- **[HyperBoost](hyperboost.md)** on Windows and Linux pairs a compatible Blade 16 with one powered Laptop Cooling Pad. Use **Performance > Start HyperBoost…** on AC with automatic laptop fans. Stop the session before disconnecting the pad.
 - **Laptop fans** have separate plugged-in and battery settings. Check **On device** for the active mode and target speed. A mode change starts in Auto. Once the laptop reports its new limits, use **Review fan speed** to apply a saved target. **Follow power changes** runs the saved settings and curves while UnSynapsed is open. On Windows and Linux, check **Display** or **Performance** for the refresh rates the operating system reports for the built-in panel.
+  - Wayland display controls use Mutter on GNOME, KDE’s output management on Plasma or the compositor’s wlr-output-management protocol. Choose a listed rate at the current resolution. A preview reverts unless you keep it. Mirrored, ambiguous or unsupported outputs may need the desktop’s own display settings. Color profiles depend on the system color manager.
 - **Power adapter** warnings show the connected and recommended wattage when the laptop reports both. If a mode or manual speed is unavailable, reconnect the recommended adapter and refresh. Compare the requested speed with the measured RPM after the fans settle.
 - **Battery Health Optimizer** supports limits from 50% to 80% in 5% steps on compatible laptops. Where available, the one-time full charge lets you charge to 100% without changing the saved limit.
 - **Max fan** overrides normal fan speeds on some laptops. If it’s active, plug in the laptop and review **Turn off Max fan** in Custom mode. If the override status is unavailable, refresh before changing modes or fan speeds.
@@ -193,7 +195,7 @@ On supported catalog pages, open **?** to review **Restore profile settings on r
 1. On **Customize**, select a view, Standard or Hypershift, and an input. Open the assignment editor or use **… > Import Razer profiles**. The importer matches the panel, layer and model, resolves named macros and reports skipped values. The selected product determines which settings can be migrated.
 2. Use the profile menu to create, duplicate, rename, select or remove local profiles. Selecting a profile linked to a slot on a connected device can activate that slot. Button assignments follow the model. Polling and brightness can differ by connection. Offline starting values are examples. **Save local edits** stores preferences such as EQ and color. **Save to profile** stores a setting in the selected profile. Neither operation writes to hardware or starts local playback.
 3. To edit live settings, exit other controllers and choose **Read controls**. Click a control or release a slider to send the change. **Load saved value** previews a stored setting. Use **Write preview to device** to send it. Expand **Saved model preferences** to inspect imported fields that share a panel with hardware controls. A saved value for this connection takes precedence over the model preference. Calibration, write-only controls and replacement of custom lighting can require confirmation. Writing DPI stages or dynamic Chroma zones requires a valid device read. Each connection exposes its own subset of polling, sensor, power, scrolling, gaming mode, lighting and receiver options.
-4. On a compatible mouse, opening a button requests its current assignment. **Save** updates the local profile and writes the button after checking it again. With no verified reading, **Save locally** changes only the profile. Use **Read button** to retry. A live mouse assignment requires a matching onboard macro. To upload missing macros or store keyboard assignments, use the memory chip.
+4. On a compatible mouse, opening a button requests its current assignment. **Save** updates the local profile and writes the button after checking it again. When activating a local profile, supported mice can use a DPI clutch assignment within their sensor limit. Holding the clutch temporarily changes sensitivity. With no verified reading, **Save locally** changes only the profile. Use **Read button** to retry. A live mouse assignment requires a matching onboard macro. To upload missing macros or store keyboard assignments, use the memory chip.
 
 Quick Effects prefers the device's native effects. On compatible custom-frame devices with a verified LED layout, linked effects that have no native preset can use the Studio playback engine instead. These effects are marked **Software Based** and offer playback and frame-rate controls. Stop playback to restore the previous native effect. Startup playback is optional and is scoped to the saved device connection and profile; effects that require live screen, audio or input sources are not started automatically.
 
@@ -316,7 +318,7 @@ Check the game's rules before assigning a macro, including one stored on a devic
 
 To diagnose a desktop shortcut, try a harmless key in a text editor and then check **App Shortcuts**. On Windows, try the assigned button on its own first. Holding Shift, Ctrl, Alt or Win changes the registered shortcut Windows looks for. Look for a new attempt number beside the shortcut. If the number stays the same, check that the shortcut is enabled and registered. The latest result goes away when you edit the library or exit. A completed playback means UnSynapsed finished its steps. It cannot confirm that the other app acted on them. The app keeps no playback log.
 
-During desktop macro playback, pressing another ordinary macro shortcut stops playback. It does not start a second macro. Choose **Queue** to play compatible shortcuts in order. Windows, macOS and X11 keep queued playback in the original window. On Wayland the desktop portal sends output to the focused window, so keep the intended app in focus until playback ends. Changing the active shortcut or losing its registration stops the macro and clears pending requests. If too many presses arrive at once, playback stops instead of repeating a burst later. Release the shortcut and press it again to start fresh.
+During desktop macro playback, pressing another ordinary macro shortcut stops playback. It does not start a second macro. Choose **Queue** to play compatible shortcuts in order. Windows, macOS, X11 and Wayland desktops with verified focus keep queued playback in the original window. On a Wayland desktop that only provides the shortcut and input portals, playback follows focus. Keep the intended app in front until playback ends. Changing the active shortcut or losing its registration stops the macro and clears pending requests. If too many presses arrive at once, playback stops instead of repeating a burst later. Release the shortcut and press it again to start fresh.
 
 If a game rejects the input, use the game's own binding options. Do not disable game protections or install unofficial drivers.
 
@@ -343,13 +345,17 @@ On a compatible Tartarus, choose **Set up WASD… → Save WASD locally** in loc
 If the mouse accepts Scroll left or Scroll right but a wide document still won’t scroll sideways, choose a method based on where you want it to work.
 
 - **Across apps** · Read the button on the active mouse. Choose **Mouse Function → Scroll left (local)** or **Scroll right (local)**. Review the suggested function key and choose **Save**. On a Naga Pro, UnSynapsed waits for the mouse to confirm that key before adding a new shortcut. Each press sends one horizontal step while UnSynapsed is running. Any keyboard can also trigger the shortcut while this mouse is connected. When UnSynapsed is closed, the button sends the function key. On Wayland, approve the shortcut and pointer access first.
-- **In one app** · If UnSynapsed cannot distinguish Standard and HyperShift, leave the mouse assignments intact. With the wheel still scrolling vertically, open a clean profile using **Preview without switching**. Assign **Wheel up → Scroll left** and **Wheel down → Scroll right** using the options without “(local)”. Choose **Save locally** for each. In [Linked Games](#linked-games), select the app’s executable and choose the profile under **Local profiles**. Leave the onboard slot set to **None**. Review both wheel mappings and enable the link. This affects matching wheel events from all mice while that app has focus. On Linux this requires X11.
+- **In one app** · If UnSynapsed cannot distinguish Standard and HyperShift, leave the mouse assignments intact. With the wheel still scrolling vertically, open a clean profile using **Preview without switching**. Assign **Wheel up → Scroll left** and **Wheel down → Scroll right** using the options without “(local)”. Choose **Save locally** for each. In [Linked Games](#linked-games), select the app’s executable and choose the profile under **Local profiles**. Leave the onboard slot set to **None**. Review both wheel mappings and enable the link. On Wayland this uses the selected Razer mouse. On other desktops, all mice can trigger the mapping while that app has focus.
 
 If a save fails, read the button again before retrying. A timeout can leave a function key on the mouse even if the shortcut could not be added. Check **App Shortcuts** for existing shortcuts before reassigning the button.
 
 #### Other buttons and controls
 
-**Mouse Button 6** · On macOS and X11, choose **Mouse Function → Mouse Button 6 (local)** on a compatible button and review the proposed trigger. Keep UnSynapsed running. The trigger key and its modifier combinations are reserved across keyboards. macOS needs Accessibility and Input Monitoring. X11 reports button 10. Games that only accept physical mouse input may ignore the click.
+**Blade function row** · In **Customize > Function Key Primary**, recent Blades can switch the row in hardware. On older models with a software row, choosing **Multimedia Keys** on a connected laptop registers unmodified F1–F11 across keyboards on Windows or Linux while UnSynapsed runs. Use **Enable multimedia shortcuts** for an existing or imported selection. Use **Pause multimedia shortcuts** to stop or choose **Function Keys** to return to normal. Only the local choice authorizes shortcuts.
+
+F1–F3 control mute and volume. F4 sends Super+P for projection. F5–F7 control playback. F8 and F9 adjust the laptop display if the OS supports it. F10 and F11 adjust keyboard brightness when lighting management is enabled. Fn, F12 and modified combinations such as Alt+F4 keep their usual behavior. The software option cannot invert the physical Fn layer. Existing shortcuts take priority. Linked input sessions can temporarily take over. On Wayland, approve the shortcuts and playback in the desktop portals.
+
+**Mouse Button 6** · On macOS and Linux, choose **Mouse Function → Mouse Button 6 (local)** on a compatible button and review the proposed trigger. Keep UnSynapsed running. The trigger key and its modifier combinations are reserved across keyboards. macOS needs Accessibility and Input Monitoring. X11 reports button 10. On Wayland, the desktop portal must approve the free function key and all 15 modifier combinations. The optional [USB shortcut source](#wayland-shortcut-source) leaves modifiers alone and listens for the physical function key on the selected device. Both send the Linux Forward button. Games that only accept physical mouse input may ignore the click.
 
 For a Windows or Linux shortcut with the Windows key, capture the other keys first and click **+ Super (Win)**. Capturing a new shortcut replaces the previous combination.
 
@@ -365,7 +371,7 @@ Playback and testing can temporarily switch a whole device into software mode an
 
 On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**. Last input priority gives the second key priority while both keys are held. Release it to resume the first. A and D are the default pair. You can change the keys. Depending on the device and connection, the editor accepts one pair or up to four. If the panel asks for a game, choose one under **Local key playback** and keep UnSynapsed running.
 
-Check the game’s input rules before enabling key priorities or shortcuts. Software Snap Tap requires local playback while the linked game has focus. On Linux, use a local X11 session. If you select **Apply only when Gaming Mode is active**, Gaming Mode must also be on.
+Check the game’s input rules before enabling key priorities or shortcuts. Software Snap Tap requires local playback while the linked game has focus. On Linux, use local X11 or follow [Wayland input setup](#wayland-input-setup). If you select **Apply only when Gaming Mode is active**, Gaming Mode must also be on.
 
 On keyboards that support the Gaming Mode condition for onboard Snap Tap, choose **Read switches**, then enable and save Snap Tap. Turn on **Apply only when Gaming Mode is active** and review the warning before choosing **Start**. **This changes the onboard profile.** Turn the condition off to stop the session before switching devices or profiles. A profile change, disconnection or unexpected exit can leave Snap Tap off.
 
@@ -390,6 +396,12 @@ Expand **Local playback · Some controls inactive** to see which assignments sta
 **Tartarus V2 or Pro without a filter** · For ordinary keys, save a profile without switch travel settings. In [Linked Games](#linked-games), choose the program and select the keypad profile under **Local profiles**. Review the assignments and skipped controls before enabling the link. While that program has focus, mapping **Key 01** to **F** also turns the regular keyboard’s **1** into **F**. The wheel, thumbstick, modifier keys and Caps Lock are unavailable through this option. Some games ignore software input.
 
 Locking Windows or switching desktops stops playback. Release the controls and repeat the test after returning to your desktop. If the app shuts down unexpectedly while the wheel is in software mode, reconnect the keyboard to restore its usual wheel behavior.
+
+### Headset stand automations
+
+Open **Automations** on a supported stand. Choose actions for lifting the headset or putting it back. The sensor and local rules run while UnSynapsed is open. Game pause sends Esc only when the linked game is in front.
+
+On Wayland, pause, text and one-shot macros require [focus detection](#wayland-input-setup). After saving the rule and connecting the stand, choose **Use desktop portals** to request input control or **Use /dev/uinput** for [local virtual input](#wayland-shortcut-source). This grant applies only to the reviewed stand rules. Changing the profile, disconnecting the stand, locking the desktop or leaving the session ends the grant. Use **Stop playback** to revoke it. Audio and lighting rules work separately.
 
 ### Controller and headset controls
 
@@ -461,9 +473,9 @@ Use a different set of buttons in each program, even if your device has no free 
 
 On Linux, **Scan for games** checks Steam, Lutris and Faugus Launcher, including native and Flatpak installations. For Wine or Proton, select the game’s `.exe`. Matching requires a single identifiable game executable.
 
-**Wayland** · On Sway, Hyprland and niri, **While focused** can switch onboard profiles, audio and lighting. For a Naga V3 Pro, save each profile to a different mouse slot first. In **Linked Games**, choose the game’s full executable path and the saved slot under **Onboard profiles, audio and lighting**. Choose **While focused** and save. Switching to an unrelated window restores the previous slot unless you switched manually.
+**Wayland** · On Sway, Hyprland and niri, **While focused** can switch onboard profiles, audio and lighting. niri 26.04 reports focus without a fullscreen flag, so use focus rules instead of automatic fullscreen detection there. On GNOME Shell and KDE Plasma, enable the [optional focus helper](../integrations/wayland/README.md) for the same behavior. For KDE, export the helper, open **System Settings > KWin Scripts > Install from File** and select *UnSynapsed-Focus.kwinscript*. Enable **UnSynapsed Focus** and apply the change.
 
-UnSynapsed uses the compositor’s local connection to identify the focused process. If that connection is unavailable, the desktop reports no usable process ID, or you use another Wayland compositor, choose **While running** to switch on launch and restore on exit. Local key and mouse remapping on Linux still requires X11.
+UnSynapsed uses the compositor’s local connection to identify the focused process. If that connection is unavailable, the desktop reports no usable process ID, or you use another Wayland compositor, choose **While running** to switch on launch and restore on exit. A link for local input still needs a verified foreground window.
 
 1. Save a local profile for each program. Choose **Preview without switching** in the device profile menu to edit assignments locally.
 2. In **Linked Games**, add or edit a program. Use **Browse** to open the system file picker, including other drives, or choose the executable under **Running programs**. Select the program that owns the game window.
@@ -479,7 +491,7 @@ Existing links need one initial review. UnSynapsed remembers a fingerprint of th
 
 Supported numbered side buttons use the mouse’s live assignments while the program has focus. For example, mapping side button 2 to 4 leaves the keyboard’s 2 key alone. On focus loss, UnSynapsed restores the previous assignments if the plate, slot and live values still match.
 
-Other software mappings use standard input events. The same key on another keyboard or mouse can also trigger them. A button already playing a firmware macro may have no distinct input to remap. Some games read raw input and bypass local mappings. On Linux, these software mappings require a local X11 session.
+Other software mappings use standard input events. On Windows, macOS and X11, the same key on another keyboard or mouse can also trigger them. A button already playing a firmware macro may have no distinct input to remap. Some games read raw input and bypass local mappings.
 
 **Older BlackWidow keyboards** · Save key assignments in **Customize**, link the keyboard profile to a program and keep UnSynapsed running. The full-size `011A` and `011B` models also have M1–M5. On systems that need it, UnSynapsed temporarily switches the keyboard to a mode that sends F13–F17 while the linked window has focus. Fn shortcuts may change during that time. The `011C` Tournament Edition has no macro column.
 
@@ -487,7 +499,48 @@ On Linux, if `hid-razer` already exposes the M keys, UnSynapsed needs read acces
 
 **Onboard profiles, audio and lighting** have a separate timing option. **While focused** follows the active window. **While running** activates on launch and restores on exit. Existing links retain their timing. An onboard link selects a previously stored slot and restores the previous one unless you switch manually. Physical slot cycling still works with UnSynapsed closed on supported devices. Automatic app detection requires UnSynapsed to be running.
 
+**Link profiles already stored on the device**
+
+1. Connect the device over USB or its receiver. In **Linked Games**, add or edit the program and choose its executable.
+2. Under **Onboard profiles, audio and lighting**, select **Read onboard slots** next to the device. On a Naga V3 Pro, slot 1 is always called *Default*. If you only see one slot, save your other profiles to separate slots first.
+3. Choose a slot for the program. Leave **Local profiles** empty for the same device. Select **While focused** for Alt+Tab switching or **While running** for launch and exit, then save. You can assign different programs to different slots.
+
+Reading the list leaves the device unchanged. A link to an existing device slot can work on a fresh installation without a local copy. UnSynapsed checks the stored slot before switching. If you replace a profile, read the slots again and update the link.
+
 For a **Naga V3 Pro** over Bluetooth, save the onboard profiles over USB or the receiver first. Switch the mouse to Bluetooth and choose **Devices & Modules > Scan paired Bluetooth**. Linked Games uses your saved names and checks the slot numbers on the mouse. Bluetooth cannot verify the contents of a slot. If another computer changed them, check your links over USB before using them again.
+
+### Wayland input setup
+
+In **Settings > Devices > Wayland**, optionally select your USB device or receiver, then choose **Check Wayland**. This checks the focused application, desktop portal versions, write permission for `/dev/uinput` and read permission for each input interface on the selected device. It never opens an input node, records keys or starts a sharing session. Each row shows a Linux event node, the USB interface number if known, the input type and its current access. A single receiver can have separate keyboard, mouse and media inputs. **Other** can include media controls. The type is a hint. A readable keyboard interface alone doesn’t prove that a particular button will work.
+
+- **Access denied** means Linux blocked the permission check. Check access for your current user and the intended device only.
+- **Unavailable** means UnSynapsed couldn’t verify the node. For a disconnected device, reconnect it and run the check again. If `/dev/uinput` is missing, check that your distribution provides the uinput module.
+- Event numbers can change after reconnecting. Run the check again before relying on a device path. Never grant access to every input device.
+
+If the desktop asks for an app ID, run **Check Wayland**, choose **Add portal entry** and retry the shortcut or capture. This creates a hidden file for your current executable at `$XDG_DATA_HOME/applications/io.github.remesis.UnSynapsed.desktop` (usually under `~/.local/share/applications`). It doesn’t start the app at sign-in or grant permissions. Choose **Remove portal entry** before moving or deleting this copy. UnSynapsed leaves different entries untouched.
+
+A portal version indicates an available interface. Approval and the capabilities of that session still matter.
+
+- **GlobalShortcuts** registers desktop shortcuts. **RemoteDesktop** sends input with your approval. **Clipboard** and **ScreenCast** provide text and display features. A missing portal does not prevent ordinary onboard configuration.
+- On GNOME and Plasma, expand **GNOME and Plasma focus helpers**. Select an existing parent folder and choose **Export**. Open `focus-helpers/README.md` for [installation steps](../integrations/wayland/README.md). Enable the optional position data before exporting only if you want movement recording or relative playback. Return here to check focus after enabling the helper.
+
+1. Set up focus detection as described in [Linked Games](#linked-games). Use the exact executable and keep your desktop login active and unlocked. On GNOME and KDE, enable [UnSynapsed Focus](../integrations/wayland/README.md). A desktop that reports only fullscreen state cannot authorize a game input link.
+2. The selected Razer USB device or receiver needs read access to its event nodes under `/dev/input/` and output needs write access to `/dev/uinput`. These are separate from hidraw permissions. Use your distribution’s trusted, device-specific permissions. Broad input access can expose typing and uinput can send input to other programs. Avoid running the app as root or granting every user access.
+3. Review the link on Wayland, even if you previously approved it on X11. Open the game, release the selected controls and leave UnSynapsed running. The app checks the USB connection and takes exclusive access to matching interfaces while focused. It forwards unrelated input on those interfaces through virtual devices. UnSynapsed stops if the input is ambiguous, another app owns it or a controller shares the interface.
+4. **Gaming Mode** can also block selected shortcuts on that keyboard for the current session. Start it separately on the device page. Stop it before assigning the same inputs to a linked game. A device with onboard support can use its own settings without this software routing.
+
+If Linux reports two typing interfaces on one keyboard, go to **Settings > Devices > Linux device permissions > Wayland keyboard interface**. Select that keyboard, hold Left Shift on it and click **Identify**. Wait for the result before releasing Shift. This checks the current state twice without capturing a stream of keystrokes. Exactly one of the two interfaces must respond. Then restart the shortcut block or refocus the linked game. **Reset** forgets the selection for future activations. Disconnecting the keyboard or exiting UnSynapsed also clears it. This check cannot grant input permissions or choose between unrelated devices.
+
+### Wayland shortcut source
+
+The default for **App Shortcuts** is the desktop’s Global Shortcuts portal. Approve the requested key and keep the suggested mapping. Profile, lighting, launch and recording shortcuts work with that permission alone. UnSynapsed requests only the input types used by approved shortcuts through Remote Desktop. A keyboard-only macro needs keyboard access, scrolling needs pointer access and macros that only change profiles or audio need neither. Device actions inside macros require a verified active window. Use **Retry Wayland access** if a request expired or the service restarted.
+
+If your compositor lacks those portals, open **App Shortcuts > Wayland without desktop portals**, select one connected Razer USB device and choose **Use this device for this session**. This is a separate opt-in. A denied portal request never switches the source. Choose **Use desktop portals** to switch back.
+
+- Choose an unused F13–F24 trigger without modifiers. UnSynapsed listens for the assigned keys on that device only. The key still reaches the desktop and other apps. For example, some layouts map F20 to microphone mute. The app skips recognized system actions. Choosing a dock or shared receiver includes the devices on that USB input. The first keyboard interface to send a shortcut owns that key until the listener stops. This keeps a second copy of the same report from firing it twice. Use a separate receiver or cable if you need to isolate one device.
+- This option needs a local unlocked session with logind and read access to the selected event node. To send input, set up [focus detection and uinput](#wayland-input-setup). Locking the desktop or disconnecting the selected device stops the listener. Review the device and retry after unlocking or reconnecting. Restarting the app restores the portal default.
+- Text playback replaces the clipboard and requires the compositor’s ext-data-control or wlr-data-control protocol. UnSynapsed only offers the requested text. It never reads an existing selection. Absolute positions need one connected display. Adding another display stops absolute pointer playback until you review the setup.
+- The USB source cannot receive shortcuts from a second keyboard or another app. Switch to portals to use those triggers or a Blade’s software multimedia row.
 
 ## Moving device profiles from Synapse 4
 
@@ -541,6 +594,8 @@ When the preview finds **Macros with matching actions** under different names, i
 
 Older XML files may use keyboard scan codes and different mouse button numbers. Keep the original version tag. Check the key names, scroll directions and movement mode in the timeline before assigning an imported macro. Mixed movement modes cannot share a single XML macro. Use JSON to preserve the complete timeline.
 
+On Wayland, importing or exporting screen and window movement in XML uses the current display’s pixel dimensions. If there’s more than one output and the source lacks screen dimensions, use JSON to keep normalized coordinates. Converting a file does not request the pointer position or a focused window.
+
 Use **… → Export → Export saved library JSON** to back up saved macros, sections and folders. **Export current JSON** includes unsaved edits and saved macros the selection calls. UnSynapsed reopens the JSON to verify it before finishing. You can also export compatible events as XML. Some Synapse versions skip multimedia rows in XML. Files go to the local `exports` directory.
 
 ### Editing and recording macros
@@ -562,7 +617,8 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 - **Record ▾** sets the countdown, recording shortcut and destination. Click **Record** or use the shortcut with the editor focused. The take goes after the selection or at the end. Choose **Choose a key after recording** to go straight to assignment after saving.
 - Choose a recording key that is free under **App Shortcuts**. If an older recording key conflicts, the enabled app shortcut keeps that key. You can still click **Record** and press Escape to stop, or choose another key.
 - In **This window**, Escape or a focus change stops recording. On compatible keyboards you can arm the on-the-fly key for one take. Use the same key to stop and choose the destination.
-- To record in a linked game, pick the game, up to 16 keys and a free function key. Click **Arm**, focus the game and press the function key to start or stop. Capture includes mouse buttons. Switching windows ends the take. Enable **Record wheel in game** to include discrete wheel turns. They still reach the game. On Linux, this requires X11 with XInput 2.1.
+- To record in a linked game, pick the game, up to 16 keys and a free function key. Click **Arm**, focus the game and press the function key to start or stop. Capture includes mouse buttons. Switching windows ends the take. Enable **Record wheel in game** to include discrete wheel turns. They still reach the game. On X11, wheel recording requires XInput 2.1.
+- **Wayland** · Use the exact game executable in Linked Games and [enable focus detection](#wayland-input-setup). Pick the USB keyboard or keypad for the selected keys and a USB mouse if you want its buttons or wheel. You can also select a supported dock or receiver. Devices on that receiver can send the same keys. The app requires an unambiguous pointer for mouse buttons and wheel turns. Approve the recording key in the Global Shortcuts prompt or [choose a USB source](#wayland-shortcut-source). The take needs read access to the selected input nodes. It does not block input or require a virtual device. To include cursor positions, use Hyprland or enable the [pointer helper](../integrations/wayland/README.md#optional-pointer-support) on GNOME or Plasma. Losing focus, locking the session or disconnecting a selected device ends the take.
 - Each Standard macro remembers its recording delay mode. Choose recorded, fixed, randomized or no delays. The duration and random range are shared. These choices affect future recordings. Random ranges vary on each local playback. The timer shows the full range, including loops. **Freeze** samples each selected range once for a fixed timeline you can upload.
 - For pointer movement, **Screen** uses absolute positions. **Scale window to screen** maps the editor to the full display. **Foreground** scales to the active window and **Start Point** measures from the initial pointer position. Those last two require local playback.
 
@@ -593,9 +649,10 @@ Keep UnSynapsed running, including in the tray. The device sends a function key 
 Linux works without OpenRazer. Check [device permissions](#linux-device-permissions) if the app cannot read the button.
 
 - **X11** uses a local key grab and XTest. Playback stops when the active window changes.
-- **Wayland** needs the desktop’s Global Shortcuts and Remote Desktop portals. Approve the suggested key and keyboard and pointer control. No screen sharing is requested. Some layouts display F13 as Tools. If access was denied, use **Retry Wayland access**.
+- **Wayland** uses the desktop’s Global Shortcuts and Remote Desktop portals by default. A [USB shortcut source](#wayland-shortcut-source) is available on desktops without them. Approve the suggested shortcut and input control. Ordinary key, button, wheel, media and delay steps require no screen sharing. Some layouts display F13 as Tools. If access was denied, use **Retry Wayland access**.
 - For buttons that require a desktop shortcut, **Save Draft** is available while Wayland approval is pending. It keeps the macro name and playback method in the local profile. The button stays unchanged. Reopen it, select **Use macro**, approve the shortcut and save to activate it.
-- Wayland playback supports keys, mouse clicks, scrolling, media controls and delays. It follows keyboard focus across windows. Stay in the intended window until playback ends. Clipboard text, cursor positioning and device switches are unavailable through this path.
+- Wayland playback stops on a window change when [focus tracking](../integrations/wayland/README.md) is available. With portal access alone it can follow focus. Stay in the intended app. Text shortcuts and macro steps that need the clipboard require both verified focus and clipboard access. UnSynapsed offers the new text and sends Paste. It never reads the previous clipboard. Device switches also require verified focus.
+- For pointer positions through the Wayland portal, choose one monitor when prompted. UnSynapsed uses its logical dimensions without reading video frames. Positions relative to the window or starting point also need a matching monitor and [pointer support](../integrations/wayland/README.md#optional-pointer-support) from Hyprland or the optional GNOME or Plasma helper. If the desktop cannot grant a required permission, the macro stops before its first step.
 
 ### Onboard macro slots
 
@@ -638,8 +695,6 @@ Both Nagas need readings for **Logo brightness**, **Wheel brightness** and **Bac
 
 On a wired DeathAdder Elite, look for **Wheel effect** and **Logo effect**. These controls appear only when both zones report supported effects and brightness. Changes apply live to one zone and are checked against both readings. They stay out of profile saves and automatic restore. If only brightness is available, close other RGB apps and read controls again. Firmware that cannot report both effects keeps the brightness controls.
 
-The Lighting settings tab includes a read-only preview of connected lighting models. Individual management controls are not wired yet; the global preference still applies.
-
 Use one RGB controller per device. To leave a device to OpenRGB, [turn off lighting management](#desktop-preferences) for its connection.
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
@@ -667,10 +722,11 @@ Automatic edits require a known lighting zone. To replace an unknown effect, use
 - **Lighting** can turn off V3 or dock lighting when the display goes off or the session is idle. Smart Dimming uses the mouse setting if it can be read and verified. The local fallback responds to movement on any pointing device and restores brightness after three seconds of inactivity. Host effects require the app to remain open. Battery Level, Fire and Tidal approximate the effect using one live color per zone. Audio response uses the Windows output level meter. After a disconnect or error, recheck the device.
 
 For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Lighting page. After a successful start, UnSynapsed resumes the live color on the same connection and profile when a compatible mouse reports its charge. Mouse Dock Chroma needs one unambiguous mouse. Mouse Dock Pro uses the mouse paired to that dock. **Stop live effect** cancels automatic playback. The dock can show its own effect until the app starts.
-- The lighting rules use Windows session status, macOS CoreGraphics or a local X11 desktop with the required extensions. Wayland lacks this monitoring path. The app does not store pointer activity.
+- The lighting rules use Windows session status, macOS CoreGraphics, local X11 extensions or [Wayland output and idle notifications](#display-and-idle-rules-on-wayland). The app does not store pointer activity.
 - **Calibration** on the V3 and wired or receiver V2 offers low, medium or high tracking, or asymmetric lift-off (2–26) and landing (1–25). Dragging one past the other moves both. On the V2, read controls and load the saved value to review a migrated profile. Switching to asymmetric tracking requires a readable prior sensor configuration. The calibration confirmation checks the original sensor value before writing and verifies the result. These commands are experimental and can persist. A full V3 profile applies calibration only when the profile includes it. The confirmation lists this change.
 - **Performance → Sensitivity** on the Naga V3 Pro and the wired or receiver Naga V2 Pro supports one to five stages. Turn on **Sensitivity Stages** and use **+ Add stage** to copy the active stage. Click a number to select it. Hover a row for **−** or **Enable X-Y**. Disabling X-Y copies X to Y. Turning off stages keeps the active DPI and remembers the other stages in the editor. Save the profile to keep them across restarts.
 - The V3 Pro uses a segmented 100 to 50,000 DPI scale with single-DPI adjustment. The V2 Pro uses a linear 100 to 30,000 scale in steps of 50. In the V2 editor, **DPI** and **DPI stages** are separate device settings. After reading controls, finish a DPI stage edit to send the stage table.
+- **Performance > Mouse Properties** shows the desktop’s pointer speed, natural scrolling and acceleration profile where available. On Wayland, GNOME reports desktop defaults. KDE Plasma and Sway can report settings for the selected USB mouse or receiver. If more than one pointer matches, the app leaves those values out. These read-only values are separate from the DPI saved on the mouse.
 - **Performance → Sensitivity Matcher** accepts a known DPI or compares two drags over the same measured distance. Pointer acceleration and movement speed affect this estimate. Choosing a match updates the active DPI stage.
 
 ### Gamer Room
@@ -748,6 +804,8 @@ By default, the app stops sharing when the desktop reports idle and asks for a m
 
 **Remember this display on Wayland** is optional. On a compatible portal (ScreenCast version 4 or later), the desktop may provide a single-use permission for the next explicit start. UnSynapsed replaces it when the portal issues a new one. If it expires, the picker can reappear. Uncheck the option to forget the choice locally. Use **Stop** to end current sharing. Your desktop’s own screen-sharing permissions are managed separately.
 
+After you approve a monitor, UnSynapsed waits up to 15 seconds for the portal to open its PipeWire connection. You can cancel while it waits. If the portal times out, stop the preview or effect and check that screen sharing works in another app on the same desktop. Once sharing works, start Ambient again. UnSynapsed does not retry a refused request or switch to another capture method.
+
 Wayland capture needs a local session with logind, a desktop portal supporting ScreenCast and PipeWire 0.3.50 or later with CPU-readable video buffers. Restart UnSynapsed after installing PipeWire. When a compositor stops producing frames between updates, the app can request a final frame. If the compositor ignores that request, the colors may lag until the next desktop change. X11 uses its own local capture path.
 
 ### Windows and macOS sleep lighting
@@ -788,7 +846,7 @@ Games that require Razer’s native SDK libraries or its secure WebSocket servic
 
 Choose **UnSynapsed** to edit effects in the app again. If the controller could not be verified, reconnect and choose **Refresh** before retrying. While Windows controls the device, UnSynapsed also pauses Chroma game lighting and blocks saves that would replace its lighting. You can still save profiles without lighting changes.
 
-If the controller cannot be verified over wireless, wake the device and refresh. For a direct receiver, run `UnSynapsed --read-controls 00AB` with the receiver’s own USB product ID (here, the original Basilisk V3 Pro). The **Lighting controller** line distinguishes a missing LampArray from a failed ownership check. A missing LampArray by itself is normal on older firmware.
+If the controller cannot be verified over wireless, wake the device and refresh. For a direct receiver, run `UnSynapsed --read-controls 00AB` with the receiver’s own USB product ID (here, the original Basilisk V3 Pro). The **Lighting controller** line distinguishes a missing LampArray from a failed ownership check. A missing LampArray by itself is normal on older firmware. Some mouse receivers expose two LampArray interfaces. UnSynapsed checks that both belong to the same USB connection and that the mouse reports the same owner twice. A second device, a reconnect during the check or conflicting replies can prevent a handoff.
 
 The switch appears only on supported Windows builds when the connection exposes a USB HID LampArray and a verified, reversible controller setting. Support can differ between a cable and a receiver. For example, the Kraken V4 Pro checks the headset over its cable or OLED hub. This setting does not control the hub’s screen. The wired Kraken V4 X, Kraken V4 X Sensa HD Haptics, Kraken Kitty V3 and Kitsune each use their own control connection. Bluetooth, paired receiver children and devices with no verified handoff do not get a switch. The portable executable does not register itself as a Windows background lighting controller.
 
@@ -828,7 +886,7 @@ Keep UnSynapsed running. If you see **Save locally**, the physical button stays 
 
 Separate presses can start applications while an earlier target is still being verified. If too many requests arrive at once, UnSynapsed shows a warning and discards the excess. Press the shortcut again once the checks finish.
 
-Global launch shortcuts work on Windows, macOS and Linux with X11. On Wayland, approve profile, lighting and brightness combinations through the desktop’s Global Shortcuts portal. Macro playback also requires the Remote Desktop portal and a function key without modifiers.
+Global launch shortcuts work on Windows, macOS and Linux. On Wayland, use the desktop’s Global Shortcuts portal or [select one USB shortcut source](#wayland-shortcut-source). [Playback](#play-in-unsynapsed) also needs input permission and a function key without modifiers.
 
 ## Privacy and files
 
@@ -893,7 +951,7 @@ Use a normal `cargo build` or `cargo run` to launch the app. Building every targ
 
 - **Windows** uses the MSVC toolchain and HIDAPI. The portable executable runs without an installer.
 - **macOS** uses the native IOKit HID interface. Build with Xcode Command Line Tools on the Mac. Device permissions may be required. The optional fullscreen detector reads the frontmost app and window through macOS Accessibility. Grant UnSynapsed access under **System Settings → Privacy & Security → Accessibility** to use it. Without that permission the detector reports that it is unavailable.
-- **Linux** uses hidraw and a desktop with OpenGL. Install a C compiler and standard system development tools. The app runs on X11 and Wayland. Automatic fullscreen detection is limited to local X11 sessions.
+- **Linux** uses hidraw and a desktop with OpenGL. Install a C compiler and standard system development tools. The app runs on X11 and Wayland. On Wayland, automatic fullscreen detection depends on the compositor or an optional [desktop helper](../integrations/wayland/README.md).
 
 ### macOS device access
 
@@ -916,7 +974,7 @@ UnSynapsed reads the system management controller without elevated access. It di
 
 ### Run the AppImage
 
-Linux x64 builds after 0.5.0 also include `UnSynapsed-Linux-x64.AppImage`. It bundles the XKB keyboard libraries and uses your system’s graphics drivers. Keep the image in a writable folder and run it directly. For a release, [verify the file](#verify-a-download) first. Test builds from GitHub Actions are unsigned.
+Starting with 0.6.0, Linux x64 releases also include `UnSynapsed-Linux-x64.AppImage`. It bundles the XKB keyboard libraries and uses your system’s graphics drivers. Keep the image in a writable folder and run it directly. For a release, [verify the file](#verify-a-download) first. Test builds from GitHub Actions are unsigned.
 
 ```sh
 chmod +x UnSynapsed-Linux-x64.AppImage
@@ -1011,7 +1069,7 @@ Choose the archive or AppImage for your operating system and processor from the 
 
 ```sh
 python -m pip install "cryptography>=41"
-python tools/verify-release.py --version 0.5.0 ../downloads/UnSynapsed-Windows-x64.zip
+python tools/verify-release.py --version 0.6.0 ../downloads/UnSynapsed-Windows-x64.zip
 ```
 
 The verifier checks both Ed25519 signatures and matches the file name, size and SHA-256 checksum to the signed release. It also accepts standalone executables with their signatures. Stop if any check fails. Extract a verified archive before running it. For an [AppImage](#run-the-appimage), keep the original name. For a standalone executable, rename it to `UnSynapsed.exe` on Windows or `UnSynapsed` on Linux and macOS. On Unix, use `chmod +x UnSynapsed` if needed.
@@ -1055,6 +1113,8 @@ Maintainers can find build and signing instructions in [Preparing a release](rel
 #### Copy a device report
 
 Choose **Copy device report** beside a failed setting. If the device won't open, try **Devices & Modules > Connected hardware** or **Settings > Devices > Connection status**. You can also find the report in device help or **Overview** on supported pages.
+
+When a mouse profile fails to activate, **Activation step** can identify the check that stopped it. **Device status** stays unknown unless that mouse returned an explicit rejection. The report leaves out the actions and profile names.
 
 Review the English report, then choose **Copy report** to put exactly that text on the clipboard. Save details shown above the report stay local. Opening or copying the report uses the current session’s information. It sends no hardware commands, runs no diagnostics and uploads nothing. To update a reading, close the preview, select **Read controls** or **Rescan USB**, then reopen the report.
 

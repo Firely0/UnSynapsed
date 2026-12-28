@@ -415,4 +415,13 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
         ..owner
     };
     assert_eq!(mouse.count_links(&library, &games), 1);
+    let mut library = library;
+    library.onboard.insert(2, "Work".into());
+    let other = games.get_mut("a").unwrap();
+    other.devices.insert(WIRED, Slot::named(2, "Work"));
+    other.direct_slots.insert(WIRED);
+    // A direct device link keeps working if the local copy is removed.
+    assert_eq!(mouse.count_links(&library, &games), 1);
+    games.get_mut("a").unwrap().direct_slots.clear();
+    assert_eq!(mouse.count_links(&library, &games), 2);
 }

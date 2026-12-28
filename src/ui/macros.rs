@@ -138,6 +138,8 @@ pub(super) struct Editor {
     game_name: Option<String>,
     game_keys: Vec<u8>,
     game_scroll: bool,
+    #[cfg(target_os = "linux")]
+    game_sources: crate::catalog::onboard::local::physical::record::Sources,
     pub(super) game_take: Option<crate::recorder::game::Take>,
     original: Sequence,
     pub(super) playback_summary: Option<(Sequence, String, bool)>,

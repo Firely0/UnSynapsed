@@ -604,7 +604,7 @@ mod tests {
     }
     impl Transport for Mouse {
         fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
-            let paired = matches!(self.target.pid, 0x8f | 0x90 | 0xa7 | 0xa8);
+            let paired = matches!(self.target.pid, 0x8f | 0x90 | 0x99 | 0xa7 | 0xa8);
             if paired && cmd[6..8] == [2, 0x8c] {
                 assert!(cmd[1] < 31);
             } else {
@@ -649,7 +649,7 @@ mod tests {
                         && matches!(self.mode, Response::ClobberOther | Response::IgnoredLayer)
                     {
                         // Other inventoried buttons also ignore the selector.
-                        assert!(matches!(self.target.pid, 0xa7 | 0xa8));
+                        assert!(matches!(self.target.pid, 0x99 | 0xa7 | 0xa8));
                         assert_eq!(cmd[8], 0);
                     } else {
                         assert_eq!(cmd[8..10], self.target.address()[..2]);
@@ -1048,14 +1048,15 @@ mod tests {
                     assert!(s.button(t, Some(key())).is_err());
                     assert_eq!(writes.get(), 0);
                 }
-                if pid != 0x99 {
-                    let (mut s, writes) = for_target(t, Response::FixedLayer);
-                    s.button(t, Some(key()))?;
-                    assert_eq!(writes.get(), 1);
-                    let (mut s, writes) = for_target(t, Response::ClobberOther);
-                    assert!(s.button(t, Some(key())).is_err());
-                    assert_eq!(writes.get(), 1);
-                }
+                let (mut s, writes) = for_target(t, Response::FixedLayer);
+                s.button(t, Some(key()))?;
+                assert_eq!(writes.get(), 1);
+                let (mut s, writes) = for_target(t, Response::ClobberOther);
+                assert!(s.button(t, Some(key())).is_err());
+                assert_eq!(writes.get(), 1);
+                let (mut s, writes) = for_target(t, Response::IgnoredLayer);
+                assert!(s.button(t, Some(key())).is_err());
+                assert_eq!(writes.get(), 0);
             }
         }
         Ok(())
@@ -1248,7 +1249,9 @@ mod tests {
             let link = session.0.unwrap().0;
             let result = live::Request { plan, focus: None }.apply_on(link, &mut BTreeMap::new());
             if key == 5 {
-                assert!(result.err().unwrap().to_string().contains("onboard copy"));
+                let error = result.err().unwrap();
+                assert!(error.to_string().contains("onboard copy"));
+                assert_eq!(error.downcast_ref::<live::Step>(), Some(&live::Step::Macro));
                 assert_eq!(writes.get(), 0);
             } else {
                 result?;

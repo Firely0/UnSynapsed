@@ -30,6 +30,8 @@ use windows::{Capture as Wheel, Pad};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub use linux::physical;
+#[cfg(target_os = "linux")]
 use linux::{Capture as Wheel, Pad};
 #[cfg(target_os = "macos")]
 mod macos;

@@ -158,17 +158,18 @@ impl Owner {
                         .local_inputs()
                         .any(|key| key.model == m && key.profile == self.name)
                         || g.profile_lighting.get(&output) == Some(&self.name)
-                        || g.devices.get(&m).is_some_and(|slot| {
-                            let saved = if m == WIRED {
-                                library.onboard.get(&slot.id)
-                            } else {
-                                library
-                                    .products
-                                    .get(&m)
-                                    .and_then(|set| set.onboard.get(&slot.id))
-                            };
-                            saved == Some(&self.name)
-                        }))
+                        || !g.direct_slots.contains(&m)
+                            && g.devices.get(&m).is_some_and(|slot| {
+                                let saved = if m == WIRED {
+                                    library.onboard.get(&slot.id)
+                                } else {
+                                    library
+                                        .products
+                                        .get(&m)
+                                        .and_then(|set| set.onboard.get(&slot.id))
+                                };
+                                saved == Some(&self.name)
+                            }))
             })
             .count()
     }

@@ -6,9 +6,9 @@ use crate::catalog::{
     system::{
         banks::Source,
         cooling::{
-            self, Limits, Mode, Setting,
+            self, Limits, Mode, Setting, hyperboost,
             profile::{self, Control as Fan, Plan, Tuning},
-            session::Request,
+            session::{Policy, Request},
         },
     },
 };
@@ -320,6 +320,65 @@ impl App {
                 .or(actual)
                 == Some(Source::Battery)
         };
+        if let Some(rpm) = controller.as_ref().and_then(|s| s.pad_rpm) {
+            ui.label(trf!("HyperBoost · Cooling pad target {0} RPM", rpm));
+            if command(ui, tr("Stop HyperBoost")).clicked() && self.pending.is_none() {
+                self.send(Job::Cooling(Box::new(Request {
+                    pid,
+                    profile: profile_name,
+                    plan: None,
+                })));
+            }
+            return;
+        }
+        if full && !battery && hyperboost::host_supported(pid) && controller.is_none() {
+            use crate::catalog::vent::PAD;
+            let blade = self
+                .hardware
+                .arrival(pid)
+                .filter(|unit| unit.pid == pid && !unit.bluetooth);
+            let pad = self
+                .hardware
+                .arrival(PAD)
+                .filter(|unit| unit.pid == PAD && !unit.bluetooth);
+            let blocked = if !connected {
+                Some(
+                    "HyperBoost needs a powered Razer Laptop Cooling Pad, the recommended adapter and automatic laptop fans. Stop other fan rules first.",
+                )
+            } else if pad.is_none() {
+                Some("Connect one Razer Laptop Cooling Pad directly by USB.")
+            } else if self.hardware.fan_sessions.contains_key(&PAD) {
+                Some("Stop the current fan rule before changing the performance mode.")
+            } else if blade.is_none() || live.is_none() {
+                Some("Read the current fan settings.")
+            } else {
+                live.and_then(|v| hyperboost::blocker(pid, v))
+            };
+            let start = blade.zip(pad).zip(live).filter(|_| {
+                blocked.is_none()
+                    && !self.hardware.pending_read(pid)
+                    && self.pending.is_none()
+                    && self.confirmation.is_none()
+            });
+            ui.add_enabled_ui(start.is_some(), |ui| {
+                if command(ui, tr("Start HyperBoost…")).clicked()
+                    && let Some(((blade, pad), v)) = start
+                {
+                    self.confirmation = Some(Job::Cooling(Box::new(Request {
+                        pid,
+                        profile: profile_name.clone(),
+                        plan: Some((Policy::HyperBoost { blade, pad }, v)),
+                    })));
+                }
+            });
+            // The Max fan warning includes the next step below the card.
+            if let Some(reason) = blocked
+                && Some(reason) != live.and_then(Setting::fan_warning)
+                && !stale
+            {
+                caption(ui, tr(reason));
+            }
+        }
         let before = plan.clone();
         let bank = plan.at(battery);
         if full {
@@ -501,7 +560,7 @@ impl App {
                 self.confirmation = Some(Job::Cooling(Box::new(Request {
                     pid,
                     profile: profile_name,
-                    plan: Some((plan, v)),
+                    plan: Some((Policy::Follow(plan), v)),
                 })));
             }
         } else if connected && stale {

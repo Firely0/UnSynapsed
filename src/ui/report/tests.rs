@@ -285,6 +285,47 @@ fn brightness(pid: u16) -> crate::catalog::Change {
 }
 
 #[test]
+fn assignment_diagnostics_report_the_checked_step_without_the_error_or_profile() {
+    use crate::catalog::buttons::live::{Plan, Request, Step};
+    let mut app = App::workspace(&Context::default());
+    let pid = 0x99;
+    connect(&mut app, pid, 1);
+    let hidden = "PRIVATE\nActivation step = injected\nD:\\personal\\profile";
+    let set = app.library.products.entry(pid).or_default();
+    set.selected = hidden.into();
+    set.entries.insert(hidden.into(), Default::default());
+    let plan = Plan::manual(&PRODUCTS[&pid], set, hidden, None, Some(1), &[], true)
+        .unwrap()
+        .unwrap();
+    for (status, expected) in [(rejection(pid), "3"), (rejection(0xab), "unknown")] {
+        app.prepare_report(&Job::LiveButtons(Request {
+            plan: plan.clone(),
+            focus: None,
+        }));
+        let event = Delivery {
+            completed: None,
+            status: Some(status),
+            write: None,
+            reply: Reply::LiveButtons(Err(crate::worker::LiveButtonFailure {
+                message: hidden.into(),
+                step: Some(Step::Layers),
+            })),
+        };
+        let completed = app.report_reply(&event).unwrap();
+        app.record_report(completed);
+        let text = report(&app, pid);
+        assert!(
+            text.contains(&format!(
+                "Result = failed\nActivation step = button layers\nDevice status = {expected}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("PRIVATE") && !text.contains("injected"));
+    }
+    connect(&mut app, pid, 2);
+    assert!(!report(&app, pid).contains("Activation step"));
+}
+#[test]
 fn a_matching_request_can_share_only_a_typed_device_status_and_control_name() {
     let mut app = App::workspace(&Context::default());
     let pid = 0x025c;

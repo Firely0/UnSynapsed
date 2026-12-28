@@ -71,12 +71,11 @@ impl App {
         self.shortcuts.sensitivity.retain(|_, r| {
             r.action != Adjustment::OnTheFly || live(r.scope.sensor.pid, r.scope.unit)
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.shortcuts
             .wheel_access
             .0
             .retain(|_, (_, s)| live(s.sensor.pid, s.unit));
-        #[cfg(any(windows, target_os = "macos"))]
         if self
             .shortcuts
             .fly

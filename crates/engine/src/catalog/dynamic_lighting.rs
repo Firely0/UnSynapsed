@@ -1,7 +1,7 @@
 //! Windows Dynamic Lighting. A manifest flag alone is not enough. Only
 //! offer handoff on a direct USB route with its own HID LampArray and a
 //! readable, reversible Force Chroma Control command.
-use super::{Control, Link, PRODUCTS};
+use super::{Control, Link, PRODUCTS, units::Unit};
 use anyhow::{Context, Result, ensure};
 #[cfg(windows)]
 use std::collections::BTreeMap;
@@ -60,14 +60,46 @@ pub(super) fn address(pid: u16) -> Option<Endpoint> {
     tx.next().is_none().then_some(Endpoint::Report(id))
 }
 
-pub(crate) fn receiver_query(l: &Link, tx: u8) -> bool {
-    tx == 0x1f
-        && l.io.paired_receiver().is_none()
-        && address(l.pid) == Some(Endpoint::Report(tx))
-        && PRODUCTS[&l.pid].mouse_receiver()
+pub(crate) fn mouse_receiver(pid: u16) -> bool {
+    address(pid) == Some(Endpoint::Report(0x1f))
+        && PRODUCTS[&pid].mouse_receiver()
+        && PRODUCTS[&pid].interface == Some(0)
+}
+pub(crate) fn receiver_query(l: &Link) -> bool {
+    l.io.paired_receiver().is_none() && mouse_receiver(l.pid)
 }
 
-fn request(l: &mut Link, tx: u8, write: Option<bool>) -> Result<bool> {
+// These labels can reach --read-controls. Never include a HID path,
+// the receiver identity or bytes from an unverified reply.
+#[derive(Clone, Copy, Debug)]
+enum Check {
+    #[cfg(windows)]
+    Open,
+    Read,
+    Invalid,
+    Confirm,
+    Changed,
+}
+impl Check {
+    fn message(self) -> &'static str {
+        match self {
+            #[cfg(windows)]
+            Self::Open => "Cannot open the lighting control interface",
+            Self::Read => "No verified control reply",
+            Self::Invalid => "Invalid lighting control reply",
+            Self::Confirm => "No second lighting control reply",
+            Self::Changed => "Unstable lighting control reply",
+        }
+    }
+}
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for Check {}
+
+fn request(l: &mut Link, tx: u8, write: Option<bool>, confirm: bool) -> Result<bool> {
     ensure!(
         l.io.paired_receiver().is_none(),
         "Connect the device directly"
@@ -76,23 +108,26 @@ fn request(l: &mut Link, tx: u8, write: Option<bool>) -> Result<bool> {
         l.request(tx, 15, 0x10, 1, &[u8::from(enabled)])?;
         return Ok(enabled);
     }
-    let reply = l.request(tx, 15, 0x90, 1, &[])?;
+    let reply = l.request(tx, 15, 0x90, 1, &[]).context(Check::Read)?;
     match reply.as_slice() {
-        [0] => Ok(false),
-        [1] => Ok(true),
+        [value @ 0..=1] if !confirm => Ok(*value == 1),
         // rzDevice25.getForceChromaCtrl reads data[0] on a nonempty
         // success. Accept padding on mouse receivers only after an
         // independent read confirms the entire zero-padded response.
+        // Require the same proof even for a single byte on a receiver
+        // exposing two LampArray interfaces.
         [value @ 0..=1, padding @ ..]
-            if receiver_query(l, tx) && padding.iter().all(|&v| v == 0) =>
+            if tx == 0x1f && receiver_query(l) && padding.iter().all(|&v| v == 0) =>
         {
             ensure!(
-                l.request(crate::link::fresh_transaction(), 15, 0x90, 1, &[])? == reply,
-                "Unstable lighting control reply"
+                l.request(crate::link::fresh_transaction(), 15, 0x90, 1, &[])
+                    .context(Check::Confirm)?
+                    == reply,
+                Check::Changed
             );
             Ok(*value == 1)
         }
-        _ => anyhow::bail!("Invalid lighting control reply"),
+        _ => anyhow::bail!(Check::Invalid),
     }
 }
 
@@ -106,6 +141,7 @@ fn owner(enabled: bool) -> Owner {
 fn operate(
     pid: u16,
     endpoint: Endpoint,
+    confirm: bool,
     expected: Option<Owner>,
     stop: impl FnMut() -> Result<()>,
 ) -> Result<Owner> {
@@ -118,14 +154,14 @@ fn operate(
     };
     match endpoint {
         Endpoint::Report(tx) => {
-            let mut link = PRODUCTS[&pid].open_controls()?;
+            let mut link = PRODUCTS[&pid].open_controls().context(Check::Open)?;
             if expected.is_none() {
                 link.io = Box::new(crate::link::ReadOnly(link.io));
             }
-            run(&mut |value| request(&mut link, tx, value))
+            run(&mut |value| request(&mut link, tx, value, confirm))
         }
         Endpoint::Kraken => {
-            let mut headset = super::sound::wired::open(pid, false)?;
+            let mut headset = super::sound::wired::open(pid, false).context(Check::Open)?;
             run(&mut |value| headset.force_chroma(value))
         }
     }
@@ -228,21 +264,96 @@ pub fn blocked(owners: &Owners, pid: u16) -> Option<&'static str> {
     }
 }
 
+// A LampArray is a HID collection, not a physical attachment. In
+// particular a 00AB HyperSpeed receiver can expose two 0059:0001
+// interfaces while the mouse has one rzDevice25 control channel.
+// Firmware 2.50 capture: github.com/kev-landry/basilisk-configurator/blob/main/docs/protocol.md
+#[derive(Clone, Copy)]
+struct Lamp {
+    pid: u16,
+    unit: Option<Unit>,
+    interface: i32,
+}
+
+impl Lamp {
+    fn relevant(self, selected: Option<Unit>) -> bool {
+        // Ignore only a *known* second unit. Keep unresolved paths and
+        // a replug at the same location so identify() can reject both.
+        selected.is_none_or(|u| {
+            self.unit
+                .is_none_or(|other| other.persistent() == u.persistent())
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lamps {
+    Absent,
+    Single,
+    ReceiverPair,
+    Ambiguous,
+}
+
+fn identify(pid: u16, arrival: Option<Unit>, lamps: &[Lamp]) -> Lamps {
+    let mut paths = lamps.iter().filter(|l| l.pid == pid);
+    let Some(first) = paths.next() else {
+        return Lamps::Absent;
+    };
+    let Some(unit) = arrival.filter(|u| u.pid == pid && !u.bluetooth && Some(*u) == first.unit)
+    else {
+        return Lamps::Ambiguous;
+    };
+    let Some(second) = paths.next() else {
+        return Lamps::Single;
+    };
+    if paths.next().is_none()
+        && first.interface >= 0
+        && second.interface >= 0
+        && first.interface != second.interface
+        && second.unit == Some(unit)
+        && mouse_receiver(pid)
+    {
+        Lamps::ReceiverPair
+    } else {
+        Lamps::Ambiguous
+    }
+}
+
 #[cfg(windows)]
-fn lamps() -> Result<Vec<u16>> {
+fn lamps() -> Result<Vec<Lamp>> {
     let api = hidapi::HidApi::new()?;
     let mut paths = std::collections::BTreeSet::new();
+    let selected = super::units::selected();
     Ok(api
         .device_list()
         .filter(|d| {
             d.vendor_id() == 0x1532
                 && matches!(d.bus_type(), hidapi::BusType::Usb)
                 && (d.usage_page(), d.usage()) == (0x59, 1)
-                && crate::catalog::units::hid(d)
+                && address(d.product_id()).is_some()
+                && selected.is_none_or(|u| u.pid == d.product_id())
                 && paths.insert(d.path())
         })
-        .map(|d| d.product_id())
+        .map(|d| Lamp {
+            pid: d.product_id(),
+            unit: super::units::usb_hid_unit(d),
+            interface: d.interface_number(),
+        })
+        .filter(|l| l.relevant(selected))
         .collect())
+}
+
+fn diagnostic_reply(result: Result<Owner>) -> &'static str {
+    match result {
+        Ok(Owner::App) => "UnSynapsed",
+        Ok(Owner::Windows) => "Windows",
+        Err(e) if e.is::<crate::link::DeviceStatus>() => "Device declined control query",
+        Err(e) => e
+            .downcast_ref::<Check>()
+            .copied()
+            .unwrap_or(Check::Read)
+            .message(),
+        Ok(Owner::Unverified) => Check::Read.message(),
+    }
 }
 
 /// Read-only support output. Keep paths, serials and raw reports out.
@@ -259,73 +370,73 @@ pub fn diagnostic(pid: u16) -> Option<&'static str> {
         let Ok(lamps) = lamps() else {
             return Some("Cannot enumerate LampArrays");
         };
-        match lamps.iter().filter(|&&id| id == pid).count() {
-            0 => Some("No USB LampArray"),
-            1 => Some(match operate(pid, endpoint, None, || Ok(())) {
-                Ok(Owner::App) => "UnSynapsed",
-                Ok(Owner::Windows) => "Windows",
-                Err(e) if e.is::<crate::link::DeviceStatus>() => "Device declined control query",
-                _ => "No verified control reply",
-            }),
-            _ => Some("Multiple USB LampArrays"),
-        }
+        let confirm = match identify(pid, Some(unit), &lamps) {
+            Lamps::Absent => return Some("No USB LampArray"),
+            Lamps::Ambiguous => return Some("Ambiguous USB LampArray attachment"),
+            Lamps::Single => false,
+            Lamps::ReceiverPair => true,
+        };
+        Some(diagnostic_reply(operate(
+            pid,
+            endpoint,
+            confirm,
+            None,
+            || Ok(()),
+        )))
     })
 }
-
 #[cfg(windows)]
-pub fn scan(usb: &[u16], arrivals: &BTreeMap<u16, crate::catalog::units::Unit>) -> Owners {
+pub fn scan(usb: &[u16], arrivals: &BTreeMap<u16, Unit>) -> Owners {
     let mut out = Owners::default();
     if crate::TEST_SUPPORT || !supported() || !usb.iter().any(|&pid| address(pid).is_some()) {
         return out;
     }
     let Ok(devices) = lamps() else { return out };
     for &pid in usb {
-        if let Some(owner) = observe(pid, arrivals.get(&pid).copied(), &devices, |tx| {
-            operate(pid, tx, None, || Ok(()))
+        if let Some(owner) = observe(pid, arrivals.get(&pid).copied(), &devices, |tx, confirm| {
+            operate(pid, tx, confirm, None, || Ok(()))
         }) {
             out.insert(pid, owner);
         }
     }
     out
 }
-
 // A known product with a USB LampArray can already be Windows-owned
 // on its first appearance. A failed first read cannot grant permission.
-#[cfg(any(windows, test))]
 fn observe(
     pid: u16,
-    arrival: Option<crate::catalog::units::Unit>,
-    lamps: &[u16],
-    inspect: impl FnOnce(Endpoint) -> Result<Owner>,
+    arrival: Option<Unit>,
+    lamps: &[Lamp],
+    inspect: impl FnOnce(Endpoint, bool) -> Result<Owner>,
 ) -> Option<Owner> {
     let tx = address(pid)?;
-    let mut matches = lamps.iter().filter(|&&id| id == pid);
-    matches.next()?;
-    let Some(unit) = arrival.filter(|u| u.pid == pid && !u.bluetooth && matches.next().is_none())
-    else {
-        return Some(Owner::Unverified);
+    let confirm = match identify(pid, arrival, lamps) {
+        Lamps::Absent => return None,
+        Lamps::Ambiguous => return Some(Owner::Unverified),
+        Lamps::Single => false,
+        Lamps::ReceiverPair => true,
     };
+    let unit = arrival?;
     Some(
-        crate::catalog::units::Scope::Device(unit)
-            .run(|| inspect(tx))
+        super::units::Scope::Device(unit)
+            .run(|| inspect(tx, confirm))
             .unwrap_or(Owner::Unverified),
     )
 }
-
 #[cfg(windows)]
 pub fn switch(pid: u16, expected: Owner, stop: impl FnMut() -> Result<()>) -> Result<Owner> {
     ensure!(
-        !crate::TEST_SUPPORT
-            && crate::catalog::units::selected().is_some_and(|u| u.pid == pid && !u.bluetooth)
-            && expected != Owner::Unverified
-            && supported()
-            && lamps()?.iter().filter(|&&id| id == pid).count() == 1,
-        "Reconnect one compatible USB device, then refresh."
+        !crate::TEST_SUPPORT && expected != Owner::Unverified && supported(),
+        "Refresh the device before switching lighting control."
     );
     let endpoint = address(pid).context("This connection cannot switch lighting control")?;
-    operate(pid, endpoint, Some(expected), stop)
+    let confirm = match identify(pid, super::units::selected(), &lamps()?) {
+        Lamps::Single => false,
+        Lamps::ReceiverPair => true,
+        _ => anyhow::bail!("Reconnect one compatible USB device, then refresh."),
+    };
+    operate(pid, endpoint, confirm, Some(expected), stop)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,14 +446,39 @@ mod tests {
         use crate::catalog::units::{self, Unit};
         let pid = 0x025a;
         let unit = Unit::new(pid, b"keyboard", 1);
-        let no_open = |_| -> Result<Owner> { panic!("not an unambiguous direct lamp") };
+        let lamp = Lamp {
+            pid,
+            unit: Some(unit),
+            interface: 1,
+        };
+        let no_open = |_, _| -> Result<Owner> { panic!("not an unambiguous direct lamp") };
         assert_eq!(observe(pid, Some(unit), &[], no_open), None);
-        assert_eq!(observe(0x011a, None, &[0x011a], no_open), None);
+        assert_eq!(
+            observe(
+                0x011a,
+                None,
+                &[Lamp {
+                    pid: 0x011a,
+                    ..lamp
+                }],
+                no_open
+            ),
+            None
+        );
         for (arrival, lamps) in [
-            (None, vec![pid]),
-            (Some(unit), vec![pid, pid]),
-            (Some(unit.endpoint(0x025c)), vec![pid]),
-            (Some(Unit::paired(pid, b"keyboard")), vec![pid]),
+            (None, vec![lamp]),
+            (
+                Some(unit),
+                vec![
+                    lamp,
+                    Lamp {
+                        interface: 2,
+                        ..lamp
+                    },
+                ],
+            ),
+            (Some(unit.endpoint(0x025c)), vec![lamp]),
+            (Some(Unit::paired(pid, b"keyboard")), vec![lamp]),
         ] {
             assert_eq!(
                 observe(pid, arrival, &lamps, no_open),
@@ -350,12 +486,13 @@ mod tests {
             );
         }
         assert_eq!(
-            observe(pid, Some(unit), &[pid], |_| anyhow::bail!("no reply")),
+            observe(pid, Some(unit), &[lamp], |_, _| anyhow::bail!("no reply")),
             Some(Owner::Unverified)
         );
         for owner in [Owner::Windows, Owner::App] {
             assert_eq!(
-                observe(pid, Some(unit), &[pid], |tx| {
+                observe(pid, Some(unit), &[lamp], |tx, confirm| {
+                    assert!(!confirm);
                     assert_eq!(tx, Endpoint::Report(0x1f));
                     assert_eq!(units::selected(), Some(unit));
                     Ok(owner)
@@ -365,6 +502,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_lamp_interfaces_on_one_mouse_receiver_require_an_independent_owner_check() {
+        for pid in PRODUCTS
+            .values()
+            .filter(|p| p.mouse_receiver() && address(p.pid) == Some(Endpoint::Report(0x1f)))
+            .map(|p| p.pid)
+        {
+            assert!(mouse_receiver(pid), "{pid:04x}");
+            let unit = Unit::new(pid, b"receiver", 1);
+            let first = Lamp {
+                pid,
+                unit: Some(unit),
+                interface: 3,
+            };
+            let second = Lamp {
+                interface: 4,
+                ..first
+            };
+            let pair = [first, second];
+            assert!(first.relevant(None));
+            assert!(first.relevant(Some(unit)));
+            assert!(first.relevant(Some(Unit::new(pid, b"receiver", 2))));
+            assert!(!first.relevant(Some(Unit::new(pid, b"other", 1))));
+            assert!(
+                Lamp {
+                    unit: None,
+                    ..first
+                }
+                .relevant(Some(unit))
+            );
+            for answer in [
+                Ok(Owner::App),
+                Ok(Owner::Windows),
+                Err(anyhow::anyhow!("asleep")),
+            ] {
+                let expected = answer.as_ref().copied().unwrap_or(Owner::Unverified);
+                let observed = observe(pid, Some(unit), &pair, |tx, confirm| {
+                    assert!(confirm);
+                    assert_eq!(tx, Endpoint::Report(0x1f));
+                    assert_eq!(super::super::units::selected(), Some(unit));
+                    answer
+                });
+                assert_eq!(observed, Some(expected));
+            }
+            for other in [
+                first,
+                Lamp {
+                    unit: None,
+                    ..second
+                },
+                Lamp {
+                    interface: -1,
+                    ..second
+                },
+                Lamp {
+                    unit: Some(Unit::new(pid, b"other", 1)),
+                    ..second
+                },
+                Lamp {
+                    unit: Some(Unit::new(pid, b"receiver", 2)),
+                    ..second
+                },
+            ] {
+                assert_eq!(
+                    observe(pid, Some(unit), &[first, other], |_, _| panic!()),
+                    Some(Owner::Unverified)
+                );
+            }
+            assert_eq!(
+                identify(
+                    pid,
+                    Some(unit),
+                    &[
+                        first,
+                        second,
+                        Lamp {
+                            interface: 5,
+                            ..second
+                        }
+                    ]
+                ),
+                Lamps::Ambiguous
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_only_exposes_the_verified_stage() {
+        let private = || anyhow::anyhow!("private HID path");
+        assert_eq!(
+            diagnostic_reply(Err(private())),
+            "No verified control reply"
+        );
+        for check in [Check::Read, Check::Invalid, Check::Confirm, Check::Changed] {
+            assert_eq!(
+                diagnostic_reply(Err(private().context(check))),
+                check.message()
+            );
+        }
+    }
     #[test]
     fn lighting_handoff_requires_a_direct_supported_chroma_route() {
         assert!(MODELS.windows(2).all(|ids| ids[0] < ids[1]));
@@ -424,7 +661,7 @@ mod tests {
                 Ok(self.last)
             }
         }
-        let read = |pid, paired, records: Vec<(u8, Vec<u8>)>| {
+        let query = |pid, paired, confirm, records: Vec<(u8, Vec<u8>)>| {
             let ids = Rc::new(RefCell::new(vec![]));
             let mut l = Link {
                 pid,
@@ -435,10 +672,21 @@ mod tests {
                     paired,
                 }),
             };
-            (request(&mut l, 0x1f, None), ids.take())
+            (request(&mut l, 0x1f, None, confirm), ids.take())
         };
+        let read = |pid, paired, records| query(pid, paired, false, records);
         for pid in [0xab, 0xcd, 0xd7, 0xb0, 0x7d] {
             for v in 0..=1 {
+                let (value, ids) = query(pid, false, true, vec![(2, vec![v]), (2, vec![v])]);
+                assert_eq!(value.unwrap(), v == 1);
+                assert!(matches!(ids.as_slice(), [31, 0..=30]));
+                for inconsistent in [(2, vec![1 - v]), (2, vec![]), (3, vec![v])] {
+                    assert!(
+                        query(pid, false, true, vec![(2, vec![v]), inconsistent])
+                            .0
+                            .is_err()
+                    );
+                }
                 let padded = (2, vec![v, 0, 0]);
                 let (value, ids) = read(pid, false, vec![padded.clone(), padded.clone()]);
                 assert_eq!(value.unwrap(), v == 1);
@@ -474,10 +722,10 @@ mod tests {
     }
     impl crate::link::Transport for Mock {
         fn send(&mut self, report: &[u8; 90]) -> Result<()> {
-            assert_eq!(report[1], 0x1f);
             assert_eq!(&report[5..7], &[1, 15]);
             self.header = *report;
             if report[7] == 0x10 {
+                assert_eq!(report[1], 0x1f);
                 self.writes.borrow_mut().push(report[8]);
             } else {
                 assert_eq!(report[7], 0x90);
@@ -488,7 +736,7 @@ mod tests {
             let mut b = self.header;
             b[0] = 2;
             if b[7] == 0x90 {
-                b[8] = self.replies.pop_front().unwrap();
+                b[8] = self.replies.pop_front().context("no reply")?;
             }
             b[88] = b[2..88].iter().fold(0, |acc, v| acc ^ v);
             Ok(b)
@@ -513,7 +761,7 @@ mod tests {
                 ensure!(stop, "Cannot stop");
                 Ok(())
             },
-            |value| request(&mut link, 0x1f, value),
+            |value| request(&mut link, 0x1f, value, mouse_receiver(pid)),
         );
         (result, writes.take())
     }
@@ -521,9 +769,18 @@ mod tests {
     fn ornata_v2_requires_a_lamp_and_a_readable_owner_before_handoff() {
         let pid = 0x025d;
         let unit = crate::catalog::units::Unit::new(pid, b"Ornata", 1);
-        assert_eq!(observe(pid, Some(unit), &[], |_| panic!()), None);
+        assert_eq!(observe(pid, Some(unit), &[], |_, _| panic!()), None);
         assert_eq!(
-            observe(pid, Some(unit), &[pid], |_| anyhow::bail!("unreadable")),
+            observe(
+                pid,
+                Some(unit),
+                &[Lamp {
+                    pid,
+                    unit: Some(unit),
+                    interface: 0
+                }],
+                |_, _| anyhow::bail!("unreadable")
+            ),
             Some(Owner::Unverified)
         );
         let (failed, writes) = run_for(pid, Owner::Windows, &[1], false);
@@ -533,6 +790,25 @@ mod tests {
         assert_eq!(writes, [1]);
     }
 
+    #[test]
+    fn dual_lamp_handoff_rechecks_both_readings_before_and_after_one_write() {
+        use Owner::*;
+        for pid in [0xab, 0xcd] {
+            for before in [&[1][..], &[1, 0], &[1, 1, 1], &[1, 1, 1, 0]] {
+                let (result, writes) = run_for(pid, App, before, true);
+                assert!(result.is_err() && writes.is_empty());
+            }
+            for after in [vec![], vec![0], vec![0, 1], vec![1, 1], vec![0, 0]] {
+                let replies = [&[1, 1, 1, 1][..], &after].concat();
+                let (result, writes) = run_for(pid, App, &replies, true);
+                assert_eq!(writes, [0]);
+                assert_eq!(result.ok(), (after == [0, 0]).then_some(Windows));
+            }
+            let (result, writes) = run_for(pid, Windows, &[0, 0, 1, 1], false);
+            assert_eq!(writes, [1]);
+            assert_eq!(result.unwrap(), App);
+        }
+    }
     #[test]
     fn handoff_stops_effects_then_resamples_and_checks_independent_readback() {
         use Owner::*;

@@ -14,10 +14,10 @@ Viewing installed notes never queries GitHub, opens a local cache or sends the l
 2. Keep GitHub Markdown readable on its own. Use distinct section titles and avoid repeating a change across sections. Write an English summary in `assets/changelog/vVERSION.json` using the [example](changelog-template.json) and [schema](changelog-schema.md). Use short, self-contained entries. Only the interface labels are translated.
 3. Choose targets from the [catalog](../devices/catalog.tsv). Check each narrow fix against the exact connection. Test a nearby edition, a different transport and the same model in a second workspace. For an app-wide change, omit `targets`.
 4. In [changelog.rs](../src/update/changelog.rs), set `TAG` to the exact release tag and `BUNDLED` to that release’s JSON. Confirm that the version matches the package before building. No separate changelog upload is needed.
-5. Validate the document offline and run the focused tests. For the [0.5.0 example](../assets/changelog/v0.5.0.json), use the following commands from the repository root.
+5. Validate the document offline and run the focused tests. For the [0.6.0 example](../assets/changelog/v0.6.0.json), use the following commands from the repository root.
 
 ```sh
-python tools/validate-changelog.py assets/changelog/v0.5.0.json v0.5.0
+python tools/validate-changelog.py assets/changelog/v0.6.0.json v0.6.0
 python -m unittest discover -s tools -p test_validate_changelog.py
 cargo test --locked --offline -p unsynapsed update::
 cargo test --locked --offline -p unsynapsed ui::updates::

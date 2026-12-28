@@ -172,15 +172,33 @@ pub(super) fn input_path(text: &str) -> &Path {
 
 impl Browser {
     pub fn path_row(&mut self, ui: &mut Ui, text: &mut String, mode: Kind, hint: &str) -> bool {
+        let label = if self.kind().is_some() {
+            tr("Cancel")
+        } else {
+            tr("Browse…")
+        };
+        // Reserve the translated button's real width. When the hint and
+        // button cannot fit together, wrap the button below the editor.
+        let measure = |s: &str, style: TextStyle| {
+            ui.painter()
+                .layout_no_wrap(s.into(), style.resolve(ui.style()), INK)
+                .size()
+                .x
+                .ceil()
+        };
+        let reserve = measure(label, TextStyle::Button)
+            + 2. * ui.spacing().button_padding.x
+            + ui.spacing().item_spacing.x
+            + 2.;
+        let width = ui.available_width() - reserve;
+        let width = if width >= (measure(tr(hint), TextStyle::Body) + 14.).max(80.) {
+            width
+        } else {
+            ui.available_width()
+        };
         let changed = ui
-            .horizontal(|ui| {
-                let width = (ui.available_width() - 108.).max(80.);
+            .horizontal_wrapped(|ui| {
                 let changed = path_field(ui, text, hint, width).changed();
-                let label = if self.kind().is_some() {
-                    tr("Cancel")
-                } else {
-                    tr("Browse…")
-                };
                 if command(ui, label).clicked() {
                     self.toggle(mode, Some(input_path(text)));
                 }
@@ -438,6 +456,40 @@ fn abbreviated_path_keeps_unicode_name_and_extension() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_translated_picker_button_fits_beside_or_below_the_path() {
+        for &lang in Language::ALL {
+            lang.activate();
+            let ctx = Context::default();
+            configure(&ctx);
+            let (_keep, rx) = mpsc::channel();
+            for (mut browser, label) in [
+                (Browser::Closed, tr("Browse…")),
+                (Browser::Native(Kind::Folder, rx), tr("Cancel")),
+            ] {
+                for w in [225., 380., 560.] {
+                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(w, 150.));
+                    let frame = offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            browser.path_row(
+                                ui,
+                                &mut String::new(),
+                                Kind::Folder,
+                                tr("Choose a folder"),
+                            );
+                        },
+                    );
+                    assert!(frame.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text()==label && !t.galley.elided && t.visual_bounding_rect().right()<=w+1.)),"{lang:?} {w} {label}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn picked_files_remain_local_and_match_the_requested_format() -> anyhow::Result<()> {

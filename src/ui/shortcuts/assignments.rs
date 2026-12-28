@@ -215,17 +215,33 @@ fn mouse6_conflict(links: &[Link], binding: &Binding, target: Option<u16>) -> Op
     })
 }
 
-fn save_hint(chord: Chord, verify_mouse: bool) -> String {
-    if verify_mouse {
-        trf!(
-            "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.",
-            chord.label()
-        )
-    } else {
-        trf!(
-            "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.",
-            chord.label()
-        )
+impl App {
+    fn usb_hint(&self, chord: Chord) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.shortcuts.registry.wayland_source().is_some() {
+            return Some(trf!(
+                "Only the selected USB device can trigger {0} in this session.",
+                chord.label()
+            ));
+        }
+        let _ = chord;
+        None
+    }
+    fn save_hint(&self, chord: Chord, verify_mouse: bool) -> String {
+        if let Some(hint) = self.usb_hint(chord) {
+            return hint;
+        }
+        if verify_mouse {
+            trf!(
+                "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.",
+                chord.label()
+            )
+        } else {
+            trf!(
+                "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.",
+                chord.label()
+            )
+        }
     }
 }
 
@@ -251,6 +267,8 @@ impl App {
     }
     fn find_chord(&self, action: &Destination, only: Option<Chord>) -> Option<Chord> {
         let held = action.plain_trigger();
+        #[cfg(target_os = "linux")]
+        let held = held || self.shortcuts.registry.wayland_source().is_some();
         let mut unavailable = self.unavailable_chords();
         // A previously occupied, earlier key can become available during a
         // write. Recheck the chosen trigger, never substitute a different one.
@@ -480,10 +498,8 @@ impl App {
         &mut self,
         p: &crate::catalog::Product,
     ) -> Option<Binding> {
-        if !cfg!(any(windows, target_os = "macos"))
-            || !Sensor::new(p.pid).is_some_and(|sensor| {
-                sensor.model == p.model && sensor.accepts(Adjustment::OnTheFly)
-            })
+        if !Sensor::new(p.pid)
+            .is_some_and(|sensor| sensor.model == p.model && sensor.accepts(Adjustment::OnTheFly))
         {
             return None;
         }
@@ -545,7 +561,6 @@ impl App {
                 );
                 // Changing a shortcut preference must not change the mouse.
                 if self.update_library(next) && !requested {
-                    #[cfg(any(windows, target_os = "macos"))]
                     self.stop_fly();
                 }
             }
@@ -625,7 +640,7 @@ impl App {
                     }
                 });
                 ui.push_id(("wheel-read", link.chord.usage), |ui| self.wheel_read_option(ui, &link));
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 ui.push_id(link.chord.usage, |ui| self.wheel_access_option(ui, &link));
                 if !buttons.is_empty() {
                     assigned = true;
@@ -908,7 +923,7 @@ impl App {
                 caption(ui, format!("{} · {}", tr("Shortcut"), chord.label()));
                 caption(ui, tr("Editing this shortcut affects every button and profile that uses it."));
             } else {
-                caption(ui, save_hint(chord, false));
+                caption(ui, self.save_hint(chord, false));
             }
             let save_clicked = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 primary(ui, tr("SAVE"), enabled)
@@ -1311,7 +1326,7 @@ impl App {
                 caption(ui, tr(sensitivity::WHEEL_SCOPE));
             }
             if let Some(link) = &self.shortcuts.inline.link {
-                caption(ui, save_hint(link.chord, hide_fly));
+                caption(ui, self.save_hint(link.chord, hide_fly));
             } else {
                 caption(
                     ui,
@@ -1371,13 +1386,10 @@ impl App {
                 ui.add(Label::new(a.display()).wrap());
             }
             if l.mouse6() {
-                caption(
-                    ui,
-                    trf!(
+                caption(ui,self.usb_hint(l.chord).unwrap_or_else(|| trf!(
                         "Save reserves {0} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
                         l.chord.label()
-                    ),
-                );
+                    )));
                 #[cfg(target_os = "macos")]
                 caption(
                     ui,
@@ -1388,15 +1400,21 @@ impl App {
                 #[cfg(target_os = "linux")]
                 caption(
                     ui,
-                    tr(
-                        "X11 reports this as button 10. Games that read only hardware events may ignore it.",
-                    ),
+                    if crate::hotkeys::wayland::session() {
+                        tr(
+                            "Wayland sends the Forward button. Games that read only hardware events may ignore it.",
+                        )
+                    } else {
+                        tr(
+                            "X11 reports this as button 10. Games that read only hardware events may ignore it.",
+                        )
+                    },
                 );
             } else {
                 let verify_mouse = self.page == Screen::Product
                     && matches!(l.action, Destination::HorizontalScroll { .. })
                     && PRODUCTS.get(&model).is_some_and(|p| p.family == "Mouse");
-                caption(ui, save_hint(l.chord, verify_mouse));
+                caption(ui, self.save_hint(l.chord, verify_mouse));
             }
         } else if let Some(key) = mouse6_conflict(
             self.global_links(),
@@ -1415,12 +1433,7 @@ impl App {
                 caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
             }
             if link.mouse6() {
-                caption(
-                    ui,
-                    tr(
-                        "All modifiers work with this trigger on any keyboard. Keep UnSynapsed running on macOS or X11.",
-                    ),
-                );
+                caption(ui,self.usb_hint(link.chord).unwrap_or_else(||tr("All modifiers work with this trigger on any keyboard. Keep UnSynapsed running.").to_owned()));
             }
             if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
                 ui.colored_label(Color32::LIGHT_RED, notice(error));
@@ -1667,8 +1680,10 @@ impl App {
         }
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session()
-            && let Some(kind) = link.action.portal_kind()
-            && !self.shortcuts.registry.approved(link.chord, kind)
+            && link.action.portal_kind().is_some()
+            && !self
+                .portal_route(&link.action)
+                .is_some_and(|kind| self.shortcuts.registry.approved(link.chord, kind))
         {
             self.info("Approve the suggested Wayland shortcut before saving.");
             return None;
@@ -1860,7 +1875,6 @@ mod tests {
         assert!(app.pending.is_none());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn software_fly_uses_plain_function_key_and_does_not_save_on_render() {
         let ctx = Context::default();
@@ -2192,7 +2206,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             assert_eq!(
                 link.action.portal_kind(),
-                Some(crate::hotkeys::wayland::Kind::Macro)
+                Some(crate::hotkeys::wayland::Kind::Scroll)
             );
             assert!(!app.shortcut_model_online(0x8f));
             app.hardware.connected.push(0x90);

@@ -15,6 +15,8 @@ mod config;
 mod monitor;
 mod run;
 mod view;
+#[cfg(target_os = "linux")]
+mod wayland;
 pub(in crate::ui) use config::Book;
 const PID: u16 = StandInput::PID;
 #[derive(Default)]
@@ -22,6 +24,8 @@ pub(super) struct State {
     binding: Option<String>,
     launches: Arc<()>,
     watcher: Option<monitor::Watch>,
+    #[cfg(target_os = "linux")]
+    input: Option<(String, crate::hotkeys::wayland::Sensor)>,
     audio: monitor::Audio,
     queue: VecDeque<Task>,
     message: String,
@@ -55,6 +59,10 @@ impl State {
         // resumes. Discard the sensor and its events with the workspace.
         self.clear_actions();
         self.watcher = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.input = None;
+        }
     }
     fn stop(&mut self) {
         self.suspend();
@@ -144,6 +152,15 @@ impl App {
         let current = self.active_stand_id().map(str::to_owned);
         let visible = self.page == Screen::Product && self.hardware.selected == Some(PID);
         let stand = &mut self.shortcuts.stand;
+        #[cfg(target_os = "linux")]
+        if stand.input.as_ref().is_some_and(|(profile, _)| {
+            self.library
+                .products
+                .get(&PID)
+                .is_none_or(|p| &p.selected != profile)
+        }) {
+            stand.input = None;
+        }
         if !visible {
             stand.editor = None;
         }
@@ -162,17 +179,20 @@ impl App {
             .watcher
             .get_or_insert_with(|| monitor::Watch::start(ctx.clone()));
         let next = watcher.read(blocked);
+        #[cfg(target_os = "linux")]
+        if watcher.error.is_some() {
+            stand.input = None;
+        }
         if blocked || watcher.error.is_some() {
             stand.clear_actions();
             return;
         }
-        if let Some((time, event)) = next {
+        if let Some((time, event, window)) = next {
             let label = if event == StandEvent::Lift {
                 tr("Headset lifted")
             } else {
                 tr("Headset placed back")
             };
-            let window = crate::foreground::target();
             let mut queue = self
                 .stand_rules()
                 .actions(event)

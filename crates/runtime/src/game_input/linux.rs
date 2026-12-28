@@ -1,3 +1,4 @@
+//! Native Wayland uses the selected USB inputs in the wayland module.
 //! Pair keys under a local X server. The passive grabs are scoped to the
 //! game window, never the root. The game's real key press is replayed as
 //! soon as its paired release has been sent. No XTest or device grab.
@@ -16,6 +17,11 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 mod blackwidow;
+pub(super) mod wayland;
+
+pub(super) fn profile_shortcuts() -> bool {
+    crate::foreground::LINUX_SESSION.wayland
+}
 
 pub(super) fn scan(usage: u8) -> Option<u8> {
     u8::try_from(code(usage)? + 8).ok()
@@ -32,6 +38,13 @@ fn check_display(display: &str) -> Result<()> {
 }
 pub(super) fn preflight_pairs() -> Result<()> {
     // This check never opens a server connection or grabs a key.
+    if crate::foreground::LINUX_SESSION.wayland {
+        ensure!(
+            crate::games::wayland::available(),
+            "Wayland needs a compatible focus provider. On GNOME or KDE, enable UnSynapsed Focus."
+        );
+        return Ok(());
+    }
     check_display(&std::env::var("DISPLAY").unwrap_or_default())
 }
 struct WindowKeys {
@@ -389,6 +402,7 @@ impl Drop for WindowKeys {
     }
 }
 pub(super) struct Guard {
+    pub(super) filter: Option<wayland::Filter>,
     driver_enabled: bool,
     ping: Option<mpsc::SyncSender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
@@ -399,6 +413,7 @@ pub(super) fn declining_guard() -> Guard {
     let (tx, rx) = mpsc::sync_channel(1);
     Guard {
         driver_enabled: false,
+        filter: None,
         ping: Some(tx),
         thread: Some(thread::spawn(move || {
             while rx.recv().is_ok() {}
@@ -411,14 +426,29 @@ impl Guard {
         self.driver_enabled
     }
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
+        if crate::foreground::LINUX_SESSION.wayland {
+            let owner = wayland::Mappings::open(target, config)?;
+            return Self::launch(owner.native_macros(), Some(owner.filter()), move |rx| {
+                owner.run(rx)
+            });
+        }
         let owner = WindowKeys::new(target, config)?;
-        let driver_enabled = owner.macro_keys.driver_enabled;
+        Self::launch(owner.macro_keys.driver_enabled, None, move |rx| {
+            owner.run(rx)
+        })
+    }
+    fn launch(
+        driver_enabled: bool,
+        filter: Option<wayland::Filter>,
+        run: impl FnOnce(mpsc::Receiver<()>) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         let (ping, rx) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("game pair keys".into())
-            .spawn(crate::catalog::units::scoped(move || owner.run(rx)))?;
+            .spawn(crate::catalog::units::scoped(move || run(rx)))?;
         Ok(Self {
             driver_enabled,
+            filter,
             ping: Some(ping),
             thread: Some(handle),
         })
@@ -427,7 +457,7 @@ impl Guard {
         self.ping.take();
         if let Some(t) = self.thread.take() {
             t.join()
-                .map_err(|_| anyhow::anyhow!("X11 key playback stopped"))??;
+                .map_err(|_| anyhow::anyhow!("Linux key playback stopped"))??;
         }
         Ok(())
     }

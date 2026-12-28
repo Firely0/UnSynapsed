@@ -472,7 +472,7 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
     }
 }
 impl App {
-    fn stand_ready(&self, item: &Item) -> bool {
+    pub(super) fn stand_ready(&self, item: &Item) -> bool {
         item.valid()
             && item.events.iter().flatten().all(|a| match a {
                 Action::Shortcut(k, h) => self.stand_shortcut(*k, h).is_some(),
@@ -562,6 +562,10 @@ impl App {
                     }
                     if retry {
                         state.stop();
+                    }
+                    #[cfg(target_os="linux")]
+                    if crate::hotkeys::wayland::session() {
+                        self.stand_permissions(ui,&rules,&profile);
                     }
                     ui.add_space(12.);
                     for (i, item) in rules.0.iter().enumerate() {

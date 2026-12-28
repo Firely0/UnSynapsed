@@ -34,6 +34,54 @@ enum Event {
     LayerChanged,
 }
 
+#[cfg(target_os = "linux")]
+pub(super) enum Mapped {
+    X11(Box<x11::Desktop>),
+    Wayland(Option<output::Output>),
+}
+#[cfg(target_os = "linux")]
+impl Mapped {
+    /// Both linked assignments and analog keyboard depth triggers run
+    /// only for a previously approved program, behind the same input guard.
+    pub(super) fn game(window: u64, muted: &[u8], programs: &[Program]) -> Result<Self> {
+        let first = programs.first().context("Choose an assignment")?;
+        if !foreground::LINUX_SESSION.wayland {
+            return Ok(Self::X11(Box::new(
+                desktop_output(first)?.game(window, muted)?,
+            )));
+        }
+        Self::wayland(window, programs)
+    }
+
+    fn wayland(window: u64, programs: &[Program]) -> Result<Self> {
+        ensure!(
+            window != 0 && foreground::shortcut_window() == Some(window),
+            "Select the game window"
+        );
+        Ok(Self::Wayland(Some(output::Output::open(
+            programs.iter().any(Program::pointer),
+            programs.iter().any(Program::absolute),
+        )?)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_dynamic_output_without_a_focused_wayland_target() {
+    assert!(Mapped::wayland(0, &[Program::Disabled]).is_err());
+    assert!(Mapped::wayland(412, &[Program::Disabled]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+impl Sink for Mapped {
+    fn send(&mut self, key: Key, down: bool) -> Result<()> {
+        match self {
+            Self::X11(x) => x.send(key, down),
+            Self::Wayland(output) => output.send(key, down),
+        }
+    }
+}
+
 pub struct OutputBank {
     worker: Option<JoinHandle<Result<()>>>,
     done: Arc<AtomicBool>,
@@ -56,11 +104,13 @@ impl OutputBank {
         let (ready, opened) = mpsc::sync_channel(1);
         let worker = thread::Builder::new().name("assigned-keys".into()).spawn(
             crate::catalog::units::scoped(move || {
-                let first = table.0.first().context("Choose an assignment")?;
-                let _ = &muted;
-                let output = desktop_output(first)?;
+                #[cfg(not(target_os = "linux"))]
+                let output = {
+                    let _ = &muted;
+                    desktop_output(table.0.first().context("Choose an assignment")?)?
+                };
                 #[cfg(target_os = "linux")]
-                let output = output.game(target.window, &muted)?;
+                let output = Mapped::game(target.window, &muted, &table.0)?;
                 let active = || can_output(&stop, || target.focused());
                 Player::new(guard::output(output, active), table.0.len()).run_checked(|player| {
                     if ready.send(()).is_err() {

@@ -1,0 +1,278 @@
+//! Software-only Blade media defaults. Registration is a desktop-wide
+//! operation, so require a local choice for this profile. Do not subscribe
+//! to raw keyboard input. An existing explicit shortcut always wins.
+use super::*;
+use crate::{
+    catalog::units::Unit,
+    product::function_row::{self, Media},
+};
+use std::sync::mpsc;
+
+#[derive(Default)]
+pub(super) struct State {
+    owner: Option<(Unit, String)>,
+    pub(super) keys: BTreeSet<Chord>,
+    pending: Option<mpsc::Receiver<anyhow::Result<()>>>,
+}
+impl State {
+    fn action(&self, key: Chord) -> Option<Media> {
+        let pid = self.owner.as_ref()?.0.pid;
+        self.keys.contains(&key).then_some(())?;
+        function_row::media_shortcut(pid, key.usage)
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn routes(
+        &self,
+    ) -> impl Iterator<Item = (Chord, crate::hotkeys::wayland::Kind)> + '_ {
+        use crate::hotkeys::wayland::Kind;
+        self.keys.iter().filter_map(|&key| {
+            let kind = match self.action(key)? {
+                Media::Keyboard(_) => Kind::Lighting,
+                _ => Kind::Media,
+            };
+            Some((key, kind))
+        })
+    }
+}
+impl App {
+    fn media_owner(&self) -> Option<(Unit, String)> {
+        if !self.shortcut_session_allowed() {
+            return None;
+        }
+        let mut laptops = self.hardware.connected.iter().filter_map(|pid| {
+            let p = PRODUCTS.get(pid)?;
+            (p.family == "Laptop").then_some(p)
+        });
+        let p = laptops.next()?;
+        if laptops.next().is_some()
+            || !function_row::software_media(p)
+            || self.foreground_inputs(p.pid)
+        {
+            return None;
+        }
+        let unit = self.hardware.arrival(p.pid)?;
+        let profile = &self.library.products.get(&p.model)?.selected;
+        (unit.pid == p.pid
+            && !unit.bluetooth
+            && self.media_approved(p.pid, profile)
+            && self.function_row(p, None).multimedia)
+            .then(|| (unit, profile.clone()))
+    }
+    pub(super) fn refresh_media_row(&mut self) {
+        if let Some(rx) = self.shortcuts.media_row.pending.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.shortcuts.media_row.pending = None;
+                    if let Err(e) = result {
+                        self.info(notice(e.to_string()));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.shortcuts.media_row.pending = None;
+                    self.info(tr("Multimedia shortcut unavailable."));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let owner = self.media_owner();
+        let mut keys = BTreeSet::new();
+        if let Some((unit, _)) = &owner {
+            let recording = self.record_reservations();
+            for usage in 58..=68 {
+                let k = Chord { usage, mods: 0 };
+                if self.assigned_shortcut(k)
+                    || recording.contains(&Some(k))
+                    || self
+                        .shortcuts
+                        .inline
+                        .link
+                        .as_ref()
+                        .is_some_and(|l| l.chord == k)
+                    || self
+                        .shortcuts
+                        .scroll
+                        .as_ref()
+                        .is_some_and(|s| s.link.chord == k)
+                {
+                    continue;
+                }
+                if let Some(action) = function_row::media_shortcut(unit.pid, usage)
+                    && (!matches!(action, Media::Keyboard(_))
+                        || (!self.hardware.lighting_disabled
+                            && self.backlight_pid(unit.pid) == Some(unit.pid)))
+                {
+                    keys.insert(k);
+                }
+            }
+        }
+        if self.shortcuts.media_row.owner != owner || self.shortcuts.media_row.keys != keys {
+            // Never reinterpret a queued press after a profile or USB change.
+            self.shortcuts.registry.discard_pending();
+            self.shortcuts.media_row.keys = keys;
+            self.shortcuts.media_row.owner = owner;
+        }
+    }
+    pub(in crate::ui) fn media_unavailable(&self, pid: u16) -> Vec<String> {
+        let row = &self.shortcuts.media_row;
+        if row.owner.as_ref().is_none_or(|(unit, _)| unit.pid != pid) {
+            return vec![];
+        }
+        (58..=68)
+            .map(|usage| Chord { usage, mods: 0 })
+            .filter(|k| !row.keys.contains(k) || self.shortcuts.registry.errors.contains_key(k))
+            .map(|k| k.label())
+            .collect()
+    }
+    pub(super) fn run_media_shortcut(&mut self, ctx: &Context, key: Chord, at: std::time::Instant) {
+        let row = &self.shortcuts.media_row;
+        let Some(action) = row.action(key) else {
+            return;
+        };
+        let Some((unit, _)) = &row.owner else { return };
+        let pid = unit.pid;
+        if self.media_owner() != row.owner
+            || !self.shortcuts.registry.registered(key)
+            || at.elapsed() > crate::hotkeys::TRIGGER_LIFETIME
+        {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let portal = {
+            use crate::hotkeys::wayland::{self, Kind};
+            let kind = if matches!(action, Media::Keyboard(_)) {
+                Kind::Lighting
+            } else {
+                Kind::Media
+            };
+            if wayland::session() && !self.shortcuts.registry.approved(key, kind) {
+                return;
+            }
+            self.shortcuts.registry.portal(key)
+        };
+        if let Media::Keyboard(action) = action {
+            if self.scene_ready() && !self.hardware.lighting_disabled {
+                self.run_shortcut(
+                    ctx,
+                    key,
+                    Destination::Backlight { model: pid, action },
+                    at,
+                    None,
+                );
+            }
+            return;
+        }
+        if row.pending.is_some() {
+            return;
+        }
+        let wake = self.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        // WMI and portal calls can block. Keep only one action in flight
+        // and never queue a delayed shortcut into the next application.
+        let result = std::thread::Builder::new()
+            .name("media-row".into())
+            .spawn(move || {
+                let result = if at.elapsed() <= crate::hotkeys::TRIGGER_LIFETIME {
+                    playback::multimedia(
+                        pid,
+                        key.usage,
+                        #[cfg(target_os = "linux")]
+                        portal,
+                    )
+                } else {
+                    Ok(())
+                };
+                let _ = tx.send(result);
+                wake.now();
+            });
+        if result.is_ok() {
+            self.shortcuts.media_row.pending = Some(rx);
+        } else {
+            self.info(tr("Multimedia shortcut unavailable."));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::product::{Preference, preference_key};
+
+    #[test]
+    fn only_an_explicit_choice_reserves_media_keys_on_a_live_blade() -> anyhow::Result<()> {
+        let pid = 0x2b7;
+        let dir = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let profile = app.library.products.entry(pid).or_default();
+        let name = profile.selected.clone();
+        let label = "Function Key Primary";
+        let k = preference_key("Customize", label, label);
+        profile
+            .preferences
+            .entry(name.clone())
+            .or_default()
+            .insert(k.clone(), Preference::Choice("Multimedia Keys".into()));
+        app.hardware.connected = vec![pid];
+        app.hardware.inventory_current = true;
+        let unit = Unit::new(pid, b"internal", 1);
+        app.hardware.arrivals.insert(pid, unit);
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        assert!(app.approve_media(pid, name.clone(), true));
+        app.refresh_media_row();
+        assert_eq!(app.shortcuts.media_row.keys.len(), 11);
+        let key = |n: u8| Chord {
+            usage: 57 + n,
+            mods: 0,
+        };
+        assert_eq!(
+            app.shortcuts.media_row.action(key(1)),
+            Some(Media::Consumer(226))
+        );
+        assert_eq!(
+            app.shortcuts.media_row.action(key(8)),
+            Some(Media::Screen(false))
+        );
+        assert_eq!(
+            app.shortcuts.media_row.action(key(11)),
+            Some(Media::Keyboard(backlight::Action::Up))
+        );
+        assert!(!app.shortcuts.media_row.keys.contains(&key(12)));
+        assert!(app.save_global_links(vec![Link {
+            chord: key(2),
+            action: Destination::Cycle {
+                model: WIRED,
+                backward: false
+            },
+            enabled: true,
+        }]));
+        app.hardware.lighting_disabled = true;
+        app.refresh_media_row();
+        assert_eq!(app.shortcuts.media_row.keys.len(), 8);
+        assert_eq!(app.shortcuts.media_row.action(key(2)), None);
+        assert_eq!(app.shortcuts.media_row.action(key(10)), None);
+        assert!(app.shortcut_requests(&ctx, false).0.contains(&key(1)));
+        app.hardware.arrivals.clear();
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        app.hardware.arrivals.insert(pid, unit);
+        app.library
+            .products
+            .get_mut(&pid)
+            .unwrap()
+            .preferences
+            .get_mut(&name)
+            .unwrap()
+            .insert(k, Preference::Choice("Function Keys".into()));
+        app.refresh_media_row();
+        assert!(app.shortcuts.media_row.keys.is_empty());
+        let mut reopened = App::workspace(&ctx);
+        reopened.test_desktop(&dir);
+        assert!(reopened.media_approved(pid, &name));
+        assert!(!reopened.media_approved(pid, "Another profile"));
+        assert!(reopened.approve_media(pid, name.clone(), false));
+        assert!(!reopened.media_approved(pid, &name));
+        Ok(())
+    }
+}

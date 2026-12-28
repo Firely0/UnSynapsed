@@ -9,7 +9,6 @@ impl State {
         self.change(u, false);
         change
     }
-    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn scroll(&mut self, horizontal: bool, delta: i32, tick: i32) -> Change {
         if delta == 0 || tick <= 0 {
             return Change::Pass;

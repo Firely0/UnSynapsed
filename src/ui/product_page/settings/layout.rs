@@ -169,7 +169,7 @@ fn title(name: &str) -> &str {
     }
 }
 impl App {
-    fn preferences_links(&mut self, ui: &mut Ui, name: &str) {
+    fn preferences_links(&mut self, ui: &mut Ui, pid: u16, name: &str) {
         let panes = actions(name);
         ui.add_space(8.);
         ui.horizontal(|ui| {
@@ -197,7 +197,7 @@ impl App {
             });
         });
         if name == "Mouse Properties" {
-            self.mouse_status_rows(ui);
+            self.mouse_status_rows(ui, pid);
         }
     }
 
@@ -348,7 +348,7 @@ impl App {
                     }
                 }
                 if has {
-                    self.preferences_links(ui, g.name);
+                    self.preferences_links(ui, p.pid, g.name);
                 }
                 if let Some((name, problem)) = &form.report
                     && *name == g.name

@@ -216,7 +216,10 @@ function notes(model,p) {
   if(p.zones?.length) entries.push("Lighting zones • "+p.zones.join(", "));
   if(p.imports) entries.push("Profile import");
   if(p.local) entries.push("Local playback for "+p.local.join(", "));
-  if(p.desktop) entries.push("Local mappings for "+p.desktop+" desktop inputs need UnSynapsed running and the linked app in focus. Other devices sending the same inputs can also trigger them. Linux requires X11.");
+  const linuxInput=p.variants.find(v=>v.os==="linux")?.gameInput;
+  if(p.desktop) entries.push("Local mappings for "+p.desktop+" desktop inputs need UnSynapsed running and the linked app in focus. On Windows, macOS and X11, another device sending the same input can also trigger them.");
+  if(linuxInput==="usb-or-x11") entries.push("On Linux, linked game input works on X11 or Wayland. Wayland needs focus tracking, access to the selected USB input and permission to use uinput.");
+  if(linuxInput==="x11") entries.push("On Linux, linked game input for this connection requires X11.");
   if(p.dial) entries.push("Dial presets include "+p.dial.join(", "));
   if(p.variants.some(v=>v.os==="windows" && v.driver)) entries.push("Some remaps require a Windows filter driver to block the original action.");
   if(p.ack?.length) entries.push("Cannot verify changes by reading back "+p.ack.join(", ")+".");

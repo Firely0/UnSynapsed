@@ -7,6 +7,7 @@ use crate::catalog::onboard::output::linux::Virtual;
 use libc::input_event as Event;
 use std::{io, os::fd::AsRawFd};
 mod device;
+pub use device::physical;
 mod switches;
 pub(super) use switches::Pad;
 

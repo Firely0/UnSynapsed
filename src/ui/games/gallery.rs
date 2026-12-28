@@ -240,12 +240,7 @@ impl App {
                     );
                     let (state, color) = if rule.removed {
                         (tr("Removed"), SOFT)
-                    } else if self
-                        .games
-                        .focus
-                        .as_deref()
-                        .is_some_and(|path| rule.matches_focus(name, path))
-                    {
+                    } else if self.games.in_focus(name, &rule) {
                         (tr("In focus"), GREEN)
                     } else if self.games.monitor.running.contains(name) {
                         (tr("Running"), GREEN)

@@ -21,7 +21,17 @@ impl Canvas {
             )
         };
         #[cfg(not(windows))]
-        let (screen, scale) = (crate::pointer::current().ok().map(|d| d.screen), 1.);
+        let (screen, scale) = {
+            #[cfg(target_os = "linux")]
+            if unsynapsed_base::foreground::LINUX_SESSION.wayland {
+                // Importing a file must never request a focused window or cursor sample.
+                return Self {
+                    screen: crate::catalog::system::screen::wayland_canvas(),
+                    scale: 1.,
+                };
+            }
+            (crate::pointer::current().ok().map(|d| d.screen), 1.)
+        };
         Self { screen, scale }
     }
     fn dimensions(self) -> Result<[f64; 2]> {

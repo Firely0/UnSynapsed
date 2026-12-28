@@ -19,7 +19,7 @@ receivers. Scanning and pairing each require a separate action.
 
 ## On-the-fly sensitivity (DPI 0)
 
-On Windows or macOS, select a supported mouse and open
+Select a supported mouse and open
 **Performance > On-the-fly Sensitivity**. Read controls for the current
 connection, enable the feature and choose a DPI step. Use the
 **DPI 0 · Live sensitivity** slider to adjust the current DPI without
@@ -28,7 +28,7 @@ creating an additional stored hardware stage.
 For wheel adjustment, open **Customize**, select a mouse button, choose
 **On-the-fly Sensitivity** from the action list and save the assignment.
 If the mouse has no verified button mapping, open **App Shortcuts** and
-assign an unused function key without modifiers (F13–F24 on Windows,
+assign an unused function key without modifiers (F13–F24 on Windows or Linux,
 F13–F20 on macOS). Keep UnSynapsed running and hold the assigned button
 or key while scrolling.
 
@@ -38,6 +38,15 @@ or key while scrolling.
   for this mouse’s wheel steps. Apps still scroll. Releasing the shortcut or
   changing devices ends the adjustment. If a receiver combines wheel inputs,
   use the live slider or supported DPI up/down controls instead.
+- **Linux** uses only the selected mouse’s vertical wheel. After saving the
+  shortcut, select **Allow wheel input from this mouse for this session**.
+  This requires an active, unlocked desktop with logind and
+  [read access to that mouse](guide.md#linux-device-permissions). On Wayland,
+  [check the selected input interface](guide.md#wayland-input-setup), then
+  approve the function key in the desktop portal or
+  [select a USB source](guide.md#wayland-shortcut-source). The wheel still
+  scrolls in apps. If the receiver combines wheel inputs, use the live
+  slider. Switching profiles or reconnecting requires fresh approval.
 - **macOS** requires approval for each shortcut in the current session.
   Select **Allow any mouse wheel for this shortcut in this session** only
   if you want any mouse’s wheel to adjust the selected mouse’s DPI while

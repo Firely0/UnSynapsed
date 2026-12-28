@@ -1,0 +1,8 @@
+{
+  "uuid": "focus@unsynapsed.remesis.github.io",
+  "name": "UnSynapsed Focus",
+  "description": "Share only the focused process ID, a focus counter and fullscreen state with UnSynapsed for linked games and shortcuts.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/remesis/UnSynapsed",
+  "version": 1
+}

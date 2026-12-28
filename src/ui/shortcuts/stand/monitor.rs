@@ -8,9 +8,10 @@ use crate::catalog::levels::{
 };
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+type Reading = (Instant, StandEvent, Option<Window>);
 pub(super) struct Watch {
     _stop: Sender<()>,
-    status: Receiver<Result<Option<(Instant, StandEvent)>, String>>,
+    status: Receiver<Result<Option<Reading>, String>>,
     pub error: Option<String>,
     pub ready: bool,
 }
@@ -40,7 +41,10 @@ impl Watch {
                             continue;
                         }
                         last = Some((now, action));
-                        if report.try_send(Ok(last)).is_ok() {
+                        // Capture the original window on the edge. A delayed
+                        // UI tick must never redirect input to a new app.
+                        let reading = (now, action, crate::foreground::target());
+                        if report.try_send(Ok(Some(reading))).is_ok() {
                             ctx.request_repaint()
                         }
                     }
@@ -58,7 +62,7 @@ impl Watch {
             error: handle.err().map(|e| e.to_string()),
         }
     }
-    pub fn read(&mut self, blocked: bool) -> Option<(Instant, StandEvent)> {
+    pub fn read(&mut self, blocked: bool) -> Option<Reading> {
         if self.error.is_some() {
             return None;
         }
@@ -66,10 +70,10 @@ impl Watch {
         loop {
             match self.status.try_recv() {
                 Ok(Ok(None)) => self.ready = true,
-                Ok(Ok(Some((time, e))))
+                Ok(Ok(Some((time, e, window))))
                     if !blocked && time.elapsed() <= Duration::from_millis(500) =>
                 {
-                    latest = Some((time, e))
+                    latest = Some((time, e, window))
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
@@ -181,23 +185,24 @@ fn stand_drops_blocked_stale_or_disconnected_events() {
         kind: Kind::Macro,
         action: Action::Pause,
     });
-    tx.send(Ok(Some((Instant::now(), StandEvent::Lift))))
+    tx.send(Ok(Some((Instant::now(), StandEvent::Lift, None))))
         .unwrap();
     state.discard_pending();
     assert!(state.queue.is_empty() && approval.upgrade().is_none());
     let w = state.watcher.as_mut().unwrap();
     assert!(w.ready && w.read(false).is_none());
-    tx.send(Ok(Some((Instant::now(), StandEvent::Lift))))
+    tx.send(Ok(Some((Instant::now(), StandEvent::Lift, None))))
         .unwrap();
     assert_eq!(w.read(true), None);
     let stale = Instant::now() - Duration::from_secs(1);
-    tx.send(Ok(Some((stale, StandEvent::Return)))).unwrap();
+    tx.send(Ok(Some((stale, StandEvent::Return, None))))
+        .unwrap();
     assert_eq!(w.read(false), None);
-    let last = (Instant::now(), StandEvent::Return);
-    tx.send(Ok(Some((last.0, StandEvent::Lift)))).unwrap();
-    tx.send(Ok(Some(last))).unwrap();
+    let last = (Instant::now(), StandEvent::Return, None);
+    tx.send(Ok(Some((last.0, StandEvent::Lift, None)))).unwrap();
+    tx.send(Ok(Some(last.clone()))).unwrap();
     assert_eq!(w.read(false), Some(last));
-    tx.send(Ok(Some((Instant::now(), StandEvent::Lift))))
+    tx.send(Ok(Some((Instant::now(), StandEvent::Lift, None))))
         .unwrap();
     drop(tx);
     assert_eq!(w.read(false), None);

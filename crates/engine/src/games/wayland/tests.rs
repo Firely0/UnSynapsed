@@ -4,9 +4,46 @@ use crate::{
     model::{Slot, WIRED},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
 };
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_input_refreshes_the_idle_socket_without_skipping_a_focus_event() -> Result<()> {
+    let mut demand = Demand::default();
+    let (input, mut peer) = UnixStream::pair()?;
+    let mut events = tokio::io::BufReader::new(input);
+    demand.request_input(Instant::now());
+    let req = &demand.requests;
+    timeout(INPUT_REFRESH, req.login.notified()).await?;
+    assert!(
+        !timeout(
+            INPUT_REFRESH,
+            Desktop::Hyprland.wait_for_focus(&mut events, REFRESH, None, &req.sample)
+        )
+        .await??
+    );
+    // Input polls keep the subscription alive without waking it each time.
+    demand.request_input(Instant::now());
+    let req = &demand.requests;
+    assert!(
+        timeout(Duration::from_millis(5), req.sample.notified())
+            .await
+            .is_err()
+    );
+
+    // An unlock and a buffered focus change both request a refresh. We
+    // still need to revoke the prior token before taking the next sample.
+    peer.write_all(b"activewindowv2>>1234\n").await?;
+    assert!(!events.fill_buf().await?.is_empty());
+    req.sample.notify_one();
+    assert!(
+        Desktop::Hyprland
+            .wait_for_focus(&mut events, REFRESH, None, &req.sample)
+            .await?
+    );
+    Ok(())
+}
 
 #[test]
 fn only_unambiguous_session_sockets_are_candidates() {
@@ -153,11 +190,12 @@ async fn simulate(desktop: Desktop) -> Result<()> {
         events,
         command,
     };
-    let mut updates = endpoint.watch(Wake::default()).unwrap();
-    let mut focus = Focus {
-        updates: Some(updates.clone()),
-        ..Default::default()
-    };
+    let mut focus = Focus::default();
+    focus.demand.lock().unwrap().last = Some(Instant::now());
+    let mut updates = Backend::Socket(endpoint)
+        .watch(focus.demand.clone())
+        .unwrap();
+    focus.updates = Some(updates.clone());
     let links = Games::from([
         (
             "game".into(),
@@ -190,19 +228,23 @@ async fn simulate(desktop: Desktop) -> Result<()> {
             events.write_all(&event).await?;
         }
         reply(desktop, command_listener.accept().await?.0, active).await?;
-        updates.changed().await?;
+        updates
+            .wait_for(|s| s.at.is_some() && s.window.program.is_some() == active)
+            .await?;
+        let window = focus.sample(false, None);
         assert_eq!(
-            updates.borrow().1,
+            window.as_ref().unwrap().program.as_deref().cloned(),
             active.then(|| std::env::current_exe().unwrap())
         );
+        assert!(window.as_ref().unwrap().id.is_none());
         assert_eq!(
-            focus.active(&Wake::default(), &links, &[]),
+            effective(&links, &[], window.as_ref()).0,
             if active { vec!["game"] } else { vec![] }
         );
     }
     drop(events);
     assert!(updates.changed().await.is_err());
-    assert!(focus.active(&Wake::default(), &links, &[]).is_empty());
+    assert!(focus.sample(false, None).is_none());
     Ok(())
 }
 
@@ -233,7 +275,7 @@ async fn malformed_missing_and_ambiguous_focus_never_match() -> Result<()> {
         let (client, mut server) = UnixStream::pair()?;
         server.write_all(&bytes).await?;
         server.shutdown().await?;
-        assert!(desktop.focused_pid(client).await.ok().flatten().is_none());
+        assert!(desktop.focused(client, false).await.ok().and_then(|a|a.0).is_none());
     }
     assert!(process(0, 0).is_none());
     assert!(process(-1, 0).is_none());
@@ -270,34 +312,81 @@ fn focus_switches_only_linked_outputs_and_preserves_running_rules() {
             },
         ),
     ]);
-    let (tx, rx) = watch::channel((Instant::now(), None));
-    let mut focus = Focus {
-        updates: Some(rx),
-        ..Default::default()
-    };
-    let wake = Wake::default();
     let running = ["music".to_owned(), "game.exe".into()];
     for (path, expected) in [
         ("/games/game.exe", vec!["music", "game.exe"]),
         ("/games/other.exe", vec!["music", "other.exe"]),
         ("/unrelated/game.exe", vec!["music"]),
     ] {
-        tx.send_replace((Instant::now(), Some(path.into())));
-        assert_eq!(focus.active(&wake, &games, &running), expected);
+        let mut window = Window {
+            program: Some(Arc::new(path.into())),
+            ..Default::default()
+        };
+        let (active, input) = effective(&games, &running, Some(&window));
+        assert_eq!(active, expected);
+        assert!(input.is_none());
+        window.id = Some(7);
+        assert_eq!(
+            effective(&games, &running, Some(&window)).1.is_some(),
+            path == "/games/game.exe"
+        );
     }
-    tx.send_replace((
-        Instant::now() - Duration::from_secs(10),
-        Some("/games/game.exe".into()),
-    ));
-    assert_eq!(focus.active(&wake, &games, &running), ["music"]);
-    tx.send_replace((Instant::now(), Some("/games/game.exe".into())));
-    drop(tx);
-    assert_eq!(focus.active(&wake, &games, &running), ["music"]);
-    assert!(focus.updates.is_none());
+    assert_eq!(effective(&games, &running, None).0, ["music"]);
     games.get_mut("game.exe").unwrap().removed = true;
     games.remove("other.exe");
-    let (tx, rx) = watch::channel((Instant::now(), Some("/games/game.exe".into())));
+    let w = Window {
+        program: Some(Arc::new("/games/game.exe".into())),
+        ..Default::default()
+    };
+    assert_eq!(effective(&games, &running, Some(&w)).0, ["music"]);
+}
+
+#[test]
+fn stale_disconnected_or_unconfirmed_windows_never_grant_input() {
+    let mut focus = Focus::default();
+    let (tx, rx) = watch::channel(Sample::default());
     focus.updates = Some(rx);
-    assert_eq!(focus.active(&wake, &games, &running), ["music"]);
-    assert!(tx.is_closed());
+    let mark = |elapsed| {
+        tx.send_replace(Sample {
+            at: Some(Instant::now() - elapsed),
+            view: None,
+            pointer: None,
+            window: Window {
+                id: Some(5),
+                program: Some(Arc::new("/games/test".into())),
+                fullscreen: Some(true),
+            },
+        })
+    };
+    mark(Duration::ZERO);
+    assert_eq!(focus.sample(false, None).unwrap().id, None);
+    assert_eq!(focus.sample(true, None).unwrap().id, Some(5));
+    mark(Duration::from_millis(650));
+    let w = focus.sample(true, None).unwrap();
+    assert!(w.id.is_none());
+    assert_eq!(w.fullscreen, Some(true));
+    mark(Duration::from_secs(10));
+    assert!(focus.sample(true, None).is_none());
+    mark(Duration::ZERO);
+    drop(tx);
+    assert!(focus.sample(true, None).is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn window_identity_and_real_fullscreen_are_independent() -> Result<()> {
+    for (desktop,bytes,id,full) in [
+        (Desktop::Sway,frame(4,br#"{"type":"workspace","focused":false,"fullscreen_mode":1,"nodes":[{"type":"con","id":6,"pid":42,"focused":true,"visible":true,"fullscreen_mode":0}]}"#),Some(6),Some(false)),
+        (Desktop::Sway, frame(4,br#"{"type":"con","focused":false,"fullscreen_mode":1,"nodes":[{"focused":true,"visible":true,"id":1,"pid":42,"fullscreen_mode":0}]}"#),Some(1),Some(true)),
+        (Desktop::Sway, frame(4,br#"{"focused":true,"visible":true,"pid":42,"fullscreen_mode":0}"#),None,Some(false)),
+        (Desktop::Hyprland, br#"{"mapped":true,"hidden":false,"pid":42,"address":"0x43","fullscreen":1,"fullscreenClient":2}"#.to_vec(),Some(67),Some(false)),
+        (Desktop::Hyprland, br#"{"mapped":true,"hidden":false,"pid":42,"address":"0x43","fullscreen":2,"fullscreenClient":0}"#.to_vec(),Some(67),Some(true)),
+        (Desktop::Hyprland, br#"{"mapped":true,"hidden":false,"pid":42,"address":"0x0000","fullscreen":true}"#.to_vec(),None,Some(true)),
+        (Desktop::Niri, b"{\"Ok\":{\"FocusedWindow\":{\"is_focused\":true,\"pid\":42,\"id\":3}}}\n".to_vec(),Some(3),None),
+    ] {
+        let (client, mut server) = UnixStream::pair()?;
+        server.write_all(&bytes).await?;
+        server.shutdown().await?;
+        assert_eq!(desktop.focused(client, false).await?.0,Some(View {pid:42,id,fullscreen:full}));
+    }
+    Ok(())
 }

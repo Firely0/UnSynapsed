@@ -6,13 +6,17 @@ use super::{
     sensors::Reader,
     *,
 };
-use crate::catalog::{Control, Session, Value};
+use crate::catalog::{Control, Session, Value, units::Unit};
 use std::time::{Duration, Instant};
 
+pub enum Policy {
+    Follow(Plan),
+    HyperBoost { blade: Unit, pad: Unit },
+}
 pub struct Request {
     pub pid: u16,
     pub profile: String,
-    pub plan: Option<(Plan, Setting)>,
+    pub plan: Option<(Policy, Setting)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -22,6 +26,7 @@ pub struct Status {
     pub temps: Temperatures,
     pub readings: Option<[u16; 4]>,
     pub curve: bool,
+    pub pad_rpm: Option<u16>,
 }
 pub type Active = BTreeMap<u16, Status>;
 pub struct Rule {
@@ -31,24 +36,34 @@ pub struct Rule {
     status: Status,
     last: Instant,
     monitor: bool,
+    boost: Option<Box<hyperboost::Boost>>,
 }
 
 impl Rule {
     pub fn status(&self) -> Status {
         self.status.clone()
     }
+    pub fn hyperboost(&self) -> bool {
+        self.boost.is_some()
+    }
     pub fn start(
         s: &mut Session,
         pid: u16,
         profile: String,
-        plan: Plan,
+        policy: Policy,
         prev: Setting,
     ) -> Result<Self> {
         ensure!(
             pid == prev.pid && !profile.trim().is_empty(),
             "Select a system profile"
         );
-        plan.validate(pid)?;
+        let plan = match &policy {
+            Policy::Follow(plan) => {
+                plan.validate(pid)?;
+                plan.clone()
+            }
+            Policy::HyperBoost { .. } => Plan::new(pid, Some(prev)),
+        };
         let (link, allowed) = s.0.as_ref().context("Read performance controls first")?;
         ensure!(
             link.pid == pid
@@ -61,7 +76,24 @@ impl Rule {
         );
         let (link, _) = s.0.take().unwrap();
         let mut rule = Self::new(link, source, plan, profile, prev);
-        if let Err(err) = rule.select() {
+        let startup = match policy {
+            Policy::Follow(_) => rule.select(),
+            Policy::HyperBoost { blade, pad } => {
+                let mut boost = hyperboost::Boost::open(&mut rule.link, prev, blade, pad)?;
+                let result = boost.begin(&mut rule.link, source).map(|setting| {
+                    rule.status.setting = setting;
+                    rule.status.pad_rpm = Some(boost.target());
+                    // Discovery and sensor startup precede the verified
+                    // session. Time the first monitoring interval from here.
+                    rule.last = Instant::now();
+                });
+                // Keep the link for rollback even on partial activation.
+                rule.boost = Some(Box::new(boost));
+                rule.monitor = true;
+                result
+            }
+        };
+        if let Err(err) = startup {
             if let Err(restore) = rule.release() {
                 bail!("{err:#}. {restore:#}")
             }
@@ -87,9 +119,11 @@ impl Rule {
                 temps: Temperatures::default(),
                 readings: None,
                 curve: false,
+                pad_rpm: None,
             },
             last: Instant::now(),
             monitor: false,
+            boost: None,
         }
     }
     fn read(&mut self) -> Result<Setting> {
@@ -221,6 +255,10 @@ impl Rule {
         Ok(())
     }
     fn release(&mut self) -> Result<()> {
+        if let Some(boost) = self.boost.take() {
+            self.monitor = false;
+            return boost.release(&mut self.link, self.power);
+        }
         self.release_owned(self.status.setting, [false; 4])
     }
     fn release_owned(&mut self, requested: Setting, touched: [bool; 4]) -> Result<()> {
@@ -272,6 +310,15 @@ impl Rule {
     }
     pub fn tick(&mut self) -> Result<()> {
         if self.last.elapsed() < Duration::from_secs(1) {
+            return Ok(());
+        }
+        if let Some(boost) = &mut self.boost {
+            ensure!(
+                self.last.elapsed() < Duration::from_secs(5),
+                "Temperature sampling was interrupted"
+            );
+            boost.step(&mut self.link, self.power, &mut self.status)?;
+            self.last = Instant::now();
             return Ok(());
         }
         let battery = (self.power)()?;
@@ -337,8 +384,10 @@ impl Rule {
 
 impl Request {
     pub fn confirmation(&self) -> String {
-        let Some((plan, _)) = &self.plan else {
-            return "Stop following power changes?".to_owned();
+        let plan = match &self.plan {
+            None => return "Stop following power changes?".to_owned(),
+            Some((Policy::Follow(plan), _)) => plan,
+            Some((Policy::HyperBoost { .. }, _)) => return "Start HyperBoost on this Blade and the connected cooling pad? Keep the vents clear. The pad runs at 2400 RPM when either temperature is unavailable. Stopping restores the previous automatic mode if power permits. After an unexpected exit, check the laptop and pad settings.".into(),
         };
         let summary = |battery| {
             let bank = plan.bank(battery);

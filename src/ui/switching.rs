@@ -234,21 +234,40 @@ impl App {
         if !self.online || profile.target != Target::Mouse {
             return None;
         }
+        let matches = |id: u8| self.library.onboard.get(&id) == Some(&profile.name);
         let id = self
-            .library
-            .onboard
-            .iter()
-            .find_map(|(id, n)| (n == &profile.name).then_some(*id))?;
+            .current_mouse_slot()
+            .filter(|s| {
+                matches(s.id)
+                    && self
+                        .library
+                        .mouse_slot(s.id)
+                        .is_some_and(|saved| saved.matches(s))
+            })
+            .map(|s| s.id)
+            .or_else(|| self.library.onboard.keys().copied().find(|&id| matches(id)))?;
+        self.mouse_slot_selection(id)
+    }
+    pub(super) fn mouse_slot_selection(&self, id: u8) -> Option<Selection> {
+        let name = self.library.onboard.get(&id)?;
+        if !self.online
+            || !self
+                .library
+                .profiles
+                .iter()
+                .any(|p| p.target == Target::Mouse && &p.name == name)
+        {
+            return None;
+        }
         Some(Selection {
             model: WIRED,
             pid: self.pid,
-            name: profile.name.clone(),
+            name: name.clone(),
             slot: self.library.mouse_slot(id)?,
             from: self.current_mouse_slot(),
             origin: Origin::Manual,
         })
     }
-
     pub(super) fn current_mouse_slot(&self) -> Option<Slot> {
         if !self.online {
             return None;
@@ -257,7 +276,7 @@ impl App {
     }
 
     // A local profile can have copies in several slots. Keep the verified
-    // active copy when selecting its name in the menu or a linked game.
+    // active copy when selecting its name. Linked games target a specific slot.
     pub(super) fn catalog_profile_slot(&self, p: &Product, name: &str) -> Option<u8> {
         let links = &self.library.products.get(&p.model)?.onboard;
         self.linked_catalog_slot(p.pid)
@@ -266,13 +285,16 @@ impl App {
     }
 
     pub(super) fn catalog_selection(&self, p: &Product, name: &str) -> Option<Selection> {
+        self.catalog_slot_selection(p, self.catalog_profile_slot(p, name)?)
+    }
+    pub(super) fn catalog_slot_selection(&self, p: &Product, id: u8) -> Option<Selection> {
         if !self.hardware.connected.contains(&p.pid)
             || !(onboard::spec(p.pid).is_some_and(|s| s.slots > 1) || onboard::bluetooth(p.pid))
         {
             return None;
         }
         let set = self.library.products.get(&p.model)?;
-        let id = self.catalog_profile_slot(p, name)?;
+        let name = set.onboard.get(&id)?;
         let slot = if onboard::bluetooth(p.pid) {
             Slot::named(id, &format!("Profile {id}"))
         } else {
@@ -679,7 +701,7 @@ impl App {
         // A restore may target a slot with no saved copy. The worker
         // checks the previous selection and live inventory first.
         let previous_slot = restoring && (s.name.is_empty() || (bluetooth && s.slot == target));
-        let rule = if saved_bluetooth || previous_slot {
+        let rule = if saved_bluetooth || previous_slot || self.direct_game_slot(s) {
             None
         } else if mouse {
             if !self.online
@@ -696,8 +718,9 @@ impl App {
                 .find(|p| p.target == Target::Mouse && p.name == s.name)?;
             Some(Box::new(saved.clone()))
         } else {
-            let current = self.catalog_selection(PRODUCTS.get(&s.pid)?, &s.name)?;
-            if current.model != s.model || !current.slot.matches(&s.slot) {
+            let current = self.catalog_slot_selection(PRODUCTS.get(&s.pid)?, s.slot.id)?;
+            if current.model != s.model || current.name != s.name || !current.slot.matches(&s.slot)
+            {
                 return None;
             }
             None
@@ -814,7 +837,14 @@ impl App {
         };
         self.send(Job::Switch(ticket));
         if self.pending.is_some() {
-            self.msg = format!("Switching to “{}”…", s.name);
+            self.msg = format!(
+                "Switching to “{}”…",
+                if s.name.is_empty() {
+                    &s.slot.label
+                } else {
+                    &s.name
+                }
+            );
             self.switching.active = Some(s);
         }
     }
@@ -1049,6 +1079,42 @@ mod tests {
         assert!(app.ticket(&choice).is_none());
     }
 
+    #[test]
+    fn explicit_mouse_slot_beats_a_shared_name_and_stale_owners_never_queue_a_switch() {
+        let mut app = App::workspace(&Context::default());
+        app.online = true;
+        app.pid = DOCK;
+        app.hardware.connected.push(DOCK);
+        let name = String::from("Game");
+        let entry = app.library.profiles.len();
+        app.library.profiles.push(Profile {
+            name: name.clone(),
+            ..Default::default()
+        });
+        for id in [2, 3] {
+            app.library.onboard.insert(id, name.clone());
+            app.library.stored_slots.insert(
+                id,
+                Slot {
+                    id,
+                    label: name.clone(),
+                    identity: Some([id; 16]),
+                },
+            );
+        }
+        app.snap.slot = 3;
+        app.snap.named_slot = app.library.mouse_slot(3);
+        assert_eq!(app.mouse_selection(entry).unwrap().slot.id, 3);
+        let second = app.mouse_slot_selection(2).unwrap();
+        let third = app.mouse_slot_selection(3).unwrap();
+        assert_eq!(app.ticket(&second).unwrap().target.id, 2);
+        assert_eq!(app.ticket(&third).unwrap().target.id, 3);
+        app.library.stored_slots.get_mut(&3).unwrap().identity = Some([42; 16]);
+        assert!(app.ticket(&third).is_none());
+        assert_eq!(app.mouse_selection(entry).unwrap().slot.id, 2);
+        app.library.profiles.remove(entry);
+        assert!(app.mouse_slot_selection(3).is_none());
+    }
     #[test]
     fn selecting_a_profile_with_two_copies_preserves_the_verified_active_slot() {
         let mut app = App::workspace(&Context::default());

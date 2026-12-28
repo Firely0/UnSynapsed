@@ -15,6 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod assignments;
 pub mod blocking;
 mod claims;
+#[cfg(any(windows, target_os = "linux"))]
+mod mask;
+#[cfg(any(windows, target_os = "linux"))]
+use mask::Block;
 pub mod hybrid;
 mod pointer;
 pub mod quick;
@@ -36,6 +40,19 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+/// Wayland routes only the reviewed physical inputs. Keep descriptions
+/// and approval boundaries distinct from the seat-wide desktop backends.
+pub fn device_scoped() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::foreground::LINUX_SESSION.wayland
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub live_dpi: Option<(u16, [u16; 2])>,
@@ -51,8 +68,12 @@ pub struct Config {
     fullscreen_shortcuts: bool,
     pub travel: Option<stream::Plan>,
     assignments: assignments::Table,
-    #[cfg(windows)]
-    block: windows::Block,
+    #[cfg(any(windows, target_os = "linux"))]
+    block: Block,
+    #[cfg(target_os = "linux")]
+    keyboard: Option<u16>,
+    #[cfg(target_os = "linux")]
+    owners: BTreeMap<u8, u16>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Activation {
@@ -103,6 +124,20 @@ impl Config {
         } else {
             bytes
         };
+        // An X11 passive grab is not permission to take a physical node.
+        // Bind a Wayland review to the exact source ownership as well.
+        #[cfg(target_os = "linux")]
+        let bytes = if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
+            serde_json::to_vec(&(
+                "wayland-input-v1",
+                self.block,
+                self.keyboard,
+                &self.owners,
+                bytes,
+            ))?
+        } else {
+            bytes
+        };
         Ok(digest(&SHA256, &bytes).as_ref().try_into()?)
     }
     pub fn saved(p: &Product, store: Option<&Profiles>) -> Result<Self> {
@@ -123,8 +158,9 @@ impl Config {
                 }
             }
         }
-        #[cfg(windows)]
-        if !crate::catalog::onboard::actuation::gaming::available(p.pid)
+        #[cfg(any(windows, target_os = "linux"))]
+        if platform::profile_shortcuts()
+            && !crate::catalog::onboard::actuation::gaming::available(p.pid)
             && matches!(p.family, "Keyboard" | "Laptop" | "Keypad")
         {
             let enabled = set
@@ -140,8 +176,8 @@ impl Config {
             // block an older shortcut disabled in the linked profile.
             // Preserve the reviewed foreground policy even on a keyboard
             // that offers an optional, separate desktop-wide session.
-            result.block = windows::Block::saved(prefs, enabled);
-            result.fullscreen_shortcuts = result.block != windows::Block::default()
+            result.block = Block::saved(prefs, enabled);
+            result.fullscreen_shortcuts = result.block != Block::default()
                 && enabled
                     .copied()
                     .or_else(|| crate::catalog::gaming::local(prefs))
@@ -152,6 +188,10 @@ impl Config {
             plan.keyboard(p, set, &result.pairs);
         }
         result.travel = travel;
+        #[cfg(target_os = "linux")]
+        if !result.empty() {
+            result.keyboard = Some(p.pid);
+        }
         Ok(result)
     }
     fn activation(&self, gaming: bool, fullscreen: bool) -> Activation {
@@ -168,9 +208,9 @@ impl Config {
         if !active.pairs {
             config.pairs.clear();
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if !active.shortcuts {
-            config.block = windows::Block::default();
+            config.block = Block::default();
         }
         std::borrow::Cow::Owned(config)
     }
@@ -187,15 +227,15 @@ impl Config {
             .chain(self.assignments.sources())
     }
     pub fn needs_filter(&self) -> bool {
-        #[cfg(windows)]
-        if self.block != windows::Block::default() {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.block != Block::default() {
             return true;
         }
         self.sources().next().is_some()
     }
     pub fn empty(&self) -> bool {
-        #[cfg(windows)]
-        if self.block != windows::Block::default() {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.block != Block::default() {
             return false;
         }
         self.live_dpi.is_none()
@@ -219,7 +259,6 @@ struct State {
     inherited: BTreeSet<u8>,
     suppressed: BTreeSet<u8>,
     routing: assignments::Routing,
-    #[cfg(any(windows, target_os = "macos", test))]
     residual: [i32; 2],
 }
 #[derive(Debug, Default)]
@@ -233,7 +272,6 @@ impl State {
         Self {
             routing: Default::default(),
             inherited: BTreeSet::new(),
-            #[cfg(any(windows, target_os = "macos", test))]
             residual: [0; 2],
             suppressed: config
                 .travel
@@ -374,7 +412,9 @@ impl Session {
         // A software pair requires foreground identity. Check eligibility
         // before arming the link or entering a switch travel test.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if !unsynapsed_engine::TEST_SUPPORT && !config.pairs.is_empty() {
+        if !unsynapsed_engine::TEST_SUPPORT
+            && (!config.pairs.is_empty() || device_scoped() && config.needs_filter())
+        {
             platform::preflight_pairs()?;
         }
         let stream = config
@@ -647,8 +687,10 @@ impl Session {
         let effective = self.config.effective(active);
         // Typing Mode retains the effective Gaming Mode OS shortcut mask.
         let plain = Config {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             block: effective.block,
+            #[cfg(target_os = "linux")]
+            keyboard: effective.keyboard,
             ..Config::default()
         };
         let keys = if self.typing {
@@ -676,6 +718,10 @@ impl Session {
         let native = false;
         let legacy = keys.legacy_macros().filter(|_| !native).map(|(pid, _)| pid);
         // A failing listener or legacy-mode start also needs a checked release.
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &self.stream {
+            stream.bind(guard.as_ref());
+        }
         self.active = Some((target.clone(), guard));
         self.filter_claim = claim;
         if let Some(s) = &mut self.stream {

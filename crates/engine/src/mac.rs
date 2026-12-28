@@ -15,7 +15,7 @@ pub use virtual_pad::VirtualPad;
 use crate::{
     catalog::kraken::mailbox::{Framing, Inbox},
     link::{
-        Transport,
+        Transport, collections,
         macos::{self, Operation},
     },
 };
@@ -270,7 +270,7 @@ fn standard_feature(device: &Owned, usage: Option<(u16, u16)>) -> bool {
     let Ok(key) = cf_string(c"ReportDescriptor") else {
         return false;
     };
-    matches!(local::descriptor(device, &key), Ok(Some(desc)) if macos::feature(&desc, usage))
+    matches!(local::descriptor(device, &key), Ok(Some(desc)) if collections::feature_bytes(&desc, usage) == Some(90))
 }
 
 fn open_device(pid: u16, interface: i32, fallback: Option<(u16, u16)>) -> Result<Device> {
@@ -328,7 +328,7 @@ fn open_matching(
         && choices.len() > 1
         && interface >= 0
         && choices.iter().all(|d| usb_interface(d) == interface)
-        && let Some(index) = macos::unique_feature(
+        && let Some(index) = collections::unique_feature(
             pid,
             choices
                 .iter()

@@ -138,6 +138,10 @@ impl Switch {
     }
 }
 
+const MOUSE_DRIVER: &str = "The mouse is in driver mode. Close Synapse, reconnect the mouse and refresh before switching profiles.";
+const DEVICE_DRIVER: &str =
+    "Open Onboard profiles and choose Activate standalone before switching.";
+
 fn select_existing(
     link: &mut Link,
     ticket: &Switch,
@@ -149,10 +153,7 @@ fn select_existing(
         "Mouse connection changed"
     );
     link.verify()?;
-    ensure!(
-        link.onboard_mode()? == 0,
-        "The mouse is in driver mode. Activate standalone operation in Onboard profiles first."
-    );
+    ensure!(link.onboard_mode()? == 0, MOUSE_DRIVER);
     let old = link.slot()?;
     let id = ticket.target.id;
     let slots = link.onboard_ids()?;
@@ -200,6 +201,42 @@ fn supported_rule(p: &Profile, route: Route, limit: u16) -> bool {
 }
 
 impl Session {
+    // A directory read must not open an editor, release a local profile,
+    // toggle driver mode, or read/upload the contents of any macro.
+    pub(super) fn read_slots(&mut self, pid: u16) -> Result<Vec<Slot>> {
+        if matches!(pid, WIRED | DONGLE | DOCK) {
+            let l = self.link.as_mut().context("Connect the mouse first")?;
+            ensure!(l.pid == pid, "Mouse connection changed");
+            l.verify()?;
+            ensure!(l.onboard_mode()? == 0, MOUSE_DRIVER);
+            let active = l.slot()?;
+            let ids = l.onboard_ids()?;
+            ensure!(
+                ids.contains(&active),
+                "Profile or mode changed during selection"
+            );
+            let slots = ids
+                .iter()
+                .map(|&id| l.mouse_key(id))
+                .collect::<Result<Vec<_>>>()?;
+            l.verify()?;
+            ensure!(
+                l.slot()? == active && l.onboard_mode()? == 0 && l.onboard_ids()? == ids,
+                "Profile or mode changed during selection"
+            );
+            return Ok(slots);
+        }
+        ensure!(
+            crate::catalog::onboard::spec(pid).is_some_and(|s| s.slots > 1)
+                && !crate::catalog::onboard::bluetooth(pid),
+            "Unsupported profile route"
+        );
+        let mut link = crate::pairing::radio::controls(pid, &self.radios)?;
+        let inv = crate::catalog::onboard::inspect(&mut link)?;
+        ensure!(!inv.driver, DEVICE_DRIVER);
+        inv.slots.keys().map(|&id| inv.key(id)).collect()
+    }
+
     pub(super) fn switch_profile(&mut self, mut ticket: Switch) -> Result<Switched> {
         if !ticket.mouse {
             let pid = ticket.pid;
@@ -213,10 +250,7 @@ impl Session {
             else {
                 bail!("No profile inventory")
             };
-            ensure!(
-                !inv.driver,
-                "Open Onboard profiles and choose Activate standalone before switching."
-            );
+            ensure!(!inv.driver, DEVICE_DRIVER);
             let previous = inv.key(inv.active)?;
             let selected = inv.key(ticket.target.id)?;
             ticket.check(&previous, &selected)?;

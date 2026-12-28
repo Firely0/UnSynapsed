@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 
+pub mod hyperboost;
 pub mod profile;
 pub use sensors::TemperatureHistory;
 pub(in crate::catalog) mod sensors;
@@ -277,7 +278,7 @@ impl Setting {
         }
         let m = mode(self.pid, next.code, self.battery)?;
         ensure!(
-            !m.pad && self.code != 7,
+            !m.pad && (self.code != hyperboost::MODE || (m.code == 0 && !next.fixed())),
             "HyperBoost requires a compatible cooling pad and its active power policy."
         );
         ensure!(
@@ -622,6 +623,17 @@ fn apply_modes(
     to: Setting,
     touched: &mut [bool; 4],
 ) -> Result<()> {
+    apply_modes_checked(link, power, from, to, touched, |_| Ok(()))
+}
+
+fn apply_modes_checked(
+    link: &mut Link,
+    power: Power,
+    from: Setting,
+    to: Setting,
+    touched: &mut [bool; 4],
+    mut check_accessory: impl FnMut(&mut Link) -> Result<()>,
+) -> Result<()> {
     let before = (from.code, from.fixed());
     let after = (to.code, to.fixed());
     if before == after {
@@ -640,6 +652,7 @@ fn apply_modes(
                     "Fan speed changed externally"
                 );
             }
+            check_accessory(link)?;
             ensure_power(link, power, to)?;
             touched[i] = true;
             send_mode(link, fan.id, after.0, after.1)?;
@@ -920,6 +933,11 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
     }
     let mut touched = [false; 4];
     if let Err(e) = apply_fans(link, power, old, new, &mut touched) {
+        // The dedicated policy is the only owner allowed to enter
+        // HyperBoost. Recovery from an interrupted session is one-way.
+        if old.code == hyperboost::MODE {
+            return Err(e.context("Check the fan settings and refresh the controller"));
+        }
         let failures = restore(link, power, old, new, touched);
         if failures > 0 {
             bail!(

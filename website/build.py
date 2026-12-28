@@ -86,12 +86,27 @@ def snap_tap(names, access, backend=UNREPORTED):
     if backend == "firmware":
         names.append("Snap Tap (on device)")
     elif backend == "software":
-        names.append("Snap Tap (linked game, Linux requires X11)")
+        names.append("Snap Tap (linked game)")
         if access == "id":
             access = "local"
     else:
         raise ValueError(f"Unknown Snap Tap backend: {backend}")
     return names, access
+
+
+def game_input(path, platform, record, software_pair):
+    # Keep the name common to all platforms. The Linux release inventory
+    # (including older X11-only releases) determines the extra setup note.
+    if platform != "linux":
+        return
+    # Modern profiles can link assignments on devices that have their own
+    # onboard editor. They need neither a desktop-only layout nor Snap Tap.
+    if record and record.get("wayland_usb_game_input") is True:
+        if record["connection"] != "USB 1532:" + path["pid"] or record["transport"] == "Shared":
+            raise ValueError(f"Invalid Wayland input connection for {path['pid']}")
+        path["gameInput"] = "usb-or-x11"
+    elif software_pair or path.get("desktop"):
+        path["gameInput"] = "x11"
 
 
 def dimming_label(connection):
@@ -237,7 +252,11 @@ def load(source, platform, records, art, notes):
     models = []
     for item in doc["models"]:
         key, memory = item["model"], item["onboard"]
-        paths = [route(c, item, notes) for c in item["connections"]]
+        paths = []
+        for c in item["connections"]:
+            path = route(c, item, notes)
+            game_input(path, platform, c, c.get("snap_tap") == "software")
+            paths.append(path)
         model = dict(id=key, name=" ".join(item["name"].strip("| ").split()), family=item["family"],
                      art=key in art, paths=sorted(paths, key=lambda p: p["pid"] != key))
         if memory["slots"]:
@@ -278,6 +297,7 @@ def load(source, platform, records, art, notes):
         path = extra_route(pid, shared, desc, record)
         if pid in legacy_pairs:
             path["features"], path["access"] = snap_tap(path["features"], path["access"], "software")
+        game_input(path, platform, record, pid in legacy_pairs)
         models.append(dict(id=pid, name=name, family=family, art=pid in art,
                            extra="Shared ID" if shared else "Legacy", paths=[path]))
     pids = [p["pid"] for m in models for p in m["paths"]]

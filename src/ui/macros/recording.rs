@@ -154,17 +154,51 @@ impl App {
         )?;
         take.program = self.game_links()[name].program.clone();
         take.record_wheel = self.editor.game_scroll;
+        #[cfg(target_os = "linux")]
+        if crate::foreground::LINUX_SESSION.wayland {
+            ensure!(
+                crate::games::wayland::available(),
+                "Wayland needs a compatible focus provider. On GNOME or KDE, enable UnSynapsed Focus."
+            );
+            take.select_sources(self.editor.game_sources)?;
+            ensure!(
+                self.record_inputs_ready(&take),
+                "USB device disconnected. Refresh the device list."
+            );
+        }
         Ok(take)
+    }
+    #[cfg(target_os = "linux")]
+    fn record_inputs_ready(&self, take: &crate::recorder::game::Take) -> bool {
+        take.sources_ready(|u| {
+            self.hardware.inventory_current
+                && (self.hardware.arrivals.get(&u.pid) == Some(&u)
+                    || self.hardware.units.contains(&u))
+        })
     }
     pub(in crate::ui) fn game_recording(&mut self, root: &mut Ui) {
         let Some(mut take) = self.editor.game_take.take() else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        let available = self.record_inputs_ready(&take);
+        #[cfg(not(target_os = "linux"))]
+        let available = true;
         let Some(r) = self.recorder.as_mut() else {
             return;
         };
         let ctx = root.ctx().clone();
-        let status = take.status();
+        let error = self.shortcuts.registry.errors.get(&take.key);
+        #[cfg(target_os = "linux")]
+        let pending =
+            !take.active() && error.is_some_and(|e| e == crate::hotkeys::wayland::PENDING);
+        #[cfg(not(target_os = "linux"))]
+        let pending = false;
+        let status = if pending {
+            tr("Waiting for Wayland shortcut approval.").to_owned()
+        } else {
+            take.status()
+        };
         let mut end = root.input(|i| {
             i.viewport().close_requested()
                 || i.viewport().minimized == Some(true)
@@ -206,7 +240,7 @@ impl App {
         } else {
             ctx.show_viewport_immediate(
                 ViewportId::from_hash_of("game-take"),
-                ViewportBuilder::default()
+                crate::native_viewport()
                     .with_title(tr("UnSynapsed · Recording"))
                     .with_inner_size([318., 64.])
                     .with_position([16., 16.])
@@ -246,10 +280,14 @@ impl App {
                 },
             );
         }
-        let result = if let Some(error) = self.shortcuts.registry.errors.get(&take.key) {
-            Err(anyhow::anyhow!("{error}"))
-        } else if end {
+        let result = if end {
             Ok(false)
+        } else if !available {
+            Err(anyhow::anyhow!(
+                "USB device disconnected. Refresh the device list."
+            ))
+        } else if let Some(error) = error.filter(|_| !pending) {
+            Err(anyhow::anyhow!("{error}"))
         } else {
             take.poll(r, &mut self.seq.steps, self.editor.take_movement)
         };

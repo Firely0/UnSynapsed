@@ -298,7 +298,7 @@ pub(in crate::catalog) fn pwm(l: &mut Link, port: u8, list: &[u8]) -> Result<Rea
         duty: level[2],
     })
 }
-fn pad_power(l: &mut Link, bound: Option<u8>) -> Result<u8> {
+pub(in crate::catalog) fn pad_power(l: &mut Link, bound: Option<u8>) -> Result<u8> {
     let mut tx = bound.unwrap_or(PAD_TX);
     for (op, message) in [
         (

@@ -9,7 +9,7 @@ use crate::{
 impl Session {
     pub fn button_layer_diagnostic(self) -> Option<String> {
         let (mut link, _) = self.0?;
-        if link.io.paired_receiver().is_some() && !super::naga::v2(&link) {
+        if link.io.paired_receiver().is_some() && !super::selectors::v2(&link) {
             return None;
         }
         let (tx, buttons): (u8, &[u8]) = match link.pid {
@@ -88,9 +88,9 @@ impl Session {
                 });
                 let status = match result.as_deref() {
                     Ok([a, b])
-                        if super::naga::bank_proof(&link, slot)
+                        if super::selectors::bank_proof(&link, slot)
                             && a.reported == b.reported
-                            && !super::naga::different(a.action, b.action) =>
+                            && !super::selectors::different(a.action, b.action) =>
                     {
                         "fixed mode, no independent difference"
                     }

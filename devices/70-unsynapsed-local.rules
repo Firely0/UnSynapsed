@@ -1,5 +1,5 @@
 # Optional examples for a logged-in desktop user. Some interfaces also carry
-# input. For a single USB ID use Settings > General > Linux device permissions.
+# input. For a single USB ID use Settings > Devices > Linux device permissions.
 ACTION!="add|change", GOTO="unsynapsed_local_end"
 SUBSYSTEM!="hidraw", GOTO="unsynapsed_local_end"
 # The USB interface and the vendor/product IDs belong to different parents.

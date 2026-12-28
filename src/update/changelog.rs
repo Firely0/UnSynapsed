@@ -8,8 +8,8 @@ use serde::{
 };
 use std::{collections::HashSet, sync::LazyLock};
 
-pub const TAG: &str = "v0.5.0";
-const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/v0.5.0.json");
+pub const TAG: &str = "v0.6.0";
+const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/v0.6.0.json");
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_PREVIEW: usize = 32 * 1024;
 
@@ -242,6 +242,9 @@ pub enum Capability {
     OnTheFlySensitivity,
     SensitivityClutch,
     ButtonMapping,
+    LinkedOnboardSlots,
+    WaylandGameInput,
+    MultimediaRow,
     SnapTap,
     SoftwareSnapTap,
     StudioLighting,
@@ -414,6 +417,10 @@ mod tests {
             (
                 "v0.4.0",
                 include_bytes!("../../assets/changelog/v0.4.0.json").as_slice(),
+            ),
+            (
+                "v0.5.0",
+                include_bytes!("../../assets/changelog/v0.5.0.json").as_slice(),
             ),
         ] {
             let doc = Document::parse(previous, tag).unwrap();

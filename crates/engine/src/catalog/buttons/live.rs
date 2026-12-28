@@ -9,7 +9,7 @@ use crate::{
     pairing::radio,
     product::{AssignmentLabel, Input, Layers, Profiles, defaults},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 mod manual;
 mod reconnect;
@@ -241,17 +241,24 @@ impl Plan {
                         | ActionKind::TurboKey
                         | ActionKind::TurboMouse
                 );
+                // The clutch is a button action. Do not change the profile's
+                // base DPI or turn it into a software sensitivity shortcut.
                 let profile_only = manual
-                    && matches!(
-                        binding.kind,
+                    && match binding.kind {
+                        ActionKind::DpiClutch => {
+                            defaults::menu(p.model, &b.id).is_some_and(|m| m.offers(binding.kind))
+                                && onboard::spec(p.pid)
+                                    .is_some_and(|s| super::stored::supported(p, *s, assignment))
+                        }
                         ActionKind::Dpi
-                            | ActionKind::DpiStage
-                            | ActionKind::Profile
-                            | ActionKind::ProfileSlot
-                            | ActionKind::HyperShift
-                            | ActionKind::WheelMode
-                            | ActionKind::ScrollStage
-                    );
+                        | ActionKind::DpiStage
+                        | ActionKind::Profile
+                        | ActionKind::ProfileSlot
+                        | ActionKind::HyperShift
+                        | ActionKind::WheelMode
+                        | ActionKind::ScrollStage => true,
+                        _ => false,
+                    };
                 if !(shared || profile_only || sequence.is_some())
                     || !defaults::allows_extra(p, &b.id, shift, binding)
                 {
@@ -301,6 +308,37 @@ type Focus = (
     crate::foreground::Target,
     std::sync::Weak<std::sync::atomic::AtomicBool>,
 );
+/// Only these fixed labels may leave the editor in a copied support
+/// report. The error chain itself can contain macro and profile names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Open,
+    Slot,
+    Mode,
+    Inventory,
+    Layers,
+    Original,
+    Macro,
+    Write,
+    Dpi,
+    Restore,
+}
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "mouse connection",
+            Self::Slot => "active profile",
+            Self::Mode => "device mode",
+            Self::Inventory => "button inventory",
+            Self::Layers => "button layers",
+            Self::Original => "original assignment",
+            Self::Macro => "onboard macros",
+            Self::Write => "live assignment and readback",
+            Self::Dpi => "live DPI",
+            Self::Restore => "assignment restoration",
+        })
+    }
+}
 pub struct Request {
     pub plan: Plan,
     pub focus: Option<Focus>,
@@ -317,7 +355,8 @@ impl Change {
     fn original_macro(link: &mut Link, old: [u8; 7]) -> Result<Option<[u8; 32]>> {
         if ActionKind::from_report(&old).is_some_and(ActionKind::is_macro) {
             return Ok(Some(
-                link.macro_stamp(u16::from_be_bytes([old[2], old[3]]))?,
+                link.macro_stamp(u16::from_be_bytes([old[2], old[3]]))
+                    .context(Step::Macro)?,
             ));
         }
         Ok(None)
@@ -364,10 +403,13 @@ impl Active {
         // Mouse slot 1 is fixed. Another controller can replace a user
         // slot without changing its number while a program has focus.
         let (key, driver) = if let Some(id) = slot.filter(|&id| id > 1) {
-            let (key, driver) = onboard::active_key(&mut link, id)?;
+            let (key, driver) = onboard::active_key(&mut link, id).context(Step::Slot)?;
             (Some(key), driver)
         } else {
-            (None, onboard::driver_mode(&mut link, MOUSE)?)
+            (
+                None,
+                onboard::driver_mode(&mut link, MOUSE).context(Step::Mode)?,
+            )
         };
         Ok(Self {
             route: LiveRoute::capture(&link),
@@ -403,17 +445,18 @@ impl Active {
     fn guard(&mut self) -> Result<()> {
         self.route.check(&self.link)?;
         let driver = if let Some(key) = &self.key {
-            let (current, driver) = onboard::active_key(&mut self.link, key.id)?;
+            let (current, driver) =
+                onboard::active_key(&mut self.link, key.id).context(Step::Slot)?;
             ensure!(current == *key, "The active profile was replaced");
             driver
         } else {
-            onboard::guard(&mut self.link, self.slot)?;
-            onboard::driver_mode(&mut self.link, MOUSE)?
+            onboard::guard(&mut self.link, self.slot).context(Step::Slot)?;
+            onboard::driver_mode(&mut self.link, MOUSE).context(Step::Mode)?
         };
         ensure!(driver == self.driver, "Device mode changed");
         if let Some(count) = self.plate {
             ensure!(
-                crate::wheel::plate(&mut self.link)? == count,
+                crate::wheel::plate(&mut self.link).context(Step::Inventory)? == count,
                 "The side plate changed"
             );
         }
@@ -434,6 +477,15 @@ impl Active {
         self.guard()?;
         write.send(&mut self.link).map(drop)
     }
+    // Keep the rejection from the failed request, even if the subsequent
+    // attempt to restore its inputs also fails. The UI can show both errors,
+    // but a support report may only copy the original typed step and status.
+    fn rollback(self, cause: anyhow::Error) -> anyhow::Error {
+        match self.restore() {
+            Ok(()) => cause,
+            Err(recovery) => cause.context(format!("{recovery:#}")),
+        }
+    }
     pub fn restore(mut self) -> Result<()> {
         let mut failures = vec![];
         while let Some(change) = self.changed.pop() {
@@ -450,16 +502,15 @@ impl Active {
     }
     fn write(&mut self, keys: Vec<Key>, previous: &[Change]) -> Result<Vec<Change>> {
         self.guard()?;
-        let ids = mouse_inventory(&mut self.link, MOUSE)?;
+        let ids = mouse_inventory(&mut self.link, MOUSE).context(Step::Inventory)?;
         let mut changes = vec![];
         let mut owned = vec![];
         let mut matched = BTreeMap::new();
         for key in &keys {
-            ensure!(
-                ids.contains(&key.id),
-                "Mouse button {} is unavailable",
-                key.id
-            );
+            if !ids.contains(&key.id) {
+                return Err(anyhow::anyhow!("Mouse button {} is unavailable", key.id))
+                    .context(Step::Inventory);
+            }
             let target = Target {
                 pid: self.link.pid,
                 id: key.id,
@@ -471,8 +522,13 @@ impl Active {
                     let id = if let Some(&id) = matched.get(&sequence.name) {
                         id
                     } else {
-                        let id = super::onboard(&mut self.link, sequence)?
-                        .with_context(|| format!("“{}” needs an onboard copy. Save its button in Customize to review the upload.", sequence.name))?;
+                        let id = super::onboard(&mut self.link, sequence)
+                            .context(Step::Macro)?
+                            .context(Step::Macro)
+                            .with_context(|| format!(
+                                "“{}” needs an onboard copy. Save its button in Customize to review the upload.",
+                                sequence.name
+                            ))?;
                         matched.insert(&sequence.name, id);
                         id
                     };
@@ -483,17 +539,16 @@ impl Active {
                     .encode()?
                 }
             };
-            let old = target.read(&mut self.link)?;
+            let old = target.read(&mut self.link).context(Step::Layers)?;
             let mut initial = previous
                 .iter()
                 .find(|c| c.target == target && key_action(c.new) == key_action(old))
                 .copied();
             if key_action(old) != key_action(new) {
-                ensure!(
-                    Binding::from_report(&old).is_some() && old[0] != 22,
-                    "Cannot safely restore {}",
-                    key.label
-                );
+                if Binding::from_report(&old).is_none() || old[0] == 22 {
+                    return Err(anyhow::anyhow!("Cannot safely restore {}", key.label))
+                        .context(Step::Original);
+                }
                 let change = Change::capture(&mut self.link, target, old, new)?;
                 changes.push(change);
                 initial.get_or_insert(change);
@@ -514,16 +569,24 @@ impl Active {
             {
                 continue;
             }
-            let now = target.read(&mut self.link)?;
+            let now = target.read(&mut self.link).context(Step::Layers)?;
             if key_action(now) == key_action(prior.new) {
                 prior.check_original(&mut self.link)?;
                 changes.push(Change::capture(&mut self.link, target, now, prior.old)?);
             }
         }
         for change in changes {
-            let before = change.target.read_layers(&mut self.link)?;
-            ensure!(before.action == change.old, "The mouse button changed");
-            let write = change.target.prepare(&mut self.link, before, change.new)?;
+            let before = change
+                .target
+                .read_layers(&mut self.link)
+                .context(Step::Layers)?;
+            if before.action != change.old {
+                return Err(anyhow::anyhow!("The mouse button changed")).context(Step::Layers);
+            }
+            let write = change
+                .target
+                .prepare(&mut self.link, before, change.new)
+                .context(Step::Layers)?;
             change.check_original(&mut self.link)?;
             self.guard()?;
             if !self.current() {
@@ -537,7 +600,7 @@ impl Active {
             if written.get() {
                 self.changed.push(Change { sibling, ..change });
             }
-            result?;
+            result.context(Step::Write)?;
         }
         self.guard()?;
         Ok(owned)
@@ -549,7 +612,7 @@ impl Request {
         routes: &radio::Routes,
         profiles: &mut BTreeMap<u16, Applied>,
     ) -> Result<Option<Active>> {
-        let link = radio::controls(self.plan.pid, routes)?;
+        let link = radio::controls(self.plan.pid, routes).context(Step::Open)?;
         self.apply_on(link, profiles)
     }
     pub(super) fn apply_on(
@@ -566,7 +629,7 @@ impl Request {
                 && plan.manual.is_some() != focus.is_some(),
             "Wrong mouse or request"
         );
-        let slot = onboard::baseline(&mut link)?;
+        let slot = onboard::baseline(&mut link).context(Step::Slot)?;
         if let Some((_, expected)) = &plan.manual {
             ensure!(
                 expected.is_none() || slot == *expected,
@@ -581,10 +644,7 @@ impl Request {
         if live.current()
             && let Err(error) = live.write(plan.keys, &[])
         {
-            if let Err(restore) = live.restore() {
-                bail!("{error:#}. {restore:#}")
-            }
-            return Err(error);
+            return Err(live.rollback(error));
         }
         if !live.current() {
             live.release_focus()?;

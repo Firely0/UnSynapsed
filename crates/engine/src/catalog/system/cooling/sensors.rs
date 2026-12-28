@@ -19,6 +19,20 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+/// Match one discrete NVIDIA display adapter, never a similarly named
+/// HDMI audio function. There is no GPU detection in a simulated session.
+pub(super) fn discrete_id() -> Option<u32> {
+    if crate::TEST_SUPPORT {
+        return None;
+    }
+    #[cfg(windows)]
+    return windows::adapter(false).map(|(id, _)| id);
+    #[cfg(target_os = "linux")]
+    return linux::discrete_id(std::path::Path::new("/sys/bus/pci/devices"));
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
 const TIMEOUT: Duration = Duration::from_millis(1200);
 
 enum Purpose {

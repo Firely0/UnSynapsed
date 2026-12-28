@@ -204,6 +204,20 @@ impl State {
     }
 }
 
+fn targets_devices_here(t: &Targets) -> bool {
+    let platform = |os: &Platform| match os {
+        Platform::Windows => cfg!(windows),
+        Platform::Macos => cfg!(target_os = "macos"),
+        Platform::Linux => cfg!(target_os = "linux"),
+    };
+    !(t.categories.is_empty()
+        && t.capabilities.is_empty()
+        && t.connections.is_empty()
+        && t.models.is_empty()
+        && t.pids.is_empty())
+        && (t.platforms.is_empty() || t.platforms.iter().any(platform))
+}
+
 // A target matches one actual connected catalog entry. Do not combine a
 // capability from one endpoint with a transport or model from another.
 fn relevant(p: &Product, t: &Targets) -> bool {
@@ -234,6 +248,17 @@ fn relevant(p: &Product, t: &Targets) -> bool {
         Capability::OnTheFlySensitivity => App::software_fly_card_available(p),
         Capability::SensitivityClutch => App::software_clutch_card_available(p),
         Capability::ButtonMapping => p.can_assign(),
+        Capability::LinkedOnboardSlots => {
+            // A dock by itself does not establish which mouse is awake.
+            !p.bluetooth
+                && ((p.dedicated() && p.family == "Mouse")
+                    || crate::catalog::onboard::spec(p.pid).is_some_and(|s| s.slots > 1))
+        }
+        Capability::WaylandGameInput => crate::game_keys::wayland_usb_game_input(p),
+        Capability::MultimediaRow => {
+            cfg!(any(windows, target_os = "linux"))
+                && crate::product::function_row::software_media(p)
+        }
         Capability::SnapTap => {
             crate::catalog::onboard::actuation::priority::Feature::Tap.available(p.pid)
                 || App::software_snap_tap_available(p)
@@ -251,7 +276,7 @@ fn relevant(p: &Product, t: &Targets) -> bool {
         }
         Capability::LightingEffects => has(|c| matches!(c, C::Effect { .. })),
         Capability::Brightness => has(|c| matches!(c, C::Brightness { .. })),
-        Capability::IdleLighting => crate::catalog::scenes::adaptive::idle_fallback(p.pid),
+        Capability::IdleLighting => scenes::adaptive::idle_range(p.pid).is_some(),
         Capability::SmartDimming => {
             has(|c| matches!(c, C::SmartDimming))
                 || crate::catalog::scenes::adaptive::unofficial_dimming(p.pid)
@@ -279,17 +304,7 @@ fn relevant(p: &Product, t: &Targets) -> bool {
         Connection::Bluetooth => p.bluetooth,
         Connection::Receiver => !p.bluetooth && (p.variant == "Receiver" || p.mouse_receiver()),
     };
-    let platform = |os: &Platform| match os {
-        Platform::Windows => cfg!(windows),
-        Platform::Macos => cfg!(target_os = "macos"),
-        Platform::Linux => cfg!(target_os = "linux"),
-    };
-    !(t.categories.is_empty()
-        && t.capabilities.is_empty()
-        && t.connections.is_empty()
-        && t.models.is_empty()
-        && t.pids.is_empty())
-        && (t.platforms.is_empty() || t.platforms.iter().any(platform))
+    targets_devices_here(t)
         && (t.pids.is_empty() || t.pids.iter().any(|id| id.0 == p.pid))
         && (t.models.is_empty()
             || t.models
@@ -493,7 +508,9 @@ fn feature_heading(capability: &Capability) -> (&'static str, &'static str) {
         Capability::Brightness | Capability::SmartDimming => ("Brightness & Dimming", "lighting"),
         Capability::SmartReel => ("Smart-Reel", "polling"),
         Capability::ScrollWheel => ("Scroll Wheel", "polling"),
-        Capability::ButtonMapping => ("Button Mapping", "code"),
+        Capability::ButtonMapping | Capability::WaylandGameInput => ("Button Mapping", "code"),
+        Capability::LinkedOnboardSlots => ("Linked Games", "code"),
+        Capability::MultimediaRow => ("Multimedia Keys", "code"),
         Capability::Battery => ("Battery", "sparkles"),
         Capability::Oled => ("OLED", "sparkles"),
         Capability::Calibration => ("Calibration", "polling"),
@@ -528,6 +545,8 @@ fn summary_priority(title: &str) -> usize {
         "Gaming Mode",
         "Snap Tap",
         "Button Mapping",
+        "Linked Games",
+        "Multimedia Keys",
         "Scroll Wheel",
         "Smart-Reel",
         "Lighting Studio",
@@ -1178,6 +1197,22 @@ mod tests {
     }
 
     #[test]
+    fn each_device_highlight_has_a_matching_catalog_connection() {
+        let notes = changelog::current().expect("bundled release notes");
+        for change in notes.sections.iter().flat_map(|section| &section.changes) {
+            if targets_devices_here(&change.targets) {
+                assert!(
+                    crate::catalog::PRODUCTS
+                        .values()
+                        .any(|p| relevant(p, &change.targets)),
+                    "No connection matches this change on this platform: {}",
+                    change.text
+                );
+            }
+        }
+    }
+
+    #[test]
     fn release_sections_keep_each_change_once_with_local_device_tags() {
         let doc: Document =
             serde_json::from_slice(include_bytes!("../../assets/changelog/v0.5.0.json")).unwrap();
@@ -1455,6 +1490,25 @@ mod tests {
         for feature in [Capability::StudioLighting, Capability::AmbientLighting] {
             assert!(!matches(0xe9, feature));
         }
+        for pid in [0xe7, 0xe8, 0x00a7, 0x0290] {
+            assert!(matches(pid, Capability::LinkedOnboardSlots));
+        }
+        for pid in [0xe9, 0x00f1, 0x0096] {
+            assert!(!matches(pid, Capability::LinkedOnboardSlots));
+        }
+        assert_eq!(
+            matches(0x010d, Capability::WaylandGameInput),
+            cfg!(target_os = "linux")
+        );
+        assert!(!matches(0x02d6, Capability::WaylandGameInput));
+        assert_eq!(
+            matches(0x02b7, Capability::MultimediaRow),
+            cfg!(any(windows, target_os = "linux"))
+        );
+        assert!(!matches(0x02c6, Capability::MultimediaRow));
+        assert!(matches(0x007e, Capability::IdleLighting));
+        assert!(matches(0x00af, Capability::IdleLighting));
+        assert!(!matches(0x00b1, Capability::IdleLighting));
         assert!(matches(0xe8, Capability::AmbientLighting));
         assert!(matches(0x0568, Capability::AmbientLighting));
         assert!(!matches(0x0568, Capability::SleepLighting));

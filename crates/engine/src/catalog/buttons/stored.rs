@@ -23,8 +23,8 @@ const KEY: u8 = 0x0d;
 const ANALOG: u8 = 0x12;
 const TRINITY: u16 = 0x0067;
 
-mod naga;
-use naga::paired as naga_layer_pair;
+mod selectors;
+use selectors::paired as paired_selectors;
 
 /// Without an independent layer echo, equal actions cannot demonstrate
 /// that the device honors the selector. A length-byte difference alone
@@ -37,8 +37,8 @@ pub(super) fn distinct(id: u8, a: [u8; 7], b: [u8; 7]) -> Result<()> {
     Ok(())
 }
 
-fn fixed_naga(link: &Link, slot: u8, layers: &[Record]) -> bool {
-    naga_layer_pair(link, slot) && matches!(layers, [a, b] if a.reported == b.reported)
+fn fixed_selector(link: &Link, slot: u8, layers: &[Record]) -> bool {
+    paired_selectors(link, slot) && matches!(layers, [a, b] if a.reported == b.reported)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ impl Route {
     fn sample(self, link: &mut Link, address: [u8; 3]) -> Result<(u8, Record)> {
         // rzDevice25._getTransactionId cycles through 0..30. Fresh IDs
         // distinguish successive replies even when the mode byte is fixed.
-        let paired = naga_layer_pair(link, address[0]);
+        let paired = paired_selectors(link, address[0]);
         let tx = if self.pid == TRINITY || paired {
             crate::link::fresh_transaction()
         } else {
@@ -209,7 +209,7 @@ impl Route {
     }
 
     fn layers(self, link: &mut Link, slot: u8, id: u8) -> Result<Vec<Record>> {
-        naga::BankCheck::default().read(self, link, slot, id)
+        selectors::BankCheck::default().read(self, link, slot, id)
     }
 
     fn observe_layers(
@@ -219,13 +219,13 @@ impl Route {
         id: u8,
         mut observe: impl FnMut(u8, u8, Record) -> Result<()>,
     ) -> Result<Vec<Record>> {
-        // The Naga and Trinity storage engines index the action by the
+        // The mouse storage engine indexes the action by the
         // requested layer. Firmware can echo one mode for both requests
         // (#13, #17, #53). A single inverted response is never sufficient.
-        let naga = naga_layer_pair(link, slot);
-        let require_distinct = naga && !naga::bank_proof(link, slot);
-        let paired = (self.pid == TRINITY && slot != 0) || naga;
-        let v2 = naga::v2(link);
+        let paired_mouse = paired_selectors(link, slot);
+        let require_distinct = paired_mouse && !selectors::bank_proof(link, slot);
+        let paired = (self.pid == TRINITY && slot != 0) || paired_mouse;
+        let v2 = selectors::v2(link);
         let mut sample = |address: [u8; 3]| {
             let (tx, value) = self.sample(link, address)?;
             observe(tx, address[2], value)?;
@@ -253,9 +253,9 @@ impl Route {
                     continue;
                 }
                 ensure!(
-                    v2 && naga::confirm_reverse(layer, [*normal, *shifted], reverse, |i| sample(
-                        [slot, id, i]
-                    ))?,
+                    v2 && selectors::confirm_reverse(layer, [*normal, *shifted], reverse, |i| {
+                        sample([slot, id, i])
+                    })?,
                     "Unstable layer replies for input {id} in slot {slot}"
                 );
                 // The fresh pass already ended with HyperShift then Standard.
@@ -320,7 +320,7 @@ pub(super) fn physical(p: &Product, s: Spec, b: &Input) -> Option<u8> {
     }
 }
 
-fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
+pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
     use ActionKind::*;
     let v = a.binding.value;
     match a.binding.kind {
@@ -452,7 +452,7 @@ impl super::Target {
     /// A plain read that echoes the requested layer is enough to display
     /// that button. Always recheck *both* layers for an edit or linked game.
     pub(super) fn inspect(self, link: &mut Link) -> Result<[u8; 7]> {
-        if !naga::v2(link) {
+        if !selectors::bank_proof(link, 0) {
             return self.read(link);
         }
         let route = self.live_route();
@@ -487,7 +487,7 @@ impl super::Target {
         if self.shift {
             pair.swap(0, 1);
         }
-        naga::projected(
+        selectors::projected(
             self.live_route(),
             link,
             0,
@@ -501,13 +501,13 @@ impl super::Target {
     pub(super) fn live_read(self, link: &mut Link) -> Result<super::LiveReading> {
         let route = self.live_route();
         route.check(link, route.tx)?;
-        if naga_layer_pair(link, 0) {
+        if paired_selectors(link, 0) {
             let pair = route.layers(link, 0, self.id)?;
             let layer = usize::from(self.shift);
             Ok(super::LiveReading {
                 action: pair[layer].action,
                 other: Some(pair[1 - layer].action),
-                fixed_mode: fixed_naga(link, 0, &pair).then_some(pair[0].reported),
+                fixed_mode: fixed_selector(link, 0, &pair).then_some(pair[0].reported),
             })
         } else {
             Ok(super::LiveReading {
@@ -555,7 +555,7 @@ pub(crate) fn review_stored(
         "Invalid stored profile number"
     );
     let mut original = BTreeMap::new();
-    let mut bank = naga::BankCheck::default();
+    let mut bank = selectors::BankCheck::default();
     let mut lost_differences = vec![];
     if !edits.is_empty() {
         let ids = route.inventory(link)?;
@@ -567,7 +567,7 @@ pub(crate) fn review_stored(
             let pair = bank
                 .read(route, link, slot, id)
                 .with_context(|| format!("Cannot read input {id} in slot {slot}"))?;
-            if fixed_naga(link, slot, &pair) {
+            if fixed_selector(link, slot, &pair) {
                 // Verify intermediate states too. A first edit that would
                 // hide its sibling cannot be confirmed before the second.
                 let mut actions = [Some(pair[0].action), Some(pair[1].action)];
@@ -580,14 +580,22 @@ pub(crate) fn review_stored(
                         None
                     };
                     if let [Some(a), Some(b)] = actions {
-                        naga::projected(route, link, slot, id, &pair, [a, b], &lost_differences)?;
+                        selectors::projected(
+                            route,
+                            link,
+                            slot,
+                            id,
+                            &pair,
+                            [a, b],
+                            &lost_differences,
+                        )?;
                     }
                 }
                 // An earlier key can no longer be used as proof once
                 // its two actions are the same. Do not approve a batch
                 // whose edits depend on each other's old differences.
-                if naga::bank_proof(link, slot)
-                    && !matches!(actions, [Some(a), Some(b)] if naga::different(a,b))
+                if selectors::bank_proof(link, slot)
+                    && !matches!(actions, [Some(a), Some(b)] if selectors::different(a,b))
                 {
                     lost_differences.push(id);
                 }
@@ -681,8 +689,8 @@ impl StoredKeys {
                 if next.matches(expected[layer]) {
                     continue;
                 }
-                if fixed_naga(link, self.slot, &expected) {
-                    naga::projected(
+                if fixed_selector(link, self.slot, &expected) {
+                    selectors::projected(
                         route,
                         link,
                         self.slot,
@@ -759,7 +767,7 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
             })?;
             // A paired read can verify a remap while still being too
             // ambiguous to authorize a new macro allocation.
-            if naga_layer_pair(link, slot) {
+            if paired_selectors(link, slot) {
                 ensure!(
                     verified
                         .iter()

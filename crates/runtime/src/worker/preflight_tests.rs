@@ -12,6 +12,71 @@ use std::{cell::RefCell, rc::Rc};
 
 type Writes = Rc<RefCell<Vec<[u8; 2]>>>;
 
+#[test]
+fn hyperboost_confirmation_pins_the_reviewed_blade_and_pad_through_dispatch() {
+    use crate::catalog::{
+        system::cooling::{
+            Setting,
+            session::{Policy, Request as Edit},
+        },
+        units::{Unit, selected},
+        vent::PAD,
+    };
+    const PID: u16 = 0x02b7;
+    let blade = Unit::new(PID, b"laptop", 1);
+    let pad = Unit::new(PAD, b"pad", 2);
+    let setting: Setting = serde_json::from_value(serde_json::json!({
+        "pid": PID, "battery": false, "adapter": [17,17], "code":0, "max_fan":false,
+        "fans":[{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+        "limits":null, "levels":null
+    }))
+    .unwrap();
+    let reviewed = |state: &Session| {
+        let job = Job::Cooling(Box::new(Edit {
+            pid: PID,
+            profile: "Work".into(),
+            plan: Some((Policy::HyperBoost { blade, pad }, setting)),
+        }));
+        let arrival = job.arrival_pid().and_then(|p| state.arrival(p));
+        Request {
+            id: RequestId(1),
+            job,
+            arrival,
+        }
+    };
+    let mut state = Session {
+        usb: vec![PID, PAD],
+        arrivals: BTreeMap::from([(PID, blade), (PAD, pad)]),
+        ..Default::default()
+    };
+    let ok = state
+        .preflight(reviewed(&state), (false, 0), &|_, _| unreachable!())
+        .unwrap();
+    on_unit(ok.arrival, || assert_eq!(selected(), Some(blade)));
+    for (original, replacement) in [
+        (blade, Unit::new(PID, b"laptop", 3)),
+        (pad, Unit::new(PAD, b"pad", 4)),
+    ] {
+        let pending = reviewed(&state);
+        state.arrivals.insert(original.pid, replacement);
+        // Both an already queued request and one freshly submitted from
+        // the stale confirmation must stop before any device command.
+        for req in [pending, reviewed(&state)] {
+            assert!(
+                state
+                    .preflight(req, (false, 0), &|_, r| assert!(matches!(
+                        r,
+                        Reply::Controls(PID, Err(_))
+                    )))
+                    .is_none()
+            );
+        }
+        state.arrivals.insert(original.pid, original);
+    }
+    state.arrivals.remove(&PAD);
+    assert!(!state.current_request(&reviewed(&state)));
+}
+
 struct RecordWrites(Box<dyn Transport>, Writes);
 impl Transport for RecordWrites {
     fn send(&mut self, d: &[u8; 90]) -> Result<()> {
@@ -1825,6 +1890,87 @@ fn existing_mouse_profiles_keep_button_and_wheel_edits_after_hardware_switches()
             assert_eq!(s.profile.mode, id - 1);
         }
         assert_eq!(*writes.borrow(), [[2, 12], [2, 0x30]]);
+    }
+}
+
+#[test]
+fn linked_slot_discovery_is_read_only_and_switch_rechecks_the_picked_identity() -> Result<()> {
+    let active = Rc::new(std::cell::Cell::new(1));
+    let uuid = Rc::new(std::cell::Cell::new(47));
+    let (mut session, writes) = recording_session(two_slot_mouse_with_identity(
+        active.clone(),
+        false,
+        uuid.clone(),
+    ));
+    let slots = session.read_slots(DOCK)?;
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0], Slot::named(1, "Default"));
+    assert_eq!(slots[1].label, "Second");
+    assert!(slots[1].identifies_bank());
+    assert!(session.read_slots(WIRED).is_err());
+    assert_eq!(active.get(), 1);
+    assert!(writes.borrow().is_empty());
+
+    let ticket = profiles::Switch {
+        pid: DOCK,
+        mouse: true,
+        target: slots[1].clone(),
+        from: Some(slots[0].clone()),
+        rule: None,
+        resume_only: false,
+    };
+    // The name and number are unchanged, but the profile was replaced.
+    uuid.set(48);
+    assert!(session.switch_profile(ticket.clone()).is_err());
+    assert!(writes.borrow().is_empty());
+    uuid.set(47);
+    let changed = session.switch_profile(ticket.clone())?;
+    assert_eq!(
+        (changed.previous, changed.selected),
+        (slots[0].clone(), slots[1].clone())
+    );
+    assert_eq!(active.get(), 2);
+    let restore = profiles::Switch {
+        target: slots[0].clone(),
+        from: Some(slots[1].clone()),
+        ..ticket
+    };
+    session.switch_profile(restore)?;
+    assert_eq!(active.get(), 1);
+    assert_eq!(*writes.borrow(), [[5, 4], [5, 4]]);
+    Ok(())
+}
+
+#[test]
+fn linked_slot_reads_pin_the_same_transport_without_claiming_a_profile_change() {
+    for (pid, master) in [
+        (DOCK, DOCK),
+        (DONGLE, DONGLE),
+        (0x0290, DOCK),
+        (0x00a7, 0x00a7),
+    ] {
+        let unit = crate::catalog::units::Unit::new(master, b"physical", 1);
+        let mut session = Session::default();
+        session.usb.push(master);
+        session.arrivals.insert(master, unit);
+        if pid != master {
+            session.radios.insert(pid, master);
+        }
+        let mut req = Request {
+            id: RequestId(1),
+            job: Job::ReadSlots(pid),
+            arrival: None,
+        };
+        assert_eq!(req.job.arrival_pid(), Some(pid));
+        assert_eq!(req.job.profile_pid(), None);
+        assert!(!session.current_request(&req));
+        req.arrival = Some(unit);
+        assert!(session.current_request(&req));
+        session.arrivals.insert(
+            master,
+            crate::catalog::units::Unit::new(master, b"physical", 2),
+        );
+        assert!(!session.current_request(&req));
     }
 }
 

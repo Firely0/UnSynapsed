@@ -478,11 +478,9 @@ mod tests {
         assert!(app.global_links().is_empty() && app.pending.is_none());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn wheel_proposal() -> (App, Job, Library, &'static str) {
         wheel_proposal_on(0x90)
     }
-    #[cfg(any(windows, target_os = "macos"))]
     fn wheel_proposal_on(pid: u16) -> (App, Job, Library, &'static str) {
         let p = &PRODUCTS[&pid];
         let (mut app, _, _, _) = proposed(pid, 9);
@@ -533,7 +531,6 @@ mod tests {
         (app, job, next, button)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_shared_receiver_revokes_the_save_and_receipt_even_between_ticks() {
         let dir = tempfile::tempdir().unwrap();
@@ -594,7 +591,6 @@ mod tests {
         assert!(app.shortcuts.wheel_readings.verified(&link, unit));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_stored_turn_stops_the_wheel_proposal_before_reserving_a_key() {
         let (mut app, mut job, next, key) = wheel_proposal();
@@ -620,7 +616,6 @@ mod tests {
                 && review.power_generation == 4));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn wheel_requires_one_matching_live_write_and_an_uninterrupted_workspace() {
         let (mut app, job, next, button) = wheel_proposal();
@@ -689,7 +684,6 @@ mod tests {
         assert!(app.pending.is_none() && app.library.products.is_empty());
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_saved_wheel_binding_follows_only_the_verified_mouse_button_and_profile() {
         use crate::product::Preference;

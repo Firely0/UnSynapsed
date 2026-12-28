@@ -1,0 +1,561 @@
+{
+  "schema_version": 1,
+  "version": "0.6.0",
+  "published_at": "2026-12-28",
+  "contributors": [
+    "AnuragSakharkar",
+    "Firely0"
+  ],
+  "sections": [
+    {
+      "id": "linked-games",
+      "title": "Linked Games and profiles already on the device",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "In Linked Games, edit a program and choose Read onboard slots under Onboard profiles, audio and lighting. On supported USB and receiver connections you can link a slot on a fresh installation, even if you have no local copies of the profiles.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "linked-onboard-slots"
+            ]
+          }
+        },
+        {
+          "text": "Reading the list leaves the device unchanged. Choose a slot for each game and leave Local profiles empty for that device. UnSynapsed switches slots without uploading the profile or its macros again.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "linked-onboard-slots"
+            ]
+          }
+        },
+        {
+          "text": "The picker distinguishes slots even when the names match. On a Naga V3 Pro, slot 1 appears as Default.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "00E7",
+              "00E8"
+            ]
+          }
+        },
+        {
+          "text": "UnSynapsed checks the saved slot before activating a link. If you replace a stored profile, read the slots again and update the link.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "linked-onboard-slots"
+            ]
+          }
+        },
+        {
+          "text": "Use While focused for Alt+Tab or While running for launch and exit. Keep UnSynapsed running for automatic switching. If you pick another slot yourself, the app respects that choice when the link ends.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "wayland-focus",
+      "title": "Wayland setup and window switching",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "Settings > Devices > Wayland > Check Wayland checks focus detection, desktop portals and permissions for the selected USB device. It distinguishes a missing input from one your account cannot open.",
+          "type": "new-feature"
+        },
+        {
+          "text": "While focused can follow the active program on Sway, Hyprland and niri. It can switch profiles, lighting and audio while two programs stay open.",
+          "type": "new-feature"
+        },
+        {
+          "text": "For GNOME Shell and KDE Plasma, export the optional UnSynapsed Focus helper from Settings. The app creates an extension ZIP and a KWin script you can install from a file. Pointer position sharing starts off.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Select the game executable, including the game’s own .exe under Wine. A brief gap between windows no longer switches back to the desktop profile in the middle of Alt+Tab.",
+          "type": "improvement"
+        },
+        {
+          "text": "Closing a background window or changing an unrelated window title no longer interrupts input in the active game. Losing verified focus still stops the game’s input rules.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "If the desktop cannot identify the active program, While running remains available for output changes. niri 26.04 reports focus but lacks the fullscreen flag.",
+          "type": "information"
+        },
+        {
+          "text": "The Wayland app ID is now io.github.remesis.UnSynapsed. Update custom window rules that use the old ID. Add portal entry can register the portable app locally if a desktop asks for an ID. The X11 window class stays the same.",
+          "type": "compatibility"
+        }
+      ]
+    },
+    {
+      "id": "wayland-input",
+      "title": "Game controls, shortcuts and recording on Wayland",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Linked game mappings, software Snap Tap and Gaming Mode shortcut blocking can use compatible Razer USB inputs where each feature is available. Review the mapping on Wayland even if you approved it on X11. Your desktop session must be active and unlocked.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "wayland-game-input"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Software input needs access to the selected input devices and /dev/uinput. Reading onboard profiles uses separate device permissions. Missing desktop portals do not prevent ordinary onboard configuration.",
+          "type": "improvement"
+        },
+        {
+          "text": "If a keyboard presents two typing interfaces, use Settings > Devices > Linux device permissions > Wayland keyboard interface. Hold Left Shift on that keyboard and choose Identify. The selection clears on disconnect or exit.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Analog keyboard output follows the active game and requires the selected switch filter to be running. UnSynapsed leaves ambiguous devices alone.",
+          "type": "improvement"
+        },
+        {
+          "text": "On desktops without the shortcut portal, App Shortcuts > Wayland without desktop portals lets you choose one Razer USB device or receiver for this session. Use an unused F13–F24 trigger. The desktop still receives that key.",
+          "type": "new-feature"
+        },
+        {
+          "text": "The desktop portal remains the default for shortcuts. UnSynapsed requests keyboard or pointer access only when the actions need it. A rejected request never switches to USB automatically.",
+          "type": "improvement"
+        },
+        {
+          "text": "Shortcuts and recording can use a full USB keyboard or a selected Razer receiver without counting the same key twice across interfaces.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Record selected game controls during an armed take in the focused game. Where the desktop reports focus, switching windows stops playback. With portal access alone, playback can follow focus.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Compatible headset stand actions can use desktop permissions for the reviewed profile and session. Pause, text and one-shot macros also need focus detection.",
+          "type": "improvement"
+        },
+        {
+          "text": "For movement relative to a window or starting point, use Hyprland or enable optional pointer support in the GNOME or Plasma helper. Reading screen dimensions for macro files no longer needs a pointer reading.",
+          "type": "compatibility"
+        }
+      ]
+    },
+    {
+      "id": "blade",
+      "title": "Blade laptops and the Laptop Cooling Pad",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "On eligible Blade 16 systems from 2023 through 2026, open Performance > Start HyperBoost. Review the session with one powered Razer Laptop Cooling Pad attached. Windows and Linux check the controller, GPU, firmware, AC adapter, pad power and automatic fan mode.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "029F",
+              "02B7",
+              "02C6",
+              "02E0",
+              "0F43"
+            ],
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "HyperBoost requires confirmation each time. Keep UnSynapsed running and choose Stop HyperBoost before unplugging the pad. The app checks that the laptop has left the mode before reducing pad cooling. The displayed pad RPM is the requested speed.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "029F",
+              "02B7",
+              "02C6",
+              "02E0",
+              "0F43"
+            ],
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "If a start gets interrupted, the app checks both laptop fan controls before easing off pad cooling. Reconnecting either device invalidates a pending confirmation.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "029F",
+              "02B7",
+              "02C6",
+              "02E0",
+              "0F43"
+            ],
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "On supported laptops without a hardware selector, choose Customize > Function Key Primary > Multimedia Keys to use F1–F11 for media, projection and brightness while UnSynapsed runs on Windows or Linux. The shortcuts apply to other keyboards too.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "multimedia-row"
+            ],
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Choose Enable multimedia shortcuts for an imported preference. Pause multimedia shortcuts releases the row. Modified keys such as Alt+F4 keep their usual behavior.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "multimedia-row"
+            ],
+            "platforms": [
+              "windows",
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "On Wayland, the laptop refresh rate selector now works with Plasma and compositors offering the wlroots output management protocol, alongside GNOME. Choose a listed rate for your current resolution.",
+          "type": "new-feature"
+        }
+      ]
+    },
+    {
+      "id": "mice-keyboards",
+      "title": "Mouse buttons, sensitivity and keyboard profiles",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Basilisk V3 over USB checks the live Standard and HyperShift assignments when activating a profile.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0099"
+            ]
+          }
+        },
+        {
+          "text": "Supported mice can now apply an imported DPI clutch assignment within the sensor’s limits. Hold the button to use the temporary sensitivity.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "0099"
+            ]
+          }
+        },
+        {
+          "text": "Naga X checks the scroll click and side buttons in its built-in profile. Diagnostics show which layer the mouse reported without listing the assignments.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0096"
+            ]
+          }
+        },
+        {
+          "text": "Wired keyboards such as Huntsman Mini can report just the current mode during a profile review. UnSynapsed now accepts that shorter reply on verified connections.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0257"
+            ]
+          }
+        },
+        {
+          "text": "On Linux, Allow wheel input from this mouse for this session lets the selected USB mouse adjust live DPI while you hold the assigned shortcut. Other wheels cannot change that mouse’s DPI. Apps still receive scrolling.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "on-the-fly-sensitivity"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Performance > Mouse Properties can show the selected mouse’s desktop speed, scrolling and acceleration on Plasma and Sway. If several pointers match, the app leaves the values out.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "connections": [
+              "wired",
+              "receiver"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "If a mouse profile fails to activate, Copy device report can include the exact step that failed. A missing reply and a rejection from the mouse are reported separately.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lighting-ownership",
+      "title": "Choose which devices can use UnSynapsed lighting",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "In Settings > Lighting > Devices, clear Manage device lighting on one row to leave that connection to another RGB app. You can keep using the other controls in UnSynapsed. An RGB app that needs exclusive access may still require you to exit.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Two identical devices on separate USB connections can have separate choices. Devices on the same receiver share one choice. Check it again if you move a device to another port or receiver.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Pausing a connection leaves the current colors in place and stops live effects, automatic brightness changes and lighting shortcuts. Onboard saves that include lighting require turning management back on.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "The main lighting switch keeps individual choices when you pause all managed USB lighting. Wi-Fi and Philips Hue lights remain independent.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "On BlackWidow Elite and other compatible keyboards, UnSynapsed waits for a delayed brightness reading before asking you to read controls again. It sends the brightness change once.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0228"
+            ]
+          }
+        },
+        {
+          "text": "On a wired Basilisk V3 Pro 35K, if the mouse rejects the overall brightness check, UnSynapsed can use the wheel, logo and underglow readings when all three agree.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00CC"
+            ]
+          }
+        },
+        {
+          "text": "Windows Dynamic Lighting checks the lighting and control interfaces on the same receiver. This covers the original Basilisk V3 Pro with its USB receiver. If the match is ambiguous, the app leaves lighting alone.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00AB"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "When Windows exposes more than one mouse interface for a receiver, UnSynapsed checks which one carries the device controls before opening it.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "connections": [
+              "receiver"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lighting-studio",
+      "title": "Gamer Room and Studio",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Gamer Room > Studio puts the canvas between the effect layers and their properties. Hide either panel or drag the dividers to make more room. Double-click a divider to reset it.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Use the canvas tools to select, paint and move. Right-click to copy or paste an effect, reset it or refresh the available lighting controls.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Set a color stop with a six-digit hex value, adjust its shade or keep up to eight swatches. You can reach Ambient controls alongside the effect settings.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Saving a timeline keeps it local. Start playback separately or set a startup timeline. You can stop one active Studio output without stopping the others.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Scenes, startup lighting, sync and Wi-Fi lights have their own tabs. Existing shortcuts continue to work.",
+          "type": "improvement"
+        },
+        {
+          "text": "Drop several Synapse lighting packs into Studio to review them together. Each file has its own heading. A batch starts with nothing selected and accepts up to 32 files and 256 timelines within the shared size limits.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Long translated effect names stay inside the layer panel. Browse and Cancel also fit more reliably in folder and profile editors.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "ambient",
+      "title": "Ambient and lighting rules on Wayland",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "When display is turned off can follow all active displays. Lighting returns when one wakes, unless another rule still applies. If display power cannot be determined, the option can remain unavailable.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "idle-lighting"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "When idle uses Wayland idle notifications and honors desktop idle inhibitors. This works independently of display power and needs no screen sharing.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "idle-lighting"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "After you pick a monitor for Ambient, the app allows up to 15 seconds for the desktop to connect PipeWire. You can cancel during that wait.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "ambient-lighting"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "A canceled share, a portal that failed to start and an invalid capture region now give different messages. An idle Wayland connection no longer holds up input or timers.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "ambient-lighting"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "settings",
+      "title": "Settings, firmware history and updates",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "Settings > Devices collects diagnostics, permissions and firmware checks. Profiles contains migration and portable backups. Integrations contains the optional Local API.",
+          "type": "improvement"
+        },
+        {
+          "text": "Device firmware keeps the last reading for each connection and the last published version for each model. You can read installed firmware offline. Comparing it with Razer’s listing still requires a manual check.",
+          "type": "new-feature"
+        },
+        {
+          "text": "After a restart or reconnect, saved versions are shown as history. A failed or expired check cannot confirm an update. Firmware installation stays with the official updater.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Settings > About includes credits, licensing, app updates and the changelog. Relevant to your devices groups changes by feature and matching device names. The full list keeps the same highlights when you collapse the summary.",
+          "type": "improvement"
+        },
+        {
+          "text": "The device catalog distinguishes Wayland game input by connection and shows laptop session controls only on operating systems that can run them.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "linux-downloads",
+      "title": "A single-file Linux download",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "Linux x64 now includes an AppImage alongside the portable archive. Both use the same settings and hardware permissions. Neither installs system rules.",
+          "type": "new-feature"
+        },
+        {
+          "text": "The AppImage bundles the XKB libraries needed on minimal X11 desktops. Keep the original filename for updates and set up launch at sign-in after moving the file into place.",
+          "type": "improvement"
+        },
+        {
+          "text": "In-app updates keep the AppImage format. The portable executable and AppImage both include the same offline changelog and can export the same Wayland helpers.",
+          "type": "improvement"
+        }
+      ]
+    }
+  ]
+}

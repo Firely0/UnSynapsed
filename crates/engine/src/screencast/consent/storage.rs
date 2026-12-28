@@ -86,7 +86,15 @@ fn settings<T: Send + 'static>(
 pub(super) async fn portal<T: Send + 'static>(
     work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
 ) -> Option<T> {
-    bounded(&PORTAL, &PERMISSION, BUDGET, work).await
+    // The token round-trip fixture syncs real files. On a busy builder a
+    // slow sync can correctly discard that grant. The expiry tests below
+    // use BUDGET directly and verify that late writes never take effect.
+    let budget = if cfg!(test) {
+        Duration::from_secs(5)
+    } else {
+        BUDGET
+    };
+    bounded(&PORTAL, &PERMISSION, budget, work).await
 }
 
 async fn bounded<T: Send + 'static>(

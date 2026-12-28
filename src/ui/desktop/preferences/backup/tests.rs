@@ -103,6 +103,11 @@ fn fixture(ctx: &Context) -> App {
         token: "private-api-token".into(),
     });
     prefs.local_playback.entry(0x258).or_default().paused = false;
+    prefs
+        .media_rows
+        .entry(0x29f)
+        .or_default()
+        .insert("private-media".into());
     prefs.extensions.insert(
         "future_key".into(),
         serde_json::json!({"launch":"private-program.exe","wifi":"private-network"}),
@@ -160,6 +165,7 @@ fn review_export_then_preview_is_read_only_and_ignores_changes_after_the_snapsho
         "local_api",
         "startup_lighting",
         "local_playback",
+        "media_rows",
         "future_key",
         "start_in_tray",
         "unsaved draft",

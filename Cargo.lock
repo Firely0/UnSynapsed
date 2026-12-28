@@ -4422,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "unsynapsed"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4524,6 +4524,9 @@ dependencies = [
  "ureq",
  "vigem-client",
  "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-plasma",
+ "wayland-protocols-wlr",
  "windows",
  "windows-core",
  "windows-future",

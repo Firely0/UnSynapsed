@@ -158,7 +158,7 @@ impl Activation {
         routes: &radio::Routes,
         profiles: &mut BTreeMap<u16, Applied>,
     ) -> Result<Option<Self>> {
-        let link = radio::controls(self.plan.pid, routes)?;
+        let link = radio::controls(self.plan.pid, routes).context(Step::Open)?;
         self.apply_on(link, profiles)
     }
 
@@ -167,7 +167,7 @@ impl Activation {
         mut link: Link,
         profiles: &mut BTreeMap<u16, Applied>,
     ) -> Result<Option<Self>> {
-        if self.prepare(&mut link)? {
+        if self.prepare(&mut link).context(Step::Macro)? {
             return Ok(Some(self));
         }
         Request {

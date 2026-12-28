@@ -151,7 +151,15 @@ pub fn interactive() -> bool {
     ok && active != 0
 }
 #[cfg(target_os = "linux")]
-pub use x11::active;
+pub mod wayland;
+#[cfg(target_os = "linux")]
+pub fn active() -> Option<(bool, String)> {
+    if LINUX_SESSION.wayland {
+        let observed = wayland::current(wayland::Use::Fullscreen)?;
+        return Some((observed.fullscreen?, observed.name().unwrap_or_default()));
+    }
+    x11::active()
+}
 
 // Snapshot the session before winit consumes WAYLAND_SOCKET. Keep only
 // its presence, never the descriptor or a second connection to it.
@@ -390,7 +398,14 @@ impl Target {
             crate::programs::process_path(pid)
         };
         #[cfg(target_os = "linux")]
-        let file = x11::executable(self.window as u32);
+        let file = if LINUX_SESSION.wayland {
+            let window = wayland::input()?;
+            (window.id == Some(self.window))
+                .then(|| window.program.as_deref().cloned())
+                .flatten()
+        } else {
+            x11::executable(self.window as u32)
+        };
         #[cfg(target_os = "macos")]
         let file = crate::programs::process_path((self.window >> 32) as i32);
         file.filter(|_| self.focused())
@@ -401,6 +416,14 @@ impl Target {
     }
 }
 pub fn target() -> Option<Target> {
+    #[cfg(target_os = "linux")]
+    if LINUX_SESSION.wayland {
+        let current = wayland::input()?;
+        return Some(Target {
+            app: current.name()?,
+            window: current.id?,
+        });
+    }
     let window = identity()?;
     #[cfg(windows)]
     let (_, app) = active()?;
@@ -418,13 +441,9 @@ pub fn target() -> Option<Target> {
 }
 
 /// Transient identity at the time an approved desktop shortcut arrives.
-/// Resolve the application only on dispatch. Wayland has no window target
-/// for desktop playback, even on compositors that expose game focus.
+/// Resolve the application only on dispatch. A portal approval alone
+/// never supplies a foreground window.
 pub fn shortcut_window() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    if LINUX_SESSION.wayland {
-        return None;
-    }
     identity()
 }
 
@@ -437,6 +456,9 @@ fn identity() -> Option<u64> {
 }
 #[cfg(target_os = "linux")]
 fn identity() -> Option<u64> {
+    if LINUX_SESSION.wayland {
+        return wayland::input()?.id;
+    }
     use x11rb::protocol::xproto::*;
     x11::query(|d| {
         let atom = d

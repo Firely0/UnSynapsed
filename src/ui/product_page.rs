@@ -53,10 +53,6 @@ struct SoftwareSensitivity {
 const WHEEL_LINK: &str = "For one app, use Preview without switching. Choose Scroll left or Scroll right without “(local)”. Save locally and enable this profile in Linked Games.";
 
 fn linked_wheel(target: buttons::Target) -> bool {
-    #[cfg(target_os = "linux")]
-    if crate::hotkeys::wayland::session() {
-        return false;
-    }
     !target.shift
         && matches!(target.id, 9 | 10)
         && PRODUCTS.get(&target.pid).is_some_and(|p| {
@@ -2461,8 +2457,7 @@ impl App {
             && !crate::game_keys::assignments::momentary(p, input)
     }
     fn software_fly_model(p: &Product) -> bool {
-        cfg!(any(windows, target_os = "macos"))
-            && p.family == "Mouse"
+        p.family == "Mouse"
             && crate::catalog::sensitivity::Sensor::new(p.pid).is_some_and(|sensor| {
                 sensor.model == p.model
                     && sensor.accepts(crate::catalog::sensitivity::Action::OnTheFly)
@@ -3886,14 +3881,8 @@ mod tests {
             .unwrap();
         let route = inputs::route(p, button);
         let kinds = App::assignment_kinds(p, button, route);
-        assert_eq!(
-            App::software_fly_available(p, button, route, &kinds),
-            cfg!(any(windows, target_os = "macos"))
-        );
-        assert_eq!(
-            App::software_fly_card_available(p),
-            cfg!(any(windows, target_os = "macos"))
-        );
+        assert!(App::software_fly_available(p, button, route, &kinds));
+        assert!(App::software_fly_card_available(p));
         let wheel = p
             .layout()
             .buttons
@@ -3938,9 +3927,6 @@ mod tests {
 
     #[test]
     fn fixed_layer_wheel_error_explains_the_focused_profile_without_a_mouse_write() {
-        #[cfg(target_os = "linux")]
-        let linked = !crate::hotkeys::wayland::session();
-        #[cfg(not(target_os = "linux"))]
         let linked = true;
         for pid in [0x8f, 0x90] {
             let mut page = Page::default();

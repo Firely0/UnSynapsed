@@ -1,5 +1,6 @@
 use super::*;
 use crate::{link::Transport, product::Assignment};
+use anyhow::bail;
 use std::{cell::RefCell, rc::Rc};
 
 const TWO: [u8; 7] = [2, 1, 0, 31, 0, 0, 0];
@@ -18,6 +19,7 @@ struct State {
     fixed_siblings: Option<[[u8; 7]; 2]>,
     during_witness: Option<fn(&mut State)>,
     reject_before_send: bool,
+    change_slot_on_refusal: bool,
     receiver: Option<(u16, bool)>,
 }
 struct Mouse(Rc<RefCell<State>>, [u8; 90]);
@@ -100,7 +102,10 @@ impl Transport for Mouse {
         };
         let r = &mut self.1;
         *r = [0; 90];
-        r[0] = if b[6..8] == [5, 0x84] && state.slot_timeouts > 0 {
+        r[0] = if b[6..8] == [2, 0x0c] && state.change_slot_on_refusal {
+            state.slot = 2;
+            5
+        } else if b[6..8] == [5, 0x84] && state.slot_timeouts > 0 {
             state.slot_timeouts -= 1;
             4
         } else {
@@ -132,6 +137,7 @@ fn mouse() -> (Link, Rc<RefCell<State>>) {
         fixed_siblings: None,
         during_witness: None,
         reject_before_send: false,
+        change_slot_on_refusal: false,
         receiver: None,
     }));
     (
@@ -259,8 +265,98 @@ fn local_inputs_outlive_the_underlying_bank_but_do_not_replace_the_runtime_guard
 }
 
 #[test]
+fn activate_only_supported_clutches_without_changing_the_sensor_or_stored_slot() -> Result<()> {
+    for pid in [0x99, 0xaa, 0xab, 0xcc, 0xcd] {
+        let p = &PRODUCTS[&pid];
+        let mut set = Profiles::default();
+        let mut layers = Layers::default();
+        for (key, binding) in [
+            (
+                "DKM_SB_02",
+                Binding {
+                    value: 400,
+                    ..Binding::new(ActionKind::DpiClutch)
+                },
+            ),
+            ("Button4", Binding::from_report(&FOUR).unwrap()),
+        ] {
+            layers[0].insert(
+                key.into(),
+                Assignment {
+                    binding,
+                    name: None,
+                },
+            );
+        }
+        set.entries.insert("Imported".into(), layers);
+        let activate = |set: &Profiles| Plan::manual(p, set, "Imported", None, Some(1), &[], false);
+        let plan = activate(&set)?.unwrap();
+        assert_eq!(plan.key_count(), 2);
+        assert_eq!(plan.dpi, None);
+        let (mut link, mouse) = mouse();
+        link.pid = pid;
+        mouse.borrow_mut().switches = [(15, 0), (4, 0)];
+        Request { plan, focus: None }.apply_on(link, &mut BTreeMap::new())?;
+        assert_eq!(mouse.borrow().values, [[6, 5, 5, 1, 144, 1, 144], FOUR]);
+        // A portable profile from a higher-DPI device cannot exceed this sensor.
+        set.entries.get_mut("Imported").unwrap()[0]
+            .get_mut("DKM_SB_02")
+            .unwrap()
+            .binding
+            .value = 50000;
+        assert_eq!(activate(&set)?.unwrap().key_count(), 1);
+        assert!(Plan::for_profile(p, &set.entries["Imported"], None)?.is_none());
+    }
+    Ok(())
+}
+#[test]
+fn wired_basilisk_requires_fresh_evidence_in_the_live_bank() -> Result<()> {
+    let p = &PRODUCTS[&0x99];
+    let mut set = Profiles::default();
+    let mut layers = Layers::default();
+    layers[1].insert(
+        "Button4".into(),
+        Assignment {
+            binding: Binding::from_report(&FOUR).unwrap(),
+            name: None,
+        },
+    );
+    set.entries.insert("Imported".into(), layers);
+    let plan = Plan::manual(p, &set, "Imported", None, Some(1), &[], false)?.unwrap();
+    for (witness, change_slot, accepted) in [
+        (TWO, false, true),
+        ([0; 7], false, false),
+        (TWO, true, false),
+    ] {
+        let (mut link, mouse) = mouse();
+        link.pid = p.pid;
+        {
+            let mut state = mouse.borrow_mut();
+            state.switches = [(4, 1), (5, 0)];
+            state.values = [[0; 7], witness];
+            state.fixed_siblings = Some([[0; 7]; 2]);
+            if change_slot {
+                state.during_witness = Some(|s| s.slot = 2);
+            }
+        }
+        let mut applied = BTreeMap::new();
+        let result = Request {
+            plan: plan.clone(),
+            focus: None,
+        }
+        .apply_on(link, &mut applied);
+        assert_eq!(result.is_ok(), accepted);
+        assert_eq!(applied.contains_key(&p.pid), accepted);
+        let state = mouse.borrow();
+        assert_eq!(state.writes.len(), usize::from(accepted));
+        assert_eq!(state.values[0], if accepted { FOUR } else { [0; 7] });
+        assert_eq!(state.values[1], witness);
+    }
+    Ok(())
+}
+#[test]
 fn manual_tilts_address_the_live_switch_and_layer_not_the_output_id() -> Result<()> {
-    for pid in [0x8f, 0x90] {
+    for pid in [0x8f, 0x90, 0x99] {
         let p = &PRODUCTS[&pid];
         let mut set = Profiles::default();
         let mut layers = Layers::default();
@@ -709,6 +805,21 @@ fn refused_dispatch_does_not_restore_a_button_the_mouse_never_received() -> Resu
     Ok(())
 }
 
+#[test]
+fn rejected_set_keeps_its_status_when_a_slot_change_also_blocks_recovery() -> Result<()> {
+    let (link, device) = mouse();
+    let pid = link.pid;
+    device.borrow_mut().change_slot_on_refusal = true;
+    let mut profiles = BTreeMap::new();
+    let error = request()?.apply_on(link, &mut profiles).err().unwrap();
+    assert!(format!("{error:#}").contains("Could not verify restoration"));
+    assert_eq!(error.downcast_ref::<Step>(), Some(&Step::Write));
+    let status = error.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+    assert_eq!(status.code_for(pid), Some(5));
+    assert_eq!(device.borrow().writes.len(), 1);
+    assert!(profiles.is_empty());
+    Ok(())
+}
 #[test]
 fn lost_ack_restores_the_observed_changes_in_reverse_order() -> Result<()> {
     let (link, device) = mouse();

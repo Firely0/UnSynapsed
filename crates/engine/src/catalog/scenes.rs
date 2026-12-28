@@ -22,10 +22,8 @@ pub use device_management::{
     with_device_target,
 };
 mod management;
-pub use management::{MANAGEMENT_DISABLED, with_management};
-pub(crate) use management::{
-    require_device_management, require_management, require_transport_management,
-};
+pub use management::{MANAGEMENT_DISABLED, require_management, with_management};
+pub(crate) use management::{require_device_management, require_transport_management};
 mod matrix;
 pub use matrix::FrameIssue;
 pub(crate) use matrix::supports_edition;

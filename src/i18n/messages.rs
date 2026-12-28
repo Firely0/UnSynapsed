@@ -1573,15 +1573,50 @@ mod tests {
     }
 
     #[test]
+    fn wayland_playback_errors_include_the_localized_settings_path() {
+        let previous = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            for cause in [
+                "More than one keyboard interface matches. Identify the keyboard in Settings > Devices > Linux device permissions.",
+                "Linux dropped input events. Start playback again.",
+                "Paired keys must share a Linux input interface",
+                "This Linux input also controls an unsupported device.",
+                "Could not release the Linux input device",
+                "Two devices use the same source key",
+                "Linux key playback stopped",
+                "Invalid Linux switch state",
+                "Invalid paired key transition",
+            ] {
+                let error = format!("Local key playback stopped. {cause}");
+                let translated = trf!("Local key playback stopped. {0}", tr(cause));
+                assert_eq!(notice(&error), translated, "{language:?}");
+                if language != Language::English {
+                    assert_ne!(tr(cause), cause, "{language:?}");
+                }
+                if cause.contains("Identify the keyboard") {
+                    for label in ["Settings", "Devices", "Linux device permissions"] {
+                        assert!(translated.contains(tr(label)), "{language:?} {label}");
+                    }
+                }
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn wayland_screencast_errors_translate_context_and_cause() {
         let previous = Language::current();
         for &language in Language::ALL {
             language.activate();
             for cause in [
                 "This desktop needs the ScreenCast portal",
+                "This desktop needs an app ID. Go to Settings > Devices > Wayland, add the portal entry and retry.",
                 "Wayland Ambient needs an unlocked, active desktop session with logind.",
                 "Wayland Ambient requires PipeWire 0.3.50 or later.",
                 "Desktop permission denied or cancelled.",
+                "The desktop portal could not start this feature.",
+                "The desktop portal did not respond in time. Try again.",
                 "The desktop closed the session.",
                 "Desktop portal disconnected",
                 "Could not read the selected screen region.",

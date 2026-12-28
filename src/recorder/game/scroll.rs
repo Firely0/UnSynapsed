@@ -32,15 +32,15 @@ impl Input {
 }
 
 const LIMIT: usize = 256;
-#[derive(Default)]
-struct Turns {
+#[derive(Default, Debug)]
+pub(super) struct Turns {
     residual: [i64; 2],
     queued: Vec<Step>,
     overflow: bool,
 }
 impl Turns {
     // Convert high-resolution fractions into complete detents on each axis.
-    fn add(&mut self, horizontal: bool, amount: i64, unit: i64) {
+    pub(super) fn add(&mut self, horizontal: bool, amount: i64, unit: i64) {
         let slot = &mut self.residual[horizontal as usize];
         let delta = slot.saturating_add(amount);
         *slot = delta % unit;
@@ -59,7 +59,7 @@ impl Turns {
             n as usize,
         ));
     }
-    fn take(&mut self) -> Result<Vec<Step>> {
+    pub(super) fn take(&mut self) -> Result<Vec<Step>> {
         ensure!(
             !self.overflow,
             "Too many wheel turns to record reliably. Try a slower take."

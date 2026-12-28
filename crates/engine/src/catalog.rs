@@ -2412,6 +2412,7 @@ impl Control {
         // proves that the command completed, even if the GET then fails.
         *evidence = Some(WriteEvidence::Sent);
         let actual = match self {
+            _ if self.keyboard_backlight(l.pid) => self.backlight_after_write(l, slot, old),
             Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. }
@@ -3500,6 +3501,88 @@ mod tests {
             Ok(b)
         }
     }
+    #[test]
+    fn keyboard_brightness_rechecks_only_the_same_slot_after_one_acknowledged_write() {
+        struct Backlight {
+            sim: Simulated,
+            reads: usize,
+            case: &'static str,
+        }
+        impl crate::link::Transport for Backlight {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                if !self.sim.writes.borrow().is_empty() && b[7] == 0x84 {
+                    self.reads += 1;
+                    match (self.case, self.reads, b[6]) {
+                        ("timeout", 1, 5) | ("timeout", 3, 15) | ("offline", _, _) => {
+                            bail!("USB timeout")
+                        }
+                        ("stale", 2 | 5 | 8, 15) => {
+                            self.sim.values.insert(key(b), vec![1, 5, 127]);
+                        }
+                        ("stale", 11, 15) => {
+                            self.sim.values.insert(key(b), vec![1, 5, 0]);
+                        }
+                        ("switch", 3, 5) => {
+                            self.sim.values.insert(key(b), vec![2]);
+                        }
+                        ("external", 2, 15) => {
+                            self.sim.values.insert(key(b), vec![1, 5, 64]);
+                        }
+                        ("switch" | "external", 4.., _) => panic!("must stop after a conflict"),
+                        _ => (),
+                    }
+                }
+                self.sim.send(b)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.sim.recv()
+            }
+        }
+        let pid = 0x0228;
+        let control = Control::Brightness {
+            tx: 0x1f,
+            extended: true,
+            zone: 5,
+        };
+        let previous = Value::Brightness(127);
+        for case in ["timeout", "stale", "switch", "external", "offline"] {
+            let mut sim = Simulated::default();
+            sim.values.insert((5, 4, 0, 0), vec![1]);
+            let writes = sim.writes.clone();
+            let io = Box::new(Backlight {
+                sim,
+                case,
+                reads: 0,
+            });
+            let mut session =
+                Session::from_controls(Link { pid, io }, vec![(control, previous)], Some(1));
+            let mut evidence = None;
+            let result = session.apply_observed(
+                Change {
+                    pid,
+                    control,
+                    previous,
+                    next: Value::Brightness(0),
+                },
+                &mut evidence,
+            );
+            assert_eq!(*writes.borrow(), [vec![0x1f, 15, 4, 1, 5, 0]], "{case}");
+            assert_eq!(
+                result.is_ok(),
+                matches!(case, "timeout" | "stale"),
+                "{case}: {result:?}"
+            );
+            assert_eq!(
+                evidence,
+                match case {
+                    "external" => Some(WriteEvidence::Different(Value::Brightness(64))),
+                    "offline" | "switch" => Some(WriteEvidence::Sent),
+                    _ => None,
+                }
+            );
+        }
+    }
+
     #[test]
     fn keyboard_brightness_targets_the_reviewed_backlight_instead_of_live_zero() -> Result<()> {
         // 0228 can ACK 0F/04 on selector zero and continue to report 100%.

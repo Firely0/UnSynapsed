@@ -12,6 +12,23 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+fn session_actions(p: &Product) -> Vec<&'static str> {
+    let mut actions = p.separate_actions().to_vec();
+    if p.family != "Laptop" {
+        return actions;
+    }
+    if catalog::system::cooling::hyperboost::host_supported(p.pid) {
+        actions.push(
+            "HyperBoost (requires a compatible GPU, firmware, AC power and Laptop Cooling Pad)",
+        );
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if crate::product::function_row::software_media(p) {
+        actions.push("Multimedia keys (F1–F11 shortcuts while UnSynapsed runs)");
+    }
+    actions
+}
+
 fn connection(p: &Product) -> Value {
     let dedicated = ROUTES.iter().find(|r| r.pid == p.pid);
     let mut local = vec![];
@@ -147,7 +164,7 @@ fn connection(p: &Product) -> Value {
         "profile_route": profile_route,
         "hardware": p.has_hardware(),
         "writable": p.can_write(),
-        "separate_actions": p.separate_actions(),
+        "separate_actions": session_actions(p),
         "headset_restore": if catalog::restore::headset(p.pid) {
             p.controls.iter().copied().filter(|&c| catalog::restore::audio_setting(c)
                 && catalog::restore::eligible(p.pid, c)
@@ -197,6 +214,7 @@ fn connection(p: &Product) -> Value {
     } else {
         None
     });
+    add_wayland_game_input(p, &mut result);
     if p.controls.contains(&catalog::Control::SmartDimming)
         && let Some(route) = catalog::smart_dimming::experimental_route(p.pid)
     {
@@ -243,6 +261,14 @@ fn connection(p: &Product) -> Value {
     result
 }
 
+// Advertise the compiled Linux route, never a live permission. A Bluetooth
+// connection or a shared catalog ID cannot identify the selected USB input.
+fn add_wayland_game_input(p: &Product, result: &mut Value) {
+    if crate::game_keys::wayland_usb_game_input(p) {
+        result["wayland_usb_game_input"] = true.into();
+    }
+}
+
 fn desktop_inputs(p: &Product) -> impl Iterator<Item = &str> {
     p.layout()
         .buttons
@@ -265,7 +291,7 @@ pub fn catalog_input_count(p: &Product) -> usize {
 // onboard table, neither of which covers all historical connections.
 fn additional(p: &Product) -> Value {
     let local = desktop_inputs(p).collect::<Vec<_>>();
-    json!({
+    let mut result = json!({
         "pid": format!("{:04X}", p.pid),
         "name": p.name,
         "family": p.family,
@@ -278,7 +304,9 @@ fn additional(p: &Product) -> Value {
         "desktop_inputs": local,
         "input_test": p.controller_test_only(),
         "system_audio": catalog::levels::standalone(p.pid),
-    })
+    });
+    add_wayland_game_input(p, &mut result);
+    result
 }
 
 pub fn report() -> Value {
@@ -303,7 +331,7 @@ pub fn report() -> Value {
         devices += usize::from(hardware);
         writable += usize::from(can_write);
         actions +=
-            usize::from(can_write || variants.iter().any(|p| !p.separate_actions().is_empty()));
+            usize::from(can_write || variants.iter().any(|p| !session_actions(p).is_empty()));
         let memory = catalog::onboard::MODELS[&model];
         let mut addresses = std::collections::BTreeMap::new();
         let mut excluded = vec![];
@@ -473,6 +501,60 @@ mod tests {
         assert_eq!(routes["02D6"], "software");
         assert_eq!(routes["02E3"], "firmware");
         assert_eq!(routes["0113"], "software");
+    }
+
+    #[test]
+    fn blade_sessions_describe_the_host_without_promising_hardware_fn_writes() {
+        let mut boost = Vec::new();
+        let mut media = 0;
+        for p in PRODUCTS.values() {
+            let actions = session_actions(p);
+            if actions.iter().any(|a| a.starts_with("HyperBoost (")) {
+                boost.push(p.pid);
+            }
+            if actions.iter().any(|a| a.starts_with("Multimedia keys (")) {
+                assert_eq!(p.family, "Laptop");
+                assert!(
+                    p.controls
+                        .iter()
+                        .all(|c| !matches!(c, Control::FunctionRow { .. }))
+                );
+                media += 1;
+            }
+        }
+        if cfg!(any(windows, target_os = "linux")) {
+            boost.sort_unstable();
+            assert_eq!(boost, [0x29f, 0x2b7, 0x2c6, 0x2e0]);
+            assert_eq!(media, 36);
+        } else {
+            assert!(boost.is_empty() && media == 0);
+        }
+    }
+
+    #[test]
+    fn wayland_input_cannot_spread_to_other_connections_or_platforms() {
+        let audit = report();
+        let current = audit["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["connections"].as_array().unwrap());
+        let mut ids = std::collections::BTreeSet::new();
+        for route in current.chain(audit["additional_connections"].as_array().unwrap()) {
+            if let Some(supported) = route.get("wayland_usb_game_input") {
+                assert_eq!(supported.as_bool(), Some(true));
+                let pid = route["pid"].as_str().unwrap();
+                assert_eq!(route["connection"], format!("USB 1532:{pid}"));
+                assert_ne!(route["transport"], "Shared");
+                ids.insert(pid);
+            }
+        }
+        if cfg!(target_os = "linux") {
+            assert!(ids.contains("010D") && ids.contains("0113"));
+            assert!(!ids.contains("02D6"));
+        } else {
+            assert!(ids.is_empty());
+        }
     }
 
     #[test]

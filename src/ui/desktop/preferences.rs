@@ -132,6 +132,10 @@ struct Preferences {
     tested_switches: BTreeMap<String, std::collections::BTreeSet<u8>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     local_playback: BTreeMap<u16, crate::catalog::onboard::local::Automatic>,
+    // An imported profile can describe the Fn layout. Only a choice made
+    // on this computer may reserve desktop F keys.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    media_rows: BTreeMap<u16, std::collections::BTreeSet<String>>,
     #[serde(alias = "headset_restore", skip_serializing_if = "BTreeMap::is_empty")]
     device_restore: crate::catalog::restore::Book,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,6 +218,7 @@ impl Default for Preferences {
             hue: Default::default(),
             tested_switches: Default::default(),
             local_playback: Default::default(),
+            media_rows: Default::default(),
             device_restore: Default::default(),
             active_profiles: Default::default(),
             mouse_settings: Default::default(),
@@ -516,6 +521,23 @@ fn launch_entry(exe: &Path, request: Option<bool>) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(in crate::ui) fn desktop_exec(exe: &str, argument: Option<&'static str>) -> String {
+    // Exec is a desktop-entry argument, with desktop string escaping applied last.
+    let mut exec = String::new();
+    for c in exe.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            exec.push('\\');
+        }
+        if c == '%' {
+            exec.push('%');
+        }
+        exec.push(c);
+    }
+    let exec = exec.replace('\\', "\\\\");
+    let extra = argument.map(|flag| format!(" {flag}")).unwrap_or_default();
+    format!("\"{exec}\"{extra}")
+}
 #[cfg(not(windows))]
 fn launch_entry(exe: &Path, request: Option<bool>) -> Result<bool> {
     let base =
@@ -551,23 +573,9 @@ fn launch_entry(exe: &Path, request: Option<bool>) -> Result<bool> {
     };
     #[cfg(target_os = "linux")]
     let (path, body) = {
-        // Exec is a desktop-entry argument, with desktop string escaping applied last.
-        let mut exec = String::new();
-        for c in exe.chars() {
-            if matches!(c, '\\' | '"' | '$' | '`') {
-                exec.push('\\');
-            }
-            if c == '%' {
-                exec.push('%');
-            }
-            exec.push(c);
-        }
-        let exec = exec.replace('\\', "\\\\");
-        let extra = crate::update::launch_argument()
-            .map(|flag| format!(" {flag}"))
-            .unwrap_or_default();
+        let exec = desktop_exec(exe, crate::update::launch_argument());
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName={label}\nExec=\"{exec}\"{extra}\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName={label}\nExec={exec}\nTerminal=false\n"
         );
         (
             base.config_dir().join(format!("autostart/{label}.desktop")),
@@ -578,14 +586,26 @@ fn launch_entry(exe: &Path, request: Option<bool>) -> Result<bool> {
 }
 #[cfg(any(not(windows), test))]
 fn sign_in_file(path: &Path, body: &str, request: Option<bool>) -> Result<bool> {
+    personal_entry(path, body, request)?
+        .ok_or_else(|| anyhow::anyhow!("A different sign-in entry exists at {}", path.display()))
+}
+/// Compare exact contents. Never follow a link, replace an existing entry,
+/// or remove a file written for another executable.
+#[cfg(any(not(windows), test))]
+pub(in crate::ui) fn personal_entry(
+    path: &Path,
+    body: &str,
+    request: Option<bool>,
+) -> Result<Option<bool>> {
     use std::io::Write;
     let active = match fs::symlink_metadata(path) {
         Ok(meta) => {
-            ensure!(
-                meta.is_file() && fs::read(path)? == body.as_bytes(),
-                "A different sign-in entry exists at {}",
-                path.display()
-            );
+            if !meta.is_file()
+                || meta.len() != body.len() as u64
+                || fs::read(path)? != body.as_bytes()
+            {
+                return Ok(None);
+            }
             true
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -603,9 +623,9 @@ fn sign_in_file(path: &Path, body: &str, request: Option<bool>) -> Result<bool> 
         } else {
             fs::remove_file(path)?;
         }
-        return sign_in_file(path, body, None);
+        return personal_entry(path, body, None);
     }
-    Ok(active)
+    Ok(Some(active))
 }
 
 enum TargetPage {
@@ -943,6 +963,28 @@ impl App {
         let mut next = self.desk.prefs.data.clone();
         edit(&mut next.device_restore);
         self.store_preferences(next);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::ui) fn media_approved(&self, pid: u16, profile: &str) -> bool {
+        self.desk
+            .prefs
+            .data
+            .media_rows
+            .get(&pid)
+            .is_some_and(|names| names.contains(profile))
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::ui) fn approve_media(&mut self, pid: u16, profile: String, allow: bool) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        if allow {
+            next.media_rows.entry(pid).or_default().insert(profile);
+        } else if let Some(names) = next.media_rows.get_mut(&pid) {
+            names.remove(&profile);
+            if names.is_empty() {
+                next.media_rows.remove(&pid);
+            }
+        }
+        self.store_preferences(next)
     }
     pub(in crate::ui) fn local_approvals(
         &self,

@@ -365,14 +365,11 @@ impl App {
                         export = ui
                             .add_enabled_ui(self.ready(), |ui| command(ui, text).clicked())
                             .inner;
-                        if let Some(i) = self.library.profiles.iter().position(|p| {
-                            p.target == Target::Mouse
-                                && self.library.onboard.get(&d.slot) == Some(&p.name)
-                        }) && self.mouse_selection(i).is_some()
+                        if let Some(selection) = self.mouse_slot_selection(d.slot)
                             && self.ready()
                             && command(ui, trf!("Switch to slot {0}", d.slot)).clicked()
                         {
-                            activate = Some(i);
+                            activate = Some(selection);
                         }
                         tr("Review")
                     }
@@ -395,8 +392,8 @@ impl App {
             }
             return;
         }
-        if let Some(i) = activate {
-            self.choose_mouse(i);
+        if let Some(selection) = activate {
+            self.request_switch(selection);
             return;
         }
         if back {

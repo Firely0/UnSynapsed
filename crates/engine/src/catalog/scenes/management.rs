@@ -41,7 +41,7 @@ pub(super) fn revoked() -> bool {
 pub const MANAGEMENT_DISABLED: &str =
     "This operation includes lighting. Enable Manage device lighting in Settings → Lighting first.";
 
-pub(crate) fn require_management() -> anyhow::Result<()> {
+pub fn require_management() -> anyhow::Result<()> {
     anyhow::ensure!(!revoked(), MANAGEMENT_DISABLED);
     anyhow::ensure!(
         super::device_management::current_allowed(BLOCKED.with_borrow(Option::is_some)),

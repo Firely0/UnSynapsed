@@ -59,6 +59,8 @@ mod switching;
 mod sync;
 mod units;
 mod updates;
+#[cfg(target_os = "linux")]
+mod wayland;
 mod welcome;
 mod window;
 mod wireless;
@@ -434,7 +436,6 @@ impl App {
     fn send(&mut self, job: Job) {
         // A new UI operation invalidates a held wheel gesture. Its own
         // request temporarily takes the gesture out of Shortcuts.
-        #[cfg(any(windows, target_os = "macos"))]
         self.stop_fly();
         // Auto-detect on an already open route is a read. Reopening it
         // tears down local settings and would also synthesize an arrival.
@@ -1128,6 +1129,7 @@ impl App {
                 }
                 Reply::Scene(result) => self.scene_result(result),
                 Reply::SceneTokens(tokens) => self.studio.tokens(&tokens),
+                Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
                 Reply::Switched(result) => self.switched(result),
                 Reply::ObservedDpi(change) => self.notify_dpi(change.pid, change.slot, change.dpi),
                 Reply::CalibrateKeys(pid, result) => self.switch_calibration_reply(pid, result),
@@ -1164,9 +1166,9 @@ impl App {
                     Ok(_) => {}
                     Err(e) => {
                         if completed {
-                            self.hardware.message.clone_from(&e);
+                            self.hardware.message.clone_from(&e.message);
                         }
-                        self.info(e);
+                        self.info(e.message);
                     }
                 },
                 Reply::LiveButtonUpload(request) => {
@@ -1230,7 +1232,6 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        #[cfg(any(windows, target_os = "macos"))]
                         self.stop_fly();
                         self.msg = e;
                     }

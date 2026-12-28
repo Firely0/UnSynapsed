@@ -4,7 +4,7 @@
 pub(crate) mod consent;
 mod desktop;
 mod detail;
-pub(crate) use desktop::X11Session;
+pub(crate) use desktop::{X11Session, monitor as login_monitor};
 mod formats;
 mod frame;
 mod pipewire;

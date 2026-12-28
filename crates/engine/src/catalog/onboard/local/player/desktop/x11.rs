@@ -121,7 +121,7 @@ impl Desktop {
             .check()?;
         Ok(())
     }
-    fn keyboard(&self, code: Option<u16>, pressed: bool) -> Result<()> {
+    pub(super) fn keyboard(&self, code: Option<u16>, pressed: bool) -> Result<()> {
         let key = code
             .and_then(|c| u8::try_from(c + 8).ok())
             .context("This shortcut key has no X11 mapping")?;

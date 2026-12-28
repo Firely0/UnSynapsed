@@ -1,14 +1,27 @@
 //! Device shortcuts need only the GlobalShortcuts portal. A separately
-//! approved RemoteDesktop session is restricted to macro playback.
+//! approved RemoteDesktop session is used for playback. Clipboard text
+//! and absolute pointer movement require their own capabilities.
+//! An opted-in USB session has its own triggers and delivery lifetime.
+//! A failed or revoked portal grant never switches to it.
 use super::*;
+mod clipboard;
+mod device;
 mod keymap;
+mod native;
+mod pointer;
+mod sensor;
+mod status;
+use crate::wayland::portal as xdg;
 use anyhow::{Context as _, Result, bail, ensure};
 use futures_lite::{StreamExt, future};
 use keymap::Keymap;
+pub use sensor::Sensor;
+pub use status::{DesktopCheck, InputEvent, InputKind, NodeAccess};
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+pub use xdg::APP_ID;
 use zbus::{
     Connection, MatchRule, Message, MessageStream,
     message::Type,
@@ -17,9 +30,10 @@ use zbus::{
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const DBUS: &str = "org.freedesktop.DBus";
-pub const NOTICE: &str = "On Wayland, approve the suggested profile, lighting or macro shortcuts. Only macros need keyboard and pointer control. Playback follows focus, even if you switch windows.";
+pub const NOTICE: &str = "Approve shortcuts on Wayland. Playback needs input access and may follow focus between windows. Text needs the clipboard. Choose a monitor for pointer positions.";
 pub const PENDING: &str = "Waiting for Wayland shortcut approval.";
-pub(crate) const REQUIREMENTS: &str = "Wayland supports profile, lighting and brightness shortcuts. Macros require an unmodified function key.";
+pub(crate) const REQUIREMENTS: &str =
+    "Choose a supported Wayland shortcut. Playback requires a function key without modifiers.";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
 const GLOBAL: &str = "org.freedesktop.portal.GlobalShortcuts";
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
@@ -29,31 +43,10 @@ type Options<'a> = std::collections::HashMap<&'a str, Value<'a>>;
 type Fields = std::collections::HashMap<String, OwnedValue>;
 type Path = OwnedObjectPath;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum Kind {
-    Macro,
-    Profile,
-    Lighting,
-}
-impl Kind {
-    pub fn accepts(self, key: Chord) -> bool {
-        key.valid() && (self != Self::Macro || key.mods == 0)
-    }
-    fn id(self, key: Chord) -> String {
-        match self {
-            Self::Macro => key.label(),
-            Self::Profile => format!("profile_{}_{}", key.mods, key.usage),
-            Self::Lighting => format!("lighting_{}_{}", key.mods, key.usage),
-        }
-    }
-    fn description(self) -> &'static str {
-        match self {
-            Self::Macro => "macro",
-            Self::Profile => "profile shortcut",
-            Self::Lighting => "lighting shortcut",
-        }
-    }
-}
+mod routes;
+use crate::catalog::units::Unit;
+pub use device::{FUNCTION_ONLY, trigger as usb_trigger};
+pub use routes::Kind;
 type Routes = BTreeMap<Chord, Kind>;
 
 pub fn session() -> bool {
@@ -63,6 +56,87 @@ pub fn session() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn request_only_the_inputs_needed_by_bound_actions() {
+        let requested = |keys: &Routes, bound: &BTreeSet<_>| Needs::routes(keys, bound).input;
+        let media = Chord { usage: 58, mods: 0 };
+        let mouse = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let text = Chord {
+            usage: 105,
+            mods: 0,
+        };
+        let profile = Chord {
+            usage: 106,
+            mods: 0,
+        };
+        let keys = Routes::from([
+            (media, Kind::Media),
+            (mouse, Kind::Mouse),
+            (text, Kind::Text),
+            (profile, Kind::Profile),
+        ]);
+        assert_eq!(requested(&keys, &BTreeSet::from([profile])), 0);
+        assert_eq!(requested(&keys, &BTreeSet::from([profile, media, text])), 1);
+        assert_eq!(requested(&keys, &BTreeSet::from([profile, mouse])), 2);
+        assert_eq!(requested(&keys, &BTreeSet::from([text, mouse])), 3);
+        assert_eq!(
+            Kind::Timeline {
+                text: false,
+                pointer: true
+            }
+            .input(),
+            3
+        );
+    }
+
+    #[test]
+    fn partial_input_approval_does_not_start_an_incompatible_timeline() {
+        use crate::bindings::Step;
+        use crate::catalog::levels::MicAction;
+        let key = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let audio = [Step::Audio(MicAction::Toggle)];
+        let keys = [Step::Down(4), Step::Up(4)];
+        let pointer = [Step::HorizontalWheel(true)];
+        let mixed = [Step::Down(4), Step::Wheel(true), Step::Up(4)];
+        let kinds = [
+            Kind::timeline(&audio),
+            Kind::timeline(&keys),
+            Kind::timeline(&pointer),
+            Kind::timeline(&mixed),
+            Kind::Scroll,
+        ];
+        assert_eq!(kinds.map(Kind::input), [0, 1, 2, 3, 2]);
+        assert_eq!(
+            kinds
+                .map(|k| k.id(key))
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            kinds.len()
+        );
+        let state = Arc::new(State::default());
+        let mut access = Access::commands(&state);
+        access.check_timeline(&audio).unwrap();
+        assert!(access.check_timeline(&keys).is_err());
+        access.input = routes::KEYBOARD;
+        assert_eq!(access.unavailable(Kind::Scroll), Some(POINTER_REQUIRED));
+        access.check_timeline(&keys).unwrap();
+        assert!(access.check_timeline(&mixed).is_err());
+        assert!(access.check_timeline(&[Step::Text("Ω".into())]).is_err());
+        access.input = routes::POINTER;
+        access.check_timeline(&pointer).unwrap();
+        assert!(access.check_timeline(&[Step::Cursor(1, 1)]).is_err());
+        access.input = routes::POINTER | routes::KEYBOARD;
+        access.check_timeline(&mixed).unwrap();
+        assert!(access.restrict(kinds[1]).check_timeline(&pointer).is_err());
+        assert!(access.restrict(kinds[2]).check_timeline(&keys).is_err());
+    }
     #[test]
     fn activation_is_edge_triggered_and_release_is_independent() {
         let state = State::default();
@@ -186,6 +260,7 @@ mod tests {
             playback: Ok(None),
         }));
         let listener = Listener {
+            source: None,
             keys,
             state: state.clone(),
             _cancel: cancel,
@@ -209,6 +284,20 @@ mod tests {
         assert!(listener.error(profile).is_some());
     }
 
+    #[test]
+    fn media_shortcuts_cannot_inherit_macro_or_lighting_grants() {
+        let f1 = Chord { usage: 58, mods: 0 };
+        assert!(Kind::Media.accepts(f1));
+        assert!(Kind::Media.remote());
+        assert!(!Kind::Media.accepts(Chord { usage: 58, mods: 1 }));
+        assert!(!Kind::Media.accepts(Chord {
+            usage: 104,
+            mods: 0
+        }));
+        for other in [Kind::Macro, Kind::Profile, Kind::Lighting] {
+            assert_ne!(Kind::Media.id(f1), other.id(f1));
+        }
+    }
     #[test]
     fn modified_shortcuts_match_exactly_across_desktop_formats() {
         let map = Keymap::default();
@@ -277,13 +366,14 @@ mod tests {
             ],
         );
         assert_eq!(bound, BTreeSet::from([profile, lighting]));
-        assert!(!needs_playback(&keys, &bound));
-        assert!(needs_playback(&keys, &BTreeSet::from([macro_key])));
+        assert_eq!(Needs::routes(&keys, &bound).input, 0);
+        assert_ne!(Needs::routes(&keys, &BTreeSet::from([macro_key])).input, 0);
 
         let state = Arc::new(State::default());
         let (cancel, _stop) = tokio::sync::oneshot::channel();
         let registry = Registry {
             portal: Some(Listener {
+                source: None,
                 keys,
                 state: state.clone(),
                 _cancel: cancel,
@@ -358,6 +448,7 @@ struct State {
     held: Mutex<BTreeMap<Chord, Instant>>,
     unavailable: OnceLock<BTreeSet<u8>>,
     closed: AtomicBool,
+    window_seen: AtomicBool,
     playback_ended: AtomicBool,
     status: Mutex<Option<Result<Grant, String>>>,
 }
@@ -388,15 +479,36 @@ impl State {
         // Stop existing workers and queued macro starts, preserve approved
         // device actions and their repeat suppression. Never prompt again.
         self.playback_ended.store(true, Ordering::SeqCst);
-        enabled.retain(|_, key| keys.get(key) != Some(&Kind::Macro));
+        enabled.retain(|_, key| !keys.get(key).is_some_and(|kind| kind.playback()));
         self.held
             .lock()
             .unwrap()
-            .retain(|key, _| keys.get(key) != Some(&Kind::Macro));
+            .retain(|key, _| !keys.get(key).is_some_and(|kind| kind.playback()));
         if let Some(Ok(grant)) = &mut *self.status.lock().unwrap() {
             grant.playback =
                 Err("Desktop access ended. Enable the shortcut again to reconnect.".into());
         }
+    }
+}
+
+/// A device action follows only this approved activation until release.
+#[derive(Clone)]
+pub struct Hold {
+    state: std::sync::Weak<State>,
+    chord: Chord,
+    at: Instant,
+}
+impl Hold {
+    pub(crate) fn valid(&self) -> bool {
+        self.state
+            .upgrade()
+            .is_some_and(|s| !s.closed.load(Ordering::SeqCst))
+    }
+    pub(crate) fn pressed(&self) -> bool {
+        self.state.upgrade().is_some_and(|s| {
+            !s.closed.load(Ordering::SeqCst)
+                && s.held.lock().unwrap().get(&self.chord) == Some(&self.at)
+        })
     }
 }
 
@@ -406,51 +518,91 @@ struct Grant {
 }
 
 pub(super) struct Listener {
+    source: Option<Unit>,
     pub(super) keys: Routes,
     state: Arc<State>,
     _cancel: tokio::sync::oneshot::Sender<()>,
 }
+fn portal_error(prefix: &str, error: anyhow::Error) -> String {
+    if error
+        .downcast_ref::<zbus::Error>()
+        .is_some_and(xdg::missing)
+    {
+        xdg::SETUP.into()
+    } else {
+        format!("{prefix} {error:#}")
+    }
+}
+fn spawn<F: Future<Output = Result<()>>>(
+    state: Arc<State>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    wake: Wake,
+    run: impl FnOnce(Arc<State>) -> F + Send + 'static,
+) {
+    let shared = state.clone();
+    let started = std::thread::Builder::new()
+        .name("Wayland shortcuts".into())
+        .spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| {
+                    rt.block_on(future::race(
+                        async {
+                            let _ = stop.await;
+                            Ok(())
+                        },
+                        run(state.clone()),
+                    ))
+                });
+            state.closed.store(true, Ordering::SeqCst);
+            if let Err(e) = result {
+                *state.status.lock().unwrap() =
+                    Some(Err(portal_error("Wayland shortcut access failed.", e)));
+                wake.now();
+            }
+        });
+    if let Err(e) = started {
+        shared.closed.store(true, Ordering::SeqCst);
+        *shared.status.lock().unwrap() = Some(Err(e.to_string()));
+    }
+}
+
 impl Listener {
-    pub(super) fn start(keys: Routes, events: Events) -> Self {
+    pub(super) fn start(keys: Routes, events: Events, source: Option<Unit>) -> Self {
         let (send, stop) = tokio::sync::oneshot::channel();
         let state = Arc::new(State::default());
         let listener = Self {
+            source,
             keys: keys.clone(),
             state: state.clone(),
             _cancel: send,
         };
-        let started = std::thread::Builder::new()
-            .name("Wayland shortcuts".into())
-            .spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|rt| {
-                        rt.block_on(future::race(
-                            async {
-                                let _ = stop.await;
-                                Ok(())
-                            },
-                            listen(&keys, &events, &state),
-                        ))
-                    });
-                state.closed.store(true, Ordering::SeqCst);
-                if let Err(e) = result {
-                    *state.status.lock().unwrap() =
-                        Some(Err(format!("Wayland shortcut access failed. {e:#}")));
-                    events.wake.now();
-                }
-            });
-        if let Err(e) = started {
-            *listener.state.status.lock().unwrap() = Some(Err(e.to_string()));
-        }
+        spawn(state, stop, events.wake.clone(), move |state| async move {
+            match source {
+                Some(unit) => device::listen(unit, &keys, &events, &state).await,
+                None => listen(&keys, &events, &state).await,
+            }
+        });
         listener
+    }
+    pub(super) fn hold(&self, chord: Chord, at: Instant) -> Option<Hold> {
+        (self.keys.get(&chord) == Some(&Kind::Device) && self.error(chord).is_none()).then(|| {
+            Hold {
+                state: Arc::downgrade(&self.state),
+                chord,
+                at,
+            }
+        })
     }
     pub(super) fn unavailable(&self) -> Option<&BTreeSet<u8>> {
         self.state.unavailable.get()
     }
     pub(super) fn error(&self, chord: Chord) -> Option<String> {
+        if self.source.is_some() && !device::trigger(chord) {
+            return Some(device::FUNCTION_ONLY.into());
+        }
         if self
             .unavailable()
             .is_some_and(|keys| keys.contains(&chord.usage))
@@ -461,12 +613,28 @@ impl Listener {
             Some(Ok(a))
                 if a.bound.contains(&chord) && !self.state.closed.load(Ordering::SeqCst) =>
             {
-                if self.keys.get(&chord) == Some(&Kind::Macro) {
-                    a.playback.as_ref().err().cloned()
+                if self.keys.get(&chord) == Some(&Kind::Commands) {
+                    if !self.state.playable() {
+                        return Some(
+                            "Desktop access ended. Enable the shortcut again to reconnect.".into(),
+                        );
+                    }
+                    return (!crate::games::wayland::available())
+                        .then(|| "This action needs a window-aware desktop.".into());
+                }
+                if self.keys.get(&chord).is_some_and(|kind| kind.remote()) {
+                    match &a.playback {
+                        Err(message) => Some(message.clone()),
+                        Ok(None) => Some(REQUIREMENTS.into()),
+                        Ok(Some(access)) => {
+                            access.unavailable(self.keys[&chord]).map(str::to_owned)
+                        }
+                    }
                 } else {
                     None
                 }
             }
+            Some(Ok(_)) if self.source.is_some() => Some(device::ENDED.into()),
             Some(Ok(_)) => Some(format!(
                 "Assign {} in the desktop shortcut prompt.",
                 chord.label()
@@ -478,11 +646,22 @@ impl Listener {
     pub(super) fn access(&self, chord: Chord) -> Option<Access> {
         let status = self.state.status.lock().ok()?;
         let grant = status.as_ref()?.as_ref().ok()?;
+        let kind = *self.keys.get(&chord)?;
+        if kind == Kind::Commands {
+            return (self.state.playable()
+                && grant.bound.contains(&chord)
+                && crate::games::wayland::available())
+            .then(|| Access::commands(&self.state));
+        }
         let access = grant.playback.as_ref().ok()?.as_ref()?;
-        (access.active()
-            && grant.bound.contains(&chord)
-            && self.keys.get(&chord) == Some(&Kind::Macro))
-        .then(|| access.clone())
+        if !kind.remote()
+            || !access.active()
+            || !grant.bound.contains(&chord)
+            || access.unavailable(kind).is_some()
+        {
+            return None;
+        }
+        Some(access.restrict(kind))
     }
 }
 impl Drop for Listener {
@@ -491,26 +670,110 @@ impl Drop for Listener {
     }
 }
 
-#[derive(Clone)]
-pub struct Access {
-    state: std::sync::Weak<State>,
+struct Wire {
     bus: Connection,
     owner: String,
     remote: Path,
+}
+#[derive(Clone)]
+enum Transport {
+    // The approved timeline only controls devices or audio. Keep its
+    // activation and focus guard without acquiring input permissions.
+    Commands,
+    Desktop(Arc<Wire>),
+    Usb(device::Output),
+}
+#[derive(Clone)]
+pub struct Access {
+    state: std::sync::Weak<State>,
+    transport: Transport,
     activation: Option<(Chord, Instant)>,
+    window: Option<u64>,
+    input: u32,
+    display: Option<pointer::Position>,
+    clipboard: Option<clipboard::Offer>,
 }
 impl Access {
+    fn commands(state: &Arc<State>) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            transport: Transport::Commands,
+            activation: None,
+            window: None,
+            input: 0,
+            display: None,
+            clipboard: None,
+        }
+    }
+    pub(crate) fn check_timeline(&self, steps: &[crate::bindings::Step]) -> Result<()> {
+        if let Some(reason) = self.unavailable(Kind::timeline(steps)) {
+            bail!(reason);
+        }
+        Ok(())
+    }
+    fn restrict(&self, kind: Kind) -> Self {
+        let mut approved = self.clone();
+        approved.input &= kind.input();
+        if !kind.text() {
+            approved.clipboard = None;
+        }
+        if !kind.pointer() {
+            approved.display = None;
+        }
+        approved
+    }
+    fn wire(&self) -> Result<&Wire> {
+        let Transport::Desktop(wire) = &self.transport else {
+            bail!(REQUIREMENTS)
+        };
+        Ok(wire)
+    }
+    fn unavailable(&self, kind: Kind) -> Option<&'static str> {
+        if self.input & kind.input() != kind.input() {
+            Some(input_required(kind.input() & !self.input))
+        } else if kind.text()
+            && !self
+                .clipboard
+                .as_ref()
+                .is_some_and(clipboard::Offer::available)
+        {
+            Some(clipboard::DENIED)
+        } else if kind.pointer()
+            && !self
+                .display
+                .as_ref()
+                .is_some_and(pointer::Position::available)
+        {
+            Some("Choose one monitor for pointer playback.")
+        } else {
+            None
+        }
+    }
     pub fn active(&self) -> bool {
-        self.state.upgrade().is_some_and(|s| s.playable())
+        self.state.upgrade().is_some_and(|s| {
+            s.playable()
+                && ((self.activation.is_none() && self.window.is_none())
+                    || ((self.window.is_some() || matches!(self.transport, Transport::Desktop(_)))
+                        && s.accepts_window(self.window, crate::foreground::shortcut_window())))
+        })
     }
     pub fn same(&self, other: &Self) -> bool {
         self.state.ptr_eq(&other.state)
+            && self.active()
+            && other.active()
+            && (self.activation.is_none()
+                || other.activation.is_none()
+                || self.window == other.window)
     }
     /// Keep the precise activation that reached the UI. A later press of
     /// the same chord cannot turn an earlier quick tap into a held macro.
     pub fn for_press(mut self, press: Press) -> Self {
         self.activation = Some((press.key, press.at));
+        self.window = press.window;
         self
+    }
+    pub fn has_window(&self) -> bool {
+        self.window.is_some() && self.active()
     }
     pub fn pressed(&self, chord: Chord) -> bool {
         self.state
@@ -521,57 +784,63 @@ impl Access {
         // A cancelled player must still attempt to release its own holds
         // against the original session. No new actions after revocation.
         ensure!(
-            !down || self.active(),
+            !down
+                || (self.active()
+                    && (!matches!(self.transport, Transport::Usb(_)) || self.has_window())),
             "Desktop access ended. Enable the shortcut again to reconnect."
         );
         Ok(())
     }
     // Called on the playback worker, never on the UI or D-Bus thread.
-    fn notify(&self, method: &str, body: &(Path, Options<'_>, i32, u32)) -> Result<()> {
-        let bus = zbus::blocking::Connection::from(self.bus.clone());
-        bus.call_method(Some(self.owner.as_str()), ROOT, Some(REMOTE), method, body)?;
+    fn notify(&self, method: &str, code: i32, down: bool) -> Result<()> {
+        let wire = self.wire()?;
+        let bus = zbus::blocking::Connection::from(wire.bus.clone());
+        bus.call_method(
+            Some(wire.owner.as_str()),
+            ROOT,
+            Some(REMOTE),
+            method,
+            &(&wire.remote, Options::new(), code, u32::from(down)),
+        )?;
         Ok(())
     }
     pub fn key(&self, code: u16, down: bool) -> Result<()> {
+        ensure!(self.input & routes::KEYBOARD != 0, KEYBOARD_REQUIRED);
         self.check(down)?;
-        self.notify(
-            "NotifyKeyboardKeycode",
-            &(
-                self.remote.clone(),
-                Options::new(),
-                i32::from(code),
-                u32::from(down),
-            ),
-        )
+        if let Transport::Usb(out) = &self.transport {
+            return out.send(|device| device.shortcut(code, down));
+        }
+        self.notify("NotifyKeyboardKeycode", i32::from(code), down)
     }
     pub fn mouse(&self, id: u8, down: bool) -> Result<()> {
+        ensure!(self.input & routes::POINTER != 0, POINTER_REQUIRED);
         self.check(down)?;
-        let code = match id {
-            1..=5 => 0x110 + i32::from(id - 1),
+        if !down && matches!(id, 9 | 10 | 104 | 105) {
+            return Ok(());
+        }
+        if let Transport::Usb(out) = &self.transport {
+            return out.send(|device| device.mouse(id, down));
+        }
+        match id {
+            1..=6 => self.notify("NotifyPointerButton", 0x110 + i32::from(id - 1), down),
             9 | 10 | 104 | 105 => {
-                if down {
-                    let axis = u32::from(id >= 104);
-                    let steps: i32 = if matches!(id, 9 | 104) { -1 } else { 1 };
-                    let bus = zbus::blocking::Connection::from(self.bus.clone());
-                    bus.call_method(
-                        Some(self.owner.as_str()),
-                        ROOT,
-                        Some(REMOTE),
-                        "NotifyPointerAxisDiscrete",
-                        &(&self.remote, Options::new(), axis, steps),
-                    )?;
-                }
-                return Ok(());
+                let axis = u32::from(id >= 104);
+                let steps: i32 = if matches!(id, 9 | 104) { -1 } else { 1 };
+                let wire = self.wire()?;
+                let bus = zbus::blocking::Connection::from(wire.bus.clone());
+                bus.call_method(
+                    Some(wire.owner.as_str()),
+                    ROOT,
+                    Some(REMOTE),
+                    "NotifyPointerAxisDiscrete",
+                    &(&wire.remote, Options::new(), axis, steps),
+                )?;
+                Ok(())
             }
             _ => bail!("Unsupported mouse button"),
-        };
-        self.notify(
-            "NotifyPointerButton",
-            &(self.remote.clone(), Options::new(), code, u32::from(down)),
-        )
+        }
     }
 }
-
 // The same connection carries the shortcut session and the optional
 // RemoteDesktop prompt. Check shortcut changes even while waiting for a
 // response to that second prompt.
@@ -648,6 +917,7 @@ impl Portal {
             .add_arg(SERVICE)?
             .build();
         let owners = MessageStream::for_match_rule(changes, &bus, Some(8)).await?;
+        xdg::register(&bus).await;
         let version = bus
             .call_method(
                 Some(SERVICE),
@@ -718,7 +988,7 @@ impl Portal {
                 && hdr.member().is_some_and(|m| m == "Response")
             {
                 let (result, values): (u32, Fields) = msg.body().deserialize()?;
-                ensure!(result == 0, "Desktop permission denied or cancelled.");
+                xdg::response(result).map_err(anyhow::Error::msg)?;
                 return Ok(values);
             }
         }
@@ -741,7 +1011,9 @@ impl Portal {
             .await
             .with_context(|| format!("This desktop could not start {interface}.{method}"))?;
         let path = reply.body().deserialize::<Path>()?;
-        tokio::time::timeout(Duration::from_secs(120), self.response(path)).await?
+        tokio::time::timeout(Duration::from_secs(120), self.response(path))
+            .await
+            .map_err(|_| anyhow::anyhow!(xdg::TIMED_OUT))?
     }
     async fn create(&mut self, interface: &str, token: &str) -> Result<Path> {
         let options = Options::from([("session_handle_token", Value::from(token))]);
@@ -820,7 +1092,8 @@ fn matches_trigger(expected: &str, approved: &str) -> bool {
             .is_some_and(|n| display == format!("Launch ({n})"))
 }
 fn matching(map: &Keymap, keys: &Routes, entries: Vec<(String, Fields)>) -> BTreeSet<Chord> {
-    keys.keys()
+    let mut bound: BTreeSet<_> = keys
+        .keys()
         .copied()
         .filter(|c| {
             // Both the ID and displayed combination must be unique. A
@@ -843,38 +1116,89 @@ fn matching(map: &Keymap, keys: &Routes, entries: Vec<(String, Fields)>) -> BTre
             }
             accepted
         })
-        .collect()
+        .collect();
+    routes::require_all_modifiers(keys, &mut bound);
+    bound
 }
 
-async fn playback(portal: &mut Portal, state: &Arc<State>) -> Result<Access> {
+const KEYBOARD_REQUIRED: &str = "Approve keyboard input for this shortcut.";
+const POINTER_REQUIRED: &str = "Approve pointer input for this shortcut.";
+fn input_required(missing: u32) -> &'static str {
+    match missing {
+        routes::KEYBOARD => KEYBOARD_REQUIRED,
+        routes::POINTER => POINTER_REQUIRED,
+        _ => "Approve keyboard and pointer input for macro playback.",
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Needs {
+    input: u32,
+    text: bool,
+    absolute: bool,
+}
+
+impl Needs {
+    fn routes(keys: &Routes, bound: &BTreeSet<Chord>) -> Self {
+        Self::new(bound.iter().filter_map(|c| keys.get(c)).copied())
+    }
+    fn new(kinds: impl IntoIterator<Item = Kind>) -> Self {
+        let mut n = Self::default();
+        for k in kinds {
+            n.input |= k.input();
+            n.text |= k.text();
+            n.absolute |= k.pointer();
+        }
+        n
+    }
+}
+
+async fn playback(portal: &mut Portal, state: &Arc<State>, needs: Needs) -> Result<Access> {
     let remote = portal.create(REMOTE, "playback").await?;
-    // Keyboard and pointer only. Never request a screen stream or persistent token.
-    let options = Options::from([("types", Value::from(3u32))]);
+    // Never extend permissions from rejected or merely proposed actions.
+    let Needs {
+        input: requested,
+        text: wants_text,
+        absolute: wants_display,
+    } = needs;
+    let options = Options::from([("types", Value::from(requested))]);
     portal
         .request(REMOTE, "SelectDevices", &(&remote, options))
         .await?;
-    let fields = portal
+    let asked = wants_text && clipboard::Offer::request(portal, &remote).await;
+    if wants_display {
+        pointer::Display::select(portal, &remote).await?;
+    }
+    let mut fields = portal
         .request(REMOTE, "Start", &(&remote, "", Options::new()))
         .await?;
     let devices = fields
         .get("devices")
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or_default();
-    ensure!(
-        devices & 3 == 3,
-        "Approve keyboard and pointer input for macro playback."
-    );
+    let input = devices & requested;
+    ensure!(input != 0, input_required(requested));
     Ok(Access {
         state: Arc::downgrade(state),
-        bus: portal.bus.clone(),
-        owner: portal.owner.clone(),
-        remote,
+        transport: Transport::Desktop(Arc::new(Wire {
+            bus: portal.bus.clone(),
+            owner: portal.owner.clone(),
+            remote,
+        })),
         activation: None,
+        window: None,
+        input,
+        display: wants_display
+            .then(|| pointer::Display::parse(&mut fields))
+            .flatten()
+            .map(pointer::Position::Monitor),
+        clipboard: (asked
+            && fields
+                .get("clipboard_enabled")
+                .and_then(|f| bool::try_from(f).ok())
+                == Some(true))
+        .then(clipboard::Offer::default),
     })
-}
-
-fn needs_playback(keys: &Routes, bound: &BTreeSet<Chord>) -> bool {
-    bound.iter().any(|c| keys.get(c) == Some(&Kind::Macro))
 }
 
 fn proposals(keys: &Routes, map: &Keymap, state: &State) -> Vec<(String, String, String)> {
@@ -899,7 +1223,9 @@ fn proposals(keys: &Routes, map: &Keymap, state: &State) -> Vec<(String, String,
 
 async fn listen(keys: &Routes, events: &Events, state: &Arc<State>) -> Result<()> {
     ensure!(keys.iter().all(|(&c, kind)| kind.accepts(c)), REQUIREMENTS);
-    let map = Keymap::current();
+    let expanded = routes::expanded(keys)?;
+    let keys = &expanded;
+    let map = Keymap::current().await;
     let labels = proposals(keys, &map, state);
     if labels.is_empty() {
         events.wake.now();
@@ -934,18 +1260,24 @@ async fn listen(keys: &Routes, events: &Events, state: &Arc<State>) -> Result<()
         !bound.is_empty(),
         "Approve the requested shortcuts unchanged in the desktop shortcut prompt."
     );
-    let needs_remote = needs_playback(keys, &bound);
+    // Request focus tracking as soon as the desktop accepts a windowed
+    // shortcut. A playback prompt can be the last window change before the
+    // first press. Never look up a replacement target after that press.
+    if bound.iter().any(|k| keys[k].windowed()) && crate::games::wayland::available() {
+        crate::foreground::shortcut_window();
+    }
+    let needs = Needs::routes(keys, &bound);
     portal.review = Some(Review {
         session,
         map,
         keys: keys.clone(),
         bound,
     });
-    let playback = if needs_remote {
-        playback(&mut portal, state)
+    let playback = if needs.input != 0 {
+        playback(&mut portal, state, needs)
             .await
             .map(Some)
-            .map_err(|e| format!("Wayland macro access failed. {e:#}"))
+            .map_err(|e| portal_error("Wayland macro access failed.", e))
     } else {
         Ok(None)
     };
@@ -955,50 +1287,73 @@ async fn listen(keys: &Routes, events: &Events, state: &Arc<State>) -> Result<()
         .review
         .as_ref()
         .context("Desktop shortcuts changed during approval. Review the key combinations.")?;
-    let remote = playback
-        .as_ref()
-        .ok()
-        .and_then(|p| p.as_ref())
-        .map(|a| a.remote.clone());
+    let access = playback.as_ref().ok().and_then(|p| p.as_ref());
+    let remote = access.and_then(|a| a.wire().ok()).map(|w| w.remote.clone());
     let mut enabled: BTreeMap<_, _> = review
         .bound
         .iter()
-        .filter(|&&c| keys[&c] != Kind::Macro || remote.is_some())
-        .map(|&c| (keys[&c].id(c), c))
+        .filter(|&&c| {
+            !keys[&c].remote() || access.is_some_and(|a| a.unavailable(keys[&c]).is_none())
+        })
+        .map(|&c| (keys[&c].id(c), keys[&c].primary(c)))
         .collect();
+    let watch = enabled.values().any(|key| keys[key].windowed());
+    let transfers = access.filter(|a| a.clipboard.is_some()).cloned();
     *state.status.lock().unwrap() = Some(Ok(Grant {
         bound: review.bound.clone(),
         playback,
     }));
     events.wake.now();
-    loop {
-        let msg = portal.signal().await?;
-        let hdr = msg.header();
-        let member = hdr.member().map(|m| m.as_str());
-        if hdr.interface().is_some_and(|i| i == SESSION)
-            && hdr
-                .path()
-                .is_some_and(|p| remote.as_ref().is_some_and(|r| p == &**r))
-            && member == Some("Closed")
-        {
-            state.end_playback(keys, &mut enabled);
-            events.wake.now();
-            continue;
-        }
-        if hdr.interface().is_none_or(|i| i != GLOBAL) || hdr.path().is_none_or(|p| p != ROOT) {
-            continue;
-        }
-        if matches!(member, Some("Activated" | "Deactivated")) {
-            let (path, id, _, _): (Path, String, u64, Fields) = msg.body().deserialize()?;
-            // The portal timestamp has an unspecified clock origin. Use
-            // one local instant for the state transition and queued press.
-            let at = Instant::now();
-            if portal.review.as_ref().is_some_and(|r| path == r.session)
-                && let Some(&key) = enabled.get(&id)
-                && state.update(key, member == Some("Activated"), at)
+    let dispatch = async {
+        loop {
+            let msg = portal.signal().await?;
+            if let Some(transfer) = &transfers
+                && let Some(clipboard) = &transfer.clipboard
             {
-                events.notify_at(key, at);
+                clipboard.signal(&msg, transfer)?;
+            }
+            let hdr = msg.header();
+            let member = hdr.member().map(|m| m.as_str());
+            if hdr.interface().is_some_and(|i| i == SESSION)
+                && hdr
+                    .path()
+                    .is_some_and(|p| remote.as_ref().is_some_and(|r| p == &**r))
+                && member == Some("Closed")
+            {
+                state.end_playback(keys, &mut enabled);
+                events.wake.now();
+                continue;
+            }
+            if hdr.interface().is_none_or(|i| i != GLOBAL) || hdr.path().is_none_or(|p| p != ROOT) {
+                continue;
+            }
+            if matches!(member, Some("Activated" | "Deactivated")) {
+                let (path, id, _, _): (Path, String, u64, Fields) = msg.body().deserialize()?;
+                // The portal timestamp has an unspecified clock origin. Use
+                // one local instant for the state transition and queued press.
+                let at = Instant::now();
+                if portal.review.as_ref().is_some_and(|r| path == r.session)
+                    && let Some(&key) = enabled.get(&id)
+                    && state.update(key, member == Some("Activated"), at)
+                {
+                    events.notify_at(key, at);
+                }
             }
         }
+    };
+    if watch && crate::games::wayland::available() {
+        // Keep native focus warm between shortcut activations. A desktop
+        // without a helper can still grant the usual portal-only access.
+        future::race(dispatch, async {
+            loop {
+                if crate::foreground::shortcut_window().is_some() {
+                    state.window_seen.store(true, Ordering::Release);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+    } else {
+        dispatch.await
     }
 }

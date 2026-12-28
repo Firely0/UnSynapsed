@@ -151,7 +151,7 @@ impl App {
         let route = route(self.pid);
         let h = sensitivity::height(&self.p);
         let matcher_height = matcher::controls_height(ui, 520.);
-        let status_rows = mouse_status_rows(ui);
+        let status_rows = self.system_mouse_settings(ui, route.pid);
         let extra = if status_rows.is_empty() {
             0.
         } else {
@@ -193,8 +193,15 @@ impl App {
             draw_mouse_status(&mut sub, status_rows);
         }
     }
-    pub(super) fn mouse_status_rows(&self, ui: &mut Ui) {
-        let rows = mouse_status_rows(ui);
+    fn system_mouse_settings(&self, ui: &Ui, pid: u16) -> Vec<(&'static str, String, bool)> {
+        let unit = self
+            .hardware
+            .arrival(pid)
+            .filter(|_| self.hardware.inventory_current);
+        mouse_status_rows(ui, unit)
+    }
+    pub(super) fn mouse_status_rows(&self, ui: &mut Ui, pid: u16) {
+        let rows = self.system_mouse_settings(ui, pid);
         draw_mouse_status(ui, rows);
     }
     pub(super) fn properties_icon(&mut self, ui: &Ui, center: Pos2) {
@@ -1099,9 +1106,9 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
     Language::English.activate();
 }
 
-// OS settings apply to all mice in this desktop session. Cache per app
-// context, never poll external utilities on a timer or from a paint callback.
-use crate::launcher::properties::mouse_status::{self, MouseStatus};
+// Plasma and Sway may use a different pointer speed on each mouse.
+// Keep even a pending response with the exact USB arrival that requested it.
+use crate::launcher::properties::mouse_status::MouseStatus;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Default)]
@@ -1134,12 +1141,15 @@ impl MouseStatusCache {
     }
 }
 
-fn mouse_status_rows(ui: &Ui) -> Vec<(&'static str, String, bool)> {
+fn mouse_status_rows(
+    ui: &Ui,
+    unit: Option<crate::catalog::units::Unit>,
+) -> Vec<(&'static str, String, bool)> {
     let frame = ui.ctx().cumulative_frame_nr();
     let focused = ui.input(|i| i.focused);
     let (value, pending) = ui.data_mut(|data| {
-        let cache =
-            data.get_temp_mut_or_default::<MouseStatusCache>(Id::new("system-mouse-settings"));
+        let cache = data
+            .get_temp_mut_or_default::<MouseStatusCache>(Id::new(("system-mouse-settings", unit)));
         let pending = cache.visit(frame, focused);
         (cache.value.clone(), pending)
     });
@@ -1152,7 +1162,11 @@ fn mouse_status_rows(ui: &Ui) -> Vec<(&'static str, String, bool)> {
                 let value = if cfg!(test) {
                     MouseStatus::default()
                 } else {
-                    mouse_status::read()
+                    #[cfg(target_os = "linux")]
+                    let value = crate::games::wayland::mouse_status(unit);
+                    #[cfg(not(target_os = "linux"))]
+                    let value = crate::launcher::properties::mouse_status::read();
+                    value
                 };
                 let _ = result.set(value);
                 ctx.request_repaint();

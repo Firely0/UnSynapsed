@@ -1,11 +1,23 @@
 //! One visible, explicitly armed game take. A function key starts the timer
 //! only in the chosen foreground game. A change of window ends the take.
 use super::{Movement, Recorder, Step, egui};
+use crate::i18n::trf;
 use crate::{controls::State, foreground::Target, hotkeys::Chord, pointer::Geometry};
 use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
 
 mod scroll;
+#[cfg(target_os = "linux")]
+use crate::catalog::onboard::local::physical::record::{Sampler, Sources};
+
+#[cfg(target_os = "linux")]
+#[derive(Default, Debug)]
+struct Wayland {
+    sources: Sources,
+    input: Option<Sampler>,
+    wheel: scroll::Turns,
+}
+
 const TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug)]
 pub(crate) struct Take {
@@ -13,6 +25,8 @@ pub(crate) struct Take {
     pub key: Chord,
     pub record_wheel: bool,
     scroll: Option<scroll::Input>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<Wayland>,
     pub app: String,
     keys: Vec<u8>,
     window: Option<Target>,
@@ -49,6 +63,8 @@ impl Take {
             program: None,
             record_wheel: false,
             scroll: None,
+            #[cfg(target_os = "linux")]
+            wayland: None,
             app,
             keys,
             key,
@@ -59,6 +75,31 @@ impl Take {
             trigger_at: None,
             delay: Duration::from_secs(u64::from(seconds.min(5))),
             done: false,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    pub fn select_sources(&mut self, sources: Sources) -> Result<()> {
+        ensure!(
+            self.program.as_ref().is_some_and(|path| path.is_absolute()),
+            "Choose the game executable in Linked Games"
+        );
+        sources.validate(&self.keys, self.record_wheel)?;
+        self.wayland = Some(Wayland {
+            sources,
+            ..Default::default()
+        });
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    pub fn sources_ready(&self, present: impl Fn(crate::catalog::units::Unit) -> bool) -> bool {
+        self.wayland.as_ref().is_none_or(|w| {
+            [
+                w.sources.keys.filter(|_| !self.keys.is_empty()),
+                w.sources.mouse,
+            ]
+            .into_iter()
+            .flatten()
+            .all(present)
         })
     }
     pub fn stop_trigger(&self) -> Option<(Chord, Instant)> {
@@ -89,13 +130,13 @@ impl Take {
     pub fn status(&self) -> String {
         let elapsed = self.start.elapsed();
         if self.window.is_none() {
-            return format!("Focus {} and press {}", self.app, self.key.label());
+            return trf!("Focus {0} and press {1}", self.app, self.key.label());
         }
         if elapsed < self.delay {
-            return format!("Recording in {}…", (self.delay - elapsed).as_secs() + 1);
+            return trf!("Recording in {0}…", (self.delay - elapsed).as_secs() + 1);
         }
-        format!(
-            "REC  ·  {}s  ·  {} to stop",
+        trf!(
+            "REC  ·  {0}s  ·  {1} to stop",
             elapsed.saturating_sub(self.delay).as_secs(),
             self.key.label()
         )
@@ -104,6 +145,44 @@ impl Take {
         !self.done
             && now.saturating_duration_since(self.start) < TIMEOUT
             && (self.window.is_none() || self.window.as_ref() == window)
+    }
+    fn read(&mut self) -> Result<State> {
+        #[cfg(target_os = "linux")]
+        if crate::foreground::LINUX_SESSION.wayland {
+            let w = self
+                .wayland
+                .as_mut()
+                .context("Select controls to record.")?;
+            let window = self.window.as_ref().context("Game window closed")?;
+            if w.input.is_none() {
+                w.input = Some(Sampler::open(
+                    window,
+                    w.sources,
+                    &self.keys,
+                    self.record_wheel,
+                )?);
+            }
+            return w.input.as_ref().context("Game window closed")?.sample(
+                |horizontal, delta, tick| {
+                    w.wheel.add(horizontal, delta, tick);
+                },
+            );
+        }
+        if self.record_wheel && self.scroll.is_none() {
+            self.scroll = Some(scroll::Input::open(
+                self.window.as_ref().context("Game window closed")?,
+            )?);
+        }
+        crate::controls::read(&self.keys, true)
+    }
+    fn pulses(&mut self) -> Result<Vec<Step>> {
+        #[cfg(target_os = "linux")]
+        if let Some(w) = &mut self.wayland {
+            return w.wheel.take();
+        }
+        self.scroll
+            .as_mut()
+            .map_or_else(|| Ok(Vec::new()), scroll::Input::take)
     }
     pub fn poll(
         &mut self,
@@ -118,18 +197,39 @@ impl Take {
         if !self.ready(crate::foreground::target().as_ref(), now) {
             return Ok(false);
         }
-        if now.duration_since(self.start) < self.delay {
+        let elapsed = now.duration_since(self.start);
+        if elapsed < self.delay {
+            #[cfg(target_os = "linux")]
+            if self.wayland.is_some()
+                && tracking != Movement::Off
+                && self.delay - elapsed < Duration::from_millis(350)
+            {
+                // Ask for the next sample without retaining anything from the countdown.
+                let _ = crate::pointer::current();
+            }
             return Ok(true);
         }
-        if self.record_wheel && self.scroll.is_none() {
-            self.scroll = Some(scroll::Input::open(
-                self.window.as_ref().context("Game window closed")?,
-            )?);
-        }
-        let state = crate::controls::read(&self.keys, true)?;
-        let geometry = (tracking != Movement::Off)
-            .then(crate::pointer::current)
-            .transpose()?;
+        let geometry = if tracking == Movement::Off {
+            None
+        } else {
+            match crate::pointer::current() {
+                Ok(g) => Some(g),
+                #[cfg(target_os = "linux")]
+                Err(_)
+                    if self.wayland.is_some()
+                        && self.previous.is_none()
+                        && elapsed - self.delay < Duration::from_millis(450) =>
+                {
+                    return Ok(true);
+                }
+                #[cfg(target_os = "linux")]
+                Err(_) if self.wayland.is_some() => anyhow::bail!(
+                    "No pointer position. Check Wayland pointer support or turn off movement recording."
+                ),
+                Err(e) => return Err(e),
+            }
+        };
+        let state = self.read()?;
         if !self.ready(crate::foreground::target().as_ref(), Instant::now()) {
             return Ok(false);
         }
@@ -137,8 +237,8 @@ impl Take {
         if !self.append(r, steps, tracking, state, geometry)? {
             return Ok(false);
         }
-        if let Some(input) = self.scroll.as_mut() {
-            let pulses = input.take()?;
+        if self.record_wheel {
+            let pulses = self.pulses()?;
             if !pulses.is_empty()
                 && (!self.ready(crate::foreground::target().as_ref(), Instant::now())
                     || !pulses.into_iter().all(|s| r.push(steps, s)))
@@ -228,6 +328,36 @@ mod tests {
     fn take() -> Take {
         Take::arm("arena".into(), vec![26], Chord { usage: 67, mods: 0 }, 0).unwrap()
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selecting_a_device_does_not_open_it_or_authorize_a_game_by_basename() {
+        let mut take = take();
+        let sources = Sources {
+            keys: Some(crate::catalog::units::Unit::new(0x0228, b"board", 1)),
+            mouse: None,
+        };
+        assert!(take.select_sources(sources).is_err());
+        take.program = Some("arena".into());
+        assert!(take.select_sources(sources).is_err());
+        take.program = Some("/games/arena".into());
+        take.select_sources(sources).unwrap();
+        assert!(take.sources_ready(|u| Some(u) == sources.keys));
+        let replacement = crate::catalog::units::Unit::new(0x0228, b"board", 2);
+        assert!(!take.sources_ready(|u| u == replacement));
+        let w = take.wayland.as_mut().unwrap();
+        assert!(w.input.is_none());
+        w.wheel.add(true, 60, 120);
+        w.wheel.add(false, 2, 1);
+        w.wheel.add(true, 60, 120);
+        assert_eq!(
+            take.pulses().unwrap(),
+            vec![
+                Step::Wheel(true),
+                Step::Wheel(true),
+                Step::HorizontalWheel(true)
+            ]
+        );
+    }
     #[test]
     fn stop_is_armed_by_the_original_game_press_even_during_countdown() {
         let mut t = take();
@@ -314,6 +444,8 @@ mod tests {
                 Movement::StartPoint,
                 State::default(),
                 Some(Geometry {
+                    #[cfg(target_os = "linux")]
+                    origin: [0; 2],
                     screen: [1920, 1080],
                     window: [20, 20, 1120, 900],
                     cursor: [x, 65],

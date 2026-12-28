@@ -28,10 +28,7 @@ impl WheelButton {
     ) -> Option<Self> {
         let sensor = Sensor::new(target.pid)?;
         let scope = app.sensitivity_scope(sensor)?;
-        if !cfg!(any(windows, target_os = "macos"))
-            || profile != scope.profile
-            || app.fly_shared_source(sensor)
-        {
+        if profile != scope.profile || app.fly_shared_source(sensor) {
             return None;
         }
         let owner = Self {
@@ -157,11 +154,8 @@ impl App {
         }
     }
     pub(in crate::ui::shortcuts) fn registration_scope(&self, link: &Link) -> Option<Scope> {
-        if !cfg!(any(windows, target_os = "macos")) && link.action.wheel_model().is_some() {
-            return None;
-        }
         let scope = self.input_scope(link)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if link.action.wheel_model().is_some()
             && !self.shortcuts.wheel_access.approved(link, &scope)
         {
@@ -190,14 +184,14 @@ impl App {
     }
 }
 
-// A session event tap cannot identify an individual mouse. An enabled
-// shortcut and a profile setting alone never grant broad capture. Keep
+// The macOS tap can see any wheel. Linux uses a separate grant for the
+// vertical wheel of the selected mouse and connection. Keep
 // this separate from the manual DPI slider and from desktop preferences.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
 pub(in crate::ui::shortcuts) struct WheelAccess(BTreeMap<Chord, (Link, Scope)>);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl WheelAccess {
     fn approved(&self, link: &Link, scope: &Scope) -> bool {
         self.0
@@ -224,7 +218,7 @@ impl WheelAccess {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl App {
     pub(in crate::ui::shortcuts) fn refresh_wheel_access(&mut self) {
         let mut access = std::mem::take(&mut self.shortcuts.wheel_access);
@@ -248,7 +242,11 @@ impl App {
                 scope.is_some(),
                 eframe::egui::Checkbox::new(
                     &mut allowed,
-                    tr("Allow any mouse wheel for this shortcut in this session"),
+                    tr(if cfg!(target_os = "linux") {
+                        "Allow wheel input from this mouse for this session"
+                    } else {
+                        "Allow any mouse wheel for this shortcut in this session"
+                    }),
                 ),
             )
             .changed()
@@ -269,7 +267,7 @@ mod tests {
     use crate::model::DOCK;
 
     #[test]
-    fn explicit_global_wheel_survives_loading_but_broad_capture_requires_fresh_permission() {
+    fn saved_wheel_shortcuts_require_fresh_permission_on_macos_and_linux() {
         let dir = tempfile::tempdir().unwrap();
         let pid = 0xcd;
         let model = PRODUCTS[&pid].model;
@@ -307,6 +305,19 @@ mod tests {
             .insert(pid, Slot::named(1, "Default"));
         let scope = app.input_scope(&link).unwrap();
         assert_eq!(app.available_chords().contains(&link.chord), cfg!(windows));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            app.shortcuts.wheel_access.set(&link, Some(scope.clone()));
+            app.refresh_wheel_access();
+            assert!(app.available_chords().contains(&link.chord));
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                app.portal_route(&link.action),
+                Some(crate::hotkeys::wayland::Kind::Device)
+            );
+            app.shortcuts.suspend();
+            assert!(!app.available_chords().contains(&link.chord));
+        }
         let mut access = WheelAccess::default();
         assert!(!access.approved(&link, &scope));
         access.set(&link, Some(scope.clone()));

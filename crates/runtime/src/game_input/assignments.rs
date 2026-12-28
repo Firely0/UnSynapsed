@@ -292,6 +292,15 @@ impl Config {
         table.skipped_devices = (0..table.skipped.len())
             .map(|index| (p.model, details.remove(&index)))
             .collect();
+        #[cfg(target_os = "linux")]
+        {
+            for &key in table.sources() {
+                config.owners.insert(key, pid);
+            }
+            if p.family != "Mouse" && !config.empty() {
+                config.keyboard = Some(pid);
+            }
+        }
         config.assignments = table;
         Ok(config)
     }
@@ -325,6 +334,8 @@ impl Config {
         }
         self.live_dpi = other.live_dpi;
         self.live_buttons = other.live_buttons;
+        #[cfg(target_os = "linux")]
+        self.owners.append(&mut other.owners);
         let mut table = other.assignments;
         for &k in table.routing.keys() {
             ensure!(
@@ -354,6 +365,10 @@ impl Config {
         Ok(self)
     }
     pub fn warning(&self, mouse: bool) -> &'static str {
+        #[cfg(target_os = "linux")]
+        if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
+            return "Wayland temporarily routes the selected Razer inputs through evdev and /dev/uinput while this program is focused. Other controls pass through.";
+        }
         if self.live_buttons.is_some() {
             "Software mappings apply to matching inputs on all devices while the program is focused. Temporary side buttons apply only to this mouse."
         } else if mouse && self.sources().any(|&key| !pointer::Button::source(key)) {
@@ -408,7 +423,6 @@ impl Routing {
             ..Default::default()
         })
     }
-    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn applies(&self, u: u8) -> bool {
         self.outputs
             .get(&u)
@@ -1276,7 +1290,16 @@ mod linked_inputs {
         let both = board("KEY_A")?.with_mouse(pad)?;
         assert!(both.includes(0x203) && both.includes(0x53));
         assert!(both.uses(4) && both.uses(30));
-        assert!(both.warning(true).contains("keyboards"));
+        if super::super::device_scoped() {
+            assert!(both.warning(true).contains("/dev/uinput"));
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(both.owners.get(&4), Some(&0x203));
+                assert_eq!(both.owners.get(&30), Some(&0x53));
+            }
+        } else {
+            assert!(both.warning(true).contains("keyboards"));
+        }
         assert_eq!(both.assignments.routing[&30][0], Some(Output::Program(1)));
         Ok(())
     }

@@ -298,7 +298,12 @@ fn row(
             .max_rect(menu_rect)
             .layout(Layout::centered_and_justified(Direction::LeftToRight)),
         |ui| {
+            // Default button padding would expand this 28 px menu, widening
+            // the following tile grid past the panel clip.
+            let padding = ui.spacing().button_padding;
+            ui.spacing_mut().button_padding.x = 2.;
             ui.menu_button("•••", |ui| {
+                ui.spacing_mut().button_padding = padding;
                 row_menu(ui, item, t, layer, count, &mut picked);
             })
             .response
@@ -532,6 +537,7 @@ impl Editor {
         // Ambient opens a separate editor and does not consume a layer.
         let enabled = kind.is_none() || self.draft.layers.len() < 32;
         let label = kind.map_or(tr("Ambient Awareness"), effect_label);
+        let text_start = 22.;
         let width = ((ui.max_rect().width() - ui.spacing().item_spacing.x) * 0.5)
             .floor()
             .max(36.);
@@ -539,7 +545,7 @@ impl Editor {
             label.into(),
             FontId::proportional(12.),
             if enabled { INK } else { SOFT },
-            (width - 22.).max(1.),
+            (width - text_start - 2.).max(1.),
         );
         let size = vec2(width, (galley.size().y + 3.).max(31.));
         let (r, response) = ui.allocate_exact_size(
@@ -568,7 +574,7 @@ impl Editor {
                 .line_segment([center + vec2(-4., 6.), center + vec2(4., 6.)], stroke);
         }
         ui.painter().galley(
-            r.left_center() + vec2(22., -galley.size().y * 0.5),
+            r.left_center() + vec2(text_start, -galley.size().y * 0.5),
             galley,
             INK,
         );
@@ -687,6 +693,50 @@ mod tests {
             .filter(|t| names.contains(&t.as_str()))
             .cloned()
             .collect()
+    }
+    #[test]
+    fn localized_effect_tiles_fit_the_narrow_studio_panel() {
+        let saved = Language::current();
+        let expected = GUIDE_TILES.len() - usize::from(!crate::meter::AVAILABLE);
+        for &language in Language::ALL {
+            language.activate();
+            let ctx = Context::default();
+            crate::ui::style::configure(&ctx);
+            let mut e = Editor::default();
+            for width in [250., 263., 302.] {
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 900.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.horizontal_top(|ui| {
+                            panel(ui, "layers-panel", width, 800., true, |ui| {
+                                e.layer_panel(ui, 800.);
+                            });
+                        });
+                    },
+                );
+                let mut found = 0;
+                for s in &frame.shapes {
+                    if let Shape::Text(t) = &s.shape
+                        && GUIDE_TILES.iter().any(|k| t.galley.text() == tr(k))
+                    {
+                        found += 1;
+                        let bounds = t.visual_bounding_rect();
+                        assert!(
+                            bounds.right() <= s.clip_rect.right() + 0.5,
+                            "{language:?} at {width}: {} {bounds:?} outside {:?}",
+                            t.galley.text(),
+                            s.clip_rect
+                        );
+                    }
+                }
+                assert_eq!(found, expected, "{language:?} at {width}");
+            }
+        }
+        saved.activate();
     }
     #[test]
     fn add_effect_tiles_follow_the_guide_order_and_hide_the_extras() {

@@ -37,6 +37,17 @@ const _: () = assert!(
     "test-support disables hardware checks and must stay in dev-dependencies"
 );
 
+// Wayland groups the editor and recording indicator by desktop-file ID.
+// Keep the visible title and the app's storage directory independent of it.
+fn native_viewport() -> egui::ViewportBuilder {
+    let viewport = egui::ViewportBuilder::default();
+    #[cfg(target_os = "linux")]
+    if foreground::LINUX_SESSION.wayland {
+        return viewport.with_app_id(hotkeys::wayland::APP_ID);
+    }
+    viewport
+}
+
 fn main() -> eframe::Result {
     // ShellExecuteW can inherit the process environment without going
     // through child_command. Take the session override before launching
@@ -57,7 +68,9 @@ fn main() -> eframe::Result {
     }
     // wayland-client removes WAYLAND_SOCKET when the event loop connects.
     #[cfg(target_os = "linux")]
-    std::sync::LazyLock::force(&foreground::LINUX_SESSION);
+    if foreground::LINUX_SESSION.wayland {
+        games::wayland::install();
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     if let [flag, pid] = args.as_slice()
@@ -91,6 +104,17 @@ fn main() -> eframe::Result {
             eprintln!("Device check stopped: {e:#}");
             std::process::exit(1)
         });
+        #[cfg(target_os = "linux")]
+        if let [flag, dir, options @ ..] = args.as_slice()
+            && flag == "--export-wayland-focus"
+            && (options.is_empty() || options == ["--pointer"])
+        {
+            if let Err(e) = games::wayland::export(std::path::Path::new(dir), !options.is_empty()) {
+                eprintln!("Could not export the Wayland helpers: {e:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         if matches!(args[0].as_str(), "--check-macros" | "--import-macros") {
             if let Err(e) = import_macros(&args) {
                 eprintln!("Macro import stopped: {e:#}");
@@ -362,7 +386,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         eprintln!(
-            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
+            "{APP_NAME} [--inventory | --status | --probe | --export-wayland-focus NEW_DIR [--pointer] (Linux) | --check-device PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
         );
         return Ok(());
     }
@@ -374,7 +398,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         #[cfg(windows)]
         renderer: desktop.renderer(opengl || rollback),
-        viewport: egui::ViewportBuilder::default()
+        viewport: native_viewport()
             .with_title(APP_NAME)
             .with_inner_size([1280., 910.])
             .with_min_inner_size([920., 630.])

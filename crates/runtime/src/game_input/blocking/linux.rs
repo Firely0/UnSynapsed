@@ -1,4 +1,5 @@
-//! On local X11, ask for just the named shortcuts. A single conflict
+//! Wayland uses the approved Razer connection. On local X11, ask
+//! for just the named shortcuts. A single conflict
 //! cancels the entire set. Closing this private connection releases all
 //! registrations, including a passive grab already in flight.
 use super::Keys;
@@ -94,7 +95,17 @@ pub(super) struct Guard {
     handle: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Guard {
-    pub(super) fn start(keys: Keys) -> Result<Self> {
+    pub(super) fn start(
+        keys: Keys,
+        pid: u16,
+        unit: Option<crate::catalog::units::Unit>,
+    ) -> Result<Self> {
+        if crate::foreground::LINUX_SESSION.wayland {
+            let unit = unit.filter(|u| !u.bluetooth && u.pid == pid).context(
+                "Connect the device and read the active profile to start shortcut blocking.",
+            )?;
+            return Self::wayland(keys, unit);
+        }
         let conn = connect(keys)?;
         let (tx, rx) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
@@ -120,6 +131,38 @@ impl Guard {
                     }
                 }
                 Ok(())
+            }))?;
+        Ok(Self {
+            ping: Some(tx),
+            handle: Some(handle),
+        })
+    }
+    fn wayland(keys: Keys, unit: crate::catalog::units::Unit) -> Result<Self> {
+        use super::super::linux::wayland::Mask;
+        use crate::catalog::onboard::local::physical::{Inputs, Route, Switch};
+        let requested = Mask::sources(keys).map(|k| (k, unit.pid)).collect();
+        let inputs = Inputs::prepare(&requested, &[])?;
+        ensure!(inputs.matches(unit), "Input device changed");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new()
+            .name("gaming shortcuts".into())
+            .spawn(crate::catalog::units::scoped(move || {
+                let mut seen = Instant::now();
+                let mut mask = Mask::new(keys);
+                inputs.while_unlocked(
+                    || match rx.try_recv() {
+                        Ok(()) => {
+                            seen = Instant::now();
+                            true
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => false,
+                        Err(mpsc::TryRecvError::Empty) => seen.elapsed() < Duration::from_secs(4),
+                    },
+                    |event| match event {
+                        Switch::Key(u, down) if mask.blocked(u, down) => Route::Consume,
+                        _ => Route::Pass,
+                    },
+                )
             }))?;
         Ok(Self {
             ping: Some(tx),

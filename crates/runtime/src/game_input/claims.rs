@@ -72,7 +72,7 @@ fn foreground_sources(config: &Config) -> BTreeSet<u8> {
     if sources.contains(&0xe2) || sources.contains(&0xe6) {
         sources.extend([0x2b, 0x3d, 0x2c]);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     sources.extend(config.block.keys().sources());
     sources
 }

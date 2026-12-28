@@ -1,6 +1,24 @@
 use super::{Sensor, Temperatures, deci};
 use std::{fs, path::Path};
 
+pub(super) fn discrete_id(root: &Path) -> Option<u32> {
+    let mut found = None;
+    for entry in fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
+        let number = |field: &str| {
+            let text = fs::read_to_string(path.join(field)).ok()?;
+            u32::from_str_radix(text.trim().strip_prefix("0x")?, 16).ok()
+        };
+        if number("class")? >> 16 == 3 && number("vendor")? == 0x10de {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(number("device")?);
+        }
+    }
+    found
+}
+
 pub(super) fn sample(sensor: Sensor, root: &Path) -> Temperatures {
     let text = |p: &Path| fs::read_to_string(p).ok().map(|s| s.trim().to_string());
     let mut cpu = None;

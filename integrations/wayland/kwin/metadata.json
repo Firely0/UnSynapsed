@@ -1,0 +1,13 @@
+{
+  "KPlugin": {
+    "Name": "UnSynapsed Focus",
+    "Description": "Share only the focused process ID, a focus counter and fullscreen state with UnSynapsed for linked games and shortcuts.",
+    "Id": "unsynapsed-focus",
+    "Version": "1.0",
+    "License": "MIT",
+    "EnabledByDefault": false
+  },
+  "KPackageStructure": "KWin/Script",
+  "X-Plasma-API": "javascript",
+  "X-Plasma-MainScript": "code/main.js"
+}

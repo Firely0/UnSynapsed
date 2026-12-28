@@ -37,4 +37,6 @@ pub mod simulation;
 pub mod studio;
 pub mod thumbnail;
 pub mod tracking;
+#[cfg(target_os = "linux")]
+mod wayland;
 pub mod wheel;

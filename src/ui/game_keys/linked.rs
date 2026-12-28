@@ -848,7 +848,7 @@ impl App {
                         for pair in &c.pairs {
                             ui.label(trf!("Snap Tap   {0} + {1}", crate::bindings::key_name(pair[0]), crate::bindings::key_name(pair[1])));
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows,target_os="linux"))]
                         if let Some(desc) = c.blocked_labels() {
                             ui.label(trf!("Disabled    {0}", desc));
                         }

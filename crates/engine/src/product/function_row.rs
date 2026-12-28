@@ -16,6 +16,67 @@ pub fn supported(model: u16) -> bool {
         .iter()
         .any(|g| g.title == LABEL)
 }
+/// These Blade generations publish the same eleven AppEngine defaults.
+/// Later Blades with a real Fn selector must keep using their controller.
+/// Presence of a layout alone never opts another keyboard into shortcuts.
+pub fn software_media(p: &Product) -> bool {
+    static MODELS: std::sync::LazyLock<std::collections::BTreeSet<u16>> =
+        std::sync::LazyLock::new(|| {
+            crate::catalog::PRODUCTS
+                .values()
+                .filter(|p| software_layout(p))
+                .map(|p| p.pid)
+                .collect()
+        });
+    MODELS.contains(&p.pid)
+}
+fn software_layout(p: &Product) -> bool {
+    p.family == "Laptop"
+        && p.pid == p.model
+        && !p.bluetooth
+        && !p
+            .controls
+            .iter()
+            .any(|c| matches!(c, Control::FunctionRow { .. }))
+        && supported(p.model)
+        && (2..=11).all(|n| {
+            let key = format!("KEY_F{n}");
+            defaults::binding(p.model, &key, false).is_some_and(|v| {
+                v.kind == crate::bindings::ActionKind::Shortcut && v.value == 57 + n && v.mods == 0
+            }) && defaults::binding(p.model, &key, true).is_some()
+        })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Media {
+    Consumer(u16),
+    Project,
+    Screen(bool),
+    Keyboard(crate::catalog::backlight::Action),
+}
+
+pub fn media_shortcut(model: u16, usage: u8) -> Option<Media> {
+    use crate::bindings::ActionKind::{Media as Consumer, NativeDefault, Shortcut};
+    use crate::catalog::backlight::Action;
+    // Some catalog layouts reserve F1 for the system and omit its
+    // editable entry. The Blade multimedia row always starts with Mute.
+    if usage == 58 {
+        return Some(Media::Consumer(0xe2));
+    }
+    if !(59..=68).contains(&usage) {
+        return None;
+    }
+    let b = defaults::binding(model, &format!("KEY_F{}", usage - 57), true)?;
+    match (b.kind, b.value, b.mods) {
+        (Consumer, v @ (0xe2 | 0xe9 | 0xea | 0xb6 | 0xcd | 0xb5), 0) => Some(Media::Consumer(v)),
+        (Shortcut, 19, 8) => Some(Media::Project),
+        (Consumer, value @ (111 | 112), 0) => Some(Media::Screen(value == 111)),
+        (NativeDefault, 0x1108, 0) => Some(Media::Keyboard(Action::Up)),
+        (NativeDefault, 0x1109, 0) => Some(Media::Keyboard(Action::Down)),
+        _ => None,
+    }
+}
+
 fn number(id: &str) -> Option<usize> {
     id.strip_prefix("KEY_F")?
         .parse::<usize>()
@@ -230,6 +291,49 @@ mod tests {
         }
         assert_eq!(models, 44)
     }
+    #[test]
+    fn legacy_blades_use_the_media_row_only_without_a_device_selector() {
+        use crate::catalog::backlight::Action;
+        let mut count = 0;
+        for p in PRODUCTS.values().filter(|p| software_media(p)) {
+            count += 1;
+            assert_eq!(p.family, "Laptop");
+            assert!(
+                !p.controls
+                    .iter()
+                    .any(|c| matches!(c, Control::FunctionRow { .. }))
+            );
+            let actions = (58..=68)
+                .map(|k| media_shortcut(p.model, k))
+                .collect::<Option<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                actions,
+                [
+                    Media::Consumer(226),
+                    Media::Consumer(234),
+                    Media::Consumer(233),
+                    Media::Project,
+                    Media::Consumer(182),
+                    Media::Consumer(205),
+                    Media::Consumer(181),
+                    Media::Screen(false),
+                    Media::Screen(true),
+                    Media::Keyboard(Action::Down),
+                    Media::Keyboard(Action::Up)
+                ]
+            );
+            assert_eq!(media_shortcut(p.model, 69), None);
+        }
+        assert_eq!(count, 36);
+        for pid in [0x29f, 0x2b7] {
+            assert!(software_media(&PRODUCTS[&pid]));
+        }
+        for pid in [0x2c6, 0x2e0, 0x277, 0x228] {
+            assert!(!software_media(&PRODUCTS[&pid]));
+        }
+    }
+
     #[test]
     fn route_setting_beats_the_old_imported_preference() {
         let p = &PRODUCTS[&0x2c7];

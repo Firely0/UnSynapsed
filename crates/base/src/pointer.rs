@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
     pub screen: [i32; 2],
+    #[cfg(target_os = "linux")]
+    pub origin: [i32; 2],
     pub window: [i32; 4],
     pub cursor: [i32; 2],
 }
@@ -57,7 +59,18 @@ fn platform() -> Option<Geometry> {
     }
 }
 #[cfg(target_os = "linux")]
+type Provider = fn() -> Option<Geometry>;
+#[cfg(target_os = "linux")]
+static PROVIDER: std::sync::OnceLock<Provider> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+pub fn install_wayland(provider: Provider) {
+    let _ = PROVIDER.set(provider);
+}
+#[cfg(target_os = "linux")]
 fn platform() -> Option<Geometry> {
+    if crate::foreground::LINUX_SESSION.wayland {
+        return PROVIDER.get()?();
+    }
     use x11rb::protocol::xproto::*;
     crate::foreground::x11::query(|d| {
         let pointer = d.conn.query_pointer(d.root)?.reply()?;
@@ -80,6 +93,7 @@ fn platform() -> Option<Geometry> {
         let bounds = d.conn.get_geometry(win)?.reply()?;
         let origin = d.conn.translate_coordinates(win, d.root, 0, 0)?.reply()?;
         Ok(Some(Geometry {
+            origin: [0; 2],
             screen: [root.width.into(), root.height.into()],
             cursor: [pointer.root_x.into(), pointer.root_y.into()],
             window: [
@@ -109,6 +123,8 @@ mod tests {
     #[test]
     fn foreground_and_start_point_are_distinct_and_bounded() {
         let g = Geometry {
+            #[cfg(target_os = "linux")]
+            origin: [0; 2],
             screen: [1001, 501],
             window: [100, 50, 501, 251],
             cursor: [400, 200],

@@ -8,6 +8,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 mod platform;
 
+pub(super) fn system_sku() -> Option<String> {
+    (!crate::TEST_SUPPORT)
+        .then(|| platform::identity("SystemSKU"))
+        .flatten()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Gpu,

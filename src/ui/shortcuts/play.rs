@@ -90,11 +90,10 @@ impl State {
             previous.iter().find(|l| l.chord == *key) == next.iter().find(|l| l.chord == *key)
         });
         self.wheel_readings.retain_links(next);
-        #[cfg(any(windows, target_os = "macos"))]
         if self.fly.as_ref().is_some_and(|g| !g.saved(next)) {
             self.fly = None;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.wheel_access.retain_links(next);
         self.cancel_playback();
         if let Some(report) = &self.last_macro
@@ -347,6 +346,8 @@ impl App {
                             revision, method, ..
                         } => s.combined.is_none() && *revision == s.revision && *method == s.method,
                         Destination::Combined(c) => Some(c) == s.combined.as_ref(),
+                        #[cfg(target_os = "linux")]
+                        Destination::Text(b) => s.revision == playback::text_revision(&b.body),
                         _ => false,
                     }
             });

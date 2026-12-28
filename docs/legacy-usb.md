@@ -6,9 +6,9 @@
 2. In [Linked Games](guide.md#linked-games), select the exact program and choose the saved profile under **Local profiles**.
 3. Review the actions and any skipped keys under **Local input profiles**. To try the link without a lasting approval, choose **This session only** before enabling it.
 
-Keep UnSynapsed running. The program must have focus. These mappings use the desktop's normal input events, so the same key or button on **another** keyboard or mouse can also trigger the action. A switch already remapped in firmware may send a different event. Games using raw input may ignore desktop mappings.
+Keep UnSynapsed running. The program must have focus. On Windows, macOS and X11 the same key or button on **another** keyboard or mouse can also trigger the action. On Wayland only the selected Razer USB inputs are routed. A switch already remapped in firmware may send a different event. Games using raw input may ignore desktop mappings.
 
-Windows uses the existing local input player. On macOS the player needs the usual input and accessibility permissions. Linux needs a local X11 session. This feature adds no USB access rules, device input modes, firmware macros or onboard storage operations.
+Windows uses the existing local input player. On macOS the player needs the usual input and accessibility permissions. Linux needs local X11 or [Wayland input setup](guide.md#wayland-input-setup). This feature adds no USB access rules, device input modes, firmware macros or onboard storage operations.
 
 ## Mice
 

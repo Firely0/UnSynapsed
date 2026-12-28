@@ -48,7 +48,27 @@ fn quick(l: Light) -> Program {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum EventInput {
+    Pause,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Macro([u8; 32]),
+    Text,
+}
+
 impl App {
+    fn stand_input(
+        &self,
+        window: &Window,
+        _at: Instant,
+        _request: EventInput,
+    ) -> Result<playback::Target> {
+        #[cfg(target_os = "linux")]
+        if crate::hotkeys::wayland::session() {
+            return self.wayland_stand_input(window, _at, _request);
+        }
+        Ok(playback::Target::Window(window.clone()))
+    }
     pub(super) fn stand_shortcut(&self, key: Chord, id: &str) -> Option<&Destination> {
         let link = self
             .global_links()
@@ -66,12 +86,22 @@ impl App {
         let g = self.game_links().get(id)?;
         (!g.removed && crate::programs::same_path(file, g.program.as_deref()?)).then_some(g)
     }
-    fn stand_macro(&mut self, window: &Window, source: Option<(&str, [u8; 32])>) -> Result<()> {
+    fn stand_macro(
+        &mut self,
+        time: Instant,
+        window: &Window,
+        source: Option<(&str, [u8; 32])>,
+    ) -> Result<()> {
         ensure!(window.focused(), "The active window changed.");
         ensure!(
             self.shortcuts.playing.is_none(),
             "Another macro is already playing."
         );
+        let target = self.stand_input(
+            window,
+            time,
+            source.map_or(EventInput::Pause, |(_, h)| EventInput::Macro(h)),
+        )?;
         let pause = Sequence {
             name: "Pause game".into(),
             steps: vec![Step::Down(41), Step::Delay(32), Step::Up(41)],
@@ -94,7 +124,7 @@ impl App {
             .collect::<Vec<_>>();
         self.shortcuts.playing = Some(playback::Session::on_event(
             playback::Shortcut {
-                target: Some(&playback::Target::Window(window.clone())),
+                target: Some(&target),
                 name,
                 library,
                 approved,
@@ -146,10 +176,10 @@ impl App {
                     target.matches_program(game),
                     "The linked game is not in front. Pause skipped."
                 );
-                self.stand_macro(target, None)?;
+                self.stand_macro(t.time, target, None)?;
             }
             Action::Macro(name, revision) => {
-                self.stand_macro(window()?, Some((&name, revision)))?
+                self.stand_macro(t.time, window()?, Some((&name, revision)))?
             }
             Action::Shortcut(chord, id) => {
                 let d = self
@@ -162,7 +192,7 @@ impl App {
                         name,
                         revision,
                         method: Playback::Once,
-                    } => self.stand_macro(window()?, Some((&name, revision)))?,
+                    } => self.stand_macro(t.time, window()?, Some((&name, revision)))?,
                     other => {
                         let target =
                             if matches!(other, Destination::Macro { .. } | Destination::Text(_)) {
@@ -170,7 +200,7 @@ impl App {
                                     self.shortcuts.playing.is_none(),
                                     "Another macro is playing."
                                 );
-                                Some(playback::Target::Window(window()?.clone()))
+                                Some(self.stand_input(window()?, t.time, EventInput::Text)?)
                             } else {
                                 None
                             };
