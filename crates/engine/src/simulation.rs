@@ -949,6 +949,43 @@ fn tracking_switch_remembers_both_modes() {
     assert_eq!(p.tracking.land, 25);
 }
 
+#[test]
+fn dedicated_control_reads_are_scoped_and_skip_assignments() -> Result<()> {
+    for r in ROUTES {
+        let mut link = intercept(|mouse, d| {
+            assert!(d[7] >= 0x80, "Unexpected SET");
+            assert!(
+                !matches!(d[6], 2 | 6),
+                "Unexpected assignment or macro read"
+            );
+            mouse.reply = match (d[6], d[7]) {
+                (11, 0x80) => response(d, &[1, 4]),
+                (11, 0x83) => response(d, &[0, 4, 1]),
+                (11, 0x8b) => response(d, &[0, 4, 1, 2]),
+                _ => return mouse.send(d),
+            };
+            Ok(())
+        });
+        link.pid = r.id;
+        let result = link.mouse_diagnostic()?;
+        for value in ["Active slot  1", "DPI  800 x 800", "Smart Tracking  High"] {
+            assert!(result.contains(value), "{result}");
+        }
+    }
+
+    assert!(dock([1, 0, 0, 0, 0, 0, 0]).mouse_diagnostic().is_err());
+    let mut checked = false;
+    let link = intercept(move |mouse, d| {
+        if (d[6], d[7]) == (5, 0x84) && std::mem::replace(&mut checked, true) {
+            mouse.reply = response(d, &[2]);
+            return Ok(());
+        }
+        mouse.send(d)
+    });
+    assert!(link.mouse_diagnostic().is_err());
+    Ok(())
+}
+
 // Intercept a simulated transfer at either side of the write, including
 // a missing acknowledgement after firmware has applied a command.
 fn intercept<F: FnMut(&mut Mouse, &[u8; 90]) -> Result<()> + 'static>(hook: F) -> Link {

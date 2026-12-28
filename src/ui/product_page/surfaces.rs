@@ -507,6 +507,8 @@ impl App {
         let pid = p.pid;
         let offline = self.product.preview
             || self.catalog_preview(pid)
+            || self.hardware.selected != Some(pid)
+            || !p.controls.contains(&Control::Surface)
             || !self.hardware.connected.contains(&pid);
         let live = (!offline)
             .then(|| {
@@ -516,8 +518,8 @@ impl App {
                     .find(|(c, ..)| *c == Control::Surface)
             })
             .flatten()
-            .map(|(_, r, _)| r);
-        let previous = match live {
+            .map(|(_, r, _)| r.clone());
+        let previous = match &live {
             Some(Ok(Value::Mat(v))) => Some(*v),
             _ => None,
         };
@@ -564,26 +566,50 @@ impl App {
             None => {}
         }
         let mut action = None;
-        let editing = &mut self.product.surfaces;
-        let busy =
-            editing.calibrating.is_some() || self.pending.is_some() || self.confirmation.is_some();
+        let reading = self.hardware.reading == Some(pid);
+        let busy = reading
+            || self.product.surfaces.calibrating.is_some()
+            || self.pending.is_some()
+            || self.confirmation.is_some();
         scroll_page(ui, (pid, "mat-calibration"), |ui| {
             Frame::new()
                 .inner_margin(Margin::symmetric(20, 0))
                 .show(ui, |ui| {
+                    // This dedicated panel bypasses the generic settings footer,
+                    // including its read and retry controls.
+                    if !offline && !reading {
+                        ui.horizontal_wrapped(|ui| {
+                            if primary(ui, tr("Read controls"), !busy) {
+                                self.send(Job::Inspect(pid));
+                            }
+                            if previous.is_none() {
+                                self.device_report_button(ui, Some(pid));
+                            }
+                        });
+                    }
                     if offline {
                         caption(ui, tr("Editing this profile locally."))
+                    } else if reading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            caption(ui, tr("Reading device settings…"));
+                        });
                     } else if let Some(Err(error)) = live {
                         caption(
                             ui,
                             trf!("Sensor unavailable. Changes stay in the local profile. {0}", crate::i18n::notice(error)),
                         )
                     } else if previous.is_none() {
+                        if !self.hardware.message.is_empty() {
+                            caption(ui, crate::i18n::notice(&self.hardware.message));
+                        }
                         caption(
                             ui,
                             tr("Changes stay in this profile until you read the mouse controls."),
                         )
-                    } else if spec.direct_lift() {
+                    } else if spec.direct_lift()
+                        || (previous == Some(Setting::Automatic) && stored == Setting::Automatic)
+                    {
                         caption(
                             ui,
                             live_level.map_or_else(
@@ -598,11 +624,11 @@ impl App {
                         );
                     }
                     ui.add_enabled_ui(!busy, |ui| {
-                        action = editing.page(ui, &bank, detected, direct_level)
+                        action = self.product.surfaces.page(ui, &bank, detected, direct_level)
                     });
                 });
         });
-        if let Some(a) = editing.pick(ui.ctx(), spec, &bank) {
+        if let Some(a) = self.product.surfaces.pick(ui.ctx(), spec, &bank) {
             action = Some(a)
         }
         let Some(action) = action.filter(|_| !busy) else {
@@ -823,6 +849,75 @@ mod tests {
             Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn surface_cards_can_retry_one_read_without_starting_calibration() {
+        use crate::catalog::units::Unit;
+        use crate::ui::reconnect::workflows::editor;
+        use crate::worker::Reply;
+
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let draw = |app: &mut App, p: &Product, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1030., 700.))),
+                    ..Default::default()
+                },
+                |ui| app.surface_page(ui, p, surfaces::spec(p.model).unwrap()),
+            )
+        };
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.controls.contains(&Control::Surface))
+        {
+            let pid = p.pid;
+            let unit = Unit::new(pid, b"mat test", 1);
+            let (mut app, script) = editor(&ctx, &dir, unit);
+            app.open_product(pid);
+            app.poll_controls(&ctx);
+            let Some((id, Job::Inspect(first), Some(arrival))) = script.next_request() else {
+                panic!("No initial sensor read for {pid:04X}")
+            };
+            assert_eq!((first, arrival), (pid, unit));
+            script.deliver(
+                Some(id),
+                Reply::Controls(pid, Ok(vec![(Control::Surface, Err("timeout".into()))])),
+            );
+            app.replies();
+            let frame = draw(&mut app, p, vec![]);
+            let pos = label(&frame, "Read controls")
+                .unwrap_or_else(|| panic!("Missing retry for {pid:04X}"));
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(&mut app, p, vec![Event::PointerMoved(pos), click(true)]);
+            assert!(script.next_request().is_none());
+            draw(&mut app, p, vec![click(false)]);
+            let Some((id, Job::Inspect(retry), Some(arrival))) = script.next_request() else {
+                panic!("No retry for {pid:04X}")
+            };
+            assert_eq!((retry, arrival), (pid, unit));
+            script.deliver(
+                Some(id),
+                Reply::Controls(
+                    pid,
+                    Ok(vec![(Control::Surface, Ok(Value::Mat(Setting::Automatic)))]),
+                ),
+            );
+            app.replies();
+            let ready = draw(&mut app, p, vec![]);
+            assert!(label(&ready, "The mouse is using automatic tracking.").is_some());
+            app.product.preview = true;
+            assert!(label(&draw(&mut app, p, vec![]), "Read controls").is_none());
+            assert!(script.next_request().is_none());
+        }
     }
 
     #[test]

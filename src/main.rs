@@ -48,6 +48,18 @@ fn native_viewport() -> egui::ViewportBuilder {
     viewport
 }
 
+// Official push builds get a public source revision from CI. Keep ordinary
+// local builds reproducible and never read a checkout or a remote at runtime.
+fn build_label(revision: Option<&str>) -> String {
+    let version = crate::update::CURRENT;
+    match revision {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("UnSynapsed {version} ({})", &sha[..12])
+        }
+        _ => format!("UnSynapsed {version}"),
+    }
+}
+
 fn main() -> eframe::Result {
     // ShellExecuteW can inherit the process environment without going
     // through child_command. Take the session override before launching
@@ -99,6 +111,9 @@ fn main() -> eframe::Result {
         #[cfg(windows)]
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
+        }
+        if matches!(args[0].as_str(), "--read-controls" | "--check-device") {
+            println!("{}", build_label(option_env!("UNSYNAPSED_BUILD_SHA")));
         }
         let _hardware = instance::diagnostic(&args[0]).unwrap_or_else(|e| {
             eprintln!("Device check stopped: {e:#}");
@@ -226,6 +241,29 @@ fn main() -> eframe::Result {
         if args[0] == "--read-controls" {
             let result = (|| -> anyhow::Result<()> {
                 let (pid, receiver) = control_target(&args[1..])?;
+                if let Some(p) = catalog::PRODUCTS.get(&pid) {
+                    println!("{}  {}", p.connection_id(), p.name);
+                    if p.dedicated() {
+                        let link = match receiver {
+                            None => link::Link::connect(pid)?,
+                            Some(rx) if p.mouse_receiver() && pairing::supports(rx, pid) => {
+                                println!("Paired mouse {pid:04X} via receiver {rx:04X}");
+                                let (link, info) = pairing::radio::diagnostic(pid, rx)?;
+                                println!("{info}");
+                                link
+                            }
+                            Some(rx) => anyhow::bail!("No mouse route for {pid:04X} via {rx:04X}"),
+                        };
+                        println!("{}", link.mouse_diagnostic()?);
+                        return Ok(());
+                    }
+                    if p.bluetooth && p.controls.is_empty() {
+                        anyhow::bail!(
+                            "No Bluetooth control reader for {}. Use a supported USB connection from --inventory.",
+                            p.name
+                        );
+                    }
+                }
                 if receiver.is_none() && catalog::switchblade::supported(pid) {
                     return catalog::switchblade::check(pid);
                 }
