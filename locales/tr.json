@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "{0} atlandı · tanınan profil ayarı yok",
   "Skipped {0} · {1}": "{0} atlandı · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "{0} · {1} atlandı · {2} eylemi desteklenmiyor",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "{0} atlandı. Fare yanıtından Standart mod ile HyperShift ayırt edilemedi.",
   "Skipped {0}. {1}": "{0} atlandı. {1}",
   "Sleep": "Uyku",
   "Sleep (including dedicated Sleep keys)": "Uyku (özel Uyku tuşları dahil)",

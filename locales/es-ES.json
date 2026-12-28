@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "Se ha omitido {0} · no se reconocen los ajustes de perfil",
   "Skipped {0} · {1}": "Se ha omitido {0} · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "Se ha omitido {0} · {1} · acción {2} no compatible",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "Se ha omitido {0}. El ratón no ha distinguido entre el modo estándar y HyperShift.",
   "Skipped {0}. {1}": "Se ha omitido {0}. {1}",
   "Sleep": "Suspensión",
   "Sleep (including dedicated Sleep keys)": "Suspensión (incluidas las teclas específicas de suspensión)",

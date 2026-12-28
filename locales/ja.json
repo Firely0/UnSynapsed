@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "{0} をスキップしました · 認識できるプロファイル設定がありません",
   "Skipped {0} · {1}": "{0} をスキップしました · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "{0} · {1} をスキップしました · アクション {2} は非対応です",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "{0} をスキップしました。マウスの応答から標準と HyperShift を区別できませんでした。",
   "Skipped {0}. {1}": "{0} をスキップしました。{1}",
   "Sleep": "スリープ",
   "Sleep (including dedicated Sleep keys)": "スリープ（専用のスリープキーを含む）",

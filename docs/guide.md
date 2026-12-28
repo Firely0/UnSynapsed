@@ -268,6 +268,8 @@ If **BlackWidow V4 Pro** shows **Unexpected profile count**, select **Refresh**.
 
 To copy an existing profile to a file, choose **Export…** beside an occupied slot or **Export slot** in the dedicated mouse editor. Review the settings, assigned macros and any skipped items, then pick a folder for the `.unsynapsed` file. This reads the slot without activating it or creating a local profile. Use USB or a supported receiver. A file contains the portable settings the device exposes, so keep the original until you’ve checked the import.
 
+If a mouse reports the same layer for Standard and HyperShift, the exporter checks the other buttons in that slot. When it can verify only part of the layout, it lists each skipped button and leaves both of its assignments out of the file. Check that list before using the export as a backup. If it cannot verify any assignments, the export stops.
+
 To write a profile to the device, follow these steps.
 
 1. Save assignments and settings locally. For a programmable switch, choose **Profile** and a supported action such as **Cycle up** in each profile you want to cycle through. Some devices use a built-in shortcut or physical switch instead.

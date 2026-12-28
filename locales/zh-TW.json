@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "已略過 {0} · 未辨識出設定檔設定",
   "Skipped {0} · {1}": "已略過 {0} · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "已略過 {0} · {1} · 不支援動作 {2}",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "已略過「{0}」。無法從滑鼠的回應區分標準模式和 HyperShift。",
   "Skipped {0}. {1}": "已略過 {0}。{1}",
   "Sleep": "睡眠",
   "Sleep (including dedicated Sleep keys)": "睡眠（包括專用睡眠鍵）",

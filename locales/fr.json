@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "{0} ignoré · aucun réglage de profil reconnu",
   "Skipped {0} · {1}": "Élément ignoré : {0} · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "Affectation ignorée : {0} · {1} · action {2} non prise en charge",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "{0} ignoré. La souris n’a pas fait la distinction entre le mode standard et HyperShift.",
   "Skipped {0}. {1}": "Élément ignoré : {0}. {1}",
   "Sleep": "Veille",
   "Sleep (including dedicated Sleep keys)": "Mise en veille (y compris les touches de veille dédiées)",

@@ -18,7 +18,7 @@ struct State {
     bad_layer: bool,
     via: Option<u16>,
     allow_live: bool,
-    v2_ids: Vec<u8>,
+    extra_ids: Vec<u8>,
 }
 
 struct Device {
@@ -67,11 +67,14 @@ impl Transport for Device {
             assert_eq!(cmd[5], 80);
             match self.pid {
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
-                0x96 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 64, 65]),
                 0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
-                MOUSE_PID | 0xa8 => {
-                    let mut ids = vec![1, 64, 65];
-                    ids.extend_from_slice(&state.v2_ids);
+                0x96 | MOUSE_PID | 0xa8 => {
+                    let mut ids = if self.pid == 0x96 {
+                        vec![1, 3, 64, 65]
+                    } else {
+                        vec![1, 64, 65]
+                    };
+                    ids.extend_from_slice(&state.extra_ids);
                     self.reply[8] = ids.len() as u8;
                     self.reply[9..9 + ids.len()].copy_from_slice(&ids);
                 }
@@ -248,6 +251,84 @@ fn naga_x_exports_and_patches_slot_one_only_with_verified_layers() -> Result<()>
             .all(|(tx, address)| *tx < 31 && address[0] == 1)
     );
     Ok(())
+}
+
+#[test]
+fn naga_x_exports_verified_side_buttons_without_guessing_the_scroll_layers() -> Result<()> {
+    // #53, wired 1.0.3.0. The capture contains just modes, not actions.
+    // Scroll click always reported 1. Side buttons always reported 0,
+    // with independent actions on 64..=73 and equal actions on 74 and 75.
+    let (mut link, state) = device(0x96);
+    {
+        let mut st = state.borrow_mut();
+        st.extra_ids.extend(66..=75);
+        st.alter_read = Some(|_, b| b[10] = u8::from(b[9] == 3));
+        for layer in 0..=1 {
+            st.actions.insert([1, 3, layer], [1, 1, 3, 0, 0, 0, 0]);
+            for id in 64..=75 {
+                let key = if layer == 1 && id < 74 { 5 } else { 4 };
+                st.actions.insert([1, id, layer], [2, 2, 0, key, 0, 0, 0]);
+            }
+        }
+    }
+    let mut warnings = vec![];
+    let saved = snapshot_keys(&mut link, 1, &mut warnings)?;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Scroll click") && warnings[0].contains("HyperShift"));
+    for (layer, map) in saved.iter().enumerate() {
+        assert!(!map.contains_key("ScrollButton"));
+        assert_eq!(map.len(), 12);
+        assert_eq!(map["KEY_1"].binding.value, 4 + layer as u16);
+        assert_eq!(map["KEY_EQUAL"].binding.value, 4);
+    }
+    validate_stored(0x96, &saved)?;
+    let unsafe_edit = edit("ScrollButton", ActionKind::Mouse, 104);
+    assert!(review_stored(&mut link, 0x1f, 1, &unsafe_edit).is_err());
+    assert!(state.borrow().writes.is_empty());
+    let edit = edit("KEY_1", ActionKind::Mouse, 104);
+    review_stored(&mut link, 0x1f, 1, &edit)?.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    let st = state.borrow();
+    assert_eq!(st.writes, [[1, 64, 0, 1, 1, 104, 0, 0, 0, 0]]);
+    assert!(st.reads.iter().all(|(_, a)| a[0] == 1));
+    Ok(())
+}
+
+#[test]
+fn mixed_mode_export_still_aborts_if_a_report_is_malformed_or_changes() {
+    for corrupt in [false, true] {
+        let (mut link, state) = device(0x96);
+        {
+            let mut st = state.borrow_mut();
+            st.actions.insert([1, 64, 1], [2, 2, 0, 5, 0, 0, 0]);
+            st.alter_read = Some(if corrupt {
+                |_, b| {
+                    b[10] = u8::from(b[9] == 3);
+                    if b[9] == 65 {
+                        b[9] = 64;
+                    }
+                }
+            } else {
+                |n, b| {
+                    b[10] = u8::from(b[9] == 3);
+                    // Scroll click changed during the search for another pair.
+                    if b[9] == 3 && n > 7 {
+                        b[11] = 1;
+                    }
+                }
+            });
+        }
+        let mut warnings = vec![];
+        let error = snapshot_keys(&mut link, 1, &mut warnings).unwrap_err();
+        let reason = if corrupt {
+            // The transport rejects a mismatched address before the layer check.
+            "No matching reply"
+        } else {
+            "The mouse button changed"
+        };
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(warnings.is_empty());
+        assert!(state.borrow().writes.is_empty());
+    }
 }
 
 #[test]
@@ -1051,7 +1132,7 @@ fn v2_rechecks_a_late_sibling_but_never_trusts_a_third_action_or_a_changing_echo
             {
                 let mut st = state.borrow_mut();
                 st.via = via;
-                st.v2_ids = vec![4];
+                st.extra_ids = vec![4];
                 st.allow_live = true;
                 st.alter_read = Some(alter);
                 st.actions.insert([0, 4, 0], NORMAL);
@@ -1138,7 +1219,7 @@ fn v2_searches_past_other_echo_modes_without_using_them_as_evidence() -> Result<
     let shifted = [1, 1, 5, 0, 0, 0, 0];
     {
         let mut st = state.borrow_mut();
-        st.v2_ids = vec![4, 5];
+        st.extra_ids = vec![4, 5];
         st.actions.insert([0, 4, 0], normal);
         st.actions.insert([0, 4, 1], shifted);
         st.actions.insert([0, 64, 0], normal);
@@ -1168,7 +1249,7 @@ fn v2_diagnostic_identifies_the_replayed_layer_without_printing_keys() {
     let (link, state) = device(MOUSE_PID);
     {
         let mut st = state.borrow_mut();
-        st.v2_ids = vec![4];
+        st.extra_ids = vec![4];
         st.alter_read = Some(|i, b| {
             zero_mode(i, b);
             if i == 7 {

@@ -32,7 +32,7 @@ use selectors::paired as paired_selectors;
 pub(super) fn distinct(id: u8, a: [u8; 7], b: [u8; 7]) -> Result<()> {
     ensure!(
         super::key_action(a) != super::key_action(b),
-        "Cannot distinguish Standard and HyperShift on input {id} with a fixed layer echo"
+        selectors::indistinguishable(id)
     );
     Ok(())
 }

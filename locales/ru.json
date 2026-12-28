@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "{0} пропущен · не распознаны настройки профиля",
   "Skipped {0} · {1}": "Пропущено: {0} · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "Пропущено: {0} · {1} · действие {2} не поддерживается",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "Пропущено действие «{0}». По ответу мыши не удалось отличить стандартный режим от HyperShift.",
   "Skipped {0}. {1}": "Пропущено: {0}. {1}",
   "Sleep": "Спящий режим",
   "Sleep (including dedicated Sleep keys)": "Спящий режим (включая специальные клавиши сна)",

@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "{0} ignorato · nessuna impostazione del profilo riconosciuta",
   "Skipped {0} · {1}": "Elemento ignorato: {0} · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "Assegnazione ignorata: {0} · {1} · azione {2} non supportata",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "{0} ignorato. Il mouse non ha distinto la modalità standard da HyperShift.",
   "Skipped {0}. {1}": "Elemento ignorato: {0}. {1}",
   "Sleep": "Sospensione",
   "Sleep (including dedicated Sleep keys)": "Sospensione (inclusi i tasti dedicati alla sospensione)",

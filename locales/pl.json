@@ -7910,6 +7910,7 @@
   "Skipped {0} · no recognized profile settings": "Pominięto {0} · nie rozpoznano ustawień profilu",
   "Skipped {0} · {1}": "Pominięto {0} · {1}",
   "Skipped {0} · {1} · unsupported action {2}": "Pominięto {0} · {1} · nieobsługiwana akcja {2}",
+  "Skipped {0}. The mouse did not distinguish Standard from HyperShift.": "Pominięto {0}. Mysz nie rozróżniła trybu standardowego i HyperShift.",
   "Skipped {0}. {1}": "Pominięto {0}. {1}",
   "Sleep": "Uśpienie",
   "Sleep (including dedicated Sleep keys)": "Uśpienie (w tym dedykowane klawisze uśpienia)",
