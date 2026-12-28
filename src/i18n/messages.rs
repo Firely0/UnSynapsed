@@ -717,6 +717,31 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
+    fn lighting_failures_keep_each_device_and_its_readback_separate() {
+        let levels = "[22, 15, 36]";
+        for &lang in Language::ALL {
+            lang.activate();
+            assert_eq!(
+                notice(format!(
+                    "Could not confirm lighting restoration.\n\nShared ARGB discovery failed: Inactive ARGB port\nStored wheel, logo and underglow brightness differ: {levels}\nTimeout"
+                )),
+                format!(
+                    "{}\n\n{}: {}\n{}\n{}",
+                    tr("Could not confirm lighting restoration."),
+                    tr("Shared ARGB discovery failed"),
+                    tr("Inactive ARGB port"),
+                    trf!(
+                        "Stored wheel, logo and underglow brightness differ: {0}",
+                        levels
+                    ),
+                    tr("Timeout"),
+                )
+            );
+        }
+        Language::English.activate();
+    }
+
+    #[test]
     fn profile_directory_errors_keep_the_numeric_reply_summary() {
         Language::Japanese.activate();
         let report = "028D · 05/8A=5 · 05/80=0 · 05/81(1)=[0]";

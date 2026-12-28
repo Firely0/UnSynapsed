@@ -209,7 +209,7 @@ impl Session {
                 safe.contains(&pid) && self.arrival(pid) == Some(unit),
                 "Refresh the lighting device."
             );
-            anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
             // This is an explicit, confirmed user action, not an automatic
             // effect grant. The temporary permission exists only inside this
             // exact scoped native write. No background sender uses it.
@@ -246,7 +246,7 @@ impl Session {
                 })
             })?;
         }
-        anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
     }
 
@@ -317,7 +317,7 @@ impl Session {
         if pid == crate::catalog::emote::PID {
             self.emote = Default::default();
         }
-        anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
     }
 }

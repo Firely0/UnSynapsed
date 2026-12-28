@@ -37,7 +37,7 @@ impl LightingTransition {
         // cannot pin the whole editor, or start a queued reset after timeout.
         if !self.tickets.is_empty() && Instant::now() >= self.deadline {
             self.tickets.clear();
-            self.errors.push(tr("Timeout").to_owned());
+            self.errors.push("Timeout".to_owned());
         }
         self.tickets.is_empty().then_some(self.errors.is_empty())
     }
@@ -222,8 +222,7 @@ impl Window {
             if !transition.errors.is_empty() {
                 self.foreground(|app| {
                     app.info(format!(
-                        "{}\n\n{}",
-                        tr("Could not confirm lighting restoration."),
+                        "Could not confirm lighting restoration.\n\n{}",
                         transition.errors.join("\n")
                     ))
                 });
@@ -348,7 +347,7 @@ mod tests {
                 .message
                 .as_deref()
                 .unwrap()
-                .contains(tr("Timeout"))
+                .contains("Timeout")
         );
         assert!(ack.send(Ok(())).is_err());
     }
