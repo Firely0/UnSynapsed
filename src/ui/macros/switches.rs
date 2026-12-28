@@ -83,7 +83,7 @@ impl App {
                         }
                     }
                     if !available {
-                        caption(ui, tr("Save a compatible scene in Gamer Room first."));
+                        caption(ui, tr("Save a compatible scene in Chroma Studio first."));
                     }
                 })
                 .response
@@ -140,7 +140,7 @@ impl App {
             if !available {
                 caption(
                     ui,
-                    tr("Connect a lighting device and save a compatible scene in Gamer Room."),
+                    tr("Connect a lighting device and save a compatible scene in Chroma Studio."),
                 );
             }
         } else {

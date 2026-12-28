@@ -44,6 +44,13 @@ pub(super) enum Workspace {
 }
 
 impl Screen {
+    pub(super) fn in_studio(self) -> bool {
+        matches!(
+            self,
+            Self::GamerRoom | Self::LightingScenes | Self::SyncLighting
+        )
+    }
+
     pub(super) fn group(self) -> Workspace {
         match self {
             Self::Dashboard

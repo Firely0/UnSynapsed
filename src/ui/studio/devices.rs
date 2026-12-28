@@ -209,7 +209,7 @@ impl App {
             .or_else(|| saved.filter(|name| names.contains_key(name)))
             .or_else(|| names.keys().next().cloned())
         else {
-            caption(ui, tr("Save a compatible scene in Gamer Room first."));
+            caption(ui, tr("Save a compatible scene in Chroma Studio first."));
             return;
         };
         caption(

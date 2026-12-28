@@ -708,7 +708,7 @@ impl Product {
             return "Hue Bridge · Local network".into();
         }
         if room_lights::supported(self.pid) {
-            return "Wi-Fi lighting · Gamer Room".into();
+            return "Wi-Fi lighting".into();
         }
         if crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid) {
             let mut labels = if self.keyboard_pairing() {

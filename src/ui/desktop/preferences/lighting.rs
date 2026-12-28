@@ -303,7 +303,7 @@ impl App {
                 {
                     self.discover();
                 }
-                if command(ui, tr("Gamer Room")).clicked() {
+                if command(ui, tr("Chroma Studio")).clicked() {
                     self.go(Screen::GamerRoom);
                 }
             });
