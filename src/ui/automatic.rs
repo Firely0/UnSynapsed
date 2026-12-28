@@ -319,6 +319,10 @@ impl Edit {
                     }
                 }
                 fields.display = a.options.display != b.options.display;
+                fields.sleep_off = a.options.sleep_off != b.options.sleep_off;
+                if fields.sleep_off {
+                    p.options.sleep_off = b.options.sleep_off;
+                }
                 fields.idle =
                     a.options.idle != b.options.idle || a.options.minutes != b.options.minutes;
                 if fields.display {
@@ -1045,6 +1049,87 @@ mod tests {
         assert!(edit.job(&a.snap).is_err());
     }
 
+    fn draw_lighting(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+        offscreen_frame(
+            ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let before = Frame::begin(app, ui.ctx());
+                let dock = app.page == Screen::DockLighting;
+                if dock {
+                    std::mem::swap(&mut app.p, &mut app.desk.dock);
+                }
+                app.lights(ui);
+                if dock {
+                    std::mem::swap(&mut app.p, &mut app.desk.dock);
+                }
+                if let Some(frame) = before {
+                    frame.finish(app);
+                }
+            },
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn sleep_lighting_click_only_arms_the_selected_target_on_release() {
+        for (page, target) in [
+            (Screen::Lighting, Target::Mouse),
+            (Screen::DockLighting, Target::Dock),
+        ] {
+            let ctx = Context::default();
+            let mut app = connected(&ctx);
+            app.snap.profile.lights = [
+                (4, Light::for_zone(4)),
+                (DOCK_ZONE, Light::for_zone(DOCK_ZONE)),
+            ]
+            .into();
+            app.snap.stored_lights = app.snap.profile.lights.clone();
+            app.show_device_settings();
+            app.zone = 4;
+            app.page = page;
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            {
+                app.hardware.desktop_power_capabilities =
+                    unsynapsed_base::power_events::Capabilities {
+                        sleep: true,
+                        shutdown: cfg!(windows),
+                    };
+            }
+            let label = tr(app.session_power_label().unwrap());
+            let pos = draw_lighting(&ctx, &mut app, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("Sleep switch");
+            let click = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            draw_lighting(&ctx, &mut app, vec![Event::PointerMoved(pos), click(true)]);
+            assert!(app.writes.waiting.is_empty());
+            draw_lighting(&ctx, &mut app, vec![click(false)]);
+            let (area, p, fields) = take_edit(&mut app);
+            assert_eq!(area, Section::Lights);
+            assert_eq!(p.target, target);
+            assert!(app.writes.waiting.is_empty());
+            assert!(p.options.sleep_off && fields.sleep_off);
+            assert!(!fields.sleep && !fields.display && !fields.dim && !fields.idle);
+            assert_eq!(fields.zones, 0);
+        }
+    }
+
     #[test]
     fn static_swatch_changes_only_target_mouse_zones_on_release() {
         // Keep the direct shortcut from Spectrum as well as Static to Static.
@@ -1078,23 +1163,7 @@ mod tests {
             app.zone = 4;
             app.page = Screen::Lighting;
             app.desk.advanced = advanced;
-            let draw = |app: &mut App, events| {
-                offscreen_frame(
-                    &ctx,
-                    RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        let before = Frame::begin(app, ui.ctx());
-                        app.lights(ui);
-                        if let Some(frame) = before {
-                            frame.finish(app);
-                        }
-                    },
-                )
-            };
+            let draw = |app: &mut App, events| draw_lighting(&ctx, app, events);
             let blue = draw(&mut app, vec![])
                 .shapes
                 .into_iter()
@@ -1153,7 +1222,7 @@ mod tests {
         a.p.options.display = true;
         a.queue_edit(Section::Lights, old);
         let (_, _, fields) = take_edit(&mut a);
-        assert!(fields.display && !fields.idle);
+        assert!(fields.display && !fields.sleep_off && !fields.idle);
 
         let old = a.p.clone();
         a.p.options.idle = true;

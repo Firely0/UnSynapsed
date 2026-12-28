@@ -22,6 +22,7 @@ pub(in crate::ui) enum Value {
     Level(u8, bool, u8),
     Effect(u8, Light),
     Display(bool),
+    SleepLighting(bool),
     Idle(bool, u8),
     Dimming(bool, usize),
 }
@@ -60,7 +61,9 @@ impl Value {
             Wheel(_) | Modes(_) | Reel(_) | Sensitivity(_) | Acceleration(_) | Speed(_) => {
                 Section::Wheel
             }
-            Level(..) | Effect(..) | Display(_) | Idle(..) | Dimming(..) => Section::Lights,
+            Level(..) | Effect(..) | Display(_) | SleepLighting(_) | Idle(..) | Dimming(..) => {
+                Section::Lights
+            }
         }
     }
 
@@ -104,7 +107,7 @@ impl Value {
                 };
             }
             Dimming(..) => return !local || s.native_dim.is_none(),
-            Display(_) | Idle(..) => return true,
+            Display(_) | SleepLighting(_) | Idle(..) => return true,
         }
         s.can_edit(f, p)
     }
@@ -158,6 +161,7 @@ impl Value {
                 }
             }
             Display(v) => p.options.display = v,
+            SleepLighting(v) => p.options.sleep_off = v,
             Idle(on, n) => {
                 p.options.idle = on;
                 p.options.minutes = n;
@@ -262,6 +266,9 @@ fn difference(
                 }
             }
             let (a, b) = (&before.options, &p.options);
+            if a.sleep_off != b.sleep_off {
+                edits.push(SleepLighting(b.sleep_off));
+            }
             if a.display != b.display {
                 edits.push(Display(b.display));
             }
@@ -301,6 +308,7 @@ fn reviewed_lighting(p: &Profile, stored: bool) -> Vec<Value> {
     }
     if !stored {
         edits.push(Value::Display(p.options.display));
+        edits.push(Value::SleepLighting(p.options.sleep_off));
         edits.push(Value::Idle(p.options.idle, p.options.minutes));
     }
     edits

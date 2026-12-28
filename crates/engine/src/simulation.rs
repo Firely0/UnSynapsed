@@ -973,6 +973,36 @@ fn intercept<F: FnMut(&mut Mouse, &[u8; 90]) -> Result<()> + 'static>(hook: F) -
     }
 }
 
+/// Allow live brightness only. Check the base and child addresses even
+/// when both devices are in the same physical dock.
+#[cfg(test)]
+pub(crate) fn lighting_dock(
+    state: impl Fn() -> (bool, bool, u8) + 'static,
+    mut written: impl FnMut(u8, u8) -> Result<()> + 'static,
+) -> Link {
+    intercept(move |mouse, d| {
+        let (awake, contact, slot) = state();
+        let [hi, lo] = DONGLE.to_be_bytes();
+        mouse.slots = Some([2, u8::from(awake), hi, lo, 0, 255, 255]);
+        mouse.send(d)?;
+        match (d[6], d[7]) {
+            (0, 0xbb) => mouse.reply = response(d, &[contact.into()]),
+            (4, 0x85) => assert!(awake && !contact, "The sensor is asleep"),
+            (5, 0x84) => {
+                assert!(awake || contact, "No mouse profile available");
+                mouse.reply = response(d, &[slot]);
+            }
+            (15, 4) => {
+                assert_eq!(d[8], 0, "Stored brightness changed");
+                assert_eq!(d[1], if d[9] == DOCK_ZONE { BASE } else { MOUSE });
+                written(d[9], d[10])?;
+            }
+            _ => assert!(d[7] >= 0x80, "Unexpected write"),
+        }
+        Ok(())
+    })
+}
+
 /// Simulate the paired mouse reports independently of each other. Reject
 /// writes and reads addressed to the base instead of the mouse.
 pub fn power_reports(read: impl Fn() -> (u8, u8, u8) + 'static) -> Link {

@@ -63,10 +63,6 @@ impl Monitor {
         })
     }
 
-    pub(super) fn preparing(&self) -> bool {
-        self.preparing
-    }
-
     // Pairing has exclusive access to the receiver. Release a queued
     // delay lock without scheduling a stale blackout for its next occupant.
     pub(super) fn skip_during_pairing(&mut self) {

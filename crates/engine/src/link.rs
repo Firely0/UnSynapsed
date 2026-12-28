@@ -704,6 +704,9 @@ impl Link {
                 "Dock has no matching awake mouse. Check pairing and wake the mouse"
             );
         }
+        self.verify_sensor()
+    }
+    pub(crate) fn verify_sensor(&mut self) -> Result<()> {
         let dpi = commands::DPI.read(self, 7, &[0])?;
         ensure!(
             dpi.len() >= 5 && dpi[1..3] != [0, 0],

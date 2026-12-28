@@ -75,6 +75,13 @@ impl Inventory {
         }
         Self::parse(receiver.pid, &data)
     }
+    /// The dock may still control its own live zone while the paired
+    /// mouse is charging. Never accept an unknown or replaced child.
+    pub(crate) fn dock_mouse_status(receiver: &mut Link) -> Result<Status> {
+        ensure!(receiver.pid == DOCK, "Wrong lighting connection");
+        Ok(Self::read_for_scan(receiver)?.status(DONGLE))
+    }
+
     pub fn devices(&self) -> impl Iterator<Item = Device> + '_ {
         self.slots.iter().flatten().copied()
     }

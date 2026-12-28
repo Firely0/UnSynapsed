@@ -332,6 +332,56 @@ fn two_computers_keep_their_confirmed_edits_to_the_same_named_slot() -> Result<(
 }
 
 #[test]
+fn sleep_lighting_reopens_only_for_the_chosen_output_without_a_device_edit() -> Result<()> {
+    for target in [Target::Dock, Target::Mouse] {
+        let mut link = unsynapsed_engine::simulation::mock_with_inventory();
+        let mut app = workspace(1, link.snapshot(false)?);
+        let before = app.snap.editor(target);
+        let mut after = before.clone();
+        after.options.sleep_off = true;
+        let edit = Edit {
+            rate_due: None,
+            pid: DOCK,
+            target: app.edit_target(target),
+            area: Section::Lights,
+            before,
+            after,
+        };
+        let pending = app.mouse_edit(&edit.job(&app.snap)?).unwrap();
+        assert!(matches!(
+            pending.edits.as_slice(),
+            [Value::SleepLighting(true)]
+        ));
+        let mut book = Book::new();
+        pending.owner.record(&mut book, pending.edits);
+        let book: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
+        let fresh = workspace(2, link.snapshot(false)?);
+        for output in [Target::Dock, Target::Mouse] {
+            let owner = fresh.owner_of(output).unwrap();
+            let saved = fresh.restored_edit(&owner, Section::Lights, &book);
+            if output != target {
+                assert!(saved.is_none());
+                continue;
+            }
+            let restored = saved.unwrap();
+            let timer = restored.before.sleep;
+            let Job::Edit(_, _, Section::Lights, p, f) = restored.job(&fresh.snap)? else {
+                panic!()
+            };
+            assert!(f.sleep_off && p.options.sleep_off);
+            assert_eq!(p.sleep, timer);
+            assert!(!f.sleep && !f.idle && !f.display && !f.dim && f.zones == 0);
+            assert!(
+                !reviewed_lighting(&p, true)
+                    .iter()
+                    .any(|v| matches!(v, Value::SleepLighting(_)))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn dedicated_dock_battery_recovers_the_live_effect_without_the_mouse_profile() -> Result<()> {
     let mut link = unsynapsed_engine::simulation::mock_with_inventory();
     let mut app = workspace(1, link.snapshot(false)?);

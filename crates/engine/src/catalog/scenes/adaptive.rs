@@ -678,7 +678,8 @@ pub struct Rules {
     power: Option<power::Monitor>,
     #[cfg(target_os = "linux")]
     power_wake: crate::wake::Wake,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    // Last transition delivered to both editors. The listener may drain
+    // a wake during pairing, before either editor may touch hardware.
     desktop_preparing: bool,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     desktop_capabilities: unsynapsed_base::power_events::Capabilities,
@@ -1024,6 +1025,26 @@ impl Rules {
     pub fn desktop_power_available(&self, pid: u16) -> bool {
         desktop_power_supported(pid, self.desktop_capabilities)
     }
+    /// All lighting editors share one listener and, on Linux, one delay
+    /// inhibitor. Establish it before applying any part of a profile.
+    pub fn prepare_sleep(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.power.is_none() {
+            self.power = Some(power::Monitor::start(self.power_wake.clone())?);
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        ensure!(
+            self.desktop_capabilities.sleep || self.desktop_capabilities.shutdown,
+            "Power lighting needs a live lighting route and an available desktop power listener."
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        return Err(anyhow::anyhow!(
+            "Power lighting needs a live lighting route and an available desktop power listener."
+        ));
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        Ok(())
+    }
+
     pub fn change(&mut self, r: Request, scenes: &mut Bank, routes: &radio::Routes) -> Result<()> {
         ensure!(!self.recovering(r.pid), "Lighting recovery is pending");
         if let Some(minutes) = r.target.as_ref().and_then(|s| s.options.minutes) {
@@ -1038,9 +1059,8 @@ impl Rules {
                 || self.desktop_power_available(r.pid),
             "Power lighting needs a live lighting route and an available desktop power listener."
         );
-        #[cfg(target_os = "linux")]
-        if r.target.as_ref().is_some_and(|s| s.options.sleep) && self.power.is_none() {
-            self.power = Some(power::Monitor::start(self.power_wake.clone())?);
+        if r.target.as_ref().is_some_and(|s| s.options.sleep()) {
+            self.prepare_sleep()?;
         }
         let signal = if r
             .target
@@ -1264,8 +1284,9 @@ impl Rules {
     fn power_state(
         &mut self,
         scenes: &mut Bank,
+        dedicated: bool,
     ) -> Result<(bool, Option<zbus::zvariant::OwnedFd>)> {
-        if !self.options().any(|(_, opts)| opts.sleep) {
+        if !dedicated && !self.options().any(|(_, opts)| opts.sleep) {
             self.power = None;
             return Ok((false, None));
         }
@@ -1303,23 +1324,51 @@ impl Rules {
     /// brightness over a pending logind sleep or shutdown.
     #[cfg(target_os = "linux")]
     pub fn power_preparing(&self) -> bool {
-        self.power.as_ref().is_some_and(power::Monitor::preparing)
+        self.desktop_preparing
     }
 
     // Requests can keep the worker busy past its regular timer. Poll
     // only the channel on these wakes and leave ordinary rules on schedule.
     #[cfg(target_os = "linux")]
-    pub fn power_event(&mut self, scenes: &mut Bank, pairing: bool) -> Result<()> {
-        let Some(monitor) = &mut self.power else {
-            return Ok(());
-        };
-        if pairing {
-            monitor.skip_during_pairing();
+    pub fn power_event(
+        &mut self,
+        scenes: &mut Bank,
+        pairing: bool,
+        dedicated: bool,
+        notify: impl FnOnce(crate::lighting::PowerEvent),
+    ) -> Result<()> {
+        use crate::lighting::PowerEvent;
+        if self.power.is_none() && !dedicated {
+            self.desktop_preparing = false;
             return Ok(());
         }
-        let was_preparing = monitor.preparing();
-        let (preparing, _delay) = self.power_state(scenes)?;
-        if preparing != was_preparing {
+        if pairing {
+            if let Some(monitor) = &mut self.power {
+                monitor.skip_during_pairing();
+            }
+            return Ok(());
+        }
+        let (preparing, _delay) = match self.power_state(scenes, dedicated) {
+            Ok(state) => state,
+            Err(e) => {
+                self.desktop_preparing = false;
+                if dedicated {
+                    notify(PowerEvent::Unavailable);
+                }
+                return Err(e);
+            }
+        };
+        // Keep the inhibitor through *both* sets of live writes. One
+        // unresponsive device must not prevent the others from dimming.
+        if preparing != self.desktop_preparing {
+            self.desktop_preparing = preparing;
+            if dedicated {
+                notify(if preparing {
+                    PowerEvent::Sleep
+                } else {
+                    PowerEvent::Wake
+                });
+            }
             self.update(scenes, Update::transition(preparing))?;
         }
         Ok(())
@@ -1352,15 +1401,11 @@ impl Rules {
         )
     }
     pub fn tick(&mut self, scenes: &mut Bank) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        let (preparing, _delay) = self.power_state(scenes)?;
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        let preparing = self.desktop_preparing;
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        let preparing = false;
+        // Only power_event consumes notifications. A second drain here
+        // could steal a wake from the other editor.
         self.update(
             scenes,
-            if preparing {
+            if self.desktop_preparing {
                 Update::Sleep
             } else {
                 Update::Desktop
@@ -2256,6 +2301,7 @@ mod tests {
             let (fd, _) = std::os::unix::net::UnixStream::pair()?;
             send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
             if tick_first {
+                rules.power_event(&mut scenes, false, false, |_| unreachable!())?;
                 rules.tick(&mut scenes)?;
                 assert_eq!(
                     scenes.0[&target].zones[&26].last.level,
@@ -2295,9 +2341,14 @@ mod tests {
         let mut scenes = Bank::default();
         let (fd, _) = std::os::unix::net::UnixStream::pair()?;
         send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
+        rules.power_event(&mut scenes, false, false, |_| unreachable!())?;
         rules.tick(&mut scenes)?;
         drop(send);
-        assert!(rules.tick(&mut scenes).is_err());
+        assert!(
+            rules
+                .power_event(&mut scenes, false, false, |_| unreachable!())
+                .is_err()
+        );
         let opts = rules.status()[&0xf2c].options;
         assert!(opts.display && !opts.sleep);
         assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [0; 2]);
@@ -2312,6 +2363,73 @@ mod tests {
                 levels(rules.active.get_mut(&0xf2c).unwrap())?,
                 [expected; 2]
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_rule_holds_one_delay_across_both_editors_and_delivers_cancellation() -> Result<()> {
+        use crate::lighting::PowerEvent;
+        use std::{
+            io::{ErrorKind, Read},
+            os::unix::net::UnixStream,
+        };
+        for catalog in [false, true] {
+            let (monitor, send) = power::Monitor::simulated();
+            let mut rules = Rules {
+                power: Some(monitor),
+                ..Default::default()
+            };
+            rules.prepare_sleep()?;
+            if catalog {
+                let mut r = rule()?;
+                r.settings.options = Options {
+                    sleep: true,
+                    ..Default::default()
+                };
+                rules.active.insert(0xf2c, r);
+            }
+            let mut scenes = Bank::default();
+            let mut events = vec![];
+            for pairing in [true, false] {
+                let (fd, mut probe) = UnixStream::pair()?;
+                probe.set_nonblocking(true)?;
+                send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
+                rules.power_event(&mut scenes, pairing, true, |event| {
+                    assert_eq!(
+                        probe.read(&mut [0]).unwrap_err().kind(),
+                        ErrorKind::WouldBlock
+                    );
+                    events.push(event);
+                })?;
+                assert_eq!(probe.read(&mut [0])?, 0);
+                assert_eq!(events.len(), usize::from(!pairing));
+            }
+            if catalog {
+                assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [0; 2]);
+            }
+            send.send(None)?;
+            rules.tick(&mut scenes)?; // Must not swallow a queued wake.
+            if catalog {
+                // A cancelled shutdown can also arrive during receiver pairing.
+                rules.power_event(&mut scenes, true, true, |_| unreachable!())?;
+                assert!(rules.power_preparing());
+                assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [0; 2]);
+            }
+            rules.power_event(&mut scenes, false, true, |e| events.push(e))?;
+            assert_eq!(events, [PowerEvent::Sleep, PowerEvent::Wake]);
+            if catalog {
+                assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [127; 2]);
+            }
+            drop(send);
+            assert!(
+                rules
+                    .power_event(&mut scenes, false, true, |e| events.push(e))
+                    .is_err()
+            );
+            assert_eq!(events.last(), Some(&PowerEvent::Unavailable));
+            assert!(!rules.power_preparing());
         }
         Ok(())
     }
@@ -2336,7 +2454,7 @@ mod tests {
             let (fd, mut probe) = UnixStream::pair()?;
             probe.set_nonblocking(true)?;
             send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
-            rules.power_event(&mut scenes, pairing)?;
+            rules.power_event(&mut scenes, pairing, false, |_| unreachable!())?;
             assert_eq!(rules.power_preparing(), !pairing);
             assert_eq!(probe.read(&mut [0])?, 0);
             rules.tick(&mut scenes)?;
@@ -2345,7 +2463,7 @@ mod tests {
                 [expected; 2]
             );
             send.send(None)?;
-            rules.power_event(&mut scenes, false)?;
+            rules.power_event(&mut scenes, false, false, |_| unreachable!())?;
             assert!(!rules.power_preparing());
             assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [127; 2]);
         }

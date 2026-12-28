@@ -822,6 +822,8 @@ On supported devices, open **Lighting → Switch Off Lighting**. When desktop po
 
 UnSynapsed tries to switch off live lighting when the system signals sleep or, on Windows, shutdown. Windows can finish shutting down before the device responds. After waking, check the brightness if the device disconnected, you changed profiles or another rule or controller adjusted the level.
 
+For a Naga V3 Pro paired to a Mouse Dock V2 Pro, set the rule on the mouse and the dock separately. Enable it on both to dim both on PC sleep. The display rule is independent and also works while the PC stays awake. These options change live brightness only. A charging mouse must still answer lighting requests, and firmware may keep a charging indicator lit.
+
 ### Display and idle rules on Wayland
 
 **When display is turned off** turns the lighting off once every active display is asleep. Waking one display restores the lighting unless another rule still applies. UnSynapsed reads the compositor’s output power state or Umbriel’s local output list. Where neither is available, it checks for connected Linux DRM outputs whose names match the desktop. Missing or ambiguous information can leave this option unavailable.
@@ -832,7 +834,7 @@ UnSynapsed tries to switch off live lighting when the system signals sleep or, o
 
 Open a supported device’s **Lighting → Switch Off Lighting** card and enable **Sleep or Shutdown**. Leave UnSynapsed running. On Linux systems with logind, the app asks for a short delay to turn off live lighting before sleep or shutdown. It skips this step during receiver pairing. When you wake the computer or cancel shutdown, brightness returns unless another rule still dims the device or another controller changed the level. This setting is off by default and leaves onboard profiles unchanged.
 
-If you edited the profile offline, reconnect the device, read its controls and choose **Start saved rules**. Use **Stop rules** to stop all lighting rules for that device. Devices that disconnect during sleep use the usual [reconnect checks](#what-happens-on-reconnect).
+The dedicated mouse and dock editors remember confirmed changes separately on this computer. In editors with **Start saved rules**, reconnect the device and read its controls before starting rules edited offline. Use **Stop rules** to stop those rules for that device. Devices that disconnect during sleep use the usual [reconnect checks](#what-happens-on-reconnect).
 
 ### Game lighting
 

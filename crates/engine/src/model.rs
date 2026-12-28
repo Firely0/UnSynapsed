@@ -126,6 +126,9 @@ pub enum Target {
 #[serde(default)]
 pub struct LightOptions {
     pub display: bool,
+    // Default-off must also preserve the serialized form of existing profiles.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sleep_off: bool,
     pub idle: bool,
     pub minutes: u8,
     pub dim: bool,
