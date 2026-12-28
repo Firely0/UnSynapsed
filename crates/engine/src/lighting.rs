@@ -186,6 +186,10 @@ impl Lighting {
             .get(&target)
             .is_some_and(|rule| rule.scale != 100 || rule.zones.values().any(|z| z.base != z.last))
     }
+    pub fn has_sessions(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub fn options(&self) -> BTreeMap<Target, LightOptions> {
         self.active
             .iter()

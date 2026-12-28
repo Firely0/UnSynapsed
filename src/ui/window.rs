@@ -157,14 +157,6 @@ impl App {
 
     pub(super) fn poll_tray(&mut self, ctx: &Context) {
         let exit = self.tray.as_ref().is_some_and(crate::tray::Tray::take_exit);
-        if !exit
-            && !self.exit_after_io
-            && !self.closing
-            && !self.finishing_exit
-            && !self.confirming_exit()
-        {
-            self.devices.tray_lighting_exit = false;
-        }
         let native_exit =
             (exit || self.exit_after_io) && ctx.input(|i| i.viewport().close_requested());
         if !native_exit {
@@ -191,7 +183,6 @@ impl App {
             return;
         }
         if exit {
-            self.devices.tray_lighting_exit = true;
             // Tray Exit can wait for a worker reply before request_exit.
             self.product.stop_previews();
             self.exit_after_io = true;
@@ -335,16 +326,13 @@ mod tests {
         input
     }
 
-    // Exercise the same handoff as Window::tick instead of assuming that
-    // one editor alone is allowed to close the whole process.
-    fn finish(app: App, ctx: &Context) {
-        assert!(app.closing);
-        assert!(Window::create(|| app).tick(ctx));
+    // Even a clean exit may take several frames to get acknowledgements.
+    fn finish_tray_exit(app: App, ctx: &Context, input: RawInput) {
+        assert!(app.tray.is_some());
+        finish_close(app, ctx, input);
     }
 
-    // A clean Tray Exit can span several frames while the workers release lighting.
-    fn finish_tray_exit(app: App, ctx: &Context, mut input: RawInput) {
-        assert!(app.tray.is_some());
+    fn finish_close(app: App, ctx: &Context, mut input: RawInput) {
         let mut window = Window::create(|| app);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -369,7 +357,7 @@ mod tests {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "Tray Exit did not complete"
+                "Exit did not complete"
             );
             std::thread::sleep(Duration::from_millis(1));
             input = RawInput::default();
@@ -388,14 +376,10 @@ mod tests {
         );
         assert!(!app.closing);
         app.seq.steps.clear();
-        let output = ctx.run_logic(&RawInput::default(), |ctx| {
-            app.close_window(ctx);
-            finish(app, ctx);
-        });
-        assert_eq!(
-            output.viewport_commands[&ViewportId::ROOT].as_slice(),
-            &[ViewportCommand::Close]
-        );
+        let output = ctx.run_logic(&RawInput::default(), |ctx| app.close_window(ctx));
+        assert!(output.viewport_commands.is_empty());
+        assert!(app.closing);
+        finish_close(app, &ctx, RawInput::default());
     }
 
     #[test]
@@ -655,10 +639,7 @@ mod tests {
         app.seq.steps.clear();
         let out = ctx.run_logic(&close_event(), |ctx| app.guard_window_close(ctx));
         assert!(out.viewport_commands.is_empty());
-        let out = ctx.run_logic(&RawInput::default(), |ctx| finish(app, ctx));
-        assert_eq!(
-            out.viewport_commands[&ViewportId::ROOT],
-            [ViewportCommand::Close]
-        );
+        assert!(app.closing);
+        finish_close(app, &ctx, RawInput::default());
     }
 }

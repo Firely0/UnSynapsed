@@ -3,17 +3,22 @@
 use super::*;
 use crate::worker::LightingRelease;
 use std::{
-    collections::BTreeSet,
     sync::mpsc::{Receiver, TryRecvError},
+    time::Instant,
 };
 
 pub(super) struct LightingTransition {
     action: LightingRelease,
     tickets: Vec<Receiver<Result<(), String>>>,
     errors: Vec<String>,
+    deadline: Instant,
 }
 
 impl LightingTransition {
+    pub(super) fn confirmed(&self) -> bool {
+        self.tickets.is_empty() && self.errors.is_empty()
+    }
+
     pub(super) fn poll(&mut self) -> Option<bool> {
         let errors = &mut self.errors;
         self.tickets.retain(|ticket| match ticket.try_recv() {
@@ -28,6 +33,12 @@ impl LightingTransition {
             }
             Err(TryRecvError::Empty) => true,
         });
+        // The same deadline travels to the worker. A disconnected receiver
+        // cannot pin the whole editor, or start a queued reset after timeout.
+        if !self.tickets.is_empty() && Instant::now() >= self.deadline {
+            self.tickets.clear();
+            self.errors.push(tr("Timeout").to_owned());
+        }
         self.tickets.is_empty().then_some(self.errors.is_empty())
     }
 }
@@ -88,8 +99,9 @@ impl Window {
     ) -> Option<LightingTransition> {
         let unit = match &action {
             LightingRelease::All => None,
-            LightingRelease::Device(unit, _) | LightingRelease::Reset(_, unit) => Some(*unit),
+            LightingRelease::Device(unit) | LightingRelease::Reset(_, unit) => Some(*unit),
         };
+        let deadline = Instant::now() + exit::RECOVERY_LIMIT;
         let mut tickets = Vec::new();
         if let Some(unit) = unit {
             let Some(owner) = self.lighting_owner(unit) else {
@@ -101,17 +113,18 @@ impl Window {
                 _ => None,
             };
             owner.prepare_lighting_release(Some(unit), endpoint);
-            tickets.push(owner.worker.release_lighting(action.clone()));
+            tickets.push(owner.worker.release_lighting(action.clone(), deadline));
         } else {
             self.chroma.set(false);
             for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
                 app.prepare_lighting_release(None, None);
-                tickets.push(app.worker.release_lighting(action.clone()));
+                tickets.push(app.worker.release_lighting(action.clone(), deadline));
             }
         }
         Some(LightingTransition {
             action,
             tickets,
+            deadline,
             errors: Vec::new(),
         })
     }
@@ -120,10 +133,7 @@ impl Window {
         if self.lighting_transition.is_some() || unit.bluetooth {
             return;
         }
-        let mut disabled: BTreeSet<_> = self.main.hardware.lighting_excluded.clone();
-        disabled.insert(unit.folder());
-        self.lighting_transition =
-            self.start_lighting_release(LightingRelease::Device(unit, disabled));
+        self.lighting_transition = self.start_lighting_release(LightingRelease::Device(unit));
     }
 
     pub(super) fn begin_global_release(&mut self) {
@@ -191,7 +201,9 @@ impl Window {
             // orphaned stream. Show an error instead of claiming success.
             match transition.action {
                 LightingRelease::All => self.change_lighting(LightingPreference::Management, false),
-                LightingRelease::Device(_, disabled) => {
+                LightingRelease::Device(unit) => {
+                    let mut disabled = self.main.hardware.lighting_excluded.clone();
+                    disabled.insert(unit.folder());
                     self.persist_device_lighting(disabled, false)
                 }
                 LightingRelease::Reset(pid, unit) => {
@@ -295,6 +307,7 @@ mod tests {
         let (b, br) = std::sync::mpsc::channel();
         let mut transition = LightingTransition {
             action: LightingRelease::All,
+            deadline: Instant::now() + exit::RECOVERY_LIMIT,
             tickets: vec![ar, br],
             errors: Vec::new(),
         };
@@ -307,7 +320,41 @@ mod tests {
     }
 
     #[test]
-    fn tray_exit_vetoes_native_close_until_lighting_is_acknowledged() {
+    fn release_timeout_unfreezes_the_editor_and_ignores_a_late_confirmation() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let unit = Unit::new(0x0f1f, b"controller", 1);
+        window.main.hardware.arrivals.insert(unit.pid, unit);
+        let (ack, ticket) = std::sync::mpsc::channel();
+        window.lighting_transition = Some(LightingTransition {
+            action: LightingRelease::Reset(unit.pid, unit),
+            tickets: vec![ticket],
+            deadline: Instant::now(),
+            errors: Vec::new(),
+        });
+        assert!(window.poll_lighting_transition(&ctx));
+        assert!(!window.poll_lighting_transition(&ctx));
+        assert!(
+            window
+                .main
+                .devices
+                .reset_lighting
+                .contains(&(unit.pid, unit))
+        );
+        assert!(
+            window
+                .main
+                .desk
+                .message
+                .as_deref()
+                .unwrap()
+                .contains(tr("Timeout"))
+        );
+        assert!(ack.send(Ok(())).is_err());
+    }
+
+    #[test]
+    fn exit_vetoes_native_close_until_lighting_is_acknowledged() {
         let ctx = Context::default();
         let mut window = Window::create(|| App::workspace(&ctx));
         let (ack, ticket) = std::sync::mpsc::channel();
@@ -315,6 +362,7 @@ mod tests {
         window.exit = Exit::Checking(std::time::Instant::now());
         window.lighting_exit = Some(LightingTransition {
             action: LightingRelease::All,
+            deadline: Instant::now() + exit::RECOVERY_LIMIT,
             tickets: vec![ticket],
             errors: Vec::new(),
         });
@@ -344,6 +392,7 @@ mod tests {
         drop(a);
         let mut transition = LightingTransition {
             action: LightingRelease::All,
+            deadline: Instant::now() + exit::RECOVERY_LIMIT,
             tickets: vec![ar],
             errors: Vec::new(),
         };

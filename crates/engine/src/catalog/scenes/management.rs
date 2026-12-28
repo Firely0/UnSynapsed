@@ -2,15 +2,42 @@
 //! the worker's revocation flag to that job, including nested verification
 //! and cleanup. A new permission uses a fresh flag, never the old lease.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 thread_local! {
+    static RECOVER_BY: Cell<Option<Instant>> = const { Cell::new(None) };
     static BLOCKED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// A device query can outlast the UI's recovery window. Gate even nested
+/// writes and retries at the transport, including a confirmed native reset.
+pub fn with_recovery_deadline<T>(deadline: Instant, action: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECOVER_BY.set(self.0);
+        }
+    }
+    let old = RECOVER_BY.get();
+    let _restore = Restore(old);
+    RECOVER_BY.set(Some(old.map_or(deadline, |d| d.min(deadline))));
+    action()
+}
+
+fn within_deadline() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        RECOVER_BY
+            .get()
+            .is_none_or(|deadline| Instant::now() < deadline),
+        "Lighting recovery timed out"
+    );
+    Ok(())
 }
 
 /// Run synchronous lighting work only. Reads and replies already in flight
@@ -42,6 +69,7 @@ pub const MANAGEMENT_DISABLED: &str =
     "This operation includes lighting. Enable Manage device lighting in Settings → Lighting first.";
 
 pub fn require_management() -> anyhow::Result<()> {
+    within_deadline()?;
     anyhow::ensure!(!revoked(), MANAGEMENT_DISABLED);
     anyhow::ensure!(
         super::device_management::current_allowed(BLOCKED.with_borrow(Option::is_some)),
@@ -52,6 +80,7 @@ pub fn require_management() -> anyhow::Result<()> {
 
 // Explicit RGB transfers (including streaming rows) are always guarded.
 pub(crate) fn require_device_management(pid: u16) -> anyhow::Result<()> {
+    within_deadline()?;
     anyhow::ensure!(
         !revoked()
             && super::device_pid_allowed(pid)
@@ -64,6 +93,7 @@ pub(crate) fn require_device_management(pid: u16) -> anyhow::Result<()> {
 // Link is also used for DPI, buttons and polling; never gate their SETs
 // unless the surrounding operation is a lighting transaction.
 pub(crate) fn require_transport_management(pid: u16) -> anyhow::Result<()> {
+    within_deadline()?;
     anyhow::ensure!(!revoked(), MANAGEMENT_DISABLED);
     if BLOCKED.with_borrow(Option::is_some) || super::device_management::target_pid().is_some() {
         require_device_management(pid)?;
@@ -107,6 +137,18 @@ mod tests {
         fn recv(&mut self) -> Result<[u8; 90]> {
             self.io.recv()
         }
+    }
+
+    #[test]
+    fn a_slow_read_cannot_authorize_a_late_lighting_write() {
+        with_recovery_deadline(Instant::now(), || {
+            with_recovery_deadline(Instant::now() + std::time::Duration::from_secs(5), || {
+                assert!(require_device_management(0x0f1f).is_err());
+                assert!(require_transport_management(0x0f1f).is_err());
+                assert!(require_management().is_err());
+            });
+        });
+        assert!(require_transport_management(0x0f1f).is_ok());
     }
 
     #[test]

@@ -317,6 +317,11 @@ pub struct LiveEffects {
     checked: Option<(u16, Instant)>,
 }
 impl LiveEffects {
+    /// A paused or static scene may still own a native effect to restore.
+    pub fn has_sessions(&self) -> bool {
+        !self.scenes.is_empty() || !self.games.is_empty() || !self.previews.is_empty()
+    }
+
     /// Check the actual link before a dial gesture. Both outputs share its
     /// slot. A stale queued gesture cannot interrupt a newer valid preview.
     pub fn brightness_slot(&mut self, l: &mut Link, expected: u8) -> Result<u8> {

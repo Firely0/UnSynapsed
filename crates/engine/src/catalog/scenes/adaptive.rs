@@ -916,6 +916,12 @@ impl Rules {
     pub fn has_sessions(&self) -> bool {
         !self.active.is_empty() || !self.recovery.is_empty() || self.cooler.is_some()
     }
+    pub fn has_session(&self, pid: u16) -> bool {
+        self.active.contains_key(&pid)
+            || self.recovery.contains_key(&pid)
+            || (pid == hanbo::PID && self.cooler.is_some())
+    }
+
     pub fn status(&self) -> Status {
         self.active
             .iter()

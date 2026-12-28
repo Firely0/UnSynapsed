@@ -1386,6 +1386,9 @@ impl Devices {
             .map(|(&pid, r)| (pid, r.status()))
             .collect()
     }
+    pub fn has_power_rule(&self, pid: u16) -> bool {
+        self.power.contains_key(&pid)
+    }
     pub fn stop_power(&mut self, pid: u16) -> Result<()> {
         if let Some(mut old) = self.power.remove(&pid) {
             old.restore(self.get(pid))?;

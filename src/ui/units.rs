@@ -84,7 +84,6 @@ pub(super) struct Navigation {
     pub lighting_request: Option<(LightingPreference, bool)>,
     pub device_lighting_request: Option<DeviceLightingRequest>,
     pub device_lighting_unsaved: bool,
-    pub tray_lighting_exit: bool,
     pub reset_lighting: std::collections::BTreeSet<(u16, Unit)>,
     pub lighting_retry: Option<LightingPreference>,
     pub language_request: Option<Language>,

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug)]
 pub enum LightingRelease {
     All,
-    Device(Unit, BTreeSet<String>),
+    Device(Unit),
     Reset(u16, Unit),
 }
 
@@ -16,14 +16,14 @@ impl LightingRelease {
     pub(super) fn unit(&self) -> Option<Unit> {
         match self {
             Self::All => None,
-            Self::Device(unit, _) | Self::Reset(_, unit) => Some(*unit),
+            Self::Device(unit) | Self::Reset(_, unit) => Some(*unit),
         }
     }
 
     pub(super) fn affects_endpoint(&self, pid: u16, unit: Unit) -> bool {
         match self {
             Self::All => true,
-            Self::Device(target, _) => *target == unit,
+            Self::Device(target) => *target == unit,
             Self::Reset(target, arrival) => *target == pid && *arrival == unit,
         }
     }
@@ -73,7 +73,23 @@ impl LightingRelease {
 }
 
 impl Session {
-    pub(super) fn release_local_lighting(&mut self, action: &LightingRelease) -> Result<()> {
+    // Discovery includes sleeping children and devices that have never played
+    // an effect. Only require a fresh identity for a real restoration or reset.
+    fn has_local_lighting(&self, pid: u16) -> bool {
+        self.games.owns_pid(pid)
+            || self.panels.active_pids().any(|p| p == pid)
+            || self.adaptive.has_session(pid)
+            || self.extra.has_power_rule(pid)
+            || (pid == crate::catalog::emote::PID && self.emote.deadline().is_some())
+            || (self.link.as_ref().is_some_and(|l| route(l.pid).pid == pid)
+                && (self.live.has_sessions() || self.lighting.has_sessions()))
+    }
+
+    pub(super) fn release_local_lighting(
+        &mut self,
+        action: &LightingRelease,
+        deadline: Instant,
+    ) -> Result<()> {
         let expected = action.unit();
         if self.lighting_disabled && !matches!(action, LightingRelease::Reset(..)) {
             return Ok(());
@@ -86,6 +102,12 @@ impl Session {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if let Some(unit) = expected {
+            anyhow::ensure!(
+                !unit.bluetooth && ids.iter().any(|&pid| self.arrival(pid) == Some(unit)),
+                "The device reconnected. Read the settings again."
+            );
+        }
         let targets: Vec<_> = ids
             .iter()
             .copied()
@@ -95,16 +117,24 @@ impl Session {
             .filter(|&pid| expected.is_none_or(|u| self.arrival(pid) == Some(u)))
             .filter(|&pid| !matches!(action, LightingRelease::Reset(target, _) if *target != pid))
             .filter(|&pid| {
-                matches!(action, LightingRelease::Reset(..)) || self.device_lighting_allowed(pid)
+                matches!(action, LightingRelease::Reset(..))
+                    || (self.device_lighting_allowed(pid) && self.has_local_lighting(pid))
             })
             .collect();
         if targets.is_empty() {
             anyhow::ensure!(
-                expected.is_none(),
+                !matches!(action, LightingRelease::Reset(..)),
                 "The device reconnected. Read the settings again."
             );
             return Ok(());
         }
+        // An expired request must never start a late native reset, even if it
+        // was queued behind a device read that outlived the confirmation dialog.
+        let check_time = || {
+            anyhow::ensure!(Instant::now() < deadline, "Lighting recovery timed out");
+            Ok::<(), anyhow::Error>(())
+        };
+        check_time()?;
         // A cached PID is not permission to reopen a newly arrived device.
         let fresh = if unsynapsed_engine::TEST_SUPPORT {
             units::Discovery {
@@ -120,11 +150,10 @@ impl Session {
         #[cfg(windows)]
         let allowed = self.scan_lighting_owners(&fresh.usb, &ids);
         for pid in targets.iter().copied() {
+            check_time()?;
             let Some(unit) = self.arrival(pid) else {
                 // Unverified endpoints never grant a restoration write.
-                if self.panels.active_pids().any(|p| p == pid) || expected.is_some() {
-                    failures.push("Refresh the lighting device.".to_owned());
-                }
+                failures.push("Refresh the lighting device.".to_owned());
                 continue;
             };
             if unit.bluetooth || fresh.arrivals.get(&unit.pid) != Some(&unit) {
@@ -156,6 +185,7 @@ impl Session {
         self.retain_lighting(&keep);
         if !self.lighting_disabled {
             for pid in safe.iter().copied() {
+                check_time()?;
                 if !self.device_lighting_allowed(pid) {
                     continue;
                 }
@@ -191,6 +221,7 @@ impl Session {
                 !unsynapsed_engine::TEST_SUPPORT,
                 "Use a simulated lighting reset transport"
             );
+            check_time()?;
             let fresh = units::discover()?;
             anyhow::ensure!(
                 fresh.arrivals.get(&unit.pid) == Some(&unit),
@@ -208,6 +239,7 @@ impl Session {
                     "Another lighting controller is active"
                 );
             }
+            check_time()?;
             Scope::Device(unit).run(|| {
                 scenes::with_device_lighting(Default::default(), || {
                     scenes::with_device_target(pid, || scenes::reset_static(pid, &self.radios))
@@ -302,9 +334,71 @@ mod tests {
             arrivals: [(unit.pid, unit)].into(),
             ..Default::default()
         };
-        assert!(state.release_local_lighting(&LightingRelease::All).is_ok());
+        assert!(
+            state
+                .release_local_lighting(&LightingRelease::All, Instant::now())
+                .is_ok()
+        );
         let reset = LightingRelease::Reset(unit.pid, unit);
-        assert!(state.release_local_lighting(&reset).is_err());
+        assert!(
+            state
+                .release_local_lighting(&reset, Instant::now())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn idle_children_need_no_receiver_check_but_active_claims_still_do() {
+        let unit = Unit::new(DOCK, b"shared", 1);
+        let mut state = Session {
+            usb: vec![DOCK],
+            arrivals: [(DOCK, unit)].into(),
+            radios: [(0x02d5, DOCK)].into(),
+            ..Default::default()
+        };
+        let original = crate::pairing::Inventory::read(&mut crate::simulation::dock([
+            2, 1, 0, 0xe8, 1, 2, 0xd5,
+        ]))
+        .unwrap();
+        state.receiver_slots.insert(DOCK, original);
+        // Test transports have no current child identity. Neither an idle
+        // opt-out nor exit should try to wake the receiver.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        state
+            .release_local_lighting(&LightingRelease::All, deadline)
+            .unwrap();
+        state
+            .release_local_lighting(&LightingRelease::Device(unit), deadline)
+            .unwrap();
+        let stale = Unit::new(DOCK, b"shared", 2);
+        assert!(
+            state
+                .release_local_lighting(&LightingRelease::Device(stale), deadline)
+                .is_err()
+        );
+
+        assert!(state.games.begin(Output::Product(0x02d5), 0x02d5, 7));
+        let error = state
+            .release_local_lighting(&LightingRelease::All, deadline)
+            .unwrap_err();
+        assert!(error.to_string().contains("Receiver pairings changed"));
+        assert!(!state.games.owns_pid(0x02d5));
+    }
+
+    #[test]
+    fn an_expired_reset_cannot_start_after_an_unrelated_slow_read() {
+        let unit = Unit::new(0x0f1f, b"argb", 1);
+        let mut state = Session {
+            usb: vec![unit.pid],
+            arrivals: [(unit.pid, unit)].into(),
+            ..Default::default()
+        };
+        let reset = LightingRelease::Reset(unit.pid, unit);
+        let error = state
+            .release_local_lighting(&reset, Instant::now())
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(state.reset_lighting.is_empty());
     }
 
     #[test]
@@ -326,7 +420,7 @@ mod tests {
                 next: Value::Brightness(20),
             }),
         };
-        let release = LightingRelease::Device(a, [a.folder()].into());
+        let release = LightingRelease::Device(a);
         let light = Control::Zone { tx: 63, zone: 1 };
         assert!(release.cancel_request(&request(a, light), &state));
         assert!(!release.cancel_request(&request(b, light), &state));

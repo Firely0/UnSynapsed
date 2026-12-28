@@ -30,6 +30,18 @@ impl Worker {
 }
 
 impl Script {
+    /// A scripted device must acknowledge its own exit and reset work.
+    pub fn acknowledge_lighting(&self, result: Result<(), String>) -> LightingRelease {
+        let Message::ReleaseLighting(action, _, ack) =
+            self.commands.try_recv().expect("expected a release")
+        else {
+            panic!("unexpected operation before lighting release");
+        };
+        ack.send(result)
+            .expect("lighting transition is still waiting");
+        action
+    }
+
     /// Check a queued UI operation against the worker's latest inventory.
     /// Never dispatch it or open a device.
     pub fn next_request_is_current(&self, devices: &Inventory) -> bool {

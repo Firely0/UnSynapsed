@@ -752,7 +752,7 @@ enum Message {
     Wake,
     EnableLighting(Arc<AtomicBool>),
     DeviceLighting(u64),
-    ReleaseLighting(LightingRelease, Sender<Result<(), String>>),
+    ReleaseLighting(LightingRelease, Instant, Sender<Result<(), String>>),
     CancelLighting(Box<Request>),
 }
 impl From<Request> for Message {
@@ -857,7 +857,11 @@ impl Worker {
     }
     /// Explicit local release is not an external-controller handoff. Keep the
     /// old lease alive only until the worker joins its senders and restores it.
-    pub fn release_lighting(&self, action: LightingRelease) -> Receiver<Result<(), String>> {
+    pub fn release_lighting(
+        &self,
+        action: LightingRelease,
+        deadline: Instant,
+    ) -> Receiver<Result<(), String>> {
         let (tx, rx) = channel();
         let mut pending = self
             .release_pending
@@ -867,11 +871,29 @@ impl Worker {
             let _ = tx.send(Err("Lighting operation already pending".into()));
         } else {
             *pending = Some(action.clone());
-            if self.tx.send(Message::ReleaseLighting(action, tx)).is_err() {
+            if self
+                .tx
+                .send(Message::ReleaseLighting(action, deadline, tx))
+                .is_err()
+            {
                 *pending = None;
             }
         }
         rx
+    }
+
+    /// Only for a user-confirmed forced exit. A stalled device must not hold
+    /// the process open in Drop after the user has explicitly abandoned it.
+    pub fn abandon_stalled_lighting(&mut self) {
+        if self
+            .release_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            self.lighting_disabled.store(true, Ordering::Release);
+            self.handle.take();
+        }
     }
 
     pub fn resume_lighting_after_release(&mut self) {
@@ -1270,13 +1292,15 @@ impl Worker {
                         );
                         continue;
                     }
-                    Ok(Message::ReleaseLighting(action, completion)) => {
+                    Ok(Message::ReleaseLighting(action, deadline, completion)) => {
                         let result = if pairing.is_some() || power_blocked {
                             Err(anyhow::anyhow!(
                                 "Lighting recovery unavailable during pairing or suspend"
                             ))
                         } else {
-                            state.release_local_lighting(&action)
+                            scenes::with_recovery_deadline(deadline, || {
+                                state.release_local_lighting(&action, deadline)
+                            })
                         };
                         // Revoke only AFTER the old senders have been joined.
                         // On an unsuccessful release fail closed as well.
@@ -1285,11 +1309,9 @@ impl Worker {
                                 state.lighting_revoked.store(true, Ordering::Release);
                                 state.manage_lighting(false);
                             }
-                            LightingRelease::Device(_, disabled) => {
-                                if let Some(generation) = release_policy.update(disabled) {
-                                    state.reconcile_device_lighting();
-                                    scenes::finish_device_lighting(generation);
-                                }
+                            LightingRelease::Device(unit) => {
+                                release_policy.revoke_after_release(*unit, deadline);
+                                state.reconcile_device_lighting();
                             }
                             LightingRelease::Reset(pid, unit) => {
                                 if result.is_err() {
