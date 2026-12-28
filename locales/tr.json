@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Seyrek diziler içe aktarma sınırını aşıyor",
   "Spatial Audio": "Uzamsal ses",
   "Spatial Audio Modes": "Uzamsal ses modları",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "Uzamsal ses yalnızca demoya ve UnSynapsed üzerinden yönlendirilen sese uygulanır.",
   "Speaker": "Hoparlör",
   "Speaker Configurations": "Hoparlör yapılandırmaları",
   "Speaker Distance": "Hoparlör mesafesi",

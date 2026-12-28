@@ -338,6 +338,10 @@ fn panel(
     playing: Option<u8>,
 ) {
     switch(ui, form, &spatial::field(SPATIAL), "Spatial Audio", true);
+    caption(
+        ui,
+        tr("Spatial Audio only affects the demo and audio routed through UnSynapsed."),
+    );
     if height {
         if let Some(i) = option_strip(
             ui,

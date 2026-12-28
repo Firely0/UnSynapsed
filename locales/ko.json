@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "희소 배열이 가져오기 한도를 초과합니다",
   "Spatial Audio": "공간 음향",
   "Spatial Audio Modes": "공간 음향 모드",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "공간 오디오는 데모와 UnSynapsed를 통해 재생되는 오디오에만 적용됩니다.",
   "Speaker": "스피커",
   "Speaker Configurations": "스피커 구성",
   "Speaker Distance": "스피커 거리",

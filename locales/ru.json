@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Разреженные массивы превышают ограничение импорта",
   "Spatial Audio": "Пространственный звук",
   "Spatial Audio Modes": "Режимы пространственного звука",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "Пространственный звук применяется только к демо и к аудио, которое проходит через UnSynapsed.",
   "Speaker": "Динамик",
   "Speaker Configurations": "Конфигурации динамиков",
   "Speaker Distance": "Расстояние до динамиков",

@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Las matrices dispersas superan el límite de importación",
   "Spatial Audio": "Audio espacial",
   "Spatial Audio Modes": "Modos de audio espacial",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "El audio espacial solo afecta a la demostración y al sonido que pasa por UnSynapsed.",
   "Speaker": "Altavoz",
   "Speaker Configurations": "Configuraciones de altavoces",
   "Speaker Distance": "Distancia de los altavoces",

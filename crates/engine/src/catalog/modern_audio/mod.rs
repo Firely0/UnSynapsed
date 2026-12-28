@@ -1231,7 +1231,7 @@ impl Model {
     }
 
     fn eq_inner(self, p: &[u8; 90]) -> Result<(u8, Vec<u8>, usize)> {
-        if bands::order::supports(self.pid) && matches!(p[7] & 127, 21 | 96 | 97 | 107) {
+        if bands::order::supports(self.pid) && matches!(p[7] & 127, 21 | 30 | 96 | 97 | 107) {
             bands::order::inner(self.pid, p)
         } else if bands::mic::supports(self.pid) && matches!(p[7] & 127, 22 | 23) {
             bands::mic::inner(self.pid, p)
@@ -1378,7 +1378,7 @@ impl Transport for Headset {
                     && matches!(p[7] & 127, 22 | 23)
                 || bands::v4::supports(self.model.pid) && (p[7] & 127) <= 1
                 || self.model.kind == Kind::Valkyrie
-                    && matches!(p[7] & 127, 21..=23 | 96 | 97 | 107))
+                    && matches!(p[7] & 127, 21..=23 | 30 | 96 | 97 | 107))
         {
             if self.model.v4() {
                 self.model.validate_eq_v4(p)?;

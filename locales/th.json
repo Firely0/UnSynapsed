@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "อาร์เรย์แบบเบาบางเกินขีดจำกัดการนำเข้า",
   "Spatial Audio": "เสียงเชิงพื้นที่",
   "Spatial Audio Modes": "โหมดเสียงเชิงพื้นที่",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "เสียงเชิงพื้นที่มีผลเฉพาะกับเสียงสาธิตและเสียงที่ส่งผ่าน UnSynapsed เท่านั้น",
   "Speaker": "ลำโพง",
   "Speaker Configurations": "การกำหนดค่าลำโพง",
   "Speaker Distance": "ระยะห่างของลำโพง",

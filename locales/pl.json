@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Tablice rzadkie przekraczają limit importu",
   "Spatial Audio": "Dźwięk przestrzenny",
   "Spatial Audio Modes": "Tryby dźwięku przestrzennego",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "Dźwięk przestrzenny działa tylko w wersji demonstracyjnej i dla dźwięku kierowanego przez UnSynapsed.",
   "Speaker": "Głośnik",
   "Speaker Configurations": "Konfiguracje głośników",
   "Speaker Distance": "Odległość od głośników",

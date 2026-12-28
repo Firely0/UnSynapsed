@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Dünn besetzte Arrays überschreiten das Importlimit",
   "Spatial Audio": "Raumklang",
   "Spatial Audio Modes": "Raumklangmodi",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "Räumlicher Klang wirkt sich nur auf die Demo und auf Audio aus, das über UnSynapsed läuft.",
   "Speaker": "Lautsprecher",
   "Speaker Configurations": "Lautsprecherkonfigurationen",
   "Speaker Distance": "Lautsprecherabstand",

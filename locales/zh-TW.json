@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "稀疏陣列超過匯入限制",
   "Spatial Audio": "空間音訊",
   "Spatial Audio Modes": "空間音訊模式",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "空間音訊只會套用至示範音效及透過 UnSynapsed 播放的音訊。",
   "Speaker": "喇叭",
   "Speaker Configurations": "喇叭配置",
   "Speaker Distance": "喇叭距離",

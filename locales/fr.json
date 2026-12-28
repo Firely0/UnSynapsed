@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Les tableaux creux dépassent la limite d’importation",
   "Spatial Audio": "Audio spatial",
   "Spatial Audio Modes": "Modes audio spatiaux",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "L’audio spatial s’applique uniquement à la démo et au son acheminé par UnSynapsed.",
   "Speaker": "Haut-parleur",
   "Speaker Configurations": "Configurations des enceintes",
   "Speaker Distance": "Distance des enceintes",

@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "Розріджені масиви перевищують обмеження імпорту",
   "Spatial Audio": "Просторовий звук",
   "Spatial Audio Modes": "Режими просторового звуку",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "Просторовий звук застосовується лише до демонстрації й аудіо, яке проходить через UnSynapsed.",
   "Speaker": "Динамік",
   "Speaker Configurations": "Конфігурації динаміків",
   "Speaker Distance": "Відстань до динаміків",

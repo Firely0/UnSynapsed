@@ -8028,6 +8028,7 @@
   "Sparse arrays exceed the import limit": "疎配列がインポートの上限を超えています",
   "Spatial Audio": "空間オーディオ",
   "Spatial Audio Modes": "空間オーディオモード",
+  "Spatial Audio only affects the demo and audio routed through UnSynapsed.": "空間オーディオは、デモと UnSynapsed を経由する音声にのみ適用されます。",
   "Speaker": "スピーカー",
   "Speaker Configurations": "スピーカー構成",
   "Speaker Distance": "スピーカーまでの距離",

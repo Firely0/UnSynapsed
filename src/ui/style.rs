@@ -643,7 +643,7 @@ pub(super) fn numeric_strip_click(
     clicked
 }
 
-fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
+pub(super) fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
     if names.is_empty() {
         return None;
     }

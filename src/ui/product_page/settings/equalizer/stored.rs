@@ -248,6 +248,20 @@ impl App {
             return;
         }
         let mut edit = None;
+        if let Some(mut on) = b.processing {
+            let response = ui
+                .add_enabled_ui(ready, |ui| field_switch(ui, &mut on, tr("Onboard EQ")))
+                .inner;
+            if response.changed() {
+                edit = Some(Edit::Power(on));
+            }
+            if !on {
+                caption(
+                    ui,
+                    tr("Selecting a preset or changing a band will turn EQ on."),
+                );
+            }
+        }
         let mut gains = b.gains;
         ui.add_enabled_ui(ready, |ui| {
             let active = b
@@ -259,11 +273,10 @@ impl App {
                 .iter()
                 .map(|id| tr(name(*id).unwrap_or("Unknown")))
                 .collect::<Vec<_>>();
-            if let Some(index) = option_strip(
-                ui,
-                &labels,
-                active.iter().position(|id| *id == b.active).unwrap_or(0),
-            ) {
+            let selected = active.iter().position(|id| *id == b.active).unwrap_or(0);
+            if let Some(index) = option_strip_click(ui, &labels, selected)
+                && (selected != index || b.processing == Some(false))
+            {
                 edit = Some(Edit::Activate(active[index]));
             }
             CollapsingHeader::new(tr("Manage EQ Presets"))
@@ -307,6 +320,10 @@ impl App {
             }
         });
         if let Some(cmd) = edit.filter(|_| ready && ui.is_enabled()) {
+            let cmd = match cmd {
+                Edit::Activate(id) if b.processing == Some(false) => Edit::Play(id),
+                other => other,
+            };
             if matches!(cmd, Edit::Curve(_)) {
                 let mut changed = Vec::new();
                 for (k, v) in eq.preferences() {

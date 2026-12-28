@@ -1377,6 +1377,40 @@ fn listening_commands_are_bound_to_family_and_reject_invalid_modes() -> Result<(
 }
 
 #[test]
+fn stored_preset_switch_stays_on_the_blackshark_playback_endpoint() -> Result<()> {
+    let mut seen = 0;
+    for &pid in crate::catalog::PRODUCTS
+        .keys()
+        .filter(|&&id| bands::order::supports(id))
+    {
+        let m = model(pid).unwrap();
+        let read = packet([0, 24, 0x9e, 0, 0, 0]);
+        let tx = m.eq_frame(&read, 1)?;
+        assert_eq!(
+            tx[6..13],
+            [4, 0, 0, if m.receiver { 128 } else { 0 }, 30, 0, 0]
+        );
+        for level in [0, 1] {
+            assert_eq!(m.eq_reply(&read, &tx, &audio_answer(tx, level))?[8], level);
+            let set = packet([1, 24, 30, level, 0, 0]);
+            let out = m.eq_frame(&set, 2)?;
+            assert_eq!(out[6..14], [5, 0, 0, tx[9], 158, 0, 1, level]);
+            assert!(m.eq_reply(&set, &out, &audio_answer(out, 0)).is_ok());
+            assert!(m.eq_reply(&set, &out, &audio_answer(out, 1)).is_err());
+            let mut wrong = audio_answer(tx, level);
+            wrong[9] ^= 128;
+            wrong[62] ^= 128;
+            assert!(m.eq_reply(&read, &tx, &wrong).is_err());
+        }
+        assert!(m.eq_frame(&packet([1, 24, 30, 2, 0, 0]), 3).is_err());
+        assert!(m.eq_frame(&packet([0, 24, 30, 0, 0, 0]), 3).is_err());
+        seen += 1;
+    }
+    assert!(seen > 1);
+    Ok(())
+}
+
+#[test]
 fn signed_bands_reject_a_wrong_receiver_or_corrupt_header() {
     for id in [0x565, 0x56e, 0x567, 0x568, 0x56b, 0x56c, 0x574] {
         let m = model(id).unwrap();
