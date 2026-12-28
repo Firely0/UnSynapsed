@@ -512,8 +512,8 @@ impl App {
                 .lights
                 .iter()
                 .all(|(&id, light)| id == DOCK_ZONE || light.matches_effect(&l));
-        let solid = sub
-            .push_id(
+        let solid = if l.effect == 1 {
+            sub.push_id(
                 (
                     "solid",
                     self.pid,
@@ -522,9 +522,12 @@ impl App {
                     &self.p.name,
                     self.desk.advanced,
                 ),
-                |ui| preset::static_color(ui, (uniform && l.effect == 1).then_some(l.rgb)),
+                |ui| preset::static_color(ui, uniform.then_some(l.rgb)),
             )
-            .inner;
+            .inner
+        } else {
+            None
+        };
         if let Some(rgb) = solid {
             l.effect = 1;
             l.rgb = rgb;

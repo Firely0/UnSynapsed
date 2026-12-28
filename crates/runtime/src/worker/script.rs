@@ -21,6 +21,7 @@ impl Worker {
             hybrid_automatic: Default::default(),
             lighting_disabled: Default::default(),
             device_lighting: Default::default(),
+            release_pending: Default::default(),
             last_id: 0,
             handle: None,
         };
@@ -52,8 +53,11 @@ impl Script {
     pub fn next_request(&self) -> Option<(RequestId, Job, Option<Unit>)> {
         loop {
             match self.commands.try_recv().ok()? {
-                Message::Request(r) => return Some((r.id, r.job, r.arrival)),
+                Message::Request(r) | Message::CancelLighting(r) => {
+                    return Some((r.id, r.job, r.arrival));
+                }
                 Message::Wake | Message::EnableLighting(_) | Message::DeviceLighting(_) => continue,
+                Message::ReleaseLighting(..) => panic!("Unexpected lighting release"),
                 #[cfg(windows)]
                 Message::AfterHybrid(_) => panic!("Unexpected Hybrid handover"),
             }

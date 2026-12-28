@@ -2129,6 +2129,7 @@ mod tests {
             rate: Default::default(),
             screen: Some(Area([0, 0, 100, 100])),
             random: false,
+            argb_fps: None,
         });
         let mut scenes = Bank::default();
         scenes.0.insert(Output::Product(panel.pid), player);

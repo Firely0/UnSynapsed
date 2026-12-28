@@ -42,11 +42,20 @@ impl Selection {
         }
     }
 }
+struct Cycle {
+    request: RequestId,
+    pid: u16,
+    backward: bool,
+    // Keep the request ID after disconnect so a late inventory cannot
+    // fall through to the ordinary memory editor on the new arrival.
+    arrival: Option<crate::catalog::units::Unit>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     queue: VecDeque<Selection>,
     active: Option<Selection>,
-    cycle: Option<(u16, bool)>,
+    cycle: Option<Cycle>,
     scene: Option<(Selection, std::time::Instant)>,
     pub(super) observed: std::collections::BTreeMap<u16, u8>,
     pub(super) identities: std::collections::BTreeMap<u16, Slot>,
@@ -95,6 +104,11 @@ impl State {
         changed
     }
     pub(super) fn disconnect(&mut self, pid: u16) {
+        if let Some(cycle) = &mut self.cycle
+            && cycle.pid == pid
+        {
+            cycle.arrival = None;
+        }
         self.clear_local(pid);
         self.observed.remove(&pid);
         self.identities.remove(&pid);
@@ -148,9 +162,22 @@ impl App {
         } else if let Some(first) = choices.first() {
             // A catalog page can be closed or monitoring another product.
             // Inspect the actual slot first. The switch will recheck it.
+            let Some(unit) = self
+                .hardware
+                .arrival(first.pid)
+                .filter(|_| self.inventory_available())
+            else {
+                self.info("The device reconnected. Read the settings again.");
+                return;
+            };
             self.send(Job::Memory(onboard::Request::Inspect(first.pid)));
-            if self.pending.is_some() {
-                self.switching.cycle = Some((first.pid, backward));
+            if let Some(request) = self.pending {
+                self.switching.cycle = Some(Cycle {
+                    request,
+                    pid: first.pid,
+                    backward,
+                    arrival: Some(unit),
+                });
             }
         } else {
             self.info("Connect the device and store two profiles before cycling.");
@@ -159,14 +186,21 @@ impl App {
     pub(super) fn finish_cycle(
         &mut self,
         pid: u16,
+        request: Option<RequestId>,
         result: &Result<onboard::Response, String>,
     ) -> bool {
-        let Some((target, backward)) = self.switching.cycle.take() else {
+        let Some(cycle) = self.switching.cycle.take_if(|c| Some(c.request) == request) else {
             return false;
         };
-        if target != pid {
-            return false;
+        if cycle.pid != pid
+            || !self.inventory_available()
+            || cycle.arrival.is_none()
+            || self.hardware.arrival(pid) != cycle.arrival
+        {
+            self.info("The device reconnected. Read the settings again.");
+            return true;
         }
+        let backward = cycle.backward;
         if self.hardware.selected == Some(pid) {
             self.hardware.readings.clear();
             self.product.invalidate_live();
@@ -678,7 +712,10 @@ impl App {
         })
     }
     pub(super) fn switching_busy(&self) -> bool {
-        self.switching.cycle.is_some()
+        self.switching
+            .cycle
+            .as_ref()
+            .is_some_and(|c| c.arrival.is_some())
             || !self.switching.queue.is_empty()
             || self.switching.active.is_some()
     }
@@ -929,6 +966,31 @@ mod tests {
             origin: Origin::Manual,
         }
     }
+    #[test]
+    fn disconnected_cycle_consumes_only_its_own_late_inventory() {
+        let mut app = App::workspace(&Context::default());
+        let (mut worker, _script) = Worker::scripted();
+        let request = worker.submit(Job::Discover).unwrap();
+        let other = worker.submit(Job::Discover).unwrap();
+        let pid = 0x8f;
+        let unit = crate::catalog::units::Unit::new(pid, b"mouse", 1);
+        app.hardware.arrivals.insert(pid, unit);
+        app.switching.cycle = Some(Cycle {
+            request,
+            pid,
+            backward: false,
+            arrival: Some(unit),
+        });
+        let reply = Err("old read".into());
+        assert!(!app.finish_cycle(pid, Some(other), &reply));
+        assert!(app.switching_busy());
+        app.switching.disconnect(pid);
+        assert!(!app.switching_busy());
+        assert!(app.finish_cycle(pid, Some(request), &reply));
+        assert!(app.switching.cycle.is_none());
+        assert!(app.switching.queue.is_empty());
+    }
+
     #[test]
     fn failed_inventory_holds_queued_switches_and_blocks_immediate_shortcuts() {
         let ctx = Context::default();

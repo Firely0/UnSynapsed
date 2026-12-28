@@ -110,6 +110,7 @@ impl App {
         }
         let unit = self.hardware.arrival(pid)?;
         if unit.pid != pid
+            || self.devices.reset_lighting.contains(&(pid, unit))
             || self.load_error.is_some()
             || self.import_modal()
             || self.edits_pending()

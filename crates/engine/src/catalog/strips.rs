@@ -66,6 +66,16 @@ impl Ports {
             u16::from(self.configured[index])
         }
     }
+    // For playback, a configured count is authoritative while a port is
+    // connected. Keep detection values intact for diagnostics and writes.
+    pub(super) fn playback_inventory(mut self) -> Self {
+        for i in 0..6 {
+            if self.physical[i] != 0 && self.configured[i] != 0 {
+                self.physical[i] = u16::from(self.configured[i]);
+            }
+        }
+        self
+    }
     pub fn total(&self) -> u32 {
         (0..6).map(|i| u32::from(self.length(i))).sum()
     }
@@ -161,6 +171,26 @@ impl Ports {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playback_inventory_ignores_detection_noise_but_not_layout_changes() {
+        let old = Ports {
+            physical: [3, 0, 0, 8, 6, 67],
+            configured: [6, 12, 12, 8, 6, 24],
+        };
+        let mut new = old;
+        new.physical[5] = 74;
+        assert_eq!(old.playback_inventory(), new.playback_inventory());
+        new.physical[5] = 0;
+        assert_ne!(old.playback_inventory(), new.playback_inventory());
+        new = old;
+        new.configured[5] = 25;
+        assert_ne!(old.playback_inventory(), new.playback_inventory());
+        new = old;
+        new.configured[5] = 0;
+        let mut changed = new;
+        changed.physical[5] = 74;
+        assert_ne!(new.playback_inventory(), changed.playback_inventory());
+    }
     #[test]
     fn detection_and_configuration_have_different_orders_and_widths() -> Result<()> {
         let mut v = Ports::decode(3, &[3, 3, 0, 60, 0, 40, 0, 0], &[3, 27, 32, 28, 0, 26, 0])?;

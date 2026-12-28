@@ -444,6 +444,10 @@ impl Profiles {
 
     pub fn copy_active(&mut self, name: String, rename: bool) {
         let original = &self.selected;
+        // A no-op rename must not remove the metadata that it just copied.
+        if &name == original {
+            return;
+        }
         let copy = if rename {
             self.entries
                 .remove(original)
@@ -551,6 +555,28 @@ mod tests {
         assert!(p.bluetooth && p.controls.is_empty());
         assert!(strips::spec(p.pid).is_none());
         assert_eq!(p.tabs(), vec!["Overview"]);
+    }
+
+    #[test]
+    fn copying_or_renaming_a_profile_to_itself_preserves_all_metadata() {
+        let mut p = Profiles::default();
+        p.preferences
+            .entry("Default".into())
+            .or_default()
+            .insert("Power/Idle/Delay".into(), Preference::Number(5));
+        p.settings
+            .entry("Default".into())
+            .or_default()
+            .entry(1)
+            .or_default()
+            .insert("DPI".into(), crate::catalog::Value::Dpi(800, 800));
+        p.stage_options.entry("Default".into()).or_default();
+        p.link_slot(1, Some(2), "Default".into());
+        let before = p.clone();
+        for rename in [true, false] {
+            p.copy_active("Default".into(), rename);
+            assert_eq!(p, before);
+        }
     }
 
     #[test]

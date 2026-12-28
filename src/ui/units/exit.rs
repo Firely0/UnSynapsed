@@ -77,8 +77,17 @@ impl Window {
 
     fn cancel_exit(&mut self, reason: Option<&'static str>) {
         self.exit = Exit::Open;
+        if self.lighting_exit.take().is_some() {
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                if !app.hardware.lighting_disabled {
+                    app.worker.resume_lighting_after_release();
+                }
+            }
+        }
         self.foreground(|app| {
             app.closing = false;
+            app.finishing_exit = false;
+            app.devices.tray_lighting_exit = false;
             app.exit_after_io = false;
             app.updates.finalize_install(false);
             if let Some(reason) = reason {
@@ -125,13 +134,20 @@ impl Window {
                     self.cancel_exit(Some(reason));
                     return false;
                 }
+                if self.foreground(|app| app.devices.tray_lighting_exit) {
+                    self.lighting_exit =
+                        self.start_lighting_release(crate::worker::LightingRelease::All);
+                }
                 let now = Instant::now();
                 self.exit = Exit::Checking(now);
                 now
             }
             Exit::Checking(since) => since,
         };
-        let progress = self.check_editors(|app, progress| app.stop_for_exit(ctx, progress));
+        let mut progress = self.check_editors(|app, progress| app.stop_for_exit(ctx, progress));
+        if let Some(transition) = &mut self.lighting_exit {
+            progress.observe(transition.poll());
+        }
         self.resolve_exit(ctx, progress, since.elapsed())
     }
 
@@ -155,7 +171,11 @@ impl Window {
             ctx.request_repaint_after(Duration::from_millis(30));
         } else if progress.failed || progress.pending {
             if self.foreground(|app| app.updates.staged.is_some()) {
-                self.cancel_exit(Some(RECOVERY_MESSAGE));
+                self.cancel_exit(Some(if self.lighting_exit.is_some() {
+                    "Could not confirm lighting or keyboard restoration."
+                } else {
+                    RECOVERY_MESSAGE
+                }));
             } else {
                 self.exit = Exit::Unconfirmed;
                 self.foreground(|app| {
@@ -178,7 +198,11 @@ impl Window {
                 Modal::new(Id::new("restoring-keyboard")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(tr("Restoring keyboard settings…"));
+                        ui.label(tr(if self.lighting_exit.is_some() {
+                            "Stopping lighting…"
+                        } else {
+                            "Restoring keyboard settings…"
+                        }));
                     });
                 });
             }
@@ -186,7 +210,11 @@ impl Window {
                 let decision = Modal::new(Id::new("exit-without-restore")).show(ctx, |ui| {
                     ui.set_width(420.);
                     heading(ui, crate::APP_NAME);
-                    ui.label(tr(RECOVERY_MESSAGE));
+                    ui.label(tr(if self.lighting_exit.is_some() {
+                        "Could not confirm lighting or keyboard restoration."
+                    } else {
+                        RECOVERY_MESSAGE
+                    }));
                     ui.horizontal_wrapped(|ui| {
                         if command(ui, tr("Cancel")).clicked() {
                             Some(false)
@@ -221,6 +249,19 @@ mod tests {
         peer.devices.current = Some((unit, 2));
         window.peers.insert(unit, peer);
         (window, unit)
+    }
+
+    #[test]
+    fn cancelling_deferred_exit_allows_the_editor_to_draw_again() {
+        let ctx = Context::default();
+        let (mut window, _) = editors(&ctx);
+        window.main.finishing_exit = true;
+        window.main.closing = true;
+        window.main.exit_after_io = true;
+        window.main.devices.tray_lighting_exit = true;
+        window.cancel_exit(None);
+        assert!(!window.main.finishing_exit && !window.main.closing);
+        assert!(!window.main.exit_after_io && !window.main.devices.tray_lighting_exit);
     }
 
     #[test]

@@ -1304,7 +1304,14 @@ impl App {
                 || speakers::handles(p, g.name)
                 || (crate::game_input::typing::supported(p.pid)
                     && g.name == crate::game_input::typing::TITLE);
-            if software {
+            let software_effects = section == "Lighting"
+                && g.name == "Effects"
+                && (if crate::studio::quick::handles(p.pid) {
+                    self.port_software_selected(p, form)
+                } else {
+                    self.linked_frame_program(p, form).is_some()
+                });
+            if software_effects || software {
                 crate::ui::style::software_heading(ui, tr(title));
             } else if g.hardware == Some("Polling Rate") {
                 let saved = self
@@ -1643,6 +1650,34 @@ impl App {
     }
 
     pub(super) fn setting_cards(&mut self, ui: &mut Ui, p: &Product, section: &str, mapping: bool) {
+        // Keep the entire live ARGB page hidden until the existing inspect
+        // request has delivered a port snapshot. Refreshes retain valid data.
+        if argb_port_editor(p)
+            && matches!(section, "Customize" | "Lighting")
+            && self.hardware.connected.contains(&p.pid)
+            && !self.catalog_preview(p.pid)
+            && self.hardware.pending_read(p.pid)
+            && !(self.hardware.selected == Some(p.pid)
+                && self
+                    .hardware
+                    .readings
+                    .iter()
+                    .any(|(control, value, draft)| {
+                        matches!((control, value, draft),
+                        (crate::catalog::Control::Ports,
+                         Ok(crate::catalog::Value::Ports(live)),
+                         Some(crate::catalog::Value::Ports(edit)))
+                        if live.limits(p.pid).is_ok() && live.physical == edit.physical)
+                    }))
+        {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    caption(ui, tr("Looking for ports…"));
+                });
+            });
+            return;
+        }
         if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && p.controls.is_empty() {
             caption(ui, tr("This connection supports identification only."));
             return;
@@ -2425,7 +2460,7 @@ mod tests {
             .iter()
             .any(|paint| matches!(&paint.shape, Shape::Text(t) if t.galley.text().contains(text)))
     }
-    fn click_label(draw: &mut impl FnMut(Vec<Event>) -> FullOutput, label: &str) {
+    pub(super) fn click_label(draw: &mut impl FnMut(Vec<Event>) -> FullOutput, label: &str) {
         let at = |frame: &FullOutput| {
             frame.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
@@ -2449,26 +2484,40 @@ mod tests {
 
     #[test]
     fn saved_studio_playback_is_available_once_on_the_keyboard_and_port_controller() {
-        use crate::catalog::{scenes::Panel, units::Unit};
-        for pid in [0x28d, crate::catalog::strips::USB] {
+        use crate::catalog::{Control, Value, scenes::Panel, strips, units::Unit};
+        for pid in [0x28d, strips::USB] {
             let ctx = Context::default();
             let dir = tempfile::tempdir().unwrap();
             let mut app = App::workspace(&ctx);
             app.test_desktop(&dir);
-            app.save_test_timeline("Studio Layers", Default::default());
             app.hardware.connected = vec![pid];
-            app.hardware
-                .arrivals
-                .insert(pid, Unit::new(pid, b"keyboard", 1));
-            app.page = Screen::GamerRoom;
-            app.poll_panels(&ctx);
-            app.pending = None;
-            app.panel_result(
-                pid,
-                Ok(Panel::static_sample(pid, 5).with_sample_slot(Slot::named(1, "Default"))),
-            );
+            let unit = Unit::new(pid, b"studio-test", 1);
+            app.hardware.arrivals.insert(pid, unit);
             app.open_product(pid);
             let p = &PRODUCTS[&pid];
+            let mut timeline = crate::studio::Timeline::default();
+            let panel = if pid == strips::USB {
+                let ports = strips::Ports {
+                    physical: [12, 0, 0, 0, 0, 0],
+                    configured: [0; 6],
+                };
+                app.hardware.started(pid);
+                app.hardware
+                    .received(pid, Ok(vec![(Control::Ports, Ok(Value::Ports(ports)))]));
+                let panel = Panel::argb_sample(ports);
+                // Shared ARGB needs a live frame layout, even for a saved scene.
+                assert!(!panel.supports(&crate::ui::studio::saved_playback(&timeline)));
+                timeline.layers[0].target = Some(crate::studio::Output::Product(p.model));
+                timeline.layers[0].pixels = Some(crate::studio::layout::Selection {
+                    layout: panel.lighting_map().unwrap().0,
+                    cells: panel.port_map().unwrap().all(),
+                });
+                panel
+            } else {
+                Panel::static_sample(pid, 5).with_sample_slot(Slot::named(1, "Default"))
+            };
+            app.studio.test_panel(pid, unit, panel);
+            app.save_test_timeline("Studio Layers", timeline);
             let mut frame = |events| {
                 crate::ui::offscreen_frame(
                     &ctx,
@@ -2663,7 +2712,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_port_reads_only_offer_local_layouts_and_a_retry() {
+    fn partial_port_reads_hide_live_layouts_and_offer_a_retry() {
         use crate::catalog::{Control, Value, strips};
         for pid in [strips::USB, strips::WIRELESS] {
             let ctx = Context::default();
@@ -2680,6 +2729,20 @@ mod tests {
                 physical: [0; 6],
                 configured: [0; 6],
             };
+            app.hardware.queue_read(pid);
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.setting_cards(ui, p, "Customize", false)
+            });
+            let has = |key: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(key)))
+            };
+            assert!(has("Looking for ports…"));
+            assert!(!has("Device type") && !has("Open Studio"));
+            app.hardware.started(pid);
+            app.hardware.discard_read(pid);
             for (read, failed, known) in [
                 ((other, Err("unrelated failure".to_owned())), false, false),
                 (
@@ -2707,7 +2770,8 @@ mod tests {
                 };
                 assert_eq!(has("No connected LED ports detected."), known);
                 assert!(has("Read controls"));
-                assert_eq!(has("LOCAL ONLY"), !known);
+                assert!(!has("LOCAL ONLY"));
+                assert!(!has("Device type"));
                 assert_eq!(has("LED query failed"), failed);
                 assert!(!has("Review LED counts") && !has("Use layout count"));
                 assert!(

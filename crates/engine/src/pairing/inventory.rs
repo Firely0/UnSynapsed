@@ -130,6 +130,25 @@ impl Inventory {
     fn ids(&self) -> std::collections::BTreeSet<u16> {
         self.devices().map(|d| d.pid).collect()
     }
+    /// Recheck the same logical child's slot without treating another
+    /// child's sleep/wake as a change of this lighting target.
+    pub fn same_awake_child(&self, other: &Self, pid: u16) -> bool {
+        if self.receiver != other.receiver
+            || self.count != other.count
+            || !self.known()
+            || !other.known()
+            || other.status(pid) != Status::Awake
+        {
+            return false;
+        }
+        let slot = |list: &Self| {
+            list.slots
+                .iter()
+                .position(|s| s.is_some_and(|d| d.pid == pid))
+        };
+        slot(self).is_some_and(|prior| slot(other) == Some(prior))
+    }
+
     pub(super) fn unchanged(&self, other: &Self) -> Result<()> {
         ensure!(
             other.receiver == self.receiver
@@ -259,5 +278,22 @@ impl Review {
         }
         ack.with_context(verify)?;
         bail!("The device is still paired. Check the receiver and wake the device.");
+    }
+}
+
+#[cfg(test)]
+mod lighting_release_tests {
+    use super::*;
+
+    #[test]
+    fn release_rejects_a_moved_or_sleeping_child() -> Result<()> {
+        let [hi, lo] = DONGLE.to_be_bytes();
+        let old = Inventory::parse(DOCK, &[2, 1, hi, lo, 0, 255, 255])?;
+        let moved = Inventory::parse(DOCK, &[2, 0, 255, 255, 1, hi, lo])?;
+        let sleeping = Inventory::parse(DOCK, &[2, 0, hi, lo, 0, 255, 255])?;
+        assert!(old.same_awake_child(&old, DONGLE));
+        assert!(!old.same_awake_child(&moved, DONGLE));
+        assert!(!old.same_awake_child(&sleeping, DONGLE));
+        Ok(())
     }
 }

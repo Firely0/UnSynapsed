@@ -26,6 +26,11 @@ pub fn with_management<T>(blocked: &Arc<AtomicBool>, action: impl FnOnce() -> T)
     action()
 }
 
+#[cfg(windows)]
+pub(super) fn frame_lease() -> Option<Arc<AtomicBool>> {
+    BLOCKED.with_borrow(Clone::clone)
+}
+
 pub(super) fn revoked() -> bool {
     BLOCKED.with_borrow(|flag| {
         flag.as_ref()

@@ -3,7 +3,7 @@ use super::*;
 use crate::ui::studio::ambient_notice;
 use crate::{
     catalog::{
-        hanbo, oled,
+        Control, Value, hanbo, oled,
         presets::{self, LINK_PORTS, port_key},
         scenes::Monitor,
         speakers::v2,
@@ -11,73 +11,11 @@ use crate::{
     },
     studio::{
         Output,
-        ambient::Rate,
         quick::{self, SIZE_KEYS},
     },
     ui::preset::Editor,
 };
 
-fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool, monitor: Option<Monitor>, strips: bool) {
-    match edit.name() {
-        "Tidal" => {
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| edit.color(ui, "Color", [0, 255, 255], fill));
-                ui.vertical(|ui| edit.color(ui, "Second Color", [0, 0, 255], fill));
-            });
-        }
-        "Audio Meter" => {
-            expandable_subcard(ui, "Additional effect settings", None, |ui| {
-                edit.color(ui, "Color", [0, 255, 0], fill)
-            });
-            let mut gain = value(edit, "Color boost", 100);
-            if ui
-                .add(
-                    Slider::new(&mut gain, 1..=200)
-                        .text(tr("Color boost"))
-                        .suffix("%"),
-                )
-                .changed()
-            {
-                edit.0.insert("Color boost", Preference::Number(gain));
-            }
-        }
-        "Ambient" => {
-            if strips {
-                let mut mapped = edit.0.get(quick::MAP_KEY) == Some(&Preference::Toggle(true));
-                if ui.checkbox(&mut mapped, tr("Map colors to LEDs")).changed() {
-                    edit.0.insert(quick::MAP_KEY, Preference::Toggle(mapped));
-                }
-            }
-            let current = match edit.0.get(quick::FPS_KEY) {
-                None => Some(Rate::default()),
-                Some(Preference::Number(n)) => Rate::from_fps(*n).ok(),
-                Some(_) => None,
-            };
-            if let Some(rate) = crate::ui::studio::ambient_rate(ui, quick::FPS_KEY, current) {
-                edit.0
-                    .insert(quick::FPS_KEY, Preference::Number(rate.fps() as i32));
-            }
-            let mut rect = std::array::from_fn::<_, 4, _>(|i| {
-                value(edit, SIZE_KEYS[i], if i < 2 { 0 } else { 100 }).clamp(0, 100)
-            });
-            let before = rect;
-            crate::ui::studio::screen_region(ui, &mut rect, monitor);
-            if rect != before {
-                for (k, v) in SIZE_KEYS.into_iter().zip(rect) {
-                    edit.0.insert(k, Preference::Number(v));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-fn value(ed: &Editor, k: &str, default: i32) -> i32 {
-    if let Some(Preference::Number(n)) = ed.0.get(k) {
-        *n
-    } else {
-        default
-    }
-}
 // Scope a held Start to the actual port wiring, including turns or fans
 // that keep the very same LED count and screen bounds.
 fn mapping_scope(form: &Form, ids: &[u8], layout: Option<&crate::studio::layout::Layout>) -> Id {
@@ -96,6 +34,7 @@ fn fields(
     form: &mut Form,
     ids: &[(u8, String)],
     monitor: Option<Monitor>,
+    native_mask: Option<u16>,
 ) {
     let k = port_key(None, LINK_PORTS);
     let mut global = p.pid == oled::RECEIVER || form.get(&k) != Some(&Preference::Toggle(false));
@@ -125,21 +64,25 @@ fn fields(
     let source = zone.filter(|_| form.get(&port_key(zone, "Quick Effect")).is_some());
     let get = |k: &str| form.get(&port_key(source, k));
     let mut ed = Editor::read(get);
-    for k in SIZE_KEYS
-        .into_iter()
-        .chain(["Color boost", quick::FPS_KEY, quick::MAP_KEY])
-    {
+    for k in SIZE_KEYS.into_iter().chain([
+        "Color boost",
+        quick::FPS_KEY,
+        quick::MAP_KEY,
+        quick::ARGB_FPS_KEY,
+    ]) {
         if let Some(v) = get(k) {
             ed.0.insert(k, v.clone());
         }
     }
     let old = ed.clone();
     ui.push_id(zone, |ui| {
-        ed.show_port(ui, presets::quick_field(p.pid));
-        let fill = old.name() != ed.name();
-        if presets::quick_field(p.pid).is_some_and(|f| f.options.iter().any(|v| v == ed.name())) {
-            additional(ui, &mut ed, fill, monitor, strips::spec(p.pid).is_some());
-        }
+        ed.show_port(
+            ui,
+            presets::quick_field(p.pid),
+            p.pid,
+            monitor,
+            if global { native_mask } else { None },
+        );
     });
     if old != ed {
         for (k, v) in ed.0 {
@@ -151,6 +94,7 @@ fn zones(
     p: &Product,
     form: &Form,
     active: Option<&crate::studio::layout::Layout>,
+    inventory: Option<strips::Ports>,
 ) -> Vec<(u8, String)> {
     if p.pid == oled::RECEIVER {
         return vec![(0, tr("Headset").into())];
@@ -172,7 +116,10 @@ fn zones(
         return Vec::new();
     };
     (0..count)
-        .filter(|i| active.is_none_or(|m| m.cells.iter().any(|c| c.region == 26 + *i)))
+        .filter(|i| {
+            inventory.is_none_or(|ports| ports.length(usize::from(*i)) > 0)
+                && active.is_none_or(|m| m.cells.iter().any(|c| c.region == 26 + *i))
+        })
         .map(|i| {
             let name = match form.get(strips::KEY) {
                 Some(Preference::Wiring(w)) => w.0[i as usize].name.clone(),
@@ -189,26 +136,141 @@ fn zones(
         })
         .collect()
 }
+// A cached Studio layout must still match every configured live LED count.
+// Inventory alone can hide empty port tabs, but never authorizes playback.
+fn matches_port_inventory(map: &crate::studio::layout::Layout, ports: strips::Ports) -> bool {
+    (0..6).all(|i| {
+        map.cells
+            .iter()
+            .filter(|c| c.region == 26 + i as u8)
+            .count()
+            == usize::from(ports.length(i))
+    })
+}
+
+// Compare effective programs rather than unrelated saved fields or edits
+// to a disconnected port. Only a real effect change should restart output.
+fn port_program_changed(
+    pid: u16,
+    ids: &[u8],
+    map: Option<&crate::studio::layout::Layout>,
+    before: &Preferences,
+    program: &crate::studio::Program,
+) -> bool {
+    quick::make(pid, ids, map, |k| before.get(k)).as_ref().ok() != Some(program)
+}
+
+pub(super) fn linked_argb_value<'a>(get: impl Fn(&str) -> Option<&'a Preference>) -> Option<Value> {
+    if get(&port_key(None, LINK_PORTS)) == Some(&Preference::Toggle(false)) {
+        return None;
+    }
+    presets::from_preferences(|k| get(&port_key(None, k)))
+        .ok()
+        .flatten()
+}
+
 impl App {
+    pub(super) fn argb_native_plan(
+        &self,
+        p: &Product,
+        form: &Form,
+    ) -> Option<crate::catalog::quick_lighting::Plan> {
+        if p.pid != strips::USB || self.catalog_preview(p.pid) {
+            return None;
+        }
+        self.prepared_panel(p.model)?
+            .argb_native_plan(linked_argb_value(|k| form.get(k))?)
+    }
+
+    pub(super) fn port_software_selected(&self, p: &Product, form: &Form) -> bool {
+        if self.argb_native_plan(p, form).is_some() {
+            return false;
+        }
+        let selected = |port| {
+            matches!(form.get(&port_key(port, "Quick Effect")),
+            Some(Preference::Choice(name)) if !name.is_empty())
+        };
+        if form.get(&port_key(None, LINK_PORTS)) != Some(&Preference::Toggle(false)) {
+            return selected(None);
+        }
+        zones(p, form, None, None)
+            .iter()
+            .any(|(port, _)| selected(Some(*port)) || selected(None))
+    }
+
     pub(super) fn edit_port_effects(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         let target = Output::Product(p.model);
+        let inventory = if p.pid == strips::USB
+            && self.hardware.selected == Some(p.pid)
+            && self.hardware.connected.contains(&p.pid)
+            && !self.catalog_preview(p.pid)
+            && !self.hardware.pending_read(p.pid)
+        {
+            self.hardware
+                .readings
+                .iter()
+                .find_map(|(c, value, _)| match (c, value) {
+                    (Control::Ports, Ok(Value::Ports(ports))) if ports.limits(p.pid).is_ok() => {
+                        Some(*ports)
+                    }
+                    _ => None,
+                })
+        } else {
+            None
+        };
         let map = self
             .studio_map(target)
             .and_then(|m| m.frames.ok().and(m.ports));
-        let items = zones(p, form, map.as_ref());
+        let stale_map = map
+            .as_ref()
+            .is_some_and(|m| inventory.is_some_and(|ports| !matches_port_inventory(m, ports)));
+        let map = map.filter(|_| !stale_map);
+        let items = zones(p, form, map.as_ref(), inventory);
         let before = form.saved.clone();
         let monitor = self.studio.ambient_monitor();
+        let native_mask = (!stale_map && inventory.is_some())
+            .then(|| self.prepared_panel(p.model)?.argb_native_mask())
+            .flatten();
         if !items.is_empty() {
-            self.local_gesture(ui, p, form, |ui, form| fields(ui, p, form, &items, monitor));
+            let edit_ready = native_mask.is_none() || self.scene_ready();
+            self.local_gesture(ui, p, form, |ui, form| {
+                ui.add_enabled_ui(edit_ready, |ui| {
+                    fields(ui, p, form, &items, monitor, native_mask)
+                });
+            });
         }
         let started = self.scene_on_connection(target, p.pid);
         let occupied = self.playing_on(target);
         let arrival = self.hardware.arrival(p.pid);
         let ready = self.scene_ready();
         let can_play = self.can_play_target(target) && !self.catalog_preview(p.pid);
+        if let Some(plan) = self.argb_native_plan(p, form) {
+            let changed =
+                linked_argb_value(|k| before.get(k)) != linked_argb_value(|k| form.get(k));
+            let unsaved = form
+                .draft
+                .keys()
+                .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"));
+            if changed
+                && ready
+                && can_play
+                && !unsaved
+                && !stale_map
+                && native_mask.is_some()
+                && (!occupied || self.quick_port_playing(target, p.pid))
+            {
+                self.forget_argb_quick_startup(target);
+                self.send(Job::QuickLighting(plan));
+            }
+            return;
+        }
+        if p.pid == strips::USB {
+            self.argb_startup_controls(ui, target);
+        }
         if started {
             self.studio.live_regions(ui, target);
         }
+        let mut restart = false;
         if started
             && ui
                 .push_id(
@@ -219,7 +281,28 @@ impl App {
                         target,
                         arrival,
                     ),
-                    |ui| primary(ui, tr("Stop live effect"), ready),
+                    |ui| {
+                        if p.pid != strips::USB {
+                            return primary(ui, tr("Stop live effect"), ready);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let stop = primary(ui, tr("Stop live effect"), ready);
+                            let screen = quick::make(
+                                p.pid,
+                                &items.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+                                map.as_ref(),
+                                |k| form.get(k),
+                            )
+                            .is_ok_and(|program| program.screen());
+                            if !screen && self.quick_port_playing(target, p.pid) {
+                                restart = ui
+                                    .add_enabled(ready, Button::new(tr("Restart effect")))
+                                    .clicked();
+                            }
+                            stop
+                        })
+                        .inner
+                    },
                 )
                 .inner
         {
@@ -239,25 +322,8 @@ impl App {
             }
         };
         let ambient = program.screen();
-        crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
-        if ambient {
-            if !self.studio.ambient_source(ui, &mut program) {
-                return;
-            }
-        } else if v2::lighting(p.pid) {
-            caption(
-                ui,
-                tr(
-                    "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.",
-                ),
-            );
-        } else {
-            caption(
-                ui,
-                tr(
-                    "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
-                ),
-            );
+        if ambient && !self.studio.ambient_source(ui, &mut program) {
+            return;
         }
         if !can_play
             || (ambient
@@ -285,6 +351,9 @@ impl App {
                 ui,
                 tr("Check the connected strips and refresh to confirm the LED layout first."),
             );
+            if stale_map && !started && primary(ui, tr("Check lighting again"), ready) {
+                self.studio.refresh_panel(p.pid);
+            }
             return;
         }
         if !self.scene_supported(&program, target) {
@@ -306,11 +375,16 @@ impl App {
             .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"));
         // The Kraken needs a verified mode change on the hub. Editing a
         // saved color alone must never take control of the headset.
-        let auto = (started || (p.pid != oled::RECEIVER && !occupied))
+        // USB ARGB may take controller-wide effect ownership even when
+        // editing one port. Require an explicit first Play, like the hub.
+        let auto = (started || (!matches!(p.pid, oled::RECEIVER | strips::USB) && !occupied))
             && ready
             && !ambient
             && !unsaved
-            && before != form.saved;
+            && before != form.saved
+            && (p.pid != strips::USB
+                || (self.quick_port_playing(target, p.pid)
+                    && port_program_changed(p.pid, &ids, map.as_ref(), &before, &program)));
         let start = if ambient {
             crate::ui::studio::requested_regions(ui, std::iter::once(&program), false);
             ui.push_id(
@@ -325,21 +399,113 @@ impl App {
                 |ui| primary(ui, tr("Start Ambient"), ready && !unsaved),
             )
             .inner
+        } else if p.pid == strips::USB && started {
+            restart && ready && !unsaved
         } else {
-            primary(
-                ui,
-                if started {
-                    tr("Restart effect")
-                } else {
-                    tr("Play effect")
+            ui.push_id(
+                (
+                    "play-ports",
+                    self.studio.playback_scope(),
+                    self.scene_scope(target),
+                    p.pid,
+                    arrival,
+                    mapping_scope(form, &ids, map.as_ref()),
+                ),
+                |ui| {
+                    primary(
+                        ui,
+                        if started {
+                            tr("Restart effect")
+                        } else {
+                            tr("Play effect")
+                        },
+                        ready && !unsaved,
+                    )
                 },
-                ready && !unsaved,
             )
+            .inner
         };
-        if start || auto {
+        if start && restart && started && p.pid == strips::USB {
+            self.restart_quick_lighting(target, p.pid, program);
+        } else if start || auto {
             self.run_port_lighting(target, program);
         }
     }
+}
+
+#[test]
+fn usb_argb_port_tabs_follow_live_inventory_and_reject_stale_maps() {
+    let p = &PRODUCTS[&strips::USB];
+    let ports = strips::Ports {
+        physical: [3, 0, 0, 8, 6, 74],
+        configured: [6, 12, 12, 8, 6, 24],
+    };
+    let form = Form::default();
+    let map = strips::Wiring::default()
+        .layout(p.pid, Some(&ports))
+        .unwrap();
+    let ids = |map, inventory| {
+        zones(p, &form, map, inventory)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(None, None), [26, 27, 28, 29, 30, 31]);
+    assert_eq!(ids(None, Some(ports)), [26, 29, 30, 31]);
+    assert_eq!(ids(Some(&map), Some(ports)), [26, 29, 30, 31]);
+    assert!(matches_port_inventory(&map, ports));
+    let mut changed = ports;
+    changed.configured[5] = 25;
+    assert!(!matches_port_inventory(&map, changed));
+    changed = ports;
+    changed.physical[4] = 0;
+    assert!(!matches_port_inventory(&map, changed));
+}
+
+#[test]
+fn usb_argb_only_restarts_for_an_effective_port_change() {
+    let pid = strips::USB;
+    let ids = [26, 29, 30, 31];
+    let mut prefs = Preferences::from([
+        (port_key(None, LINK_PORTS), Preference::Toggle(false)),
+        (
+            port_key(None, "Quick Effect"),
+            Preference::Choice("Static".into()),
+        ),
+        (port_key(None, "Color"), Preference::Color([255, 0, 0])),
+    ]);
+    let original = prefs.clone();
+    let program = |prefs: &Preferences| quick::make(pid, &ids, None, |k| prefs.get(k)).unwrap();
+    prefs.insert(
+        port_key(Some(27), "Quick Effect"),
+        Preference::Choice("Static".into()),
+    );
+    prefs.insert(port_key(Some(27), "Color"), Preference::Color([0, 0, 255]));
+    assert!(!port_program_changed(
+        pid,
+        &ids,
+        None,
+        &original,
+        &program(&prefs)
+    ));
+    prefs.insert(
+        port_key(Some(31), "Quick Effect"),
+        Preference::Choice("Static".into()),
+    );
+    prefs.insert(port_key(Some(31), "Color"), Preference::Color([0, 0, 255]));
+    assert!(port_program_changed(
+        pid,
+        &ids,
+        None,
+        &original,
+        &program(&prefs)
+    ));
+    let crate::studio::Program::Layers(t) = program(&prefs) else {
+        panic!("Expected port layers");
+    };
+    assert_eq!(t.layers.len(), 4);
+    assert_eq!(t.layers[0].stops[&0], [255, 0, 0]);
+    assert_eq!(t.layers[3].stops[&0], [0, 0, 255]);
 }
 
 #[test]
@@ -363,7 +529,7 @@ fn kraken_live_color_card_is_single_zone_and_waits_for_a_verified_hub() {
         ]),
         ..Default::default()
     };
-    assert_eq!(zones(p, &form, None), [(0, tr("Headset").to_owned())]);
+    assert_eq!(zones(p, &form, None, None), [(0, tr("Headset").to_owned())]);
     for connected in [false, true] {
         if connected {
             app.hardware.connected.push(p.pid);
@@ -440,11 +606,22 @@ fn only_strip_quick_effects_offer_a_lamp_map() {
             saved: saved.clone(),
             ..Default::default()
         };
-        let ids = zones(p, &form, None);
-        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-            ui.set_width(330.);
-            fields(ui, p, &mut form, &ids, None);
-        });
+        let ids = zones(p, &form, None, None);
+        let mut draw = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(330.);
+                    ui.push_id(pid, |ui| fields(ui, p, &mut form, &ids, None, None));
+                },
+            )
+        };
+        super::tests::click_label(&mut draw, tr("Additional effect settings"));
+        let frame = draw(vec![]);
         let label = |name| {
             frame.shapes.iter().any(|s| {
                 matches!(&s.shape,
@@ -484,4 +661,22 @@ fn a_start_press_cannot_follow_changed_wiring_with_identical_light_ids() {
         form.set(port_key(None, LINK_PORTS), Preference::Toggle(false));
         assert_ne!(scope(&form, &strip), linked);
     }
+}
+
+#[test]
+fn linked_argb_native_value_never_uses_independent_port_settings() {
+    let mut prefs = Preferences::from([
+        (
+            port_key(None, "Quick Effect"),
+            Preference::Choice("Static".into()),
+        ),
+        (port_key(None, "Color"), Preference::Color([1, 2, 3])),
+        (port_key(Some(26), "Color"), Preference::Color([4, 5, 6])),
+    ]);
+    assert_eq!(
+        linked_argb_value(|k| prefs.get(k)),
+        Some(Value::Effect(1, [1, 2, 3]))
+    );
+    prefs.insert(port_key(None, LINK_PORTS), Preference::Toggle(false));
+    assert_eq!(linked_argb_value(|k| prefs.get(k)), None);
 }

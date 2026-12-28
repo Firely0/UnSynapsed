@@ -669,6 +669,7 @@ pub(super) fn spatial_sample(area: Area, rate: crate::studio::ambient::Rate) -> 
         rate,
         screen: Some(area),
         random: false,
+        argb_fps: None,
     });
     let map = layout::find(0x78, 0).unwrap();
     t.layers[0].projection = Some(Projection::new(View::WHOLE, map, false, rate));
@@ -861,6 +862,7 @@ mod tests {
                 rate: Default::default(),
                 screen: Some(Area([0, 0, 100, 100])),
                 random: false,
+                argb_fps: None,
             });
             for stop in t.layers[0].stops.values_mut() {
                 *stop = [12, 34, 56];
@@ -977,6 +979,7 @@ mod wayland_tests {
             rate: Default::default(),
             screen: Some(area),
             random: false,
+            argb_fps: None,
         });
         let (user, worker) = Simulated::start(area);
         player.ambient.capture = Capture::Sharing(user);

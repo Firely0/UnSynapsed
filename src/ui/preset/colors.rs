@@ -1,5 +1,5 @@
-//! A direct route to a solid color, including while Spectrum or Off hides
-//! the effect's regular color picker. Only an explicit choice returns RGB.
+//! Solid-color controls for Static and effect-specific palettes.
+//! Only an explicit choice returns RGB.
 use super::*;
 
 const SWATCHES: [(&str, [u8; 3]); 8] = [
@@ -271,9 +271,28 @@ mod tests {
         }
     }
     #[test]
-    fn spectrum_hex_only_switches_to_static_on_explicit_commit() {
+    fn spectrum_does_not_show_static_swatches() {
         let ctx = Context::default();
         let mut value = Value::Effect(3, [0; 3]);
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 280.))),
+                ..Default::default()
+            },
+            |ui| super::super::zone(ui, 0xa7, 0x10f, &mut value),
+        );
+        assert!(!frame.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Rect(r) if r.fill == Color32::BLUE
+        )));
+        assert_eq!(value, Value::Effect(3, [0; 3]));
+    }
+
+    #[test]
+    fn static_hex_only_changes_color_on_explicit_commit() {
+        let ctx = Context::default();
+        let mut value = Value::Effect(1, [0; 3]);
         let mut changes = vec![];
         let mut frame = |focus: bool, event: Option<Event>| {
             crate::ui::offscreen_frame(
@@ -299,21 +318,31 @@ mod tests {
                     }
                 },
             );
+            (value, changes.len())
         };
-        let key = |key, pressed| Event::Key {
+        let key = |key, pressed, modifiers| Event::Key {
             key,
             physical_key: Some(key),
             pressed,
             repeat: false,
-            modifiers: Modifiers::NONE,
+            modifiers,
         };
         frame(false, None);
         for (rgb, end) in [("#ff0000", Key::Escape), ("0210Fe", Key::Enter)] {
             frame(true, None);
-            frame(false, Some(Event::Paste(rgb.into())));
-            frame(false, None);
-            frame(false, Some(key(end, true)));
-            frame(false, Some(key(end, false)));
+            // The field displays the current #RRGGBB. Replace it as a user would.
+            frame(false, Some(key(Key::A, true, Modifiers::COMMAND)));
+            frame(false, Some(key(Key::A, false, Modifiers::COMMAND)));
+            let unchanged = (Value::Effect(1, [0; 3]), 0);
+            assert_eq!(frame(false, Some(Event::Paste(rgb.into()))), unchanged);
+            assert_eq!(frame(false, None), unchanged);
+            let result = frame(false, Some(key(end, true, Modifiers::NONE)));
+            if end == Key::Enter {
+                assert_eq!(result, (Value::Effect(1, [2, 16, 254]), 1));
+            } else {
+                assert_eq!(result, unchanged);
+            }
+            frame(false, Some(key(end, false, Modifiers::NONE)));
         }
         frame(false, None);
         assert_eq!(changes, [Value::Effect(1, [2, 16, 254])]);

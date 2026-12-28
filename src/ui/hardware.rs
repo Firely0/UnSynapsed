@@ -1639,8 +1639,53 @@ impl App {
             pid,
             self.hardware.readings.iter().map(|(c, _, _)| *c),
         );
+        // The 35K exposes stored logo/wheel levels as well as live LED
+        // controls. Show only the live versions in the current Lighting
+        // page when both readings are available; keep profile and diagnostic
+        // editors intact, and never substitute live values for stored ones.
+        let hide_stored_basilisk = matches!(pid, 0x00cc | 0x00cd)
+            && filter == Some(("Lighting", "Brightness"))
+            && online
+            && !prefer_saved
+            && !self.hardware.pending_read(pid)
+            && [1, 4, 10].into_iter().all(|zone| {
+                self.hardware.readings.iter().any(|(c, result, _)| {
+                    *c == (Control::Zone { tx: 0x1f, zone })
+                        && matches!(result, Ok(Value::Brightness(_)))
+                })
+            });
+        let hide_stored_argb = pid == crate::catalog::strips::USB
+            && filter == Some(("Lighting", "Brightness"))
+            && online
+            && !prefer_saved
+            && !self.hardware.pending_read(pid)
+            && complete_argb_live_brightness(&self.hardware.readings);
         let lighting_blocked = self.hardware.lighting_paused(pid);
         for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
+            if hide_stored_basilisk
+                && matches!(
+                    c,
+                    Control::Brightness {
+                        tx: 0x1f,
+                        extended: true,
+                        zone: 1 | 4
+                    }
+                )
+            {
+                continue;
+            }
+            if hide_stored_argb
+                && matches!(
+                    c,
+                    Control::Brightness {
+                        tx: 0x3f,
+                        extended: true,
+                        zone: 26..=31
+                    }
+                )
+            {
+                continue;
+            }
             if keyboard_backlight.is_some() && matches!(c, Control::Zone { zone: 5, .. }) {
                 continue;
             }
@@ -1693,7 +1738,16 @@ impl App {
                 if !(menu || !show_name
                     || matches!(next, Some(Value::Toggle(_)) if idle_power_toggle(pid, *c))
                     || power_card && compact_idle_duration(pid, *c) && result.is_ok() && next.is_some()) {
-                    overline(ui, tr(control_title(pid, *c)));
+                    overline(ui, tr(if hide_stored_argb {
+                        match *c {
+                            Control::Zone { tx: 0x3f, zone: zone @ 26..=31 } => {
+                                Control::Brightness { tx: 0x3f, extended: true, zone }.label()
+                            }
+                            _ => control_title(pid, *c),
+                        }
+                    } else {
+                        control_title(pid, *c)
+                    }));
                 }
                 let (Ok(old), Some(edit)) = (result.as_ref(), next.as_mut()) else {
                     if let Some(saved) = settings.get(&setting_key(*c)) {
@@ -2919,6 +2973,38 @@ fn support_text(p: &crate::catalog::Product) -> String {
 fn idle_power_toggle(pid: u16, c: Control) -> bool {
     c.tab_for(pid) == "Power"
         && matches!(control_group(c), "Dim Lighting" | "Wireless Power Saving")
+}
+
+// The live ARGB editor can replace the six stored slider rows only when
+// inventory and every active live brightness read agree. Stored values
+// remain available to profile editors and diagnostics.
+fn complete_argb_live_brightness(
+    readings: &[(Control, Result<Value, String>, Option<Value>)],
+) -> bool {
+    let Some(ports) = readings.iter().find_map(|(c, value, _)| match (c, value) {
+        (Control::Ports, Ok(Value::Ports(ports))) => Some(*ports),
+        _ => None,
+    }) else {
+        return false;
+    };
+    if ports.limits(crate::catalog::strips::USB).is_err() {
+        return false;
+    }
+    let mut live = [false; 6];
+    for (control, value, _) in readings {
+        if let Control::Zone {
+            tx: 0x3f,
+            zone: zone @ 26..=31,
+        } = *control
+        {
+            let i = usize::from(zone - 26);
+            if ports.length(i) == 0 || live[i] || !matches!(value, Ok(Value::Brightness(_))) {
+                return false;
+            }
+            live[i] = true;
+        }
+    }
+    live.iter().any(|&found| found) && (0..6).all(|i| live[i] == (ports.length(i) != 0))
 }
 
 pub(super) fn control_title(pid: u16, c: Control) -> &'static str {
@@ -4568,7 +4654,9 @@ fn value_editor(
                     ui.color_edit_button_srgb(rgb);
                 }
             });
-            if let Some(new) = super::preset::static_color(ui, (*id == 1).then_some(*rgb)) {
+            if *id == 1
+                && let Some(new) = super::preset::static_color(ui, Some(*rgb))
+            {
                 *id = 1;
                 *rgb = new;
             }
@@ -4589,6 +4677,39 @@ fn value_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argb_live_rows_require_every_active_port() {
+        let ports = crate::catalog::strips::Ports {
+            physical: [3, 0, 0, 8, 6, 74],
+            configured: [6, 12, 12, 8, 6, 24],
+        };
+        let mut rows = vec![(Control::Ports, Ok(Value::Ports(ports)), None)];
+        for zone in [26, 29, 30, 31] {
+            rows.push((
+                Control::Zone { tx: 0x3f, zone },
+                Ok(Value::Brightness(255)),
+                None,
+            ));
+        }
+        assert!(complete_argb_live_brightness(&rows));
+        let valid = rows.clone();
+        rows[1].1 = Err("unavailable".into());
+        assert!(!complete_argb_live_brightness(&rows));
+        rows = valid.clone();
+        rows.pop();
+        assert!(!complete_argb_live_brightness(&rows));
+        rows = valid.clone();
+        rows.push((
+            Control::Zone { tx: 0x3f, zone: 27 },
+            Ok(Value::Brightness(255)),
+            None,
+        ));
+        assert!(!complete_argb_live_brightness(&rows));
+        rows = valid;
+        let _ = rows.remove(0);
+        assert!(!complete_argb_live_brightness(&rows));
+    }
 
     #[test]
     fn an_empty_inventory_requires_a_completed_scan() {

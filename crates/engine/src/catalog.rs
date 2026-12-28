@@ -1807,6 +1807,9 @@ impl Control {
                 26 => "Live channel 1 brightness",
                 27 => "Live channel 2 brightness",
                 28 => "Live channel 3 brightness",
+                29 => "Live channel 4 brightness",
+                30 => "Live channel 5 brightness",
+                31 => "Live channel 6 brightness",
                 _ => "Zone brightness",
             },
         }
@@ -2566,6 +2569,10 @@ fn supported_region(pid: u16, tx: u8, zone: u8) -> bool {
     }
 }
 
+fn aggregate_argb(pid: u16, tx: u8, data: &[u8]) -> bool {
+    pid == strips::USB && tx == 0x3f && data == [0, 0x19, 3, 6, 80]
+}
+
 fn regions(l: &mut Link, tx: u8) -> Result<Vec<Control>> {
     if let Some(legacy) = legacy_matrix::find(l.pid) {
         return Ok(vec![legacy.region(l, tx)?.0]);
@@ -2582,6 +2589,30 @@ fn regions(l: &mut Link, tx: u8) -> Result<Vec<Control>> {
         return Err(crate::link::RegionsUnavailable.into());
     }
     let data = region_records(&data)?;
+    // The USB ARGB controller can advertise one aggregate 6 x 80 RGB
+    // region instead of individual port records. Resolve only active ports
+    // from its independently validated inventory and verify each selector.
+    if aggregate_argb(l.pid, tx, data) {
+        ensure!(
+            l.io.paired_receiver().is_none(),
+            "Unexpected ARGB receiver route"
+        );
+        let ports = strips::Ports::read(l)?;
+        ports.limits(l.pid)?;
+        let mut found = Vec::new();
+        for i in 0..6 {
+            if ports.length(i) != 0 {
+                found.push(Control::Zone {
+                    tx,
+                    zone: 26 + i as u8,
+                });
+            }
+        }
+        // Callers read every selector separately. Keeping failed ports in
+        // the list prevents a partial read from authorizing a linked write.
+        ensure!(!found.is_empty(), "No active ARGB lighting zones");
+        return Ok(found);
+    }
     // These direct keyboard definitions describe only a single RGB
     // backlight. Never activate the all-regions selector on another setup.
     if let Some((_, size)) = keyboard {
@@ -2620,18 +2651,62 @@ fn effect_control(l: &mut Link, tx: u8, zone: u8) -> Result<Control> {
     if let Some(spec) = legacy {
         ensure!(spec.accepts(tx, zone), "Unknown lighting zone");
     }
-    let ids = l.request(tx, 15, 0x81, 80, &[zone])?;
-    ensure!(ids.len() >= 2 && ids[0] == zone, "Invalid effect list");
-    let mut mask = ids[1..]
-        .iter()
-        .filter(|&&id| matches!(id, 0..=9 | 12))
-        .fold(0, |m, id| m | (1 << id));
+    let list = l.request(tx, 15, 0x81, 80, &[zone]);
+    let mut mask = match list {
+        Ok(ids) => effect_mask(&ids, zone)?,
+        Err(error)
+            if l.pid == strips::USB
+                && tx == 0x3f
+                && (26..=31).contains(&zone)
+                && l.io.paired_receiver().is_none()
+                && error
+                    .downcast_ref::<crate::link::DeviceStatus>()
+                    .and_then(|status| status.code_for(l.pid))
+                    == Some(5) =>
+        {
+            // Firmware reporting one aggregate RGB region may publish its
+            // effect catalogue at selector zero rather than each port.
+            // Require that exact region record and the individual port's
+            // own current effect. Do not copy an aggregate state to a port.
+            let raw = l.request(tx, 15, 0x80, 80, &[])?;
+            ensure!(
+                aggregate_argb(l.pid, tx, region_records(&raw)?),
+                "Unexpected ARGB layout"
+            );
+            let ports = strips::Ports::read(l)?;
+            ports.limits(l.pid)?;
+            ensure!(
+                ports.length(usize::from(zone - 26)) > 0,
+                "Inactive ARGB port"
+            );
+            let ids = l
+                .request(tx, 15, 0x81, 80, &[0])
+                .context("Aggregate ARGB effect list (selector 0)")?;
+            let mask = effect_mask(&ids, 0)?;
+            let control = Control::Effect { tx, zone, mask };
+            // A matching port-specific 0F/82 readback is indispensable.
+            // It also prevents guessing colors owned by OpenRGB.
+            control
+                .read_at(l, 0)
+                .context("Individual ARGB effect readback (0F/82)")?;
+            mask
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(spec) = legacy {
         mask &= spec.effects;
     }
     ensure!(mask & !(1 << 8) != 0, "No supported quick effects");
     Ok(Control::Effect { tx, zone, mask })
 }
+fn effect_mask(ids: &[u8], zone: u8) -> Result<u16> {
+    ensure!(ids.len() >= 2 && ids[0] == zone, "Invalid effect list");
+    Ok(ids[1..]
+        .iter()
+        .filter(|&&id| matches!(id, 0..=9 | 12))
+        .fold(0, |m, id| m | (1 << id)))
+}
+
 // Synapse product 3900 maps UI ports 26..33 to thermal IDs 5..12.
 // Only active ports may be queried. No force-probe or fan control writes.
 fn fan_ports(link: &mut Link) -> Result<Vec<u8>> {
@@ -2765,6 +2840,14 @@ fn read_controls_with(
     read_controls_observed(p, link, &mut ReadFailure::default(), read)
 }
 
+fn basilisk_dock_live_levels(rows: &Readings) -> bool {
+    [1, 4, 10].into_iter().all(|zone| {
+        rows.iter().any(|(c, value)| {
+            *c == (Control::Zone { tx: 0x1f, zone }) && matches!(value, Ok(Value::Brightness(_)))
+        })
+    })
+}
+
 fn read_controls_observed(
     p: &Product,
     link: &mut Link,
@@ -2795,6 +2878,7 @@ fn read_controls_observed(
             .collect();
     }
     let mut readings = vec![];
+    let mut deferred_master = None;
     for &c in &p.controls {
         let c = polling::for_link(link, c);
         if matches!(c, Control::Display(_)) {
@@ -2821,9 +2905,6 @@ fn read_controls_observed(
                         if let Control::Zone { tx, zone } = zone
                             && let Ok(c) = effect_control(link, tx, zone)
                         {
-                            // Keep a failed read visible alongside a working
-                            // brightness control. Only successful reads are
-                            // admitted to the session's write allowlist.
                             readings.push((c, c.read(link).map_err(|e| failure.message(c, &e))));
                         }
                     }
@@ -2838,6 +2919,31 @@ fn read_controls_observed(
                 ));
             }
             let result = read(c, link);
+            // A dock-connected 35K can reject the stored master and report
+            // different per-zone stored levels. The live Lighting editor
+            // already drives the three actual live zones. Do not inject
+            // a false master value into the writable/profile allowlist.
+            if p.pid == 0x00cd
+                && link
+                    .io
+                    .paired_receiver()
+                    .is_some_and(|(rx, _)| rx == 0x00a4)
+                && matches!(
+                    c,
+                    Control::Brightness {
+                        tx: 0x1f,
+                        extended: true,
+                        zone: 0
+                    }
+                )
+                && result.as_ref().err().is_some_and(|e| {
+                    e.downcast_ref::<onboard_settings::BasiliskMixedStoredBrightness>()
+                        .is_some()
+                })
+            {
+                deferred_master = Some((readings.len(), c, result.unwrap_err()));
+                continue;
+            }
             if result.is_err()
                 && let Some((control, value)) = polling::direct_fallback(link, c)
             {
@@ -2846,6 +2952,11 @@ fn read_controls_observed(
                 readings.push((c, result.map_err(|e| failure.message(c, &e))));
             }
         }
+    }
+    if let Some((at, control, error)) = deferred_master
+        && !basilisk_dock_live_levels(&readings)
+    {
+        readings.insert(at, (control, Err(failure.message(control, &error))));
     }
     if p.pid == elite_lighting::PID {
         elite_lighting::discover(link, &mut readings);
@@ -4728,6 +4839,93 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn basilisk_dock_live_levels_require_all_three_successful_reads() {
+        let mut rows = [1, 4, 10]
+            .map(|zone| (Control::Zone { tx: 0x1f, zone }, Ok(Value::Brightness(255))))
+            .to_vec();
+        assert!(basilisk_dock_live_levels(&rows));
+        rows[2].1 = Err("Unreadable underglow".into());
+        assert!(!basilisk_dock_live_levels(&rows));
+        rows.pop();
+        assert!(!basilisk_dock_live_levels(&rows));
+    }
+
+    #[test]
+    fn argb_live_channel_names_keep_stored_profile_keys_distinct() {
+        for zone in 26..=31 {
+            let live = Control::Zone { tx: 0x3f, zone };
+            let stored = Control::Brightness {
+                tx: 0x3f,
+                extended: true,
+                zone,
+            };
+            assert_eq!(
+                live.label(),
+                format!("Live channel {} brightness", zone - 25)
+            );
+            assert_eq!(stored.label(), format!("Channel {} brightness", zone - 25));
+            assert_eq!(saved::setting_key(live), format!("zone-{zone}"));
+            assert_ne!(saved::setting_key(live), saved::setting_key(stored));
+        }
+    }
+
+    #[test]
+    fn usb_argb_aggregate_requires_individual_effect_readback() -> Result<()> {
+        struct Aggregate {
+            reply: [u8; 90],
+            wrong_zone: bool,
+            geometry: [u8; 5],
+        }
+        impl crate::link::Transport for Aggregate {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                assert_eq!(b[1], 0x3f);
+                let mut response = *b;
+                response[0] = 2;
+                let bytes = match (b[6], b[7]) {
+                    (15, 0x80) => self.geometry.to_vec(),
+                    (0, 0xb5) => vec![3, 6, 0, 3, 0, 0, 0, 0, 0, 8, 0, 6, 0, 74],
+                    (15, 0x88) => vec![6, 26, 6, 27, 12, 28, 12, 29, 8, 30, 6, 31, 24],
+                    (15, 0x81) if b[8] == 0 => vec![0, 0, 1, 3, 8],
+                    (15, 0x81) => {
+                        response[0] = 5;
+                        vec![]
+                    }
+                    (15, 0x82) => vec![0, if self.wrong_zone { 0 } else { b[9] }, 3, 0, 0, 0],
+                    _ => panic!("Unexpected request: {:02x}/{:02x}", b[6], b[7]),
+                };
+                response[5] = bytes.len() as u8;
+                response[8..8 + bytes.len()].copy_from_slice(&bytes);
+                response[88] = response[2..88].iter().fold(0, |a, b| a ^ b);
+                self.reply = response;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.reply)
+            }
+        }
+        let open = |wrong_zone, geometry| Link {
+            pid: strips::USB,
+            io: Box::new(Aggregate {
+                reply: [0; 90],
+                wrong_zone,
+                geometry,
+            }),
+        };
+        let geometry = [0, 0x19, 3, 6, 80];
+        let mut link = open(false, geometry);
+        assert_eq!(
+            regions(&mut link, 0x3f)?,
+            [26, 29, 30, 31].map(|zone| Control::Zone { tx: 0x3f, zone })
+        );
+        let control = effect_control(&mut link, 0x3f, 29)?;
+        assert_eq!(control.read_at(&mut link, 0)?, Value::Effect(3, [0; 3]));
+        assert!(effect_control(&mut link, 0x3f, 27).is_err());
+        assert!(effect_control(&mut open(true, geometry), 0x3f, 29).is_err());
+        assert!(effect_control(&mut open(false, [0, 0x19, 3, 3, 80]), 0x3f, 29).is_err());
+        Ok(())
+    }
+
     #[test]
     fn wireless_argb_uses_only_advertised_physical_ports() {
         let mut link = fake(0xf2c);

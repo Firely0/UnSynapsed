@@ -387,8 +387,19 @@ impl Timeline {
             .iter()
             .filter(|l| l.enabled())
             .map(|l| {
-                l.screen()
-                    .map_or(crate::live_effects::FRAME, |(_, rate)| rate.interval())
+                l.screen().map_or_else(
+                    || {
+                        // Generic quick frames use the guarded worker, not
+                        // the USB ARGB independent sender.
+                        if matches!(l.target, Some(Output::Product(model)) if model != crate::catalog::strips::USB)
+                            && let Some(fps @ (10 | 15 | 20 | 30)) = l.quick.and_then(|q| q.argb_fps)
+                        {
+                            return std::time::Duration::from_nanos(1_000_000_000 / u64::from(fps));
+                        }
+                        crate::live_effects::FRAME
+                    },
+                    |(_, rate)| rate.interval(),
+                )
             })
             .min()
             .unwrap_or(crate::live_effects::FRAME)
@@ -633,6 +644,36 @@ impl Program {
                 && !t.reactive()
                 && !program.audio()
                 && t.layers.iter().all(|l| l.quick.is_none() && l.projection.is_none()))
+    }
+    /// Quick ARGB startup is a separate, explicitly scoped profile opt-in.
+    /// Only generated, non-capturing port programs may use this path.
+    pub fn argb_startup_safe(&self, target: Output) -> bool {
+        target == Output::Product(crate::catalog::strips::USB)
+            && matches!(self, Self::Layers(t)
+                if t.validate().is_ok()
+                    && !t.reactive()
+                    && !self.audio()
+                    && !self.screen()
+                    && t.layers.iter().all(|l| l.target == Some(target)
+                        && l.quick.is_some_and(|q| q.screen.is_none())
+                        && l.pixels.is_some()
+                        && l.projection.is_none()
+                        && l.ambient_average.is_none()
+                        && matches!(l.kind, Kind::Static | Kind::Wave | Kind::Wheel
+                            | Kind::Starlight | Kind::Tidal | Kind::Breathing | Kind::Spectrum
+                            | Kind::Fire)))
+    }
+    /// The startup grant for linked software effects never arms an input,
+    /// screen or audio sampler. The worker still checks the live frame map.
+    pub fn frame_quick_startup_safe(&self, target: Output) -> bool {
+        matches!(target, Output::Product(model) if model != crate::catalog::strips::USB)
+            && matches!(self, Self::Layers(t) if t.validate().is_ok()
+                && !t.reactive() && !self.audio() && !self.screen()
+                && t.layers.len() == 1
+                && t.layers.iter().all(|l| l.target == Some(target) && l.quick.is_some()
+                    && l.pixels.is_some() && l.projection.is_none() && l.ambient_average.is_none()
+                    && matches!(l.kind, Kind::Static | Kind::Wave | Kind::Wheel | Kind::Starlight
+                        | Kind::Tidal | Kind::Breathing | Kind::Spectrum | Kind::Fire | Kind::Ripple)))
     }
     pub fn for_output(&self, target: Output) -> std::borrow::Cow<'_, Self> {
         if let Self::Layers(t) = self

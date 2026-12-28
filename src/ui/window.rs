@@ -157,6 +157,14 @@ impl App {
 
     pub(super) fn poll_tray(&mut self, ctx: &Context) {
         let exit = self.tray.as_ref().is_some_and(crate::tray::Tray::take_exit);
+        if !exit
+            && !self.exit_after_io
+            && !self.closing
+            && !self.finishing_exit
+            && !self.confirming_exit()
+        {
+            self.devices.tray_lighting_exit = false;
+        }
         let native_exit =
             (exit || self.exit_after_io) && ctx.input(|i| i.viewport().close_requested());
         if !native_exit {
@@ -183,6 +191,7 @@ impl App {
             return;
         }
         if exit {
+            self.devices.tray_lighting_exit = true;
             // Tray Exit can wait for a worker reply before request_exit.
             self.product.stop_previews();
             self.exit_after_io = true;
@@ -333,6 +342,40 @@ mod tests {
         assert!(Window::create(|| app).tick(ctx));
     }
 
+    // A clean Tray Exit can span several frames while the workers release lighting.
+    fn finish_tray_exit(app: App, ctx: &Context, mut input: RawInput) {
+        assert!(app.tray.is_some());
+        let mut window = Window::create(|| app);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut done = false;
+            let output = ctx.run_logic(&input, |ctx| done = window.tick(ctx));
+            let commands = output
+                .viewport_commands
+                .get(&ViewportId::ROOT)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if done {
+                assert_eq!(commands, [ViewportCommand::Close]);
+                return;
+            }
+            if input.viewports[&ViewportId::ROOT]
+                .events
+                .contains(&ViewportEvent::Close)
+            {
+                assert_eq!(commands, [ViewportCommand::CancelClose]);
+            } else {
+                assert!(commands.is_empty(), "{commands:?}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Tray Exit did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            input = RawInput::default();
+        }
+    }
+
     #[test]
     fn no_tray_falls_back_to_normal_quit_and_protects_dirty_macros() {
         let ctx = Context::default();
@@ -400,19 +443,21 @@ mod tests {
             let early = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
             assert!(early.viewport_commands.is_empty());
             assert!(!app.closing && !app.exit_after_io);
+            if !dirty {
+                finish_tray_exit(app, &ctx, close_event());
+                continue;
+            }
             let out = ctx.run_logic(&close_event(), |ctx| {
                 app.poll_tray(ctx);
-                assert_eq!(app.closing, !dirty);
+                assert!(!app.closing);
                 assert!(app.tray.is_some());
-                if !dirty {
-                    finish(app, ctx);
-                }
             });
             let cmds = &out.viewport_commands[&ViewportId::ROOT];
             assert!(!cmds.contains(&ViewportCommand::Visible(false)));
-            assert_eq!(cmds.contains(&ViewportCommand::Visible(true)), dirty);
-            assert_eq!(cmds.contains(&ViewportCommand::CancelClose), dirty);
-            assert_eq!(cmds.contains(&ViewportCommand::Close), !dirty);
+            assert!(cmds.contains(&ViewportCommand::Visible(true)));
+            assert!(cmds.contains(&ViewportCommand::CancelClose));
+            assert!(!cmds.contains(&ViewportCommand::Close));
+            assert_eq!(app.seq.steps, [Step::Delay(100)]);
         }
     }
 
@@ -432,16 +477,8 @@ mod tests {
             [ViewportCommand::CancelClose]
         );
         assert!(app.exit_after_io && !app.closing);
-        app.pending = None;
-        let output = ctx.run_logic(&RawInput::default(), |ctx| {
-            app.tick(ctx);
-            assert!(app.tray.is_some());
-            finish(app, ctx);
-        });
-        assert_eq!(
-            output.viewport_commands[&ViewportId::ROOT],
-            [ViewportCommand::Close]
-        );
+        assert!(app.pending.is_some() && app.tray.is_some());
+        finish_tray_exit(app, &ctx, RawInput::default());
     }
 
     #[test]
@@ -535,12 +572,9 @@ mod tests {
             app.poll_tray(ctx);
             assert!(app.closing);
             app.guard_window_close(ctx);
-            finish(app, ctx);
         });
-        assert_eq!(
-            output.viewport_commands[&ViewportId::ROOT].as_slice(),
-            &[ViewportCommand::Close]
-        );
+        assert!(output.viewport_commands.is_empty());
+        finish_tray_exit(app, &ctx, RawInput::default());
     }
 
     #[cfg(target_os = "linux")]

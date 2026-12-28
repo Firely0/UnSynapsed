@@ -331,9 +331,11 @@ impl Preferences {
         }
         // An orphaned reference must not arm a subsequent same-name import.
         value.startup_lighting.retain(|&target, approval| {
-            value.timelines.get(&approval.name).and_then(|t| {
-                Startup::fingerprint(target, &crate::studio::Program::Layers(t.clone()))
-            }) == Some(approval.content)
+            approval.is_argb_quick(target)
+                || approval.is_frame_quick(target)
+                || value.timelines.get(&approval.name).and_then(|t| {
+                    Startup::fingerprint(target, &crate::studio::Program::Layers(t.clone()))
+                }) == Some(approval.content)
         });
         ensure!(
             value.games.len() <= 512 && value.games.iter().all(|(n, g)| g.valid(n)),
@@ -1719,7 +1721,7 @@ impl App {
 
     fn lighting_management_settings(&mut self, left: &mut Ui) {
         let mut enabled = !self.hardware.lighting_disabled;
-        let ready = self.pending.is_none() && !self.writes.in_progress();
+        let ready = self.scene_ready();
         compact_card(left, |ui| {
             ui.horizontal_wrapped(|ui| {
                 heading(ui, tr("Device lighting"));
@@ -1737,7 +1739,7 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "Turn this off to use another RGB app. UnSynapsed stops sending effects without changing the current colors. Switching onboard profiles can still recall saved lighting.",
+                    "Turn this off to use another RGB app. UnSynapsed stops its live effects and restores verified native lighting when safe. Switching onboard profiles can still recall saved lighting.",
                 ),
             );
             if let Some(preference) = self.devices.lighting_retry {

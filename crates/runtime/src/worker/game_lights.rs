@@ -225,6 +225,9 @@ impl Session {
             for &pid in self.usb.iter().chain(self.radios.keys()) {
                 if !scenes::game_candidate(pid)
                     || !self.device_lighting_allowed(pid)
+                    || self
+                        .arrival(pid)
+                        .is_some_and(|u| self.reset_lighting.contains(&(pid, u)))
                     || power.contains_key(&pid)
                     || adaptive.contains_key(&pid)
                 {

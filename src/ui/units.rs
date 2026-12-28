@@ -3,6 +3,7 @@
 //! process-wide "currently selected" hardware target.
 mod api;
 mod exit;
+mod lighting;
 use super::game_keys::DesktopAccess;
 use super::*;
 use crate::catalog::{
@@ -61,6 +62,7 @@ pub(super) struct WindowOptions {
 
 pub(super) enum DeviceLightingRequest {
     Change(Unit, bool),
+    Reset(u16, Unit),
     Retry,
 }
 
@@ -82,6 +84,8 @@ pub(super) struct Navigation {
     pub lighting_request: Option<(LightingPreference, bool)>,
     pub device_lighting_request: Option<DeviceLightingRequest>,
     pub device_lighting_unsaved: bool,
+    pub tray_lighting_exit: bool,
+    pub reset_lighting: std::collections::BTreeSet<(u16, Unit)>,
     pub lighting_retry: Option<LightingPreference>,
     pub language_request: Option<Language>,
     pub game_lighting: bool,
@@ -114,7 +118,12 @@ impl Navigation {
 impl App {
     pub(super) fn set_device_lighting(&mut self, disabled: &std::collections::BTreeSet<String>) {
         if &self.hardware.lighting_excluded != disabled {
+            let paused_quick = self.paused_quick_outputs();
             self.worker.manage_device_lighting(disabled);
+            let previous = &self.hardware.lighting_excluded;
+            self.devices.reset_lighting.retain(|&(_, unit)| {
+                !previous.contains(&unit.folder()) || disabled.contains(&unit.folder())
+            });
             self.hardware.lighting_excluded.clone_from(disabled);
             if !disabled.is_empty() {
                 self.studio.relinquish(disabled);
@@ -146,6 +155,7 @@ impl App {
                 };
                 pid.is_none_or(|pid| !hardware.lighting_opted_out(pid))
             });
+            self.rearm_quick_outputs(paused_quick);
         }
     }
 
@@ -154,6 +164,7 @@ impl App {
         if self.hardware.lighting_disabled == disabled {
             return;
         }
+        let paused_quick = self.paused_quick_outputs();
         self.hardware.lighting_disabled = disabled;
         self.worker.manage_lighting(enabled);
         if !enabled {
@@ -163,6 +174,9 @@ impl App {
             self.snap.rules.clear();
             self.hardware.lighting_rules.clear();
             self.hardware.power_rules.clear();
+        } else {
+            self.devices.reset_lighting.clear();
+            self.rearm_quick_outputs(paused_quick);
         }
     }
     pub(super) fn navigation_blocked(&self) -> bool {
@@ -292,6 +306,9 @@ impl App {
 
 pub(crate) struct Window {
     exit: Exit,
+    lighting_transition: Option<lighting::LightingTransition>,
+    lighting_confirmation: Option<(u16, Unit, super::control_target::Target)>,
+    lighting_exit: Option<lighting::LightingTransition>,
     chroma: crate::chroma::Host,
     primary: Scope,
     main: Box<App>,
@@ -319,6 +336,9 @@ impl Window {
         let _ = main.worker.chroma.set(chroma.feed());
         Self {
             exit: Exit::Open,
+            lighting_transition: None,
+            lighting_confirmation: None,
+            lighting_exit: None,
             chroma,
             primary,
             allow_startup_lighting: !main.hardware.lighting_disabled,
@@ -803,6 +823,9 @@ impl Window {
     }
 
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
+        if self.poll_lighting_transition(ctx) {
+            return false;
+        }
         if self.foreground(|app| app.closing) {
             return self.finish_exit(ctx);
         }
@@ -822,6 +845,9 @@ impl Window {
             a.tick(ctx);
             (a.closing, a.exit_after_io, !a.confirming_exit())
         });
+        if closing || waiting || !allow_startup {
+            self.lighting_confirmation = None;
+        }
         if closing {
             return self.finish_exit(ctx);
         }
@@ -850,7 +876,7 @@ impl eframe::App for Window {
         self.tick(ctx);
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
-        if self.exit_dialog(root.ctx()) {
+        if self.exit_dialog(root.ctx()) || self.lighting_dialog(root.ctx()) {
             return;
         }
         self.show_detached_taps();
@@ -918,9 +944,11 @@ impl eframe::App for Window {
         }
         if let Some(request) = self.foreground(|a| a.devices.device_lighting_request.take()) {
             match request {
-                DeviceLightingRequest::Change(unit, enabled) => {
-                    self.change_device_lighting(unit, enabled)
+                DeviceLightingRequest::Change(unit, true) => {
+                    self.change_device_lighting(unit, true)
                 }
+                DeviceLightingRequest::Change(unit, false) => self.begin_device_release(unit),
+                DeviceLightingRequest::Reset(pid, unit) => self.confirm_reset(pid, unit),
                 DeviceLightingRequest::Retry if self.main.devices.device_lighting_unsaved => {
                     self.persist_device_lighting(
                         self.main.hardware.lighting_excluded.clone(),
@@ -932,7 +960,11 @@ impl eframe::App for Window {
             root.ctx().request_repaint();
         }
         if let Some((preference, enabled)) = lighting {
-            self.change_lighting(preference, enabled);
+            if preference == LightingPreference::Management && !enabled {
+                self.begin_global_release();
+            } else {
+                self.change_lighting(preference, enabled);
+            }
             root.ctx().request_repaint();
         }
         #[cfg(target_os = "macos")]

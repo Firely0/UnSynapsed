@@ -10,6 +10,99 @@ use anyhow::{Context, Result, bail, ensure};
 
 pub mod matrix;
 
+/// 00CD through Mouse Dock Pro: 0F/02 [00,00,04,01,28,00]
+/// acknowledged; all three 0F/82 reports independently echoed Wave.
+/// The per-region 0F/81 catalogue remains 012F. OpenRazer documents
+/// selector zero, transaction 1F and Wave on the direct USB/own-receiver
+/// routes of these Basilisk variants (razermouse_driver.c blob
+/// 1e3586b3f71e7fae84a2d4c5d581484564542647, matrix_effect_wave).
+/// Use volatile storage only, as in the capture, and require exact live
+/// region discovery and individual readback. Other paired routes are not proven.
+pub fn global_wave_route(pid: u16, receiver: Option<u16>) -> bool {
+    matches!(
+        (pid, receiver),
+        (
+            0x0099 | 0x00aa | 0x00ab | 0x00cb | 0x00cc | 0x00cd | 0x00d6 | 0x00d7,
+            None
+        ) | (0x00cd, Some(0x00a4))
+    )
+}
+
+pub(super) fn global_wave_readback(l: &Link, tx: u8, zone: u8, mask: u16) -> bool {
+    global_wave_route(l.pid, l.io.paired_receiver().map(|r| r.0))
+        && tx == 0x1f
+        && matches!(zone, 1 | 4 | 10)
+        && mask == 0x12f
+}
+
+pub fn global_wave_available(pid: u16, receiver: Option<u16>, actual: &[(Control, Value)]) -> bool {
+    if !global_wave_route(pid, receiver) {
+        return false;
+    }
+    Zone::read(pid, actual).is_ok_and(|zones| {
+        zones.len() == 3
+            && zones.iter().all(|z| {
+                z.tx == 0x1f
+                    && matches!(z.id, 1 | 4 | 10)
+                    && matches!(z.effect, Some((Control::Effect { mask: 0x12f, .. }, v))
+                    if presets::supported(0x12f, v) || presets::supported(1 << 4, v))
+            })
+    })
+}
+
+pub(super) fn global_wave_set(
+    l: &mut Link,
+    value: Value,
+    expected: &[(Control, Value)],
+    attempted: &mut bool,
+    guard: impl FnOnce(&mut Link) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        global_wave_route(l.pid, l.io.paired_receiver().map(|r| r.0))
+            && presets::supported(1 << 4, value),
+        "Unverified global Wave route"
+    );
+    let raw = l.request(0x1f, 15, 0x80, 80, &[])?;
+    let records = super::region_records(&raw)?;
+    ensure!(
+        records.len() == 15
+            && [1, 4, 10]
+                .iter()
+                .all(|&zone| records.chunks_exact(5).any(|r| r[0] == zone && r[2] == 3)),
+        "Global Wave regions changed"
+    );
+    ensure!(expected.len() == 3, "Read all live effects first");
+    for zone in [1, 4, 10] {
+        let control = Control::Effect {
+            tx: 0x1f,
+            zone,
+            mask: 0x12f,
+        };
+        ensure!(
+            effect_control(l, 0x1f, zone)? == control,
+            "Global Wave capabilities changed"
+        );
+        let mut values = expected.iter().filter(|(c, _)| *c == control);
+        let (_, old) = values.next().context("Read all live effects first")?;
+        ensure!(
+            values.next().is_none() && control.read_at(l, 0)? == *old,
+            "Lighting changed since the last read"
+        );
+    }
+    let data = presets::data(0, 0, value)?;
+    guard(l)?;
+    *attempted = true;
+    let ack = l.request(0x1f, 15, 2, data.len() as u8, &data);
+    for zone in [1, 4, 10] {
+        let c = effect_control(l, 0x1f, zone)?;
+        if c.read_at(l, 0)? != value {
+            ack?;
+            bail!("Global Wave was not confirmed on every zone");
+        }
+    }
+    Ok(())
+}
+
 enum WriteOnly {
     Static(static_frame::Frame),
     Standard(matrix::Command),
@@ -197,15 +290,43 @@ pub struct Plan {
     stored: Option<Box<Stored>>,
     pub pid: u16,
     zones: Vec<Control>,
+    global_wave: bool,
+    shared_argb: Option<(super::strips::Ports, u16, Value)>,
 }
 impl Plan {
+    pub(super) fn argb_native(ports: super::strips::Ports, mask: u16, effect: Value) -> Self {
+        Self {
+            pid: super::strips::USB,
+            edits: Vec::new(),
+            write_only: None,
+            stored: None,
+            zones: Vec::new(),
+            global_wave: false,
+            shared_argb: Some((ports, mask, effect)),
+        }
+    }
+
+    pub fn shared_argb_native(&self) -> bool {
+        self.shared_argb.is_some()
+    }
+
     /// Direct zone and keyboard edits can resume in their original scope.
     /// A reviewed static color and a streamed frame have different lifetimes.
     pub fn live_edits(&self) -> &[Change] {
-        if self.stored.is_none() && self.write_only.is_none() {
+        if self.stored.is_none() && self.write_only.is_none() && !self.global_wave {
             &self.edits
         } else {
             &[]
+        }
+    }
+
+    /// Readback feedback may compare every member of a global command,
+    /// but reconnect must never replay it as independent zone writes.
+    pub fn observed_edits(&self) -> &[Change] {
+        if self.global_wave {
+            &self.edits
+        } else {
+            self.live_edits()
         }
     }
 
@@ -239,6 +360,8 @@ impl Plan {
             pid,
             edits,
             zones: vec![],
+            global_wave: false,
+            shared_argb: None,
             stored: None,
             write_only: None,
         })
@@ -250,6 +373,27 @@ impl Plan {
         level: Option<u8>,
         effect: Option<Value>,
     ) -> Result<Self> {
+        Self::build_with_receiver(pid, None, actual, level, effect)
+    }
+
+    pub fn build_with_receiver(
+        pid: u16,
+        receiver: Option<u16>,
+        actual: &[(Control, Value)],
+        level: Option<u8>,
+        effect: Option<Value>,
+    ) -> Result<Self> {
+        let global = global_wave_available(pid, receiver, actual);
+        let global_wave = global
+            && effect.is_some_and(|v| presets::supported(1 << 4, v))
+            && Zone::read(pid, actual)?.iter().any(|z| {
+                matches!(z.effect,
+                Some((Control::Effect { mask, .. }, _)) if mask & (1 << 4) == 0)
+            });
+        ensure!(
+            !global_wave || level.is_none(),
+            "Set brightness separately."
+        );
         let write_only = match effect {
             Some(Value::Effect(1, color)) if pid == static_frame::PID => Some(WriteOnly::Static(
                 static_frame::Frame::prepare(pid, actual, color)?,
@@ -265,6 +409,8 @@ impl Plan {
                 pid,
                 edits: Vec::new(),
                 zones: Vec::new(),
+                global_wave: false,
+                shared_argb: None,
                 stored: None,
                 write_only,
             });
@@ -280,12 +426,14 @@ impl Plan {
                     bail!("Unknown lighting zone")
                 };
                 ensure!(
-                    presets::supported_on(pid, mask, next, Some(previous)),
+                    global_wave || presets::supported_on(pid, mask, next, Some(previous)),
                     "{} does not support this preset. Choose an individual zone or another effect.",
                     control.label()
                 );
                 ensure!(
-                    matches!(previous, Value::Effect(8, _)) || presets::supported(mask, previous),
+                    matches!(previous, Value::Effect(8, _))
+                        || presets::supported(mask, previous)
+                        || (global && presets::supported(1 << 4, previous)),
                     "Unknown previous lighting effect"
                 );
                 edits.push(Change {
@@ -295,6 +443,15 @@ impl Plan {
                     next,
                 });
             }
+        }
+        // The previous global mode can only be restored as a whole-device
+        // command. Reject a mixed or externally owned starting state.
+        if global && edits.iter().any(|c| presets::supported(1 << 4, c.previous)) {
+            ensure!(
+                edits.iter().all(|c| c.previous == edits[0].previous),
+                "Previous global Wave is not uniform"
+            );
+            ensure!(level.is_none(), "Set brightness separately.");
         }
         if let Some(raw) = level {
             for (control, previous) in Zone::levels(pid, actual, &zones)? {
@@ -316,6 +473,8 @@ impl Plan {
             write_only: None,
             stored: None,
             zones: zones.into_iter().map(Zone::control).collect(),
+            global_wave,
+            shared_argb: None,
         })
     }
     pub fn storage(&self) -> Option<&StaticColor> {
@@ -395,6 +554,9 @@ impl Plan {
     /// The reviewed gesture may be a preview that differs from what is on
     /// disk. This compares the intended values only, never device readback.
     pub fn matches_preferences(&self, level: Option<u8>, effect: Option<Value>) -> bool {
+        if let Some((_, _, value)) = self.shared_argb {
+            return effect == Some(value);
+        }
         if let Some(action) = &self.write_only {
             return effect
                 == Some(match action {
@@ -507,6 +669,8 @@ impl Session {
             zones: zones.iter().copied().map(Zone::control).collect(),
             edits: Vec::new(),
             write_only: None,
+            global_wave: false,
+            shared_argb: None,
             stored: Some(Box::new(Stored {
                 request,
                 unit: units::selected(),
@@ -576,6 +740,16 @@ impl Session {
             "Wrong lighting connection"
         );
         plan.guard(&mut l, slot)?;
+        if let Some((ports, mask, next)) = plan.shared_argb {
+            let mut attempted = false;
+            let result = scenes::set_argb_native(&mut l, ports, mask, next, &mut attempted, |l| {
+                plan.guard(l, slot)
+            });
+            if attempted {
+                *evidence = Some(super::WriteEvidence::Sent);
+            }
+            return result;
+        }
         if let Some(action) = &plan.write_only {
             *evidence = None;
             return match action {
@@ -604,6 +778,66 @@ impl Session {
                 );
             }
         }
+        let previous_wave = plan.edits.first().map(|c| c.previous).filter(|&v| {
+            presets::supported(1 << 4, v)
+                && plan.edits.iter().all(|c| {
+                    c.previous == v && matches!(c.control, Control::Effect { mask: 0x12f, .. })
+                })
+        });
+        let global_route = global_wave_route(l.pid, l.io.paired_receiver().map(|r| r.0));
+        if plan.global_wave {
+            ensure!(
+                global_route
+                    && global_wave_available(l.pid, l.io.paired_receiver().map(|r| r.0), &allowed),
+                "Global Wave connection changed"
+            );
+            plan.guard(&mut l, slot)?;
+            let next = plan.edits[0].next;
+            let expected: Vec<_> = plan.edits.iter().map(|c| (c.control, c.previous)).collect();
+            let mut attempted = false;
+            let result = global_wave_set(&mut l, next, &expected, &mut attempted, |l| {
+                plan.guard(l, slot)
+            });
+            if attempted {
+                *evidence = None;
+            }
+            if let Err(error) = result {
+                if !attempted {
+                    return Err(error);
+                }
+                plan.guard(&mut l, slot)?;
+                // Only undo an exact observed transition; never resend a
+                // timed-out command or override another RGB controller.
+                let mut changed = false;
+                let mut current = Vec::new();
+                for c in &plan.edits {
+                    let actual = plan.read(&mut l, c.control, slot)?;
+                    ensure!(
+                        actual == c.previous || actual == next,
+                        "{error:#}. Lighting changed; check device"
+                    );
+                    changed |= actual != c.previous;
+                    current.push((c.control, actual));
+                }
+                if !changed {
+                    return Err(error);
+                }
+                if let Some(previous) = previous_wave {
+                    global_wave_set(&mut l, previous, &current, &mut false, |l| {
+                        plan.guard(l, slot)
+                    })?;
+                } else {
+                    for c in &plan.edits {
+                        if plan.read(&mut l, c.control, slot)? == next && next != c.previous {
+                            plan.change(&mut l, slot, c.control, next, c.previous, || {})?;
+                        }
+                    }
+                }
+                return Err(error);
+            }
+            plan.guard(&mut l, slot)?;
+            return Ok(());
+        }
         let mut attempted = Vec::new();
         let write = (|| -> Result<()> {
             for c in plan.edits.iter().filter(|c| c.previous != c.next) {
@@ -631,6 +865,24 @@ impl Session {
             plan.guard(&mut l, slot)
         })();
         if let Err(e) = write {
+            if let Some(previous) = previous_wave.filter(|_| global_route) {
+                plan.guard(&mut l, slot)?;
+                let mut current = Vec::new();
+                for c in &plan.edits {
+                    let actual = plan.read(&mut l, c.control, slot)?;
+                    ensure!(
+                        actual == c.previous || actual == c.next,
+                        "{e:#}. Lighting changed; check device"
+                    );
+                    current.push((c.control, actual));
+                }
+                if !attempted.is_empty() && current.iter().any(|&(_, value)| value != previous) {
+                    global_wave_set(&mut l, previous, &current, &mut false, |l| {
+                        plan.guard(l, slot)
+                    })?;
+                }
+                return Err(e);
+            }
             let mut uncertain = 0;
             for c in attempted.iter().rev() {
                 let restore = (|| -> Result<()> {
@@ -662,6 +914,166 @@ mod tests {
     use super::*;
     const TX: u8 = 0x1f;
     const ZONES: [u8; 2] = [4, 5];
+    #[test]
+    fn basilisk_global_wave_uses_only_verified_routes_and_complete_zones() {
+        let wave = Value::Preset(presets::Preset::Wave {
+            direction: 1,
+            rate: 40,
+        });
+        let actual: Vec<_> = [1, 4, 10]
+            .into_iter()
+            .flat_map(|zone| {
+                [
+                    (Control::Zone { tx: TX, zone }, Value::Brightness(84)),
+                    (
+                        Control::Effect {
+                            tx: TX,
+                            zone,
+                            mask: 0x12f,
+                        },
+                        Value::Effect(3, [0; 3]),
+                    ),
+                ]
+            })
+            .collect();
+        for (pid, receiver) in [
+            (0x99, None),
+            (0xaa, None),
+            (0xab, None),
+            (0xcb, None),
+            (0xcc, None),
+            (0xcd, None),
+            (0xd6, None),
+            (0xd7, None),
+            (0xcd, Some(0xa4)),
+        ] {
+            let plan = Plan::build_with_receiver(pid, receiver, &actual, None, Some(wave)).unwrap();
+            assert!(plan.global_wave);
+            assert!(plan.live_edits().is_empty()); // never schedule an individual-zone resume
+            assert!(
+                plan.edits
+                    .iter()
+                    .all(|c| matches!(c.control, Control::Effect { mask: 0x12f, .. }))
+            );
+            assert!(
+                Plan::build_with_receiver(pid, receiver, &actual[..4], None, Some(wave)).is_err()
+            );
+            assert!(
+                Plan::build_with_receiver(pid, receiver, &actual, Some(42), Some(wave)).is_err()
+            );
+        }
+        assert!(Plan::build_with_receiver(0xcd, Some(0xf1), &actual, None, Some(wave)).is_err());
+        assert!(!global_wave_route(0xce, None));
+        let mut native = actual.clone();
+        for (c, _) in &mut native {
+            if let Control::Effect { mask, .. } = c {
+                *mask |= 1 << 4;
+            }
+        }
+        assert!(
+            !Plan::build_with_receiver(0xcc, None, &native, None, Some(wave))
+                .unwrap()
+                .global_wave
+        );
+    }
+
+    #[test]
+    fn basilisk_global_wave_set_uses_one_volatile_write_and_reads_all_zones() -> Result<()> {
+        use crate::link::Transport;
+        use std::{cell::RefCell, rc::Rc};
+        #[derive(Default)]
+        struct State {
+            writes: Vec<Vec<u8>>,
+            reads: Vec<u8>,
+            wave: bool,
+            partial: bool,
+        }
+        struct Mock {
+            state: Rc<RefCell<State>>,
+            reply: [u8; 90],
+        }
+        impl Transport for Mock {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                Some((0xa4, false))
+            }
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                assert_eq!((b[1], b[6]), (0x1f, 15));
+                let mut s = self.state.borrow_mut();
+                let value = match b[7] {
+                    0x80 => vec![1, 0x19, 3, 1, 1, 4, 0x19, 3, 1, 1, 10, 0x19, 3, 1, 11],
+                    0x81 => vec![b[8], 0, 1, 2, 3, 5, 8],
+                    2 => {
+                        let data = b[8..8 + usize::from(b[5])].to_vec();
+                        assert_eq!(data, [0, 0, 4, 1, 40, 0]);
+                        s.writes.push(data.clone());
+                        s.wave = true;
+                        data
+                    }
+                    0x82 => {
+                        let zone = b[9];
+                        s.reads.push(zone);
+                        if s.wave && !(s.partial && zone == 10) {
+                            vec![0, zone, 4, 1, 40, 0]
+                        } else {
+                            vec![0, zone, 3, 0, 0, 0]
+                        }
+                    }
+                    _ => panic!("Unexpected Wave packet"),
+                };
+                let mut r = *b;
+                r[0] = 2;
+                r[5] = value.len() as u8;
+                r[8..8 + value.len()].copy_from_slice(&value);
+                r[88] = r[2..88].iter().fold(0, |a, b| a ^ b);
+                self.reply = r;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.reply)
+            }
+        }
+        for partial in [false, true] {
+            let state = Rc::new(RefCell::new(State {
+                partial,
+                ..Default::default()
+            }));
+            let mut link = Link {
+                pid: 0xcd,
+                io: Box::new(Mock {
+                    state: state.clone(),
+                    reply: [0; 90],
+                }),
+            };
+            let wave = Value::Preset(presets::Preset::Wave {
+                direction: 1,
+                rate: 40,
+            });
+            let expected: Vec<_> = [1, 4, 10]
+                .into_iter()
+                .map(|zone| {
+                    (
+                        Control::Effect {
+                            tx: TX,
+                            zone,
+                            mask: 0x12f,
+                        },
+                        Value::Effect(3, [0; 3]),
+                    )
+                })
+                .collect();
+            let mut attempted = false;
+            assert_eq!(
+                global_wave_set(&mut link, wave, &expected, &mut attempted, |_| Ok(())).is_ok(),
+                !partial
+            );
+            assert!(attempted);
+            let state = state.borrow();
+            assert_eq!(state.writes, [vec![0, 0, 4, 1, 40, 0]]);
+            assert_eq!(state.reads, [1, 4, 10, 1, 4, 10]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_a_single_known_keyboard_backlight_uses_the_profile_control() {
         for p in PRODUCTS.values() {

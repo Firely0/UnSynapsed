@@ -279,6 +279,7 @@ mod tests {
             rate: Default::default(),
             screen: Some(FULL),
             random: false,
+            argb_fps: None,
         });
         layer.projection = Some(keys);
         layer.ambient_average = Some(layer.projection.as_mut().unwrap().apply_detail(

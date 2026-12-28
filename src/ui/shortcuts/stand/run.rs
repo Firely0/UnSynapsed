@@ -34,6 +34,7 @@ fn quick(l: Light) -> Program {
         layer.quick = Some(crate::studio::quick::Live {
             rate: Default::default(),
             random: l.random,
+            argb_fps: None,
             screen: None,
         });
     }

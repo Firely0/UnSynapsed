@@ -565,3 +565,234 @@ fn a_saved_ambient_arrangement_is_never_part_of_startup_or_device_playback() {
     assert!(!run.targets[&KEYBOARD].screen());
     assert_eq!(app.room_scenes()["Stars"], run.targets[&KEYBOARD]);
 }
+
+#[test]
+fn argb_quick_startup_waits_for_a_panel_and_plays_saved_ports_once() {
+    use crate::catalog::{
+        presets::{LINK_PORTS, port_key},
+        strips,
+    };
+    use crate::product::{Preference, Preferences};
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let pid = strips::USB;
+    let target = Output::Product(pid);
+    let ports = strips::Ports {
+        physical: [3, 0, 0, 8, 6, 72],
+        configured: [3, 0, 0, 8, 6, 72],
+    };
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    let prefs = Preferences::from([
+        (port_key(None, LINK_PORTS), Preference::Toggle(false)),
+        (
+            port_key(None, "Quick Effect"),
+            Preference::Choice("Wave".into()),
+        ),
+        (
+            port_key(Some(26), "Quick Effect"),
+            Preference::Choice("Static".into()),
+        ),
+        (port_key(Some(26), "Color"), Preference::Color([0, 0, 0])),
+        (
+            port_key(Some(30), "Quick Effect"),
+            Preference::Choice("Starlight".into()),
+        ),
+        (
+            port_key(Some(30), "Color Mode"),
+            Preference::Choice("Random".into()),
+        ),
+        (
+            port_key(Some(31), "Quick Effect"),
+            Preference::Choice("Tidal".into()),
+        ),
+        (
+            port_key(Some(31), crate::studio::quick::ARGB_FPS_KEY),
+            Preference::Number(60),
+        ),
+    ]);
+    app.library
+        .products
+        .entry(pid)
+        .or_default()
+        .preferences
+        .insert("Default".into(), prefs);
+    let unit = Unit::new(pid, b"argb", 1);
+    app.hardware.connected.push(pid);
+    app.hardware.arrivals.insert(pid, unit);
+    app.studio
+        .panels
+        .insert(pid, (unit, Ok(Panel::argb_sample(ports))));
+    let expected = app.argb_startup_program(target).unwrap();
+    assert!(expected.argb_startup_safe(target));
+    app.poll_startup_lighting(&ctx);
+    assert!(app.studio.pending.is_none(), "no startup without opt-in");
+    let approval = Startup::argb_quick(app.quick_startup_scope(target).unwrap());
+    assert!(app.save_startup_lighting(target, Some(approval.clone())));
+    assert!(app.studio.startup.is_empty()); // checking the box is not a Play command
+
+    let mut reboot = App::workspace(&ctx);
+    reboot.test_desktop(&dir);
+    reboot.library = app.library.clone();
+    assert_eq!(reboot.startup_lighting().get(&target), Some(&approval));
+    assert!(reboot.studio.startup.contains_key(&target));
+    reboot.poll_startup_lighting(&ctx);
+    assert!(reboot.studio.pending.is_none());
+
+    let unit = Unit::new(pid, b"argb", 2);
+    reboot.hardware.connected.push(pid);
+    reboot.hardware.arrivals.insert(pid, unit);
+    reboot.poll_panels(&ctx);
+    assert_eq!(reboot.studio.probing, Some((pid, unit)));
+    reboot.pending = None;
+    reboot.panel_result(pid, Ok(Panel::argb_sample(ports)));
+    reboot.poll_startup_lighting(&ctx);
+    let Some(Pending::Start(_, run)) = &reboot.studio.pending else {
+        panic!("missing ARGB startup");
+    };
+    assert_eq!(run.title, "Quick Effects");
+    assert_eq!(run.targets.get(&target), Some(&expected));
+    assert!(reboot.studio.startup.is_empty());
+    reboot.pending = None;
+    reboot.scene_result(Ok(()));
+    assert!(reboot.quick_port_playing(target, pid));
+    reboot.stop_playing_on(target);
+    reboot.pending = None;
+    reboot.scene_result(Ok(()));
+    reboot.poll_startup_lighting(&ctx);
+    assert!(reboot.studio.pending.is_none());
+    assert!(!reboot.playing_on(target));
+}
+
+#[test]
+fn frame_quick_startup_restores_only_the_approved_profile_and_connection() {
+    use crate::{
+        catalog::presets::port_key,
+        product::{Preference, Preferences},
+    };
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let pid = 0x0c04;
+    let target = Output::Product(pid);
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    let prefs = Preferences::from([
+        (
+            port_key(None, "Quick Effect"),
+            Preference::Choice("Fire".into()),
+        ),
+        (
+            port_key(None, crate::studio::quick::ARGB_FPS_KEY),
+            Preference::Number(20),
+        ),
+    ]);
+    app.library
+        .products
+        .entry(pid)
+        .or_default()
+        .preferences
+        .insert("Default".into(), prefs);
+    let unit = Unit::new(pid, b"frame quick", 1);
+    app.hardware.connected.push(pid);
+    app.hardware.arrivals.insert(pid, unit);
+    app.studio
+        .panels
+        .insert(pid, (unit, Ok(Panel::ambient_sample(pid, 5, 0, true))));
+    let expected = app.frame_quick_startup_program(target).unwrap();
+    assert!(expected.frame_quick_startup_safe(target));
+    let approval = Startup::frame_quick(app.quick_startup_scope(target).unwrap());
+    assert!(approval.is_frame_quick(target));
+    assert!(!approval.is_argb_quick(target));
+    app.remember_frame_quick_startup(target, &expected);
+    assert_eq!(app.startup_lighting().get(&target), Some(&approval));
+    assert!(app.studio.startup.is_empty());
+
+    let mut reboot = App::workspace(&ctx);
+    reboot.test_desktop(&dir);
+    reboot.library = app.library.clone();
+    assert_eq!(reboot.startup_lighting().get(&target), Some(&approval));
+    let unit = Unit::new(pid, b"frame quick", 2);
+    reboot.hardware.connected.push(pid);
+    reboot.hardware.arrivals.insert(pid, unit);
+    reboot.poll_panels(&ctx);
+    assert_eq!(reboot.studio.probing, Some((pid, unit)));
+    reboot.pending = None;
+    reboot.panel_result(pid, Ok(Panel::ambient_sample(pid, 5, 0, true)));
+    reboot.poll_startup_lighting(&ctx);
+    let Some(Pending::Start(_, run)) = &reboot.studio.pending else {
+        panic!("missing frame startup")
+    };
+    assert_eq!(run.targets.get(&target), Some(&expected));
+    assert!(reboot.studio.startup.is_empty());
+    reboot.pending = None;
+    reboot.scene_result(Ok(()));
+    assert!(reboot.quick_port_playing(target, pid));
+
+    // Restart must release the existing native baseline before taking
+    // ownership again, and a failed Stop must not submit a second Start.
+    reboot.restart_quick_lighting(target, pid, expected.clone());
+    assert!(matches!(reboot.studio.pending, Some(Pending::Restart(..))));
+    reboot.pending = None;
+    reboot.scene_result(Err("restore failed".into()));
+    assert!(reboot.studio.pending.is_none());
+    assert!(reboot.quick_port_playing(target, pid));
+
+    reboot.restart_quick_lighting(target, pid, expected.clone());
+    assert!(matches!(reboot.studio.pending, Some(Pending::Restart(..))));
+    reboot.pending = None;
+    reboot.scene_result(Ok(()));
+    assert!(
+        matches!(&reboot.studio.pending, Some(Pending::Start(_, run))
+        if run.targets.get(&target) == Some(&expected))
+    );
+}
+
+#[test]
+fn lighting_management_rearms_only_approved_quick_outputs_on_reenable() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    let pid = 0x0c04;
+    let target = Output::Product(pid);
+    let unit = Unit::new(pid, b"quick management", 1);
+    app.hardware.connected.push(pid);
+    app.hardware.arrivals.insert(pid, unit);
+    let approval = Startup::frame_quick(Scope {
+        endpoint: unit.endpoint(pid).folder(),
+        profile: Some("Default".into()),
+        local: false,
+        slot: None,
+    });
+    assert!(app.save_startup_lighting(target, Some(approval)));
+    app.set_device_lighting(&[unit.folder()].into());
+    assert!(app.studio.startup.is_empty());
+    app.set_device_lighting(&Default::default());
+    assert_eq!(app.studio.startup.get(&target), Some(&Some((pid, unit))));
+    app.studio.startup.clear();
+    app.set_device_lighting(&Default::default());
+    assert!(
+        app.studio.startup.is_empty(),
+        "unchanged preference must not retry"
+    );
+    app.set_lighting_management(false);
+    assert!(app.studio.startup.is_empty());
+    app.set_lighting_management(true);
+    assert_eq!(app.studio.startup.get(&target), Some(&Some((pid, unit))));
+    app.set_device_lighting(&[unit.folder()].into());
+    app.set_lighting_management(false);
+    app.set_lighting_management(true);
+    assert!(
+        app.studio.startup.is_empty(),
+        "device opt-out still applies"
+    );
+    app.set_device_lighting(&Default::default());
+    assert!(app.studio.startup.contains_key(&target));
+    app.forget_frame_quick_startup(target);
+    app.set_device_lighting(&[unit.folder()].into());
+    app.set_device_lighting(&Default::default());
+    assert!(
+        app.studio.startup.is_empty(),
+        "revoked approval must not resume"
+    );
+}

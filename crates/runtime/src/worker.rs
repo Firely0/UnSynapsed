@@ -8,6 +8,8 @@ use feedback::Review;
 pub const POLLING_STOPPED: &str = "Automatic polling stopped. Check the original profile's rate.";
 mod game_lights;
 mod lighting_groups;
+mod lighting_release;
+pub use lighting_release::LightingRelease;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod power_events;
 mod receiver;
@@ -735,6 +737,8 @@ enum Message {
     Wake,
     EnableLighting(Arc<AtomicBool>),
     DeviceLighting(u64),
+    ReleaseLighting(LightingRelease, Sender<Result<(), String>>),
+    CancelLighting(Box<Request>),
 }
 impl From<Request> for Message {
     fn from(request: Request) -> Self {
@@ -752,6 +756,7 @@ pub struct Worker {
     hybrid_automatic: HybridAutomatic,
     lighting_disabled: Arc<AtomicBool>,
     device_lighting: scenes::DeviceLighting,
+    release_pending: Arc<std::sync::Mutex<Option<LightingRelease>>>,
     pub rx: Receiver<Delivery>,
     last_id: u64,
     handle: Option<thread::JoinHandle<()>>,
@@ -835,6 +840,34 @@ impl Worker {
             let _ = self.tx.send(Message::DeviceLighting(generation));
         }
     }
+    /// Explicit local release is not an external-controller handoff. Keep the
+    /// old lease alive only until the worker joins its senders and restores it.
+    pub fn release_lighting(&self, action: LightingRelease) -> Receiver<Result<(), String>> {
+        let (tx, rx) = channel();
+        let mut pending = self
+            .release_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() {
+            let _ = tx.send(Err("Lighting operation already pending".into()));
+        } else {
+            *pending = Some(action.clone());
+            if self.tx.send(Message::ReleaseLighting(action, tx)).is_err() {
+                *pending = None;
+            }
+        }
+        rx
+    }
+
+    pub fn resume_lighting_after_release(&mut self) {
+        // Cancellation can arrive before the worker reaches its release
+        // barrier. A fresh permission must be queued behind that barrier.
+        self.lighting_disabled = Arc::default();
+        let _ = self
+            .tx
+            .send(Message::EnableLighting(self.lighting_disabled.clone()));
+    }
+
     pub fn monitor_dpi(&self, enabled: bool) {
         self.monitor_dpi
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -848,8 +881,22 @@ impl Worker {
         arrival: Option<crate::catalog::units::Unit>,
     ) -> Result<RequestId> {
         let id = self.next_id()?;
+        let cancelled = self
+            .release_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|action| action.cancel_submission(&job, arrival));
+        let request = Request { id, job, arrival };
+        let message = if cancelled {
+            // A normal typed rejection must still finish the UI request;
+            // returning a submission error would mark the worker stopped.
+            Message::CancelLighting(Box::new(request))
+        } else {
+            Message::from(request)
+        };
         self.tx
-            .send(Message::from(Request { id, job, arrival }))
+            .send(message)
             .map_err(|_| anyhow::anyhow!("Device worker stopped"))?;
         Ok(id)
     }
@@ -910,6 +957,9 @@ impl Worker {
         let initial_lighting = lighting_disabled.clone();
         let device_lighting = scenes::DeviceLighting::default();
         let device_policy = device_lighting.clone();
+        let release_policy = device_lighting.clone();
+        let release_pending = Arc::new(std::sync::Mutex::new(None::<LightingRelease>));
+        let pending_release = release_pending.clone();
         let chroma = std::sync::Arc::new(std::sync::OnceLock::<crate::chroma::Feed>::new());
         let events = chroma.clone();
         let handle = thread::spawn(crate::catalog::units::scoped(move || {
@@ -1198,8 +1248,58 @@ impl Worker {
                 }
                 let received = match received {
                     Ok(Message::Wake) => continue,
+                    Ok(Message::CancelLighting(request)) => {
+                        rejected(
+                            request.id,
+                            aborted(request.job, "Lighting operation cancelled".into()),
+                        );
+                        continue;
+                    }
+                    Ok(Message::ReleaseLighting(action, completion)) => {
+                        let result = if pairing.is_some() || power_blocked {
+                            Err(anyhow::anyhow!(
+                                "Lighting recovery unavailable during pairing or suspend"
+                            ))
+                        } else {
+                            state.release_local_lighting(&action)
+                        };
+                        // Revoke only AFTER the old senders have been joined.
+                        // On an unsuccessful release fail closed as well.
+                        match &action {
+                            LightingRelease::All => {
+                                state.lighting_revoked.store(true, Ordering::Release);
+                                state.manage_lighting(false);
+                            }
+                            LightingRelease::Device(_, disabled) => {
+                                if let Some(generation) = release_policy.update(disabled) {
+                                    state.reconcile_device_lighting();
+                                    scenes::finish_device_lighting(generation);
+                                }
+                            }
+                            LightingRelease::Reset(pid, unit) => {
+                                if result.is_err() {
+                                    state.discard_failed_reset(*pid, *unit);
+                                }
+                            }
+                        }
+                        *pending_release.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        let _ = completion.send(result.map_err(|e| format!("{e:#}")));
+                        wake.now();
+                        continue;
+                    }
                     Ok(Message::DeviceLighting(generation)) => {
+                        let blocked_resets = state
+                            .reset_lighting
+                            .iter()
+                            .copied()
+                            .filter(|&(_, unit)| !scenes::device_lighting_allowed(unit))
+                            .collect::<Vec<_>>();
                         scenes::finish_device_lighting(generation);
+                        for scope in blocked_resets {
+                            if scenes::device_lighting_allowed(scope.1) {
+                                state.reset_lighting.remove(&scope);
+                            }
+                        }
                         continue;
                     }
                     #[cfg(windows)]
@@ -1213,7 +1313,11 @@ impl Worker {
                     }
                     Ok(Message::EnableLighting(next)) => {
                         state.lighting_revoked = next;
-                        state.manage_lighting(!state.lighting_revoked.load(Ordering::Acquire));
+                        let enabled = !state.lighting_revoked.load(Ordering::Acquire);
+                        if enabled && state.lighting_disabled {
+                            state.reset_lighting.clear();
+                        }
+                        state.manage_lighting(enabled);
                         continue;
                     }
                     Ok(Message::Request(request)) => Ok(*request),
@@ -1222,10 +1326,35 @@ impl Worker {
                 // A stale request must not release the current device's held
                 // buttons, DPI clutch or lighting before we reject it.
                 let received = match received {
-                    Ok(req) => match state.preflight(req, last_desktop_power, &rejected) {
-                        Some(req) => Ok(req),
-                        None => continue,
-                    },
+                    Ok(req)
+                        if pending_release
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .is_some_and(|action| action.cancel_request(&req, &state)) =>
+                    {
+                        rejected(
+                            req.id,
+                            aborted(req.job, "Lighting operation cancelled".into()),
+                        );
+                        continue;
+                    }
+                    Ok(mut req) => {
+                        if let Job::RestoreSettings(r) = &mut req.job
+                            && let Some(unit) = state.arrival(r.unit.pid)
+                            && pending_release
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_some_and(|action| action.affects_endpoint(r.unit.pid, unit))
+                        {
+                            r.skip_lighting();
+                        }
+                        match state.preflight(req, last_desktop_power, &rejected) {
+                            Some(req) => Ok(req),
+                            None => continue,
+                        }
+                    }
                     Err(e) => Err(e),
                 };
                 // Do not release active input sessions for stale pairing reviews.
@@ -1932,6 +2061,7 @@ impl Worker {
             hybrid_automatic,
             lighting_disabled,
             device_lighting,
+            release_pending,
             handle: Some(handle),
         }
     }
@@ -2018,6 +2148,7 @@ struct Session {
     // installs a fresh one after processing the queued enable message.
     lighting_revoked: Arc<AtomicBool>,
     lighting_disabled: bool,
+    reset_lighting: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
     lighting: crate::lighting::Lighting,
     live: crate::live_effects::LiveEffects,
     panels: scenes::Bank,
@@ -2417,6 +2548,58 @@ impl Session {
         let light_ids = self.scan_lighting_owners(&usb, &retained);
         #[cfg(not(windows))]
         let light_ids = &retained;
+        if previous
+            .keys()
+            .chain(self.arrivals.keys())
+            .chain(self.radios.keys())
+            .chain(radios.keys())
+            .any(|&pid| scenes::frame_debug(pid))
+        {
+            for (target, token) in self.panels.tokens() {
+                let Output::Product(model) = target else {
+                    continue;
+                };
+                for pid in self
+                    .radios
+                    .keys()
+                    .chain(radios.keys())
+                    .chain(previous.keys())
+                    .chain(self.arrivals.keys())
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    if !scenes::frame_debug(pid)
+                        || crate::catalog::PRODUCTS
+                            .get(&pid)
+                            .is_none_or(|p| p.model != model)
+                    {
+                        continue;
+                    }
+                    let old_rx = self.radios.get(&pid).copied();
+                    let new_rx = radios.get(&pid).copied();
+                    let master = old_rx.unwrap_or(pid);
+                    let status = old_rx
+                        .and_then(|rx| receiver_slots.get(&rx))
+                        .map(|s| s.status(pid));
+                    if old_rx == new_rx
+                        && previous.get(&master) == self.arrivals.get(&master)
+                        && retained.contains(&pid)
+                        && light_ids.contains(&pid)
+                        && self.shared_dock == shared_dock
+                    {
+                        continue;
+                    }
+                    eprintln!(
+                        "[FRAME {pid:04X}] inventory token={token} old_rx={old_rx:?} new_rx={new_rx:?} child={status:?} same_arrival={} retained={} lighting_allowed={} shared_dock_changed={} dedicated_link_missing={}",
+                        previous.get(&master) == self.arrivals.get(&master),
+                        retained.contains(&pid),
+                        light_ids.contains(&pid),
+                        self.shared_dock != shared_dock,
+                        self.link.is_none()
+                    );
+                }
+            }
+        }
         self.retain_lighting(light_ids.as_slice());
         if self
             .browser
@@ -3064,6 +3247,7 @@ impl Session {
                 let receiver = self.radios.get(&pid).copied().unwrap_or(pid);
                 let result = if let Some(&master) = self.arrivals.get(&receiver) {
                     let lighting = !self.lighting_disabled
+                        && !self.reset_lighting.contains(&(pid, master))
                         && scenes::device_lighting_allowed(master)
                         && !self.lighting_revoked.load(Ordering::Acquire)
                         && !self.adaptive.recovering(pid)
@@ -3201,6 +3385,24 @@ impl Session {
             }
             Job::QuickLighting(plan) => {
                 let pid = plan.pid;
+                if self.panels.argb_live_levels(plan.live_edits()) {
+                    let mut attempted = false;
+                    let result = self
+                        .panels
+                        .change_argb_live_levels(plan.live_edits(), &mut attempted);
+                    *write = if attempted {
+                        None
+                    } else {
+                        Some(WriteEvidence::NotSent)
+                    };
+                    let result = result
+                        .and_then(|()| {
+                            *write = Some(WriteEvidence::Sent);
+                            self.read_base_controls(pid)
+                        })
+                        .map_err(|e| device_error(e, status));
+                    return Ok(Reply::QuickLighting(pid, None, result));
+                }
                 let stored = plan.storage().map(|p| p.slot.id);
                 let write_only = plan.write_only();
                 let result = self
@@ -3252,6 +3454,24 @@ impl Session {
                 });
             }
             Job::Change(change) => {
+                if self.panels.argb_live_levels(std::slice::from_ref(&change)) {
+                    let mut attempted = false;
+                    let result = self
+                        .panels
+                        .change_argb_live_levels(std::slice::from_ref(&change), &mut attempted);
+                    *write = if attempted {
+                        None
+                    } else {
+                        Some(WriteEvidence::NotSent)
+                    };
+                    let result = result
+                        .and_then(|()| {
+                            *write = Some(WriteEvidence::Sent);
+                            self.read_base_controls(change.pid)
+                        })
+                        .map_err(|e| device_error(e, status));
+                    return Ok(Reply::Controls(change.pid, result));
+                }
                 if let crate::catalog::Value::UsbMode(mode) = change.next {
                     let answer = match self.extra.get(change.pid).apply(change) {
                         Ok(()) => Reply::UsbMode(change.pid, mode),

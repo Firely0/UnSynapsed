@@ -102,6 +102,34 @@ impl Editor {
         });
     }
 
+    pub(super) fn frame_fps(&mut self, ui: &mut Ui, choices: &[i32]) {
+        let key = crate::studio::quick::ARGB_FPS_KEY;
+        let current = match self.0.get(key) {
+            Some(Preference::Number(n)) => *n,
+            _ => 0,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Frame rate"));
+            for &fps in choices {
+                let label = if fps == 0 {
+                    tr("Auto").to_string()
+                } else {
+                    fps.to_string()
+                };
+                if ui.selectable_label(current == fps, label).clicked() {
+                    self.0.insert(key, Preference::Number(fps));
+                }
+            }
+        });
+    }
+
+    fn number_value(&self, key: &str, default: i32) -> i32 {
+        match self.0.get(key) {
+            Some(Preference::Number(n)) => *n,
+            _ => default,
+        }
+    }
+
     fn number(&mut self, ui: &mut Ui, label: &'static str, default: i32, choices: &[(i32, &str)]) {
         let current = match self.0.get(label) {
             Some(Preference::Number(v)) => *v,
@@ -172,11 +200,89 @@ impl Editor {
         mask: Option<u16>,
         zone: bool,
     ) -> bool {
-        self.edit(ui, field, mask, zone, false, false)
+        self.edit(
+            ui,
+            field,
+            mask,
+            zone,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            false,
+        )
     }
-    pub(super) fn show_port(&mut self, ui: &mut Ui, field: Option<&Field>) -> bool {
-        self.edit(ui, field, None, false, false, true)
+    pub(super) fn show_port(
+        &mut self,
+        ui: &mut Ui,
+        field: Option<&Field>,
+        pid: u16,
+        monitor: Option<crate::catalog::scenes::Monitor>,
+        native_mask: Option<u16>,
+    ) -> bool {
+        self.edit(
+            ui,
+            field,
+            None,
+            false,
+            false,
+            true,
+            pid == crate::catalog::strips::USB,
+            &[],
+            native_mask.map(|mask| (pid, mask, None)),
+            monitor,
+            crate::catalog::strips::spec(pid).is_some(),
+        )
     }
+    pub(super) fn show_frame(
+        &mut self,
+        ui: &mut Ui,
+        field: Option<&Field>,
+        mask: Option<u16>,
+        pid: u16,
+        current: Option<Value>,
+    ) -> bool {
+        let extra: &[&str] = if crate::meter::AVAILABLE {
+            &[
+                "Static",
+                "Breathing",
+                "Spectrum Cycling",
+                "Wave",
+                "Starlight",
+                "Fire",
+                "Tidal",
+                "Wheel",
+                "Audio Meter",
+            ]
+        } else {
+            &[
+                "Static",
+                "Breathing",
+                "Spectrum Cycling",
+                "Wave",
+                "Starlight",
+                "Fire",
+                "Tidal",
+                "Wheel",
+            ]
+        };
+        self.edit(
+            ui,
+            field,
+            mask,
+            false,
+            false,
+            false,
+            false,
+            extra,
+            Some((pid, mask.unwrap_or(0), current)),
+            None,
+            false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
     fn edit(
         &mut self,
         ui: &mut Ui,
@@ -185,6 +291,11 @@ impl Editor {
         zone: bool,
         fast: bool,
         port: bool,
+        argb: bool,
+        extra: &[&str],
+        native: Option<(u16, u16, Option<Value>)>,
+        monitor: Option<crate::catalog::scenes::Monitor>,
+        strips: bool,
     ) -> bool {
         let choices = field
             .filter(|_| !zone)
@@ -199,6 +310,11 @@ impl Editor {
                 if mask & (1 << id) != 0 && !options.contains(&name) {
                     options.push(name);
                 }
+            }
+        }
+        for &name in extra {
+            if !options.contains(&name) {
+                options.push(name);
             }
         }
         if options.is_empty() {
@@ -244,12 +360,12 @@ impl Editor {
                     .or_insert(Preference::Color([0, 255, 0]));
             }
         }
-        if can_select_static {
+        if can_select_static && self.name() == "Static" {
             let current = match (self.name(), self.0.get("Color")) {
                 ("Static", Some(Preference::Color(c))) => Some(*c),
                 _ => None,
             };
-            // Keep the one-click solid color and hex shortcut from every effect.
+            // Only show the solid-color controls for the selected Static effect.
             if let Some(rgb) = static_color(ui, current) {
                 self.0
                     .insert("Quick Effect", Preference::Choice("Static".into()));
@@ -294,111 +410,187 @@ impl Editor {
         {
             self.color(ui, "Color", [0, 255, 0], fill);
         }
-        if matches!(name.as_str(), "Breathing" | "Spectrum Cycling") {
-            let speed = if name == "Breathing" {
-                "Breathing Speed"
-            } else {
-                "Spectrum Speed"
-            };
-            if field.is_some_and(|f| f.effect_speed)
-                || matches!(self.0.get(speed), Some(Preference::Number(1..=3)))
-            {
-                expandable_subcard(ui, "Additional effect settings", None, |ui| {
+        if name == "Tidal" {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| self.color(ui, "Color", [0, 255, 255], fill));
+                ui.vertical(|ui| self.color(ui, "Second Color", [0, 0, 255], fill));
+            });
+        } else if name == "Audio Meter" {
+            self.color(ui, "Color", [0, 255, 0], fill);
+        }
+        // Initialize a newly chosen direction even if the settings card is closed.
+        let choices = dirs
+            .iter()
+            .map(|&code| {
+                (
+                    i32::from(code),
+                    match code {
+                        1 => "Left",
+                        2 => "Right",
+                        3 => "Up",
+                        4 => "Down",
+                        5 => "Outward",
+                        6 => "Inward",
+                        8 | 11 => "Clockwise",
+                        7 | 12 => "Counterclockwise",
+                        _ => "Device",
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let default = if dirs.contains(&2) { 2 } else { choices[0].0 };
+        let mut direction = match self.0.get("Wave Direction") {
+            Some(Preference::Number(code)) => presets::wave_option(*code, dirs),
+            _ => default,
+        };
+        if name == "Wave" && picked.is_some() {
+            if !choices.iter().any(|(code, _)| *code == direction) {
+                direction = default;
+            }
+            self.0
+                .insert("Wave Direction", Preference::Number(direction));
+        }
+        let is_native = native.is_some_and(|(pid, mask, current)| {
+            presets::from_preferences(|k| self.0.get(k))
+                .ok()
+                .flatten()
+                .is_some_and(|v| presets::supported_on(pid, mask, v, current))
+        });
+        let argb_fps = argb
+            && cfg!(windows)
+            && !is_native
+            && matches!(
+                name.as_str(),
+                "Wave" | "Wheel" | "Starlight" | "Tidal" | "Breathing" | "Spectrum Cycling"
+            );
+        let frame_fps = !port && !extra.is_empty() && !is_native && !name.is_empty();
+        let speed = if name == "Breathing" {
+            "Breathing Speed"
+        } else {
+            "Spectrum Speed"
+        };
+        let has_speed = matches!(name.as_str(), "Breathing" | "Spectrum Cycling")
+            && (field.is_some_and(|f| f.effect_speed)
+                || matches!(self.0.get(speed), Some(Preference::Number(1..=3))));
+        if has_speed
+            || argb_fps
+            || frame_fps
+            || matches!(
+                name.as_str(),
+                "Reactive" | "Starlight" | "Wave" | "Wheel" | "Audio Meter" | "Ambient"
+            )
+        {
+            expandable_subcard(ui, "Additional effect settings", None, |ui| {
+                if has_speed {
                     self.number(
                         ui,
                         speed,
                         0,
                         &[(0, "Default"), (3, "Slow"), (2, "Medium"), (1, "Fast")],
-                    )
-                });
-            }
-        }
-        match name.as_str() {
-            "Reactive" | "Starlight" => {
-                ui.label(tr("Duration"));
-                let mut duration = match self.0.get("Duration") {
-                    Some(Preference::Number(v @ 1..=3)) => *v as u8,
-                    _ => 2,
-                };
-                if labeled_level(
-                    ui,
-                    "effect-duration",
-                    &mut duration,
-                    3,
-                    [tr("Short"), tr("Medium"), tr("Long")],
-                ) {
-                    self.0
-                        .insert("Duration", Preference::Number(i32::from(duration)));
+                    );
                 }
-            }
-            "Wave" => {
-                let choices = dirs
-                    .iter()
-                    .map(|&code| {
-                        (
-                            i32::from(code),
-                            match code {
-                                1 => "Left",
-                                2 => "Right",
-                                3 => "Up",
-                                4 => "Down",
-                                5 => "Outward",
-                                6 => "Inward",
-                                8 | 11 => "Clockwise",
-                                7 | 12 => "Counterclockwise",
-                                _ => "Device",
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let default = if dirs.contains(&2) { 2 } else { choices[0].0 };
-                // Display two-way firmware values using the equivalent panel
-                // direction. Keep an unedited legacy preference intact.
-                let current = match self.0.get("Wave Direction") {
-                    Some(Preference::Number(code)) => presets::wave_option(*code, dirs),
-                    _ => default,
-                };
-                let current = if picked.is_some() {
-                    let selected = if choices.iter().any(|(code, _)| *code == current) {
-                        current
-                    } else {
-                        default
-                    };
-                    self.0
-                        .insert("Wave Direction", Preference::Number(selected));
-                    selected
-                } else {
-                    current
-                };
-                self.direction(ui, "Wave Direction", current, &choices);
-                if !fast || self.0.get("Wave Rate") != Some(&Preference::Number(16)) {
-                    expandable_subcard(ui, "Additional effect settings", None, |ui| {
-                        self.number(
+                match name.as_str() {
+                    "Reactive" | "Starlight" => {
+                        ui.label(tr("Duration"));
+                        let mut duration = match self.0.get("Duration") {
+                            Some(Preference::Number(v @ 1..=3)) => *v as u8,
+                            _ => 2,
+                        };
+                        if labeled_level(
                             ui,
-                            "Wave Rate",
-                            33,
-                            &[
-                                (33, "Default"),
-                                (75, "1"),
-                                (55, "2"),
-                                (40, "3"),
-                                (25, "4"),
-                                (15, "5"),
-                            ],
-                        )
-                    });
+                            "effect-duration",
+                            &mut duration,
+                            3,
+                            [tr("Short"), tr("Medium"), tr("Long")],
+                        ) {
+                            self.0
+                                .insert("Duration", Preference::Number(i32::from(duration)));
+                        }
+                    }
+                    "Wave" => {
+                        self.direction(ui, "Wave Direction", direction, &choices);
+                        if argb_fps
+                            || !fast
+                            || self.0.get("Wave Rate") != Some(&Preference::Number(16))
+                        {
+                            self.number(
+                                ui,
+                                "Wave Rate",
+                                33,
+                                &[
+                                    (33, "Default"),
+                                    (75, "1"),
+                                    (55, "2"),
+                                    (40, "3"),
+                                    (25, "4"),
+                                    (15, "5"),
+                                ],
+                            );
+                        }
+                    }
+                    "Wheel" => self.direction(
+                        ui,
+                        "Wheel Direction",
+                        match self.0.get("Wheel Direction") {
+                            Some(Preference::Number(v)) => *v,
+                            _ => 1,
+                        },
+                        &[(1, "Clockwise"), (2, "Counterclockwise")],
+                    ),
+                    "Audio Meter" => {
+                        let mut gain = self.number_value("Color boost", 100);
+                        if ui
+                            .add(
+                                Slider::new(&mut gain, 1..=200)
+                                    .text(tr("Color boost"))
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            self.0.insert("Color boost", Preference::Number(gain));
+                        }
+                    }
+                    "Ambient" => {
+                        use crate::studio::{ambient::Rate, quick};
+                        if strips {
+                            let mut mapped =
+                                self.0.get(quick::MAP_KEY) == Some(&Preference::Toggle(true));
+                            if ui.checkbox(&mut mapped, tr("Map colors to LEDs")).changed() {
+                                self.0.insert(quick::MAP_KEY, Preference::Toggle(mapped));
+                            }
+                        }
+                        let current = match self.0.get(quick::FPS_KEY) {
+                            None => Some(Rate::default()),
+                            Some(Preference::Number(n)) => Rate::from_fps(*n).ok(),
+                            _ => None,
+                        };
+                        if let Some(rate) =
+                            crate::ui::studio::ambient_rate(ui, quick::FPS_KEY, current)
+                        {
+                            self.0
+                                .insert(quick::FPS_KEY, Preference::Number(rate.fps() as i32));
+                        }
+                        let mut rect = std::array::from_fn::<_, 4, _>(|i| {
+                            self.number_value(quick::SIZE_KEYS[i], if i < 2 { 0 } else { 100 })
+                                .clamp(0, 100)
+                        });
+                        let before = rect;
+                        crate::ui::studio::screen_region(ui, &mut rect, monitor);
+                        if rect != before {
+                            for (k, v) in quick::SIZE_KEYS.into_iter().zip(rect) {
+                                self.0.insert(k, Preference::Number(v));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-            }
-            "Wheel" => self.direction(
-                ui,
-                "Wheel Direction",
-                match self.0.get("Wheel Direction") {
-                    Some(Preference::Number(v)) => *v,
-                    _ => 1,
-                },
-                &[(1, "Clockwise"), (2, "Counterclockwise")],
-            ),
-            _ => {}
+                if argb_fps {
+                    self.frame_fps(ui, &[0, 30, 45, 60]);
+                }
+                if frame_fps {
+                    self.frame_fps(ui, &[0, 10, 15, 20, 30]);
+                }
+            });
         }
         if *self != prior {
             // Write explicit palette mode and rate alongside the selection.
@@ -426,8 +618,19 @@ pub(super) fn effect_editor(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value,
     presets::show_effect(*value, &[], |k, v| {
         edit.0.insert(k, v);
     });
-    if edit.edit(ui, field, Some(mask), true, fast, false)
-        && let Ok(Some(new)) = presets::from_preferences(|key| edit.0.get(key))
+    if edit.edit(
+        ui,
+        field,
+        Some(mask),
+        true,
+        fast,
+        false,
+        false,
+        &[],
+        None,
+        None,
+        false,
+    ) && let Ok(Some(new)) = presets::from_preferences(|key| edit.0.get(key))
         && presets::supported_on(pid, mask, new, Some(*value))
     {
         *value = new;
@@ -460,7 +663,9 @@ pub(super) fn headset(ui: &mut Ui, v: &mut crate::catalog::nxp::Effect) {
         }
     });
     ui.add_space(6.);
-    if let Some(rgb) = static_color(ui, if let Static(c) = *v { Some(c) } else { None }) {
+    if let Static(c) = *v
+        && let Some(rgb) = static_color(ui, Some(c))
+    {
         *v = Static(rgb);
     }
     if let Breathing(p) = v {

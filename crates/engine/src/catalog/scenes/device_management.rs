@@ -103,6 +103,16 @@ pub fn device_lighting_routes(routes: BTreeMap<u16, Unit>) {
     });
 }
 
+// Capture only the verified physical arrival, not a PID-only permission.
+#[cfg(windows)]
+pub(super) fn frame_context(pid: u16) -> Option<(DeviceLighting, Unit)> {
+    CONTEXT.with_borrow(|context| {
+        let c = context.as_ref()?;
+        let unit = *c.routes.get(&pid)?;
+        c.policy.allowed(unit).then(|| (c.policy.clone(), unit))
+    })
+}
+
 pub fn device_lighting_pending() -> Option<u64> {
     CONTEXT.with_borrow(|c| c.as_ref().and_then(|c| c.policy.pending()))
 }
