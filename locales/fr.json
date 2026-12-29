@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Plaque latérale non prise en charge",
   "Unsupported sidetone level": "Niveau de retour micro non pris en charge",
   "Unsupported sleep timer": "Minuteur de mise en veille non pris en charge",
+  "Unsupported sleep timer (07/83 · {0} B)": "Minuteur de mise en veille non pris en charge (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Minuteur de mise en veille non pris en charge (07/83 · {0} s)",
   "Unsupported speaker preset": "Préréglage des haut-parleurs non pris en charge",
   "Unsupported stored effect": "Effet enregistré non pris en charge",
   "Unsupported structured value 0x{0}": "Valeur structurée 0x{0} non prise en charge",

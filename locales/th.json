@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "ไม่รองรับแผงด้านข้าง",
   "Unsupported sidetone level": "ไม่รองรับระดับเสียงตัวเอง",
   "Unsupported sleep timer": "ไม่รองรับตัวจับเวลาเข้าสู่โหมดสลีป",
+  "Unsupported sleep timer (07/83 · {0} B)": "ไม่รองรับตัวจับเวลาเข้าสู่โหมดสลีป (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "ไม่รองรับตัวจับเวลาเข้าสู่โหมดสลีป (07/83 · {0} s)",
   "Unsupported speaker preset": "ไม่รองรับค่าที่ตั้งไว้ของลำโพง",
   "Unsupported stored effect": "ไม่รองรับเอฟเฟกต์ที่บันทึกไว้",
   "Unsupported structured value 0x{0}": "ไม่รองรับค่าที่มีโครงสร้าง 0x{0}",

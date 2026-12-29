@@ -1965,15 +1965,7 @@ impl Control {
                 Value::Sleep(seconds)
             }
             Self::Timer(which, tx) => which.read(l, tx)?,
-            Self::Sleep(tx) => {
-                let seconds =
-                    u16::from_be_bytes(l.request(tx, 7, 0x83, 2, &[])?.as_slice().try_into()?);
-                ensure!(
-                    power::valid_timeout(l.pid, seconds),
-                    "Unsupported sleep timer"
-                );
-                Value::Sleep(seconds)
-            }
+            Self::Sleep(tx) => power::read_timeout(l, tx)?,
             Self::Threshold(tx) => {
                 let (get, _) = power::threshold_transactions(l, tx)?;
                 match l.request(get, 7, 0x81, 1, &[])?.as_slice() {

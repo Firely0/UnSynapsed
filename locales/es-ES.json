@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Placa lateral no compatible",
   "Unsupported sidetone level": "Nivel de retorno del micrófono no compatible",
   "Unsupported sleep timer": "Temporizador de suspensión no compatible",
+  "Unsupported sleep timer (07/83 · {0} B)": "Temporizador de suspensión no compatible (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Temporizador de suspensión no compatible (07/83 · {0} s)",
   "Unsupported speaker preset": "Preajuste de los altavoces no compatible",
   "Unsupported stored effect": "Efecto guardado no compatible",
   "Unsupported structured value 0x{0}": "Valor estructurado 0x{0} no compatible",

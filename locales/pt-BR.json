@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Placa lateral sem suporte",
   "Unsupported sidetone level": "Nível de retorno do microfone sem suporte",
   "Unsupported sleep timer": "Temporizador de suspensão sem suporte",
+  "Unsupported sleep timer (07/83 · {0} B)": "Temporizador de suspensão sem suporte (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Temporizador de suspensão sem suporte (07/83 · {0} s)",
   "Unsupported speaker preset": "Predefinição dos alto-falantes sem suporte",
   "Unsupported stored effect": "Efeito salvo sem suporte",
   "Unsupported structured value 0x{0}": "Valor estruturado 0x{0} sem suporte",

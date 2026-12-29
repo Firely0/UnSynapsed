@@ -202,7 +202,7 @@ Quick Effects uses the device’s built-in effects when available. If a device a
 
 Under **Lighting → Quick Effects**, supported **Breathing** and **Starlight** effects can use two colors. Clear **Random color** and select **Color 2**. Choose the colored square to open the picker, or use **Tab** to focus the hex value and **Enter** to open the swatches. Type a six-digit hex color and choose **Set** to apply it.
 
-When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
+When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. On older mice, an existing sleep timer can include seconds. The editor displays the exact time until you choose a new whole-minute setting. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
 
 On supported high-speed connections, open **Performance**, read the current desktop rate, choose a different full-screen rate and confirm **Start switching**. This rule covers all full-screen apps. A confirmed rule can resume for the same device and profile when the app restarts or the device reconnects. **Stop switching** clears the rule. On normal exit UnSynapsed tries to restore the desktop rate only if the current rate still matches its temporary override. Check the live rate after an interrupted connection.
 

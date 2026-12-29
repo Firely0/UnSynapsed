@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Nieobsługiwany panel boczny",
   "Unsupported sidetone level": "Nieobsługiwany poziom odsłuchu własnego głosu",
   "Unsupported sleep timer": "Nieobsługiwany czasomierz uśpienia",
+  "Unsupported sleep timer (07/83 · {0} B)": "Nieobsługiwany czasomierz uśpienia (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Nieobsługiwany czasomierz uśpienia (07/83 · {0} s)",
   "Unsupported speaker preset": "Nieobsługiwane ustawienie wstępne głośników",
   "Unsupported stored effect": "Nieobsługiwany zapisany efekt",
   "Unsupported structured value 0x{0}": "Nieobsługiwana wartość strukturalna 0x{0}",

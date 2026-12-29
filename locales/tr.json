@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Yan panel desteklenmiyor",
   "Unsupported sidetone level": "Kendi sesini duyma düzeyi desteklenmiyor",
   "Unsupported sleep timer": "Uyku zamanlayıcısı desteklenmiyor",
+  "Unsupported sleep timer (07/83 · {0} B)": "Uyku zamanlayıcısı desteklenmiyor (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Uyku zamanlayıcısı desteklenmiyor (07/83 · {0} s)",
   "Unsupported speaker preset": "Hoparlör ön ayarı desteklenmiyor",
   "Unsupported stored effect": "Kayıtlı efekt desteklenmiyor",
   "Unsupported structured value 0x{0}": "Yapılandırılmış değer 0x{0} desteklenmiyor",

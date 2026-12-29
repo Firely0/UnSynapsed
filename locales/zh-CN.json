@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "不支持侧板",
   "Unsupported sidetone level": "不支持侧音级别",
   "Unsupported sleep timer": "不支持睡眠定时器",
+  "Unsupported sleep timer (07/83 · {0} B)": "不支持睡眠定时器 (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "不支持睡眠定时器 (07/83 · {0} s)",
   "Unsupported speaker preset": "不支持扬声器预设",
   "Unsupported stored effect": "不支持已保存的效果",
   "Unsupported structured value 0x{0}": "不支持结构化值 0x{0}",

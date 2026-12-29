@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "측면 패널 미지원",
   "Unsupported sidetone level": "사이드톤 수준 미지원",
   "Unsupported sleep timer": "절전 타이머 미지원",
+  "Unsupported sleep timer (07/83 · {0} B)": "절전 타이머 미지원 (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "절전 타이머 미지원 (07/83 · {0} s)",
   "Unsupported speaker preset": "스피커 프리셋 미지원",
   "Unsupported stored effect": "저장된 효과 미지원",
   "Unsupported structured value 0x{0}": "구조화된 값 0x{0} 미지원",

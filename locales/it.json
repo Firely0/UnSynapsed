@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Pannello laterale non supportato",
   "Unsupported sidetone level": "Livello del ritorno in cuffia non supportato",
   "Unsupported sleep timer": "Timer di sospensione non supportato",
+  "Unsupported sleep timer (07/83 · {0} B)": "Timer di sospensione non supportato (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Timer di sospensione non supportato (07/83 · {0} s)",
   "Unsupported speaker preset": "Preset degli altoparlanti non supportato",
   "Unsupported stored effect": "Effetto salvato non supportato",
   "Unsupported structured value 0x{0}": "Valore strutturato 0x{0} non supportato",

@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "サイドプレートはサポートされていません",
   "Unsupported sidetone level": "サイドトーンレベルはサポートされていません",
   "Unsupported sleep timer": "スリープタイマーはサポートされていません",
+  "Unsupported sleep timer (07/83 · {0} B)": "スリープタイマーはサポートされていません (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "スリープタイマーはサポートされていません (07/83 · {0} s)",
   "Unsupported speaker preset": "スピーカーのプリセットはサポートされていません",
   "Unsupported stored effect": "保存済みエフェクトはサポートされていません",
   "Unsupported structured value 0x{0}": "構造化された値 0x{0} はサポートされていません",

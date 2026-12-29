@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Боковая панель не поддерживается",
   "Unsupported sidetone level": "Уровень самопрослушивания не поддерживается",
   "Unsupported sleep timer": "Таймер сна не поддерживается",
+  "Unsupported sleep timer (07/83 · {0} B)": "Таймер сна не поддерживается (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Таймер сна не поддерживается (07/83 · {0} s)",
   "Unsupported speaker preset": "Пресет динамиков не поддерживается",
   "Unsupported stored effect": "Сохранённый эффект не поддерживается",
   "Unsupported structured value 0x{0}": "Структурированное значение 0x{0} не поддерживается",

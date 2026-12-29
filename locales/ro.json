@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Placă laterală nesuportată",
   "Unsupported sidetone level": "Nivel de ton secundar neacceptat",
   "Unsupported sleep timer": "Temporizator de oprire neacceptat",
+  "Unsupported sleep timer (07/83 · {0} B)": "Temporizator de oprire neacceptat (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Temporizator de oprire neacceptat (07/83 · {0} s)",
   "Unsupported speaker preset": "Presetare difuzor neacceptat",
   "Unsupported stored effect": "Efect stocat neacceptat",
   "Unsupported structured value 0x{0}": "Valoare structurată neacceptată 0x{0}",

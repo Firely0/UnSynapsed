@@ -10251,6 +10251,8 @@
   "Unsupported side plate": "Seitenplatte wird nicht unterstützt",
   "Unsupported sidetone level": "Mithörpegel wird nicht unterstützt",
   "Unsupported sleep timer": "Ruhemodus-Timer wird nicht unterstützt",
+  "Unsupported sleep timer (07/83 · {0} B)": "Ruhemodus-Timer wird nicht unterstützt (07/83 · {0} B)",
+  "Unsupported sleep timer (07/83 · {0} s)": "Ruhemodus-Timer wird nicht unterstützt (07/83 · {0} s)",
   "Unsupported speaker preset": "Lautsprechervoreinstellung wird nicht unterstützt",
   "Unsupported stored effect": "Gespeicherter Effekt wird nicht unterstützt",
   "Unsupported structured value 0x{0}": "Strukturierter Wert 0x{0} wird nicht unterstützt",

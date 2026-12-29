@@ -169,6 +169,35 @@ pub fn valid_timeout(pid: u16, seconds: u16) -> bool {
     }
 }
 
+// Legacy FF devices (including both Naga Epic Chroma connections) expose
+// a seconds counter. razer_chroma_misc_{get,set}_idle_time in OpenRazer's
+// driver/razerchromacommon.c allows the entire 60..=900 range. The
+// Synapse editor offers whole minutes. Keep that narrower SET grid.
+pub(super) fn read_timeout(l: &mut Link, tx: u8) -> Result<Value> {
+    let data = l.request(tx, 7, 0x83, 2, &[])?;
+    let [hi, lo, padding @ ..] = data.as_slice() else {
+        anyhow::bail!("Unsupported sleep timer (07/83 · {} B)", data.len())
+    };
+    let seconds = u16::from_be_bytes([*hi, *lo]);
+    let legacy = tx == BASE
+        && l.io.paired_receiver().is_none()
+        && PRODUCTS
+            .get(&l.pid)
+            .is_some_and(|p| p.controls.contains(&Control::Sleep(BASE)));
+    ensure!(
+        valid_timeout(l.pid, seconds) || (legacy && (60..=900).contains(&seconds)),
+        "Unsupported sleep timer (07/83 · {seconds} s)"
+    );
+    if !padding.is_empty() || !valid_timeout(l.pid, seconds) {
+        ensure!(
+            legacy && padding.iter().all(|&b| b == 0) && l.request(tx, 7, 0x83, 2, &[])? == data,
+            "Unsupported sleep timer (07/83 · {} B)",
+            data.len()
+        );
+    }
+    Ok(Value::Sleep(seconds))
+}
+
 pub fn sleep_seconds(pid: u16, n: u16) -> Option<u16> {
     let seconds = if short_timeouts(pid) {
         n
@@ -358,6 +387,7 @@ mod tests {
         lose_ack: bool,
         delayed: bool,
         pending: Option<u8>,
+        timers: std::collections::VecDeque<Vec<u8>>,
         last: Vec<u8>,
         packets: Rc<RefCell<Vec<[u8; 3]>>>,
     }
@@ -382,6 +412,13 @@ mod tests {
                     self.last[5] = 2;
                     self.last[9] = self.polling;
                 }
+                (BASE, 2, 7, 0x83) => {
+                    assert_eq!(&b[8..10], &[0, 0]);
+                    let bytes = self.timers.pop_front().expect("extra timer read");
+                    self.last[5] = bytes.len() as u8;
+                    self.last[8..8 + bytes.len()].copy_from_slice(&bytes);
+                }
+                (BASE, 2, 7, 3) => self.packets.borrow_mut().push([3, b[8], b[9]]),
                 (tx, 1, 7, op @ (0x81 | 1)) => {
                     self.packets.borrow_mut().push([tx, op, b[8]]);
                     if op == 0x81 {
@@ -685,6 +722,51 @@ mod tests {
         assert_eq!(threshold_raw(0x62, 3), Some(8));
         assert_eq!(threshold_raw(0x62, 11), None);
         assert!(!writable_threshold(0x80, 255));
+    }
+
+    #[test]
+    fn legacy_timer_preserves_confirmed_seconds_but_only_sets_whole_minutes() {
+        let writes = Rc::new(RefCell::new(vec![]));
+        let link = |pid, timers| {
+            Mouse {
+                timers,
+                packets: writes.clone(),
+                ..Default::default()
+            }
+            .link(pid)
+        };
+        let sleep = Control::Sleep(BASE);
+        let exact = Value::Sleep(125);
+        for pid in [0x3e, 0x3f] {
+            let mut l = link(
+                pid,
+                [
+                    vec![0, 125],
+                    vec![0, 125],
+                    vec![0, 125, 0],
+                    vec![0, 125, 0],
+                    vec![0, 120],
+                ]
+                .into(),
+            );
+            assert_eq!(sleep.read(&mut l).unwrap(), exact);
+            assert!(!valid_timeout(pid, 125));
+            sleep.change(&mut l, exact, Value::Sleep(120)).unwrap();
+            assert_eq!(writes.take(), [[3, 0, 120]]);
+            for replies in [
+                vec![vec![0, 0]],
+                vec![vec![0, 59]],
+                vec![vec![3, 133]],
+                vec![vec![60]],
+                vec![vec![0, 60, 1]],
+                vec![vec![0, 125], vec![0, 126]],
+                vec![vec![0, 120], vec![0, 120]],
+            ] {
+                let mut l = link(pid, replies.into());
+                assert!(sleep.change(&mut l, exact, Value::Sleep(60)).is_err());
+                assert!(writes.borrow().is_empty());
+            }
+        }
     }
 
     #[test]

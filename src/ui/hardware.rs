@@ -4644,6 +4644,16 @@ fn value_editor(
                 }
             });
         }
+        (Control::Sleep(_), Value::Sleep(seconds)) if !seconds.is_multiple_of(60) => {
+            // Show exactly what the timer returned. Do not snap it to the
+            // nearest minute on render or make that minute unselectable.
+            ui.label(trf!("{0} min {1} sec", *seconds / 60, *seconds % 60));
+            ui.horizontal_wrapped(|ui| {
+                for minutes in 1..=15 {
+                    ui.selectable_value(seconds, minutes * 60, trf!("{0} min", minutes));
+                }
+            });
+        }
         (_, Value::Sleep(seconds)) => {
             let minutes = (*seconds as f32 / 60.).round() as u16;
             let mut n = minutes.clamp(1, 15) as u8;
