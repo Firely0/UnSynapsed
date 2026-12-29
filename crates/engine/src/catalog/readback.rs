@@ -126,7 +126,17 @@ impl Change {
             }
             (Value::StoredEq(old), Value::StoreEq(edit), Value::StoredEq(bank)) => match edit {
                 Edit::Activate(id) => bank.active == id,
-                Edit::Curve(gains) => old.active == bank.active && bank.gains == gains,
+                Edit::Play(id) => bank.active == id && bank.processing == Some(true),
+                Edit::Power(on) => {
+                    let mut expected = old;
+                    expected.processing = Some(on);
+                    bank == expected
+                }
+                Edit::Curve(gains) => {
+                    old.active == bank.active
+                        && bank.gains == gains
+                        && (old.processing.is_none() || bank.processing == Some(true))
+                }
                 Edit::Replace { out, with } => {
                     !bank.ids.contains(&out)
                         && old

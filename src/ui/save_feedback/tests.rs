@@ -204,6 +204,35 @@ fn old_panel_cannot_replace_a_new_keyboard_slot_or_profile() {
 }
 
 #[test]
+fn headerless_backlight_needs_an_identified_unit_bank_and_exact_readback() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, c) = editor(&ctx, &dir);
+    app.catalog_slot(c.pid, 1, None);
+    let scope = Scope::catalog(&app, c.pid);
+    assert!(!scope.identified());
+    let level = (c.control, Ok(c.next));
+    let check = |rows| Operation::compare(&[c], &rows);
+    assert!(scope.current_backlight(check(vec![level.clone()])));
+    for rows in [
+        vec![],
+        vec![level.clone(), level.clone()],
+        vec![(c.control, Err("timeout".into()))],
+        vec![(c.control, Ok(c.previous))],
+    ] {
+        assert!(!scope.current_backlight(check(rows)));
+    }
+    assert!(!scope.current_backlight(Outcome::Stored(1)));
+    for slot in [0, 6] {
+        app.catalog_slot(c.pid, slot, None);
+        assert!(!Scope::catalog(&app, c.pid).current_backlight(check(vec![level.clone()])));
+    }
+    app.catalog_slot(c.pid, 1, None);
+    app.hardware.arrivals.remove(&c.pid);
+    assert!(!Scope::catalog(&app, c.pid).current_backlight(check(vec![level])));
+}
+
+#[test]
 fn a_multi_zone_save_needs_each_requested_value_in_the_fresh_panel() {
     let mut checked = 0;
     for p in PRODUCTS.values() {

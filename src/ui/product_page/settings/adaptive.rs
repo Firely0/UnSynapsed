@@ -225,14 +225,20 @@ impl App {
         if crate::catalog::system::dual_power(pid) {
             return None;
         }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if !scenes::adaptive::desktop_power_supported(pid, self.hardware.desktop_power_capabilities)
+        {
+            return None;
+        }
+        self.session_power_label()
+    }
+
+    pub(in crate::ui) fn session_power_label(&self) -> Option<&'static str> {
         #[cfg(target_os = "linux")]
         return Some("Sleep or Shutdown");
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if scenes::adaptive::desktop_power_supported(pid, self.hardware.desktop_power_capabilities)
-        {
-            return power_label(self.hardware.desktop_power_capabilities);
-        }
-        #[cfg(not(target_os = "linux"))]
+        return power_label(self.hardware.desktop_power_capabilities);
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         None
     }
 

@@ -23,6 +23,7 @@ use crate::{
         OnboardReview, Polling, PollingReading, Snapshot, feedback::Applied,
     },
     foreground, input_mode,
+    lighting::PowerEvent,
     link::{DeviceStatus, Link},
     live_effects::{FRAME, next_frame},
     model::*,
@@ -1211,9 +1212,23 @@ impl Worker {
                     state.reconcile_device_lighting();
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(Err(e)) = state
-                    .managed_lighting(|s| s.adaptive.power_event(&mut s.panels, pairing.is_some()))
-                {
+                if let Some(Err(e)) = state.managed_lighting(|s| {
+                    s.adaptive.power_event(
+                        &mut s.panels,
+                        pairing.is_some(),
+                        s.lighting.needs_sleep(),
+                        |event| {
+                            dedicated_lighting(
+                                &mut s.lighting,
+                                s.link.as_mut(),
+                                &mut s.live,
+                                &mut s.games,
+                                Some(event),
+                                &send,
+                            );
+                        },
+                    )
+                }) {
                     send(Reply::Error(format!("{e:#}")));
                 }
                 #[cfg(target_os = "linux")]
@@ -1251,7 +1266,8 @@ impl Worker {
                         send(Reply::DesktopPowerCapabilities(caps));
                     }
                     if pairing.is_none() {
-                        let resumed = !blocked && power != lighting_power;
+                        let transition = power != lighting_power;
+                        let resumed = !blocked && transition;
                         lighting_power = power;
                         #[cfg(windows)]
                         if resumed {
@@ -1265,6 +1281,27 @@ impl Worker {
                             .set_desktop_capabilities(caps, &mut state.panels)
                         {
                             send(Reply::Error(format!("{e:#}")));
+                        }
+                        if state.lighting.needs_sleep()
+                            && (transition || !(caps.sleep || caps.shutdown))
+                        {
+                            let event = if !(caps.sleep || caps.shutdown) {
+                                PowerEvent::Unavailable
+                            } else if blocked {
+                                PowerEvent::Sleep
+                            } else {
+                                PowerEvent::Wake
+                            };
+                            state.managed_lighting(|s| {
+                                dedicated_lighting(
+                                    &mut s.lighting,
+                                    s.link.as_mut(),
+                                    &mut s.live,
+                                    &mut s.games,
+                                    Some(event),
+                                    &send,
+                                );
+                            });
                         }
                         if let Err(e) = state.adaptive.desktop_power_event(
                             &mut state.panels,
@@ -2069,25 +2106,16 @@ impl Worker {
                             }
                             state.extra.sample_dpi(&send);
                         }
-                        if let Some(Err(e)) = state.managed_lighting(|s| {
-                            let Some(l) = &mut s.link else { return Ok(()) };
-                            s.lighting.tick(l, |l, target| {
-                                s.live.interrupt_ambient(None, Some(target));
-                                match s.live.stop_game(l, target) {
-                                    Ok(()) => s.games.pause(target),
-                                    Err(e) => {
-                                        s.games.stop_target(target);
-                                        return Err(e);
-                                    }
-                                }
-                                Ok(())
-                            })
-                        }) {
-                            send(Reply::LightingStopped(
-                                state.lighting.options(),
-                                format!("{e:#}"),
-                            ));
-                        }
+                        state.managed_lighting(|s| {
+                            dedicated_lighting(
+                                &mut s.lighting,
+                                s.link.as_mut(),
+                                &mut s.live,
+                                &mut s.games,
+                                None,
+                                &send,
+                            );
+                        });
                         #[cfg(target_os = "linux")]
                         crate::activity::release_unused();
                     }
@@ -2179,6 +2207,37 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::ReviewStaticColor(r) => Reply::StaticColorReview(r.pid, Err(reason)),
         Job::QuickLighting(plan) => Reply::QuickLighting(plan.pid, None, Err(reason)),
         _ => Reply::Error(reason),
+    }
+}
+
+// A logind delay covers this call and the catalog rules. Report errors
+// independently so one dimming failure cannot skip the other editor.
+fn dedicated_lighting(
+    lighting: &mut crate::lighting::Lighting,
+    link: Option<&mut Link>,
+    live: &mut crate::live_effects::LiveEffects,
+    games: &mut game_lights::Games,
+    event: Option<PowerEvent>,
+    send: &impl Fn(Reply),
+) {
+    let Some(link) = link else { return };
+    let before_dim = |l: &mut Link, target| {
+        live.interrupt_ambient(None, Some(target));
+        match live.stop_game(l, target) {
+            Ok(()) => games.pause(target),
+            Err(e) => {
+                games.stop_target(target);
+                return Err(e);
+            }
+        }
+        Ok(())
+    };
+    let result = match event {
+        Some(event) => lighting.power_event(link, event, before_dim),
+        None => lighting.tick(link, before_dim),
+    };
+    if let Err(e) = result {
+        send(Reply::LightingStopped(lighting.options(), format!("{e:#}")));
     }
 }
 
@@ -2765,8 +2824,13 @@ impl Session {
         self.managed_lighting(|s| {
             s.live.interrupt_ambient(None, None);
             if let Some(l) = &mut s.link {
-                s.lighting.stop_all(l);
                 for target in [Target::Mouse, Target::Dock] {
+                    // Exit can arrive after a shutdown signal. Returning a
+                    // player or a raw baseline would turn this zone back on.
+                    if s.lighting.sleeping(target) {
+                        continue;
+                    }
+                    let _ = s.lighting.stop(l, target);
                     if s.live.stop(l, target).is_err() {
                         s.games.stop_target(target);
                     }
@@ -3858,6 +3922,9 @@ impl Session {
                     None
                 };
                 if matches!(area, Area::Lights | Area::All) {
+                    if p.options.sleep_off {
+                        self.adaptive.prepare_sleep()?;
+                    }
                     self.lighting.preflight(l, &p)?;
                     if p.lights.values().any(|light| light.effect == 7) {
                         self.power

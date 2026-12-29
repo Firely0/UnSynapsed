@@ -12,6 +12,7 @@ pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) 
     let mut layers = Layers::default();
     let mut seen = BTreeSet::new();
     let mut bank = selectors::BankCheck::default();
+    let mut skipped = Vec::new();
     if route.op == ANALOG {
         warnings.push("Analog actuation thresholds are excluded.".into());
     }
@@ -25,10 +26,21 @@ pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) 
         if !seen.insert(id) {
             continue;
         }
-        let pair = (p.pid == TRINITY || paired_selectors(l, slot))
-            .then(|| bank.read(route, l, slot, id))
-            .transpose()
-            .with_context(|| format!("Cannot verify {} in slot {slot}", b.label))?;
+        let pair = if p.pid == TRINITY || paired_selectors(l, slot) {
+            let Some(pair) = bank
+                .verified(route, l, slot, id)
+                .with_context(|| format!("Cannot verify {} in slot {slot}", b.label))?
+            else {
+                // A Naga X can return a fixed 1 for scroll click and a
+                // fixed 0 for the verified thumb grid in the same slot.
+                // Never borrow evidence across modes or invent either layer.
+                skipped.push((id, &b.label));
+                continue;
+            };
+            Some(pair)
+        } else {
+            None
+        };
         for (layer, entries) in layers.iter_mut().enumerate() {
             let shift = layer == 1;
             if shift
@@ -79,6 +91,17 @@ pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) 
             ids == route.inventory(l)?,
             "The button inventory changed during export"
         );
+    }
+    if let Some(&(id, label)) = skipped.first()
+        && layers.iter().all(BTreeMap::is_empty)
+    {
+        return Err(anyhow::anyhow!(selectors::indistinguishable(id)))
+            .with_context(|| format!("Cannot verify {label} in slot {slot}"));
+    }
+    for (_, label) in skipped {
+        warnings.push(format!(
+            "Skipped {label}. The mouse did not distinguish Standard from HyperShift."
+        ));
     }
     Ok(layers)
 }

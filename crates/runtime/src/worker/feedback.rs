@@ -207,13 +207,18 @@ fn lights(
     let host_dim = f.dim && !native && p.target == Target::Mouse;
     let rule = s.rules.get(&p.target);
     if f.display && rule.is_some_and(|r| r.display) != options.display
+        || f.sleep_off && rule.is_some_and(|r| r.sleep_off) != options.sleep_off
         || f.idle
             && rule.filter(|r| r.idle).map(|r| r.minutes) != options.idle.then_some(options.minutes)
         || host_dim
             && rule.filter(|r| r.dim).map(|r| r.percent) != options.dim.then_some(options.percent)
     {
         result = combine(result, Unconfirmed);
-    } else if f.display && options.display || f.idle && options.idle || host_dim && options.dim {
+    } else if f.display && options.display
+        || f.sleep_off && options.sleep_off
+        || f.idle && options.idle
+        || host_dim && options.dim
+    {
         result = combine(result, AppRule);
     }
     for (&id, &want) in &p.lights {
@@ -367,6 +372,7 @@ mod tests {
         let p = Profile {
             options: LightOptions {
                 display: true,
+                sleep_off: true,
                 idle: true,
                 minutes: 5,
                 ..Default::default()
@@ -391,6 +397,17 @@ mod tests {
             (EditTarget::Overlay(slot), Live),
         ] {
             assert_eq!(lights(&s, fields, &p, Some(&target), true, false), expected);
+            let sleep = Fields {
+                sleep_off: true,
+                ..Default::default()
+            };
+            assert_eq!(lights(&s, sleep, &p, Some(&target), true, false), AppRule);
+            let mut stopped = s.clone();
+            stopped.rules.get_mut(&Target::Mouse).unwrap().sleep_off = false;
+            assert_eq!(
+                lights(&stopped, sleep, &p, Some(&target), true, false),
+                Unconfirmed
+            );
             // A gesture can touch a timer and the zone together.
             let timer = Fields {
                 idle: true,

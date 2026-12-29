@@ -94,6 +94,24 @@ impl Scope {
         }
     }
 
+    // A keyboard can answer the active bank and its level but decline
+    // the optional profile header. Both backlight paths guard the bank
+    // around the GET and compare the exact raw level. That confirms this
+    // edit only. Reconnect still needs the full key in restore::Edit::pin.
+    fn current_backlight(&self, outcome: Outcome) -> bool {
+        let (Editor::Catalog(t), Outcome::Confirmed(Some((control, Value::Brightness(_))))) =
+            (&self.editor, outcome)
+        else {
+            return false;
+        };
+        t.verified_unit()
+            && t.identity.is_none()
+            && control.keyboard_backlight(t.pid)
+            && crate::catalog::onboard::spec(t.pid).is_some_and(|spec| {
+                spec.slots > 1 && t.slot.is_some_and(|id| (1..=spec.slots).contains(&id))
+            })
+    }
+
     fn identified(&self) -> bool {
         match &self.editor {
             Editor::Catalog(t) => {
@@ -655,6 +673,7 @@ impl App {
         // Identity-poor transports can still report results in the legacy
         // editor. Do not add a scoped confirmation to those results.
         if !scope.identified()
+            && !scope.current_backlight(outcome)
             && matches!(
                 outcome,
                 Outcome::Confirmed(_) | Outcome::Live | Outcome::Stored(_)

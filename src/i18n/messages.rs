@@ -364,6 +364,7 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         | "{0} has no editable onboard HyperShift layer"
         | "{0} has no stored mapping address"
         | "Cannot safely restore {0}"
+        | "Skipped {0}. The mouse did not distinguish Standard from HyperShift."
         | "Choose a named local macro for {0}"
         | "Unexpected macro on {0}"
         | "{0} exceeds the analog assignment payload"
@@ -988,6 +989,26 @@ mod tests {
                     "{language:?} · {pattern}"
                 );
             }
+        }
+        original.activate();
+    }
+
+    #[test]
+    fn skipped_unverified_button_uses_the_localized_control_name() {
+        let original = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let message = notice(
+                "Skipped Scroll click. The mouse did not distinguish Standard from HyperShift.",
+            );
+            assert_eq!(
+                message,
+                trf!(
+                    "Skipped {0}. The mouse did not distinguish Standard from HyperShift.",
+                    tr("Scroll click")
+                ),
+                "{language:?}"
+            );
         }
         original.activate();
     }

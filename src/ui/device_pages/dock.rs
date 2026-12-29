@@ -39,6 +39,7 @@ impl App {
         }
         let mut light = read.unwrap_or_else(|| Light::for_zone(zone));
         let before = light;
+        let sleep_label = self.session_power_label();
         let mut add = false;
         let mut studio = false;
         let entry = self.ambient_entry(crate::studio::Output::Dock, route(self.pid).pid);
@@ -76,6 +77,11 @@ impl App {
                             || (p.idle && p.minutes == 0)
                         {
                             p.minutes = minutes;
+                        }
+                        if let Some(label) = sleep_label {
+                            check_option(ui, &mut p.sleep_off, tr(label)).on_hover_text(tr(
+                                product_page::settings::power_description(label),
+                            ));
                         }
                         caption(ui, tr("Lighting rules run while UnSynapsed is open."));
                     });

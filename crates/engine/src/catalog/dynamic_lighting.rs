@@ -290,7 +290,7 @@ enum Lamps {
     Absent,
     Single,
     ReceiverPair,
-    Ambiguous,
+    Ambiguous(&'static str),
 }
 
 fn identify(pid: u16, arrival: Option<Unit>, lamps: &[Lamp]) -> Lamps {
@@ -300,21 +300,23 @@ fn identify(pid: u16, arrival: Option<Unit>, lamps: &[Lamp]) -> Lamps {
     };
     let Some(unit) = arrival.filter(|u| u.pid == pid && !u.bluetooth && Some(*u) == first.unit)
     else {
-        return Lamps::Ambiguous;
+        return Lamps::Ambiguous("USB LampArray attachment could not be verified");
     };
     let Some(second) = paths.next() else {
         return Lamps::Single;
     };
-    if paths.next().is_none()
-        && first.interface >= 0
-        && second.interface >= 0
-        && first.interface != second.interface
-        && second.unit == Some(unit)
-        && mouse_receiver(pid)
-    {
-        Lamps::ReceiverPair
+    if paths.next().is_some() {
+        Lamps::Ambiguous("More than two USB LampArray paths")
+    } else if second.unit != Some(unit) {
+        Lamps::Ambiguous("USB LampArrays could not be matched to one attachment")
+    } else if !mouse_receiver(pid) {
+        Lamps::Ambiguous("Unexpected second USB LampArray on this connection")
+    } else if first.interface < 0 || second.interface < 0 {
+        Lamps::Ambiguous("Missing USB LampArray interface number")
+    } else if first.interface == second.interface {
+        Lamps::Ambiguous("Two LampArray paths share one USB interface")
     } else {
-        Lamps::Ambiguous
+        Lamps::ReceiverPair
     }
 }
 
@@ -372,7 +374,7 @@ pub fn diagnostic(pid: u16) -> Option<&'static str> {
         };
         let confirm = match identify(pid, Some(unit), &lamps) {
             Lamps::Absent => return Some("No USB LampArray"),
-            Lamps::Ambiguous => return Some("Ambiguous USB LampArray attachment"),
+            Lamps::Ambiguous(reason) => return Some(reason),
             Lamps::Single => false,
             Lamps::ReceiverPair => true,
         };
@@ -412,7 +414,7 @@ fn observe(
     let tx = address(pid)?;
     let confirm = match identify(pid, arrival, lamps) {
         Lamps::Absent => return None,
-        Lamps::Ambiguous => return Some(Owner::Unverified),
+        Lamps::Ambiguous(_) => return Some(Owner::Unverified),
         Lamps::Single => false,
         Lamps::ReceiverPair => true,
     };
@@ -521,6 +523,24 @@ mod tests {
                 ..first
             };
             let pair = [first, second];
+            assert_eq!(
+                identify(pid, Some(unit), &[first, first]),
+                Lamps::Ambiguous("Two LampArray paths share one USB interface")
+            );
+            assert_eq!(
+                identify(
+                    pid,
+                    Some(unit),
+                    &[
+                        first,
+                        Lamp {
+                            interface: -1,
+                            ..second
+                        }
+                    ]
+                ),
+                Lamps::Ambiguous("Missing USB LampArray interface number")
+            );
             assert!(first.relevant(None));
             assert!(first.relevant(Some(unit)));
             assert!(first.relevant(Some(Unit::new(pid, b"receiver", 2))));
@@ -583,7 +603,7 @@ mod tests {
                         }
                     ]
                 ),
-                Lamps::Ambiguous
+                Lamps::Ambiguous("More than two USB LampArray paths")
             );
         }
     }

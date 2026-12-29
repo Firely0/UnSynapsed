@@ -28,6 +28,7 @@ pub struct Fields {
     pub dim: bool,
     /// Host timers are independent of any zone or native dimming change.
     pub display: bool,
+    pub sleep_off: bool,
     pub idle: bool,
     pub baseline: Option<[(u8, Light); 4]>,
     pub native_dim: Option<(bool, usize)>,
@@ -53,6 +54,7 @@ impl Fields {
             speed: wheel,
             dim: matches!(area, Area::Lights | Area::All),
             display: matches!(area, Area::Lights | Area::All),
+            sleep_off: matches!(area, Area::Lights | Area::All),
             idle: matches!(area, Area::Lights | Area::All),
             ..Self::default()
         }
@@ -62,7 +64,9 @@ impl Fields {
         if self.reselect && (!self.rate || area != Area::Sensor) {
             return false;
         }
-        if area != Area::Lights && (self.zones != 0 || self.dim || self.display || self.idle) {
+        if area != Area::Lights
+            && (self.zones != 0 || self.dim || self.display || self.sleep_off || self.idle)
+        {
             return false;
         }
         let sensor = self.dpi || self.rate || self.policy;

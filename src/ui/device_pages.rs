@@ -378,7 +378,7 @@ impl App {
             ui,
             rect(a, 0., 0., 600., 224.),
             tr("SWITCH OFF LIGHTING"),
-            tr("Display and idle detection run while UnSynapsed is open."),
+            tr("Lighting rules run while UnSynapsed is open."),
         );
         let at = pos2(title.right() + 8., title.center().y);
         crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show_compact(
@@ -387,6 +387,7 @@ impl App {
             a.x + 560. - at.x,
             "lighting-rule-backend",
         );
+        let sleep_label = self.session_power_label();
         let p = &mut self.p.options;
         check(
             ui,
@@ -412,6 +413,9 @@ impl App {
         );
         if minutes != p.minutes.max(1) || (p.idle && p.minutes == 0) {
             p.minutes = minutes;
+        }
+        if let Some(label) = sleep_label {
+            check(ui, a + vec2(40., 174.), tr(label), &mut p.sleep_off);
         }
         let a = o + vec2(620., 0.);
         panel_at(
@@ -1021,6 +1025,13 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
     let mut app = App::workspace(&ctx);
     app.pid = DOCK;
     app.page = Screen::Lighting;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        app.hardware.desktop_power_capabilities = unsynapsed_base::power_events::Capabilities {
+            sleep: true,
+            shutdown: cfg!(windows),
+        };
+    }
     app.zone = route(DOCK).model.zones[0].0;
     app.library.profiles.push(Profile {
         target: Target::Dock,
@@ -1070,6 +1081,11 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
                         labels.push(label);
                     }
                 }
+            }
+            if !app.online
+                && let Some(label) = app.session_power_label()
+            {
+                assert!(labels.contains(&tr(label)), "{} {label}", language.code());
             }
             if app.online || app.desk.advanced {
                 for &(_, name) in route(DOCK).model.zones {

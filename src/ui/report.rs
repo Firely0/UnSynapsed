@@ -2,6 +2,7 @@
 //! in this editor. Keep the clipboard format independent of UI language.
 //! In particular, never render error strings or debug-print a worker result.
 use super::*;
+use crate::build_label;
 use crate::catalog::{PRODUCTS, units::Unit};
 use navigation::Workspace;
 mod operation;
@@ -300,18 +301,6 @@ impl App {
         if command(ui, tr("Copy device report")).clicked() {
             self.preview_device_report(self.report_device(pid));
         }
-    }
-}
-
-// Official push builds get a public source revision from CI. Keep ordinary
-// local builds reproducible and never read a checkout or a remote at runtime.
-fn build_label(revision: Option<&str>) -> String {
-    let version = crate::update::CURRENT;
-    match revision {
-        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            format!("UnSynapsed {version} ({})", &sha[..12])
-        }
-        _ => format!("UnSynapsed {version}"),
     }
 }
 

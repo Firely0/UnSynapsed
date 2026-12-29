@@ -81,6 +81,19 @@ impl BankCheck {
         slot: u8,
         id: u8,
     ) -> Result<Vec<Record>> {
+        self.verified(route, link, slot, id)?
+            .with_context(|| indistinguishable(id))
+    }
+
+    // Only an export may omit a stable but unproven pair. All other
+    // failures, including a changing inventory, must abort the entire read.
+    pub(super) fn verified(
+        &mut self,
+        route: Route,
+        link: &mut Link,
+        slot: u8,
+        id: u8,
+    ) -> Result<Option<Vec<Record>>> {
         let pair = route.observe_layers(link, slot, id, |_, _, _| Ok(()))?;
         if let [a, b] = pair.as_slice()
             && bank_proof(link, slot)
@@ -88,16 +101,23 @@ impl BankCheck {
         {
             let key = (link.pid, slot, a.reported);
             if self.0 != Some(key) && !different(a.action, b.action) {
-                witness(route, link, slot, id, a.reported, &[])?;
+                let proven = witness(route, link, slot, id, a.reported, &[])?;
                 ensure!(
                     route.observe_layers(link, slot, id, |_, _, _| Ok(()))? == pair,
                     "The mouse button changed"
                 );
+                if !proven {
+                    return Ok(None);
+                }
             }
             self.0 = Some(key);
         }
-        Ok(pair)
+        Ok(Some(pair))
     }
+}
+
+pub(super) fn indistinguishable(id: u8) -> String {
+    format!("Cannot distinguish Standard and HyperShift on input {id} with a fixed layer echo")
 }
 
 // In two wired V2 captures, all 180 GETs returned mode zero even for
@@ -111,7 +131,7 @@ fn witness(
     id: u8,
     mode: u8,
     exclude: &[u8],
-) -> Result<()> {
+) -> Result<bool> {
     let ids = route.inventory(link)?;
     ensure!(ids.contains(&id), "Input {id} disappeared");
     let p = &PRODUCTS[&link.pid];
@@ -143,9 +163,9 @@ fn witness(
             route.inventory(link)? == ids,
             "Device changed. Review the profile again"
         );
-        return Ok(());
+        return Ok(true);
     }
-    bail!("Cannot distinguish Standard and HyperShift on input {id} with a fixed layer echo")
+    Ok(false)
 }
 
 pub(super) fn projected(
@@ -171,7 +191,10 @@ pub(super) fn projected(
     let active = (slot == 0)
         .then(|| crate::catalog::onboard::active(link))
         .transpose()?;
-    witness(route, link, slot, id, a.reported, exclude)?;
+    ensure!(
+        witness(route, link, slot, id, a.reported, exclude)?,
+        indistinguishable(id)
+    );
     ensure!(
         route.observe_layers(link, slot, id, |_, _, _| Ok(()))? == old,
         "The mouse button changed"

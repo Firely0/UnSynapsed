@@ -363,6 +363,10 @@ fn panel(
     if master_switch(ui, header, &mut on, tr("Spatial Audio")).changed() {
         form.set(key, Preference::Toggle(on));
     }
+    caption(
+        ui,
+        tr("Spatial Audio only affects the demo and audio routed through UnSynapsed."),
+    );
     if height {
         if let Some(i) = option_strip(
             ui,

@@ -804,6 +804,8 @@ fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result
     let dim = &data["smartDimming"];
     p.options = LightOptions {
         display: idle["isDisplayOn"] == true,
+        // Requesting a delay from the host power manager is a local opt-in.
+        sleep_off: false,
         idle: idle["isIdleEnabled"] == true,
         minutes: num(&idle["idleMinutes"]).unwrap_or(1),
         dim: dim["isEnabled"] == true,

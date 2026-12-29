@@ -428,7 +428,14 @@ impl Value {
             Self::HeadphoneEq(c) => c.describe(),
             Self::BandEq(c) => c.display(),
             Self::MicEq(c) => c.display(),
-            Self::StoredEq(b) => format!("{} · {} stored", b.title(), b.count()),
+            Self::StoredEq(b) => {
+                let status = match b.processing {
+                    Some(true) => " · Onboard EQ on",
+                    Some(false) => " · Onboard EQ off",
+                    None => "",
+                };
+                format!("{} · {} stored{status}", b.title(), b.count())
+            }
             Self::StoreEq(action) => action.label().into(),
             Self::MonitorLevel(n) => n.to_string(),
             Self::AudioMode(mode) => mode.label().into(),

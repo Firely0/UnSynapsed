@@ -473,6 +473,39 @@ impl Link {
             Ok((l.smart_dim(slot)? != next).then_some(Difference::Other))
         })
     }
+    /// The dedicated editor has no generic control rows. Keep this quick
+    /// check on the requested route. Do not request profile names, macro
+    /// data or button assignments.
+    pub fn mouse_diagnostic(mut self) -> Result<String> {
+        ensure!(
+            ROUTES.iter().any(|r| r.id == self.pid),
+            "Unknown mouse route"
+        );
+        self.io = Box::new(crate::link::ReadOnly(self.io));
+        self.verify()?;
+        let slot = self.slot()?;
+        let [x, y] = self.read_dpi()?;
+        let tracking = self
+            .read_tracking()
+            .map_or_else(|_| "Unavailable".into(), |v| v.label());
+        let rate = match self.observe_polling(slot) {
+            Ok(PollingReading::Live(r)) => format!("{} Hz", r.hz),
+            Ok(PollingReading::SharedDock(hz)) => format!("{hz} Hz (shared dock)"),
+            Err(e) if e.is::<PollingProfileChanged>() => return Err(e),
+            Err(_) => "Unavailable".into(),
+        };
+        let battery = self.power().map_or_else(
+            |_| "Unavailable".into(),
+            |(n, charging)| format!("{n}%{}", if charging { " (charging)" } else { "" }),
+        );
+        self.verify()?;
+        ensure!(self.slot()? == slot, "Profile changed during read");
+        Ok(format!(
+            "{}\nActive slot  {slot}\nDPI  {x} x {y}\nSmart Tracking  {tracking}\nPolling  {rate}\nBattery  {battery}",
+            route(self.pid).model.name
+        ))
+    }
+
     pub fn snapshot(&mut self, read_keys: bool) -> Result<Snapshot> {
         self.verify()?;
         let model = route(self.pid).model;

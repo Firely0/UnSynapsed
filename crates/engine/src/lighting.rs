@@ -14,7 +14,10 @@ use std::{
 
 impl LightOptions {
     pub fn enabled(&self, target: Target) -> bool {
-        self.display || self.idle || (target == Target::Mouse && self.dim)
+        self.sleep_off || self.display || self.idle || (target == Target::Mouse && self.dim)
+    }
+    fn needs_activity(&self) -> bool {
+        self.idle || self.display || self.dim
     }
     fn percent_for(&self, a: Activity, moving: bool) -> u8 {
         if (self.display && a.display_off == Some(true))
@@ -31,8 +34,17 @@ impl LightOptions {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerEvent {
+    Sleep,
+    Wake,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub struct Lighting {
+    sleeping: bool,
+    waking_until: Option<Instant>,
     active: BTreeMap<Target, Rule>,
     pointer: Option<(i32, i32)>,
     moved: Option<Instant>,
@@ -58,18 +70,65 @@ fn read(l: &mut Link, id: u8) -> Result<u8> {
     Ok(r[2])
 }
 impl Rule {
-    fn change(&mut self, l: &mut Link, percent: u8) -> Result<()> {
+    /// Check the target on the existing handle before every change. A
+    /// charging mouse can answer lighting while its sensor reports no DPI.
+    /// Only the base's own zone is independent of the mouse profile.
+    fn ready(&self, l: &mut Link, waking: bool) -> Result<bool> {
+        use crate::pairing::{Inventory, Status};
+        let dock = self.zones.contains_key(&DOCK_ZONE);
+        if dock {
+            ensure!(
+                l.pid == DOCK && self.zones.len() == 1,
+                "Wrong lighting connection"
+            );
+        }
+        let sensor = if l.pid == DOCK {
+            let awake = match Inventory::dock_mouse_status(l) {
+                Err(_) if waking => return Ok(false),
+                Ok(Status::Awake) => true,
+                Ok(Status::Asleep) => false,
+                Ok(_) => anyhow::bail!("Receiver pairings changed. Check the receiver again."),
+                Err(e) => return Err(e),
+            };
+            if dock {
+                return Ok(true);
+            }
+            if l.on_dock() == Some(true) {
+                Ok(())
+            } else if awake {
+                l.verify_sensor()
+            } else {
+                return Ok(false);
+            }
+        } else {
+            l.verify()
+        };
+        match sensor.and_then(|_| l.slot()) {
+            Err(_) if waking => return Ok(false),
+            slot => ensure!(slot? == self.slot, "Onboard profile changed"),
+        }
+        Ok(true)
+    }
+
+    fn change(&mut self, l: &mut Link, percent: u8, waking: bool) -> Result<()> {
         self.scale = percent;
         let target = |z: &Zone| ((u16::from(z.base) * u16::from(percent) + 50) / 100) as u8;
         if self.zones.values().all(|z| z.last == target(z)) {
             return Ok(());
         }
-        l.verify()?;
-        ensure!(l.slot()? == self.slot, "Onboard profile changed");
+        // Sleep and resume can precede the radio. Keep the rule armed
+        // while its paired mouse sleeps. Retry reads only, never a SET.
+        if !self.ready(l, waking)? {
+            return Ok(());
+        }
         // Check the complete set before changing any of it.
         for (&id, z) in &self.zones {
+            let level = match read(l, id) {
+                Err(_) if waking => return Ok(()),
+                level => level?,
+            };
             ensure!(
-                read(l, id)? == z.last,
+                level == z.last,
                 "Zone {id} was changed by another controller"
             );
         }
@@ -79,12 +138,16 @@ impl Rule {
                 continue;
             }
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
-            cmd::BRIGHTNESS.write_on(l, tx, 3, &[0, id, value])?;
+            let sent = cmd::BRIGHTNESS.write_on(l, tx, 3, &[0, id, value]);
+            // Also verify a lost ACK. Restoration checks this exact
+            // level again before touching an uncertain zone.
             z.last = value;
-            ensure!(
-                read(l, id)? == value,
-                "Brightness did not read back on zone {id}"
-            );
+            let after = read(l, id);
+            if !matches!(after, Ok(n) if n == value) {
+                sent?;
+                after?;
+                anyhow::bail!("Brightness did not read back on zone {id}");
+            }
         }
         Ok(())
     }
@@ -99,8 +162,10 @@ impl Rule {
                 continue;
             }
             self.zones.insert(id, zone);
-            if let Err(e) = self.change(l, 100) {
+            if let Err(e) = self.change(l, 100, false) {
                 result = Err(e)
+            } else if self.zones[&id].last != self.zones[&id].base {
+                result = Err(anyhow::anyhow!("Mouse unavailable • wake or reconnect"));
             }
             self.zones.clear();
         }
@@ -198,7 +263,10 @@ impl Lighting {
     }
     pub fn stop(&mut self, l: &mut Link, t: Target) -> Result<()> {
         let rule = self.active.remove(&t);
-        if self.active.is_empty() {
+        if !self.needs_sleep() {
+            self.sleeping = false;
+        }
+        if !self.active.values().any(|r| r.options.needs_activity()) {
             activity::stop();
             self.pointer = None;
             self.moved = None;
@@ -208,16 +276,11 @@ impl Lighting {
         }
         Ok(())
     }
-    pub fn stop_all(&mut self, l: &mut Link) {
-        for t in [Target::Mouse, Target::Dock] {
-            let _ = self.stop(l, t);
-        }
-    }
     // Check host capabilities before persistent changes. Do not retain a
     // display listener or a baseline sampled before the old scene is stopped.
     pub fn preflight(&self, l: &mut Link, p: &Profile) -> Result<()> {
         let result = self.prepare(l, p);
-        if self.active.is_empty() && p.options.enabled(p.target) {
+        if !self.active.values().any(|r| r.options.needs_activity()) && p.options.needs_activity() {
             activity::stop();
         }
         result.map(|_| ())
@@ -237,7 +300,9 @@ impl Lighting {
         let mut options = p.options.clone();
         // Don't compound firmware dimming with pointer activity from a
         // second mouse. Only use host motion when no V3 report is exposed.
-        if p.target == Target::Dock || l.slot().and_then(|slot| l.smart_dim(slot)).is_ok() {
+        if p.target == Target::Dock
+            || options.dim && l.slot().and_then(|slot| l.smart_dim(slot)).is_ok()
+        {
             options.dim = false;
         }
         if !options.enabled(p.target) {
@@ -253,9 +318,13 @@ impl Lighting {
         }
         ensure!(!zones.is_empty(), "No live lighting zones were readable");
         let slot = l.slot()?;
-        let a = activity::sample();
+        let a = if options.needs_activity() {
+            activity::sample()
+        } else {
+            Activity::default()
+        };
         if options.idle && a.idle.is_none() || options.dim && a.pointer.is_none() {
-            if self.active.is_empty() {
+            if !self.active.values().any(|r| r.options.needs_activity()) {
                 activity::stop()
             }
             anyhow::bail!("Idle or pointer state unavailable in this desktop session");
@@ -267,20 +336,82 @@ impl Lighting {
             zones,
         }))
     }
+    pub fn needs_sleep(&self) -> bool {
+        self.active.values().any(|r| r.options.sleep_off)
+    }
+
+    pub fn sleeping(&self, target: Target) -> bool {
+        self.sleeping
+            && self
+                .active
+                .get(&target)
+                .is_some_and(|r| r.options.sleep_off)
+    }
+
+    pub fn power_event(
+        &mut self,
+        l: &mut Link,
+        event: PowerEvent,
+        before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
+    ) -> Result<()> {
+        if !self.needs_sleep() {
+            self.sleeping = false;
+            return Ok(());
+        }
+        self.moved = None;
+        self.pointer = None;
+        self.sleeping = event == PowerEvent::Sleep;
+        self.waking_until = (!self.sleeping).then(|| Instant::now() + Duration::from_secs(15));
+        match event {
+            PowerEvent::Sleep => self.update(l, Activity::default(), true, before_dim),
+            PowerEvent::Wake => self.update(l, self.sample(true), true, before_dim),
+            PowerEvent::Unavailable => {
+                // Do not relight the screen's other dark zones between
+                // losing the listener and the next activity sample.
+                let mut failure = Ok(());
+                for t in [Target::Dock, Target::Mouse] {
+                    if let Some(r) = self.active.get_mut(&t) {
+                        r.options.sleep_off = false;
+                        if !r.options.enabled(t)
+                            && let Err(e) = self.stop(l, t)
+                        {
+                            failure = Err(e);
+                        }
+                    }
+                }
+                let message = "Sleep lighting stopped. Check the connection and active profile.";
+                failure.context(message)?;
+                anyhow::bail!(message)
+            }
+        }
+    }
+
     pub fn tick(
         &mut self,
         l: &mut Link,
         before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
     ) -> Result<()> {
-        if self.active.is_empty() {
+        if self.active.is_empty() || self.sleeping {
             return Ok(());
         }
-        self.update(l, activity::sample(), before_dim)
+        self.update(l, self.sample(false), false, before_dim)
+    }
+    fn sample(&self, power_only: bool) -> Activity {
+        if self
+            .active
+            .values()
+            .any(|r| (!power_only || r.options.sleep_off) && r.options.needs_activity())
+        {
+            activity::sample()
+        } else {
+            Activity::default()
+        }
     }
     fn update(
         &mut self,
         l: &mut Link,
         a: Activity,
+        power_only: bool,
         mut before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
     ) -> Result<()> {
         if self.pointer.is_some() && a.pointer.is_some() && a.pointer != self.pointer {
@@ -291,30 +422,235 @@ impl Lighting {
             && self
                 .moved
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        for (&target, r) in &mut self.active {
-            let percent = r.options.percent_for(a, moving);
-            if r.options.display && a.display_off.is_none() {
-                self.stop(l, target)?;
-                anyhow::bail!("Display status is unavailable in this desktop session");
+        let sleeping = self.sleeping;
+        let waking = self.waking_until.is_some_and(|end| Instant::now() < end);
+        let mut failure = Ok(());
+        // The base stays available even when its radio child does not.
+        // Check each target independently under the same power deadline.
+        for target in [Target::Dock, Target::Mouse] {
+            let Some(r) = self.active.get_mut(&target) else {
+                continue;
+            };
+            if power_only && !r.options.sleep_off {
+                continue;
             }
-            // Return the game's temporary color before changing brightness.
-            // Otherwise the ownership check on exit would see our own dim
-            // as another controller taking over and strand the game color.
-            if percent != 100 && r.scale == 100 {
-                before_dim(l, target)?;
+            let percent = if sleeping {
+                0
+            } else {
+                if r.options.display && a.display_off.is_none() {
+                    if waking {
+                        continue;
+                    }
+                    failure = self.stop(l, target).and_then(|_| {
+                        anyhow::bail!("Display status is unavailable in this desktop session")
+                    });
+                    continue;
+                }
+                r.options.percent_for(a, moving)
+            };
+            // Return a game overlay before the brightness ownership check.
+            if percent != 100
+                && r.scale == 100
+                && let Err(e) = before_dim(l, target)
+            {
+                failure = Err(e);
+                continue;
             }
-            if let Err(e) = r.change(l, percent) {
+            if let Err(e) = r.change(l, percent, waking) {
                 let _ = self.stop(l, target);
-                return Err(e).context("Lighting stopped. Check the current brightness");
+                failure = Err(e).context("Lighting stopped. Check the current brightness");
             }
         }
-        Ok(())
+        failure
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    fn pair(link: &mut Link) -> Result<Lighting> {
+        let mut rules = Lighting::default();
+        for (target, id) in [(Target::Mouse, 4), (Target::Dock, DOCK_ZONE)] {
+            rules.enable(
+                link,
+                &Profile {
+                    target,
+                    options: LightOptions {
+                        sleep_off: true,
+                        ..Default::default()
+                    },
+                    lights: [(id, Light::for_zone(id))].into(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(rules)
+    }
+
+    fn display(rules: &mut Lighting, link: &mut Link, off: bool) -> Result<()> {
+        rules.update(
+            link,
+            Activity {
+                display_off: Some(off),
+                ..Default::default()
+            },
+            false,
+            |_, _| Ok(()),
+        )
+    }
+
+    #[test]
+    fn display_and_pc_sleep_switch_each_live_target_even_when_charging() -> Result<()> {
+        for (awake, contact) in [(true, false), (true, true), (false, true)] {
+            for pc in [false, true] {
+                let writes = Rc::new(RefCell::new(Vec::new()));
+                let seen = writes.clone();
+                let mut l = crate::simulation::lighting_dock(
+                    move || (awake, contact, 1),
+                    move |id, value| {
+                        seen.borrow_mut().push((id, value));
+                        Ok(())
+                    },
+                );
+                let mut rules = pair(&mut l)?;
+                if !pc {
+                    for r in rules.active.values_mut() {
+                        r.options.display = true;
+                        r.options.sleep_off = false;
+                    }
+                }
+                for off in [true, true, false, false] {
+                    if pc {
+                        rules.power_event(
+                            &mut l,
+                            if off {
+                                PowerEvent::Sleep
+                            } else {
+                                PowerEvent::Wake
+                            },
+                            |_, _| Ok(()),
+                        )?;
+                        rules.tick(&mut l, |_, _| Ok(()))?;
+                    } else {
+                        display(&mut rules, &mut l, off)?;
+                    }
+                    for id in [4, DOCK_ZONE] {
+                        assert_eq!(read(&mut l, id)?, if off { 0 } else { 100 });
+                    }
+                }
+                assert_eq!(
+                    writes.borrow().as_slice(),
+                    [(DOCK_ZONE, 0), (4, 0), (DOCK_ZONE, 100), (4, 100)]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sleeping_mouse_never_blocks_its_base_or_changes_the_wrong_profile() -> Result<()> {
+        let status = Rc::new(Cell::new((true, false, 1)));
+        let seen = status.clone();
+        let mut l = crate::simulation::lighting_dock(move || seen.get(), |_, _| Ok(()));
+        let mut rules = pair(&mut l)?;
+        status.set((false, false, 1));
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        assert_eq!((read(&mut l, DOCK_ZONE)?, read(&mut l, 4)?), (0, 100));
+        rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+        assert_eq!(read(&mut l, DOCK_ZONE)?, 100);
+        status.set((true, true, 1));
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        assert_eq!(read(&mut l, 4)?, 0);
+        status.set((true, false, 2));
+        assert!(
+            rules
+                .power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))
+                .is_err()
+        );
+        assert_eq!((read(&mut l, DOCK_ZONE)?, read(&mut l, 4)?), (100, 0));
+        assert_eq!(
+            rules.options().keys().copied().collect::<Vec<_>>(),
+            [Target::Dock]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn power_never_relights_an_external_level_or_an_unrelated_display_rule() -> Result<()> {
+        let mut l = crate::simulation::mock(false);
+        let mut rules = pair(&mut l)?;
+        let dock = &mut rules.active.get_mut(&Target::Dock).unwrap().options;
+        dock.sleep_off = false;
+        dock.display = true;
+        display(&mut rules, &mut l, true)?;
+        assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        cmd::BRIGHTNESS.write_on(&mut l, MOUSE, 3, &[0, 4, 193])?;
+        assert!(
+            rules
+                .power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))
+                .is_err()
+        );
+        assert_eq!(read(&mut l, 4)?, 193);
+        assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+        display(&mut rules, &mut l, false)?;
+        assert_eq!(read(&mut l, DOCK_ZONE)?, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_ack_and_listener_loss_do_not_repeat_writes_or_drop_display_rules() -> Result<()> {
+        let lost = Rc::new(Cell::new(false));
+        let seen = lost.clone();
+        let mut l = crate::simulation::lighting_dock(
+            || (true, true, 1),
+            move |id, value| {
+                if id == DOCK_ZONE && value == 0 {
+                    assert!(!seen.replace(true));
+                    anyhow::bail!("Lost ACK");
+                }
+                Ok(())
+            },
+        );
+        let mut rules = pair(&mut l)?;
+        rules.active.get_mut(&Target::Dock).unwrap().options.display = true;
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        assert!(lost.get());
+        assert!(
+            rules
+                .power_event(&mut l, PowerEvent::Unavailable, |_, _| Ok(()))
+                .is_err()
+        );
+        assert!(!rules.needs_sleep());
+        assert_eq!((read(&mut l, DOCK_ZONE)?, read(&mut l, 4)?), (0, 100));
+        display(&mut rules, &mut l, true)?;
+        display(&mut rules, &mut l, false)?;
+        assert_eq!(read(&mut l, DOCK_ZONE)?, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_or_unknown_dock_pairing_cannot_authorize_either_light() -> Result<()> {
+        for id in [0xffffu16, 0x00a8, 0xabcd] {
+            let [hi, lo] = id.to_be_bytes();
+            let mut l = crate::simulation::dock([2, 0, hi, lo, 0, 255, 255]);
+            let mut rules = pair(&mut l)?;
+            assert!(
+                rules
+                    .power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))
+                    .is_err()
+            );
+            assert!(!rules.has_sessions());
+            assert_eq!((read(&mut l, DOCK_ZONE)?, read(&mut l, 4)?), (100, 100));
+        }
+        Ok(())
+    }
+
     #[test]
     fn chroma_exit_during_display_sleep_returns_the_original_color_and_raw_level() -> Result<()> {
         use crate::chroma::{Kind, fixture};
@@ -354,7 +690,7 @@ mod tests {
                 display_off: Some(off),
                 ..Default::default()
             };
-            lighting.update(&mut link, state, |l, t| live.stop_game(l, t))?;
+            lighting.update(&mut link, state, false, |l, t| live.stop_game(l, t))?;
             assert!(!live.animated());
             assert_eq!(lighting.overriding(Target::Dock), off);
             let (light, raw) = link.read_light_raw(DOCK_ZONE, 0)?;
@@ -381,13 +717,13 @@ mod tests {
                 )]
                 .into(),
             };
-            rule.change(&mut link, 25).unwrap();
+            rule.change(&mut link, 25, false).unwrap();
             assert_eq!(read(&mut link, id).unwrap(), 25);
             assert_eq!(
                 cmd::BRIGHTNESS.read_on(&mut link, tx, 3, &[1, id]).unwrap(),
                 [1, id, 100]
             );
-            rule.change(&mut link, 0).unwrap();
+            rule.change(&mut link, 0, false).unwrap();
             rule.restore(&mut link).unwrap();
             assert_eq!(read(&mut link, id).unwrap(), 100);
         }
@@ -404,7 +740,7 @@ mod tests {
             )]
             .into(),
         };
-        rule.change(&mut link, 50).unwrap();
+        rule.change(&mut link, 50, false).unwrap();
         cmd::BRIGHTNESS
             .write_on(&mut link, MOUSE, 3, &[0, 4, 177])
             .unwrap();
@@ -415,6 +751,7 @@ mod tests {
     fn idle_and_screen_take_priority_over_motion() {
         let options = LightOptions {
             display: true,
+            sleep_off: false,
             idle: true,
             minutes: 2,
             dim: true,

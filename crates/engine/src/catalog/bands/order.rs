@@ -65,6 +65,10 @@ pub struct Board {
     modified: u16,
     pub active: u8,
     pub gains: [i8; 10],
+    /// Separate from the enabled entries in the headset's preset cycle.
+    /// Some firmware revisions do not answer the processing status request.
+    #[serde(default)]
+    pub processing: Option<bool>,
 }
 impl Board {
     pub fn is_enabled(self, id: u8) -> bool {
@@ -107,11 +111,16 @@ pub enum Edit {
         with: u8,
     },
     Curve([i8; 10]),
+    Power(bool),
+    // Explicit selection with the switch off. Linked games and restored
+    // selections use Activate and leave the processing switch alone.
+    Play(u8),
 }
 impl Edit {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Activate(_) => "Select preset",
+            Self::Activate(_) | Self::Play(_) => "Select preset",
+            Self::Power(_) => "Onboard EQ",
             Self::Place { .. } => "Reorder EQ presets",
             Self::Replace { .. } => "Swap Esports EQ",
             Self::Curve(_) => "Edit EQ bands",
@@ -180,6 +189,7 @@ impl Table {
             modified: 0,
             active: self.slots[i].id,
             gains: self.bands[i],
+            processing: None,
         };
         for (j, s) in self.slots.iter().enumerate() {
             ensure!(
@@ -207,7 +217,8 @@ impl Table {
         };
         let mut active = board.active;
         match cmd {
-            Edit::Activate(id) => {
+            Edit::Power(_) => bail!("The EQ switch is separate from the preset table"),
+            Edit::Activate(id) | Edit::Play(id) => {
                 ensure!(board.is_enabled(id), "Add this preset to the headset first");
                 active = id;
             }
@@ -297,6 +308,7 @@ pub fn inner(pid: u16, p: &[u8; 90]) -> Result<(u8, Vec<u8>, usize)> {
     );
     let a = &p[8..8 + n];
     let size = match (p[7], a) {
+        (158, []) | (30, [0 | 1]) => 1,
         (224, [0..=8]) => 6,
         (149, [0..=8]) | (235, []) => 11,
         (21, [0..=8, g @ ..]) if decode(g).is_ok() => 1,
@@ -349,15 +361,39 @@ fn table(d: &mut impl Device, all: bool) -> Result<Table> {
     }
     Ok(t)
 }
-pub fn read(l: &mut Link) -> Result<Board> {
-    let t = table(l, false)?;
-    let b = t.board()?;
+// Synapse uses the inherited speaker EQ status command to bypass the
+// headset DSP during THX playback. A selected bank alone cannot tell us
+// whether the user can hear it.
+fn processing(d: &mut impl Device) -> Result<bool> {
+    match d.call(158, &[])?.as_slice() {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => bail!("Unknown onboard EQ state"),
+    }
+}
+fn set_processing(d: &mut impl Device, on: bool) -> Result<()> {
+    let sent = d.call(30, &[on.into()]);
+    if processing(d)? != on {
+        sent?;
+        bail!("Onboard equalizer switch was not confirmed");
+    }
+    Ok(())
+}
+fn read_board(d: &mut impl Device) -> Result<Board> {
+    let t = table(d, false)?;
+    let mut b = t.board()?;
+    // A missing optional switch must not take away previously usable
+    // presets. Only a valid, current reading permits changing the switch.
+    b.processing = processing(d).ok();
     let i = t.slots.iter().position(|s| s.active).unwrap();
     ensure!(
-        read_slot(l, i as u8)? == t.slots[i],
+        read_slot(d, i as u8)? == t.slots[i],
         "Active playback preset changed"
     );
     Ok(b)
+}
+pub fn read(l: &mut Link) -> Result<Board> {
+    read_board(l)
 }
 fn steps(d: &mut impl Device) -> Result<[u8; 11]> {
     let data: [u8; 11] = d
@@ -422,13 +458,37 @@ fn transition(
     Ok(())
 }
 fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> {
+    if let Edit::Power(on) = cmd {
+        let before = previous.processing.context("Read onboard EQ first")?;
+        ensure!(
+            read_board(d)? == previous,
+            "Headset EQ changed. Read again."
+        );
+        if before != on {
+            set_processing(d, on)?;
+        }
+        return Ok(());
+    }
+    if matches!(cmd, Edit::Play(_)) {
+        ensure!(previous.processing == Some(false), "Read onboard EQ first");
+    }
+    let enable =
+        previous.processing == Some(false) && matches!(cmd, Edit::Play(_) | Edit::Curve(_));
     let a = table(d, true)?;
     ensure!(
-        a.board()? == previous,
+        a.board()?
+            == Board {
+                processing: None,
+                ..previous
+            },
         "Headset presets changed. Read again."
     );
     let b = a.apply(d.pid(), cmd)?;
     if a == b {
+        if enable {
+            ensure!(!processing(d)?, "Onboard EQ changed. Read again.");
+            set_processing(d, true)?;
+        }
         return Ok(());
     }
     let old = steps(d)?;
@@ -445,7 +505,24 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
             );
         }
     }
-    if let Err(e) = transition(d, &a, &b, old, new) {
+    if let Some(previous) = previous.processing {
+        ensure!(
+            processing(d)? == previous,
+            "Onboard EQ changed. Read again."
+        );
+    }
+    let mut power_sent = false;
+    let result = transition(d, &a, &b, old, new).and_then(|()| {
+        if enable {
+            // Enable only after the requested bank was confirmed. Never
+            // enable a stale curve while an upload is still in progress.
+            ensure!(!processing(d)?, "Onboard EQ changed. Read again.");
+            power_sent = true;
+            set_processing(d, true)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
         let repair = (|| -> Result<()> {
             let observed = table(d, true)?;
             let h = steps(d)?;
@@ -456,6 +533,9 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
                         && (observed.bands[i] == a.bands[i] || observed.bands[i] == b.bands[i])),
                 "The headset also changed outside this edit"
             );
+            if power_sent && processing(d)? {
+                set_processing(d, false)?;
+            }
             transition(d, &observed, &a, h, old)
         })();
         match repair {
@@ -479,6 +559,8 @@ mod tests {
         batch: bool,
         mask: [u8; 11],
         inject: Option<u8>,
+        gate: Option<u8>,
+        ignore_gate: bool,
         writes: Vec<u8>,
     }
     fn mock() -> Fake {
@@ -497,6 +579,8 @@ mod tests {
             batch: false,
             mask: active_mask(&t),
             inject: None,
+            gate: None,
+            ignore_gate: false,
             writes: Vec::new(),
         }
     }
@@ -513,6 +597,13 @@ mod tests {
             let pos = data.first().copied().unwrap_or(0);
             let i = usize::from(pos);
             match op {
+                158 => return Ok(vec![self.gate.context("Unsupported EQ switch")?]),
+                30 => {
+                    assert!(!self.batch && self.gate.is_some());
+                    if !self.ignore_gate {
+                        self.gate = Some(pos);
+                    }
+                }
                 224 => return Ok(self.t.slots[i].bytes(pos).to_vec()),
                 149 => return Ok([&[pos][..], &self.t.bands[i].map(encode)].concat()),
                 235 => return Ok(self.mask.to_vec()),
@@ -541,6 +632,64 @@ mod tests {
             }
             Ok(Vec::new())
         }
+    }
+    #[test]
+    fn user_playback_edits_enable_the_dsp_after_success_without_replacing_stored_curves()
+    -> Result<()> {
+        let mut io = mock();
+        io.gate = Some(0);
+        let a = read_board(&mut io)?;
+        assert_eq!(a.processing, Some(false));
+        let stored = io.t;
+        assert!(io.writes.is_empty());
+        change_device(&mut io, a, Edit::Play(1))?;
+        assert_eq!(io.writes.last(), Some(&30));
+        assert_eq!(io.t.bands, stored.bands);
+        let b = read_board(&mut io)?;
+        assert_eq!((b.active, b.processing), (1, Some(true)));
+        io.writes.clear();
+        change_device(&mut io, b, Edit::Power(false))?;
+        assert_eq!(io.writes, [30]);
+        let c = read_board(&mut io)?;
+        change_device(&mut io, c, Edit::Curve([3; 10]))?;
+        assert_eq!(io.gate, Some(1));
+        assert_eq!(io.t.bands[1], [3; 10]);
+        Ok(())
+    }
+    #[test]
+    fn never_force_processing_on_for_unreadable_stale_or_background_edits() -> Result<()> {
+        let mut io = mock();
+        for status in [None, Some(255)] {
+            io.gate = status;
+            let b = read_board(&mut io)?;
+            assert!(b.processing.is_none());
+            assert!(change_device(&mut io, b, Edit::Power(true)).is_err());
+            assert!(change_device(&mut io, b, Edit::Play(1)).is_err());
+        }
+        io.gate = Some(0);
+        let b = read_board(&mut io)?;
+        io.gate = Some(1);
+        assert!(change_device(&mut io, b, Edit::Play(1)).is_err());
+        assert!(io.writes.is_empty());
+        io.gate = Some(0);
+        change_device(&mut io, b, Edit::Activate(1))?;
+        assert!(!io.writes.contains(&30));
+        assert_eq!(io.gate, Some(0));
+        Ok(())
+    }
+    #[test]
+    fn a_failed_switch_restores_the_prior_preset_and_lost_acks_are_read_back() -> Result<()> {
+        let mut io = mock();
+        io.gate = Some(0);
+        io.ignore_gate = true;
+        let prior = read_board(&mut io)?;
+        assert!(change_device(&mut io, prior, Edit::Play(2)).is_err());
+        assert_eq!(read_board(&mut io)?, prior);
+        io.ignore_gate = false;
+        io.inject = Some(30);
+        change_device(&mut io, prior, Edit::Power(true))?;
+        assert_eq!(io.gate, Some(1));
+        Ok(())
     }
     #[test]
     fn reorder_keeps_curves_prompts_and_active_identity_together() -> Result<()> {
