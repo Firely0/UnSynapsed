@@ -54,6 +54,7 @@ pub struct Control {
     pub controls: Option<Controls>,
     pub playing: Option<String>,
     pub waiting: bool,
+    link: Arc<GameLink>,
     cancel: Arc<AtomicBool>,
     task: Option<Sender<Action>>,
     receive: Receiver<Event>,
@@ -67,13 +68,15 @@ impl Control {
         repaint: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         ensure!(
-            light.saved() && light.pid != 0x30c,
+            light.saved() && room_lights::supports_stream(light.pid),
             "Choose a saved Aether light"
         );
         let (task, queue) = mpsc::channel();
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let abort = Arc::clone(&cancel);
+        let link = Arc::new(GameLink::default());
+        let stream_link = link.clone();
         let join = thread::Builder::new()
             .name("room-light".into())
             .spawn(move || {
@@ -81,7 +84,7 @@ impl Control {
                     let _ = send.send(msg);
                     repaint();
                 };
-                let result = drive(light, options, queue, &abort, &mut sender);
+                let result = drive(light, options, queue, &abort, stream_link, &mut sender);
                 sender(Event::End(result));
             })?;
         Ok(Self {
@@ -89,6 +92,7 @@ impl Control {
             controls: None,
             playing: None,
             waiting: true,
+            link,
             cancel,
             task: Some(task),
             receive,
@@ -96,17 +100,39 @@ impl Control {
         })
     }
     pub fn send(&mut self, a: Action) -> bool {
+        // A manual request to stop streaming or switch off color releases
+        // the grant immediately, even while the lamp is acknowledging it.
+        // Automatic idle/display suspension can still resume the same stream.
+        let release = matches!(
+            &a,
+            Action::Quick
+                | Action::Set(Setting::Power(false) | Setting::ColorMode(0) | Setting::Effect(..))
+        );
         if self.waiting || self.task.as_ref().is_none_or(|q| q.send(a).is_err()) {
             return false;
         }
         self.waiting = true;
+        if release {
+            self.link.follow(None);
+        }
         true
     }
     pub fn stopping(&self) -> bool {
         self.task.is_none()
     }
+    pub fn game_link(&self) -> Option<&GameLink> {
+        let color = self
+            .controls
+            .as_ref()
+            .is_some_and(|c| c.power == Some(true) && c.kind.is_some_and(|k| k != 0));
+        (!self.stopping()
+            && self.playing.is_some()
+            && ((!self.waiting && color) || self.link.enabled()))
+        .then_some(&self.link)
+    }
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.link.follow(None);
         self.task = None;
     }
     pub fn poll(&mut self) -> Option<Event> {
@@ -120,6 +146,7 @@ impl Control {
         if matches!(msg, Event::End(_))
             && let Some(j) = self.join.take()
         {
+            self.stop();
             let _ = j.join();
         }
         Some(msg)
@@ -141,6 +168,7 @@ struct Output {
     channel: Session<TcpStream>,
     socket: UdpSocket,
     options: Options,
+    link: Arc<GameLink>,
     suspended: Option<u8>,
 }
 impl Output {
@@ -209,6 +237,7 @@ fn drive(
     options: Options,
     queue: Receiver<Action>,
     cancel: &AtomicBool,
+    link: Arc<GameLink>,
     send: &mut impl FnMut(Event),
 ) -> Result<()> {
     let channel = connect(light.ip, false)?;
@@ -221,6 +250,7 @@ fn drive(
         channel,
         socket,
         options,
+        link,
         suspended: None,
     };
     let outcome = out
@@ -302,4 +332,54 @@ fn listen(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_running_color_stream_can_grant_or_keep_link() {
+    use unsynapsed_engine::chroma::testing::{send, with_server};
+
+    // Exercise the controller alone without a connection or a device worker.
+    let (task, _queue) = mpsc::channel();
+    let mut session = Control {
+        light: Light {
+            pid: 0x30f,
+            ip: Ipv4Addr::LOCALHOST,
+            mac: [1; 6],
+        },
+        controls: Some(Controls {
+            power: Some(true),
+            kind: Some(1),
+            ..Default::default()
+        }),
+        playing: None,
+        waiting: false,
+        link: Arc::default(),
+        cancel: Arc::default(),
+        task: Some(task),
+        receive: mpsc::channel().1,
+        join: None,
+    };
+    with_server(|feed, port| {
+        send(port, "GET", "/razer/chromasdk", &serde_json::Value::Null);
+        assert!(session.game_link().is_none());
+        session.playing = Some("Room".into());
+        for action in [
+            Action::Quick,
+            Action::Set(Setting::Power(false)),
+            Action::Set(Setting::ColorMode(0)),
+        ] {
+            session.game_link().unwrap().follow(Some(feed));
+            assert!(session.send(Action::Refresh));
+            assert!(!session.send(Action::Quick));
+            assert!(session.game_link().unwrap().enabled());
+            session.waiting = false;
+            assert!(session.send(action));
+            assert!(!session.link.enabled() && session.game_link().is_none());
+            session.waiting = false;
+        }
+        session.game_link().unwrap().follow(Some(feed));
+        session.stop();
+        assert!(!session.link.enabled() && session.game_link().is_none());
+    });
 }

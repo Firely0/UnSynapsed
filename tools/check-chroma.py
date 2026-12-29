@@ -1,0 +1,118 @@
+"""Build the optional kit and exercise native clients against isolated SDK ports."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, **extra):
+    subprocess.run(args, cwd=ROOT, check=True, env={**os.environ, **extra})
+
+
+def integration_test(test, **env):
+    result = subprocess.run(
+        ["cargo", "test", "--locked", "--offline", "-p", "unsynapsed-engine",
+         "--lib", test, "--", "--ignored", "--exact"],
+        cwd=ROOT, env={**os.environ, **env}, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    if "test result: ok. 1 passed;" not in result.stdout:
+        raise RuntimeError(f"Missing integration test {test}")
+
+
+def check(build, arch, stage):
+    options = ["-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"]
+    exe = build / "chroma-test-client"
+    if sys.platform == "win32":
+        options += ["-A", arch]
+        exe = build / "Release" / "chroma-test-client.exe"
+    elif sys.platform == "darwin":
+        options.append("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64")
+    run("cmake", "-S", "integrations/chroma", "-B", build, *options)
+    run("cmake", "--build", build, "--config", "Release", "--parallel", "3")
+    run("ctest", "--test-dir", build, "-C", "Release", "--output-on-failure")
+    integration_test("chroma::tests::native_bridge_end_to_end",
+                     UNSYNAPSED_TEST_CHROMA_CLIENT=str(exe.resolve(strict=True)))
+    if stage:
+        run("cmake", "--install", build, "--config", "Release", "--prefix", stage)
+        if sys.platform == "darwin":
+            library = stage / "libUnSynapsedChroma.dylib"
+            run("lipo", "-verify_arch", "x86_64", "arm64", library)
+            run("codesign", "--force", "--sign", "-", "--timestamp=none", library)
+            run("codesign", "--verify", "--all-architectures", library)
+
+
+def secure_test(root):
+    # Use a private, temporary certificate. The openssl.cnf format works
+    # with the system LibreSSL on macOS as well as OpenSSL.
+    openssl = shutil.which("openssl")
+    if not openssl and sys.platform == "win32":
+        bundled = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/usr/bin/openssl.exe"
+        if bundled.is_file():
+            openssl = str(bundled)
+    if not openssl:
+        raise RuntimeError("OpenSSL or LibreSSL is required to test local HTTPS and WSS")
+    config = root / "openssl.cnf"
+    config.write_text(
+        "[req]\nprompt=no\ndistinguished_name=subject\nx509_extensions=server\n"
+        "[subject]\nCN=localhost\n[server]\nsubjectAltName=DNS:localhost\n"
+        "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        encoding="ascii",
+    )
+    run(openssl, "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-days", "1", "-sha256", "-config", config,
+        "-keyout", root / "key.pem", "-out", root / "cert.pem")
+    integration_test(
+        "chroma::server::secure::secure_game_lighting_with_an_explicit_browser_origin",
+        UNSYNAPSED_TEST_CHROMA_TLS_DIR=str(root))
+
+
+WINDOWS_INDEX = """# Optional native Chroma kit for Windows
+
+Choose the architecture of the program using the library.
+
+- [64-bit client](x64/README.md)
+- [32-bit client](Win32/README.md)
+
+Each folder includes a library, a C header, a C++ example and the license.
+Games compatible with local REST only need the running app.
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", type=Path, help="new directory for release kit files")
+    args = parser.parse_args()
+    stage = args.stage.resolve() if args.stage else None
+    if stage:
+        stage.mkdir(parents=True)
+    # MSBuild expects intermediates outside %TEMP%. Keep the short-lived
+    # native builds alongside Cargo's artifacts, separate from the TLS key.
+    builds = None
+    if sys.platform == "win32":
+        builds = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+        builds.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="chroma-", dir=builds) as scratch:
+        root = Path(scratch)
+        if sys.platform == "win32":
+            for arch in ("x64", "Win32"):
+                check(root / arch, arch, stage / arch if stage else None)
+            if stage:
+                for arch in ("x64", "Win32"):
+                    if not (stage / arch / "README.md").is_file():
+                        raise SystemExit(f"Missing {arch} kit instructions")
+                (stage / "README.md").write_text(WINDOWS_INDEX, encoding="utf-8", newline="\n")
+        else:
+            check(root / "native", None, stage)
+    with tempfile.TemporaryDirectory(prefix="chroma-tls-") as certificates:
+        secure_test(Path(certificates))
+
+
+if __name__ == "__main__":
+    main()

@@ -135,6 +135,7 @@ impl Session {
             .copied()
             .filter(|&pid| self.device_lighting_allowed(pid))
             .collect();
+        self.legacy_headsets.retain(&keep);
         if keep.len() != ids.len() {
             // The dedicated editor shares one physical transport for mouse
             // and dock. Drop only its lighting players, not polling/input.
@@ -160,7 +161,11 @@ impl Session {
     /// Drop stale frames and dimming rules without writing a restoration
     /// over a new controller. Preserve every unrelated device.
     pub(super) fn retain_lighting(&mut self, ids: &[u16]) {
-        if self.live.has_ambient()
+        let dedicated = self.live.has_ambient()
+            || [Target::Mouse, Target::Dock]
+                .into_iter()
+                .any(|t| self.live.game_owner(t).is_some() || self.games.owns_target(t));
+        if dedicated
             && !self.link.as_ref().is_some_and(|l| {
                 ids.contains(&route(l.pid).pid)
                     && self.dedicated_lighting_source(l.pid, None).is_ok()
@@ -181,6 +186,7 @@ impl Session {
         self.panels.retain(ids);
         self.games.retain(ids);
         self.headset_lights.retain(ids);
+        self.legacy_headsets.retain(ids);
         self.adaptive.retain(ids);
         self.extra.retain_power_lighting(ids);
     }
@@ -194,6 +200,7 @@ impl Session {
             self.panels.relinquish();
             self.games = Default::default();
             self.headset_lights.relinquish();
+            self.legacy_headsets.relinquish();
             self.adaptive.relinquish();
             self.global = Default::default();
             self.backlight = Default::default();
@@ -259,12 +266,7 @@ impl Session {
             "Lighting connection changed"
         );
         #[cfg(windows)]
-        {
-            self.require_app_lighting(pid)?;
-            if let Some(master) = receiver {
-                self.require_app_lighting(master)?;
-            }
-        }
+        self.require_lighting_route(pid, None)?;
         let arrival = self.arrivals.get(&master).copied();
         #[cfg(target_os = "linux")]
         let arrival = if master == crate::catalog::display::FAST {
@@ -704,12 +706,14 @@ impl Session {
         pid: u16,
         status: &mut Option<DeviceStatus>,
     ) -> Result<crate::catalog::Readings> {
+        self.legacy_headsets.settle(pid)?;
         let editor = self.extra.get(pid);
         let mut failure = crate::catalog::ReadFailure::default();
         let mut rows = editor.read_via_observed(pid, &self.radios, &mut failure)?;
         self.adaptive.overlay(pid, editor, &mut rows);
         self.panels.overlay(pid, editor, &mut rows);
         self.headset_lights.overlay(pid, editor, &mut rows);
+        self.legacy_headsets.overlay(pid, editor, &mut rows);
         self.extra.overlay_audio(pid, &mut rows);
         *status = failure.status(&rows);
         Ok(rows)
@@ -723,6 +727,7 @@ impl Session {
     pub(super) fn has_lighting_restorations(&self) -> bool {
         !self.lighting_disabled
             && (self.adaptive.has_sessions()
+                || self.emote.showing_game()
                 || self.panels.tokens().next().is_some()
                 || self.games.active()
                 || !self.extra.power_status().is_empty())
@@ -780,8 +785,21 @@ impl Session {
         retained
             .iter()
             .copied()
-            .filter(|&pid| dynamic_lighting::blocked(&self.owners, pid).is_none())
+            .filter(|&pid| self.require_lighting_route(pid, None).is_ok())
             .collect()
+    }
+    // A shared transport needs both its controller and the endpoint being
+    // addressed. A dedicated dock also verifies the paired mouse. A
+    // separate child of an ordinary radio receiver is not part of this route.
+    pub(super) fn require_lighting_route(&self, pid: u16, paired: Option<u16>) -> Result<()> {
+        self.require_app_lighting(pid)?;
+        if let Some(&master) = self.radios.get(&pid) {
+            self.require_app_lighting(master)?;
+        }
+        if let Some(mouse) = paired {
+            self.require_app_lighting(mouse)?;
+        }
+        Ok(())
     }
     pub(super) fn require_app_lighting(&self, pid: u16) -> Result<()> {
         if let Some(message) = dynamic_lighting::blocked(&self.owners, pid) {
@@ -815,7 +833,7 @@ impl Session {
                 .iter()
                 .chain(self.radios.keys())
                 .copied()
-                .filter(|&id| id != pid)
+                .filter(|&id| id != pid && self.require_lighting_route(id, None).is_ok())
                 .collect();
             self.retain_lighting(&others);
         }
@@ -910,6 +928,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::brightness::{Request, Targets, Turns};
+    mod games;
     #[test]
     fn device_lighting_reconciliation_preserves_other_arrivals() {
         let a = Unit::new(0x025d, b"keyboard", 1);

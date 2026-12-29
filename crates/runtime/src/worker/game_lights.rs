@@ -2,16 +2,23 @@
 //! commands. Claims last for one client session. If the user edits lighting,
 //! another controller takes over or validation fails, don't keep retrying.
 use super::*;
-use crate::catalog::{PRODUCTS, nxp, onboard::Request as Memory};
+use crate::catalog::{PRODUCTS, kraken, nxp, onboard::Request as Memory};
 use crate::chroma::{Feed, Kind, Paint};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct Claim {
     pid: u16,
     owner: u64,
+    underlay: Vec<u64>,
     paused: bool,
+}
+
+impl Claim {
+    fn dismiss(&self, out: Output, yielded: &mut BTreeSet<(Output, u16, u64)>) {
+        yielded.insert((out, self.pid, self.owner));
+        yielded.extend(self.underlay.iter().map(|&owner| (out, self.pid, owner)));
+    }
 }
 
 #[derive(Default)]
@@ -38,17 +45,42 @@ impl Games {
             .any(|out| out.dedicated() == Some(target))
     }
 
+    fn allows(&self, out: Output, pid: u16, paint: &Paint) -> bool {
+        paint
+            .owners()
+            .all(|owner| !self.yielded.contains(&(out, pid, owner)))
+    }
+    fn begin_frame(&mut self, out: Output, pid: u16, paint: &Paint) -> bool {
+        self.claim(out, pid, paint.owner, paint.owners().skip(1))
+    }
+    #[cfg(test)]
     pub(super) fn begin(&mut self, out: Output, pid: u16, owner: u64) -> bool {
-        let next = Claim {
+        self.claim(out, pid, owner, std::iter::empty())
+    }
+    fn claim(
+        &mut self,
+        out: Output,
+        pid: u16,
+        owner: u64,
+        underlay: impl Iterator<Item = u64>,
+    ) -> bool {
+        let claim = self.current.entry(out).or_insert_with(|| Claim {
             pid,
             owner,
-            paused: false,
-        };
-        self.current.insert(out, next) != Some(next)
+            paused: true,
+            underlay: Vec::new(),
+        });
+        let begin = claim.paused || claim.pid != pid || claim.owner != owner;
+        claim.pid = pid;
+        claim.owner = owner;
+        claim.paused = false;
+        claim.underlay.clear();
+        claim.underlay.extend(underlay);
+        begin
     }
     pub fn stop(&mut self, out: Output) {
         if let Some(claim) = self.current.remove(&out) {
-            self.yielded.insert((out, claim.pid, claim.owner));
+            claim.dismiss(out, &mut self.yielded);
         }
     }
     pub fn stop_target(&mut self, t: Target) {
@@ -76,7 +108,7 @@ impl Games {
         panels: &scenes::Bank,
     ) {
         self.current.retain(|&out, claim| {
-            if claim.paused || nxp::known(claim.pid) {
+            if claim.paused || nxp::known(claim.pid) || kraken::game_candidate(claim.pid) {
                 return true;
             }
             let owner = match out.dedicated() {
@@ -86,7 +118,7 @@ impl Games {
             if owner == Some(claim.owner) {
                 return true;
             }
-            self.yielded.insert((out, claim.pid, claim.owner));
+            claim.dismiss(out, &mut self.yielded);
             false
         });
     }
@@ -177,7 +209,7 @@ impl Session {
             if keep.contains(&out) {
                 return true;
             }
-            self.games.yielded.insert((out, claim.pid, claim.owner));
+            claim.dismiss(out, &mut self.games.yielded);
             false
         });
         self.end_game_lights(&keep)
@@ -191,19 +223,20 @@ impl Session {
             if claim.pid != pid {
                 return true;
             }
-            self.games.yielded.insert((out, pid, claim.owner));
+            claim.dismiss(out, &mut self.games.yielded);
             false
         });
         self.end_game_lights(&self.games.current.keys().copied().collect())
     }
 
     fn end_game_lights(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
+        let legacy = self.legacy_headsets.end_games(keep);
         let panels = self.panels.end_games(keep);
         let headset = self.headset_lights.end_games(keep);
         if let Some(link) = self.link.as_mut() {
             self.live.end_games(link, keep)?;
         }
-        panels.and(headset)
+        panels.and(headset).and(legacy)
     }
 
     pub(super) fn game_lights(&mut self, feed: &Feed, blocked: &AtomicBool) -> Result<()> {
@@ -234,7 +267,7 @@ impl Session {
                     continue;
                 }
                 #[cfg(windows)]
-                if self.require_app_lighting(pid).is_err() {
+                if self.require_lighting_route(pid, None).is_err() {
                     continue;
                 }
                 let Some(p) = PRODUCTS.get(&pid) else {
@@ -271,7 +304,7 @@ impl Session {
                         continue;
                     }
                     #[cfg(windows)]
-                    if self.require_app_lighting(r.pid).is_err() {
+                    if self.require_lighting_route(r.pid, r.paired()).is_err() {
                         continue;
                     }
                     if let Some(paint) = frames.get(kind) {
@@ -280,8 +313,7 @@ impl Session {
                 }
             }
         }
-        requested
-            .retain(|out, (pid, paint)| !self.games.yielded.contains(&(*out, *pid, paint.owner)));
+        requested.retain(|out, (pid, paint)| self.games.allows(*out, *pid, paint));
         let keep = requested.keys().copied().collect();
         self.games
             .current
@@ -296,7 +328,7 @@ impl Session {
                 self.manage_lighting(false);
                 return ended;
             }
-            let begin = self.games.begin(out, pid, paint.owner);
+            let begin = self.games.begin_frame(out, pid, paint);
             let result = if let Some(target) = out.dedicated() {
                 if self.lighting.overriding(target) {
                     self.games.pause(target);
@@ -311,6 +343,9 @@ impl Session {
                     scope.run(|| {
                         if nxp::known(pid) {
                             self.headset_lights.game(pid, paint, begin)
+                        } else if kraken::game_candidate(pid) {
+                            self.legacy_headsets
+                                .game(pid, paint, begin, self.extra.get(pid))
                         } else {
                             self.panels.game(pid, paint, begin, &self.radios)
                         }
@@ -616,6 +651,68 @@ mod tests {
             s.link.as_mut().unwrap().read_light_raw(zone, 1).unwrap(),
             saved
         );
+    }
+
+    #[test]
+    fn clearing_a_hotkey_cannot_restore_a_dismissed_background() {
+        use crate::chroma::testing::{registration, send, with_server};
+        use serde_json::json;
+
+        with_server(|feed, port| {
+            let open = |name, category| {
+                send(
+                    port,
+                    "POST",
+                    "/razer/chromasdk",
+                    &registration(name, category),
+                )["sessionid"]
+                    .as_u64()
+                    .unwrap() as u16
+            };
+            let fill = |client| {
+                let color = json!({"effect":"CHROMA_STATIC","param":{"color":0x332211}});
+                assert_eq!(
+                    send(client, "PUT", "/chromasdk/keyboard", &color)["result"],
+                    0
+                );
+            };
+            fill(open("Background", "application"));
+            let game = open("Highlights", "game");
+            let event = |name: &str| {
+                assert_eq!(
+                    send(game, "POST", "/chromasdk/event", &json!({"name":name}))["result"],
+                    0
+                );
+            };
+            let keyboard = || feed.snapshot().get(Kind::Keyboard).unwrap().clone();
+            let base = keyboard();
+            event("@Idle_Red;hotkeys=W");
+            let mixed = keyboard();
+            assert_ne!(mixed.owner, base.owner);
+            assert_eq!(
+                mixed.owners().collect::<Vec<_>>(),
+                [mixed.owner, base.owner]
+            );
+            assert_eq!(
+                feed.applications()
+                    .iter()
+                    .filter(|app| app.sending & Kind::Keyboard.bit() != 0)
+                    .count(),
+                2
+            );
+            let mut games = Games::default();
+            let pid = 0x026c;
+            let out = Output::Product(pid);
+            assert!(games.begin_frame(out, pid, &mixed));
+            assert!(!games.begin_frame(out, pid, &mixed));
+            games.stop(out);
+            assert!(!games.allows(out, pid, &mixed));
+            event("@ClearHotkeys");
+            assert_eq!(keyboard().owner, base.owner);
+            assert!(!games.allows(out, pid, &keyboard()));
+            fill(open("A new game", "game"));
+            assert!(games.allows(out, pid, &keyboard()));
+        });
     }
 
     #[test]

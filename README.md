@@ -14,11 +14,14 @@ Full parity still needs work, particularly physical hardware validation, native 
 - **Customize controls.** Remap buttons, assign shortcuts, and set up a second layer with HyperShift.
 - **Build macros.** Record keystrokes and clicks, drag actions to reorder them, fine-tune delays, and add loops or call another macro. Check [where a macro runs](docs/guide.md#macros-in-games) before using it in a game.
 - **Tune performance.** Set DPI stages, adjust scrolling, and switch polling rates when a game runs in full screen.
-- **Manage lighting and power.** [Import Synapse 3 or 4 lighting](docs/guide.md#import-studio-lighting), [match your lights to the screen](docs/guide.md#ambient-in-chroma-studio), [let compatible games control RGB](docs/guide.md#game-lighting), and set brightness, sleep and low-battery thresholds. You can [leave lighting to another RGB app](docs/guide.md#desktop-preferences) for one connection or all devices.
+- **Route app audio.** Use [virtual 7.1 for headphones](docs/system-audio.md) with games, movies and other apps on Windows, macOS and Linux. Discrete surround needs a multichannel playback source. PipeWire can create a temporary one.
+- **Manage lighting and power.** [Import Synapse 3 or 4 lighting](docs/guide.md#import-studio-lighting), [match your lights to the screen](docs/guide.md#ambient-in-chroma-studio), [let compatible games control RGB](docs/game-lighting.md), and set brightness, sleep and low-battery thresholds. You can [leave lighting to another RGB app](docs/guide.md#desktop-preferences) for one connection or all devices.
 
 Search the [device catalog](https://remesis.github.io/UnSynapsed/) by model or USB ID to see what works on your operating system. You can also check **Devices & Modules** in the app or [explore lighting, audio and cooling controls](docs/controls.md).
 
 If a setting doesn’t stick, check [what the save message means](docs/guide.md#checking-a-save) and [preview a device report](docs/guide.md#copy-a-device-report) before sharing it.
+
+Compatible game lighting and audio processing run inside UnSynapsed. Developers can also use the optional [native Chroma kit](integrations/chroma/README.md). Games that require Razer’s signed runtime need support from their developer.
 
 ## Get started
 

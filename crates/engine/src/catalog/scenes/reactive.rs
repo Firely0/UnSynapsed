@@ -397,7 +397,7 @@ mod tests {
                     wiring: None,
                     map: Some(matrix::Map {
                         id,
-                        frames: Ok(()),
+                        frames: Ok(matrix::Coverage::Full),
                         ports: None,
                     }),
                     zones: [(5, Region::new(0x1f, 5, 1 << 8))].into(),
@@ -455,7 +455,7 @@ mod tests {
         assert!(!panel.supports(&Program::Layers(t.clone())));
         panel.map = Some(matrix::Map {
             id: 1,
-            frames: Ok(()),
+            frames: Ok(matrix::Coverage::Full),
             ports: None,
         });
         assert_eq!(panel.stream_layout(&t)?, Some(1));

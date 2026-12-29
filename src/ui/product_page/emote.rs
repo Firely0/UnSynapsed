@@ -1,13 +1,12 @@
 //! Offline display editor. Reading a profile, selecting a frame, previewing
 //! motion or opening an image never starts playback on a device.
-mod canvas;
 use super::*;
+use crate::ui::pixels::{Pen, draw};
 use crate::{
-    catalog::emote::{Animation, Color, Frame as Slide, KEY, MAX, Picture},
+    catalog::emote::{Animation, Frame as Slide, KEY, MAX},
     product::Preference,
     ui::file_browser::{Browser, Kind},
 };
-use canvas::{Pen, draw};
 use std::time::Instant;
 #[derive(Clone, Default)]
 struct Edit {
@@ -77,8 +76,13 @@ impl Editor {
             self.pen.tools(ui);
             ui.add_space(12.);
             ui.vertical_centered(|ui| {
-                self.pen
-                    .canvas(ui, &mut self.now.clip.frames[self.now.index].pixels);
+                self.pen.canvas(
+                    ui,
+                    self.now.clip.frames[self.now.index]
+                        .pixels
+                        .as_flattened_mut(),
+                    8,
+                );
             });
             ui.add_space(8.);
             ui.horizontal_wrapped(|ui| {
@@ -130,7 +134,7 @@ impl Editor {
                         for (j, s) in slides.iter().enumerate() {
                             let (r, resp) =
                                 ui.allocate_exact_size(Vec2::splat(52.), Sense::click());
-                            draw(ui, r.shrink(2.), &s.pixels, 100, 0.);
+                            draw(ui, r.shrink(2.), s.pixels.as_flattened(), 8, 100, 0.);
                             let stroke = if j == i {
                                 GREEN
                             } else if resp.hovered() {
@@ -260,7 +264,14 @@ impl Editor {
             }
             ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(96.), Sense::hover());
-                draw(ui, r, &clip.frames[i].pixels, clip.brightness, 0.6);
+                draw(
+                    ui,
+                    r,
+                    clip.frames[i].pixels.as_flattened(),
+                    8,
+                    clip.brightness,
+                    0.6,
+                );
                 ui.vertical(|ui| {
                     ui.set_max_width(ui.available_width().max(148.));
                     if clip.frames.len() > 1 {
@@ -326,6 +337,8 @@ impl App {
         };
         let connected = self.hardware.connected.contains(&p.pid) && !self.catalog_preview(p.pid);
         let ready = connected && self.pending.is_none();
+        let stream = self.emote_stream.upgrade();
+        let feed = self.room_feed().cloned();
         let ed = &mut self.product.emote;
         ed.load(&name, &original);
         let mut push = Push::None;
@@ -345,13 +358,16 @@ impl App {
                 };
                 ui.add(Label::new(RichText::new(status).size(13.).color(SOFT)).truncate())
                     .on_hover_text(notice(status));
+                if connected && let Some(stream) = &stream {
+                    crate::ui::wireless::link_switch(ui, stream, feed.as_ref());
+                }
                 if ui.available_width() >= 794. {
                     ui.columns(2, |cols| {
                         ed.editor(&mut cols[0], &mut push);
                         ed.monitor(
                             &mut cols[1],
                             ready,
-                            self.emote_running,
+                            stream.is_some(),
                             self.pending.is_none(),
                             &mut push,
                         );
@@ -364,7 +380,7 @@ impl App {
                     ed.monitor(
                         ui,
                         ready,
-                        self.emote_running,
+                        stream.is_some(),
                         self.pending.is_none(),
                         &mut push,
                     );

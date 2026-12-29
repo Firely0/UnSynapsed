@@ -576,6 +576,30 @@ pub(super) fn software_heading(ui: &mut Ui, title: &str) {
     });
     ui.add_space(CARD_HEADER_GAP);
 }
+/// Offer the detailed setup guide without contacting GitHub during rendering.
+/// The caller opens the link through the checked launcher on an explicit click.
+pub(super) fn setup_heading(ui: &mut Ui, title: &str, guide: &str) -> Option<String> {
+    let link = header_row(ui, |ui| {
+        ui.label(RichText::new(uppercase(title)).size(15.).color(GREEN));
+        let repo = crate::update::repository_url()?;
+        let mut link = None;
+        trailing_card_actions(ui, |ui| {
+            let url = || format!("{repo}/blob/main/docs/{guide}.md");
+            if ui
+                .link(RichText::new(tr("Guide")).underline())
+                .on_hover_ui(|ui| {
+                    ui.label(url());
+                })
+                .clicked()
+            {
+                link = Some(url());
+            }
+        });
+        link
+    });
+    ui.add_space(CARD_HEADER_GAP);
+    link.inner
+}
 pub(super) fn product_heading(ui: &mut Ui, name: &str) {
     draw_heading(ui, name.to_uppercase());
 }

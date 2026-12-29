@@ -73,6 +73,126 @@ fn playback_stops_on_failure_and_an_incomplete_picture_never_activates() -> Resu
     screen.tick(due + Duration::from_secs(30))?;
     Ok(())
 }
+// Schedule against a future clock so starting the local server under
+// load cannot count as time spent displaying a frame.
+fn advance_clock(d: &mut Display) {
+    let s = d.0.as_mut().unwrap();
+    let later = Duration::from_secs(60);
+    s.due += later;
+    s.earliest += later;
+    s.sample += later;
+}
+
+#[test]
+fn game_columns_only_during_a_granted_stream_and_resume_the_clip() -> Result<()> {
+    use crate::chroma::testing::{registration, send, with_server};
+    use serde_json::{Value, json};
+
+    let (link, rows) = capture(30);
+    let mut clip = Animation {
+        brightness: 50,
+        ..Default::default()
+    };
+    clip.frames.push(Frame {
+        pixels: [[[246, 88, 2]; 8]; 8],
+        ..Default::default()
+    });
+    let mut d = Display::default();
+    assert!(d.grant().upgrade().is_none());
+    d.start(clip, link)?;
+    advance_clock(&mut d);
+    let grant = d.grant();
+    with_server(|feed, discovery| {
+        let response = send(
+            discovery,
+            "POST",
+            "/razer/chromasdk",
+            &registration("Test", "game"),
+        );
+        let port = response["sessionid"].as_u64().unwrap() as u16;
+        let put = || {
+            assert_eq!(
+                send(
+                    port,
+                    "PUT",
+                    "/chromasdk/chromalink",
+                    &json!({
+                        "effect":"CHROMA_CUSTOM","param":[0x00002a,0x008000,0,0x640000,0x060606]
+                    })
+                )["result"],
+                0
+            )
+        };
+        put();
+        let first = d.deadline().unwrap();
+        d.tick(first).unwrap();
+        assert!(!d.showing_game());
+        let normal = rows.borrow()[5];
+        assert_eq!(normal[13..16], [123, 44, 1]);
+        grant.upgrade().unwrap().follow(Some(feed));
+        assert_eq!(d.deadline(), Some(first + SAMPLE));
+        d.tick(first + SAMPLE).unwrap();
+        assert!(d.showing_game());
+        let expected = [[0, 64, 0], [21, 0, 0], [0, 0, 50], [3, 3, 3]];
+        for report in &rows.borrow()[10..14] {
+            for i in 0..16 {
+                assert_eq!(report[13 + i * 3..16 + i * 3], expected[(i % 8) / 2]);
+            }
+        }
+        // Repeated samples of a static game do not consume HID traffic.
+        d.tick(first + 2 * SAMPLE).unwrap();
+        assert_eq!(rows.borrow().len(), 15);
+        grant.upgrade().unwrap().follow(None);
+        d.tick(first + 3 * SAMPLE).unwrap();
+        assert_eq!(rows.borrow()[15], normal);
+        grant.upgrade().unwrap().follow(Some(feed));
+        d.tick(first + 4 * SAMPLE).unwrap();
+        assert!(d.showing_game());
+        assert_eq!(rows.borrow().len(), 25);
+        assert_eq!(
+            send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+            0
+        );
+    });
+    // Stopping between polls restores the local frame now in the loop.
+    d.stop()?;
+    assert_eq!(rows.borrow()[25], rows.borrow()[0]);
+    assert!(grant.upgrade().is_none());
+    assert!(d.deadline().is_none());
+    Ok(())
+}
+
+#[test]
+fn emote_checking_an_idle_link_does_not_skip_short_local_frames() -> Result<()> {
+    use crate::chroma::testing::with_server;
+    let (link, rows) = capture(15);
+    let mut d = Display::default();
+    let clip = Animation {
+        frames: vec![
+            Frame {
+                ms: 75,
+                ..Default::default()
+            };
+            2
+        ],
+        brightness: 100,
+    };
+    d.start(clip, link)?;
+    advance_clock(&mut d);
+    with_server(|feed, _| {
+        d.grant().upgrade().unwrap().follow(Some(feed));
+        let poll = d.deadline().unwrap();
+        d.tick(poll).unwrap();
+        assert_eq!(rows.borrow().len(), 5);
+        d.tick(poll + Duration::from_millis(25)).unwrap();
+        assert_eq!(rows.borrow().len(), 10);
+        d.tick(poll + Duration::from_millis(100)).unwrap();
+        assert_eq!(rows.borrow().len(), 15);
+    });
+    assert!(d.set(None)?.upgrade().is_none());
+    assert!(d.deadline().is_none());
+    Ok(())
+}
 #[test]
 fn png_gif_profile_roundtrips_and_export_is_non_destructive() -> Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -290,7 +290,7 @@ impl App {
         self.desk.message = Some(s.into());
     }
     pub(super) fn info_dialog(&mut self, ctx: &Context) {
-        if self.report.showing() {
+        if self.report.showing() || self.audio_route.recovery_dialog(ctx) {
             return;
         }
         let Some(message) = self.desk.message.as_ref().map(notice) else {
@@ -593,6 +593,7 @@ impl App {
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(135., 60.);
         let count = usize::from(self.surround.is_some())
+            + usize::from(self.audio_route.active())
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
             + usize::from(self.keyboard_block_status().is_some());
@@ -624,6 +625,18 @@ impl App {
                 tr("Stop Stream Mixer and close audio inputs"),
             ) {
                 s.stop();
+            }
+            start.x += if wide { 115. } else { 36. };
+        }
+        if self.audio_route.active() {
+            if stop_session(
+                ui,
+                start,
+                wide,
+                tr("Surround"),
+                tr("Stop audio preview or routing"),
+            ) {
+                self.audio_route.stop();
             }
             start.x += if wide { 115. } else { 36. };
         }
@@ -712,6 +725,7 @@ impl App {
                     (Screen::Settings, "GENERAL", 75.),
                     (Screen::General, "DEVICES", 75.),
                     (Screen::LightingSettings, "LIGHTING", 75.),
+                    (Screen::AudioSettings, "AUDIO", 68.),
                     (Screen::Profiles, "PROFILES", 85.),
                     (Screen::Integrations, "INTEGRATIONS", 110.),
                     (Screen::AboutSettings, "ABOUT", 75.),

@@ -78,6 +78,7 @@ impl App {
     }
 
     fn end_capture(&mut self) {
+        self.stop_animation_preview();
         #[cfg(target_os = "linux")]
         if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture) {
             s.stop();
@@ -253,6 +254,7 @@ impl App {
     // so cancelling immediately releases startup on all workspaces.
     pub(super) fn confirming_exit(&self) -> bool {
         self.desk.changes.confirming_exit()
+            || self.game_lights.confirm_exit
             || self.confirming_macro_exit()
             || self.confirming_studio_exit()
     }
@@ -265,11 +267,24 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if self.exit_io_pending() {
+        // A just-completed animation save may have cleared the draft.
+        // Drain it first, including while a tray exit skips normal UI ticks.
+        if self.game_library_pending() {
+            self.poll_game_library(ctx, false);
+        }
+        if self.exit_io_pending() || self.game_library_pending() {
             self.exit_after_io = true;
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
+        if self.animation_dirty() {
+            self.game_lights.confirm_exit = true;
+        } else {
+            self.exit_after_animation(ctx);
+        }
+    }
+
+    pub(super) fn exit_after_animation(&mut self, ctx: &Context) {
         if self.dirty() {
             self.confirm_macro_exit();
         } else {

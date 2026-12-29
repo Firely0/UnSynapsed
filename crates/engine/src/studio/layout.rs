@@ -103,10 +103,17 @@ impl Layout {
                 let id = hex(input.next().unwrap());
                 let region = u8::try_from(hex(input.next().unwrap())).unwrap();
                 let scan = hex(input.next().unwrap());
-                let key = if scan == 0 {
-                    None
-                } else {
-                    crate::bindings::keycodes::scan(i64::from(scan & 127), scan > 127).ok()
+                // Keep the five JIS LED identities even when a binding
+                // backend lacks support for the corresponding key.
+                // https://learn.microsoft.com/windows/win32/inputdev/about-keyboard-input
+                let key = match scan {
+                    0 => None,
+                    0x73 => Some(0x87), // International 1, Ro
+                    0x70 => Some(0x88), // International 2, Katakana/Hiragana
+                    0x7d => Some(0x89), // International 3, Yen
+                    0x79 => Some(0x8a), // International 4, conversion
+                    0x7b => Some(0x8b), // International 5, non-conversion
+                    _ => crate::bindings::keycodes::scan(i64::from(scan & 127), scan > 127).ok(),
                 };
                 let groups = u32::from_str_radix(input.next().unwrap(), 16).unwrap();
                 let bounds: [u16; 4] = input

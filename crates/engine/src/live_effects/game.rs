@@ -1,12 +1,49 @@
 //! A game can temporarily cover an existing preview or live effect. Keep
 //! that scene paused and save the exact live color and raw level beneath it.
 use super::*;
-use crate::chroma::Paint;
+use crate::{
+    catalog::{scenes, units::Unit},
+    chroma::{Kind, Paint},
+};
 use std::collections::BTreeSet;
+
+// The game borrows the existing dedicated link. Both a mouse and its
+// dock are tied to the verified physical connection for the whole claim.
+pub(super) struct Layer {
+    paint: Paint,
+    scene: Scene,
+    route: u16,
+    arrival: Option<Unit>,
+}
+
+fn check(link: &Link, connection: u16, arrival: Option<Unit>) -> Result<()> {
+    let pid = route(connection).pid;
+    scenes::require_device_management(pid)?;
+    let master = link.io.paired_receiver().map_or(pid, |r| r.0);
+    ensure!(
+        link.pid == connection
+            && arrival.is_none_or(|unit| unit.pid == master)
+            && scenes::same_arrival(pid, arrival),
+        "Lighting connection changed"
+    );
+    Ok(())
+}
+
+impl Layer {
+    pub(super) fn frame(&mut self, link: &mut Link, slot: u8, full: bool) -> Result<usize> {
+        check(link, self.route, self.arrival)?;
+        self.scene.game_frame(link, slot, &self.paint, full)
+    }
+
+    fn restore(self, link: &mut Link) -> Result<()> {
+        check(link, self.route, self.arrival)?;
+        self.scene.restore(link)
+    }
+}
 
 impl LiveEffects {
     pub fn game_owner(&self, target: Target) -> Option<u64> {
-        self.games.get(&target).map(|(paint, _)| paint.owner)
+        self.games.get(&target).map(|layer| layer.paint.owner)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -40,13 +77,24 @@ impl LiveEffects {
         paint: &Paint,
         begin: bool,
     ) -> Result<()> {
-        if let Some((active, ..)) = self.games.get_mut(&target) {
-            *active = paint.clone();
+        ensure!(
+            paint.owner != 0
+                && matches!(
+                    (target, paint.frame.kind),
+                    (Target::Mouse, Kind::Mouse) | (Target::Dock, Kind::Link)
+                ),
+            "No dedicated lighting target"
+        );
+        if let Some(layer) = self.games.get_mut(&target) {
+            check(link, layer.route, layer.arrival)?;
+            layer.paint = paint.clone();
             return Ok(());
         }
         if !begin {
             return Ok(());
         }
+        let arrival = scenes::lighting_arrival(route(link.pid).pid);
+        check(link, link.pid, arrival)?;
         self.interrupt_ambient(None, Some(target));
         ensure!(
             slot != 0 && self.handoff_slot(link)? == slot,
@@ -97,9 +145,11 @@ impl LiveEffects {
         ensure!(link.slot()? == slot, "The lighting profile changed");
         self.games.insert(
             target,
-            (
-                paint.clone(),
-                Scene {
+            Layer {
+                paint: paint.clone(),
+                route: link.pid,
+                arrival,
+                scene: Scene {
                     program: None,
                     screen: None,
                     slot,
@@ -108,13 +158,13 @@ impl LiveEffects {
                     meter: None,
                     zones,
                 },
-            ),
+            },
         );
         Ok(())
     }
     pub fn stop_game(&mut self, link: &mut Link, target: Target) -> Result<()> {
-        if let Some((_, scene)) = self.games.remove(&target)
-            && let Err(e) = scene.restore(link)
+        if let Some(layer) = self.games.remove(&target)
+            && let Err(e) = layer.restore(link)
         {
             // A foreign change, profile switch or disconnect also invalidates
             // the paused layer. Never restore it over a new owner.

@@ -1,0 +1,93 @@
+# Game lighting
+
+[User guide](guide.md) · [Chroma Studio](controls.md#lighting-and-displays) · [Native integration kit](../integrations/chroma/README.md)
+
+Open **Settings > Lighting**. Keep **Manage device lighting** enabled globally and for the devices you want to use. Close other Chroma servers, enable **Allow Chroma game lighting** and start your game. UnSynapsed must stay running. The tray is fine.
+
+## Will my game work?
+
+| How the game sends colors | What to do |
+| --- | --- |
+| Local [Chroma REST](https://assets.razerzone.com/dev_portal/REST/html/index.html) | Enable the game's own Chroma option. Local HTTP works with the standalone app. |
+| Configurable [Chroma WebSocket](https://assets.razerzone.com/dev_portal/websocket/html/index.html) | Select the loopback address below. Use the secure endpoint for a browser. |
+| A game or plugin you develop | The [native kit](../integrations/chroma/README.md) can send frames, effects, animations and lighting events to the running app. |
+| A game that requires Razer's signed runtime or a fixed vendor service | The developer needs to support a compatible local integration. Enabling this setting alone cannot switch that game over. |
+| No game lighting support | [Ambient](guide.md#ambient-in-chroma-studio) can follow what is on screen on supported systems. It will not receive events such as damage or low health. |
+
+The portable archives include the optional kit in `integrations/chroma/`. On Windows choose `x64` or `Win32` to match the **client**. The Linux kit targets x64. The Mac library is universal. Keep the library beside your own integration. UnSynapsed does not install it, register a system component or change any game files. The standalone downloads, AppImage and in-app updater carry the host itself. The kit is unnecessary for an existing compatible REST game.
+
+Some native clients [validate the Razer signature](https://doc.wyvrn.com/docs/chroma-sdk/chroma-cpp-sdk/#security). UnSynapsed has its own API library and does not supply or impersonate a signed Razer component. Do not replace game or system libraries.
+
+## Control who gets the lights
+
+Settings lists connected clients by the titles they supply. A title can be shared by different clients. Anyone on this computer can use the same title. A client may report that it is in focus.
+
+- **Pause** stops an app from controlling lights while leaving it connected.
+- **Allowed devices** lets you keep a game on the keyboard while another app lights the mouse. Each client can use only the device types it registered.
+- **Priority** lets one app take precedence. Ties favor the client reporting focus, then a game over a background app, then the newer registration. Registering without sending colors does not take the lights from an active client.
+- **Reset** removes that title's saved preferences. You can change saved entries while a client is offline.
+
+Games can send colors for keyboards, mice, headsets, mouse mats, keypads and Chroma Link. UnSynapsed maps them to each connected device's available layout or zones. A game can target a supported model by its public SDK GUID. The virtual Desktop canvas projects onto the requested device classes. It does not know where you physically placed your peripherals.
+
+A **Connected** status confirms the session. **Sending colors** shows the device types the client is driving. The connection still needs a working live lighting route, enabled zones and permission to use them. A device that accepts a static color may not accept live frames. Game colors do not replace onboard profiles.
+
+Mouse mats use the game’s clockwise 15- or 20-position canvas. On the wider Strider Chroma, some neighboring positions share a segment. The app blends them across the 19 lights so single-position effects stay visible.
+
+The original Kraken Kitty uses the [Chroma Link layout introduced in SDK 3.8.6](https://developer.razer.com/works-with-chroma/chroma-sdk-changelog/). A game sending only the headset canvas will miss its separate lighting controller.
+
+For the Chroma Hardware Development Kit (HDK), configure the strips first. The app checks which ports and LEDs are active and applies game colors to those LEDs. It does not rescan the strips or change the port configuration.
+
+The wired DeathAdder Elite can update the wheel and logo up to four times per second. Enable both lights and choose lit effects with brightness above zero before starting a game. The Kraken V4 Pro supports game colors through its OLED hub. USB cable and Bluetooth connections can have different capabilities.
+
+Older Kraken USB headsets with product IDs `0504`, `0510`, `0527` and `0560` share one color across their lights. Use Static or single-color Breathing with a visible color and brightness above zero. The app can send one color change per second, so brief cues can be missed.
+
+Aether lights, Hue Entertainment areas and the Seiren Emote display have a separate **Follow Chroma Link during this stream** option. Start the stream yourself and opt in again after stopping it. A game cannot discover, pair or start these devices.
+
+For the Seiren Emote, play an animation with two or more frames. [Razer’s Chroma Link layout](https://developer.razer.com/works-with-chroma/razer-chroma-led-profiles/) uses channel 1 as the background. Channels 2–5 light pairs of columns from left to right. The game uses the animation’s brightness. The animation keeps its place and becomes visible again when the game stops sending colors or you turn off the option.
+
+Stop game lighting, exit the game or use the device's own lighting controls to take back control. UnSynapsed restores earlier lighting where the route supports it and leaves detected external changes alone. A stalled REST session expires after 15 seconds without a valid request. WebSocket clients use ping and pong to stay connected.
+
+## Use your own animations
+
+**Settings > Lighting > Chroma animations** manages a local event library. Choose **New** and a canvas size, or use **Import** to open a version 1 `.chroma` file. You can work offline with game and device lighting turned off. **Play** previews the animation in the app. **Test lights for 10 seconds** sends it to compatible lights when game lighting is enabled.
+
+Choose **Edit** on a saved or imported clip. Paint individual pixels, change the frame duration in milliseconds, and add, duplicate or move frames. **Undo** and **Redo** keep up to 12 steps. **Save changes** replaces only the selected event and device layout. Use **Save as copy** and give the new clip its own event name to keep both.
+
+A [native client](../integrations/chroma/README.md#sending-a-clip-to-the-editor) can offer a single animation while game lighting is on. Close any open clip and select **Receive from** for the client you expect. Apps supply their own names. You have 60 seconds to start and finish the transfer. Only approve a source you trust. The result opens as an unsaved draft. Games cannot read your library or write changes back to the source file.
+
+A game can also use built-in events from the [WYVRN lighting library](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/). UnSynapsed draws its own effects. An animation you import takes priority over the built-in effect for the same name and layout. For example, `@Red_Solid_Chroma;hotkeys=W,A,S,D` highlights those four keys. `@ClearHotkeys` reveals the underlying lighting.
+
+Set **Event name** to the exact event the client sends, then choose **Save**. For example, save a keyboard animation and a mouse animation as `Shield_ON`. Sending `Shield_ON` starts both for a game that registered both classes. `Shield_OFF` stops the loop. Use the base name for events with a `_Chroma` suffix. Names are case-sensitive. A game sending only pixel colors does not trigger named events.
+
+A library can hold up to 128 clips and 64 MiB of decoded data. Individual files are limited to 16 MiB, 32,768 frames and an hour. **Export** saves a separate copy. **Remove** requires confirmation. Back up the `game-lighting` folder with your local library. Games cannot pass a file path, start another program or modify that library.
+
+**Chroma Studio** can also import an animation as an editable timeline on a matching layout and export a supported timeline to a `.chroma` file. Studio has a limit of 32 layers and 300 seconds. Use the event library for longer or more complex clips. Keep your original Studio backup to preserve layers, names and target choices. The animation format stores colors and timing for one canvas.
+
+Built-in [WYVRN lighting events](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/) use local color interpretations. Key prompts and cooldowns affect lighting only. They do not monitor or press keys. Haptic-only events do not produce an RGB effect.
+
+## Local endpoints for developers
+
+The host runs only when enabled. **Running** lists the available transports.
+
+| Transport | Address | Availability |
+| --- | --- | --- |
+| HTTP | `http://127.0.0.1:54235/razer/chromasdk` | Local clients |
+| [WebSocket](https://github.com/razerofficial/ChromaCommon/blob/72fccc965bb3ebf3393956a4161237032f3edf85/src/client_ws.js#L20-L21) | `ws://127.0.0.1:13337/razer/chromasdk` | Local native clients, including when TLS is enabled |
+| HTTPS | `https://localhost:54236/razer/chromasdk` | Explicit TLS configuration |
+| Secure WebSocket | `wss://localhost:13339/razer/chromasdk` | Available alongside the native socket with TLS configured |
+
+A GET on the REST discovery endpoint returns the wire revisions in `version`, `core` and `device`. The provider identifies itself as UnSynapsed. Native HTTP/1.1 clients can use a fixed length or stream a POST or PUT using chunked transfer encoding. Use plain chunks without extensions or trailers. Requests are limited to 2 MiB of JSON.
+
+For REST, POST a JSON registration with a title, a category (`game` or `application`) and a `device_supported` array. Use the returned instance URI for effects and `PUT /heartbeat`. Delete that instance to release it. Stored IDs are private to a session. The host allows up to eight simultaneous registrations. Use `POST /event` on the instance with a JSON body such as `{"name":"Shield_ON"}` for a named event. For WebSocket, send a registration first, then JSON frames with an `endpoint`, `effect` and the corresponding parameters. WebSocket uses direct frames, without the REST effect store.
+
+The host accepts both `{"effect":"CHROMA_STATIC","param":{"color":255}}` and [Colore’s numeric form](https://github.com/chroma-sdk/Colore/blob/db4fdf039b9bada64ede59d590466f48d37bfab6/src/Colore/Serialization/MouseStaticConverter.cs#L52-L57) with `"param":255`. Both mean red. It can also render [older Unity REST effects](https://github.com/tgraupmann/UnityRESTChromaSDK#chroma_breathing) such as breathing, spectrum cycling and wave. UnSynapsed supplies the animation timing. Game lighting does not monitor key presses for reactive effects.
+
+Native requests must omit browser metadata. Some libraries, including Node’s built-in `fetch`, add `Sec-Fetch-Mode` automatically. For a Node-based native client, use `node:http` or `node:https`. For a website, follow the browser steps below.
+
+No LAN connections are accepted. Native software on the same computer can send lighting without a password while the service is enabled. Native queries can report a permitted device type and the number of available units for a public model. They do not expose serial numbers or device paths. The separate [local automation API](local-api.md) has its own controls and permissions.
+
+To enable TLS, set `UNSYNAPSED_CHROMA_TLS_DIR` to an absolute local directory containing `cert.pem` (the chain for localhost) and `key.pem` (the corresponding private key). Keep that directory private. Supply a certificate your client already trusts. UnSynapsed does not install certificates or change the trust store. Invalid material leaves secure endpoints unavailable and prevents a fallback to a plaintext WebSocket. HTTP on the separate discovery port remains local.
+
+Browser access is off by default. With TLS configured, `UNSYNAPSED_CHROMA_WEB_ORIGIN` can allow one exact HTTPS origin, including a nondefault port when needed, with no path or wildcard. Use credential-free JSON requests from that origin. The browser may require additional permission for local connections. Browser sessions cannot query device inventory. Restart the app after changing environment variables.
+
+If the listener cannot start, close other Chroma servers and retry. On Windows, error 10013 can also mean the port is reserved. Leave game lighting off if you only need standalone Studio effects or Ambient.

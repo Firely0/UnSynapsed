@@ -54,6 +54,9 @@ pub(super) struct Browser {
     batteries: std::collections::BTreeMap<u16, (u8, bool)>,
     pub(super) plates: std::collections::BTreeMap<u16, u8>,
     pub lighting_rules: crate::catalog::scenes::adaptive::Status,
+    // The worker releases a reset hold on a manual lighting edit. The UI's
+    // separate startup guard must still prevent old scenes from resuming.
+    pub game_lighting_holds: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub desktop_power_capabilities: unsynapsed_base::power_events::Capabilities,
     pub power_rules: crate::catalog::system::follow::Active,

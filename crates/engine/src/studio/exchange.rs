@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+pub mod animation;
 mod chroma;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const PREVIEW: &str = " supports offline preview only in Studio.";
@@ -172,6 +173,11 @@ pub struct Review {
     pub sources: BTreeMap<usize, String>,
 }
 
+/// A display label only. Keep the actual path separate for file I/O.
+pub fn file_label(path: &Path) -> String {
+    clean_label(&path.file_name().unwrap_or_default().to_string_lossy(), 128)
+}
+
 pub fn review(paths: &[PathBuf]) -> Result<Review> {
     ensure!((1..=MAX_FILES).contains(&paths.len()), BATCH_LIMIT);
     ensure!(
@@ -204,7 +210,7 @@ pub fn review(paths: &[PathBuf]) -> Result<Review> {
         let parsed = parse(&bytes, native, &mut xml_left);
         if paths.len() > 1 {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
-            let label = clean_label(&file, 128);
+            let label = file_label(path);
             out.sources.insert(out.entries.len(), label);
             match parsed {
                 Ok(mut rows) => {

@@ -39,6 +39,10 @@ impl Claim {
         previous: Option<&Self>,
         next: Effect,
     ) -> Result<Self> {
+        ensure!(
+            crate::catalog::scenes::same_arrival(unit.pid, Some(unit)),
+            "The headset changed"
+        );
         let mut board = Board(port);
         let serial = board.identify()?;
         if let Some(old) = previous {
@@ -102,7 +106,8 @@ impl Claim {
 
     fn restore(&self, board: &mut Board<'_, impl Read + Write>) -> Result<()> {
         ensure!(
-            board.identify()? == self.serial
+            crate::catalog::scenes::same_arrival(self.unit.pid, Some(self.unit))
+                && board.identify()? == self.serial
                 && board.read(Query::Level)? == State::Level(self.level)
                 && board.lighting()? == self.last,
             "Headset or lighting changed. The current effect was left alone."

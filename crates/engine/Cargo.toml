@@ -39,6 +39,10 @@ snap.workspace = true
 tempfile.workspace = true
 ureq.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
+tokio-tungstenite.workspace = true
+tokio-rustls.workspace = true
+futures-util.workspace = true
 zip.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

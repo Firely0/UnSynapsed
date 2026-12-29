@@ -36,6 +36,7 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::LightingScenes, "Lighting scenes"),
     (Screen::SyncLighting, "Sync lighting"),
     (Screen::StartupLighting, "Startup lighting"),
+    (Screen::AudioSettings, "System audio"),
 ];
 
 fn shortcut_screen(id: usize) -> Option<Screen> {
@@ -104,6 +105,10 @@ struct Preferences {
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     lighting_excluded: std::collections::BTreeSet<String>,
     game_lighting: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    game_lighting_rules: crate::chroma::Rules,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_audio: Option<crate::ui::audio_route::Preferences>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
@@ -200,6 +205,8 @@ impl Default for Preferences {
             manage_lighting: true,
             lighting_excluded: Default::default(),
             game_lighting: false,
+            game_lighting_rules: Default::default(),
+            system_audio: None,
             closed_tabs: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
@@ -314,6 +321,14 @@ impl Preferences {
             "Invalid global shortcuts"
         );
         value.mixer.validate()?;
+        ensure!(
+            crate::chroma::valid_rules(&value.game_lighting_rules),
+            "Invalid lighting setting"
+        );
+        ensure!(
+            value.system_audio.is_none_or(|s| s.valid()),
+            "Invalid audio settings."
+        );
         ensure!(
             value
                 .global
@@ -815,6 +830,18 @@ impl App {
         let mut next = self.desk.prefs.data.clone();
         next.game_lighting = enabled && next.manage_lighting;
         self.persist_preferences(next)
+    }
+
+    pub(in crate::ui) fn game_rules(&self) -> &crate::chroma::Rules {
+        &self.desk.prefs.data.game_lighting_rules
+    }
+    pub(in crate::ui) fn save_game_rules(&mut self, rules: crate::chroma::Rules) -> bool {
+        if !crate::chroma::valid_rules(&rules) {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.game_lighting_rules = rules;
+        self.store_preferences(next)
     }
 
     pub(in crate::ui) fn finish_welcome(&mut self) -> bool {
@@ -1508,7 +1535,7 @@ impl App {
                 );
             }
             if let Some(status) = self.devices.api.status(self.devices.game_lighting) {
-                caption(ui, tr(status));
+                caption(ui, status);
             }
         });
     }
@@ -1576,6 +1603,35 @@ impl App {
             Self::lighting_left_settings,
             Self::lighting_integration_settings,
         );
+    }
+
+    pub(in crate::ui) fn audio_preferences(&mut self, ui: &mut Ui) {
+        self.settings_columns(
+            ui,
+            Self::audio_source_settings,
+            Self::audio_processing_settings,
+        );
+    }
+
+    pub(in crate::ui) fn sound_settings(&self) -> crate::ui::audio_route::Preferences {
+        self.desk
+            .prefs
+            .data
+            .system_audio
+            .filter(|s| s.valid())
+            .unwrap_or_default()
+    }
+
+    pub(in crate::ui) fn save_sound_settings(
+        &mut self,
+        settings: crate::ui::audio_route::Preferences,
+    ) -> bool {
+        if !settings.valid() {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.system_audio = Some(settings);
+        self.store_preferences(next)
     }
 
     fn lighting_left_settings(&mut self, ui: &mut Ui) {
@@ -1801,8 +1857,9 @@ impl App {
     fn chroma_lighting_settings(&mut self, left: &mut Ui) {
         let enabled = !self.hardware.lighting_disabled;
         let ready = self.pending.is_none() && !self.writes.in_progress();
+        let mut guide = None;
         compact_card(left, |ui| {
-            heading(ui, "Chroma");
+            guide = setup_heading(ui, "Chroma", "game-lighting");
             let mut games = self.devices.game_lighting;
             if ui
                 .add_enabled(
@@ -1816,7 +1873,7 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "Let local games and apps using the Chroma REST API temporarily control supported lights. Keep UnSynapsed running, even in the tray.",
+                    "Let compatible apps control supported lights through the local Chroma service. Keep UnSynapsed running, even in the tray.",
                 ),
             );
             if let Some(preference) = self.devices.lighting_retry {
@@ -1836,20 +1893,23 @@ impl App {
             });
             if games
                 && enabled
-                && let Some(feed) = self.worker.chroma.get()
+                && let Some(feed) = self.worker.chroma.get().cloned()
             {
-                let status = feed.status();
-                // App names are supplied by games and may themselves match
-                // UI messages. Translate only our own startup and error text.
-                if status.starts_with("Connected · ") {
-                    caption(ui, status);
-                } else {
-                    caption(ui, notice(status));
-                }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs(1));
+                self.game_lights.applications(ui, &feed);
             }
         });
+        if let Some(url) = guide {
+            self.open_website(url);
+        }
+        // Editing and exporting a draft stay available without permission
+        // for the local service or any device lighting.
+        self.game_lights.library_card(
+            left,
+            self.worker
+                .chroma
+                .get()
+                .filter(|_| enabled && self.devices.game_lighting),
+        );
     }
 
     fn lighting_integration_settings(&mut self, ui: &mut Ui) {
@@ -3370,6 +3430,32 @@ mod tests {
             shortcut_screen(restored.pages[3]),
             Some(Screen::StartupLighting)
         );
+    }
+
+    #[test]
+    fn system_audio_is_available_without_a_razer_device_or_playback_grant() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        assert_eq!(shortcut_screen(36), Some(Screen::AudioSettings));
+        app.go(Screen::AudioSettings);
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 890.))),
+                ..Default::default()
+            },
+            |ui| app.audio_preferences(ui),
+        );
+        for label in ["SYSTEM AUDIO", "INPUT CHANNELS", "Refresh devices"] {
+            assert_eq!(text_rects(&frame, label).len(), 1, "{label}");
+        }
+        // Every input has a meter. Directional speakers also have a handle.
+        for label in crate::catalog::levels::surround::system::CHANNELS {
+            let expected = if label == "LFE" { 1 } else { 2 };
+            assert_eq!(text_rects(&frame, label).len(), expected, "{label}");
+        }
+        assert!(!app.audio_route.active());
+        assert!(app.pending.is_none() && app.scan.is_none());
     }
 
     #[test]

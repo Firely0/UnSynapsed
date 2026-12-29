@@ -1,9 +1,12 @@
 //! DeathAdder Elite (005C) logo and wheel on the direct USB connection.
 //! The two fixed 0F/84 brightness selectors already in the catalog remain
 //! independent. Only accept live (slot zero) effects that round-trip on both
-//! LEDs. No Chroma endpoint is added for Studio, games or saved profiles.
+//! LEDs. The temporary game player reuses this same checked one-zone
+//! edit. There is no matrix, Studio endpoint or saved-profile effect.
 use super::{Change, Control, Link, Readings, Value, effect_control, presets, region_records};
 use anyhow::{Context, Result, ensure};
+mod game;
+pub(super) use game::Game;
 
 pub(super) const PID: u16 = 0x005c;
 const TX: u8 = 0x3f;
@@ -77,6 +80,26 @@ fn check_levels(l: &mut Link, allowed: &[(Control, Value)]) -> Result<()> {
 }
 
 pub(super) fn apply(l: &mut Link, allowed: &[(Control, Value)], change: Change) -> Result<()> {
+    apply_checked(l, allowed, change, |_| Ok(()))
+}
+
+// Keep the dedicated game's two-effect and two-level receipt separate
+// from the rest of the mouse editor. Never infer an effect from a level.
+fn snapshot(l: &mut Link) -> Result<[(Control, Value); 4]> {
+    let [wheel, logo] = effects(l)?;
+    let level = |l: &mut Link, zone| {
+        let control = brightness(zone);
+        control.read(l).map(|value| (control, value))
+    };
+    Ok([wheel, logo, level(l, 1)?, level(l, 4)?])
+}
+
+fn apply_checked(
+    l: &mut Link,
+    allowed: &[(Control, Value)],
+    change: Change,
+    authorize: impl FnOnce(&mut Link) -> Result<()>,
+) -> Result<()> {
     let Control::Effect { zone, .. } = change.control else {
         anyhow::bail!("Unknown lighting zone")
     };
@@ -96,6 +119,7 @@ pub(super) fn apply(l: &mut Link, allowed: &[(Control, Value)], change: Change) 
         .context("Lighting capabilities changed")?;
     target.1 = change.next;
     let data = presets::data(0, zone, change.next)?;
+    authorize(l)?;
     let ack = l.request(TX, 15, 2, data.len() as u8, &data);
     // A missing reply can still mean success. Re-read both zones before
     // deciding. Never retry the write or roll over someone else's change.
@@ -114,9 +138,14 @@ mod tests {
     use crate::catalog::{PRODUCTS, Session, presets::Preset, read_controls_with, restore, scenes};
     use crate::link::Transport;
     use std::{cell::RefCell, rc::Rc};
+    mod games;
+
+    type Handoff = Box<dyn FnOnce(&mut Mouse)>;
 
     #[derive(Default)]
     struct Mouse {
+        reports: usize,
+        after_first: Option<Handoff>,
         paired: bool,
         regions: Vec<u8>,
         masks: [Vec<u8>; 2],
@@ -145,6 +174,7 @@ mod tests {
         fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
             assert_eq!((packet[1], packet[6]), (0x3f, 15));
             let mut m = self.0.borrow_mut();
+            m.reports += 1;
             let index = |zone| match zone {
                 1 => 0,
                 4 => 1,
@@ -169,6 +199,15 @@ mod tests {
                 }
                 _ => panic!("Unexpected lighting command {:?}", &packet[5..12]),
             };
+            // Intervention after the final level read of the first edit.
+            // Its verified reply is already frozen, the next edit must
+            // independently check both lights before doing anything.
+            if m.writes.len() == 1
+                && matches!(&packet[5..], [3, 15, 0x84, 1, 4, ..])
+                && let Some(change) = m.after_first.take()
+            {
+                change(&mut m);
+            }
             self.1 = *packet;
             self.1[0] = 2;
             self.1[5] = result.len() as u8;
@@ -181,11 +220,15 @@ mod tests {
         }
     }
 
-    fn inspect(m: &Rc<RefCell<Mouse>>) -> Session {
-        let mut l = Link {
+    fn link(m: &Rc<RefCell<Mouse>>) -> Link {
+        Link {
             pid: PID,
             io: Box::new(Usb(m.clone(), [0; 90])),
-        };
+        }
+    }
+
+    fn inspect(m: &Rc<RefCell<Mouse>>) -> Session {
+        let mut l = link(m);
         let rows = read_controls_with(&PRODUCTS[&PID], &mut l, |c, l| match c {
             Control::Brightness { .. } | Control::Effect { .. } => c.read(l),
             _ => Ok(Value::Brightness(0)), // Keep the simulation on the lighting path.

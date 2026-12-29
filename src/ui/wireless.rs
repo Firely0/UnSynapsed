@@ -5,7 +5,57 @@ mod hue;
 pub(super) use hue::HueSettings;
 mod lighting;
 mod room;
+use crate::chroma::Feed;
 use crate::pairing::{Inventory as Radios, KEYBOARDS, Kind, MICE, RECEIVERS, supports};
+
+// Consent belongs to the running area or lamp, never to an IP address,
+// a saved effect or a future connection. No worker request on toggle.
+pub(super) fn link_switch(ui: &mut Ui, link: &wifi::GameLink, feed: Option<&Feed>) {
+    let mut follow = link.enabled();
+    let available = feed.is_some_and(Feed::listening);
+    ui.add_enabled_ui(available || follow, |ui| {
+        if field_switch(ui, &mut follow, tr("Follow Chroma Link during this stream")).changed() {
+            link.follow(if follow { feed } else { None });
+        }
+    });
+    if !available {
+        if let Some(feed) = feed {
+            caption(ui, notice(feed.status()));
+        } else {
+            caption(
+                ui,
+                tr("Turn on game lighting in Settings to use Chroma Link."),
+            );
+        }
+    }
+}
+
+impl App {
+    pub(super) fn room_feed(&self) -> Option<&Feed> {
+        // Only the primary editor owns desktop preferences. All windows
+        // receive its effective grant, including a failed-save opt-out.
+        if self.devices.game_lighting
+            && !self.hardware.lighting_disabled
+            && self.devices.lighting_retry.is_none()
+        {
+            self.worker.chroma.get()
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::ui) fn streaming_link(&self) -> bool {
+        self.wifi
+            .hue
+            .game_link()
+            .is_some_and(wifi::GameLink::enabled)
+            || self.wifi.room.streaming_link()
+            || self
+                .emote_stream
+                .upgrade()
+                .is_some_and(|link| link.enabled())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct PairDialog {
@@ -831,12 +881,95 @@ impl App {
         self.wifi.show(ctx);
         if self.wifi.hue.open {
             let mut hue = std::mem::take(&mut self.wifi.hue);
-            hue.show(ctx, self.timelines());
+            hue.show(ctx, self.timelines(), self.room_feed());
             self.wifi.hue = hue;
         }
         if self.wifi.hue.presets_dirty && !ctx.input(|i| i.pointer.primary_down()) {
             self.wifi.hue.presets_dirty = false;
             self.wifi.hue.save_failed = !self.save_hue_settings();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn room_link_switch_needs_a_live_host_and_an_explicit_click_each_stream() {
+    use crate::chroma::testing::{send, with_server};
+    let ctx = Context::default();
+    style::configure(&ctx);
+    let lamp = wifi::GameLink::default();
+    let draw = |feed: Option<&Feed>, events| {
+        offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                link_switch(ui, &lamp, feed);
+            },
+        )
+    };
+    let pos = pos2(16., 13.);
+    let click = || {
+        let mut events = vec![Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }));
+        events
+    };
+    draw(None, vec![]);
+    draw(None, click());
+    assert!(!lamp.enabled());
+    with_server(|feed, port| {
+        let _ = send(port, "GET", "/razer/chromasdk", &serde_json::Value::Null);
+        draw(Some(feed), vec![]);
+        assert!(!lamp.enabled());
+        draw(Some(feed), click());
+        assert!(lamp.enabled());
+        assert!(!wifi::GameLink::default().enabled());
+        draw(Some(feed), click());
+        assert!(!lamp.enabled());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn room_link_controls_fit_the_narrow_hue_panel_in_every_language() {
+    let ctx = Context::default();
+    style::configure(&ctx);
+    for &language in Language::ALL {
+        language.activate();
+        configure_fonts(&ctx);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(285., 300.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        let frame = offscreen_frame(&ctx, input, |ui| {
+            link_switch(ui, &wifi::GameLink::default(), None)
+        });
+        for key in [
+            "Follow Chroma Link during this stream",
+            "Turn on game lighting in Settings to use Chroma Link.",
+        ] {
+            let label = tr(key);
+            if language != Language::English {
+                assert_ne!(label, key, "{language:?}");
+            }
+            let fits = frame.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == label
+                        && s.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect()))
+            });
+            assert!(fits, "{} {key}", language.code());
         }
     }
 }

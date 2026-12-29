@@ -73,7 +73,7 @@ impl<T: Read + Write> Session<T> {
     }
     pub(super) fn acquire(&mut self, light: Light) -> Result<[u8; 6]> {
         ensure!(
-            self.is_aether() && light.pid != 0x30c && self.owner.is_none(),
+            self.is_aether() && room_lights::supports_stream(light.pid) && self.owner.is_none(),
             "This light does not support an Aether session"
         );
         self.verify(light)?;

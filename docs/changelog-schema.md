@@ -19,7 +19,7 @@ Each field in `targets` contains 1–32 distinct strings. An entry matches when 
 | Field | Supported values |
 | --- | --- |
 | `categories` | `mice`, `keyboards`, `keypads`, `gamepads`, `headsets`, `mouse-docks`, `mouse-mats`, `rgb-controllers`, `accessories` |
-| `capabilities` | `polling-rate`, `high-polling-rate`, `smart-polling`, `dpi`, `sensitivity-stages`, `on-the-fly-sensitivity`, `sensitivity-clutch`, `button-mapping`, `linked-onboard-slots`, `wayland-game-input`, `multimedia-row`, `snap-tap`, `software-snap-tap`, `studio-lighting`, `ambient-lighting`, `sleep-lighting`, `rgb-lighting`, `lighting-effects`, `brightness`, `idle-lighting`, `smart-dimming`, `battery`, `oled`, `scroll-wheel`, `smart-reel`, `calibration` |
+| `capabilities` | `polling-rate`, `high-polling-rate`, `smart-polling`, `dpi`, `sensitivity-stages`, `on-the-fly-sensitivity`, `sensitivity-clutch`, `button-mapping`, `linked-onboard-slots`, `wayland-game-input`, `multimedia-row`, `snap-tap`, `software-snap-tap`, `studio-lighting`, `game-lighting`, `ambient-lighting`, `sleep-lighting`, `rgb-lighting`, `lighting-effects`, `brightness`, `idle-lighting`, `smart-dimming`, `battery`, `oled`, `scroll-wheel`, `smart-reel`, `calibration` |
 | `connections` | `wired`, `receiver`, `bluetooth` |
 | `platforms` | `windows`, `macos`, `linux` |
 | `models` | Full [catalog names](../devices/catalog.tsv), up to 120 bytes each. ASCII case is ignored. |
@@ -27,7 +27,7 @@ Each field in `targets` contains 1–32 distinct strings. An entry matches when 
 
 Use `linked-onboard-slots` for connections that can list multiple stored profiles, `wayland-game-input` for the Linux USB input routes in the catalog and `multimedia-row` for software F1–F11 shortcuts. Use `idle-lighting` for the display and idle controls shown by the editor.
 
-For changes specific to desktop playback, use `software-snap-tap` to exclude firmware-only routes. Use `studio-lighting`, `ambient-lighting` or `sleep-lighting` for those features. A device with a brightness control may lack a compatible live lighting route. These filters check catalog eligibility. Device responses, display sharing and OS power notifications still determine what can run.
+For changes specific to desktop playback, use `software-snap-tap` to exclude firmware-only routes. Use `studio-lighting`, `game-lighting`, `ambient-lighting` or `sleep-lighting` for those features. A device with a brightness control may lack a compatible live lighting route. These filters check catalog eligibility. Device responses, display sharing and OS power notifications still determine what can run.
 
 The aliases `wireless` and `chroma` mean `receiver` and `rgb-lighting` respectively. Bluetooth has its own group value. A generic `Main` catalog entry can be a radio-only device, so `wired` matches only explicit USB variants and known cable routes. Use `pids` for narrow fixes, especially when the same name spans multiple connections. Highlighting an entry never enables a device command.
 

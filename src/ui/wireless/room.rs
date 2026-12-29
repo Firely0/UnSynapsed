@@ -16,6 +16,12 @@ pub(super) struct Room {
     rules_preview: Option<Options>,
 }
 impl Room {
+    pub(super) fn streaming_link(&self) -> bool {
+        self.controllers
+            .values()
+            .filter_map(Control::game_link)
+            .any(wifi::GameLink::enabled)
+    }
     pub(super) fn active(&self, light: Light) -> bool {
         self.controllers.contains_key(&light.key())
     }
@@ -260,6 +266,11 @@ impl App {
                             tr("Enable override to use Studio effects or identify sections. Direct changes to the lamp’s own settings stay on the lamp.")
                         },
                     );
+                    if control && !waiting
+                        && let Some(link) = self.wifi.room.controllers.get(&key).and_then(Control::game_link)
+                    {
+                        link_switch(ui, link, self.room_feed());
+                    }
                 });
             }
             ui.add_enabled_ui(!waiting && control == owns, |ui| {

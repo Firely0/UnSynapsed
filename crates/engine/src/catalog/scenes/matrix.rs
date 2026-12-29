@@ -8,6 +8,8 @@ use crate::studio::{
     layout::{self, Cell, Layout},
 };
 
+mod hdk;
+
 pub(super) const CUSTOM: Value = Value::Effect(8, [0; 3]);
 
 /// A zone can still play quick effects when per-LED playback is unavailable.
@@ -22,10 +24,16 @@ pub enum FrameIssue {
     Dimensions([u8; 2]),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coverage {
+    Full,
+    Hdk([u8; 4]),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Map {
     pub(super) id: u8,
-    pub(super) frames: Result<(), FrameIssue>,
+    pub(super) frames: Result<Coverage, FrameIssue>,
     pub(super) ports: Option<strips::Ports>,
 }
 fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
@@ -106,7 +114,7 @@ fn verify(
     zones: &BTreeMap<u8, Region>,
     layout: &Layout,
     inventory: Option<strips::Ports>,
-) -> Result<(), FrameIssue> {
+) -> Result<Coverage, FrameIssue> {
     if let Some(spec) = legacy_matrix::find(l.pid) {
         let (&id, zone) = zones.first_key_value().ok_or(FrameIssue::OtherRegions)?;
         if zones.len() != 1 || (layout.rows, layout.cols) != spec.size {
@@ -120,7 +128,7 @@ fn verify(
         if size != spec.size {
             return Err(FrameIssue::Dimensions([size.1, size.0]));
         }
-        return Ok(());
+        return Ok(Coverage::Full);
     }
     // These captures are for the direct USB backlight.
     // A different selector or another region cannot share this map.
@@ -139,6 +147,9 @@ fn verify(
         FrameIssue::Unverified
     })?;
     let raw = crate::catalog::region_records(&raw).map_err(|_| FrameIssue::Unverified)?;
+    if l.pid == strips::HDK {
+        return hdk::verify(l, tx, zones, layout, raw);
+    }
     if super::super::aggregate_argb(l.pid, tx, raw) {
         // One 6 x 80 report describes the full controller, not a single
         // port. Require precisely the active ports and the same dimensions
@@ -174,7 +185,7 @@ fn verify(
                 }
             }
         }
-        return Ok(());
+        return Ok(Coverage::Full);
     }
     if zones.values().any(|r| r.shared_argb) || zones.is_empty() || raw.len() != zones.len() * 5 {
         return Err(FrameIssue::OtherRegions);
@@ -233,7 +244,7 @@ fn verify(
             }
         }
     }
-    Ok(())
+    Ok(Coverage::Full)
 }
 
 // One confirmed selector-zero transition belongs to every active port.
@@ -371,6 +382,7 @@ fn direct_blackwidow_tkl(l: &Link) -> bool {
 
 pub(super) struct Stream {
     tx: u8,
+    coverage: Coverage,
     layout: std::sync::Arc<Layout>,
     ports: Option<(strips::Ports, port::OutputPort)>,
     id: u8,
@@ -426,10 +438,12 @@ impl Stream {
             Some(layout) => std::sync::Arc::new(layout),
             None => layout::shared(model, id).context("Missing lighting layout")?,
         };
-        ensure!(
-            layout.frames && panel.lighting_map() == Some((id, true)),
-            "Check the lighting layout and live frame support"
-        );
+        let coverage = panel
+            .map
+            .as_ref()
+            .filter(|map| layout.frames && map.id == id)
+            .and_then(|map| map.frames.ok())
+            .context("Check the lighting layout and live frame support")?;
         let tx = panel.zones.values().next().context("No lighting zones")?.tx;
         let ports = if strips::spec(panel.pid).is_some() {
             let ports = panel
@@ -441,8 +455,13 @@ impl Stream {
         } else {
             None
         };
+        ensure!(
+            matches!(coverage, Coverage::Hdk(_)) == (panel.pid == strips::HDK),
+            "Lighting layout changed"
+        );
         Ok(Self {
             ports,
+            coverage,
             reactive: None,
             layout,
             tx,
@@ -468,7 +487,12 @@ impl Stream {
                 press,
                 elapsed: elapsed.as_ref().map(|times| times.as_slice()),
             };
-            t.pixel_with_keys(ms, zone(cell, &self.ids), &self.layout, cell, peak, keys)
+            let id = if matches!(self.coverage, Coverage::Hdk(_)) && !self.ids.contains(&5) {
+                26 + (cell.leds[0] / 32) as u8
+            } else {
+                zone(cell, &self.ids)
+            };
+            t.pixel_with_keys(ms, id, &self.layout, cell, peak, keys)
         })
     }
     pub(super) fn game_image(&self, frame: &crate::chroma::Frame) -> Result<Vec<u8>> {
@@ -622,7 +646,7 @@ impl Stream {
                     probe(l, &regions)
                         == Some(Map {
                             id: self.id,
-                            frames: Ok(()),
+                            frames: Ok(self.coverage),
                             ports: self.ports.as_ref().map(|(p, _)| *p),
                         }),
                     "Lighting layout changed"
@@ -656,6 +680,24 @@ impl Stream {
         Ok(())
     }
 
+    pub(super) fn verify_layout(&self, l: &mut Link, zones: &BTreeMap<u8, Zone>) -> Result<()> {
+        let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
+        let observed = probe(l, &regions);
+        let expected = Some(Map {
+            id: self.id,
+            frames: Ok(self.coverage),
+            ports: self.ports.as_ref().map(|(p, _)| *p),
+        });
+        if frame_debug(l.pid) && observed != expected {
+            eprintln!(
+                "[FRAME {:04X}] layout check FAILED observed={observed:?} expected={expected:?}",
+                l.pid
+            );
+        }
+        ensure!(observed == expected, "Lighting layout changed");
+        Ok(())
+    }
+
     pub(super) fn update(
         &mut self,
         l: &mut Link,
@@ -673,20 +715,18 @@ impl Stream {
                 .refresh
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if refresh {
-            let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
-            let observed = probe(l, &regions);
-            let expected = Some(Map {
-                id: self.id,
-                frames: Ok(()),
-                ports: self.ports.as_ref().map(|(p, _)| *p),
-            });
-            if frame_debug(l.pid) && observed != expected {
-                eprintln!(
-                    "[FRAME {:04X}] layout check FAILED observed={observed:?} expected={expected:?}",
-                    l.pid
-                );
-            }
-            ensure!(observed == expected, "Lighting layout changed");
+            self.verify_layout(l, zones)?;
+        }
+        // Staged keyboards check every register before staging their next
+        // picture. Only an already confirmed custom mode may follow dimming.
+        let follow_levels = !crate::studio::quick::handles(l.pid)
+            && level
+                .as_ref()
+                .is_some_and(|level| level.override_level.is_none() && level.scale == 100)
+            && !zones.is_empty()
+            && zones.values().all(Zone::unowned_level);
+        if refresh && follow_levels {
+            follow_unowned_levels(l, zones)?;
         }
         // The Tenkeyless needs one additional mode command for each changed
         // picture. A periodic ownership check alone is not a new picture.
@@ -699,16 +739,6 @@ impl Stream {
             refresh && l.pid == strips::USB && zones.values().any(|z| z.region.shared_argb);
         if shared_refresh {
             verify_shared_argb_current(l, zones)?;
-        }
-        let follow_levels = !shared_refresh
-            && !crate::studio::quick::handles(l.pid)
-            && level
-                .as_ref()
-                .is_some_and(|level| level.override_level.is_none() && level.scale == 100)
-            && !zones.is_empty()
-            && zones.values().all(Zone::unowned_level);
-        if refresh && follow_levels {
-            follow_unowned_levels(l, zones)?;
         }
         for z in zones.values_mut() {
             let level = match &level {
@@ -755,7 +785,12 @@ impl Stream {
         let resend = if latch { entering } else { refresh };
         let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
-            if !resend && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
+            let start = i * stride;
+            let row = match self.coverage {
+                Coverage::Full => row,
+                Coverage::Hdk(lengths) => &row[..3 * usize::from(lengths[i])],
+            };
+            if row.is_empty() || (!resend && self.last.get(start..start + row.len()) == Some(row)) {
                 continue;
             }
             if guard.elapsed() >= Duration::from_millis(60) {
@@ -881,6 +916,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
     #[derive(Default)]
     struct State {
+        hdk: Option<[u8; 4]>,
         mismatch: bool,
         custom_only: bool,
         partial: bool,
@@ -919,6 +955,11 @@ mod tests {
                 (4, [0, id, n]) => {
                     s.levels.insert(*id, *n);
                 }
+                (3, [0, 0, row, 0, end, ..]) if s.hdk.is_some() => {
+                    assert!(*row < 4);
+                    assert_eq!(s.hdk.unwrap()[*row as usize], end + 1);
+                    assert_eq!(b[5], 5 + 3 * (end + 1));
+                }
                 (3, [0, 0, 0, 0, 18, ..]) => assert_eq!(b[5], 62),
                 _ => panic!("unexpected command {value:?}"),
             }
@@ -929,6 +970,13 @@ mod tests {
             let s = self.state.borrow();
             let z = b[9];
             let value = match (b[6], b[7]) {
+                (0, 0xb5) => {
+                    assert_eq!((b[5], b[8]), (5, 1));
+                    let mut values = vec![1];
+                    values.extend(s.hdk.unwrap());
+                    values
+                }
+                (15, 0x80) if s.hdk.is_some() => vec![5, 10, 3, 4, 16],
                 (15, 0x80) => {
                     let mut v = vec![5, 10, 3, if s.mismatch { 18 } else { 19 }, 1];
                     if s.second {
@@ -957,7 +1005,11 @@ mod tests {
     }
     fn simulated_link(state: &Rc<RefCell<State>>) -> Link {
         Link {
-            pid: 0xc04,
+            pid: if state.borrow().hdk.is_some() {
+                strips::HDK
+            } else {
+                0xc04
+            },
             io: Box::new(Simulator {
                 request: [0; 90],
                 state: state.clone(),
@@ -1047,11 +1099,9 @@ mod tests {
         }
         Ok(())
     }
-    #[test]
-    fn chroma_studio_probe_checks_the_live_game_without_writes() -> Result<()> {
-        let state = Rc::new(RefCell::new(State::default()));
+    fn start_game(state: &Rc<RefCell<State>>) -> Result<(Player, Panel)> {
         let routes = radio::Routes::new();
-        let mut link = simulated_link(&state);
+        let mut link = simulated_link(state);
         let pid = link.pid;
         let panel = Panel::capture(&mut link, &routes)?.0;
         let (program, group) = super::super::game::initial(pid);
@@ -1063,6 +1113,14 @@ mod tests {
         player.attach_game(&panel, &paint)?;
         player.frame()?;
         assert_eq!(state.borrow().effects[&5][2], 8);
+        Ok((player, panel))
+    }
+    #[test]
+    fn chroma_studio_probe_checks_the_live_game_without_writes() -> Result<()> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let routes = radio::Routes::new();
+        let (mut player, panel) = start_game(&state)?;
+        let pid = player.link.pid;
         let writes = state.borrow().writes.len();
         // Custom mode is still rejected without an owner.
         assert!(Panel::capture(&mut player.link, &routes).is_err());
@@ -1080,6 +1138,86 @@ mod tests {
         state.borrow_mut().external = false;
         bank.end_games(&Default::default())?;
         assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        Ok(())
+    }
+    #[test]
+    fn chroma_tracks_hardware_dimming_and_restores_only_the_original_effect() -> Result<()> {
+        let state = Rc::new(RefCell::new(State {
+            levels: [(5, 19)].into(),
+            ..Default::default()
+        }));
+        let (mut player, _) = start_game(&state)?;
+        state.borrow_mut().levels.insert(5, 38);
+        player.verified = Instant::now() - Duration::from_secs(2);
+        player.frame()?;
+        assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
+        assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(player.link.pid), player);
+        // Stop while dimmed to zero, before the next refresh.
+        state.borrow_mut().levels.insert(5, 0);
+        bank.end_games(&Default::default())?;
+        let s = state.borrow();
+        assert_eq!(s.levels[&5], 0);
+        assert_eq!(s.effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        assert!(s.writes.iter().all(|w| w[1] != 4));
+        Ok(())
+    }
+    #[test]
+    fn chroma_dimming_never_excuses_a_changed_layout_or_foreign_effect() -> Result<()> {
+        for mismatch in [false, true] {
+            let state = Rc::new(RefCell::new(State::default()));
+            let (player, _) = start_game(&state)?;
+            let writes = state.borrow().writes.len();
+            state.borrow_mut().levels.insert(5, 38);
+            state.borrow_mut().mismatch = mismatch;
+            state.borrow_mut().external = !mismatch;
+            assert!(player.restore().is_err());
+            assert_eq!(state.borrow().writes.len(), writes);
+        }
+        Ok(())
+    }
+    #[test]
+    fn chroma_inherits_only_unscaled_quick_frame_brightness_ownership() -> Result<()> {
+        for (quick, scale) in [(true, 100), (true, 50), (false, 100)] {
+            // 26 is the timeline's explicit 10% level. Matching it by
+            // coincidence does not make that brightness register unowned.
+            let state = Rc::new(RefCell::new(State {
+                levels: [(5, 26)].into(),
+                ..Default::default()
+            }));
+            let mut player = start(&state)?;
+            if quick && let Program::Layers(t) = &mut player.program {
+                t.layers[0].quick = Some(crate::studio::quick::Live::default());
+            }
+            player.scale = scale;
+            player.frame()?;
+            let pid = player.link.pid;
+            let output = Output::Product(pid);
+            let mut bank = Bank::default();
+            bank.0.insert(output, player);
+            let paint = crate::chroma::fixture(
+                crate::chroma::Kind::Mousepad,
+                serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
+            );
+            bank.game(pid, &paint, true, &radio::Routes::new())?;
+            bank.tick()?;
+            let writes = state.borrow().writes.len();
+            state.borrow_mut().levels.insert(5, 38);
+            bank.0.get_mut(&output).unwrap().verified = Instant::now() - Duration::from_secs(2);
+            if quick && scale == 100 {
+                bank.tick()?;
+                bank.end_games(&Default::default())?;
+                assert_eq!(bank.tokens().collect::<Vec<_>>(), vec![(output, 1)]);
+                bank.stop(None, None, None)?;
+                assert_eq!(state.borrow().effects[&5][2], 1);
+                assert!(state.borrow().writes.iter().all(|w| w[1] != 4));
+            } else {
+                assert!(bank.tick().is_err());
+                assert_eq!(state.borrow().writes.len(), writes);
+            }
+            assert_eq!(state.borrow().levels[&5], 38);
+        }
         Ok(())
     }
     #[test]
@@ -1233,6 +1371,52 @@ mod tests {
             assert!(player.restore().is_err());
             assert_eq!(state.borrow().writes.len(), count);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hdk_writes_only_present_leds_and_stops_before_changed_strip_counts() -> Result<()> {
+        let state = Rc::new(RefCell::new(State {
+            hdk: Some([16, 0, 16, 4]),
+            ..Default::default()
+        }));
+        let mut player = start(&state)?;
+        assert!(state.borrow().writes.is_empty());
+        player.frame()?;
+        let sent = state.borrow().writes.clone();
+        let rows = sent.iter().filter(|r| r[1] == 3).collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter().map(|r| (r[4], r[6])).collect::<Vec<_>>(),
+            [(0, 15), (2, 15), (3, 3)]
+        );
+        // First cell in the editor maps to the end of the third strip.
+        assert_eq!(&rows[1][7 + 15 * 3..], &[0, 255, 0]);
+        state.borrow_mut().hdk = Some([16, 0, 16, 16]);
+        player.stream.as_mut().unwrap().refresh = None;
+        assert!(player.frame().is_err());
+        assert_eq!(state.borrow().writes, sent);
+        Ok(())
+    }
+
+    #[test]
+    fn hdk_restores_original_effect_and_rejects_unknown_counts() -> Result<()> {
+        let state = Rc::new(RefCell::new(State {
+            hdk: Some([0, 0, 0, 0]),
+            ..Default::default()
+        }));
+        let routes = radio::Routes::new();
+        for lengths in [[0; 4], [0, 16, 17, 0]] {
+            state.borrow_mut().hdk = Some(lengths);
+            let panel = Panel::capture(&mut simulated_link(&state), &routes)?.0;
+            assert!(panel.frame_check().is_err());
+            assert!(state.borrow().writes.is_empty());
+        }
+        state.borrow_mut().hdk = Some([16; 4]);
+        let mut player = start(&state)?;
+        player.frame()?;
+        player.restore()?;
+        assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        assert_eq!(state.borrow().levels[&5], 131);
         Ok(())
     }
 

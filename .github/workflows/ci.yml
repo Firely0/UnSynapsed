@@ -89,6 +89,18 @@ jobs:
       # Exercise the app's release-only guard without rebuilding every dependency.
       - name: Check that the app excludes the hardware simulator
         run: cargo check --locked --offline --config profile.dev.package.unsynapsed.debug-assertions=false
+      - name: Test native Chroma clients against the local engine
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; else python_cmd=python3; fi
+          "$python_cmd" tools/check-chroma.py --stage chroma-kit
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.plan.outputs.mode == 'build'
+        with:
+          name: ${{ github.event_name == 'pull_request' && format('chroma-pr-{0}', github.event.number) || 'chroma-kit' }}-${{ runner.os }}
+          path: chroma-kit/
+          if-no-files-found: error
+          retention-days: 5
 
       # Build unsigned candidates. Release signatures are created offline.
       - name: Build Windows and Linux binaries
@@ -123,6 +135,10 @@ jobs:
             if [[ "$arch" == aarch64 ]]; then suffix=arm64; else suffix=x64; fi
             out="candidates/UnSynapsed-macOS-$suffix"
             cp "target/$arch-apple-darwin/release/UnSynapsed" "$out"
+            # Strong references can stop dyld before our 14.2 gate runs.
+            nm -um "$out" > "$RUNNER_TEMP/imports-$arch.txt"
+            awk '/_AudioHardware(Create|Destroy)ProcessTap([[:space:]]|$)/ && !/weak/ { print; bad=1 }
+                 END { exit bad }' "$RUNNER_TEMP/imports-$arch.txt"
             codesign --force --sign - --timestamp=none "$out"
             codesign --verify "$out"
           done

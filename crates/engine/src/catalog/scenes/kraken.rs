@@ -53,7 +53,7 @@ fn ready(l: &mut Link) -> Result<()> {
 
 // One logical output. Individual LED positions cannot be edited or
 // restored as independent hardware zones.
-fn panel(l: &Link, routes: &radio::Routes) -> Result<Panel> {
+pub(super) fn panel(l: &Link, routes: &radio::Routes) -> Result<Panel> {
     ensure!(
         l.pid == HUB && !routes.contains_key(&HUB) && l.io.paired_receiver().is_none(),
         "Unexpected headset lighting target"
@@ -133,6 +133,67 @@ impl Stream {
         Ok(())
     }
 
+    pub(super) fn attach_game(
+        &self,
+        l: &mut Link,
+        program: &Program,
+        scale: u8,
+        frame: &crate::chroma::Frame,
+    ) -> Result<()> {
+        require_device_management(HUB)?;
+        ensure!(
+            frame.kind == crate::chroma::Kind::Headset
+                && l.pid == HUB
+                && l.io.paired_receiver().is_none(),
+            "Unexpected headset lighting target"
+        );
+        let enabled = match program {
+            Program::Preset(light) => light.brightness() > 0 && light.effect != 0,
+            Program::Layers(t) => {
+                t.level > 0
+                    && t.layers
+                        .iter()
+                        .any(|layer| layer.contains(0) && layer.opacity > 0)
+            }
+            _ => false,
+        };
+        ensure!(
+            self.saved != 0 && scale > 0 && enabled,
+            "All lighting zones are off"
+        );
+        ready(l)?;
+        self.check(l)
+    }
+
+    pub(super) fn show_game(
+        &mut self,
+        l: &mut Link,
+        frame: &crate::chroma::Frame,
+        scale: u8,
+        full: bool,
+    ) -> Result<()> {
+        ensure!(self.saved != 0 && scale > 0, "All lighting zones are off");
+        ensure!(
+            frame.kind == crate::chroma::Kind::Headset,
+            "Unexpected headset lighting target"
+        );
+        // Project the five logical SDK samples onto the eight visible
+        // pixels in row order. The protocol exposes no per-ear addresses.
+        let mut row = [0; 27];
+        for (i, rgb) in row[..24].chunks_exact_mut(3).enumerate() {
+            let index = (2 * i + 1) * 5 / 16;
+            rgb.copy_from_slice(&frame.zone(0, index, 5).map(|v| adaptive::scale(v, scale)));
+        }
+        row.copy_within(0..3, 24);
+        self.present(l, row, full, true)
+    }
+
+    pub(super) fn resume_studio(&mut self) {
+        // Revalidate ownership before redrawing Studio even if the game
+        // released its layer less than one frame after the last update.
+        self.last = None;
+    }
+
     pub(super) fn show(
         &mut self,
         l: &mut Link,
@@ -150,9 +211,25 @@ impl Stream {
             return Ok(());
         }
         let row = render(program, now, peak, scale)?;
-        if full || self.last.is_none() {
+        self.present(l, row, full, false)
+    }
+
+    fn present(&mut self, l: &mut Link, row: [u8; 27], full: bool, game: bool) -> Result<()> {
+        // Cap updates at ten frames per second. A steady color needs a
+        // keepalive only every five seconds (Synapse capture D).
+        let due = self.last.is_none_or(|(at, previous)| {
+            let elapsed = at.elapsed();
+            elapsed >= Duration::from_secs(5)
+                || (previous != row && (!game || elapsed >= Duration::from_millis(100)))
+        });
+        // Verify every changed game frame before sending an unacknowledged
+        // row. A brightness read also checks the independent on/off switch.
+        if full || self.last.is_none() || (game && due) {
             ready(l)?;
             self.check(l)?;
+        }
+        if !due {
+            return Ok(());
         }
         if self.phase == Phase::Idle {
             self.phase = Phase::TakingMode;
@@ -166,15 +243,8 @@ impl Stream {
             self.phase = Phase::Playing;
             self.check(l)?;
         }
-        // Animate at most ten times per second. A steady color only
-        // needs a keepalive every five seconds (Synapse capture D).
-        if self
-            .last
-            .is_none_or(|(at, previous)| previous != row || at.elapsed() >= Duration::from_secs(5))
-        {
-            l.lighting_row(TX, 0, &row)?;
-            self.last = Some((Instant::now(), row));
-        }
+        l.lighting_row(TX, 0, &row)?;
+        self.last = Some((Instant::now(), row));
         Ok(())
     }
 
@@ -230,6 +300,7 @@ mod tests {
     use super::*;
     use crate::{catalog::presets, link::Transport, product::Preference, studio::quick};
     use std::{cell::RefCell, rc::Rc};
+    mod games;
 
     #[derive(Default)]
     struct Hub {
@@ -419,7 +490,7 @@ mod tests {
     fn kraken_declines_unconfirmed_routes_and_external_owners_without_writes() -> Result<()> {
         let h = hub();
         assert!(candidate(HUB) && quick::handles(HUB));
-        assert!(!game_candidate(HUB));
+        assert!(game_candidate(HUB));
         for id in [0x567, 0x572, 0x56c] {
             assert!(!quick::handles(id));
             let mut l = link(&h);

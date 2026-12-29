@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Layer {
     paint: Paint,
-    stream: Option<matrix::Stream>,
+    pub(super) stream: Option<matrix::Stream>,
 }
 
 impl Zone {
@@ -20,6 +20,16 @@ impl Zone {
 
 impl Player {
     pub(super) fn attach_game(&mut self, panel: &Panel, paint: &Paint) -> Result<()> {
+        self.check_arrival()?;
+        if let Some(hub) = &self.kraken {
+            hub.attach_game(&mut self.link, &self.program, self.scale, &paint.frame)?;
+            self.ambient.interrupt();
+            self.game = Some(Layer {
+                paint: paint.clone(),
+                stream: None,
+            });
+            return Ok(());
+        }
         // Custom mode switches all hardware regions at once. If any are
         // switched off, leave them alone and use individual zones instead.
         let lit = self.zones.values().filter(|z| z.lit()).count();
@@ -70,8 +80,18 @@ impl Player {
         Ok(())
     }
     pub(super) fn game_frame(&mut self, full: bool) -> Result<()> {
+        let level = self.unowned_frame_levels().then_some(matrix::Levels {
+            override_level: None,
+            scale: 100,
+        });
         let game = self.game.as_mut().context("No active game frame")?;
         let frame = &game.paint.frame;
+        if let Some(mouse) = &mut self.elite {
+            return mouse.show(&mut self.link, frame, Instant::now());
+        }
+        if let Some(hub) = &mut self.kraken {
+            return hub.show_game(&mut self.link, frame, self.scale, full);
+        }
         if let Some(s) = &mut self.nommo {
             let mut rgb = [0; 36];
             for (n, led) in rgb.chunks_exact_mut(3).enumerate() {
@@ -81,7 +101,14 @@ impl Player {
         }
         if let Some(stream) = self.stream.as_mut().or(game.stream.as_mut()) {
             let data = stream.game_image(frame)?;
-            return stream.update(&mut self.link, &self.key, &mut self.zones, data, None, full);
+            return stream.update(
+                &mut self.link,
+                &self.key,
+                &mut self.zones,
+                data,
+                level,
+                full,
+            );
         }
         let count = self.zones.len();
         for (index, (&id, zone)) in self.zones.iter_mut().enumerate() {
@@ -119,6 +146,49 @@ pub(super) fn initial(pid: u16) -> (Program, Group) {
 }
 
 impl Bank {
+    // This direct-only route has no general Chroma command endpoint or
+    // profile selector. Never let a partial probe reach the matrix player.
+    pub(in crate::catalog) fn begin_elite(&mut self, mut link: Link, paint: &Paint) -> Result<()> {
+        let pid = elite_lighting::PID;
+        let target = Output::Product(pid);
+        ensure!(
+            link.pid == pid
+                && link.io.paired_receiver().is_none()
+                && paint.owner != 0
+                && paint.frame.kind == crate::chroma::Kind::Mouse
+                && !self.0.contains_key(&target),
+            "Lighting connection changed"
+        );
+        let mouse = elite_lighting::Game::open(&mut link)?;
+        let (program, group) = initial(pid);
+        self.0.insert(
+            target,
+            Player {
+                link,
+                arrival: super::super::units::selected(),
+                key: Profile(None),
+                zones: BTreeMap::new(),
+                token: 0,
+                program,
+                start: group.start,
+                verified: Instant::now(),
+                scale: 100,
+                meter: None,
+                ambient: Default::default(),
+                stream: None,
+                shared_argb_ports: None,
+                nommo: None,
+                kraken: None,
+                elite: Some(Box::new(mouse)),
+                game: Some(Layer {
+                    paint: paint.clone(),
+                    stream: None,
+                }),
+            },
+        );
+        Ok(())
+    }
+
     pub fn game_owner(&self, out: Output) -> Option<u64> {
         if out == cooler::TARGET {
             return Some(self.1.as_ref()?.game.as_ref()?.owner);
@@ -133,7 +203,27 @@ impl Bank {
         begin: bool,
         routes: &radio::Routes,
     ) -> Result<()> {
-        let key = Output::Product(PRODUCTS[&pid].model);
+        require_device_management(pid)?;
+        let product = PRODUCTS.get(&pid).context("Lighting connection changed")?;
+        let arrival = super::super::units::selected();
+        let receiver = routes.get(&pid).copied();
+        ensure!(
+            paint.owner != 0
+                && paint.frame.kind == crate::chroma::Kind::for_product(product)
+                && arrival.is_none_or(|u| !u.bluetooth && u.pid == receiver.unwrap_or(pid))
+                && same_arrival(pid, arrival),
+            "Lighting connection changed"
+        );
+        if pid == kraken::HUB {
+            ensure!(receiver.is_none(), "Unexpected headset lighting target");
+        }
+        if pid == elite_lighting::PID {
+            ensure!(
+                arrival.is_some() && receiver.is_none(),
+                "Lighting connection changed"
+            );
+        }
+        let key = Output::Product(product.model);
         if key == cooler::TARGET {
             if let Some(c) = self.1.as_mut() {
                 if c.game.is_some() {
@@ -155,11 +245,19 @@ impl Bank {
             return Ok(());
         }
         if let Some(p) = self.0.get_mut(&key) {
-            ensure!(p.link.pid == pid, "Lighting connection changed");
+            ensure!(
+                p.link.pid == pid
+                    && p.arrival == arrival
+                    && p.link.io.paired_receiver().map(|r| r.0) == receiver,
+                "Lighting connection changed"
+            );
             if let Some(layer) = p.game.as_mut() {
                 layer.paint = paint.clone();
             } else if begin {
-                if p.nommo.is_some() {
+                if p.kraken.is_some() {
+                    let panel = kraken::panel(&p.link, routes)?;
+                    p.attach_game(&panel, paint)?;
+                } else if p.nommo.is_some() {
                     p.game = Some(Layer {
                         paint: paint.clone(),
                         stream: None,
@@ -168,7 +266,7 @@ impl Bank {
                     let zones = p.zones.iter().map(|(id, z)| (*id, z.region)).collect();
                     let panel = Panel {
                         pid,
-                        receiver: routes.get(&pid).copied(),
+                        receiver,
                         slot: p.key.slot().cloned(),
                         map: matrix::probe(&mut p.link, &zones),
                         zones,
@@ -178,6 +276,9 @@ impl Bank {
                 }
             }
         } else if begin {
+            if pid == elite_lighting::PID {
+                return self.begin_elite(radio::controls(pid, routes)?, paint);
+            }
             let (program, group) = initial(pid);
             let panel = Panel::probe(pid, routes)?;
             let mut p = Player::prepare(open(pid, routes)?, routes, &panel, &group, program, None)?;
@@ -203,12 +304,19 @@ impl Bank {
         }
         let mut remove = Vec::new();
         for (&target, p) in &mut self.0 {
-            if keep.contains(&target) || p.game.take().is_none() {
+            if keep.contains(&target) || p.game.is_none() {
                 continue;
             }
             if p.token == 0 {
+                // Game-only cleanup needs the stream to verify ownership.
                 remove.push(target);
-            } else if let Err(e) = p.frame() {
+                continue;
+            }
+            p.game = None;
+            if let Some(hub) = &mut p.kraken {
+                hub.resume_studio();
+            }
+            if let Err(e) = p.frame() {
                 error = Some(e);
                 remove.push(target);
             }

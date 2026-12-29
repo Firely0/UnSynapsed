@@ -2,6 +2,7 @@
 //! exists only on screen. A standing bar has its own reversed output.
 use super::*;
 use crate::studio::layout::{Cell, Layout};
+use unsynapsed_engine::chroma::Frame;
 
 pub(super) struct Canvas {
     pub(super) geometry: Layout,
@@ -88,14 +89,19 @@ impl Canvas {
         t: &Timeline,
         time: u32,
         peak: f32,
+        game: Option<&Frame>,
         mut send: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         for &(region, rows, cols, offset) in &self.runs {
             let mut rgb = vec![[0; 3]; usize::from(rows) * usize::from(cols)];
-            for (dst, cell) in rgb.iter_mut().zip(self.geometry.cells.iter().skip(offset)) {
-                *dst = t
-                    .pixel(time, region, &self.geometry, cell, peak)?
-                    .map(|x| ((u16::from(x) * u16::from(t.level) + 50) / 100) as u8);
+            for (i, dst) in rgb.iter_mut().enumerate() {
+                let index = offset + i;
+                let cell = &self.geometry.cells[index];
+                let color = match game {
+                    Some(frame) => frame.cell(&self.geometry, cell, index),
+                    None => t.pixel(time, region, &self.geometry, cell, peak)?,
+                };
+                *dst = color.map(|x| ((u16::from(x) * u16::from(t.level) + 50) / 100) as u8);
             }
             send(&protocol::frame_v2(region, rows, cols, &rgb)?)?;
         }
@@ -150,6 +156,35 @@ mod tests {
         assert!(protocol::frame_v2(26, 1, 3, &[[0; 3]; 2]).is_err());
     }
     #[test]
+    fn aether_link_uses_the_base_on_a_bulb_and_segments_on_the_existing_bar_layout() {
+        let game = unsynapsed_engine::chroma::fixture(
+            unsynapsed_engine::chroma::Kind::Link,
+            serde_json::json!({"effect":"CHROMA_CUSTOM","param":[255,0x00ff00,0,0,0xff0000]}),
+        );
+        let t = Timeline {
+            level: 50,
+            ..Default::default()
+        };
+        let render = |pid| {
+            let board = Canvas::for_light(pid, None, strip::Layout::default()).unwrap();
+            let mut bytes = Vec::new();
+            board
+                .render(&t, 0, 0., Some(&game.frame), |b| {
+                    bytes.extend_from_slice(b);
+                    Ok(())
+                })
+                .unwrap();
+            bytes
+        };
+        let bulb = render(0x30f);
+        assert_eq!(&bulb[14..17], &[128, 0, 0]);
+        let bar = render(0x316);
+        assert_eq!(&bar[14..17], &[0, 128, 0]);
+        assert_eq!(&bar[14 + 19 * 3..14 + 20 * 3], &[128, 0, 0]);
+        assert_eq!(&bar[14 + 39 * 3..14 + 40 * 3], &[0, 0, 128]);
+    }
+
+    #[test]
     fn regions_and_the_bar_gap_follow_engine_coordinates() {
         for (pid, count, channels) in [
             (781, 80, vec![5]),
@@ -172,7 +207,7 @@ mod tests {
                 assert!(cells[0].bounds[1] > cells[29].bounds[1]);
             }
             let mut ids = vec![];
-            c.render(&Timeline::default(), 0, 0., |b| {
+            c.render(&Timeline::default(), 0, 0., None, |b| {
                 ids.push(b[8]);
                 Ok(())
             })

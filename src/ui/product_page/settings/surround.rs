@@ -176,7 +176,7 @@ impl App {
         }
     }
     pub(in crate::ui) fn routing_audio(&self) -> bool {
-        self.surround.is_some() || self.processing_apps()
+        self.surround.is_some() || self.processing_apps() || self.audio_route.active()
     }
     pub(in crate::ui) fn poll_surround(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.surround else { return };
@@ -316,6 +316,10 @@ impl App {
         }
         if self.processing_apps() {
             caption(ui, tr("Stop app audio before starting speaker playback."));
+            return;
+        }
+        if self.audio_route.active() {
+            caption(ui, tr("Stop the other playback or mic preview first."));
             return;
         }
         if self.mixer.session.is_some() {

@@ -15,6 +15,19 @@ pub(super) fn color(rgb: u32) -> Value {
     json!({"effect":"CHROMA_STATIC","param":{"color":rgb}})
 }
 
+// Two keyboards and one of each other canvas, plus two Blades and two
+// speakers split across their ordinary and Chroma Link canvases.
+#[cfg(test)]
+pub(super) fn selector_inventory() -> Inventory {
+    let mut inventory = Inventory::default();
+    for pid in [
+        0x0227, 0x0227, 0x0043, 0x0504, 0x0c00, 0x0208, 0x0f09, 0x020f, 0x023b, 0x0517, 0x0532,
+    ] {
+        inventory.add(&crate::catalog::PRODUCTS[&pid]);
+    }
+    inventory
+}
+
 pub fn send(port: u16, method: &str, path: &str, data: &Value) -> Value {
     let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
     socket
@@ -35,13 +48,17 @@ pub fn send(port: u16, method: &str, path: &str, data: &Value) -> Value {
 }
 
 pub fn with_server(f: impl FnOnce(&Feed, u16)) {
+    with_servers(|feed, http, _| f(feed, http));
+}
+
+pub fn with_servers(f: impl FnOnce(&Feed, u16, u16)) {
     let feed = Feed::default();
     let server_feed = feed.clone();
     let (stop, cancel) = oneshot::channel();
     let (ready, port) = std::sync::mpsc::channel();
     let task = std::thread::spawn(move || server::test_server(server_feed, ready, cancel));
     let discovery = port.recv_timeout(Duration::from_secs(8)).unwrap();
-    f(&feed, discovery);
+    f(&feed, discovery.0, discovery.1);
     stop.send(()).unwrap();
     task.join().unwrap();
     assert!(!feed.snapshot().active());
@@ -52,10 +69,17 @@ pub fn with_server(f: impl FnOnce(&Feed, u16)) {
 pub fn exercise_game(mut check: impl FnMut(&Feed, bool)) {
     with_server(|feed, discovery| {
         let root = "/razer/chromasdk";
-        assert_eq!(
-            send(discovery, "GET", root, &Value::Null)["provider"],
-            "UnSynapsed"
-        );
+        let info = send(discovery, "GET", root, &Value::Null);
+        assert_eq!(info["provider"], "UnSynapsed");
+        for key in ["core", "device", "version"] {
+            assert_eq!(info[key], "4.0.0");
+        }
+        for port in [54235, 13337] {
+            assert!(super::reserves(port, false) && super::reserves(port, true));
+        }
+        for port in [54236, 13339] {
+            assert!(!super::reserves(port, false) && super::reserves(port, true));
+        }
         check(feed, false);
         let client = send(discovery, "POST", root, &registration("Strategy", "game"));
         let port = client["sessionid"].as_u64().unwrap() as u16;

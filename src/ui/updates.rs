@@ -267,6 +267,7 @@ fn relevant(p: &Product, t: &Targets) -> bool {
         // Match the editor's candidate routes. A live session still needs
         // its own zone, power listener and connection checks.
         Capability::StudioLighting => p.dedicated() || scenes::candidate(p.pid),
+        Capability::GameLighting => p.dedicated() || scenes::game_candidate(p.pid),
         Capability::AmbientLighting => p.dedicated() || scenes::ambient_candidate(p.pid),
         Capability::SleepLighting => {
             cfg!(any(windows, target_os = "macos")) && scenes::adaptive::idle_range(p.pid).is_some()
@@ -502,6 +503,7 @@ fn feature_heading(capability: &Capability) -> (&'static str, &'static str) {
         | Capability::SensitivityClutch => ("Sensitivity & DPI", "polling"),
         Capability::SnapTap | Capability::SoftwareSnapTap => ("Snap Tap", "sparkles"),
         Capability::StudioLighting => ("Lighting Studio", "lighting"),
+        Capability::GameLighting => ("Game Lighting", "lighting"),
         Capability::AmbientLighting => ("Ambient Lighting", "lighting"),
         Capability::SleepLighting | Capability::IdleLighting => ("Lighting & Power", "lighting"),
         Capability::RgbLighting | Capability::LightingEffects => ("RGB Lighting", "lighting"),
@@ -550,6 +552,7 @@ fn summary_priority(title: &str) -> usize {
         "Scroll Wheel",
         "Smart-Reel",
         "Lighting Studio",
+        "Game Lighting",
         "Ambient Lighting",
         "RGB Lighting",
         "Brightness & Dimming",
@@ -879,8 +882,12 @@ impl App {
     pub(super) fn restart_blocker(&self) -> Option<&'static str> {
         if self.dirty() || self.recorder.is_some() {
             Some("Save or discard your macro changes before installing.")
-        } else if self.studio_dirty() {
+        } else if self.studio_dirty() || self.animation_dirty() {
             Some("Save or discard your lighting changes before installing.")
+        } else if self.game_library_pending() {
+            Some("Wait for the animation library to finish.")
+        } else if self.audio_route.active() || self.audio_route.writing() {
+            Some("Stop system audio before installing.")
         } else if self.wifi.controlling_room() {
             Some("Stop Wi-Fi light overrides before installing.")
         } else if self.wifi.hue.streaming() {
@@ -1513,6 +1520,10 @@ mod tests {
         assert!(matches(0x0568, Capability::AmbientLighting));
         assert!(!matches(0x0568, Capability::SleepLighting));
         assert!(matches(0x055a, Capability::StudioLighting));
+        assert!(matches(0x00e8, Capability::GameLighting));
+        assert!(matches(0x0568, Capability::GameLighting));
+        assert!(!matches(0x0567, Capability::GameLighting));
+        assert!(!matches(0x0572, Capability::GameLighting));
         assert!(!matches(0x055a, Capability::AmbientLighting));
         assert!(matches(0x0f2c, Capability::AmbientLighting));
         assert!(!matches(0x0f2d, Capability::AmbientLighting));

@@ -13,6 +13,14 @@ Write the GitHub body in Markdown using the [example](release-notes-template.md)
 3. Package each binary with the documentation, embedded artwork notices, license, third-party notices and verification files. Include all five optional Linux access rules from `devices/`. Keep `docs/hyperboost.md` and `integrations/wayland/README.md` at their source paths so the guide links work offline. The Linux executable can export the matching focus helpers. Check that the extracted executable matches the standalone binary byte for byte and runs with its original permissions.
 4. **Keep every binary and archive at or below 128 MiB (134,217,728 bytes) for direct updates from 0.1.0.** That version checks every size in the signed manifest before offering an update on any platform. The updater and release tools accept up to 256 MiB per file starting with 0.2.0. If any file exceeds the old limit, tell users on 0.1.0 to update manually or install 0.2.0 first.
 
+### Optional Chroma client kit
+
+Native checks run the client against private loopback test servers. The build workflow also uploads a staged `chroma-kit-<OS>` artifact. Keep the ordinary app candidates separate for standalone updates.
+
+For each portable archive, extract the kit from the same successful run into `integrations/chroma/`, retaining its license, guide, C header and sample. Keep both `x64` and `Win32` subdirectories on Windows. Verify that the Mac library contains both architectures and passes ad hoc signature verification. Compare every extracted library with its corresponding candidate. Include `docs/game-lighting.md` and `docs/system-audio.md` in all portable archives. The archive signature covers the kit. Do not register the library or put a copy in a game folder.
+
+For a local build use `python3 tools/check-chroma.py --stage <new-directory>` with CMake, a C++20 compiler, Python 3.9+ and the locked Rust cache. Windows requires both compiler targets. The secure transport test uses OpenSSL or LibreSSL to make a temporary localhost certificate trusted only by its own test client. On Windows the script can also use the copy in a standard Git for Windows installation.
+
 ### Linux x64 AppImage
 
 Collect `UnSynapsed-Linux-x64.AppImage` alongside the Linux executable in `candidates-Linux`. CI compares their catalog output. Check a normal launch on a Linux desktop. The packager sets a relative library search path on `squashfs-root/AppRun` for the bundled XKB libraries. The portable executable remains unchanged. Also check the five optional rules and third-party notices in `squashfs-root/usr/share/doc/UnSynapsed/`.
@@ -46,7 +54,7 @@ The updater expects `UnSynapsed-release.json` (up to 16 KiB) and `UnSynapsed-rel
 | Linux | `UnSynapsed-Linux-x64` or `UnSynapsed-Linux-x64.AppImage` | `UnSynapsed-Linux-arm64` |
 | macOS | `UnSynapsed-macOS-x64` | `UnSynapsed-macOS-arm64` |
 
-These names specify the updater's accepted targets. The 0.6.0 release provides Windows x64, Linux x64 and both macOS architectures. Sign the Linux x64 AppImage as a separate asset alongside the portable executable and archive.
+These names specify the updater's accepted targets. The 0.7.0 release provides Windows x64, Linux x64 and both macOS architectures. Sign the Linux x64 AppImage as a separate asset alongside the portable executable and archive.
 
 ## Check the release
 

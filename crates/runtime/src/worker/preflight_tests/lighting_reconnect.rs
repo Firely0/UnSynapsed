@@ -224,6 +224,6 @@ fn lighting_handoff_rejects_display_pushes_but_allows_stopping() -> Result<()> {
                 if e == scenes::MANAGEMENT_DISABLED));
     }
     let (reply, _, _) = state.dispatch_editor(Job::Emote(None), &|_| unreachable!());
-    assert!(matches!(reply?, Reply::Emote(Ok(false))));
+    assert!(matches!(reply?, Reply::Emote(Ok(link)) if link.upgrade().is_none()));
     Ok(())
 }

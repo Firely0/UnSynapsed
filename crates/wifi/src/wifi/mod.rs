@@ -16,6 +16,8 @@ pub mod strip;
 #[cfg(test)]
 mod tests;
 
+pub use unsynapsed_engine::chroma::GameLink;
+
 pub struct Candidate {
     pub ip: Ipv4Addr,
     pub pid: Option<u16>,

@@ -2567,6 +2567,7 @@ fn supported_region(pid: u16, tx: u8, zone: u8) -> bool {
         0xa7 | 0xa8 => tx == 0x1f && matches!(zone, 4 | 5),
         // Only the linker's own underglow. The mouse has another address.
         0xa4 => tx == 0xff && matches!(zone, 10 | 15),
+        strips::HDK if matches!(zone, 26..=29) => tx == 0x1f,
         0xf1f => tx == 0x3f && matches!(zone, 26..=31),
         // The wireless controller has three ports. Use only the
         // protocol 2.5 interface, never the separate frame interface.

@@ -322,7 +322,7 @@ impl Session {
         }
         self.global.forget(pid);
         if pid == crate::catalog::emote::PID {
-            self.emote = Default::default();
+            observe(self.emote.stop());
         }
         anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())

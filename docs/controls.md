@@ -140,6 +140,8 @@ Chroma Studio can play a saved key selection on another regional edition of the 
 
 ## Headsets and speakers
 
+Open **Settings > Audio** for [system audio, app routing and virtual 7.1](system-audio.md). These controls work with ordinary headphones even if no Razer product is connected. The device pages below control individual products.
+
 For older USB headsets and microphones, see [USB audio connections](usb-audio.md) to find the right adapter, system mixer and microphone controls. The Seiren Emote uses `0524` for audio and `0F1B` for its display.
 
 - **Kraken V4 Pro.** Use the USB cable (`1532:0567`) to change settings while wired. To use the OLED hub (`1532:0568`), unplug the headset’s data cable, wake the headset and check the wireless link. The hub can still respond to dial and display commands when the headset is offline. The battery reading comes from the headset.

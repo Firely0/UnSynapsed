@@ -53,9 +53,12 @@ pub fn with_management<T>(blocked: &Arc<AtomicBool>, action: impl FnOnce() -> T)
     action()
 }
 
-#[cfg(windows)]
-pub(super) fn frame_lease() -> Option<Arc<AtomicBool>> {
+pub(in crate::catalog) fn frame_lease() -> Option<Arc<AtomicBool>> {
     BLOCKED.with_borrow(Clone::clone)
+}
+
+pub(in crate::catalog) fn recovery_deadline() -> Option<Instant> {
+    RECOVER_BY.get()
 }
 
 pub(super) fn revoked() -> bool {

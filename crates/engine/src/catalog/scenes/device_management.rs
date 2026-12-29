@@ -113,9 +113,29 @@ pub fn device_lighting_routes(routes: BTreeMap<u16, Unit>) {
     });
 }
 
+/// A dedicated mouse and dock share the worker's open link. Unlike new
+/// catalog transports, it does not enter a fresh scope for each overlay.
+pub(crate) fn lighting_arrival(pid: u16) -> Option<Unit> {
+    CONTEXT.with_borrow(|context| {
+        context
+            .as_ref()
+            .map_or_else(units::selected, |c| c.routes.get(&pid).copied())
+    })
+}
+
+/// Compare the physical lifetime, including a radio child's receiver. A
+/// worker without a current mapping has no authority to send or restore
+/// an old frame, even when both devices allow lighting. Outside a worker,
+/// unscoped links retain their ordinary transport identity checks.
+pub(crate) fn same_arrival(pid: u16, expected: Option<Unit>) -> bool {
+    CONTEXT.with_borrow(|context| match context {
+        Some(c) => expected.is_some_and(|u| !u.bluetooth && c.routes.get(&pid) == Some(&u)),
+        None => units::selected().is_none_or(|u| !u.bluetooth && expected == Some(u)),
+    })
+}
+
 // Capture only the verified physical arrival, not a PID-only permission.
-#[cfg(windows)]
-pub(super) fn frame_context(pid: u16) -> Option<(DeviceLighting, Unit)> {
+pub(in crate::catalog) fn frame_context(pid: u16) -> Option<(DeviceLighting, Unit)> {
     CONTEXT.with_borrow(|context| {
         let c = context.as_ref()?;
         let unit = *c.routes.get(&pid)?;
@@ -190,6 +210,29 @@ pub(super) fn current_allowed(managed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_game_route_requires_the_original_physical_generation() {
+        let receiver = Unit::new(0x28d, b"receiver", 1);
+        let child = 0x00a4;
+        with_device_lighting(DeviceLighting::default(), || {
+            assert!(!same_arrival(child, None));
+            assert!(!same_arrival(child, Some(receiver)));
+            device_lighting_routes([(child, receiver)].into());
+            assert_eq!(lighting_arrival(child), Some(receiver));
+            assert!(same_arrival(child, Some(receiver)));
+            assert!(!same_arrival(child, Some(receiver.endpoint(child))));
+            for next in [
+                Unit::new(receiver.pid, b"receiver", 2),
+                Unit::new(receiver.pid, b"twin", 1),
+                Unit::paired(receiver.pid, b"other"),
+            ] {
+                device_lighting_routes([(child, next)].into());
+                assert!(!same_arrival(child, Some(receiver)));
+            }
+            device_lighting_routes(BTreeMap::new());
+            assert!(!same_arrival(child, Some(receiver)));
+        });
+    }
     #[test]
     fn a_late_release_cannot_overwrite_a_newer_handoff() {
         use std::time::{Duration, Instant};

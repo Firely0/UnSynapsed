@@ -111,7 +111,7 @@ fn inspect(l: &mut Link, routes: &radio::Routes) -> Result<(Panel, u8)> {
         zones,
         map: Some(matrix::Map {
             id: 0,
-            frames: Ok(()),
+            frames: Ok(matrix::Coverage::Full),
             ports: None,
         }),
         wiring: None,

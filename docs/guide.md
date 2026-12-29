@@ -756,6 +756,8 @@ Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi 
 
 ### Import Studio lighting
 
+For an individual `.chroma` animation, choose **Chroma animation (.chroma)** in the Studio file dialog. Select a matching layout and review the import. See [game lighting](game-lighting.md#use-your-own-animations) for file limits and event playback.
+
 1. In **Chroma Studio > Studio**, open **•••** next to the timeline name, choose **Import**, then select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. To review several packs together, drop them on the app or the import window. Each file has its own heading. A batch starts with nothing selected and shares the 16 MiB file and XML limits, with up to 32 files and 256 timelines in all. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
 2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
 3. Synapse 3 timelines start unchecked. Pick the ones you want or choose **Select all**, then **Import selected**. Studio skips identical copies and gives different timelines with the same name unique names. Import saves your choices locally without starting playback or changing the hardware.
@@ -854,16 +856,16 @@ The dedicated mouse and dock editors remember confirmed changes separately on th
 ### Game lighting
 
 1. Open **Settings > Lighting**. Leave **Manage device lighting** on for the app and the desired devices. Under **Chroma**, enable **Allow Chroma game lighting**. The option starts off. Close other Chroma servers first.
-2. Launch a game or app that uses the [Chroma REST API](https://assets.razerzone.com/dev_portal/REST/html/index.html). Keep UnSynapsed running, including in the tray. Settings shows connected apps and whether they are sending colors.
+2. Launch a game that supports a [local lighting connection](game-lighting.md). Keep UnSynapsed running, including in the tray. Settings shows connected apps and the device types receiving colors.
 3. Exit the game or turn off **Allow Chroma game lighting** to resume your previous lighting where the device permits it. A stalled game session expires after 15 seconds without a valid request. If another controller has changed a zone, UnSynapsed leaves that change alone.
 
 Ambient screen lighting works without **Allow Chroma game lighting**. If Windows denies access to local port 54235 (error 10013), close other Chroma servers and check whether Windows has reserved the port. Turn game lighting off and back on to retry. Leave it off if you only use Ambient.
 
-Games have priority over background lighting apps. Among clients of the same type, the newest session sending colors to a device takes priority. Editing lighting yourself takes that device back from the current game. Automatic brightness rules can also take precedence.
+Use **Pause**, **Priority** or **Allowed devices** to manage each app. User priority comes first, followed by reported focus, game category and registration order. Editing lighting yourself takes that device back from the current game. Automatic brightness rules can also take precedence.
 
 Support depends on a live lighting route for each device. Keyboard, mouse, headset, mouse mat, keypad and Chroma Link effects use the available LEDs or zones. A connected game can send colors even if no device can display them. Game colors never go into onboard profiles. The lighting service does not capture keyboard or mouse input.
 
-Games that require Razer’s native SDK libraries or its secure WebSocket service need a different integration. This build handles local HTTP REST clients in the app itself. It does not install a driver or library for game lighting.
+The [game lighting guide](game-lighting.md) covers REST, WebSocket, optional TLS, the developer kit and games that require Razer’s signed runtime. Under **Chroma animations**, [create, import and edit animations](game-lighting.md#use-your-own-animations) and assign event names for compatible games. Active Hue Entertainment, supported Wi-Fi streams and the Seiren Emote display can follow Chroma Link when you opt in.
 
 ### Windows Dynamic Lighting
 
@@ -879,7 +881,7 @@ The switch appears only on supported Windows builds when the connection exposes 
 
 ### Wallpaper Engine
 
-[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings > Lighting > Device lighting > Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
+[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings > Lighting > Device lighting > Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** supports compatible local clients and cannot replace that plugin’s SDKs.
 
 On supported devices, [Ambient in Chroma Studio](#ambient-in-chroma-studio) can follow visible areas of the selected Windows display. This includes any windows covering the wallpaper. Ambient does not receive Wallpaper Engine’s LED effects or synchronize Corsair devices.
 
@@ -901,7 +903,7 @@ For catalog devices that expose a verified native effect list, **Reset Lighting*
 
 Use **Settings > General** for sign-in launch, tray startup, language and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
 
-**Devices** includes connection diagnostics, device permissions and manual firmware checks. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
+**Devices** includes connection diagnostics, device permissions and manual firmware checks. **Audio** opens [system audio and virtual 7.1](system-audio.md). **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
 
 **App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right navigate history. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
 
@@ -923,7 +925,7 @@ The optional [local API](local-api.md) lets a client on this computer read cache
 
 UnSynapsed has no telemetry, account, automatic update checks, cloud sync or web view. It uses local system fonts with a bundled fallback and local HID interfaces. Manual app update checks and approved downloads contact GitHub. Manual firmware checks contact Razer. Device configuration works offline.
 
-Enabling [game lighting](#game-lighting) starts a local HTTP listener at `http://localhost:54235/razer/chromasdk` and a temporary loopback port per registered client. Other programs on this computer can send lighting requests without a password. App names come from the clients. The service rejects browser-origin requests and accepts no LAN connections. Turn the option off to close the listener and clear the sessions.
+Enabling [game lighting](game-lighting.md#local-endpoints-for-developers) starts local REST on port 54235, a temporary loopback port per REST registration and a WebSocket listener on port 13337 when available. Optional TLS adds HTTPS on 54236 and secure WebSocket on 13339. Both WebSocket ports can serve clients together. Programs on this computer can send lighting requests without a password. App names come from clients. LAN access is unavailable. Browser access requires an explicitly allowed HTTPS origin and TLS. Turn off game lighting to close these ports and clear the sessions.
 
 Bluetooth and LAN discovery require an explicit action. Hue uses an authenticated local bridge session on TCP port 443. Entertainment streaming also uses DTLS on UDP port 2100. The Wi-Fi dialog has no automatic discovery or reconnection. Explicit discovery uses mDNS for `_wled._tcp.local.` and commands use TCP port 10003. The Key Light's isolated setup address `128.168.1.1` is only used with a matching /24 setup interface, a bound socket and a one-hop limit. Device identifiers are self-reported. The passphrase field clears its undo history and the app clears its passphrase buffer. This cannot guarantee erasure of temporary OS or input-method copies. The local `lights.json` contains the product number, hardware address and IPv4 address of each added light. Building from source normally downloads Rust dependencies once. A built executable needs no internet connection. The app does not configure the operating system firewall.
 
@@ -1098,7 +1100,7 @@ Choose the archive or AppImage for your operating system and processor from the 
 
 ```sh
 python -m pip install "cryptography>=41"
-python tools/verify-release.py --version 0.6.0 ../downloads/UnSynapsed-Windows-x64.zip
+python tools/verify-release.py --version 0.7.0 ../downloads/UnSynapsed-Windows-x64.zip
 ```
 
 The verifier checks both Ed25519 signatures and matches the file name, size and SHA-256 checksum to the signed release. It also accepts standalone executables with their signatures. Stop if any check fails. Extract a verified archive before running it. For an [AppImage](#run-the-appimage), keep the original name. For a standalone executable, rename it to `UnSynapsed.exe` on Windows or `UnSynapsed` on Linux and macOS. On Unix, use `chmod +x UnSynapsed` if needed.

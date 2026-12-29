@@ -113,6 +113,9 @@ impl HueDialog {
     pub(in crate::ui) fn streaming(&self) -> bool {
         self.entertainment.session.is_some()
     }
+    pub(super) fn game_link(&self) -> Option<&wifi::GameLink> {
+        self.entertainment.session.as_ref()?.game_link()
+    }
     pub(in crate::ui) fn stop(&self) -> bool {
         if let Some(s) = &self.entertainment.session {
             s.stop();
@@ -246,7 +249,13 @@ impl HueDialog {
         });
     }
 
-    fn controls(&mut self, ui: &mut Ui, b: Bridge, saved: &BTreeMap<String, Timeline>) {
+    fn controls(
+        &mut self,
+        ui: &mut Ui,
+        b: Bridge,
+        saved: &BTreeMap<String, Timeline>,
+        feed: Option<&Feed>,
+    ) {
         ui.label(trf!("Bridge {0}  ·  {1}", b.id(), b.ip()));
         if self.save_failed {
             ui.horizontal_wrapped(|ui| {
@@ -316,6 +325,9 @@ impl HueDialog {
             } else if self.streaming() {
                 self.message.clear();
             }
+            if let Some(link) = self.game_link() {
+                link_switch(ui, link, feed);
+            }
             return;
         }
         if self.preview.is_none()
@@ -340,7 +352,12 @@ impl HueDialog {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, saved: &BTreeMap<String, Timeline>) {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        saved: &BTreeMap<String, Timeline>,
+        feed: Option<&Feed>,
+    ) {
         if !self.open {
             return;
         }
@@ -353,7 +370,7 @@ impl HueDialog {
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!self.busy(), |ui| {
                         if let Some(b) = self.bridge.clone() {
-                            self.controls(ui, b, saved)
+                            self.controls(ui, b, saved, feed)
                         } else {
                             self.setup(ui)
                         }
@@ -474,7 +491,7 @@ impl App {
             heading(ui, tr("Hue Chroma Integration"));
             ui.add_enabled_ui(!hue.open && !hue.busy(), |ui| {
                 if let Some(b) = hue.bridge.clone() {
-                    hue.controls(ui, b, self.timelines());
+                    hue.controls(ui, b, self.timelines(), self.room_feed());
                 } else {
                     ui.label(tr("Scan for a Hue Bridge to begin."));
                     hue.setup(ui);

@@ -1,0 +1,485 @@
+//! Game controls belong to the desktop, not a USB arrival. A game title is
+//! a display string and preference key. It never selects a file or process.
+use super::*;
+use crate::catalog::units::Unit;
+use crate::chroma::{self, Feed, Kind, Policy, Rules};
+use std::collections::{BTreeMap, BTreeSet};
+mod clips;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub rules: Rules,
+    pub request: Option<Rules>,
+    clips: clips::Manager,
+    pub(super) confirm_exit: bool,
+}
+
+impl App {
+    // Match the worker's physical route. A PID can still be listed after
+    // the separate USB identity scan loses sight of that device.
+    fn sdk_arrival(&self, pid: u16) -> Option<Unit> {
+        let unit = self.hardware.lighting_arrival(pid)?;
+        let receiver = self.hardware.radios.get(&pid).copied();
+        if unit.pid != receiver.unwrap_or(pid)
+            || self
+                .devices
+                .current
+                .is_some_and(|(expected, _)| expected != unit)
+            || !self.hardware.allows_lighting(pid)
+            || receiver.is_some_and(|master| {
+                !self.hardware.allows_lighting(master) || !crate::pairing::supports(master, pid)
+            })
+        {
+            return None;
+        }
+        Some(unit)
+    }
+
+    /// Inventory only. Do not open hardware or revive an offline receiver
+    /// on behalf of a game asking which device types are present.
+    pub(super) fn sdk_devices(
+        &self,
+        inventory: &mut chroma::Inventory,
+        seen: &mut BTreeSet<(Unit, u16)>,
+    ) {
+        if self.hardware.lighting_disabled {
+            return;
+        }
+        if self.streaming_link() {
+            inventory.include(Kind::Link);
+        }
+        if !self.inventory_available() {
+            return;
+        }
+        let mut products = BTreeMap::new();
+        for &pid in &self.hardware.connected {
+            let Some(unit) = self.sdk_arrival(pid) else {
+                continue;
+            };
+            if ROUTES.iter().any(|r| r.pid == pid) {
+                if self.online
+                    && let Some(r) = ROUTES.iter().find(|r| r.id == self.pid && r.pid == pid)
+                {
+                    #[cfg(windows)]
+                    if r.paired().is_some_and(|mouse| {
+                        crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, mouse)
+                            .is_some()
+                    }) {
+                        continue;
+                    }
+                    inventory.include(Kind::Mouse);
+                    if r.paired().is_some() && self.hardware.paired_routes.contains(&r.id) {
+                        inventory.include(Kind::Link);
+                    }
+                }
+            } else if crate::catalog::scenes::game_candidate(pid)
+                && !self.hardware.game_lighting_holds.contains(&(pid, unit))
+                && !self.hardware.power_rules.contains_key(&pid)
+                && !self.hardware.lighting_rules.contains_key(&pid)
+                && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
+            {
+                // Like Session::game_lights, one worker can only drive one
+                // connection per model. Never pick a cable over a receiver.
+                let route = products.entry(p.model).or_insert(Some((unit, p)));
+                if route.is_some_and(|(_, prior)| prior.pid != pid) {
+                    *route = None;
+                }
+            }
+        }
+        // Separate editors can each have an unambiguous physical device.
+        // Count shared observations once, keeping distinct radio children.
+        for (unit, product) in products.into_values().flatten() {
+            if seen.insert((unit, product.pid)) {
+                inventory.add(product);
+            }
+        }
+    }
+
+    pub(super) fn animation_dirty(&self) -> bool {
+        self.game_lights.clips.dirty()
+    }
+    pub(super) fn stop_animation_preview(&mut self) {
+        self.game_lights.clips.stop_preview();
+    }
+    pub(super) fn animation_exit_dialog(&mut self, ctx: &Context) {
+        if !self.game_lights.confirm_exit || self.desk.message.is_some() {
+            return;
+        }
+        let decision = Modal::new(Id::new("chroma-clip-exit")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(180., 420.));
+            heading(ui, tr("Chroma animations"));
+            ui.label(tr("Discard your changes to the Chroma animation and exit?"));
+            ui.horizontal_wrapped(|ui| {
+                if command(ui, tr("Cancel")).clicked() {
+                    Some(false)
+                } else if command(ui, tr("Discard and close")).clicked() {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .inner
+        });
+        if let Some(exit) = decision
+            .inner
+            .or_else(|| decision.should_close().then_some(false))
+        {
+            self.game_lights.confirm_exit = false;
+            // Preserve the draft if a later macro or Studio prompt vetoes exit.
+            if exit {
+                self.exit_after_animation(ctx);
+            }
+        }
+    }
+    pub(super) fn game_library_pending(&self) -> bool {
+        self.game_lights.clips.pending()
+    }
+    pub(super) fn poll_game_library(&mut self, ctx: &Context, enabled: bool) {
+        if let Some(feed) = self.worker.chroma.get() {
+            let visible = self.page == Screen::LightingSettings
+                && !ctx.input(|i| i.viewport().minimized == Some(true));
+            self.game_lights.clips.poll(ctx, feed, enabled, visible);
+        }
+    }
+}
+
+pub(super) fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mouse => tr("Mouse"),
+        Kind::Keyboard => tr("Keyboard"),
+        Kind::Keypad => tr("Keypad"),
+        Kind::Mousepad => tr("Mouse mat"),
+        Kind::Headset => tr("Headset"),
+        Kind::Link => "Chroma Link",
+    }
+}
+fn classes(mask: u8) -> String {
+    Kind::ALL
+        .into_iter()
+        .filter(|k| mask & k.bit() != 0)
+        .map(kind_name)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+impl State {
+    pub(super) fn library_card(&mut self, ui: &mut Ui, feed: Option<&Feed>) {
+        self.clips.ui(ui, feed);
+    }
+    fn update(&mut self, title: &str, policy: Policy) -> bool {
+        let mut rules = self.rules.clone();
+        if policy == Policy::default() {
+            rules.remove(title);
+        } else {
+            rules.insert(title.to_owned(), policy);
+        }
+        if !chroma::valid_rules(&rules) {
+            return false;
+        }
+        self.request = Some(rules);
+        true
+    }
+    pub(super) fn applications(&mut self, ui: &mut Ui, feed: &Feed) {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        if !feed.listening() {
+            caption(ui, notice(feed.status()));
+            return;
+        }
+        let ports = feed.ports();
+        let mut ready = vec!["REST"];
+        if ports.https {
+            ready.push("HTTPS");
+        }
+        if ports.wss {
+            ready.push("WSS");
+        }
+        if ports.websocket {
+            ready.push("WebSocket");
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(GREEN, tr("Running"));
+            caption(ui, ready.join(" · "));
+        });
+        if ports.tls_requested && (!ports.https || !ports.wss) {
+            caption(
+                ui,
+                tr(
+                    "Secure game lighting is unavailable. Check the local certificate and ports 54236 and 13339.",
+                ),
+            );
+        }
+        if !ports.websocket {
+            caption(ui, tr("WebSocket is unavailable. Check port 13337."));
+        }
+        if ports.browser {
+            caption(ui, tr("An approved website can use secure game lighting."));
+        }
+        let mut active = BTreeMap::<String, (u8, u8, bool)>::new();
+        for client in feed.applications() {
+            let row = active.entry(client.title.clone()).or_default();
+            row.0 |= client.requested;
+            row.1 |= client.sending;
+            row.2 |= client.foreground;
+            if let Some(warning) = client.warning {
+                ui.label(format!("{} · {}", client.title, notice(warning)));
+            }
+        }
+        if active.is_empty() {
+            caption(ui, tr("Waiting for a compatible game on this computer."));
+        }
+        let mut names: Vec<_> = active.keys().cloned().collect();
+        names.extend(
+            self.rules
+                .keys()
+                .filter(|name| !active.contains_key(*name))
+                .cloned(),
+        );
+        if !names.is_empty() {
+            caption(
+                ui,
+                tr(
+                    "Settings apply to apps with the same title. Priority takes precedence over focus.",
+                ),
+            );
+        }
+        for name in &names {
+            let prior = self.rules.get(name).copied().unwrap_or_default();
+            let mut policy = prior;
+            let connected = active.get(name);
+            let requested = connected.map_or(63, |c| c.0);
+            ui.push_id(("chroma-app", name), |ui| {
+                ui.separator();
+                ui.add(Label::new(RichText::new(name).strong()).wrap());
+                if let Some(&(_, sending, focused)) = connected {
+                    ui.horizontal_wrapped(|ui| {
+                        if focused {
+                            ui.colored_label(GREEN, tr("In focus"));
+                        }
+                        if sending != 0 {
+                            caption(ui, trf!("Sending colors · {0}", classes(sending)));
+                        } else {
+                            caption(ui, tr("Connected"));
+                        }
+                    });
+                } else {
+                    caption(ui, tr("Offline"));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut policy.paused, tr("Pause"));
+                    ui.checkbox(&mut policy.priority, tr("Priority"));
+                    if prior != Policy::default() && ui.link(tr("Reset")).clicked() {
+                        policy = Policy::default();
+                    }
+                });
+                ui.collapsing(tr("Allowed devices"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for k in Kind::ALL {
+                            let bit = k.bit();
+                            if requested & bit == 0 {
+                                continue;
+                            }
+                            let mut enabled = policy.excluded & bit == 0;
+                            if ui.checkbox(&mut enabled, kind_name(k)).changed() {
+                                policy.excluded ^= bit;
+                            }
+                        }
+                    });
+                });
+            });
+            if policy != prior && !self.update(name, policy) {
+                caption(ui, tr("Reset a saved app before adding more."));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chroma::testing::{registration, send, with_server};
+    use serde_json::Value;
+
+    #[test]
+    fn sdk_access_requires_the_workers_lighting_arrival() {
+        let mut app = App::workspace(&Context::default());
+        with_server(|feed, discovery| {
+            let instance = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Game", "game"),
+            );
+            let port = instance["sessionid"].as_u64().unwrap() as u16;
+            let check = |app: &App, mask: u8| {
+                let mut inventory = chroma::Inventory::default();
+                let mut seen = BTreeSet::new();
+                app.sdk_devices(&mut inventory, &mut seen);
+                // The same endpoint can be visible in two editors.
+                app.sdk_devices(&mut inventory, &mut seen);
+                feed.configure(inventory, &Rules::new());
+                let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+                assert_eq!(status["connected_mask"], mask);
+                assert_eq!(status["access"], mask != 0);
+            };
+            let huntsman = || {
+                send(
+                    port,
+                    "GET",
+                    "/chromasdk/devid=F85E7473-8F03-45B6-A16E-CE26CB8D2441",
+                    &Value::Null,
+                )["connected"]
+                    .as_u64()
+                    .unwrap()
+            };
+            let keyboard = Kind::Keyboard.bit();
+            let mouse = Kind::Mouse.bit();
+            let pid = 0x0227;
+            app.hardware.connected = vec![pid];
+            check(&app, 0);
+            assert_eq!(huntsman(), 0);
+            app.hardware.arrivals.insert(pid, Unit::paired(pid, b"bt"));
+            check(&app, 0);
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.arrivals.insert(pid, unit);
+            app.devices.current = Some((Unit::new(pid, b"keyboard", 2), 1));
+            check(&app, 0);
+            app.devices.current = Some((unit, 1));
+            check(&app, keyboard);
+            assert_eq!(huntsman(), 1);
+            app.devices.reset_lighting.insert((pid, unit));
+            app.hardware.game_lighting_holds.insert((pid, unit));
+            check(&app, 0);
+            assert_eq!(huntsman(), 0);
+            // A manual lighting edit releases the worker hold, even while
+            // startup still remembers not to revive the previous effect.
+            app.hardware.game_lighting_holds.clear();
+            check(&app, keyboard);
+            assert_eq!(huntsman(), 1);
+            app.devices.current = None;
+            app.hardware.lighting_excluded.insert(unit.folder());
+            check(&app, 0);
+            assert_eq!(huntsman(), 0);
+
+            // Radio children use their receiver's arrival, never a child PID
+            // treated as an independently verified USB endpoint.
+            let dock = Unit::new(DOCK, b"dock", 1);
+            app.hardware.connected = vec![DOCK, 0x025c, 0x00a8];
+            app.hardware.radios = [(0x025c, DOCK), (0x00a8, DOCK)].into();
+            app.hardware.arrivals = [(DOCK, dock.endpoint(0x025c))].into();
+            check(&app, 0);
+            app.hardware.arrivals.insert(DOCK, dock);
+            check(&app, keyboard | mouse);
+            #[cfg(windows)]
+            {
+                use crate::catalog::dynamic_lighting::Owner;
+                app.hardware.owners.insert(DOCK, Owner::Windows);
+                check(&app, 0);
+                app.hardware.owners.clear();
+            }
+            app.hardware.lighting_excluded.insert(dock.folder());
+            check(&app, 0);
+            app.hardware.lighting_excluded.clear();
+
+            // The dedicated editor has separate mouse and dock canvases.
+            app.hardware.connected = vec![DOCK];
+            app.hardware.radios.clear();
+            app.pid = default_route().id;
+            app.hardware.paired_routes.insert(app.pid);
+            check(&app, 0);
+            app.online = true;
+            check(&app, mouse | Kind::Link.bit());
+            #[cfg(windows)]
+            {
+                use crate::catalog::dynamic_lighting::Owner;
+                app.hardware.owners.insert(DONGLE, Owner::Unverified);
+                check(&app, 0);
+                app.hardware.owners.clear();
+            }
+            app.hardware.arrivals.clear();
+            check(&app, 0);
+            assert_eq!(
+                send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn ambiguous_cable_and_receiver_are_excluded_per_worker() {
+        let mut app = App::workspace(&Context::default());
+        let mut peer = App::workspace(&Context::default());
+        let wired = Unit::new(0x00aa, b"wired", 1);
+        let receiver = Unit::new(0x00ab, b"receiver", 1);
+        app.hardware.connected = vec![wired.pid, receiver.pid];
+        app.hardware.arrivals = [(wired.pid, wired), (receiver.pid, receiver)].into();
+        with_server(|feed, discovery| {
+            let instance = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Game", "game"),
+            );
+            let port = instance["sessionid"].as_u64().unwrap() as u16;
+            let check = |apps: &[&App], mice: u32| {
+                let mut inventory = chroma::Inventory::default();
+                let mut seen = BTreeSet::new();
+                for app in apps {
+                    app.sdk_devices(&mut inventory, &mut seen);
+                }
+                feed.configure(inventory, &Rules::new());
+                let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+                assert_eq!(status["count_mouse"], mice);
+                assert_eq!(
+                    status["connected_mask"],
+                    if mice == 0 { 0 } else { Kind::Mouse.bit() }
+                );
+                assert_eq!(status["access"], mice != 0);
+            };
+            check(&[&app], 0);
+            app.hardware.connected.reverse();
+            check(&[&app], 0);
+            // The worker filters reserved routes before checking ambiguity.
+            app.hardware.lighting_rules.insert(
+                wired.pid,
+                crate::catalog::scenes::adaptive::Settings {
+                    profile: "Default".into(),
+                    slot: None,
+                    options: crate::catalog::scenes::adaptive::Options {
+                        display: true,
+                        ..Default::default()
+                    },
+                },
+            );
+            check(&[&app], 1);
+            app.hardware.lighting_rules.clear();
+            app.hardware.lighting_excluded.insert(receiver.folder());
+            check(&[&app], 1);
+            app.hardware.lighting_excluded.clear();
+            app.devices.current = Some((wired, 1));
+            peer.devices.current = Some((receiver, 2));
+            peer.hardware.connected = vec![receiver.pid];
+            peer.hardware.arrivals.insert(receiver.pid, receiver);
+            check(&[&app, &peer, &app], 2);
+            assert_eq!(
+                send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn rules_are_per_title_and_reset_removes_inactive_entries() {
+        let mut s = State::default();
+        let paused = Policy {
+            paused: true,
+            ..Default::default()
+        };
+        assert!(s.update("Save", paused));
+        s.rules = s.request.take().unwrap();
+        assert_eq!(s.rules["Save"], paused);
+        assert!(!s.update("Invalid\nTitle", paused));
+        assert!(s.request.is_none());
+        assert!(s.update("Save", Policy::default()));
+        assert!(s.request.unwrap().is_empty());
+    }
+}

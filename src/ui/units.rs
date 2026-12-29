@@ -132,7 +132,7 @@ impl App {
                 self.snap.rules.clear();
             }
             if self.hardware.lighting_opted_out(crate::catalog::emote::PID) {
-                self.emote_running = false;
+                self.emote_stream = Default::default();
             }
             let paused: Vec<_> = self
                 .hardware
@@ -169,7 +169,7 @@ impl App {
         if !enabled {
             self.writes.cancel_lighting();
             self.studio = Default::default();
-            self.emote_running = false;
+            self.emote_stream = Default::default();
             self.snap.rules.clear();
             self.hardware.lighting_rules.clear();
             self.hardware.power_rules.clear();
@@ -194,7 +194,8 @@ impl App {
         if self.game_keys.blocks.is_some()
             || self.recorder.is_some()
             || self.editor.game_take.is_some()
-            || self.routing_audio()
+            || self.surround.is_some()
+            || self.processing_apps()
             || self.freyja.active()
             || self.mixer.session.is_some()
         {
@@ -261,6 +262,8 @@ impl App {
         self.run_devices(ctx, allow_startup);
     }
     fn swap_window(&mut self, other: &mut App) {
+        std::mem::swap(&mut self.audio_route, &mut other.audio_route);
+        std::mem::swap(&mut self.game_lights, &mut other.game_lights);
         std::mem::swap(&mut self.tray, &mut other.tray);
         std::mem::swap(&mut self.startup, &mut other.startup);
         std::mem::swap(&mut self.temperatures, &mut other.temperatures);
@@ -482,9 +485,8 @@ impl Window {
         self.main.devices.game_lighting = game_lighting;
         if game_lighting {
             self.main.devices.api.reserve_chroma_port();
-        }
-        if !cfg!(test) {
-            self.chroma.set(game_lighting);
+        } else {
+            self.chroma.set(false);
         }
         // Collect badges only while setup is open. Each editor knows its own
         // physical route, selected profile and available desktop features.
@@ -821,6 +823,28 @@ impl Window {
         }
     }
 
+    fn configure_chroma(&self) {
+        if self.main.game_lighting_enabled() {
+            let mut inventory = crate::chroma::Inventory::default();
+            let mut seen = std::collections::BTreeSet::new();
+            for app in
+                std::iter::once(self.main.as_ref()).chain(self.peers.values().map(Box::as_ref))
+            {
+                app.sdk_devices(&mut inventory, &mut seen);
+            }
+            self.chroma
+                .feed()
+                .configure(inventory, self.main.game_rules());
+        }
+    }
+    fn save_audio_changes(&mut self, ctx: &Context) {
+        if !ctx.input(|i| i.pointer.any_down())
+            && let Some(sound) = self.foreground(|app| app.audio_route.take_changes())
+        {
+            let saved = self.primary.run(|| self.main.save_sound_settings(sound));
+            self.foreground(|app| app.audio_route.saved(saved));
+        }
+    }
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
         if self.poll_lighting_transition(ctx) {
             return false;
@@ -844,6 +868,9 @@ impl Window {
             a.tick(ctx);
             (a.closing, a.exit_after_io, !a.confirming_exit())
         });
+        // Playback can finish opening in the tray. A hidden window gets
+        // logic ticks but may never draw another frame before Exit.
+        self.save_audio_changes(ctx);
         if closing || waiting || !allow_startup {
             self.lighting_confirmation = None;
         }
@@ -861,6 +888,17 @@ impl Window {
                 return false;
             }
             self.synchronize(ctx, allow_startup);
+            self.configure_chroma();
+            let enabled = self.main.game_lighting_enabled();
+            // Publish saved permissions and custom event names before the
+            // first client can connect. Saving a clip never stops a session.
+            let pending = self.foreground(|a| {
+                a.poll_game_library(ctx, enabled);
+                a.game_library_pending()
+            });
+            if enabled && !pending && !cfg!(test) {
+                self.chroma.set(true);
+            }
             self.synchronize_api(ctx);
             self.publish_api(ctx);
             self.tray_choices();
@@ -882,7 +920,17 @@ impl eframe::App for Window {
         #[cfg(windows)]
         let preferred = self.main.desktop_composition();
         let options = self.main.window_options();
+        let sound = self.main.sound_settings();
+        let rules = if self.foreground(|a| a.page == Screen::LightingSettings) {
+            Some(self.main.game_rules().clone())
+        } else {
+            None
+        };
         let (next, lighting, tabs, language, request) = self.foreground(|a| {
+            if let Some(rules) = rules {
+                a.game_lights.rules = rules;
+            }
+            a.audio_route.sync(sound);
             a.devices.window = options;
             #[cfg(windows)]
             {
@@ -905,6 +953,15 @@ impl eframe::App for Window {
         if self.foreground(|app| app.closing) {
             root.ctx().request_repaint();
             return;
+        }
+        self.save_audio_changes(root.ctx());
+        if let Some(rules) = self.foreground(|app| app.game_lights.request.take()) {
+            if self.primary.run(|| self.main.save_game_rules(rules)) {
+                self.configure_chroma();
+            } else if self.active.is_some() {
+                self.foreground(|a| a.info("Could not save the game lighting preference."));
+            }
+            root.ctx().request_repaint();
         }
         if let Some(language) = language {
             if self.primary.run(|| self.main.save_language(language)) {
@@ -1017,6 +1074,30 @@ mod tests {
     }
 
     #[test]
+    fn a_route_opened_in_the_tray_is_saved_without_another_painted_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, _script) = crate::worker::Worker::scripted();
+        window.main.worker = worker;
+        window.main.test_desktop(&dir);
+        window.main.tray = Some(crate::tray::Tray::mock(&ctx, true, false));
+        let opened = window
+            .main
+            .audio_route
+            .simulate_opened_route([2; 32], [1; 32]);
+        assert_ne!(window.main.sound_settings(), opened);
+        let input = RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let _ = ctx.run_logic(&input, |ctx| assert!(!window.tick(ctx)));
+        assert!(window.main.audio_route.take_changes().is_none());
+        window.main.test_desktop(&dir);
+        assert_eq!(window.main.sound_settings(), opened);
+    }
+
+    #[test]
     fn window_preferences_from_a_second_editor_are_saved_on_the_primary() {
         use eframe::App as _;
 
@@ -1117,12 +1198,16 @@ mod tests {
             let unit = Unit::new(0xc4, b"peer", 1);
             let mut peer = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
             peer.devices.current = Some((unit, 1));
+            let _ = peer.worker.chroma.set(window.chroma.feed());
+            assert!(peer.room_feed().is_none());
             window.peers.insert(unit, peer);
             window.main.hardware.units.push(unit);
             window.active = Some(unit);
             window.change_lighting(Games, true);
             window.synchronize(&ctx, true);
             assert!(window.peers[&unit].devices.game_lighting);
+            assert!(window.peers[&unit].room_feed().is_some());
+            assert!(window.main.room_feed().is_some());
             let previous = std::fs::read(&file).unwrap();
             let lock = crate::storage::lock(&file).unwrap();
             window.change_lighting(preference, false);
@@ -1135,6 +1220,7 @@ mod tests {
                 for app in [&window.main, &window.peers[&unit]] {
                     assert_eq!(app.hardware.lighting_disabled, preference == Management);
                     assert!(!app.devices.game_lighting);
+                    assert!(app.room_feed().is_none());
                     assert_eq!(app.devices.lighting_retry, Some(preference));
                 }
                 assert!(!window.main.game_lighting_enabled());

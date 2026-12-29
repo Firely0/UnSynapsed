@@ -36,26 +36,29 @@ impl Host {
         self.applied.as_ref() == Some(config) && self.server.as_ref().is_some_and(Server::running)
     }
 
-    pub(in crate::ui) fn status(&self, game_lighting: bool) -> Option<&'static str> {
+    pub(in crate::ui) fn status(&self, game_lighting: bool) -> Option<String> {
         let config = self.applied.as_ref()?;
         Some(if !config.enabled {
-            "Disabled"
-        } else if game_lighting && config.port == crate::chroma::DISCOVERY_PORT {
-            "Game lighting uses port 54235. Choose a different Local API port."
+            tr("Disabled").to_owned()
+        } else if game_lighting && crate::chroma::reserved_port(config.port) {
+            trf!(
+                "Game lighting uses port {0}. Choose a different Local API port.",
+                config.port
+            )
         } else if self.serving(config) {
-            "Running"
+            tr("Running").to_owned()
         } else {
-            "API unavailable; check port or token"
+            tr("API unavailable; check port or token").to_owned()
         })
     }
 
-    // Chroma needs its fixed discovery port. Stop a prior listener before
+    // Reserve all configured game listeners. Stop a prior listener before
     // starting discovery, even if the settings change came from a second window.
     pub(super) fn reserve_chroma_port(&mut self) {
         if self
             .applied
             .as_ref()
-            .is_some_and(|c| c.port == crate::chroma::DISCOVERY_PORT)
+            .is_some_and(|c| crate::chroma::reserved_port(c.port))
         {
             self.server.take();
             self.retry_at = None;
@@ -67,7 +70,7 @@ impl Host {
         if !config.enabled
             || !config.valid_token()
             || config.port == 0
-            || (game_lighting && config.port == crate::chroma::DISCOVERY_PORT)
+            || (game_lighting && crate::chroma::reserved_port(config.port))
         {
             return;
         }
@@ -249,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn game_lighting_has_priority_over_discovery_port_and_revoke_clears_status() {
+    fn game_lighting_reserves_only_configured_ports_and_revoke_clears_status() {
         let mut api = Host::default();
         let mut config = Config {
             enabled: true,
@@ -264,6 +267,24 @@ mod tests {
         assert!(!api.serving(&config));
         api.revoke();
         assert_eq!(api.status(false), None);
+        let tls = std::env::var_os("UNSYNAPSED_CHROMA_TLS_DIR").is_some();
+        let (socket, free) = if tls {
+            (crate::chroma::WSS_PORT, crate::chroma::WS_PORT)
+        } else {
+            (crate::chroma::WS_PORT, crate::chroma::WSS_PORT)
+        };
+        assert!(!crate::chroma::reserved_port(free));
+        config.port = socket;
+        api.configure(config.clone());
+        api.retry_at = Some(Instant::now());
+        api.reserve_chroma_port();
+        assert!(api.retry_at.is_none());
+        assert!(api.status(true).unwrap().contains(&socket.to_string()));
+        assert!(!api.status(false).unwrap().contains(&socket.to_string()));
+        assert_eq!(
+            crate::chroma::reserved_port(crate::chroma::SECURE_PORT),
+            tls
+        );
         config.port = 8765;
         api.configure(config);
         api.retry_at = Some(Instant::now());

@@ -83,6 +83,10 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 
 The primary window owns the [local API](docs/local-api.md). Keep it opt-in, read-only, authenticated and bound to IPv4 loopback. Publish verified values from scoped worker replies and use null for unknowns. Never poll devices for requests, log credentials or include private paths, serial numbers, persistent hardware identifiers, macros or drafts. Keep discovery, the [OpenAPI schema](docs/local-api.openapi.json) and tests consistent.
 
+Keep [game lighting](docs/game-lighting.md) separate from the read-only API. Test session priority, origin checks, device opt-outs and restoration on disconnect. Run `python tools/check-chroma.py` after changing the host or [native client](integrations/chroma/README.md). Use isolated loopback listeners and simulated lamps.
+
+[System audio](docs/system-audio.md) needs an explicit Start. Validate the speaker order and both endpoints before taking a route. Keep sound local and restore only settings the session still owns. Use generated channel signals and private test sinks. Never use a developer's live microphone, speakers or playback sessions for automated checks.
+
 ## Run the checks
 
 For documentation alone, check links, examples and `git diff --check`. For app changes, use the Rust version pinned in [CI](.github/workflows/ci.yml) and the [platform prerequisites](docs/guide.md#building). From the repository root, fetch missing dependencies once with `cargo fetch --locked`.

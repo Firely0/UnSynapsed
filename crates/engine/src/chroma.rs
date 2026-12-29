@@ -1,55 +1,71 @@
 //! Optional local game lighting. The HTTP side has no device handles. Each
 //! worker samples the newest frame for its own attached devices, at the same
 //! bounded rate as Studio. A game can never select a profile or write flash.
+mod address;
+pub mod animation;
 mod api;
+mod control;
+pub mod editor;
+pub mod events;
 mod frame;
 mod http;
 mod server;
+mod stream;
+mod transport;
+mod websocket;
 
+use address::Address;
+pub use address::Inventory;
+pub use control::{AppInfo, MAX_RULES, Policy, Rules, valid_rules};
 pub use frame::{Frame, Kind};
-pub use server::DISCOVERY as DISCOVERY_PORT;
+pub use server::{DISCOVERY as DISCOVERY_PORT, Ports, SECURE_PORT, WS_PORT, WSS_PORT};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
+pub use stream::GameLink;
 use tokio::sync::oneshot;
+
+/// Protect fixed game listeners from a competing user-configured API port.
+/// The optional HTTPS port stays available without a TLS configuration.
+pub fn reserved_port(port: u16) -> bool {
+    let tls = std::env::var_os(transport::TLS_DIR).is_some();
+    reserves(port, tls)
+}
+
+fn reserves(port: u16, tls: bool) -> bool {
+    matches!(port, DISCOVERY_PORT | WS_PORT) || (tls && matches!(port, SECURE_PORT | WSS_PORT))
+}
 
 #[derive(Clone, Debug)]
 pub struct Paint {
     pub owner: u64,
     pub frame: Arc<Frame>,
+    underlay: Vec<u64>,
 }
 
-// Addresses sort broadest first. A new class-wide command supersedes
-// earlier per-model colors. A later model command narrows just that model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct Address(Kind, Option<u16>);
-impl Address {
-    fn parse(endpoint: &str) -> Option<Self> {
-        if let Some(kind) = Kind::parse(endpoint) {
-            return Some(Self(kind, None));
+impl Paint {
+    fn new(owner: u64, frame: Arc<Frame>) -> Self {
+        Self {
+            owner,
+            frame,
+            underlay: Vec::new(),
         }
-        // RzChromaSDKDefines.h names individual models. A matching family
-        // or newer generation is not enough to accept a device GUID.
-        let (kind, model) = match endpoint
-            .strip_prefix("devid=")?
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            "F85E7473-8F03-45B6-A16E-CE26CB8D2441" => (Kind::Keyboard, 0x0227), // Huntsman
-            "16BB5ABD-C1CD-4CB3-BDF7-62438748BD98" => (Kind::Keyboard, 0x0228), // BlackWidow Elite
-            "45B308F2-CD44-4594-8375-4D5945AD880E" => (Kind::Headset, 0x0517),  // Nommo Chroma
-            "3017280B-D7F9-4D7B-930E-7B47181B46B5" => (Kind::Headset, 0x0518),  // Nommo Pro
-            _ => return None,
-        };
-        Some(Self(kind, Some(model)))
     }
-    fn publish<T>(self, frames: &mut BTreeMap<Self, T>, value: T) {
-        if self.1.is_none() {
-            frames.retain(|address, _| address.0 != self.0);
+
+    // A key overlay replaces only part of the picture. Retain all the
+    // contributors until a full frame replaces it or this snapshot expires.
+    fn overlay(&mut self, owner: u64, frame: Frame) {
+        if self.owner != owner {
+            self.underlay.push(self.owner);
+            self.owner = owner;
         }
-        frames.insert(self, value);
+        self.frame = Arc::new(frame);
+    }
+
+    pub fn owners(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.owner).chain(self.underlay.iter().copied())
     }
 }
 
@@ -76,7 +92,11 @@ impl Snapshot {
 struct Client {
     title: String,
     game: bool,
-    frames: BTreeMap<Address, Arc<Frame>>,
+    registered: u8,
+    foreground: bool,
+    editor_source: bool,
+    events: events::Events,
+    frames: BTreeMap<Address, frame::legacy::Canvas>,
     warning: Option<String>,
 }
 
@@ -84,11 +104,19 @@ struct Client {
 struct State {
     next: u64,
     clients: BTreeMap<u64, Client>,
+    rules: Rules,
+    editor: std::sync::Weak<editor::Transfer>,
+    library: Arc<events::Library>,
+    preview: Option<events::Audition>,
+    inventory: Inventory,
     listening: bool,
+    generation: u64,
+    ports: Ports,
     error: Option<String>,
 }
 impl State {
-    fn register(&mut self, title: String, game: bool) -> u64 {
+    fn register(&mut self, title: String, game: bool, registered: u8) -> u64 {
+        self.revoke_editor(&title);
         self.next += 1;
         let id = self.next;
         self.clients.insert(
@@ -96,6 +124,10 @@ impl State {
             Client {
                 title,
                 game,
+                registered,
+                foreground: false,
+                editor_source: false,
+                events: events::Events::default(),
                 frames: Default::default(),
                 warning: None,
             },
@@ -104,24 +136,29 @@ impl State {
     }
 
     fn snapshot(&self) -> Snapshot {
-        // A game has priority over background utilities. Among equal
-        // priorities the newer session wins until it exits or times out.
-        // No frame-by-frame fighting between two applications.
+        // Compose in priority order. A client that never painted the mouse
+        // does not hide another client's mouse while it paints the keyboard.
+        let now = std::time::Instant::now();
         let mut frames = BTreeMap::new();
-        for game in [false, true] {
-            for (&owner, source) in self.clients.iter().filter(|(_, c)| c.game == game) {
-                for (&address, frame) in &source.frames {
-                    address.publish(
-                        &mut frames,
-                        Paint {
-                            owner,
-                            frame: frame.clone(),
-                        },
-                    );
+        for (owner, source, allowed) in self.ordered() {
+            for (&address, frame) in &source.frames {
+                if allowed & address.0.bit() == 0 {
+                    continue;
                 }
+                address.publish(&mut frames, Paint::new(owner, frame.sample(now)));
             }
+            source
+                .events
+                .overlay(&self.library, now, owner, allowed, &mut frames);
         }
-        Snapshot(frames, self.clients.keys().copied().collect())
+        let mut owners: std::collections::BTreeSet<_> = self.clients.keys().copied().collect();
+        if let Some(test) = &self.preview
+            && let Some(paint) = test.sample(now)
+        {
+            owners.insert(paint.owner);
+            Address(test.kind(), None).publish(&mut frames, paint);
+        }
+        Snapshot(frames, owners)
     }
 }
 
@@ -134,12 +171,29 @@ impl Feed {
     pub fn snapshot(&self) -> Snapshot {
         self.state().snapshot()
     }
+    pub fn ports(&self) -> Ports {
+        self.state().ports
+    }
+    /// A stream can opt in for one run of the local lighting service.
+    pub fn generation(&self) -> Option<u64> {
+        let state = self.state();
+        state.listening.then_some(state.generation)
+    }
+    pub fn snapshot_for(&self, generation: u64) -> Option<Snapshot> {
+        let s = self.state();
+        (s.listening && s.generation == generation).then(|| s.snapshot())
+    }
     pub fn listening(&self) -> bool {
         self.state().listening
     }
     pub fn warn(&self, owner: u64, reason: String) {
-        if let Some(client) = self.state().clients.get_mut(&owner) {
+        let mut state = self.state();
+        if let Some(client) = state.clients.get_mut(&owner) {
             client.warning.get_or_insert(reason);
+        } else if let Some(test) = &mut state.preview
+            && test.owner == owner
+        {
+            test.warning.get_or_insert(reason);
         }
     }
     pub fn status(&self) -> String {
@@ -192,7 +246,10 @@ impl Host {
                 let _ = thread.join();
                 let mut s = self.feed.state();
                 s.listening = false;
+                s.ports = Ports::default();
                 s.clients.clear();
+                s.disconnect_editor();
+                s.preview = None;
                 s.error = None;
             }
             return;
@@ -208,7 +265,9 @@ impl Host {
                 let result = server::serve(feed.clone(), rx);
                 let mut state = feed.state();
                 state.clients.clear();
+                state.preview = None;
                 state.listening = false;
+                state.ports = Ports::default();
                 state.error = result.err().map(|e| format!("Game lighting stopped. {e}"));
             }) {
             Ok(thread) => self.task = Some((tx, thread)),
@@ -229,8 +288,5 @@ mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn fixture(kind: Kind, body: serde_json::Value) -> Paint {
-    Paint {
-        owner: 1,
-        frame: Arc::new(Frame::parse(kind, &body).unwrap()),
-    }
+    Paint::new(1, Arc::new(Frame::parse(kind, &body).unwrap()))
 }

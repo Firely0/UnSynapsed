@@ -147,6 +147,33 @@ impl Write for Wire {
 }
 
 #[test]
+fn worker_mapping_rejects_a_stale_receiver_before_any_serial_io() -> Result<()> {
+    use crate::catalog::scenes;
+    let pid = 0x52c;
+    let first = Unit::new(pid, b"headset", 1);
+    let next = Unit::new(pid, b"headset", 2);
+    for stop in [true, false] {
+        scenes::with_device_lighting(Default::default(), || -> Result<()> {
+            scenes::device_lighting_routes([(pid, first)].into());
+            let mut wire = Wire::default();
+            let mut game = GameLights::default();
+            wire.play(&mut game, pid, &paint(), true)?;
+            let calls = wire.calls;
+            scenes::device_lighting_routes([(pid, next)].into());
+            if stop {
+                assert!(wire.stop(&mut game).is_err());
+            } else {
+                assert!(wire.play(&mut game, pid, &other(), false).is_err());
+            }
+            assert_eq!(wire.calls, calls);
+            assert!(game.0.is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn identical_headset_replug_cannot_inherit_game_frames_or_restoration() -> Result<()> {
     let mut wire = Wire::default();
     let mut game = GameLights::default();

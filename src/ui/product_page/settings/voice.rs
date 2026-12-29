@@ -235,6 +235,10 @@ impl App {
         let pid = p.pid;
         ui.add_space(10.);
         ui.label(tr("Mic Preview"));
+        if self.audio_route.active() {
+            caption(ui, tr("Stop the other playback or mic preview first."));
+            return;
+        }
         if self.mixer.session.is_some() {
             caption(ui, tr("Stop Stream Mixer before listening to this mic."));
             return;

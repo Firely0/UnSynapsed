@@ -296,7 +296,10 @@ pub enum Reply {
     InputSupport(u16, String),
     Panel(u16, Result<scenes::Panel, String>),
     SceneTokens(BTreeMap<Output, u64>),
-    LightingRules(scenes::adaptive::Status),
+    LightingRules {
+        adaptive: scenes::adaptive::Status,
+        reset: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
+    },
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     DesktopPowerCapabilities(unsynapsed_base::power_events::Capabilities),
     #[cfg(any(windows, target_os = "macos"))]
@@ -368,7 +371,7 @@ pub enum Reply {
     StreamLevel(u16, u8, Result<crate::catalog::Readings, String>),
     Oled(u16, bool, Result<crate::catalog::oled::View, String>),
     OledStatus(Vec<u16>),
-    Emote(Result<bool, String>),
+    Emote(Result<std::sync::Weak<crate::chroma::GameLink>, String>),
     Switchblade(crate::catalog::units::Unit, Result<usize, String>),
     Freyja(Result<&'static str, String>),
     Controller(
@@ -1056,6 +1059,7 @@ impl Worker {
             let mut frame_floor = Instant::now();
             let mut last_tokens = BTreeMap::new();
             let mut last_rules = BTreeMap::new();
+            let mut last_resets = std::collections::BTreeSet::new();
             let mut last_power = BTreeMap::new();
             let mut last_cooling = BTreeMap::new();
             let mut last_fans = BTreeMap::new();
@@ -1109,9 +1113,13 @@ impl Worker {
                     send(Reply::PowerRules(power));
                 }
                 let rules = state.adaptive.status();
-                if rules != last_rules {
+                if rules != last_rules || state.reset_lighting != last_resets {
                     last_rules.clone_from(&rules);
-                    send(Reply::LightingRules(rules));
+                    last_resets.clone_from(&state.reset_lighting);
+                    send(Reply::LightingRules {
+                        adaptive: rules,
+                        reset: last_resets.clone(),
+                    });
                 }
                 let tokens = state.scene_tokens();
                 if tokens != last_tokens {
@@ -1623,6 +1631,9 @@ impl Worker {
                             eprintln!("{e:#}");
                         }
                         crate::activity::stop();
+                        if let Some(Err(e)) = state.managed_lighting(|s| s.emote.stop()) {
+                            eprintln!("{e:#}");
+                        }
                         if let Some(Err(e)) =
                             state.managed_lighting(|s| s.panels.stop(None, None, None))
                         {
@@ -2257,6 +2268,7 @@ struct Session {
     panels: scenes::Bank,
     games: game_lights::Games,
     headset_lights: crate::catalog::nxp::GameLights,
+    legacy_headsets: crate::catalog::kraken::GameLights,
     adaptive: scenes::adaptive::Rules,
     backlight: backlight::Memory,
     global: crate::brightness::Memory,
@@ -2651,6 +2663,7 @@ impl Session {
             .copied()
             .filter(|pid| !changed(pid))
             .collect::<Vec<_>>();
+        self.legacy_headsets.retain(&retained);
         // Discard handles on removal. A new connection with the same PID
         // must not inherit a policy or authorization from the previous one.
         if self

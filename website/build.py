@@ -121,6 +121,18 @@ def dimming_label(connection):
     raise ValueError("Unknown experimental Smart Dimming route")
 
 
+def media_features(names, c):
+    if c.get("chroma_game_candidate"):
+        names.append("Chroma game lighting (requires live zones)")
+    if c.get("chroma_link_stream"):
+        names.append("Chroma Link during a manually started stream")
+    audio = c.get("pipewire_app_audio", [])
+    if "playback" in audio:
+        names.append("Playback effects for apps (PipeWire)")
+    if "microphone" in audio:
+        names.append("Mic effects for apps (PipeWire)")
+
+
 def route(c, model, notes):
     kind = transport(c)
     pid = c["pid"]
@@ -167,13 +179,7 @@ def route(c, model, notes):
             names.append("Restore headset settings on reconnect")
         if c.get("headset_presence"):
             names.append("Restore on wireless wake")
-    if c.get("chroma_game_candidate"):
-        names.append("Chroma game lighting (requires live zones)")
-    audio = c.get("pipewire_app_audio", [])
-    if "playback" in audio:
-        names.append("Playback effects for apps (PipeWire)")
-    if "microphone" in audio:
-        names.append("Mic effects for apps (PipeWire)")
+    media_features(names, c)
     if c["keymap_selection"]:
         names.append("Keymap selection")
     if onboard and ob["slots"]:
@@ -244,6 +250,8 @@ def extra_route(pid, shared, desc, record):
         path.update(access="read", features=["Optional input test (read only)"])
     elif not record["has_controls"]:
         path["access"] = "id"
+    elif not shared:
+        media_features(features, record)
     if record["desktop_inputs"]:
         path["desktop"] = len(record["desktop_inputs"])
     return path

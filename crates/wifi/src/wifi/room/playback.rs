@@ -149,7 +149,8 @@ impl Player {
                 .map(crate::meter::Meter::peak)
                 .transpose()?
                 .unwrap_or_default();
-            board.render(t, ms, level, |b| out.transmit(b))?;
+            let game = out.link.frame();
+            board.render(t, ms, level, game.as_deref(), |b| out.transmit(b))?;
         }
         Ok(())
     }

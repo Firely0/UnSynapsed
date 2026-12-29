@@ -11,6 +11,7 @@ use product_page::input_location;
 use std::time::Duration;
 mod art;
 mod assignment;
+mod audio_route;
 mod automatic;
 mod boards;
 mod characters;
@@ -23,6 +24,7 @@ mod dpi_specs;
 mod file_browser;
 mod focus;
 mod game_keys;
+mod game_lighting;
 mod games;
 mod guides;
 pub(crate) mod hardware;
@@ -36,6 +38,7 @@ mod navigation;
 mod notifications;
 mod onboard;
 mod photos;
+mod pixels;
 mod plates;
 mod polling_edit;
 mod ports;
@@ -53,6 +56,7 @@ mod resume;
 mod save_feedback;
 mod sensitivity;
 mod shortcuts;
+mod speakers;
 mod studio;
 mod style;
 mod switching;
@@ -167,6 +171,8 @@ pub struct App {
     pending_turn: Option<crate::catalog::turn::Pending>,
     mixer: mixer::State,
     surround: Option<crate::catalog::levels::surround::Session>,
+    audio_route: audio_route::State,
+    game_lights: game_lighting::State,
     #[cfg(target_os = "linux")]
     app_audio: std::collections::BTreeMap<
         crate::catalog::levels::Flow,
@@ -219,7 +225,7 @@ pub struct App {
     load_error: Option<String>,
     zone: u8,
     plate: usize,
-    emote_running: bool,
+    emote_stream: std::sync::Weak<crate::chroma::GameLink>,
     freyja: crate::catalog::freyja::Playback,
     wheel_monitor: Option<u16>,
     shift: bool,
@@ -284,6 +290,8 @@ impl App {
             devices: Default::default(),
             mixer: Default::default(),
             surround: None,
+            audio_route: Default::default(),
+            game_lights: Default::default(),
             #[cfg(target_os = "linux")]
             app_audio: Default::default(),
             playback: Default::default(),
@@ -346,7 +354,7 @@ impl App {
             load_error: None,
             zone: 4,
             plate: default_route().model.plates.len(),
-            emote_running: false,
+            emote_stream: Default::default(),
             freyja: Default::default(),
             wheel_monitor: None,
             shift: false,
@@ -910,7 +918,7 @@ impl App {
         self.mixer.clear(pid);
         self.hardware.mixer.disconnected(pid);
         if pid == crate::catalog::emote::PID {
-            self.emote_running = false;
+            self.emote_stream = Default::default();
         }
         #[cfg(target_os = "linux")]
         for session in self.app_audio.values().filter(|s| s.route.pid == pid) {
@@ -1080,7 +1088,10 @@ impl App {
                 Reply::OnboardReview(review) => self.onboard_reviewed(completed, review),
                 Reply::OnboardStored(review) => self.remember_onboard(*review),
                 Reply::Panel(pid, result) => self.panel_result(pid, result),
-                Reply::LightingRules(status) => self.hardware.lighting_rules = status,
+                Reply::LightingRules { adaptive, reset } => {
+                    self.hardware.lighting_rules = adaptive;
+                    self.hardware.game_lighting_holds = reset;
+                }
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 Reply::DesktopPowerCapabilities(caps) => {
                     self.hardware.desktop_power_capabilities = caps;
@@ -1554,16 +1565,16 @@ impl App {
                 }
                 Reply::Emote(result) => {
                     self.hardware.message = match result {
-                        Ok(playing) => {
-                            self.emote_running = playing;
-                            if playing {
+                        Ok(stream) => {
+                            self.emote_stream = stream;
+                            if self.emote_stream.upgrade().is_some() {
                                 "Playing on the microphone while UnSynapsed is running.".into()
                             } else {
                                 "Display updated. The microphone has no read-back.".into()
                             }
                         }
                         Err(e) => {
-                            self.emote_running = false;
+                            self.emote_stream = Default::default();
                             e
                         }
                     };
@@ -2362,6 +2373,8 @@ impl App {
             self.info(error);
         }
         self.poll_surround(ctx);
+        self.audio_route
+            .poll(ctx, self.page == Screen::AudioSettings);
         #[cfg(target_os = "linux")]
         self.poll_app_audio(ctx);
         self.poll_broadcast(ctx);
@@ -2562,6 +2575,7 @@ impl App {
                     Screen::General => self.device_preferences(ui),
                     Screen::AboutSettings => self.about_preferences(ui),
                     Screen::LightingSettings => self.lighting_preferences(ui),
+                    Screen::AudioSettings => self.audio_preferences(ui),
                     Screen::Profiles => self.profile_preferences(ui),
                     Screen::Integrations => self.integration_preferences(ui),
                     Screen::Shortcuts => self.shortcuts(ui),
@@ -2615,6 +2629,7 @@ impl App {
         self.confirm_profile_removal(&ctx);
         self.confirm_profile_reset(&ctx);
         self.studio_dialog(&ctx);
+        self.animation_exit_dialog(&ctx);
         self.flush_edits(&ctx);
         self.onboard_dialog(&ctx);
         self.info_dialog(&ctx);

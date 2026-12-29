@@ -19,6 +19,115 @@ fn custom(kind: Kind, value: u32) -> Value {
     json!({"effect":effect,"param":p})
 }
 
+/// The CI job builds the client and the opt-in shared library from source.
+/// Run it against the real protocol stack on ephemeral loopback ports.
+#[test]
+#[ignore = "requires the CMake chroma-test-client from integrations/chroma"]
+fn native_bridge_end_to_end() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+    };
+    let exe = std::env::var_os("UNSYNAPSED_TEST_CHROMA_CLIENT").unwrap();
+    assert!(std::path::Path::new(&exe).is_absolute());
+    with_server(|feed, port| {
+        feed.configure(testing::selector_inventory(), &Rules::default());
+        let mut client = Command::new(&exe)
+            .arg(port.to_string())
+            .arg("--exercise")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = client.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(output).read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(15));
+        let snapshot = feed.snapshot();
+        let apps = feed.applications();
+        drop(client.stdin.take());
+        let start = Instant::now();
+        while client.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = client.kill();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rc = client.wait().unwrap();
+        reader.join().unwrap();
+        assert!(rc.success(), "{rc:?}");
+        assert_eq!(ready.unwrap().trim(), "READY active=1 connected=11");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].sending, 63);
+        let hdk = &snapshot
+            .product(&crate::catalog::PRODUCTS[&0x0f09])
+            .unwrap()
+            .frame;
+        let layout = crate::studio::layout::find(0x0f09, 0).unwrap();
+        for (i, cell) in layout.cells.iter().enumerate() {
+            let address = cell.leds[0];
+            assert_eq!(
+                hdk.cell(layout, cell, i),
+                [(address / 32) as u8, (address % 32) as u8, 0x33]
+            );
+        }
+        for kind in Kind::ALL {
+            let frame = &snapshot.get(kind).unwrap().frame;
+            if kind == Kind::Keyboard {
+                let map = crate::studio::layout::find(0x0227, 1).unwrap();
+                let (i, w) = map
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .find(|(_, cell)| cell.key == Some(26))
+                    .unwrap();
+                assert_eq!(frame.cell(map, w, i), [255, 0, 0]);
+            } else {
+                assert_eq!(frame.zone(1, 0, 1), [10, 20, 30], "{kind:?}");
+            }
+        }
+        assert!(!feed.snapshot().active());
+        assert!(feed.applications().is_empty());
+        editor::tests::native_dialog(feed, port, &exe);
+        for mode in [
+            "--selectors",
+            "--plugin",
+            "--animation",
+            "--editing",
+            "--palette",
+            "--numeric",
+            "--forwarding",
+            "--timeline",
+            "--legacy-effects",
+            "--layers",
+        ] {
+            let mut child = Command::new(&exe)
+                .arg(port.to_string())
+                .arg(mode)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > Duration::from_secs(15) {
+                    let _ = child.kill();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(child.wait().unwrap().success(), "{mode}");
+            assert!(feed.applications().is_empty(), "{mode}");
+        }
+    });
+}
+
 #[test]
 fn every_catalog_map_accepts_only_the_right_shape_and_preserves_each_channel() {
     use crate::{catalog::PRODUCTS, studio::layout};
@@ -457,6 +566,82 @@ fn games_take_precedence_per_kind_fall_back_and_cannot_revive_after_timeout() {
     assert_eq!(owner(Kind::Keyboard), Some(other.id));
     drop(other);
     assert!(!feed.snapshot().active());
+}
+
+#[test]
+fn colore_static_numbers_are_checked_before_immediate_and_stored_playback() {
+    let feed = Feed::default();
+    let mut app = api::Session::open(&feed, &registration("Game", "game")).unwrap();
+    for (name, kind) in [
+        ("keyboard", Kind::Keyboard),
+        ("mouse", Kind::Mouse),
+        ("keypad", Kind::Keypad),
+        ("headset", Kind::Headset),
+        ("mousepad", Kind::Mousepad),
+        ("chromalink", Kind::Link),
+    ] {
+        let path = format!("/chromasdk/{name}");
+        let set = "/chromasdk/effect";
+        let effect = |p: Value| json!({"effect":"CHROMA_STATIC", "param":p});
+        let frame = || feed.snapshot().get(kind).unwrap().frame.zone(0, 0, 1);
+        assert_eq!(app.command("PUT", &path, &effect(json!(0)))["result"], 0);
+        let saved = app.command("POST", &path, &effect(json!(0x123456)));
+        assert_eq!(saved["result"], 0);
+        assert_eq!(frame(), [0; 3]);
+        assert_eq!(app.command("PUT", set, &saved)["result"], 0);
+        assert_eq!(frame(), [0x56, 0x34, 0x12]);
+        assert_eq!(app.command("DELETE", set, &saved)["result"], 0);
+        for bad in [
+            json!(-1),
+            json!(0x1000000),
+            json!(1.0),
+            json!("123"),
+            json!({}),
+            json!([1]),
+        ] {
+            let body = effect(bad);
+            for method in ["PUT", "POST"] {
+                assert_ne!(app.command(method, &path, &body)["result"], 0);
+            }
+        }
+        assert_eq!(frame(), [0x56, 0x34, 0x12]);
+    }
+}
+
+#[test]
+fn kraken_kitty_uses_the_link_canvas_through_its_lighting_interface() {
+    use crate::catalog::PRODUCTS;
+    let feed = Feed::default();
+    let client = |kind| {
+        let mut meta = registration("Kitty", "game");
+        meta["device_supported"] = json!([kind]);
+        api::Session::open(&feed, &meta).unwrap()
+    };
+    let guid = "/chromasdk/devid=FB357780-4617-43A7-960F-D1190ED54806";
+    let kitty = &PRODUCTS[&0x0f19];
+    let active = || {
+        feed.snapshot()
+            .product(kitty)
+            .map(|p| p.frame.zone(0, 0, 1))
+    };
+    let mut headset = client("headset");
+    assert_ne!(headset.command("PUT", guid, &color(0xff))["result"], 0);
+    assert_eq!(
+        headset.command("PUT", "/chromasdk/headset", &color(0xff))["result"],
+        0
+    );
+    assert_eq!(active(), None);
+    drop(headset);
+    let mut link = client("chromalink");
+    let cells = json!({"effect":"CHROMA_CUSTOM", "param":[0x112233,1,2,3,4]});
+    assert_eq!(
+        link.command("PUT", "/chromasdk/chromalink", &cells)["result"],
+        0
+    );
+    assert_eq!(active(), Some([0x33, 0x22, 0x11]));
+    assert_eq!(link.command("PUT", guid, &color(0xff))["result"], 0);
+    assert_eq!(active(), Some([255, 0, 0]));
+    assert!(feed.snapshot().product(&PRODUCTS[&0x0521]).is_none());
 }
 
 #[test]

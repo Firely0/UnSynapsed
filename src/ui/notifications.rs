@@ -166,6 +166,10 @@ impl App {
     pub(super) fn poll_notices(&mut self, ctx: &Context) {
         let options = self.notice_preferences();
         let enabled = options.enabled && self.tray.is_some() && !self.stopped && !self.closing;
+        let background = enabled && !ctx.input(|i| i.focused) && self.recorder.is_none();
+        // Discard a suppressed event now so enabling desktop notices later
+        // cannot announce an old failure. The recovery dialog stays pending.
+        let audio_recovery = self.audio_route.take_recovery_notice(background);
         self.worker.monitor_dpi(enabled && options.dpi);
         if !enabled {
             if self.notices.shown.is_some() {
@@ -231,11 +235,17 @@ impl App {
                 self.notices.battery(pid, level, c);
             }
         }
-        if ctx.input(|i| i.focused) || self.recorder.is_some() {
+        if !background {
             self.notices.pending.clear();
         }
         let now = Instant::now();
-        if let Some((pid, text)) = self.notices.ready(now)
+        if let Some(message) = audio_recovery
+            && let Some(tray) = &self.tray
+        {
+            // Use a fixed localized message, never worker or endpoint data.
+            tray.notify(tr("System audio"), tr(message));
+            self.notices.shown = Some(now);
+        } else if let Some((pid, text)) = self.notices.ready(now)
             && let Some(tray) = &self.tray
         {
             let title = match pid {

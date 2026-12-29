@@ -5,6 +5,7 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 mod wiring;
 pub use wiring::{FANS, KEY, Port, Wiring};
+pub const HDK: u16 = 0x0f09;
 pub const USB: u16 = 0xf1f;
 pub const WIRELESS: u16 = 0xf2c;
 pub const TOTAL: u16 = 240;

@@ -1,7 +1,10 @@
+//! Shared row-major pixel brush for Chroma animation grids and the
+//! microphone display. Pixels belong to the editor, never the device.
 use super::*;
+type Color = [u8; 3];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Tool {
+enum Tool {
     #[default]
     Brush,
     Eraser,
@@ -23,21 +26,21 @@ impl Default for Pen {
         }
     }
 }
-fn plot(p: &mut Picture, (x, y): (usize, usize), ink: Color, tool: Tool) {
+fn plot(p: &mut [Color], cols: usize, (x, y): (usize, usize), ink: Color, tool: Tool) {
     if tool != Tool::Fill {
-        p[y][x] = ink;
+        p[y * cols + x] = ink;
         return;
     }
-    let old = p[y][x];
+    let old = p[y * cols + x];
     if old == ink {
         return;
     }
     let mut frontier = vec![(x, y)];
     while let Some((x, y)) = frontier.pop() {
-        if x >= 8 || y >= 8 || p[y][x] != old {
+        if x >= cols || y >= p.len() / cols || p[y * cols + x] != old {
             continue;
         }
-        p[y][x] = ink;
+        p[y * cols + x] = ink;
         frontier.extend([
             (x.wrapping_sub(1), y),
             (x + 1, y),
@@ -46,17 +49,17 @@ fn plot(p: &mut Picture, (x, y): (usize, usize), ink: Color, tool: Tool) {
         ]);
     }
 }
-fn line(p: &mut Picture, a: (usize, usize), b: (usize, usize), ink: Color) {
+fn line(p: &mut [Color], cols: usize, a: (usize, usize), b: (usize, usize), ink: Color) {
     let count = a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)).max(1);
     for step in 0..=count {
         let axis = |x, y| (x * (count - step) + y * step + count / 2) / count;
-        plot(p, (axis(a.0, b.0), axis(a.1, b.1)), ink, Tool::Brush);
+        plot(p, cols, (axis(a.0, b.0), axis(a.1, b.1)), ink, Tool::Brush);
     }
 }
-pub(super) fn draw(ui: &Ui, r: Rect, p: &Picture, amount: u8, gap: f32) {
-    let step = r.width() / 8.;
+pub(super) fn draw(ui: &Ui, r: Rect, p: &[Color], cols: usize, amount: u8, gap: f32) {
+    let step = r.width() / cols as f32;
     ui.painter().rect_filled(r, 2., Color32::BLACK);
-    for (y, row) in p.iter().enumerate() {
+    for (y, row) in p.chunks_exact(cols).enumerate() {
         for (x, pixel) in row.iter().enumerate() {
             let [r8, g, b] = pixel.map(|v| (u16::from(v) * u16::from(amount) / 100) as u8);
             let cell =
@@ -121,16 +124,19 @@ impl Pen {
             }
         });
     }
-    pub(super) fn canvas(&mut self, ui: &mut Ui, p: &mut Picture) {
-        let size = ui.available_width().min(352.).floor();
-        let (r, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
+    pub(super) fn canvas(&mut self, ui: &mut Ui, p: &mut [Color], cols: usize) {
+        assert!(cols > 0 && !p.is_empty() && p.len().is_multiple_of(cols));
+        let rows = p.len() / cols;
+        let cell = (ui.available_width() / cols as f32).clamp(1., 44.);
+        let size = vec2(cols as f32, rows as f32) * cell;
+        let (r, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let response = response.on_hover_cursor(CursorIcon::Crosshair);
         let hover = ui
             .input(|i| i.pointer.hover_pos())
             .filter(|pos| r.contains(*pos) && response.contains_pointer())
             .map(|pos| {
-                let xy = 8. * (pos - r.min) / size;
-                ((xy.x as usize).min(7), (xy.y as usize).min(7))
+                let xy = (pos - r.min) / cell;
+                ((xy.x as usize).min(cols - 1), (xy.y as usize).min(rows - 1))
             });
         if let Some((x, y)) = hover {
             let primary = response.clicked()
@@ -140,17 +146,17 @@ impl Pen {
             let tool = if secondary { Tool::Eraser } else { self.tool };
             match tool {
                 Tool::Pick if response.clicked() => {
-                    self.color = p[y][x];
+                    self.color = p[y * cols + x];
                     self.tool = Tool::Brush;
                 }
-                Tool::Fill if response.clicked() => plot(p, (x, y), self.color, Tool::Fill),
+                Tool::Fill if response.clicked() => plot(p, cols, (x, y), self.color, Tool::Fill),
                 Tool::Brush | Tool::Eraser if primary || secondary => {
                     let color = if tool == Tool::Eraser {
                         [0; 3]
                     } else {
                         self.color
                     };
-                    line(p, self.from.unwrap_or((x, y)), (x, y), color);
+                    line(p, cols, self.from.unwrap_or((x, y)), (x, y), color);
                     self.from = Some((x, y));
                 }
                 _ => self.from = None,
@@ -161,9 +167,8 @@ impl Pen {
         if ui.input(|i| !i.pointer.any_down()) {
             self.from = None;
         }
-        draw(ui, r, p, 100, 2.);
+        draw(ui, r, p, cols, 100, (cell / 8.).min(2.));
         if let Some((x, y)) = hover {
-            let cell = size / 8.;
             let r = Rect::from_min_size(r.min + vec2(x as f32, y as f32) * cell, Vec2::splat(cell));
             ui.painter().rect_stroke(
                 r.shrink(0.5),
@@ -177,11 +182,26 @@ impl Pen {
 #[test]
 fn continuous_paint_and_bucket_stop_at_boundaries() {
     let mut p = [[[0; 3]; 8]; 8];
-    line(&mut p, (3, 7), (3, 0), [222; 3]);
-    plot(&mut p, (2, 5), [33; 3], Tool::Fill);
+    line(p.as_flattened_mut(), 8, (3, 7), (3, 0), [222; 3]);
+    plot(p.as_flattened_mut(), 8, (2, 5), [33; 3], Tool::Fill);
     for row in p {
         assert_eq!(row[..3], [[33; 3]; 3]);
         assert_eq!(row[3], [222; 3]);
         assert_eq!(row[4..], [[0; 3]; 4]);
+    }
+}
+
+#[test]
+fn brush_and_fill_stop_at_rectangular_edges_and_strips() {
+    for (rows, cols) in [(8, 24), (1, 5), (9, 7), (4, 5)] {
+        let mut p = vec![[0; 3]; rows * cols];
+        let x = cols / 2;
+        line(&mut p, cols, (x, 0), (x, rows - 1), [201; 3]);
+        plot(&mut p, cols, (0, 0), [121; 3], Tool::Fill);
+        for row in p.chunks_exact(cols) {
+            assert!(row[..x].iter().all(|v| *v == [121; 3]));
+            assert_eq!(row[x], [201; 3]);
+            assert!(row[x + 1..].iter().all(|v| *v == [0; 3]));
+        }
     }
 }

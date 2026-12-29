@@ -4,6 +4,7 @@
 use super::*;
 pub(in crate::catalog) struct Lights<T: Wire = Pipe> {
     pipe: T,
+    arrival: Option<crate::catalog::units::Unit>,
     owned: [bool; 2],
     last: [Option<[u8; 62]>; 3],
 }
@@ -13,7 +14,7 @@ impl Lights {
         let mut lights = Self::new(Pipe::open()?);
         if let Some(old) = previous {
             ensure!(
-                Rc::ptr_eq(&old.pipe.0, &lights.pipe.0),
+                old.arrival == lights.arrival && Rc::ptr_eq(&old.pipe.0, &lights.pipe.0),
                 "The cooler connection changed"
             );
         }
@@ -25,9 +26,19 @@ impl<T: Wire> Lights<T> {
     fn new(pipe: T) -> Self {
         Self {
             pipe,
+            arrival: crate::catalog::units::selected()
+                .or_else(|| crate::catalog::scenes::lighting_arrival(PID)),
             owned: [false; 2],
             last: [None; 3],
         }
+    }
+    fn check_arrival(&self) -> Result<()> {
+        ensure!(
+            crate::catalog::scenes::same_arrival(PID, self.arrival)
+                && self.arrival.is_none_or(|u| u.pid == PID),
+            "The cooler connection changed"
+        );
+        Ok(())
     }
     fn flags(&mut self) -> Result<[bool; 2]> {
         let r = self.pipe.exchange(0x82, &[])?;
@@ -45,6 +56,7 @@ impl<T: Wire> Lights<T> {
         Ok(())
     }
     pub(in crate::catalog) fn enabled_rows(&mut self) -> Result<[bool; 3]> {
+        self.check_arrival()?;
         let Value::CoolingLights(cap, fans) = parse(0x72, &self.pipe.exchange(0x72, &[])?)? else {
             bail!("Missing cooler brightness")
         };
@@ -70,7 +82,9 @@ impl<T: Wire> Lights<T> {
         previous: Option<&mut Self>,
         rows: [bool; 3],
     ) -> Result<()> {
+        self.check_arrival()?;
         if let Some(old) = previous {
+            ensure!(old.arrival == self.arrival, "The cooler connection changed");
             self.check(old.owned)?;
             self.owned = std::mem::take(&mut old.owned);
         } else {
@@ -89,6 +103,7 @@ impl<T: Wire> Lights<T> {
         pixels: &[u8],
         refresh: bool,
     ) -> Result<()> {
+        self.check_arrival()?;
         ensure!(
             pixels.len() == 3 * 18 * 3 && self.owned == [rows[0], rows[1] || rows[2]],
             "Invalid cooler lighting frame"
@@ -131,6 +146,7 @@ impl<T: Wire> Lights<T> {
             return Ok(());
         }
         let owned = std::mem::take(&mut self.owned);
+        self.check_arrival()?;
         let mut result = Ok(());
         for (i, ours) in owned.into_iter().enumerate() {
             if ours && self.flags()?[i] {
@@ -223,6 +239,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_reconnected_cooler_cannot_receive_stale_rows_or_switch_resets() -> Result<()> {
+        use crate::catalog::{scenes, units::Unit};
+        scenes::with_device_lighting(Default::default(), || {
+            let first = Unit::new(PID, b"cooler", 1);
+            let next = Unit::new(PID, b"cooler", 2);
+            scenes::device_lighting_routes([(PID, first)].into());
+            let mut l = Lights::new(Mock::default());
+            l.begin(None, [true; 3])?;
+            scenes::device_lighting_routes([(PID, next)].into());
+            assert!(l.show([true; 3], &[1; 162], false).is_err());
+            assert!(l.stop().is_err());
+            assert!(l.pipe.frames.is_empty());
+            assert_eq!(l.pipe.flags, [1, 1]);
+            assert_eq!(l.owned, [false; 2]);
+            Ok(())
+        })
+    }
     #[test]
     fn handoff_does_not_reset_custom_mode_on_cleanup() -> Result<()> {
         let mut l = Lights::new(Mock::default());

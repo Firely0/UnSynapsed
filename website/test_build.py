@@ -213,6 +213,24 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual((path["access"], path["desktop"]), ("controls", 2))
         self.assertEqual(build.extra_route("011E", False, desc, None)["features"], [desc])
 
+    def test_legacy_lighting_requires_a_reported_route(self):
+        desc = "Headset effect · System audio"
+        board = dict(transport="Other", reports=desc, has_controls=True,
+                     input_test=False, desktop_inputs=[])
+        def features():
+            return build.extra_route("0504", False, desc, board)["features"]
+
+        self.assertEqual(features(), desc.split(" · "))
+        board["chroma_game_candidate"] = True
+        self.assertIn("Chroma game lighting (requires live zones)", features())
+        board["chroma_game_candidate"] = False
+        self.assertEqual(features(), desc.split(" · "))
+        board["chroma_link_stream"] = True
+        self.assertIn("Chroma Link during a manually started stream", features())
+        self.assertNotIn("Chroma game lighting (requires live zones)", features())
+        board.update(chroma_game_candidate=True, has_controls=False, input_test=True)
+        self.assertEqual(features(), ["Optional input test (read only)"])
+
     def test_legacy_mode_ids_share_a_model_without_sharing_an_input_test(self):
         name = "Wolverine V2 Pro"
         rows, lines, records = [], [], []

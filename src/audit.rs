@@ -37,10 +37,6 @@ fn connection(p: &Product) -> Value {
     let fast = p.switching();
     let mut unreachable = vec![];
     let tabs = p.tabs();
-    #[cfg(target_os = "linux")]
-    let app_audio = crate::ui::product_page::settings::app_audio_routes(p, &tabs);
-    #[cfg(not(target_os = "linux"))]
-    let app_audio: [&str; 0] = [];
     for tab in &p.layout().tabs {
         let list = panels::for_tab(p.model, tab);
         if !tabs.contains(&tab.as_str()) && !matches!(tab.as_str(), "Help" | "Overview") {
@@ -235,7 +231,6 @@ fn connection(p: &Product) -> Value {
                 .collect::<Vec<_>>()
         );
     }
-    result["pipewire_app_audio"] = json!(app_audio);
     result["firmware_profiles"] = catalog::restore::firmware_profiles(p.model).into();
     result["firmware_settings"] = json!(
         p.controls
@@ -256,9 +251,20 @@ fn connection(p: &Product) -> Value {
     result["profile_restore"] = json!(profile.into_iter().map(|c| c.label()).collect::<Vec<_>>());
     result["device_restore"] = json!(device.into_iter().map(|c| c.label()).collect::<Vec<_>>());
     result["device_sleep_timer"] = catalog::power::device_sleep_timer(p.model).into();
-    result["chroma_game_candidate"] =
-        (dedicated.is_some() || catalog::scenes::game_candidate(p.pid)).into();
+    add_media_features(p, &mut result);
     result
+}
+
+fn add_media_features(p: &Product, result: &mut Value) {
+    #[cfg(target_os = "linux")]
+    let app_audio = crate::ui::product_page::settings::app_audio_routes(p, &p.tabs());
+    #[cfg(not(target_os = "linux"))]
+    let app_audio: [&str; 0] = [];
+    result["pipewire_app_audio"] = json!(app_audio);
+    result["chroma_game_candidate"] =
+        (ROUTES.iter().any(|r| r.pid == p.pid) || catalog::scenes::game_candidate(p.pid)).into();
+    result["chroma_link_stream"] =
+        (p.pid == catalog::emote::PID || catalog::room_lights::supports_stream(p.pid)).into();
 }
 
 // Advertise the compiled Linux route, never a live permission. A Bluetooth
@@ -313,6 +319,7 @@ fn additional(p: &Product) -> Value {
         "system_audio": catalog::levels::standalone(p.pid),
     });
     add_wayland_game_input(p, &mut result);
+    add_media_features(p, &mut result);
     result
 }
 
@@ -665,19 +672,48 @@ mod tests {
 
     #[test]
     fn game_lighting_and_app_audio_follow_the_actual_connection() {
-        for pid in [0x00e8, 0x00f1, 0x052c, 0x052d, 0x055a, 0x055c, 0x0f43] {
+        let audit = report();
+        let routes = audit["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["connections"].as_array().unwrap())
+            .chain(audit["additional_connections"].as_array().unwrap())
+            .map(|c| {
+                (
+                    u16::from_str_radix(c["pid"].as_str().unwrap(), 16).unwrap(),
+                    c,
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (&pid, c) in &routes {
             assert_eq!(
-                connection(&PRODUCTS[&pid])["chroma_game_candidate"],
-                true,
+                c["chroma_game_candidate"],
+                ROUTES.iter().any(|r| r.pid == pid) || catalog::scenes::game_candidate(pid),
                 "{pid:04X}"
             );
+            assert_eq!(
+                c["chroma_link_stream"],
+                matches!(pid, 0x030d..=0x0310 | 0x0316 | 0x0317 | 0x0f1b),
+                "{pid:04X}"
+            );
+            assert!(c["pipewire_app_audio"].is_array(), "{pid:04X}");
+        }
+        for pid in [
+            0x005c, 0x00e8, 0x00f1, 0x0504, 0x0510, 0x0527, 0x052c, 0x052d, 0x055a, 0x055c, 0x0560,
+            0x0568, 0x0f43,
+        ] {
+            assert_eq!(routes[&pid]["chroma_game_candidate"], true, "{pid:04X}");
+        }
+        for pid in [0x0567, 0x0572] {
+            assert_eq!(routes[&pid]["chroma_game_candidate"], false, "{pid:04X}");
         }
         for pid in [0x02a8, 0x055b, 0x055e] {
-            let c = connection(&PRODUCTS[&pid]);
+            let c = routes[&pid];
             assert_eq!(c["chroma_game_candidate"], false, "{pid:04X}");
             assert_eq!(c["pipewire_app_audio"], json!([]));
         }
-        let headset = connection(&PRODUCTS[&0x0555]);
+        let headset = routes[&0x0555];
         assert_eq!(headset["chroma_game_candidate"], false);
         #[cfg(target_os = "linux")]
         assert_eq!(

@@ -1,5 +1,6 @@
 use super::{Area, Bridge};
 use crate::studio::{Kind, Timeline, layout::Layout};
+use crate::wifi::GameLink;
 use anyhow::{Context, Result, bail, ensure};
 use dtls::{cipher_suite::CipherSuiteId, config::Config, conn::DTLSConn};
 use std::{
@@ -11,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
+use unsynapsed_engine::chroma::Frame;
 use zeroize::Zeroizing;
 
 fn config(app: &str, client: Arc<Zeroizing<[u8; 16]>>) -> Config {
@@ -29,6 +31,7 @@ struct State {
     stop: AtomicBool,
     active: AtomicBool,
     level: AtomicU8,
+    link: GameLink,
     effect: Mutex<Option<Timeline>>,
 }
 pub struct Session {
@@ -50,6 +53,7 @@ impl Session {
             stop: false.into(),
             active: false.into(),
             level: level.into(),
+            link: GameLink::default(),
             effect: Mutex::default(),
         });
         let s = state.clone();
@@ -67,8 +71,12 @@ impl Session {
     pub fn stopping(&self) -> bool {
         self.state.stopped()
     }
+    pub fn game_link(&self) -> Option<&GameLink> {
+        (self.active() && !self.stopping()).then_some(&self.state.link)
+    }
     pub fn stop(&self) {
         self.state.stop.store(true, Ordering::Release);
+        self.state.link.follow(None);
     }
     pub fn level(&self, value: u8) {
         self.state.level.store(value.min(100), Ordering::Relaxed);
@@ -207,7 +215,15 @@ async fn play(
             .unwrap_or_default();
         let ms = (start.elapsed().as_millis() % u128::from(t.length)) as u32;
         let level = state.level.load(Ordering::Relaxed);
-        frame(&mut packet, area, &layout, &t, (ms, seq, level, peak))?;
+        let game = state.link.frame();
+        frame(
+            &mut packet,
+            area,
+            &layout,
+            &t,
+            game.as_deref(),
+            (ms, seq, level, peak),
+        )?;
         let len = connection
             .write(&packet, Some(Duration::from_millis(650)))
             .await
@@ -244,14 +260,18 @@ fn frame(
     area: &Area,
     layout: &Layout,
     t: &Timeline,
+    game: Option<&Frame>,
     (ms, seq, level, peak): (u32, u8, u8, f32),
 ) -> Result<()> {
     packet.clear();
     packet.extend_from_slice(b"HueStream");
     packet.extend_from_slice(&[2, 0, seq, 0, 0, 0, 0]);
     packet.extend_from_slice(area.id.as_bytes());
-    for cell in &layout.cells {
-        let color = t.pixel(ms, 0, layout, cell, peak)?;
+    for (index, cell) in layout.cells.iter().enumerate() {
+        let color = match game {
+            Some(frame) => frame.cell(layout, cell, index),
+            None => t.pixel(ms, 0, layout, cell, peak)?,
+        };
         packet.push(cell.id as u8);
         for c in color {
             let scaled =
@@ -315,7 +335,7 @@ mod tests {
         };
         assert!(Area::supports(&t));
         let mut packet = vec![99; 300];
-        frame(&mut packet, &a, &a.layout(), &t, (950, 255, 50, 0.)).unwrap();
+        frame(&mut packet, &a, &a.layout(), &t, None, (950, 255, 50, 0.)).unwrap();
         assert_eq!(&packet[..16], b"HueStream\x02\x00\xff\x00\x00\x00\x00");
         assert_eq!(&packet[16..52], AREA_ID.as_bytes());
         assert_eq!(packet.len(), 66);
@@ -324,7 +344,7 @@ mod tests {
         t.layers[0].kind = Kind::Static;
         t.layers[0].stops =
             std::collections::BTreeMap::from([(0, [255, 0, 0]), (1000, [255, 0, 0])]);
-        frame(&mut packet, &a, &a.layout(), &t, (0, 0, 50, 0.)).unwrap();
+        frame(&mut packet, &a, &a.layout(), &t, None, (0, 0, 50, 0.)).unwrap();
         assert_eq!(
             &packet[52..],
             &[3, 64, 0, 0, 0, 0, 0, 11, 64, 0, 0, 0, 0, 0]
@@ -334,6 +354,57 @@ mod tests {
         t.layers[0].mask.clear();
         t.layers[0].kind = Kind::Battery;
         assert!(!Area::supports(&t));
+    }
+
+    #[test]
+    fn an_area_can_grant_link_only_while_live_and_releases_it_on_stop() {
+        use unsynapsed_engine::chroma::testing::{send, with_server};
+        let session = Session {
+            task: None,
+            state: Arc::new(State {
+                stop: false.into(),
+                active: false.into(),
+                level: 100.into(),
+                link: GameLink::default(),
+                effect: Mutex::default(),
+            }),
+        };
+        assert!(session.game_link().is_none());
+        with_server(|feed, port| {
+            send(port, "GET", "/razer/chromasdk", &serde_json::Value::Null);
+            session.state.active.store(true, Ordering::Release);
+            let grant = session.game_link().unwrap();
+            assert!(!grant.enabled());
+            grant.follow(Some(feed));
+            assert!(grant.enabled());
+            session.stop();
+            assert!(!grant.enabled() && session.game_link().is_none());
+        });
+    }
+
+    #[test]
+    fn game_link_uses_area_positions_and_preserves_the_fallback_and_dimmers() {
+        let a = area(room(), [1; 32]).unwrap();
+        let t = Timeline {
+            level: 50,
+            ..Default::default()
+        };
+        let game = unsynapsed_engine::chroma::fixture(
+            unsynapsed_engine::chroma::Kind::Link,
+            serde_json::json!({"effect":"CHROMA_CUSTOM","param":[255,0x00ff00,0,0xff0000,0]}),
+        );
+        let mut packet = Vec::new();
+        let sample = (120, 8, 50, 0.);
+        frame(&mut packet, &a, &a.layout(), &t, None, sample).unwrap();
+        let fallback = packet.clone();
+        frame(&mut packet, &a, &a.layout(), &t, Some(&game.frame), sample).unwrap();
+        assert_eq!(&packet[..52], &fallback[..52]);
+        assert_eq!(
+            &packet[52..],
+            &[3, 0, 0, 64, 0, 0, 0, 11, 0, 0, 0, 0, 64, 0]
+        );
+        frame(&mut packet, &a, &a.layout(), &t, None, sample).unwrap();
+        assert_eq!(packet, fallback);
     }
 
     #[test]
@@ -365,6 +436,7 @@ mod tests {
                     &a,
                     &a.layout(),
                     &Timeline::default(),
+                    None,
                     (1, 2, 3, 0.),
                 )?;
                 client.write(&packet, None).await?;

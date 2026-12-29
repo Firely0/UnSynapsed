@@ -198,7 +198,8 @@ impl App {
                 });
                 return;
             }
-            if self.surround.is_some() || self.mixer.session.is_some() {
+            if self.surround.is_some() || self.mixer.session.is_some() || self.audio_route.active()
+            {
                 caption(ui, tr("Stop the preview or audio mixer before starting."));
                 return;
             }

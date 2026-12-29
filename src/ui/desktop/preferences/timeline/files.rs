@@ -1,3 +1,4 @@
+mod animation;
 use super::*;
 use crate::{
     studio::exchange::{self, Entry},
@@ -10,9 +11,11 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 enum Phase {
     Choose,
+    Opening(Pending<crate::chroma::animation::Animation>),
     Reading(Pending<exchange::Review>),
     Writing(Pending<PathBuf>),
     Review(exchange::Review),
+    Saved(PathBuf),
     Done(String),
 }
 pub(super) struct Transfer {
@@ -20,6 +23,7 @@ pub(super) struct Transfer {
     browser: Browser,
     error: Option<String>,
     exports: Option<BTreeSet<String>>,
+    animation: animation::Picker,
     phase: Phase,
 }
 
@@ -181,7 +185,7 @@ fn transfer_done(ui: &mut Ui, text: &str) -> bool {
     ScrollArea::vertical()
         .id_salt("lighting-result")
         .max_height((ui.ctx().content_rect().height() - 180.).clamp(100., 420.))
-        .show(ui, |ui| ui.label(notice(text)));
+        .show(ui, |ui| ui.label(text));
     command(ui, tr("Close")).clicked()
 }
 
@@ -198,11 +202,13 @@ impl Transfer {
             path,
             browser: Browser::default(),
             error: None,
+            animation: animation::Picker::new(export.as_ref().and_then(|s| s.first().cloned())),
             exports: export,
             phase: Phase::Choose,
         })
     }
     fn read(&mut self, paths: Vec<PathBuf>) {
+        self.animation = animation::Picker::default();
         self.path = match paths.as_slice() {
             [path] => path.display().to_string(),
             _ => String::new(),
@@ -215,12 +221,35 @@ impl Transfer {
         }
     }
     fn choose(&mut self, ui: &mut Ui, p: &Preferences) {
+        if ui
+            .checkbox(
+                &mut self.animation.enabled,
+                tr("Chroma animation (.chroma)"),
+            )
+            .changed()
+        {
+            self.error = None;
+            self.browser.close();
+            self.animation.reset();
+            if self.exports.is_none() {
+                self.path.clear();
+            }
+        }
         let mode = if self.exports.is_some() {
             Kind::Folder
+        } else if self.animation.enabled {
+            Kind::Animation
         } else {
             Kind::Lighting
         };
-        if let Some(picks) = &mut self.exports {
+        if self.animation.enabled {
+            self.animation.show(
+                ui,
+                p,
+                file_browser::input_path(&self.path),
+                self.exports.is_some(),
+            );
+        } else if let Some(picks) = &mut self.exports {
             ui.label(tr(
                 "Choose the saved timelines to include in the local lighting backup.",
             ));
@@ -247,17 +276,72 @@ impl Transfer {
         } else {
             tr("Lighting file")
         };
-        self.browser.path_row(ui, &mut self.path, mode, hint);
+        if self.animation.clip.is_none() {
+            self.browser.path_row(ui, &mut self.path, mode, hint);
+        }
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, notice(error));
         }
     }
+    fn actions(&mut self, ui: &mut Ui, p: &Preferences) -> bool {
+        let exporting = self.exports.is_some();
+        let valid = !self.path.trim().is_empty()
+            && if self.animation.enabled {
+                self.animation.ready(p, exporting)
+            } else {
+                self.exports.as_ref().is_none_or(|s| !s.is_empty())
+            };
+        let label = if exporting {
+            tr("Export")
+        } else if self.animation.enabled && self.animation.clip.is_none() {
+            tr("Next")
+        } else {
+            tr("Review")
+        };
+        if primary(ui, label, valid) {
+            let path = file_browser::input_path(&self.path).to_owned();
+            self.error = None;
+            self.browser.close();
+            if self.animation.enabled {
+                match self.animation.start(p, path, exporting) {
+                    Ok(phase) => self.phase = phase,
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            } else if let Some(names) = &self.exports {
+                let data = names
+                    .iter()
+                    .filter_map(|n| p.timelines.get(n).map(|t| (n.clone(), t.clone())))
+                    .collect();
+                match Pending::spawn(move || exchange::export(&path, data)) {
+                    Ok(job) => self.phase = Phase::Writing(job),
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            } else {
+                self.read(vec![path]);
+            }
+        }
+        if self.animation.clip.is_some() && command(ui, tr("Back")).clicked() {
+            self.animation.reset();
+            self.error = None;
+        }
+        command(ui, tr("Cancel")).clicked()
+    }
     fn poll(&mut self, ctx: &Context) {
         let result = match &self.phase {
+            Phase::Opening(job) => job.poll(ctx).map(|r| {
+                r.map(|clip| {
+                    self.animation.clip = Some(clip);
+                    Phase::Choose
+                })
+            }),
             Phase::Reading(job) => job.poll(ctx).map(|r| r.map(Phase::Review)),
             Phase::Writing(job) => job.poll(ctx).map(|r| {
                 r.map(|path| {
-                    Phase::Done(format!("Saved the lighting backup in {}", path.display()))
+                    if self.animation.enabled {
+                        Phase::Saved(path)
+                    } else {
+                        Phase::Done(format!("Saved the lighting backup in {}", path.display()))
+                    }
                 })
             }),
             _ => None,
@@ -332,38 +416,32 @@ impl App {
             heading(ui, if exporting { tr("Export lighting") } else { tr("Import lighting") });
             match &mut x.phase {
                 Phase::Choose => {
-                    x.choose(ui, p);
-                    ui.horizontal_wrapped(|ui| {
-                        let valid = !x.path.trim().is_empty() && x.exports.as_ref().is_none_or(|s| !s.is_empty());
-                        if primary(ui, if exporting { tr("Export") } else { tr("Review") }, valid) {
-                            let path = file_browser::input_path(&x.path).to_owned();
-                            if let Some(names) = &x.exports {
-                                let data = names.iter().filter_map(|n| p.timelines.get(n).map(|t| (n.clone(), t.clone()))).collect();
-                                x.error = None;
-                                match Pending::spawn(move || exchange::export(&path, data)) {
-                                    Ok(job) => x.phase = Phase::Writing(job),
-                                    Err(e) => x.error = Some(e.to_string()),
-                                }
-                            } else {
-                                x.read(vec![path]);
-                            }
-                        }
-                        close = command(ui, tr("Cancel")).clicked();
-                    });
+                    ScrollArea::vertical().id_salt("lighting-options")
+                        .max_height((ctx.content_rect().height()-180.).clamp(80.,440.))
+                        .show(ui,|ui|x.choose(ui,p));
+                    close=ui.horizontal_wrapped(|ui|x.actions(ui,p)).inner;
                 }
-                Phase::Reading(_) => {
+                Phase::Opening(_) | Phase::Reading(_) => {
                     ui.spinner();
                     ui.label(tr("Reading lighting file…"));
                     close = command(ui, tr("Cancel")).clicked();
                 }
                 Phase::Writing(_) => {
                     ui.spinner();
-                    ui.label(tr("Saving lighting backup…"));
+                    ui.label(if x.animation.enabled {tr("Saving…")} else {tr("Saving lighting backup…")});
                 }
-                Phase::Done(text) => close = transfer_done(ui, text),
+                Phase::Saved(path) => {
+                    ui.label(tr("Saved"));
+                    close=transfer_done(ui,&path.display().to_string());
+                }
+                Phase::Done(text) => close = transfer_done(ui, &notice(text)),
                 Phase::Review(exchange::Review { entries, sources }) => {
                     ui.label(tr("Import into Studio. Identical copies are skipped. Different effects with the same name get a new name."));
-                    ui.label(tr("Synapse effects start at 35% brightness. Adjust the level in Studio after importing."));
+                    if x.animation.enabled {
+                        ui.label(tr("Imported animations start at 35% brightness."));
+                    } else {
+                        ui.label(tr("Synapse effects start at 35% brightness. Adjust the level in Studio after importing."));
+                    }
                     caption(ui, tr("This saves locally. It won't start playback or change the devices."));
                     pack_selection(ui, entries);
                     let remaining = ctx.content_rect().height() - ui.min_rect().height();

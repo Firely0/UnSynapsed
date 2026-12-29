@@ -310,7 +310,7 @@ fn quiet_after_frame(changed: usize, verified_now: bool) -> Duration {
 
 #[derive(Default)]
 pub struct LiveEffects {
-    games: BTreeMap<Target, (crate::chroma::Paint, Scene)>,
+    games: BTreeMap<Target, game::Layer>,
     scenes: BTreeMap<Target, Scene>,
     previews: BTreeMap<Target, (u64, Scene)>,
     // Never used to authorize a stored setting. Only shared within one live session.
@@ -617,8 +617,8 @@ impl LiveEffects {
             if rules.overriding(target) {
                 continue;
             }
-            if let Some((paint, scene)) = self.games.get_mut(&target) {
-                match scene.game_frame(l, slot, paint, verified_now) {
+            if let Some(layer) = self.games.get_mut(&target) {
+                match layer.frame(l, slot, verified_now) {
                     Ok(n) => changed += n,
                     Err(e) => {
                         self.stop_game(l, target)

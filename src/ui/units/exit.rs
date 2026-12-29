@@ -45,6 +45,9 @@ impl App {
         // Drain the worker's answers without running profile activation,
         // polling or focus logic that could acquire a fresh lease.
         self.replies();
+        progress.observe(self.audio_route.stop_for_exit(ctx));
+        self.poll_game_library(ctx, false);
+        progress.pending |= self.game_library_pending();
         progress.playback_failed |= !self.stop_playback_for_exit();
         self.stop_keyboard_blocks();
         progress.observe(Some(self.stop_foreground_inputs_for_exit()));
@@ -77,6 +80,9 @@ impl Window {
 
     fn cancel_exit(&mut self, reason: Option<&'static str>) {
         self.exit = Exit::Open;
+        for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+            app.audio_route.cancel_exit();
+        }
         if self.lighting_exit.take().is_some() {
             for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
                 if !app.hardware.lighting_disabled {
@@ -177,16 +183,35 @@ impl Window {
             .is_some_and(|release| !release.confirmed())
     }
 
+    fn audio_exit_messages(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.main.as_ref())
+            .chain(self.peers.values().map(Box::as_ref))
+            .flat_map(|app| app.audio_route.exit_messages())
+    }
+
+    fn animation_pending(&self) -> bool {
+        self.main.game_library_pending()
+            || self.peers.values().any(|app| app.game_library_pending())
+    }
+
+    fn unconfirmed_reason(&self) -> &'static str {
+        if let Some(message) = self.audio_exit_messages().next() {
+            message
+        } else if self.animation_pending() {
+            "Wait for the animation library to finish."
+        } else if self.lighting_unconfirmed() {
+            "Could not confirm lighting or keyboard restoration."
+        } else {
+            RECOVERY_MESSAGE
+        }
+    }
+
     fn resolve_exit(&mut self, ctx: &Context, progress: Recovery, elapsed: Duration) -> bool {
         if progress.pending && elapsed < RECOVERY_LIMIT {
             ctx.request_repaint_after(Duration::from_millis(30));
         } else if progress.failed || progress.pending {
             if self.foreground(|app| app.updates.staged.is_some()) {
-                self.cancel_exit(Some(if self.lighting_unconfirmed() {
-                    "Could not confirm lighting or keyboard restoration."
-                } else {
-                    RECOVERY_MESSAGE
-                }));
+                self.cancel_exit(Some(self.unconfirmed_reason()));
             } else {
                 self.exit = Exit::Unconfirmed;
                 self.foreground(|app| {
@@ -209,7 +234,11 @@ impl Window {
                 Modal::new(Id::new("restoring-keyboard")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(tr(if self.lighting_unconfirmed() {
+                        ui.label(tr(if self.audio_exit_messages().next().is_some() {
+                            "Stopping system audio…"
+                        } else if self.animation_pending() {
+                            "Wait for the animation library to finish."
+                        } else if self.lighting_unconfirmed() {
                             "Stopping lighting…"
                         } else {
                             "Restoring keyboard settings…"
@@ -221,11 +250,12 @@ impl Window {
                 let decision = Modal::new(Id::new("exit-without-restore")).show(ctx, |ui| {
                     ui.set_width(420.);
                     heading(ui, crate::APP_NAME);
-                    ui.label(tr(if self.lighting_unconfirmed() {
-                        "Could not confirm lighting or keyboard restoration."
-                    } else {
-                        RECOVERY_MESSAGE
-                    }));
+                    ui.label(tr(self.unconfirmed_reason()));
+                    // The primary warning above can be accompanied by a
+                    // separate failure to save a Windows app's output.
+                    for message in self.audio_exit_messages().skip(1) {
+                        ui.label(tr(message));
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if command(ui, tr("Cancel")).clicked() {
                             Some(false)
@@ -299,6 +329,26 @@ mod tests {
         window.cancel_exit(None);
         assert!(!window.main.finishing_exit && !window.main.closing);
         assert!(!window.main.exit_after_io);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_app_output_save_failing_during_exit_requires_confirmation() {
+        let ctx = Context::default();
+        let (mut window, _) = editors(&ctx);
+        let fail = window.main.audio_route.simulate_pending_app_output();
+        window.main.closing = true;
+        confirm_lighting(&mut window, &ctx);
+        assert!(!window.tick(&ctx));
+        assert!(matches!(window.exit, Exit::Checking(_)));
+        let warning = "Windows did not confirm the app output. Check Volume Mixer.";
+        assert_eq!(window.unconfirmed_reason(), warning);
+        fail();
+        assert!(!window.tick(&ctx));
+        assert!(window.exit == Exit::Unconfirmed);
+        assert_eq!(window.unconfirmed_reason(), warning);
+        assert!(window.close_after_recovery(&ctx, false));
+        assert!(window.exit == Exit::Complete);
     }
 
     #[test]

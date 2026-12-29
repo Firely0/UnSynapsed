@@ -19,6 +19,7 @@ pub(super) enum Kind {
     Running,
     Profiles,
     Lighting,
+    Animation,
     Backup,
     Macros,
     Folder,
@@ -31,6 +32,7 @@ impl Kind {
             Self::Display | Self::Emote => tr("Choose an image"),
             Self::Report => tr("Open calibration report"),
             Self::Profiles => tr("Open a profile"),
+            Self::Animation => tr("Open a Chroma animation"),
             Self::Lighting => tr("Open lighting effects"),
             Self::Backup => tr("Preview restore"),
             Self::Macros => tr("Open a macro file"),
@@ -52,6 +54,7 @@ impl Kind {
             #[cfg(not(windows))]
             Self::Program | Self::Launch => &[],
             Self::Profiles => &["synapse4", "unsynapsed"],
+            Self::Animation => &["chroma"],
             Self::Lighting => &["ChromaEffects", "unsynapsed-lighting"],
             Self::Backup => &[crate::profile_file::backup::EXTENSION],
             Self::Macros => crate::synapse::sources::EXTENSIONS,

@@ -334,7 +334,9 @@ mod tests {
             wiring: None,
             map: Some(matrix::Map {
                 id,
-                frames: frames.then_some(()).ok_or(FrameIssue::ZonesOnly),
+                frames: frames
+                    .then_some(matrix::Coverage::Full)
+                    .ok_or(FrameIssue::ZonesOnly),
                 ports: None,
             }),
             zones: [(

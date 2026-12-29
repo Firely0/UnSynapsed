@@ -740,6 +740,41 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
+    fn game_lighting_and_audio_messages_keep_codes_and_filenames_intact() {
+        for &lang in Language::ALL {
+            lang.activate();
+            for label in [
+                "This app or its output changed. Refresh the app list.",
+                "Windows did not confirm the app output. Check Volume Mixer.",
+                "The previous default audio output could not be restored.",
+                "Choose a stereo playback output.",
+                "The animation library changed. Reload it and try again.",
+                "WebSocket is unavailable. Check port 13337.",
+                "Chroma animation exceeds 16 MiB.",
+            ] {
+                assert_eq!(notice(label), tr(label), "{lang:?}");
+                if lang != Language::English {
+                    assert_ne!(tr(label), label, "{lang:?}");
+                }
+            }
+            assert_eq!(
+                notice(
+                    "Could not tap the selected playback stream (-50). Allow system audio recording in Privacy & Security."
+                ),
+                trf!(
+                    "Could not tap the selected playback stream ({0}). Allow system audio recording in Privacy & Security.",
+                    "-50"
+                ),
+                "{lang:?}"
+            );
+            let path = "C:/Games/雪_ON.chroma";
+            assert!(trf!("Saved to {0}", path).contains(path));
+            assert!(trf!("Source channels · {0}", 8).contains('8'));
+        }
+        Language::English.activate();
+    }
+
+    #[test]
     fn lighting_failures_keep_each_device_and_its_readback_separate() {
         let levels = "[22, 15, 36]";
         let port = "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.";

@@ -11,6 +11,8 @@
 //! <https://github.com/openrazer/openrazer/issues/836#issuecomment-887771574> (0..=16)
 use super::{Change, Control, Value};
 use anyhow::{Context, Result, bail, ensure};
+mod game;
+pub use game::{GameLights, game_candidate};
 
 pub const INLINE: u16 = 0x0520;
 const MONITOR: Control = Control::Sidetone(super::sidetone::Field::Inline);
@@ -275,7 +277,8 @@ impl Layout {
 
 pub(super) struct Session {
     pub(super) pid: u16,
-    io: Box<dyn Reports>,
+    io: Option<Box<dyn Reports>>,
+    unit: Option<super::units::Unit>,
     initial: Option<Reading>,
 }
 
@@ -296,12 +299,17 @@ fn sidetone(io: &mut dyn Reports) -> Result<u8> {
     Ok(level)
 }
 pub(super) fn open(pid: u16) -> Result<(Session, super::Readings)> {
+    game::check_idle(pid, super::units::selected())?;
+    snapshot(pid, open_device(pid)?)
+}
+
+fn open_device(pid: u16) -> Result<Box<dyn Reports>> {
     let (interface, _) = route(pid).context("Unknown Kraken interface")?;
     #[cfg(not(target_os = "macos"))]
     let io = Box::new(super::audio::open_usb(pid, interface)?);
     #[cfg(target_os = "macos")]
     let io = Box::new(crate::mac::Headset::open(pid, interface)?);
-    snapshot(pid, io)
+    Ok(io)
 }
 fn snapshot(pid: u16, mut io: Box<dyn Reports>) -> Result<(Session, super::Readings)> {
     let (_, control) = route(pid).context("Unknown Kraken interface")?;
@@ -320,7 +328,12 @@ fn snapshot(pid: u16, mut io: Box<dyn Reports>) -> Result<(Session, super::Readi
         )
     };
     Ok((
-        Session { pid, io, initial },
+        Session {
+            pid,
+            io: Some(io),
+            unit: super::units::selected(),
+            initial,
+        },
         vec![(control, value.map_err(|e| format!("{e:#}")))],
     ))
 }
@@ -330,16 +343,19 @@ impl Session {
         let Value::MonitorLevel(next @ 0..=16) = change.next else {
             bail!("Unsupported sidetone level")
         };
+        let io = self
+            .io
+            .as_deref_mut()
+            .context("Read headset controls again")?;
         ensure!(
             self.pid == INLINE
                 && change.pid == self.pid
                 && change.control == MONITOR
                 && change.previous == Value::MonitorLevel(start)
                 && start != next
-                && sidetone(&mut *self.io)? == start,
+                && sidetone(io)? == start,
             "Microphone monitoring changed. Refresh the device."
         );
-        let io = &mut *self.io;
         // A failed transfer may have reached the controller. Read back on
         // the same handle before reporting success or failure. Never resend.
         let sent = io.output(&write_request(MIC_LEVEL, &[next]));
@@ -377,7 +393,23 @@ impl Session {
             }
             _ => bail!("Unsupported headset effect"),
         };
-        let io = &mut *self.io;
+        game::check_idle(self.pid, self.unit)?;
+        // Interrupt reports carry no transaction ID. An editor displaying
+        // a game's original color must drop its handle during playback to
+        // avoid holding a queue of replies to the other handle's requests.
+        if self.io.is_none() {
+            let unit = self.unit.context("Read headset lighting again")?;
+            ensure!(
+                super::units::selected() == Some(unit)
+                    && super::scenes::same_arrival(self.pid, Some(unit)),
+                "The headset changed"
+            );
+            self.io = Some(game::open_selected(unit)?);
+        }
+        let io = self
+            .io
+            .as_deref_mut()
+            .context("Read headset lighting again")?;
         ensure!(
             layout.snapshot(io)? == initial,
             "Headset lighting changed. Read again"
@@ -611,7 +643,8 @@ mod tests {
         let previous = layout(pid).unwrap().value(initial)?;
         Session {
             pid,
-            io: Box::new(device),
+            io: Some(Box::new(device)),
+            unit: Some(crate::catalog::units::Unit::new(pid, b"editor", 1)),
             initial: Some(Reading::Lighting(initial)),
         }
         .apply(Change {
@@ -891,7 +924,8 @@ mod tests {
             None,
             Some(super::super::SpecialSession::Kraken(Session {
                 pid,
-                io: Box::new(dev),
+                io: Some(Box::new(dev)),
+                unit: Some(crate::catalog::units::Unit::new(pid, b"editor", 1)),
                 initial: Some(Reading::Lighting(initial)),
             })),
             None,

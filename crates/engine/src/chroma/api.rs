@@ -1,25 +1,33 @@
 //! One REST instance per SDK registration. Effects are local to a session,
-//! not global presets. Only PUT can publish pixels to a worker.
-use super::{Address, Feed, Frame, Kind};
+//! not global presets. A PUT applies a frame. The optional event endpoint
+//! addresses only registered in-memory animations.
+use super::{
+    Feed, Kind,
+    address::{Effect, Endpoint},
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 pub(super) const EXPIRY: Duration = Duration::from_secs(15);
 const MAX_EFFECTS: usize = 4096;
+const MAX_EFFECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GROUP: usize = 256;
 const BAD_PARAMETER: i32 = 87;
 const NOT_FOUND: i32 = 1168;
+const NOT_SUPPORTED: i32 = 50;
+const DEVICE_NOT_AVAILABLE: i32 = 4319;
+const OUT_OF_MEMORY: i32 = 8;
 
 pub(super) struct Session {
     feed: Feed,
     pub id: u64,
     kinds: BTreeSet<Kind>,
-    effects: BTreeMap<String, (Address, Arc<Frame>)>,
+    effects: BTreeMap<String, Effect>,
+    effect_bytes: usize,
     pub last: Instant,
     tick: u64,
     closed: bool,
@@ -44,14 +52,11 @@ fn guid() -> Option<String> {
 fn result(code: i32) -> Value {
     json!({"result":code})
 }
-fn text(s: &str, max: usize) -> bool {
-    s.chars().count() <= max && !s.chars().any(char::is_control)
-}
 
 impl Session {
     pub fn open(feed: &Feed, info: &Value) -> Option<Self> {
         let title = info["title"].as_str()?.trim();
-        if title.is_empty() || !text(title, 64) {
+        if !super::control::valid_title(title) {
             return None;
         }
         let game = match info["category"].as_str()? {
@@ -66,12 +71,14 @@ impl Session {
             .iter()
             .map(|name| Kind::parse(name.as_str()?))
             .collect::<Option<BTreeSet<_>>>()?;
-        let id = feed.state().register(title.into(), game);
+        let mask = kinds.iter().fold(0, |bits, kind| bits | kind.bit());
+        let id = feed.state().register(title.into(), game, mask);
         Some(Self {
             feed: feed.clone(),
             id,
             kinds,
             effects: BTreeMap::new(),
+            effect_bytes: 0,
             last: Instant::now(),
             tick: 0,
             closed: false,
@@ -81,8 +88,14 @@ impl Session {
     pub fn close(&mut self) {
         if !self.closed {
             self.closed = true;
-            self.feed.state().clients.remove(&self.id);
+            let mut state = self.feed.state();
+            if state.editor.upgrade().is_some_and(|g| g.owner == self.id) {
+                state.disconnect_editor();
+            }
+            state.clients.remove(&self.id);
+            drop(state);
             self.effects.clear();
+            self.effect_bytes = 0;
         }
     }
 
@@ -104,7 +117,29 @@ impl Session {
                 self.close();
                 Some(result(0))
             }
+            ("POST", "/event") => body["name"].as_str().and_then(|text| {
+                let mut state = self.feed.state();
+                let library = state.library.clone();
+                let client = state.clients.get_mut(&self.id)?;
+                Some(result(client.events.fire(
+                    &library,
+                    client.registered,
+                    text,
+                    now,
+                )))
+            }),
+            ("GET" | "PUT", "/editor") => self.feed.editor_request(self.id, method, body),
+            ("GET", "/status") => self.status(),
+            ("GET", endpoint) => endpoint.strip_prefix('/').and_then(|path| self.query(path)),
             ("PUT", "/heartbeat") => {
+                if let Some(focus) = body.get("foreground") {
+                    let Some(value) = focus.as_bool() else {
+                        return result(BAD_PARAMETER);
+                    };
+                    if let Some(client) = self.feed.state().clients.get_mut(&self.id) {
+                        client.foreground = value;
+                    }
+                }
                 self.tick += 1;
                 Some(json!({"tick":self.tick}))
             }
@@ -123,50 +158,109 @@ impl Session {
         }
     }
 
-    fn draw(&mut self, path: &str, body: &Value, store: bool) -> Option<Value> {
-        // Unity's older /keyboard/custom etc. only apply to device classes.
-        // Both request formats share the registration and session limits.
-        let (address, operation) = match path.split_once('/') {
-            Some((name, op)) => (Address(Kind::parse(name)?, None), Some(op)),
-            None => (Address::parse(path)?, None),
+    fn status(&self) -> Option<Value> {
+        // Read the grant and the matching inventory in one snapshot. The
+        // native client's bounded reply parser expects a flat object.
+        let state = self.feed.state();
+        let status = state.availability(self.id)?;
+        let [
+            keyboards,
+            mice,
+            headsets,
+            mats,
+            keypads,
+            systems,
+            speakers,
+            links,
+        ] = state.inventory.counts_by_type(status.mask);
+        drop(state);
+        Some(json!({
+            "result": 0,
+            "active": status.active,
+            "connected": status.mask != 0,
+            "connected_mask": status.mask,
+            "enabled": status.enabled,
+            "access": status.access,
+            "count_keyboard": keyboards,
+            "count_mouse": mice,
+            "count_headset": headsets,
+            "count_mousepad": mats,
+            "count_keypad": keypads,
+            "count_system": systems,
+            "count_speaker": speakers,
+            "count_link": links,
+        }))
+    }
+
+    fn query(&self, path: &str) -> Option<Value> {
+        let (kind, models) = match Endpoint::parse(path, &self.kinds)? {
+            Endpoint::Desktop => return Some(result(NOT_SUPPORTED)),
+            Endpoint::Device(_, []) => return Some(result(DEVICE_NOT_AVAILABLE)),
+            Endpoint::Device(kind, models) => (kind, models),
+            _ => return None,
         };
-        let kind = address.0;
-        if !self.kinds.contains(&kind) {
+        let state = self.feed.state();
+        let (_, visible) = state.status_for(self.id)?;
+        let count = if visible & kind.bit() != 0 {
+            state.inventory.count(models)
+        } else {
+            0
+        };
+        Some(
+            json!({"result":0,"type":super::address::device_type(kind,models[0]),"connected":count}),
+        )
+    }
+
+    fn draw(&mut self, path: &str, body: &Value, store: bool) -> Option<Value> {
+        let endpoint = Endpoint::parse(path, &self.kinds)?;
+        if matches!(endpoint, Endpoint::Device(_, [])) {
+            return Some(result(DEVICE_NOT_AVAILABLE));
+        }
+        let parse = |v| endpoint.decode(&self.kinds, v);
+        if !store {
+            let effect = parse(body)?;
+            let applied = self
+                .feed
+                .state()
+                .clients
+                .get_mut(&self.id)?
+                .publish(&effect);
+            return Some(result(if applied { 0 } else { NOT_SUPPORTED }));
+        }
+        let group = body.get("effects");
+        if group.is_some()
+            && (body.get("effect").is_some() || matches!(endpoint, Endpoint::Unity(..)))
+        {
             return None;
         }
-        let parse = |v: &Value| match operation {
-            Some(op) => Frame::unity(kind, op, v),
-            None => Frame::parse(kind, v),
-        };
-        if !store {
-            let frame = Arc::new(parse(body)?);
-            address.publish(
-                &mut self.feed.state().clients.get_mut(&self.id)?.frames,
-                frame,
-            );
-            return Some(result(0));
-        }
-        let group = body.get("effects").filter(|_| operation.is_none());
         let defs = match group {
             Some(group) => group.as_array()?.as_slice(),
             None => std::slice::from_ref(body),
         };
-        if defs.is_empty()
-            || defs.len() > MAX_GROUP
-            || self.effects.len() + defs.len() > MAX_EFFECTS
-        {
+        if defs.is_empty() || defs.len() > MAX_GROUP {
             return None;
         }
-        // Validate the whole group before allocating a single effect ID.
-        let frames = defs
-            .iter()
-            .map(|v| Some((guid()?, Arc::new(parse(v)?))))
-            .collect::<Option<Vec<_>>>()?;
-        let mut results = Vec::with_capacity(defs.len());
-        for (id, frame) in frames {
-            results.push(json!({"id":&id,"result":0}));
-            self.effects.insert(id, (address, frame));
+        if self.effects.len() + defs.len() > MAX_EFFECTS {
+            return Some(result(OUT_OF_MEMORY));
         }
+        // Reserve the entire group or none of it, including Desktop effects
+        // spanning several classes. PUTs do not use the stored effect budget.
+        let mut bytes = self.effect_bytes;
+        let mut effects = Vec::with_capacity(defs.len());
+        for def in defs {
+            let effect = parse(def)?;
+            bytes += effect.bytes();
+            if bytes > MAX_EFFECT_BYTES {
+                return Some(result(OUT_OF_MEMORY));
+            }
+            effects.push((guid()?, effect));
+        }
+        let mut results = Vec::with_capacity(defs.len());
+        for (id, effect) in effects {
+            results.push(json!({"id":&id,"result":0}));
+            self.effects.insert(id, effect);
+        }
+        self.effect_bytes = bytes;
         if group.is_some() {
             Some(json!({"results":results}))
         } else {
@@ -194,15 +288,23 @@ impl Session {
         let client = feed.clients.get_mut(&self.id)?;
         let mut results = Vec::with_capacity(keys.len());
         for id in keys {
-            let known = if delete {
-                self.effects.remove(&id).is_some()
-            } else if let Some((address, frame)) = self.effects.get(&id) {
-                address.publish(&mut client.frames, frame.clone());
-                true
+            let code = if delete {
+                if let Some(effect) = self.effects.remove(&id) {
+                    self.effect_bytes -= effect.bytes();
+                    0
+                } else {
+                    NOT_FOUND
+                }
+            } else if let Some(effect) = self.effects.get(&id) {
+                if client.publish(effect) {
+                    0
+                } else {
+                    NOT_SUPPORTED
+                }
             } else {
-                false
+                NOT_FOUND
             };
-            results.push(result(if known { 0 } else { NOT_FOUND }));
+            results.push(result(code));
         }
         if group.is_some() {
             Some(json!({"results":results}))
@@ -215,4 +317,36 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+#[test]
+fn exceeding_the_stored_id_quota_is_atomic_and_does_not_block_direct_frames() {
+    use super::testing::{color, registration};
+    let feed = Feed::default();
+    let mut app = Session::open(&feed, &registration("Groups", "game")).unwrap();
+    let path = "/chromasdk/keyboard";
+    let group = json!({"effects": vec![color(7); MAX_GROUP]});
+    let mut first = None;
+    for _ in 0..MAX_EFFECTS / MAX_GROUP {
+        let result = app.command("POST", path, &group);
+        first.get_or_insert_with(|| result["results"][0]["id"].clone());
+    }
+    assert_eq!(app.effects.len(), MAX_EFFECTS);
+    assert_eq!(
+        app.command("POST", path, &color(7))["result"],
+        OUT_OF_MEMORY
+    );
+    assert_eq!(app.command("PUT", path, &color(7))["result"], 0);
+    assert_eq!(
+        app.command(
+            "DELETE",
+            "/chromasdk/effect",
+            &json!({"id": first.unwrap()})
+        )["result"],
+        0
+    );
+    let before = (app.effects.len(), app.effect_bytes);
+    assert_eq!(app.command("POST", path, &group)["result"], OUT_OF_MEMORY);
+    assert_eq!((app.effects.len(), app.effect_bytes), before);
+    assert_eq!(app.command("POST", path, &color(7))["result"], 0);
 }

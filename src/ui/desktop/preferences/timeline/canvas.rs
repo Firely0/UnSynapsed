@@ -252,7 +252,7 @@ fn locale(id: u8) -> &'static str {
         _ => "Layout",
     }
 }
-fn layout_name(id: u8) -> String {
+pub(super) fn layout_name(id: u8) -> String {
     format!("{} ({id})", tr(locale(id)))
 }
 fn zone(c: &Cell, z: &[(u8, &str)]) -> u8 {

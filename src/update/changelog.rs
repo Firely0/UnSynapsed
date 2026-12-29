@@ -248,6 +248,7 @@ pub enum Capability {
     SnapTap,
     SoftwareSnapTap,
     StudioLighting,
+    GameLighting,
     AmbientLighting,
     SleepLighting,
     #[serde(alias = "chroma")]

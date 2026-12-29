@@ -15,7 +15,7 @@ pub(super) fn panel() -> Panel {
         map: Some(matrix::Map {
             ports: None,
             id: 0,
-            frames: Ok(()),
+            frames: Ok(matrix::Coverage::Full),
         }),
         zones: ZONES
             .into_iter()

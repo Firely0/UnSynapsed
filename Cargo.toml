@@ -204,6 +204,9 @@ cpal = "=0.18.2"
 libc = "0.2"
 rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
 futures-lite = "2.7"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rustix = { version = "1.1", features = ["event", "net", "process"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
