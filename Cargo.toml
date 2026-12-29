@@ -217,7 +217,7 @@ x11rb = { version = "0.13", features = ["dpms", "screensaver", "xtest", "randr",
 ksni = { version = "=0.3.9", features = ["blocking"] }
 kodecs-pipewire = "=0.2.0"
 pulseaudio = "=0.3.2"
-zbus = { version = "=5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
+zbus = { version = "=5.19.1", default-features = false, features = ["blocking-api", "tokio"] }
 
 [package]
 name = "unsynapsed"

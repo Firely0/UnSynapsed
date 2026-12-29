@@ -732,6 +732,15 @@
           }
         },
         {
+          "text": "Updated zbus to 5.19.1 on Linux so an unfamiliar D-Bus header no longer interrupts the tray and desktop integrations.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
           "text": "Mac builds keep the newer system audio functions optional so older macOS versions can reach the supported features.",
           "type": "bug-fix",
           "targets": {
