@@ -335,10 +335,10 @@ impl Editor {
                 if self.kind.count() > 1 {
                     let mut enabled = item.enabled();
                     if ui
-                        .add_enabled(
-                            ready && !item.last_enabled(),
-                            Checkbox::new(&mut enabled, tr("Include in rotation")),
-                        )
+                        .add_enabled_ui(ready && !item.last_enabled(), |ui| {
+                            check_option(ui, &mut enabled, tr("Include in rotation"))
+                        })
+                        .inner
                         .on_disabled_hover_text(tr("Keep at least one item enabled"))
                         .changed()
                     {

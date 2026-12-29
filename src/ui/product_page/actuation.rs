@@ -368,7 +368,7 @@ impl Switches {
         }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.depth, tr("Show actuation points"));
+            check_option(ui, &mut self.depth, tr("Show actuation points"));
             if table::rapid(p.pid) || response::supported(p.pid) {
                 caption(ui, tr("Green dot = Rapid Trigger"));
             }
@@ -413,71 +413,74 @@ impl Switches {
         let mut separate = self.separate || split;
         ui.add_space(14.);
         ui.push_id((&self.selected, p.pid, self.live.as_ref().map(|s| s.slot.id)), |ui| {
-            ui.columns(2, |cols| {
-                card(&mut cols[0], |ui| {
-                    heading(ui, tr("Actuation"));
-                    if sample.is_empty() {
-                        caption(ui, tr("Select keys above to adjust the press distance."));
-                    }
-                    ui.add_enabled_ui(allowed, |ui| {
-                        if let Some(next) = distance(ui, tr("Actuation Point"), travel, if legacy { 15 } else { 1 }, table::maximum(p.model), mixed_travel) {
-                            edit = Some(Edit::Point(next));
+            shared_card_columns(ui, 2, true, |ui, index| {
+                if index == 0 {
+                    card(ui, |ui| {
+                        heading(ui, tr("Actuation"));
+                        if sample.is_empty() {
+                            caption(ui, tr("Select keys above to adjust the press distance."));
                         }
-                        ui.add_space(10.);
-                        ui.menu_button(tr("Reset actuation"), |ui| {
-                            ui.set_max_width(255.);
-                            ui.label(trf!("Restore {0} and turn Rapid Trigger off for {1} selected keys?", mm(table::standard(p.model)), sample.len()));
-                            if command(ui, tr("Reset selected keys")).clicked() {
-                                edit = Some(Edit::Reset);
-                                ui.close();
+                        ui.add_enabled_ui(allowed, |ui| {
+                            if let Some(next) = distance(ui, tr("Actuation Point"), travel, if legacy { 15 } else { 1 }, table::maximum(p.model), mixed_travel) {
+                                edit = Some(Edit::Point(next));
                             }
+                            ui.add_space(10.);
+                            ui.menu_button(tr("Reset actuation"), |ui| {
+                                ui.set_max_width(255.);
+                                ui.label(trf!("Restore {0} and turn Rapid Trigger off for {1} selected keys?", mm(table::standard(p.model)), sample.len()));
+                                if command(ui, tr("Reset selected keys")).clicked() {
+                                    edit = Some(Edit::Reset);
+                                    ui.close();
+                                }
+                            });
                         });
                     });
-                });
-                card(&mut cols[1], |ui| {
-                    heading(ui, tr("Rapid Trigger"));
-                    if legacy {
-                        caption(ui, tr("Choose Test switches below to use Rapid Trigger in a linked game."));
-                        if switches.len() != sample.len() {
-                            caption(
-                                ui,
-                                trf!("Applies to {0} of {1} selected keys. Modifier, lock and reserved keys keep their standard behavior.", switches.len(), sample.len()),
-                            );
-                        }
-                    }
-                    ui.add_enabled_ui(allowed && !switches.is_empty(), |ui| {
-                        if ui.add(Checkbox::new(&mut trigger, tr("Enable Rapid Trigger")).indeterminate(mixed_trigger)).changed() {
-                            edit = Some(Edit::Trigger(trigger));
-                        }
-                        ui.add_enabled_ui(trigger && !mixed_trigger, |ui| {
-                            if ui.checkbox(&mut separate, tr("Separate up/downstroke sensitivity")).changed() {
-                                self.separate = separate;
-                                if !separate && split {
-                                    edit = Some(Edit::Link);
-                                }
+                } else {
+                    card(ui, |ui| {
+                        let header = CardHeaderSwitch::reserve(ui, tr("Rapid Trigger"), None);
+                        if legacy {
+                            caption(ui, tr("Choose Test switches below to use Rapid Trigger in a linked game."));
+                            if switches.len() != sample.len() {
+                                caption(
+                                    ui,
+                                    trf!("Applies to {0} of {1} selected keys. Modifier, lock and reserved keys keep their standard behavior.", switches.len(), sample.len()),
+                                );
                             }
-                            if separate {
-                                if let Some(n) = distance(ui, tr("Upstroke"), first.up, 1, 10, mixed(|v| v.1.up)) {
-                                    edit = Some(Edit::Up(n));
-                                }
-                                if let Some(n) = distance(ui, tr("Downstroke"), first.down, 1, 10, mixed(|v| v.1.down)) {
-                                    edit = Some(Edit::Down(n));
-                                }
-                            } else if let Some(n) = distance(ui, tr("Sensitivity"), first.up, 1, 10, mixed(|v| v.1.up)) {
-                                edit = Some(Edit::Both(n));
+                        }
+                        ui.add_enabled_ui(allowed && !switches.is_empty(), |ui| {
+                            if header.show_mixed(ui, &mut trigger, tr("Enable Rapid Trigger"), mixed_trigger).changed() {
+                                edit = Some(Edit::Trigger(trigger));
                             }
+                            ui.add_enabled_ui(trigger && !mixed_trigger, |ui| {
+                                if check_option(ui, &mut separate, tr("Separate up/downstroke sensitivity")).changed() {
+                                    self.separate = separate;
+                                    if !separate && split {
+                                        edit = Some(Edit::Link);
+                                    }
+                                }
+                                if separate {
+                                    if let Some(n) = distance(ui, tr("Upstroke"), first.up, 1, 10, mixed(|v| v.1.up)) {
+                                        edit = Some(Edit::Up(n));
+                                    }
+                                    if let Some(n) = distance(ui, tr("Downstroke"), first.down, 1, 10, mixed(|v| v.1.down)) {
+                                        edit = Some(Edit::Down(n));
+                                    }
+                                } else if let Some(n) = distance(ui, tr("Sensitivity"), first.up, 1, 10, mixed(|v| v.1.up)) {
+                                    edit = Some(Edit::Both(n));
+                                }
+                            });
                         });
+                        if legacy {
+                            return;
+                        }
+                        ui.separator();
+                        let mut enabled = values.continuous.unwrap_or(false);
+                        if ui.add_enabled_ui(ready, |ui| field_switch(ui, &mut enabled, tr("Continuous Rapid Trigger"))).inner.changed() {
+                            edit = Some(Edit::Continuous(enabled));
+                        }
+                        caption(ui, tr("Applies across this profile for all switches with Rapid Trigger enabled."));
                     });
-                    if legacy {
-                        return;
-                    }
-                    ui.separator();
-                    let mut enabled = values.continuous.unwrap_or(false);
-                    if ui.add_enabled(ready, Checkbox::new(&mut enabled, tr("Continuous Rapid Trigger"))).changed() {
-                        edit = Some(Edit::Continuous(enabled));
-                    }
-                    caption(ui, tr("Applies across this profile for all switches with Rapid Trigger enabled."));
-                });
+                }
             })
         });
         edit
@@ -553,8 +556,8 @@ impl App {
         };
         let mut changed = false;
         ui.add_enabled_ui(free && state.waiting.is_none(), |ui| {
-            changed |= ui.checkbox(&mut tab, tr("Disable Alt + Tab")).changed();
-            changed |= ui.checkbox(&mut f4, tr("Disable Alt + F4")).changed();
+            changed |= check_option(ui, &mut tab, tr("Disable Alt + Tab")).changed();
+            changed |= check_option(ui, &mut f4, tr("Disable Alt + F4")).changed();
         });
         if !changed {
             return;
@@ -652,7 +655,14 @@ impl App {
         }
         Ok(())
     }
-    pub(super) fn switch_panel(&mut self, ui: &mut Ui, p: &Product, customize: bool) {
+    pub(super) fn switch_panel(&mut self, ui: &mut Ui, p: &Product, customize: bool, inline: bool) {
+        let width = ui.available_width();
+        let full = if inline {
+            width
+        } else {
+            self.settings_page_width(p, if customize { "Customize" } else { "Actuation" }, width)
+        };
+        let margin = ((width - full) / 2.).max(0.);
         let live = p.pid != 0x244
             && self.hardware.connected.contains(&p.pid)
             && !self.catalog_preview(p.pid)
@@ -733,15 +743,17 @@ impl App {
             host.combine(&mut data);
         }
         let ready = free && (!live || state.live.is_some()) && state.waiting.is_none();
-        let width = ui.available_width();
-        let margin = ((width - 1220.) * 0.5).max(16.);
         let mut refresh = false;
         let mut next = None;
-        ui.add_space(16.);
-        ui.horizontal(|ui| {
+        if !inline {
+            ui.add_space(16.);
+        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
             ui.add_space(margin);
             ui.vertical(|ui| {
-                ui.set_width(width - 2. * margin);
+                ui.set_width(full);
+                ui.spacing_mut().item_spacing.x = CARD_COLUMN_GAP;
                 if let Some((approved, lease)) = lease {
                     match lease.status() {
                         GateStatus::Recovery | GateStatus::Detached => {
@@ -828,7 +840,10 @@ impl App {
                             }
                             let key_held = ui.input(|i| !i.keys_down.is_empty() || i.modifiers.any());
                             if ui
-                                .add_enabled(ready && error.is_none() && !key_held, Checkbox::new(&mut on, tr("Enable tap for arrows")))
+                                .add_enabled_ui(ready && error.is_none() && !key_held, |ui| {
+                                    field_switch(ui, &mut on, tr("Enable tap for arrows"))
+                                })
+                                .inner
                                 .on_disabled_hover_text(tr("Release held keys and read the keyboard before changing this setting."))
                                 .changed()
                             {

@@ -73,8 +73,6 @@ fn row_ui(
         });
         return;
     }
-    ui.checkbox(&mut rule.enabled, trf!("Enable {0}", tr(kind.title())));
-    ui.add_space(5.);
     for (i, row) in rule.rows.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -226,6 +224,7 @@ impl Editor {
                     self.gaming_condition(ui, gate, gated, can_change, snapshot.is_some());
                 }
             } else {
+                pairs::card_header(ui, kind.title(), &mut rule.enabled, ready && !gated);
                 caption(ui, match kind {
                     Feature::Flex => tr("Choose a physical switch and the key to send when that switch is released."),
                     Feature::Dual => tr("Choose up to four priority keys."),

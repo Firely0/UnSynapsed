@@ -402,20 +402,21 @@ pub(super) fn controls(
 ) -> bool {
     let locked = current.is_some_and(|v| !v.allows(Mode::Curve));
     let mut clicked = false;
-    ui.horizontal_wrapped(|ui| {
-        for &mode in vent::modes(PAD) {
-            if choice(
-                ui,
-                tr(mode.label(PAD)),
-                program.mode == mode,
-                94.,
-                mode != Mode::Curve || !locked,
-            ) {
-                program.mode = mode;
-                clicked = mode == Mode::Off;
-            }
-        }
-    });
+    let modes = vent::modes(PAD);
+    let labels = modes
+        .iter()
+        .map(|mode| tr(mode.label(PAD)))
+        .collect::<Vec<_>>();
+    let selected = modes
+        .iter()
+        .position(|mode| *mode == program.mode)
+        .unwrap_or(modes.len());
+    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |i| {
+        modes[i] != Mode::Curve || !locked
+    }) {
+        program.mode = modes[i];
+        clicked = program.mode == Mode::Off;
+    }
     ui.add_space(6.);
     if locked {
         let msg = if matches!(current, Some(Reading::PadTargets { .. })) {

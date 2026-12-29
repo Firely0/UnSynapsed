@@ -106,17 +106,20 @@ impl Editor {
         self.jump = true;
     }
 
-    pub(in crate::ui) fn select(&mut self, ui: &mut Ui, pid: u16, current: &mut u8) {
+    pub(in crate::ui) fn select(
+        &mut self,
+        ui: &mut Ui,
+        pid: u16,
+        current: &mut u8,
+        header: Option<CardHeaderSwitch>,
+    ) {
         self.device(pid);
         let mut enabled = *current != 7;
         let last_id = ui.id().with(("oled-last-enabled", pid));
         if enabled {
             ui.data_mut(|d| d.insert_temp(last_id, *current));
         }
-        if ui
-            .checkbox(&mut enabled, tr("Home screen enabled"))
-            .changed()
-        {
+        if master_switch(ui, header, &mut enabled, tr("Home screen enabled")).changed() {
             *current = if enabled {
                 ui.data(|d| d.get_temp::<u8>(last_id))
                     .filter(|n| *n < 7)
@@ -366,7 +369,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 2000.))),
                     ..Default::default()
                 },
-                |ui| editor.select(ui, oled::RECEIVER, &mut current),
+                |ui| editor.select(ui, oled::RECEIVER, &mut current, None),
             );
             for text in [tr(hint), tr("Edit System Info")] {
                 let bounds = shown
@@ -402,7 +405,7 @@ mod tests {
                             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1600.))),
                             ..Default::default()
                         },
-                        |ui| editor.select(ui, pid, &mut current),
+                        |ui| editor.select(ui, pid, &mut current, None),
                     )
                 };
                 let shown = frame(vec![]);

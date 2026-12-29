@@ -506,7 +506,8 @@ impl Dialog {
                 ),
             );
             if p.pid == storage::joystick::PID {
-                ui.checkbox(
+                check_option(
+                    ui,
                     &mut self.allow_target,
                     tr("Allow temporary keymap selection"),
                 );

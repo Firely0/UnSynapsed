@@ -266,9 +266,9 @@ impl App {
             });
             if let Some((_, before, mut light)) = self.dock_light {
                 card(ui, |ui| {
-                    heading(ui, tr("BRIGHTNESS"));
+                    let header = CardHeaderSwitch::reserve(ui, tr("BRIGHTNESS"), None);
                     let mut on = light.brightness() != 0;
-                    if field_switch(ui, &mut on, "").changed() {
+                    if header.show(ui, &mut on, tr("BRIGHTNESS")).changed() {
                         light.disabled = !on;
                         if on && light.level == 0 {
                             light.level = Light::for_zone(DOCK_ZONE).level;

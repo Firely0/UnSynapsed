@@ -45,10 +45,7 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
     {
         let mut battery = v.battery;
         ui.add_enabled_ui(screen.rate > low || v.battery, |ui| {
-            if ui
-                .checkbox(&mut battery, trf!("Use {0} on battery", hz(low)))
-                .changed()
-            {
+            if check_option(ui, &mut battery, trf!("Use {0} on battery", hz(low))).changed() {
                 action = Some(Action::Battery(battery));
             }
         });

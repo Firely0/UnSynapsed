@@ -585,17 +585,15 @@ impl App {
             }
         }
         let free_spin = self.p.enabled & 2 != 0;
-        for (y, x, label, switch, level) in [
+        for (y, label, switch, level) in [
             (
                 335.,
-                203.,
                 "SCROLL ACCELERATION",
                 &mut self.p.accel,
                 &mut self.p.speed,
             ),
             (
                 443.,
-                130.,
                 "SMART-REEL",
                 &mut self.p.reel,
                 &mut self.p.sensitivity,
@@ -604,18 +602,13 @@ impl App {
             let foreground = if free_spin { INK } else { EDGE };
             text(
                 ui,
-                o + vec2(40., y),
+                o + vec2(40. + 32. + HEADER_SWITCH_GAP, y),
                 Align2::LEFT_CENTER,
                 tr(label),
                 14.,
                 foreground,
             );
-            let width = ui
-                .painter()
-                .layout_no_wrap(tr(label).into(), FontId::proportional(14.), foreground)
-                .size()
-                .x;
-            let at = o + vec2(f32::max(x, 52. + width), y - 9.);
+            let at = o + vec2(40., y - 9.);
             if free_spin {
                 toggle(ui, at, label, switch);
             } else {

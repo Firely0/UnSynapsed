@@ -94,8 +94,8 @@ impl Panel {
                 self.settings.layout.image = enabled.then_some(0);
             }
             if enabled {
-                ui.radio_value(&mut self.settings.layout.bottom, false, tr("Top"));
-                ui.radio_value(&mut self.settings.layout.bottom, true, tr("Bottom"));
+                radio_value(ui, &mut self.settings.layout.bottom, false, tr("Top"));
+                radio_value(ui, &mut self.settings.layout.bottom, true, tr("Bottom"));
             }
             if command(ui, tr("Reset to default")).clicked() {
                 self.settings = Format::default();

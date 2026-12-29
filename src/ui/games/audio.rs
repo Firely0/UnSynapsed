@@ -128,15 +128,15 @@ impl App {
         let id = ui.id().with(("add-game", p.model, field));
         let mut picker = ui.data(|d| d.get_temp::<String>(id));
         let wide = ui.available_width() >= 333.;
-        if wide {
-            ui.columns(2, |cols| {
-                overline(&mut cols[0], tr("Games & Programs"));
-                overline(&mut cols[1], tr(field.column()));
-            });
-        } else {
-            caption(ui, tr(field.column()));
-        }
         if !linked.is_empty() {
+            if wide {
+                ui.columns(2, |cols| {
+                    overline(&mut cols[0], tr("Games & Programs"));
+                    overline(&mut cols[1], tr(field.column()));
+                });
+            } else {
+                caption(ui, tr(field.column()));
+            }
             ScrollArea::vertical()
                 .id_salt(("rules", field))
                 .max_height(215.)
@@ -187,15 +187,19 @@ impl App {
                     }
                 });
         }
-        if command(
-            ui,
-            if picker.is_some() {
-                tr("Close list")
-            } else {
-                tr("Add Games & Programs")
-            },
-        )
-        .clicked()
+        if ui
+            .horizontal_wrapped(|ui| {
+                command(
+                    ui,
+                    if picker.is_some() {
+                        tr("Close list")
+                    } else {
+                        tr("Add Games & Programs")
+                    },
+                )
+                .clicked()
+            })
+            .inner
         {
             picker = if picker.is_none() {
                 Some(String::new())
@@ -283,5 +287,38 @@ impl App {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_game_profile_card_hides_unused_columns() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for field in Field::ALL {
+            let p = PRODUCTS
+                .values()
+                .find(|p| field.available(p.model))
+                .expect("supported game profile card");
+            for width in [280., 520.] {
+                let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    app.game_profile_card(ui, p, field);
+                });
+                let shown = |label: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr(label)))
+                };
+                assert!(shown("Add Games & Programs"));
+                assert!(!shown("Games & Programs"));
+                assert!(!shown(field.column()));
+            }
+        }
+        assert!(app.pending.is_none());
     }
 }

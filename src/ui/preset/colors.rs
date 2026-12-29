@@ -69,8 +69,15 @@ pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Opti
 pub(super) fn swatches(ui: &mut Ui, current: Option<[u8; 3]>, label: &str) -> Option<[u8; 3]> {
     let id = ui.id().with("solid-hex");
     let mut choice = None;
+    let gap = 6.;
+    let palette_width = text_width(ui, tr(label), 14.)
+        + gap
+        + SWATCHES.len() as f32 * (22. + gap)
+        + if current.is_some() { 44. } else { 0. };
+    let hex_width = 100. + text_width(ui, tr("Set"), 14.) + 20.;
+    let inline = ui.available_width() >= palette_width + hex_width;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.;
+        ui.spacing_mut().item_spacing.x = gap;
         ui.label(tr(label));
         for (name, rgb @ [r, g, b]) in SWATCHES {
             let name = tr(name);
@@ -108,10 +115,17 @@ pub(super) fn swatches(ui: &mut Ui, current: Option<[u8; 3]>, label: &str) -> Op
         }
         // The hex draft stays outside both the profile and the hardware
         // gesture until Set or Enter. Never commit on blur, Tab or redraw.
-        if let Some(rgb) = hex_field(ui, id, current) {
+        if inline && let Some(rgb) = hex_field(ui, id, current) {
             choice = Some(rgb);
         }
     });
+    if !inline {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(rgb) = hex_field(ui, id, current) {
+                choice = Some(rgb);
+            }
+        });
+    }
     choice.filter(|rgb| ui.is_enabled() && current != Some(*rgb))
 }
 

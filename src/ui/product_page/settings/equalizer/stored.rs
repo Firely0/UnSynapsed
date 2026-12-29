@@ -300,15 +300,16 @@ impl App {
             }
             let prior = gains;
             chart(ui, &mut eq, None);
-            ui.horizontal_wrapped(|ui| {
-                caption(ui, trf!("{0} · Gain (dB)", tr(b.title())));
-                if command(ui, tr("Reset bands")).clicked() {
+            let label = trf!("{0} · Gain (dB)", tr(b.title()));
+            let actions = [tr("Reset bands"), tr("Restore preset")];
+            let count = if eq.changed() { 2 } else { 1 };
+            match card_action_row(ui, Some(&label), &actions[..count]) {
+                Some(0) => {
                     eq.edit(vec![0; 10]);
                 }
-                if eq.changed() && command(ui, tr("Restore preset")).clicked() {
-                    eq.reset();
-                }
-            });
+                Some(1) => eq.reset(),
+                _ => {}
+            }
             gains = std::array::from_fn(|i| eq.gains()[i] as i8);
             if ready && ui.input(|i| i.focused && i.pointer.primary_down()) {
                 ui.data_mut(|d| d.insert_temp(draft, (frame, gains)));

@@ -15,16 +15,16 @@ pub(in crate::ui) fn gaming_only_option(ui: &mut Ui, value: &mut bool) -> bool {
             title.to_owned(),
             FontId::proportional(14.),
             INK,
-            (width - 54.).max(1.),
+            (width - 64.).max(1.),
         );
         let height = (label.size().y + 16.).max(40.);
         let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         ui.painter().galley(
-            pos2(r.left() + 10., r.center().y - label.size().y / 2.),
+            pos2(r.left() + 54., r.center().y - label.size().y / 2.),
             label,
             INK,
         );
-        let area = Rect::from_min_size(pos2(r.right() - 42., r.center().y - 13.), vec2(32., 26.));
+        let area = Rect::from_min_size(pos2(r.left() + 10., r.center().y - 13.), vec2(32., 26.));
         field_switch(&mut child(ui, area, "snap-tap-gaming-only"), value, "")
             .on_hover_text(title)
             .changed()
@@ -56,18 +56,16 @@ pub(in crate::ui) fn card_header_disclosed(
     editable: bool,
     disclosure: crate::ui::style::FeatureDisclosure,
 ) -> Response {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 7.;
+    header_row(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = HEADER_SWITCH_GAP;
+        let response = ui
+            .add_enabled_ui(editable, |ui| header_switch(ui, enabled, tr(title)))
+            .inner;
         ui.label(
             RichText::new(crate::i18n::uppercase(tr(title)))
                 .size(15.)
                 .color(GREEN),
         );
-        let response = ui
-            .add_enabled_ui(editable, |ui| {
-                field_switch(ui, enabled, "").on_hover_text(tr(title))
-            })
-            .inner;
         disclosure.show(ui);
         response
     })

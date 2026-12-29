@@ -23,16 +23,14 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
         .iter()
         .filter(|m| m.shown(battery) && !m.pad)
         .collect::<Vec<_>>();
-    ui.horizontal_wrapped(|ui| {
-        for m in choices {
-            if ui
-                .selectable_label(bank.mode == m.code(false), tr(m.name))
-                .clicked()
-            {
-                bank.mode = m.code(false);
-            }
-        }
-    });
+    let labels = choices.iter().map(|m| tr(m.name)).collect::<Vec<_>>();
+    let selected = choices
+        .iter()
+        .position(|m| bank.mode == m.code(false))
+        .unwrap_or(choices.len());
+    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |_| true) {
+        bank.mode = choices[i].code(false);
+    }
     let Ok(m) = bank.definition(pid, battery) else {
         return;
     };
@@ -82,22 +80,21 @@ fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, 
         &["Auto (Default)", "Fixed Fan Speed"]
     };
     let available = [Fan::Auto, Fan::Fixed, Fan::Curve];
-    ui.horizontal_wrapped(|ui| {
-        for (name, kind) in items.iter().zip(available) {
-            if ui
-                .selectable_label(tune.control == kind, tr(name))
-                .clicked()
-            {
-                tune.control = kind;
-                if kind == Fan::Fixed {
-                    tune.fixed.get_or_insert(u16::from(bounds.default) * 100);
-                }
-                if kind == Fan::Curve && tune.curve.is_none() {
-                    tune.curve = factory.cloned();
-                }
-            }
+    let labels = items.iter().map(|name| tr(name)).collect::<Vec<_>>();
+    let selected = available[..items.len()]
+        .iter()
+        .position(|kind| tune.control == *kind)
+        .unwrap_or(items.len());
+    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |_| true) {
+        let kind = available[i];
+        tune.control = kind;
+        if kind == Fan::Fixed {
+            tune.fixed.get_or_insert(u16::from(bounds.default) * 100);
         }
-    });
+        if kind == Fan::Curve && tune.curve.is_none() {
+            tune.curve = factory.cloned();
+        }
+    }
     match tune.control {
         Fan::Auto => {
             caption(ui, tr("The system adjusts fan speeds automatically."));

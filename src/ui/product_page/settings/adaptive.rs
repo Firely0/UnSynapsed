@@ -287,9 +287,9 @@ impl App {
                         let changed = match (g.name, field.label.as_str(), field.kind.as_str()) {
                             (DIM, "Enabled", "toggle") => {
                                 let mut on = matches!(value, Some(Preference::Toggle(true)));
-                                let changed = ui.horizontal_wrapped(|ui| {
+                                let changed = header_row(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 7.;
-                                    let changed = field_switch(ui, &mut on, tr("SMART DIMMING")).changed();
+                                    let changed = leading_header_switch(ui, &mut on, tr("SMART DIMMING")).changed();
                                     crate::ui::style::FeatureDisclosure::software_dimming(p.model).show(ui);
                                     changed
                                 }).inner;

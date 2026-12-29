@@ -40,16 +40,21 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     }
     let initial = v.code;
     let battery = v.battery;
-    ui.horizontal_wrapped(|ui| {
-        for m in modes(pid).iter().filter(|m| m.shown(battery) && !m.pad) {
-            ui.add_enabled_ui(v.adequate() || m.code(false) == 0, |ui| {
-                let code = m.code(v.battery);
-                if ui.selectable_label(v.code == code, tr(m.name)).clicked() {
-                    v.select(code);
-                }
-            });
-        }
-    });
+    let choices = modes(pid)
+        .iter()
+        .filter(|m| m.shown(battery) && !m.pad)
+        .collect::<Vec<_>>();
+    let labels = choices.iter().map(|m| tr(m.name)).collect::<Vec<_>>();
+    let selected = choices
+        .iter()
+        .position(|m| v.code == m.code(battery))
+        .unwrap_or(choices.len());
+    let adequate = v.adequate();
+    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |i| {
+        adequate || choices[i].code(false) == 0
+    }) {
+        v.select(choices[i].code(battery));
+    }
     if v.code != initial {
         return;
     }
@@ -58,10 +63,11 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         if levels.iter().all(|n| *n <= 2) {
             ui.add_enabled_ui(adequate, |ui| {
                 for (n, kind) in levels.iter_mut().zip(["CPU", "GPU"]) {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.push_id(kind, |ui| {
                         ui.label(kind);
-                        for x in 0..=2 {
-                            ui.selectable_value(n, x, tr(level_name(x)));
+                        let labels = [0, 1, 2].map(|x| tr(level_name(x)));
+                        if let Some(i) = option_strip(ui, &labels, usize::from(*n)) {
+                            *n = i as u8;
                         }
                     });
                 }
@@ -83,22 +89,19 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     }
     ui.add_space(8.);
     ui.label(tr("FAN CONTROL"));
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(!v.fixed(), tr("Auto (Default)"))
-            .clicked()
-        {
+    let labels = [tr("Auto (Default)"), tr("Fixed Fan Speed")];
+    let count = if v.limits.is_some() { 2 } else { 1 };
+    if let Some(i) =
+        enabled_option_strip_click(ui, &labels[..count], usize::from(v.fixed()), |_| true)
+    {
+        if i == 0 {
             v.set_rpm(0);
-        }
-        if let Some(range) = v.limits
-            && ui
-                .selectable_label(v.fixed(), tr("Fixed Fan Speed"))
-                .clicked()
+        } else if let Some(range) = v.limits
             && !v.fixed()
         {
             v.set_rpm(range.default);
         }
-    });
+    }
     if let Some(l) = v.limits {
         if let Some(target) = v.target()
             && l.allows(target)

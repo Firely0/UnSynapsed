@@ -57,16 +57,16 @@ impl App {
             !keys.is_empty() && !editing && self.pending.is_none(),
             |ui| {
                 for a in Action::ALL {
-                    if ui
-                        .radio(
-                            if url.is_some() {
-                                a == Action::Website
-                            } else {
-                                a == selected
-                            },
-                            tr(a.label()),
-                        )
-                        .clicked()
+                    if radio_choice(
+                        ui,
+                        if url.is_some() {
+                            a == Action::Website
+                        } else {
+                            a == selected
+                        },
+                        tr(a.label()),
+                    )
+                    .clicked()
                     {
                         if a == Action::Website {
                             url.get_or_insert_with(|| previous.clone().unwrap_or_default());

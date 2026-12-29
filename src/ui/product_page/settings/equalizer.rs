@@ -426,9 +426,15 @@ impl Form {
         let mut chose_bank = false;
         let start = (eq.mode, eq.index(), eq.gains().to_vec());
         if eq.spec.modes.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                for (i, group) in eq.spec.modes.iter().enumerate() {
-                    ui.selectable_value(&mut eq.mode, i, tr(&group.name));
+            let labels = eq
+                .spec
+                .modes
+                .iter()
+                .map(|group| tr(&group.name))
+                .collect::<Vec<_>>();
+            ui.push_id("eq-mode", |ui| {
+                if let Some(index) = option_strip(ui, &labels, eq.mode) {
+                    eq.mode = index;
                 }
             });
         }
@@ -459,15 +465,15 @@ impl Form {
                 });
         }
         chart(ui, eq, range);
-        ui.horizontal_wrapped(|ui| {
-            caption(ui, tr("Gain (dB)"));
-            if eq.changed() && command(ui, tr("Restore preset")).clicked() {
-                eq.reset();
-            }
-            if command(ui, tr("Reset bands")).clicked() {
+        let actions = [tr("Reset bands"), tr("Restore preset")];
+        let count = if eq.changed() { 2 } else { 1 };
+        match card_action_row(ui, Some(tr("Gain (dB)")), &actions[..count]) {
+            Some(0) => {
                 eq.edit(vec![0; eq.bands.len()]);
             }
-        });
+            Some(1) => eq.reset(),
+            _ => {}
+        }
         if (eq.mode, eq.index()) != (start.0, start.1) || eq.gains() != start.2 {
             for (name, value) in eq.preferences() {
                 self.set(name, value);

@@ -17,29 +17,35 @@ impl App {
             });
         let busy = self.playback.contains_key(&PID);
         let ready = self.pending.is_none() && live && read && !busy && !self.catalog_preview(PID);
-        if !live || !read || busy {
-            ui.horizontal_wrapped(|ui| {
-                if busy {
-                    caption(ui, tr("Stop local playback before leaving Command mode."));
-                } else if !live {
-                    self.bluetooth_scan_button(ui);
-                } else if primary(ui, tr("Read Control Pod"), self.pending.is_none()) {
-                    self.send(Job::Inspect(PID));
-                }
-            });
-        }
-        let actions = [Destination::Pairing, Destination::Audio];
-        let columns = if ui.available_width() >= 830. { 2 } else { 1 };
-        ui.columns(columns, |slots| {
-            for (i, a) in actions.into_iter().enumerate() {
-                let us = &mut slots[i % columns];
-                card(us, |ui| {
+        // Keep the connection action and both destinations in one compact
+        // panel. The shared frame stays aligned even when translations wrap.
+        compact_card(ui, |ui| {
+            if !live || !read || busy {
+                ui.horizontal_wrapped(|ui| {
+                    if busy {
+                        caption(ui, tr("Stop local playback before leaving Command mode."));
+                    } else if !live {
+                        self.bluetooth_scan_button(ui);
+                    } else if primary(ui, tr("Read Control Pod"), self.pending.is_none()) {
+                        self.send(Job::Inspect(PID));
+                    }
+                });
+                ui.separator();
+            }
+            let actions = [Destination::Pairing, Destination::Audio];
+            let columns = if ui.available_width() >= 830. { 2 } else { 1 };
+            ui.columns(columns, |slots| {
+                for (i, a) in actions.into_iter().enumerate() {
+                    let ui = &mut slots[i % columns];
+                    if i > 0 && columns == 1 {
+                        ui.separator();
+                    }
                     heading(ui, tr(a.title()));
                     ui.label(match a {
                         Destination::Pairing => tr("Pair the Pod with a computer or phone."),
                         Destination::Audio => tr("Control linked speakers directly from the Pod."),
                     });
-                    ui.add_space(10.);
+                    ui.add_space(4.);
                     ui.horizontal_wrapped(|ui| {
                         let available = ready && (a == Destination::Pairing || speaker);
                         if primary(ui, &crate::i18n::uppercase(tr(a.action())), available) {
@@ -49,14 +55,13 @@ impl App {
                             self.open_tutorial(guides::Topic::Pod);
                         }
                     });
+                    ui.add_space(4.);
+                    caption(ui, tr(a.hint()));
                     if a == Destination::Audio && !speaker {
                         caption(ui, tr("Connect a supported speaker to switch here. Link the speaker to your Pod first."));
                     }
-                    ui.add_space(10.);
-                    caption(ui, tr(a.hint()));
-                });
-                us.add_space(12.);
-            }
+                }
+            });
         });
         let Some(a) = self.product.pod_confirm else {
             return;

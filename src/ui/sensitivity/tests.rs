@@ -136,7 +136,14 @@ fn v2_catalog_supports_stepping_splitting_and_adding() {
     let mut tap = |x, y| {
         click(&ctx, x, y, |ui| {
             let mut c = child(ui, rect(Pos2::ZERO, 0., 0., 560., 600.), "test-v2");
-            catalog(&mut c, 0xa7, 30000, &mut edit, &mut StageOptions::default());
+            catalog(
+                &mut c,
+                0xa7,
+                30000,
+                &mut edit,
+                &mut StageOptions::default(),
+                None,
+            );
         });
         let Value::Stages { count, dpi, .. } = edit else {
             panic!()
@@ -162,14 +169,14 @@ fn v2_restores_hidden_stages_and_unlinked_equal_values_after_reopening() {
     let mut tap = |ctx: &Context, x, y| {
         click(ctx, x, y, |ui| {
             let mut c = child(ui, rect(Pos2::ZERO, 0., 0., 560., 600.), "v2");
-            catalog(&mut c, 0xa7, 30000, &mut edit, &mut options);
+            catalog(&mut c, 0xa7, 30000, &mut edit, &mut options, None);
         });
         (edit, options.clone())
     };
     let ctx = Context::default();
     let (_, opts) = tap(&ctx, 502., 157.);
     assert_eq!(opts.split, [false, true]);
-    let (value, opts) = tap(&ctx, 155., 16.);
+    let (value, opts) = tap(&ctx, 36., 16.);
     assert!(matches!(
         value,
         Value::Stages {
@@ -179,7 +186,7 @@ fn v2_restores_hidden_stages_and_unlinked_equal_values_after_reopening() {
         }
     ));
     assert_eq!(opts.disabled, [[800; 2], [2600; 2]]);
-    let (value, opts) = tap(&Context::default(), 155., 16.);
+    let (value, opts) = tap(&Context::default(), 36., 16.);
     assert!(matches!(
         value,
         Value::Stages {
@@ -199,7 +206,7 @@ fn local_stage_edits_keep_inactive_rows_when_changing_pages() {
     let mut tap = |x, y| {
         click(&Context::default(), x, y, |ui| {
             let mut c = child(ui, rect(Pos2::ZERO, 0., 0., 560., 600.), "local");
-            catalog(&mut c, 0x46, 16000, &mut edit, &mut options);
+            catalog(&mut c, 0x46, 16000, &mut edit, &mut options, None);
         });
         (edit, options.clone())
     };
@@ -213,11 +220,11 @@ fn local_stage_edits_keep_inactive_rows_when_changing_pages() {
     let (dpi, selected) = tap(54., 157.);
     assert_eq!(dpi, Value::Dpi(x, y));
     assert_eq!(selected.active, 1);
-    let (dpi, hidden) = tap(155., 16.);
+    let (dpi, hidden) = tap(36., 16.);
     assert_eq!(dpi, Value::Dpi(x, y));
     assert_eq!(hidden.disabled, hints.local);
     assert!(hidden.local.is_empty());
-    assert_eq!(tap(155., 16.).1, selected);
+    assert_eq!(tap(36., 16.).1, selected);
 }
 
 #[test]
@@ -255,13 +262,121 @@ fn compact_catalog_keeps_stage_switch_and_add_controls() {
     let mut tap = |x, y| {
         click(&ctx, x, y, |ui| {
             let mut c = child(ui, rect(Pos2::ZERO, 0., 0., 520., 600.), "compact");
-            catalog(&mut c, 0xa7, 30000, &mut edit, &mut options);
+            catalog(&mut c, 0xa7, 30000, &mut edit, &mut options, None);
         });
         (edit, options.clone())
     };
     assert!(matches!(tap(450., 16.).0, Value::Stages { count: 2, .. }));
-    let (value, hidden) = tap(135., 16.);
+    let (value, hidden) = tap(16., 16.);
     assert!(matches!(value, Value::Stages { count: 1, .. }));
     assert_eq!(hidden.disabled, [[2600; 2]; 2]);
-    assert!(matches!(tap(135., 16.).0, Value::Stages { count: 2, .. }));
+    assert!(matches!(tap(16., 16.).0, Value::Stages { count: 2, .. }));
+}
+
+#[test]
+fn common_stage_header_hover_and_click_preserve_the_stage_table() {
+    let ctx = Context::default();
+    let mut edit = Value::Stages {
+        active: 1,
+        count: 1,
+        dpi: [[2600; 2], [0; 2], [0; 2], [0; 2], [0; 2]],
+    };
+    let mut options = StageOptions {
+        disabled: vec![[800; 2], [2600; 2]],
+        active: 1,
+        ..Default::default()
+    };
+    let original = edit;
+    let hidden = options.clone();
+    let at = std::cell::Cell::new(Pos2::ZERO);
+    let draw = |edit: &mut Value, options: &mut StageOptions, events: Vec<Event>| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 680., 850.)),
+                ..Default::default()
+            },
+            |ui| {
+                let mut card = child(ui, rect(Pos2::ZERO, 0., 0., 520., 650.), "stage-header");
+                let header = CardHeaderSwitch::reserve(
+                    &mut card,
+                    tr("Sensitivity"),
+                    Some(tr("Sensitivity Stages")),
+                );
+                at.set(header.switch_center());
+                catalog(&mut card, 0xa7, 30000, edit, options, Some(header));
+            },
+        )
+    };
+    let title = |frame: &FullOutput, name: &str| {
+        let name = crate::i18n::uppercase(tr(name));
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name))
+    };
+    let title_x = |frame: &FullOutput, name: &str| {
+        let name = crate::i18n::uppercase(tr(name));
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.pos.x),
+                _ => None,
+            })
+            .expect("header title")
+    };
+    let off = draw(&mut edit, &mut options, vec![]);
+    assert!(title(&off, "Sensitivity"));
+    assert!(!title(&off, "Sensitivity Stages"));
+
+    let pos = at.get();
+    let x = title_x(&off, "Sensitivity");
+    assert!((x - pos.x - 16. - HEADER_SWITCH_GAP).abs() < 0.5);
+    let hover = draw(&mut edit, &mut options, vec![Event::PointerMoved(pos)]);
+    assert_eq!(at.get(), pos);
+    assert_eq!(title_x(&hover, "Sensitivity Stages"), x);
+    assert!(title(&hover, "Sensitivity Stages"));
+    assert!(!title(&hover, "Sensitivity"));
+    assert_eq!(edit, original);
+    assert_eq!(options, hidden);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(&mut edit, &mut options, vec![button(true)]);
+    draw(&mut edit, &mut options, vec![button(false)]);
+    assert!(matches!(
+        edit,
+        Value::Stages {
+            count: 2,
+            active: 2,
+            ..
+        }
+    ));
+    assert!(options.disabled.is_empty());
+
+    let away = draw(
+        &mut edit,
+        &mut options,
+        vec![Event::PointerMoved(pos2(650., 700.))],
+    );
+    assert!(title(&away, "Sensitivity Stages"));
+    assert_eq!(at.get(), pos);
+    assert_eq!(title_x(&away, "Sensitivity Stages"), x);
+
+    draw(&mut edit, &mut options, vec![Event::PointerMoved(pos)]);
+    draw(&mut edit, &mut options, vec![button(true)]);
+    draw(&mut edit, &mut options, vec![button(false)]);
+    let off = draw(
+        &mut edit,
+        &mut options,
+        vec![Event::PointerMoved(pos2(650., 700.))],
+    );
+    assert!(title(&off, "Sensitivity"));
+    assert_eq!(edit, original);
+    assert_eq!(options, hidden);
 }

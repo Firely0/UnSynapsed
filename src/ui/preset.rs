@@ -32,11 +32,20 @@ pub(super) fn effect_combo(
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 30.;
-        ComboBox::from_id_salt(id)
-            .selected_text(selected)
-            .width(ui.available_width().min(240.))
-            .truncate()
-            .show_ui(ui, options);
+        card_combo(ui, id, selected).show_ui(ui, options);
+    });
+}
+
+// A compact inline toolbar reserves room for neighboring actions.
+pub(super) fn effect_combo_compact(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    selected: &str,
+    options: impl FnOnce(&mut Ui),
+) {
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min(264.));
+        effect_combo(ui, id, selected, options);
     });
 }
 
@@ -381,7 +390,7 @@ impl Editor {
                 self.color(ui, "Color", [0, 255, 0], fill);
                 ui.horizontal_wrapped(|ui| {
                     let mut two = self.mode() == "Two colors";
-                    if ui.checkbox(&mut two, tr("Color 2")).changed() {
+                    if field_switch(ui, &mut two, tr("Color 2")).changed() {
                         self.0.insert(
                             "Color Mode",
                             Preference::Choice(if two { "Two colors" } else { "One color" }.into()),
@@ -394,7 +403,7 @@ impl Editor {
                 });
             }
             let mut random = self.mode() == "Random";
-            if ui.checkbox(&mut random, tr("Random color")).changed() {
+            if field_switch(ui, &mut random, tr("Random color")).changed() {
                 self.0.insert(
                     "Color Mode",
                     Preference::Choice(if random { "Random" } else { "One color" }.into()),
@@ -555,7 +564,7 @@ impl Editor {
                         if strips {
                             let mut mapped =
                                 self.0.get(quick::MAP_KEY) == Some(&Preference::Toggle(true));
-                            if ui.checkbox(&mut mapped, tr("Map colors to LEDs")).changed() {
+                            if field_switch(ui, &mut mapped, tr("Map colors to LEDs")).changed() {
                                 self.0.insert(quick::MAP_KEY, Preference::Toggle(mapped));
                             }
                         }

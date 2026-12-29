@@ -43,7 +43,7 @@ fn fields(
     } else {
         LINK_PORTS
     };
-    if p.pid != oled::RECEIVER && ui.checkbox(&mut global, tr(link_label)).changed() {
+    if p.pid != oled::RECEIVER && check_option(ui, &mut global, tr(link_label)).changed() {
         form.set(k, Preference::Toggle(global));
     }
     let mut zone = None;

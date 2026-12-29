@@ -1,15 +1,22 @@
 use super::*;
 use crate::catalog::advanced::{Curve, Dynamic, MODES, Points};
 
-pub(super) fn rotation(ui: &mut Ui, on: &mut bool, degrees: &mut i8) {
-    ui.checkbox(on, tr("Enable rotation"));
+pub(super) fn rotation(
+    ui: &mut Ui,
+    on: &mut bool,
+    degrees: &mut i8,
+    header: Option<CardHeaderSwitch>,
+) {
+    if let Some(header) = header {
+        header.show(ui, on, tr("Enable rotation"));
+    } else {
+        field_switch(ui, on, tr("Enable rotation"));
+    }
     ui.add_enabled_ui(*on, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(Slider::new(degrees, -44..=44).suffix("°"));
-            if small(ui, tr("Reset")).clicked() {
-                *degrees = 0;
-            }
-        });
+        amount(ui, "rotation-degrees", degrees, -44..=44, 1, "°", true);
+        if small(ui, tr("Reset")).clicked() {
+            *degrees = 0;
+        }
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 108.), Sense::hover());
         let painter = ui.painter();
         let origin = r.center_bottom() - vec2(0., 12.);
@@ -64,8 +71,12 @@ fn moved(mut p: [[f64; 2]; 5], i: usize, x: f64, y: f64, xmax: f64, ymax: f64) -
     }
     p
 }
-pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
-    ui.checkbox(&mut v.enabled, tr("Enable dynamic sensitivity"));
+pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic, header: Option<CardHeaderSwitch>) {
+    if let Some(header) = header {
+        header.show(ui, &mut v.enabled, tr("Enable dynamic sensitivity"));
+    } else {
+        field_switch(ui, &mut v.enabled, tr("Enable dynamic sensitivity"));
+    }
     ui.add_enabled_ui(v.enabled, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (i, name) in MODES.iter().enumerate() {

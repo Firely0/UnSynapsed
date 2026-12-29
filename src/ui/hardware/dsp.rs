@@ -32,7 +32,14 @@ fn dial(ui: &mut Ui, value: &mut bool, one: &str, two: &str) {
         *value = i == 1;
     }
 }
-pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &Presets) {
+pub(super) fn editor(
+    ui: &mut Ui,
+    pid: u16,
+    f: Field,
+    s: &mut Setting,
+    banks: &Presets,
+    header: Option<CardHeaderSwitch>,
+) {
     let before = *s;
     match s {
         Setting::HeadphoneDial(v) => {
@@ -53,7 +60,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
             dial(ui, v, tr("Mic Mute / Unmute"), tr("Multi-Function"))
         }
         Setting::Switch(v) => {
-            field_switch(ui, v, tr("Enabled"));
+            master_switch(ui, header, v, tr("Enabled"));
         }
         Setting::DeEsser(v) => {
             let id = ui.id().with("de-esser");
@@ -61,7 +68,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
             if on {
                 ui.data_mut(|d| d.insert_temp(id, *v));
             }
-            if field_switch(ui, &mut on, tr("Enabled")).changed() {
+            if master_switch(ui, header, &mut on, tr("Enabled")).changed() {
                 *v = if on {
                     ui.data_mut(|d| d.get_temp(id)).unwrap_or(50)
                 } else {
@@ -73,7 +80,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
             }
         }
         Setting::Gate(g) => {
-            field_switch(ui, &mut g.enabled, tr("Enabled"));
+            master_switch(ui, header, &mut g.enabled, tr("Enabled"));
             ui.add_enabled_ui(g.enabled, |ui| {
                 level(ui, tr("Threshold"), &mut g.threshold, -120..=0, " dB");
                 level(ui, tr("Attack"), &mut g.attack, 0..=200, " ms");
@@ -85,7 +92,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
             });
         }
         Setting::Compressor(c) => {
-            field_switch(ui, &mut c.enabled, tr("Enabled"));
+            master_switch(ui, header, &mut c.enabled, tr("Enabled"));
             ui.add_enabled_ui(c.enabled, |ui| {
                 level(ui, tr("Threshold"), &mut c.threshold, -60..=0, " dB");
                 ui.label(tr("Ratio"));
@@ -98,7 +105,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
             });
         }
         Setting::Suppression { enabled, level: n } => {
-            field_switch(ui, enabled, tr("Enabled"));
+            master_switch(ui, header, enabled, tr("Enabled"));
             ui.add_enabled_ui(*enabled, |ui| level(ui, tr("Amount"), n, 0..=100, "%"));
         }
         Setting::Reverb {
@@ -106,7 +113,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
             room,
             level: n,
         } => {
-            field_switch(ui, enabled, tr("Enabled"));
+            master_switch(ui, header, enabled, tr("Enabled"));
             ui.add_enabled_ui(*enabled, |ui| {
                 ui.label(tr("Room Size"));
                 if let Some(i) = option_strip(ui, &ROOMS.map(tr), *room as usize) {
@@ -120,6 +127,12 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, f: Field, s: &mut Setting, banks: &P
     if !f.accepts(pid, *s) {
         *s = before;
     }
+}
+// Use the shared segment renderer at the full card width.
+fn eq_strip(ui: &mut Ui, id: &str, names: &[&str], selected: usize) -> Option<usize> {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+    let mut index = selected;
+    segment_click(ui, rect, id, names, &mut index, |_| true).filter(|&i| i != selected)
 }
 fn equalizer(ui: &mut Ui, v: &mut Curve, banks: &Presets) {
     let id = ui.id().with("parametric");
@@ -137,63 +150,132 @@ fn equalizer(ui: &mut Ui, v: &mut Curve, banks: &Presets) {
                     }
                 }
             });
-        if command(ui, tr("Reset preset")).clicked() {
-            let next = Curve::new(v.preset);
-            v.bands = next.bands;
-            v.cutoff = next.cutoff;
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if command(ui, tr("Reset preset")).clicked() {
+                let next = Curve::new(v.preset);
+                v.bands = next.bands;
+                v.cutoff = next.cutoff;
+            }
+        });
     });
     let mut index = ui.data_mut(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(7);
     graph(ui, v, &mut index);
-    if let Some(i) = option_strip(ui, &["1", "2", "3", "4", "5", "6", "7", "8"], index) {
+    if let Some(i) = eq_strip(
+        ui,
+        "bands",
+        &["1", "2", "3", "4", "5", "6", "7", "8"],
+        index,
+    ) {
         index = i;
     }
     ui.data_mut(|d| d.insert_temp(id, index));
     let b = &mut v.bands[index];
-    ui.horizontal_wrapped(|ui| {
-        field_switch(ui, &mut b.on, &trf!("Band {0}", index + 1));
-        ComboBox::from_id_salt(id.with("shape"))
-            .selected_text(tr(b.filter.name()))
-            .show_ui(ui, |ui| {
-                for k in Filter::ALL {
-                    ui.selectable_value(&mut b.filter, k, tr(k.name()));
-                }
+    egui::Frame::new()
+        .fill(egui::Color32::from_gray(41))
+        .corner_radius(4)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                field_switch(ui, &mut b.on, &trf!("Band {0}", index + 1));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ComboBox::from_id_salt(id.with("shape"))
+                        .selected_text(tr(b.filter.name()))
+                        .show_ui(ui, |ui| {
+                            for k in Filter::ALL {
+                                ui.selectable_value(&mut b.filter, k, tr(k.name()));
+                            }
+                        });
+                });
             });
-    });
-    ui.add_enabled_ui(b.on, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Frequency"));
-            ui.add(
-                egui::DragValue::new(&mut b.frequency)
-                    .range(20..=20000)
-                    .suffix(" Hz")
-                    .update_while_editing(false),
-            );
-            let mut q = f64::from(b.q) / 10.;
-            let mut g = f64::from(b.gain) / 10.;
-            decimal(ui, "Q", &mut q, 0.3, 15., "");
-            ui.add_enabled_ui(
-                !matches!(b.filter, Filter::HighPass | Filter::LowPass),
-                |ui| decimal(ui, tr("Gain"), &mut g, -12., 12., " dB"),
-            );
-            b.q = (q * 10.).round() as u8;
-            b.gain = (g * 10.).round() as i8;
+            ui.add_enabled_ui(b.on, |ui| {
+                let mut q = f64::from(b.q) / 10.;
+                let mut g = f64::from(b.gain) / 10.;
+                let mut fields = |ui: &mut Ui, field: usize| {
+                    let width = ui.available_width();
+                    match field {
+                        0 => {
+                            ui.label(tr("Frequency"));
+                            ui.add_sized(
+                                [width, 30.],
+                                egui::DragValue::new(&mut b.frequency)
+                                    .range(20..=20000)
+                                    .suffix(" Hz")
+                                    .update_while_editing(false),
+                            );
+                        }
+                        1 => {
+                            ui.label("Q");
+                            ui.add_sized(
+                                [width, 30.],
+                                egui::DragValue::new(&mut q)
+                                    .range(0.3..=15.)
+                                    .speed(0.1)
+                                    .fixed_decimals(1)
+                                    .update_while_editing(false),
+                            );
+                        }
+                        _ => {
+                            ui.label(tr("Gain"));
+                            ui.add_enabled_ui(
+                                !matches!(b.filter, Filter::HighPass | Filter::LowPass),
+                                |ui| {
+                                    ui.add_sized(
+                                        [width, 30.],
+                                        egui::DragValue::new(&mut g)
+                                            .range(-12.0..=12.0)
+                                            .speed(0.1)
+                                            .fixed_decimals(1)
+                                            .suffix(" dB")
+                                            .update_while_editing(false),
+                                    );
+                                },
+                            );
+                        }
+                    }
+                };
+                if ui.available_width() >= 300. {
+                    ui.columns(3, |cols| {
+                        for (i, col) in cols.iter_mut().enumerate() {
+                            fields(col, i);
+                        }
+                    });
+                } else {
+                    for i in 0..3 {
+                        fields(ui, i);
+                    }
+                }
+                b.q = (q * 10.).round() as u8;
+                b.gain = (g * 10.).round() as i8;
+            });
         });
-    });
-    ui.separator();
-    for (name, v) in [
+    ui.add_space(8.);
+    let effects = [
         (tr("Vocal Bass"), &mut v.bass),
         (tr("Vocal Exciter"), &mut v.exciter),
-    ] {
-        field_switch(ui, &mut v.on, name);
-        if v.on {
-            amount(ui, name, &mut v.level, 0..=100, 1, "%", true);
+    ];
+    if ui.available_width() >= 360. {
+        ui.columns(2, |cols| {
+            for (col, (name, effect)) in cols.iter_mut().zip(effects) {
+                field_switch(col, &mut effect.on, name);
+                if effect.on {
+                    amount(col, name, &mut effect.level, 0..=100, 1, "%", true);
+                }
+            }
+        });
+    } else {
+        for (name, effect) in effects {
+            field_switch(ui, &mut effect.on, name);
+            if effect.on {
+                amount(ui, name, &mut effect.level, 0..=100, 1, "%", true);
+            }
         }
     }
     let choices = [0, 40, 80, 160];
     ui.label(tr("High Pass Filter"));
-    if let Some(i) = option_strip(
+    if let Some(i) = eq_strip(
         ui,
+        "cutoff",
         &[tr("Off"), "40 Hz", "80 Hz", "160 Hz"],
         choices.iter().position(|n| *n == v.cutoff).unwrap_or(0),
     ) {
