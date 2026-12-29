@@ -75,6 +75,7 @@ On first launch, UnSynapsed uses your system’s first supported language or fal
 | Traditional Chinese | 繁體中文 |
 | Korean | 한국어 |
 | Thai | ภาษาไทย |
+| Romanian | Română |
 
 ---
 

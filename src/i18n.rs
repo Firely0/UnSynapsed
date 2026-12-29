@@ -62,6 +62,7 @@ languages! {
     Traditional => ("zh-TW", "繁體中文", "tw"),
     Korean => ("ko", "한국어", "kr"),
     Thai => ("th", "ภาษาไทย", "th"),
+    Romanian => ("ro", "Română", "ro"),
 }
 
 // The window and its independent device editors share one UI thread. Send
@@ -252,6 +253,7 @@ mod tests {
         for (tags, want) in [
             (&["nl-NL", "fr_CA.UTF-8", "en"][..], Language::French),
             (&["es-MX"], Language::Spanish),
+            (&["ro-RO"], Language::Romanian),
             (&["pt_PT@euro"], Language::Portuguese),
             (&["uk-UA"], Language::Ukrainian),
             (&["zh_CN"], Language::Simplified),

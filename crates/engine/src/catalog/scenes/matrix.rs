@@ -203,6 +203,13 @@ fn verify(
             let captured = l.pid == 0x0298
                 && r == [5, 0x19, 3, 6, 22]
                 && (layout.rows, layout.cols) == (6, 17);
+            // A real BlackWidow V4 Tenkeyless has room for 22 columns, like
+            // the full-size models. Its LED table ends at column 18.
+            let captured = captured
+                || (direct_blackwidow_tkl(l)
+                    && id == 5
+                    && dimensions == [6, 22]
+                    && (layout.rows, layout.cols) == (6, 18));
             if (keyboard || !dimensions.contains(&0))
                 && !captured
                 && dimensions != [layout.cols, layout.rows]
@@ -347,6 +354,13 @@ pub(super) fn render_argb(t: &Timeline, layout: &Layout, ids: &[u8], ms: u32) ->
         }
     }
     Ok(image)
+}
+
+/// A BlackWidow V4 Tenkeyless on its cable or its own receiver. It kept the old
+/// picture until custom mode was selected again after the rows. Behind a
+/// shared mouse dock nobody has tested it.
+fn direct_blackwidow_tkl(l: &Link) -> bool {
+    matches!(l.pid, 0x02d5 | 0x02d7) && l.io.paired_receiver().is_none()
 }
 
 pub(super) struct Stream {
@@ -663,6 +677,10 @@ impl Stream {
             }
             ensure!(observed == expected, "Lighting layout changed");
         }
+        // The Tenkeyless needs one additional mode command for each changed
+        // picture. A periodic ownership check alone is not a new picture.
+        let latch = direct_blackwidow_tkl(l);
+        let entering = latch && zones.values().any(|z| z.last.color != CUSTOM);
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
         }
@@ -723,8 +741,10 @@ impl Stream {
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
+        let resend = if latch { entering } else { refresh };
+        let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
-            if !refresh && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
+            if !resend && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
                 continue;
             }
             if guard.elapsed() >= Duration::from_millis(60) {
@@ -738,6 +758,19 @@ impl Stream {
                 eprintln!("[FRAME {:04X}] 0F/03 row={i} FAILED: {e:#}", l.pid);
             }
             result?;
+            changed = true;
+        }
+        if changed && latch {
+            // Repeating the mode could take the lighting back from another
+            // controller, so look right before every repeat.
+            for (id, z) in zones.iter() {
+                ensure!(
+                    z.region.color().read_at(l, 0)? == CUSTOM,
+                    "Zone {id} changed in another controller"
+                );
+            }
+            key.check(l, false)?;
+            l.show_lighting_rows(self.tx)?;
         }
         self.last = image;
         if refresh {
@@ -752,6 +785,84 @@ mod legacy;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blackwidow_v4_tkl_shows_each_changed_frame_and_yields_to_another_controller() -> Result<()> {
+        const CUSTOM_MODE: [u8; 8] = [15, 2, 0, 0, 8, 0, 0, 0];
+        let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
+        player.frame()?;
+        {
+            let writes = &state.borrow().writes;
+            assert_eq!(writes[0], CUSTOM_MODE);
+            assert_eq!(writes.last().unwrap(), &CUSTOM_MODE);
+            assert_eq!(writes.iter().filter(|w| **w == CUSTOM_MODE).count(), 2);
+            // The reported grid is wider than the rows this model takes.
+            let rows: Vec<_> = writes.iter().filter(|w| w[1] == 3).collect();
+            assert_eq!(rows.len(), 6);
+            assert!(rows.iter().all(|w| w[6] == 17 && w.len() == 7 + 18 * 3));
+        }
+        // An unchanged picture sends nothing, a changed row is shown.
+        let before = state.borrow().writes.len();
+        player.frame()?;
+        assert_eq!(state.borrow().writes.len(), before);
+        let edit = |player: &mut Player, rgb| {
+            let Program::Layers(t) = &mut player.program else {
+                unreachable!()
+            };
+            t.layers[0].stops.insert(0, rgb);
+        };
+        edit(&mut player, [1, 2, 3]);
+        player.frame()?;
+        {
+            let writes = &state.borrow().writes[before..];
+            assert_eq!(writes.len(), 2);
+            assert_eq!((writes[0][1], writes[0][4]), (3, 3));
+            assert_eq!(writes[1], CUSTOM_MODE);
+        }
+        // Another controller changed the zone since the last full check.
+        state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+        let before = state.borrow().writes.len();
+        edit(&mut player, [4, 5, 6]);
+        assert!(player.frame().is_err());
+        let writes = &state.borrow().writes[before..];
+        assert_eq!(writes.len(), 1);
+        assert_eq!((writes[0][1], writes[0][4]), (3, 3));
+        Ok(())
+    }
+    #[test]
+    fn blackwidow_v4_tkl_rechecks_idle_frames_without_reselecting_the_mode() -> Result<()> {
+        for pid in [0x02d5, 0x02d7] {
+            let (mut player, state) = super::super::mode_tests::keyboard_player(pid, 6, 22, 0x62)?;
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            // Simulate both periodic layout checks, without a wall-clock sleep.
+            let elapsed = Instant::now() - Duration::from_secs(2);
+            player.verified = elapsed;
+            player.stream.as_mut().unwrap().refresh = Some(elapsed);
+            player.frame()?;
+            assert_eq!(state.borrow().writes.len(), before, "idle {pid:04X}");
+
+            // Ownership must still be checked before any future changes.
+            state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+            player.verified = elapsed;
+            assert!(player.frame().is_err());
+            assert_eq!(state.borrow().writes.len(), before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blackwidow_v4_tkl_restores_its_effect_after_repeated_frames() -> Result<()> {
+        let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
+        player.frame()?;
+        player.restore()?;
+        let writes = &state.borrow().writes;
+        assert_eq!(
+            writes[writes.len() - 2],
+            [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
+        );
+        assert_eq!(writes.last().unwrap(), &[15, 4, 0, 5, 127]);
+        Ok(())
+    }
     use crate::{
         link::Transport,
         studio::{Layer, layout::Selection},

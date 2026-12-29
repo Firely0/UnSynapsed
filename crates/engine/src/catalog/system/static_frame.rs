@@ -1,12 +1,43 @@
-//! The 2024 Blade 16 accepts a normal Static preset without showing the
-//! selected color. Use its volatile 6×16 standard matrix for this action.
+//! The 2023 and 2024 Blade 16 accept a normal Static preset without showing
+//! the selected color. Use their volatile 6×16 standard matrix for this action.
 use super::{Control, Link, Value};
 use anyhow::{Context, Result, ensure};
 
 pub const PID: u16 = 0x02b7;
+pub(in crate::catalog) const PID_2023: u16 = 0x029f;
+
+/// Transaction ID and declared row length. Both must come from a keyboard
+/// that visibly changed color.
+fn format(pid: u16) -> Option<(u8, u8)> {
+    match pid {
+        // This firmware requires a 70-byte payload, padded after column 15.
+        PID => Some((0xff, 70)),
+        PID_2023 => Some((0x1f, 52)),
+        _ => None,
+    }
+}
+pub fn supported(pid: u16) -> bool {
+    format(pid).is_some()
+}
 const BACKLIGHT: Control = Control::Zone { tx: 31, zone: 5 };
 
+/// An individual Static edit on the backlight uses the same hardware path
+/// as the keyboard part of a linked edit. The lid remains a normal preset.
+pub fn keyboard_static(pid: u16, control: Control, next: Value) -> bool {
+    supported(pid)
+        && matches!(
+            control,
+            Control::Effect {
+                tx: 31,
+                zone: 5,
+                ..
+            }
+        )
+        && matches!(next, Value::Effect(1, _))
+}
+
 pub(in crate::catalog) struct Frame {
+    pid: u16,
     guard: (Control, Value),
     pub(in crate::catalog) color: [u8; 3],
 }
@@ -14,16 +45,15 @@ pub(in crate::catalog) struct Frame {
 // A readable keyboard endpoint is required even if effect discovery failed.
 // A logo, stored profile or another laptop's lighting cannot unlock a frame.
 fn keyboard(pid: u16, rows: &[(Control, Value)]) -> Option<(Control, Value)> {
-    if pid != PID {
-        return None;
+    format(pid)?;
+    for control in [BACKLIGHT, Control::BladeBrightness] {
+        let mut matches = rows.iter().filter(|(c, _)| *c == control);
+        if let Some(&row) = matches.next() {
+            return (matches.next().is_none() && matches!(row.1, Value::Brightness(_)))
+                .then_some(row);
+        }
     }
-    [BACKLIGHT, Control::BladeBrightness]
-        .into_iter()
-        .find_map(|control| {
-            let mut matches = rows.iter().filter(|(c, _)| *c == control);
-            let &row = matches.next()?;
-            (matches.next().is_none() && matches!(row.1, Value::Brightness(_))).then_some(row)
-        })
+    None
 }
 
 pub fn available(pid: u16, rows: &[(Control, Value)]) -> bool {
@@ -37,7 +67,7 @@ impl Frame {
         color: [u8; 3],
     ) -> Result<Self> {
         let guard = keyboard(pid, rows).context("Read the keyboard brightness first.")?;
-        Ok(Self { guard, color })
+        Ok(Self { pid, guard, color })
     }
 
     pub(in crate::catalog) fn confirmation(&self) -> String {
@@ -47,16 +77,26 @@ impl Frame {
         )
     }
 
-    pub(in crate::catalog) fn apply(
+    pub(in crate::catalog) fn check(
         &self,
         link: &mut Link,
         allowed: &[(Control, Value)],
     ) -> Result<()> {
         let (control, before) = self.guard;
         ensure!(
-            link.pid == PID && allowed.contains(&self.guard) && control.read(link)? == before,
+            link.pid == self.pid && allowed.contains(&self.guard) && control.read(link)? == before,
             "Keyboard lighting changed. Read controls again."
         );
+        Ok(())
+    }
+
+    pub(in crate::catalog) fn apply(
+        &self,
+        link: &mut Link,
+        allowed: &[(Control, Value)],
+    ) -> Result<()> {
+        self.check(link, allowed)?;
+        let (tx, length) = format(link.pid).context("This keyboard has no known color format")?;
         let mut data = [0u8; 4 + 16 * 3];
         data[0] = 0xff;
         data[3] = 15;
@@ -65,11 +105,10 @@ impl Frame {
         }
         for row in 0..6 {
             data[1] = row;
-            // The firmware requires a 70-byte report payload, padded after column 15.
-            link.request(0xff, 3, 11, 70, &data)
+            link.request(tx, 3, 11, length, &data)
                 .with_context(|| format!("Keyboard row {} was not acknowledged", row + 1))?;
         }
-        link.request(0xff, 3, 10, 2, &[5, 0])
+        link.request(tx, 3, 10, 2, &[5, 0])
             .context("Keyboard did not confirm frame activation")?;
         Ok(())
     }
@@ -166,7 +205,7 @@ mod tests {
 
     #[test]
     fn stale_brightness_or_partial_frames_do_not_activate() {
-        assert!(!available(0x29f, &[(BACKLIGHT, Value::Brightness(120))]));
+        assert!(!available(0x29e, &[(BACKLIGHT, Value::Brightness(120))]));
         assert!(!available(
             PID,
             &[(Control::Zone { tx: 31, zone: 4 }, Value::Brightness(120))]
@@ -177,5 +216,238 @@ mod tests {
             assert_eq!(writes.len(), count);
             assert!(writes.iter().all(|packet| packet[7] == 11));
         }
+    }
+
+    /// Accepts only the reports known to light the 2023 Blade 16.
+    struct Blade2023 {
+        writes: Rc<RefCell<Vec<[u8; 90]>>>,
+        reply: [u8; 90],
+        refuse: Option<u8>,
+    }
+    impl Transport for Blade2023 {
+        fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+            self.reply = *data;
+            self.reply[0] = 2;
+            assert_eq!(data[1], 0x1f);
+            if data[7] >= 0x80 {
+                assert_eq!(data[6], 15);
+                let reply = match data[7] {
+                    0x80 => vec![5, 0x19, 3, 6, 16, 4, 0x19, 5, 1, 1, 0],
+                    0x81 => vec![data[8], 0, 1, 2, 3, 8],
+                    0x82 if data[9] == 4 => self
+                        .writes
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|b| b[6..8] == [15, 2])
+                        .map(|b| b[8..17].to_vec())
+                        .unwrap_or_else(|| vec![0, 4, 1, 0, 0, 1, 0, 255, 0]),
+                    0x82 if data[9] == 5 => vec![0, 5, 3, 0, 0, 0],
+                    0x84 => vec![0, data[9], 120],
+                    _ => panic!("Unexpected lighting read {:?}", &data[5..10]),
+                };
+                self.reply[5] = reply.len() as u8;
+                self.reply[8..8 + reply.len()].copy_from_slice(&reply);
+            } else {
+                if data[6] == 15 {
+                    assert_eq!(data[5..11], [9, 15, 2, 0, 4, 1]);
+                } else {
+                    assert_eq!(data[6], 3);
+                }
+                self.writes.borrow_mut().push(*data);
+                if data[7] == 11 && self.refuse == Some(data[9]) {
+                    self.reply[0] = 3;
+                }
+            }
+            self.reply[88] = self.reply[2..88].iter().fold(0, |v, x| v ^ x);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            Ok(self.reply)
+        }
+    }
+
+    #[test]
+    fn the_2023_model_gets_its_own_exact_bytes() {
+        for refuse in [None, Some(2)] {
+            // Its zone also reports an effect, unlike the 2024 fixture.
+            let effect = Control::Effect {
+                tx: 31,
+                zone: 5,
+                mask: 0x10f,
+            };
+            let rows = vec![
+                (BACKLIGHT, Value::Brightness(120)),
+                (effect, Value::Effect(3, [0; 3])),
+            ];
+            let plan = Plan::build(PID_2023, &rows, None, Some(Value::Effect(1, COLOR))).unwrap();
+            assert!(plan.external());
+            let writes = Rc::new(RefCell::new(Vec::new()));
+            let link = Link {
+                pid: PID_2023,
+                io: Box::new(Blade2023 {
+                    writes: writes.clone(),
+                    reply: [0; 90],
+                    refuse,
+                }),
+            };
+            let mut session = Session::from_controls(link, rows, None);
+            assert_eq!(session.apply_quick_lighting(plan).is_ok(), refuse.is_none());
+            let writes = writes.take();
+            // A refused row is the last thing sent, so nothing is shown.
+            assert_eq!(writes.len(), if refuse.is_some() { 3 } else { 7 });
+            for (row, packet) in writes.iter().take(6).enumerate() {
+                let mut expected = [0; 90];
+                expected[1] = 0x1f;
+                expected[5..12].copy_from_slice(&[52, 3, 11, 0xff, row as u8, 0, 15]);
+                for key in expected[12..60].chunks_exact_mut(3) {
+                    key.copy_from_slice(&COLOR);
+                }
+                expected[88] = expected[2..88].iter().fold(0, |v, x| v ^ x);
+                assert_eq!(*packet, expected);
+                assert!(!retry_busy(PID_2023, packet));
+            }
+            if refuse.is_none() {
+                assert_eq!(writes[6][1], 0x1f);
+                assert_eq!(&writes[6][5..10], &[2, 3, 10, 5, 0]);
+            }
+        }
+    }
+
+    fn both_zones() -> Vec<(Control, Value)> {
+        vec![
+            (BACKLIGHT, Value::Brightness(120)),
+            (
+                Control::Effect {
+                    tx: 31,
+                    zone: 5,
+                    mask: 0x10f,
+                },
+                Value::Effect(3, [0; 3]),
+            ),
+            (Control::Zone { tx: 31, zone: 4 }, Value::Brightness(120)),
+            (
+                Control::Effect {
+                    tx: 31,
+                    zone: 4,
+                    mask: 0x10f,
+                },
+                Value::Effect(1, [0, 255, 0]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn separate_keyboard_color_never_writes_or_replays_the_lid() -> Result<()> {
+        let rows = both_zones();
+        let edit = crate::catalog::Change {
+            pid: PID_2023,
+            control: rows[1].0,
+            previous: rows[1].1,
+            next: Value::Effect(1, COLOR),
+        };
+        let plan = Plan::keyboard_color(edit, &rows)?;
+        assert!(plan.write_only() && plan.live_edits().is_empty());
+        assert!(!plan.confirmation().contains(rows[3].0.label()));
+        assert!(
+            Plan::keyboard_color(
+                crate::catalog::Change {
+                    control: rows[3].0,
+                    previous: rows[3].1,
+                    ..edit
+                },
+                &rows
+            )
+            .is_err()
+        );
+        assert!(Plan::keyboard_color(edit, &rows[1..]).is_err());
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let link = Link {
+            pid: PID_2023,
+            io: Box::new(Blade2023 {
+                writes: writes.clone(),
+                reply: [0; 90],
+                refuse: None,
+            }),
+        };
+        let mut session = Session::from_controls(link, rows, None);
+        session.apply_quick_lighting(plan)?;
+        let sent = writes.take();
+        assert_eq!(sent.len(), 7);
+        assert!(sent.iter().all(|b| b[6] == 3));
+        Ok(())
+    }
+
+    #[test]
+    fn linked_static_checks_both_controls_before_touching_either() -> Result<()> {
+        for i in [0, 3] {
+            let mut rows = both_zones();
+            assert!(
+                Plan::build(PID_2023, &rows[..3], None, Some(Value::Effect(1, COLOR))).is_err()
+            );
+            rows[i].1 = if i == 0 {
+                Value::Brightness(60)
+            } else {
+                Value::Effect(1, [18, 19, 20])
+            };
+            let plan = Plan::build(PID_2023, &rows, None, Some(Value::Effect(1, COLOR)))?;
+            let writes = Rc::new(RefCell::new(Vec::new()));
+            let link = Link {
+                pid: PID_2023,
+                io: Box::new(Blade2023 {
+                    writes: writes.clone(),
+                    reply: [0; 90],
+                    refuse: None,
+                }),
+            };
+            let mut session = Session::from_controls(link, rows, None);
+            assert!(session.apply_quick_lighting(plan).is_err());
+            assert!(writes.borrow().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_static_keeps_the_logo_change_and_rolls_it_back_on_a_refused_row() -> Result<()> {
+        for refuse in [None, Some(3)] {
+            let rows = both_zones();
+            let plan = Plan::build(PID_2023, &rows, None, Some(Value::Effect(1, COLOR)))?;
+            assert!(plan.write_only());
+            assert!(plan.live_edits().is_empty());
+            assert!(plan.confirmation().contains(rows[3].0.label()));
+            let writes = Rc::new(RefCell::new(Vec::new()));
+            let link = Link {
+                pid: PID_2023,
+                io: Box::new(Blade2023 {
+                    writes: writes.clone(),
+                    reply: [0; 90],
+                    refuse,
+                }),
+            };
+            let mut session = Session::from_controls(link, rows, None);
+            let result = session.apply_quick_lighting(plan);
+            if refuse.is_none() {
+                result?;
+            } else {
+                assert!(result.is_err());
+            }
+            let sent = writes.take();
+            let logos: Vec<_> = sent
+                .iter()
+                .filter(|b| b[6] == 15)
+                .map(|b| &b[14..17])
+                .collect();
+            assert_eq!(logos[0], COLOR);
+            if refuse.is_some() {
+                assert_eq!(logos.len(), 2);
+                assert_eq!(logos[1], [0, 255, 0]);
+                assert!(sent.iter().all(|b| b[7] != 10));
+            } else {
+                assert_eq!(logos.len(), 1);
+                assert_eq!(sent.len(), 8);
+                assert_eq!(&sent[7][6..10], &[3, 10, 5, 0]);
+            }
+        }
+        Ok(())
     }
 }

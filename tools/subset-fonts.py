@@ -30,7 +30,7 @@ SOURCES = {
     "KR": ("ko", "194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252"),
 }
 NAMES = set("English Français Italiano Deutsch Español (España) Português (Brasil) "
-            "Русский Polski Українська Türkçe 日本語 简体中文 繁體中文 한국어 ภาษาไทย")
+            "Русский Polski Українська Türkçe 日本語 简体中文 繁體中文 한국어 ภาษาไทย Română")
 
 
 def source(script, directory, expected):

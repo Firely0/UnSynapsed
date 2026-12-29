@@ -3926,7 +3926,8 @@ mod tests {
     fn oled_settings_follow_physical_route_and_confirm_changes() -> Result<()> {
         use oled::Setting::*;
         for pid in [0x2b3, 0x2b4, 0x568] {
-            let sim = Simulated::default();
+            let mut sim = Simulated::default();
+            sim.values.insert((23, Saver.op(), 0, 0), vec![0, 1]);
             let writes = sim.writes.clone();
             let mut l = Link {
                 pid,
@@ -3947,16 +3948,20 @@ mod tests {
                     assert!(c.read(&mut l).is_err());
                     continue;
                 }
+                let before_read = writes.borrow().len();
                 let old = c.read(&mut l)?;
+                assert_eq!(writes.borrow().len(), before_read);
+                if s == Saver {
+                    assert_eq!(old, Value::Oled(Saver, 0));
+                }
                 let next = Value::Oled(s, v);
                 assert!(saved::compatible(pid, next, old, c));
-                let count = writes.borrow().len();
                 assert!(c.change(&mut l, old, Value::Oled(s, 144)).is_err());
                 c.change(&mut l, old, next)?;
                 assert_eq!(c.read(&mut l)?, next);
                 assert!(c.change(&mut l, old, next).is_err());
-                assert_eq!(writes.borrow().len(), count + 1);
-                let bytes = writes.borrow()[count].clone();
+                assert_eq!(writes.borrow().len(), before_read + 1);
+                let bytes = writes.borrow()[before_read].clone();
                 assert_eq!(&bytes[..3], &[31, 23, s.op()]);
                 match s {
                     Active if !rx => assert_eq!(&bytes[3..], &[3, 3]),
