@@ -12,7 +12,7 @@ pub(super) struct State {
     variant: u8,
     pub(super) regions: Vec<u8>,
     frames: bool,
-    custom_echo: Option<Vec<u8>>,
+    pub(super) custom_echo: Option<Vec<u8>>,
     paired: bool,
     drop_row: Option<u8>,
     slot: u8,
@@ -42,7 +42,7 @@ impl Transport for Device {
             ensure!(*remaining != 0, "Simulated interrupted lighting report");
         }
         let tx = match self.lights.pid {
-            0x290 | 0x296 => 0x80,
+            0x290 | 0x296 | 0x2d5 => 0x80,
             0xa4 => 0xff,
             0xa7 => 0x1f,
             _ => 0,
@@ -558,6 +558,36 @@ fn wired_tkl_and_tartarus_grid_reports_are_scoped_to_one_verified_backlight() {
 }
 
 #[test]
+fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
+    for (pid, tx) in [(0x02d7, 0x1f), (0x02d5, 0x9f)] {
+        for (size, expected) in [
+            ([6, 22], true),
+            ([6, 18], true),
+            ([18, 6], true),
+            ([22, 6], false),
+            ([6, 21], false),
+            ([7, 22], false),
+        ] {
+            let (mut link, state) = device(pid, &[3]);
+            let zones = BTreeMap::from([(5, Region::new(tx, 5, 0x12b))]);
+            state.borrow_mut().regions = vec![5, 1, 3, size[0], size[1]];
+            assert_eq!(
+                matrix::probe(&mut link, &zones).unwrap().frames.is_ok(),
+                expected,
+                "{pid:04X} {size:?}"
+            );
+            // A shared mouse dock has not been tested with the wider grid.
+            state.borrow_mut().paired = true;
+            assert_eq!(
+                matrix::probe(&mut link, &zones).unwrap().frames.is_ok(),
+                expected && size != [6, 22]
+            );
+            assert!(state.borrow().writes.is_empty());
+        }
+    }
+}
+
+#[test]
 fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()> {
     let usb = if cfg!(windows) { 2 } else { 1 };
     for (pid, rows, cols, interface, editions) in [
@@ -647,14 +677,15 @@ pub(super) fn keyboard_player(
     let panel = Panel::capture(&mut link, &routes)?.0;
     let id = u8::from(pid != 0x022b);
     assert_eq!(panel.lighting_map(), Some((id, true)));
-    let key = layout::find(pid, id)
+    let model = PRODUCTS[&pid].model;
+    let key = layout::find(model, id)
         .unwrap()
         .visible()
         .find(|c| c.key == Some(4))
         .unwrap();
     assert_eq!(key.leds, [address]);
     let mut layer = Layer::new(Kind::Static, 4000);
-    layer.target = Some(Output::Product(pid));
+    layer.target = Some(Output::Product(model));
     layer.pixels = Some(layout::Selection {
         layout: id,
         cells: [key.id].into(),

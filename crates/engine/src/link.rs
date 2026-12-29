@@ -386,6 +386,14 @@ impl Link {
         thread::sleep(Duration::from_millis(1));
         Ok(())
     }
+    /// Select custom mode again after the rows of a changed frame. Like the
+    /// rows, this is sent once and nobody waits for an acknowledgement.
+    pub(crate) fn show_lighting_rows(&mut self, tx: u8) -> Result<()> {
+        crate::catalog::scenes::require_device_management(self.pid)?;
+        self.io.send(&packet(tx, 15, 2, 6, &[0, 0, 8])?)?;
+        thread::sleep(Duration::from_millis(5));
+        Ok(())
+    }
     /// Each 16-LED display row spans two adjacent 8-pixel scanlines.
     /// Activate the custom effect only after all four transfers succeed.
     pub(crate) fn emote_pixels(&mut self, pixels: &crate::catalog::emote::Picture) -> Result<()> {
