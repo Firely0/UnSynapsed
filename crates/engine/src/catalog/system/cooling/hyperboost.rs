@@ -89,6 +89,9 @@ impl Boost {
             !crate::TEST_SUPPORT,
             "HyperBoost is unavailable for this Blade."
         );
+        for label in super::super::panel::model_labels() {
+            policy::check_model(blade.pid, &label)?;
+        }
         let device = Self::open_pad(blade.pid, computer, pad, units::attached_pair, || {
             PRODUCTS[&PAD].open_controls()
         })?;

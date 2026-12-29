@@ -852,23 +852,33 @@ pub(crate) fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String 
     format!(" · USB product {name} · bcdDevice {revision}")
 }
 
+fn inventory_support(p: &crate::catalog::Product) -> String {
+    // Windows PowerShell pipes can decode UTF-8 separators in an OEM code
+    // page. Keep the CLI separators ASCII without changing UI typography.
+    let mut support = p.support().replace(" · ", ", ");
+    if cfg!(any(windows, target_os = "linux")) && crate::product::function_row::software_media(p) {
+        support.push_str(", Multimedia keys (with app)");
+    }
+    support
+}
+
 pub fn inventory() -> Result<String> {
     let mut out = String::new();
     for pid in crate::catalog::units::inventory()? {
         if let Some(p) = crate::catalog::PRODUCTS.get(&pid) {
             out.push_str(&format!(
-                "{} {} • {}\n",
+                "{} {} - {}\n",
                 p.connection_id(),
                 p.name,
-                p.support()
+                inventory_support(p)
             ));
         } else if let Some(id) = crate::catalog::components::reference(pid) {
             out.push_str(&format!(
-                "USB 1532:{pid:04X} Component only • Related catalog entry {} ({id:04X})\n",
+                "USB 1532:{pid:04X} Component only - Related catalog entry {} ({id:04X})\n",
                 crate::catalog::PRODUCTS[&id].name
             ));
         } else {
-            out.push_str(&format!("1532:{pid:04X} Unknown • Identification only\n"))
+            out.push_str(&format!("1532:{pid:04X} Unknown - Identification only\n"))
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -896,6 +906,19 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inventory_distinguishes_software_keys_from_device_settings() {
+        for p in crate::catalog::PRODUCTS.values() {
+            let description = inventory_support(p);
+            assert!(!description.contains(" · "));
+            assert_eq!(
+                description.contains("Multimedia keys (with app)"),
+                cfg!(any(windows, target_os = "linux"))
+                    && crate::product::function_row::software_media(p)
+            );
+        }
+        assert!(inventory_support(&crate::catalog::PRODUCTS[&0x02b7]).is_ascii());
+    }
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn unnumbered_feature_counts_never_shift_or_truncate_the_body() {

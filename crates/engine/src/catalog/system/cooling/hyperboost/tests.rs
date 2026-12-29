@@ -29,6 +29,40 @@ fn exact_generations_gpu_firmware_and_rechecked_skus() {
 }
 
 #[test]
+fn swapped_keyboard_controllers_cannot_choose_another_blades_thermal_limits() -> Result<()> {
+    let generations = [
+        (0x029f, "RZ09-0483"),
+        (0x02b7, "RZ09-0510"),
+        (0x02c6, "RZ09-0528"),
+        (0x02e0, "RZ09-0581"),
+    ];
+    for (pid, _) in generations {
+        for (expected, model) in generations {
+            let label = format!("Blade 16 ({model}T)\n").to_ascii_lowercase();
+            assert_eq!(policy::check_model(pid, &label).is_ok(), pid == expected);
+        }
+        for label in ["SO690", "4", "", "RZ09-", "Blade 16"] {
+            policy::check_model(pid, label)?;
+        }
+    }
+    let (mut blade, pad, state) = fixture(State::default());
+    let previous = read_with(&mut blade, ac)?;
+    let error = Boost::prepare(
+        &mut blade,
+        previous,
+        pad,
+        Some(0x2717),
+        Some("RZ09-0483U"),
+        ac,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("matching Blade model"));
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn hottest_sensor_wins_with_hysteresis_and_bounded_fallback() {
     let mut policy = Policy::new(0x2b7, &[1, 3, 0, 0], Some(0x2717), None).unwrap();
     let temps = |cpu, gpu| Temperatures {

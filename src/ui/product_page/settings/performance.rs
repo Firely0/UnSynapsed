@@ -346,7 +346,9 @@ impl App {
                 Some("Connect one Razer Laptop Cooling Pad directly by USB.")
             } else if self.hardware.fan_sessions.contains_key(&PAD) {
                 Some("Stop the current fan rule before changing the performance mode.")
-            } else if blade.is_none() || live.is_none() {
+            } else if blade.is_none() {
+                Some("Could not identify the built-in controller. Refresh the device list.")
+            } else if live.is_none() {
                 Some("Read the current fan settings.")
             } else {
                 live.and_then(|v| hyperboost::blocker(pid, v))

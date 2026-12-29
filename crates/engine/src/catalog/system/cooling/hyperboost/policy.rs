@@ -36,6 +36,29 @@ pub(super) fn supported(pid: u16) -> bool {
     matches!(pid, 0x029f | 0x02b7 | 0x02c6 | 0x02e0)
 }
 
+// The controller follows the keyboard board. A board swap can pair a
+// different generation's thermal thresholds with an otherwise valid GPU.
+// Use explicit Blade 16 identifiers only as a veto, never to select a PID.
+pub(super) fn check_model(pid: u16, label: &str) -> Result<()> {
+    for model in label.as_bytes().windows(9) {
+        if !model[..5].eq_ignore_ascii_case(b"RZ09-") {
+            continue;
+        }
+        let expected = match &model[5..] {
+            b"0483" => 0x029f,
+            b"0510" => 0x02b7,
+            b"0528" => 0x02c6,
+            b"0581" => 0x02e0,
+            _ => continue,
+        };
+        ensure!(
+            pid == expected,
+            "HyperBoost requires a matching Blade model and USB controller."
+        );
+    }
+    Ok(())
+}
+
 impl Policy {
     pub(super) fn new(
         pid: u16,
@@ -43,6 +66,9 @@ impl Policy {
         gpu: Option<u32>,
         sku: Option<&str>,
     ) -> Result<Self> {
+        if let Some(sku) = sku {
+            check_model(pid, sku)?;
+        }
         let (minimum, trips) = match pid {
             0x029f => ([1, 5, 0, 0], &GEN_23),
             0x02b7 => ([1, 3, 0, 0], &GEN_24),

@@ -140,10 +140,13 @@ fn toggle(_: Pad) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(in crate::catalog::system) fn identity(field: &str) -> Option<String> {
-    std::fs::read_to_string(if field == "SystemFamily" {
-        "/sys/class/dmi/id/product_family"
-    } else {
-        "/sys/class/dmi/id/product_sku"
+    std::fs::read_to_string(match field {
+        "SystemFamily" => "/sys/class/dmi/id/product_family",
+        "SystemSKU" => "/sys/class/dmi/id/product_sku",
+        "SystemProductName" => "/sys/class/dmi/id/product_name",
+        "BaseBoardProduct" => "/sys/class/dmi/id/board_name",
+        "BaseBoardVersion" => "/sys/class/dmi/id/board_version",
+        _ => return None,
     })
     .ok()
 }

@@ -5,7 +5,7 @@ use windows_sys::Win32::{
     Devices::{
         DeviceAndDriverInstallation::{
             CM_Get_Child, CM_Get_DevNode_PropertyW, CM_Get_Device_IDW,
-            CM_Get_Device_Interface_PropertyW, CM_Get_Sibling, CM_Locate_DevNodeW,
+            CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_Get_Sibling, CM_Locate_DevNodeW,
             CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE, CR_SUCCESS,
         },
         Properties::{
@@ -121,6 +121,26 @@ impl Node {
         };
         Ok((buf, property_size(status, actual, kind, n as usize, N)?))
     }
+    fn name(&self) -> Result<String> {
+        let mut name = [0u16; 512];
+        // SAFETY: output is measured in UTF-16 code units.
+        let rc = unsafe { CM_Get_Device_IDW(self.0, name.as_mut_ptr(), name.len() as u32, 0) };
+        let end = name.iter().position(|&w| w == 0);
+        ensure!(
+            rc == CR_SUCCESS && end.is_some_and(|v| v > 0),
+            "Invalid device instance"
+        );
+        Ok(String::from_utf16(&name[..end.unwrap_or(0)])?)
+    }
+    pub(super) fn parent(&self) -> Result<(Self, String)> {
+        let mut parent = 0;
+        // SAFETY: the configuration manager returns a devnode, not a handle.
+        let rc = unsafe { CM_Get_Parent(&mut parent, self.0, 0) };
+        ensure!(rc == CR_SUCCESS, "Missing device parent");
+        let parent = Self(parent);
+        let id = parent.name()?;
+        Ok((parent, id))
+    }
     /// Enumerate only the immediate children of an already verified HID
     /// collection. An unrelated device publishing the same GUID is ignored.
     pub(super) fn children(&self) -> Result<Vec<String>> {
@@ -130,15 +150,7 @@ impl Node {
         let mut status = unsafe { CM_Get_Child(&mut child, self.0, 0) };
         while status == CR_SUCCESS {
             ensure!(result.len() < 32, "Unexpected input device tree");
-            let mut name = [0u16; 512];
-            // SAFETY: output is measured in UTF-16 code units.
-            let rc = unsafe { CM_Get_Device_IDW(child, name.as_mut_ptr(), name.len() as u32, 0) };
-            let end = name.iter().position(|&w| w == 0);
-            ensure!(
-                rc == CR_SUCCESS && end.is_some_and(|v| v > 0),
-                "Invalid device instance"
-            );
-            result.push(String::from_utf16(&name[..end.unwrap_or(0)])?);
+            result.push(Self(child).name()?);
             // SAFETY: first parameter is an output, the second is a copy.
             status = unsafe { CM_Get_Sibling(&mut child, child, 0) };
         }
@@ -158,18 +170,14 @@ impl Node {
         Ok(u64::from_le_bytes(date))
     }
     pub(super) fn container(&self) -> Result<[u8; 16]> {
+        self.device_container()?
+            .context("Missing physical device identity")
+    }
+    /// Windows groups integrated devices in the system container. Only an
+    /// exact walk to a known USB parent can disambiguate those nodes.
+    pub(super) fn device_container(&self) -> Result<Option<[u8; 16]>> {
         let (id, n) = self.property::<16>(&DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)?;
-        ensure!(
-            n == 16
-                && id != [0; 16]
-                && id != [255; 16]
-                && id
-                    != [
-                        0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255
-                    ],
-            "Missing physical device identity"
-        );
-        Ok(id)
+        device_container(id, n)
     }
     pub(super) fn contains(&self, key: &DEVPROPKEY, kind: u32, service: &str) -> Result<bool> {
         let (buf, len) = self.property::<2048>(key, kind)?;
@@ -177,9 +185,31 @@ impl Node {
     }
 }
 
+fn device_container(id: [u8; 16], n: usize) -> Result<Option<[u8; 16]>> {
+    const SYSTEM: [u8; 16] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+    ];
+    ensure!(
+        n == 16 && id != [0; 16] && id != [255; 16],
+        "Missing physical device identity"
+    );
+    Ok((id != SYSTEM).then_some(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_actual_system_container_can_request_parent_resolution() {
+        let mut system = [0; 16];
+        system[8..].fill(255);
+        assert_eq!(device_container(system, 16).unwrap(), None);
+        assert_eq!(device_container([1; 16], 16).unwrap(), Some([1; 16]));
+        for (id, len) in [(system, 15), ([0; 16], 16), ([255; 16], 16)] {
+            assert!(device_container(id, len).is_err());
+        }
+    }
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CR_ACCESS_DENIED, CR_BUFFER_SMALL,
     };

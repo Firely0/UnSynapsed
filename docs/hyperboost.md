@@ -15,12 +15,14 @@ If the app or a device stops unexpectedly, read both devices again. Check that t
 
 The app checks the live system controller, laptop GPU, adapter, fan mode, pad power and pad identity. Disconnecting either device cancels a pending confirmation, even if you reconnect it to the same port. The firmware minimum below is the four-byte extended controller version reported by the device. BIOS and installer versions use different numbering.
 
-| Blade 16 | USB PID | Laptop GPU family | Minimum controller version |
-| --- | --- | --- | --- |
-| 2023 | 029F | RTX 4060, 4070, 4080, 4090 | 1.5.0.0 |
-| 2024 | 02B7 | RTX 4060, 4070, 4080, 4090 | 1.3.0.0 |
-| 2025 | 02C6 | RTX 5080, 5090 | 1.8.0.0 |
-| 2026 | 02E0 | RTX 5070 Ti, 5080, 5090 | 0.2.0.0 |
+| Blade 16 | Model prefix | USB PID | Laptop GPU family | Minimum controller version |
+| --- | --- | --- | --- | --- |
+| 2023 | RZ09-0483 | 029F | RTX 4060, 4070, 4080, 4090 | 1.5.0.0 |
+| 2024 | RZ09-0510 | 02B7 | RTX 4060, 4070, 4080, 4090 | 1.3.0.0 |
+| 2025 | RZ09-0528 | 02C6 | RTX 5080, 5090 | 1.8.0.0 |
+| 2026 | RZ09-0581 | 02E0 | RTX 5070 Ti, 5080, 5090 | 0.2.0.0 |
+
+Compare the [Blade model prefix](https://mysupport.razer.com/app/answers/detail/a_id/5481) with the controller in `--inventory`. A replacement keyboard board can report a different generation. If a system or board field identifies another Blade 16 generation, UnSynapsed blocks HyperBoost before changing either device. Some boards report only a generic name, so the check cannot detect every modification. Avoid HyperBoost on mixed-generation builds. Multimedia keys work independently of this check.
 
 The combinations follow [Razer’s HyperBoost requirements](https://www.razer.com/technology/razer-hyperboost). Firmware checks and temperature thresholds follow each model’s Synapse controller definition. The first three generations also exclude system SKU variants with R, S, 5 or 6 in position ten. The app checks [NVIDIA laptop PCI IDs](https://github.com/NVIDIA/open-gpu-kernel-modules#compatible-gpus) independently. Multiple discrete NVIDIA adapters, mixed-generation parts and modified firmware can prevent identification.
 

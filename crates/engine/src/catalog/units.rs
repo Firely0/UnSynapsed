@@ -363,6 +363,9 @@ pub fn usb_parent(pid: u16, parent: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
+mod integrated;
+
+#[cfg(windows)]
 fn physical() -> Result<Vec<Unit>> {
     use super::{
         devnode::Node,
@@ -374,18 +377,29 @@ fn physical() -> Result<Vec<Unit>> {
             continue;
         };
         if let Ok(node) = Node::locate(&id)
-            && let Ok(container) = node.container()
+            && let Ok(container) = node.device_container()
             && let Ok(arrival) = node.arrival()
+            && (container.is_some() || arrival != 0)
+            && let Some(unit) = integrated::usb_unit(pid, &id, container, arrival, || None)
         {
-            list.push(Unit::new(pid, &container, arrival));
+            list.push(unit);
         }
     }
     Ok(list)
 }
 
 #[cfg(windows)]
-fn windows_unit(pid: u16, container: [u8; 16]) -> Option<Unit> {
-    let location = Unit::new(pid, &container, 0).location;
+fn windows_unit(pid: u16, id: &str) -> Option<Unit> {
+    let mut node = super::devnode::Node::locate(id).ok()?;
+    let location = integrated::usb_unit(pid, id, node.device_container().ok()?, 0, || {
+        let (parent, id) = node.parent().ok()?;
+        if parent.device_container().ok()?.is_some() {
+            return None;
+        }
+        node = parent;
+        Some(id)
+    })?
+    .location;
     physical()
         .ok()?
         .into_iter()
@@ -396,25 +410,20 @@ fn windows_unit(pid: u16, container: [u8; 16]) -> Option<Unit> {
 pub(super) fn usb_hid_unit(d: &hidapi::DeviceInfo) -> Option<Unit> {
     windows_unit(
         d.product_id(),
-        super::devnode::interface_container(d.path().to_str().ok()?).ok()?,
+        &super::devnode::instance_id(d.path().to_str().ok()?).ok()?,
     )
 }
 #[cfg(windows)]
 pub(crate) fn matches_input(pid: u16, path: &str, token: [u8; 24]) -> bool {
     token == [0; 24]
-        || super::devnode::interface_container(path)
+        || super::devnode::instance_id(path)
             .ok()
-            .and_then(|c| windows_unit(pid, c))
+            .and_then(|id| windows_unit(pid, &id))
             .is_some_and(|u| u.token() == token)
 }
 #[cfg(windows)]
 pub fn node(pid: u16, id: &str) -> bool {
-    accepts(pid, || {
-        windows_unit(
-            pid,
-            super::devnode::Node::locate(id).ok()?.container().ok()?,
-        )
-    })
+    accepts(pid, || windows_unit(pid, id))
 }
 
 #[cfg(target_os = "linux")]

@@ -14,6 +14,14 @@ pub(super) fn system_sku() -> Option<String> {
         .flatten()
 }
 
+/// Only standard product fields. Never read board or chassis serials.
+pub(super) fn model_labels() -> impl Iterator<Item = String> {
+    ["SystemProductName", "BaseBoardProduct", "BaseBoardVersion"]
+        .into_iter()
+        .filter(|_| !crate::TEST_SUPPORT)
+        .filter_map(platform::identity)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Gpu,

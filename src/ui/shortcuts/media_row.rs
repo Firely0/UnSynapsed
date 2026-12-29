@@ -112,16 +112,19 @@ impl App {
             self.shortcuts.media_row.owner = owner;
         }
     }
-    pub(in crate::ui) fn media_unavailable(&self, pid: u16) -> Vec<String> {
+    /// A saved preference alone does not mean the row is active.
+    pub(in crate::ui) fn media_unavailable(&self, pid: u16) -> Option<Vec<String>> {
         let row = &self.shortcuts.media_row;
-        if row.owner.as_ref().is_none_or(|(unit, _)| unit.pid != pid) {
-            return vec![];
+        if row.owner.as_ref()?.0.pid != pid {
+            return None;
         }
-        (58..=68)
-            .map(|usage| Chord { usage, mods: 0 })
-            .filter(|k| !row.keys.contains(k) || self.shortcuts.registry.errors.contains_key(k))
-            .map(|k| k.label())
-            .collect()
+        Some(
+            (58..=68)
+                .map(|usage| Chord { usage, mods: 0 })
+                .filter(|k| !row.keys.contains(k) || self.shortcuts.registry.errors.contains_key(k))
+                .map(|k| k.label())
+                .collect(),
+        )
     }
     pub(super) fn run_media_shortcut(&mut self, ctx: &Context, key: Chord, at: std::time::Instant) {
         let row = &self.shortcuts.media_row;
@@ -256,7 +259,10 @@ mod tests {
         app.hardware.arrivals.clear();
         app.refresh_media_row();
         assert!(app.shortcuts.media_row.keys.is_empty());
+        assert!(app.media_unavailable(pid).is_none());
         app.hardware.arrivals.insert(pid, unit);
+        app.refresh_media_row();
+        assert_eq!(app.media_unavailable(pid).unwrap().len(), 3);
         app.library
             .products
             .get_mut(&pid)

@@ -1642,6 +1642,15 @@ impl App {
                     && let Some(s) = self.library.products.get(&p.model)
                 {
                     let approved = self.media_approved(p.pid, &s.selected);
+                    if !approved && self.hardware.arrival(p.pid).is_none() {
+                        caption(
+                            ui,
+                            tr(
+                                "Could not identify the built-in controller. Refresh the device list.",
+                            ),
+                        );
+                        return;
+                    }
                     let label = if approved {
                         tr("Pause multimedia shortcuts")
                     } else {
@@ -1650,12 +1659,13 @@ impl App {
                     if command(ui, label).clicked() {
                         self.approve_media(p.pid, s.selected.clone(), !approved);
                     }
-                    let unavailable = self.media_unavailable(p.pid);
-                    if !unavailable.is_empty() {
-                        caption(
+                    match self.media_unavailable(p.pid) {
+                        None if approved => caption(ui, tr("Multimedia shortcut unavailable.")),
+                        Some(unavailable) if !unavailable.is_empty() => caption(
                             ui,
                             trf!("Unavailable shortcuts · {0}", unavailable.join(", ")),
-                        );
+                        ),
+                        _ => {}
                     }
                 }
                 return;
