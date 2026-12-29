@@ -66,6 +66,14 @@ Modifiers and lock keys are shown for orientation. On the keypads with arrow eve
 
 ## Identifying a device
 
+Four older Bluetooth IDs are recognized when the OS exposes them through HID. These IDs identify the device without enabling the wired model’s assignments, lighting or profile writes. The Turret keyboard can still show the standard local Snap Tap panel.
+
+| Bluetooth ID | Device | Evidence |
+| --- | --- | --- |
+| `0014` | Original Orochi | Mac Synapse 2 1.87 registers the Orochi BT Mouse on an L2CAP channel. The wired ID is `0013`. |
+| `0056` | Orochi RGB | The Windows Synapse 2 list calls this connection “Dock”. The Mac Scuttle Bluetooth LE entry identifies the transport. The wired ID is `0048`. |
+| `0049` and `0206` | Original Turret mouse and keyboard | [Turret driver hardware IDs](https://www.drivermax.com/download/Razer-Turret-Razer-Inc-4598368-1-models.htm) list both under the Bluetooth HID service (1812). The USB receiver is `004A`. |
+
 The [USB ID list](https://github.com/usbids/usbids/blob/master/usb.ids) for vendor `1532` supplies historical product names. Where available, the catalog checks these against Razer’s `Synapse2Devices.xml` from Synapse Config 3.5.0930.091604, the USB entries in `RazerHid/Info.plist` from Mac Synapse 2 version 1.87 and [public USB descriptors](https://github.com/linuxhw/LsUSB). For example, `0119` is a DeathStalker Essential. The 2014 edition `011F` is called Essential Lite in the Windows list.
 
 The original Mamba `000F`, Naga Epic `0021`, The Old Republic `0031`, Ouroboros `0033` and Turret `004A` docks are identified only. A dock can be present while its mouse is absent. The Mamba 2012 `0025`, Naga Epic Chroma `003F` and Mamba RGB `0045` docks retain existing device controls without enabling these local inputs. The Reclusa's internal USB hub `0103` is excluded. Its keyboard is `0200`.

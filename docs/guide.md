@@ -20,7 +20,7 @@ The number identifies a connection in the current session. UnSynapsed groups the
 
 USB presence is checked about every 2 seconds. A full inventory refresh runs about every 20 seconds or when the list changes. For the active dedicated mouse, battery checks run about every 5 seconds. Dock contact is checked about once per second and a change prompts a fresh charging read. **Rescan USB** requests an immediate update. For the Wireless Control Pod, use **Read controls** to refresh the level manually.
 
-The [catalog](../devices/catalog.tsv) lists **663 connection IDs**. One product can have several IDs for different connections, functions or editions. The December 2026 Synapse dashboard accounts for 336 models. The catalog also includes older products, separate USB functions and display inputs. Four shared or generic IDs do not identify a unique model. Product 02A8 has no confirmed name or layout. See [device compatibility](catalog-audit.md) for the breakdown.
+The [catalog](../devices/catalog.tsv) lists **667 connection IDs**. One product can have several IDs for different connections, functions or editions. The December 2026 Synapse dashboard accounts for 336 models. The catalog also includes older products, separate USB functions and display inputs. Four shared or generic IDs do not identify a unique model. Product 02A8 has no confirmed name or layout. See [device compatibility](catalog-audit.md) for the breakdown.
 
 For older hardware, check [local assignments](legacy-usb.md), [USB audio](usb-audio.md), [controller tests](controller-input.md) or [case lighting](case-lighting.md). **Identification only** means you can look up the ID but the app cannot change its settings.
 

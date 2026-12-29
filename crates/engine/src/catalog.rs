@@ -1327,7 +1327,8 @@ fn table() -> Result<BTreeMap<u16, Product>> {
             name,
             variant,
             family,
-            bluetooth: variant == "BLE" || matches!(options, "kitty-ble" | "ble-accessory"),
+            bluetooth: matches!(variant, "Bluetooth" | "BLE")
+                || matches!(options, "kitty-ble" | "ble-accessory"),
             interface,
             controls,
         };
@@ -7404,6 +7405,28 @@ mod tests {
         for id in [0x1403, 0x1404, 0x1408] {
             assert!(display::port(id).is_none() && !PRODUCTS.contains_key(&id));
         }
+    }
+
+    #[test]
+    fn classic_bluetooth_ids_have_no_inherited_usb_or_radio_commands() {
+        for (pid, model) in [(0x14, 0x13), (0x56, 0x48), (0x49, 0x49), (0x206, 0x206)] {
+            let p = &PRODUCTS[&pid];
+            assert_eq!(p.model, model);
+            assert!(p.bluetooth && p.connection_id() == format!("Bluetooth {pid:04X}"));
+            assert!(p.interface.is_none() && p.controls.is_empty());
+            assert!(!p.has_controls() && !p.can_assign() && !p.can_write());
+            // The generic local Snap Tap panel is available on all keyboards.
+            if p.family == "Keyboard" {
+                assert_eq!(p.tabs(), ["Customize", "Overview"]);
+                assert!(crate::game_keys::software_snap_tap(p));
+            } else {
+                assert_eq!(p.tabs(), ["Overview"]);
+            }
+            assert!(onboard::spec(pid).is_none() && !onboard::bluetooth(pid));
+        }
+        assert!(PRODUCTS[&0x48].can_write());
+        assert!(PRODUCTS[&0x13].can_assign());
+        assert!(!PRODUCTS[&0x4a].bluetooth);
     }
 
     #[test]

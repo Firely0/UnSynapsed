@@ -199,7 +199,9 @@ impl Product {
             return &crate::catalog::switchblade::LAYOUT;
         }
         if let Some(layout) = legacy::layout(self.model) {
-            return layout;
+            // The original Orochi and the RGB model have separate
+            // Bluetooth IDs. Their desktop bindings are proven on USB.
+            return if self.bluetooth { &EMPTY } else { layout };
         }
         let model = legacy_keyboard_layout(self.model).unwrap_or(self.model);
         LAYOUTS.get(&model).unwrap_or(&EMPTY)

@@ -12,6 +12,7 @@
 000F	000F	Other	Receiver	-	0	-	-	-	-	-	Mamba Charging Dock (original)
 0012	0012	Other	Mouse	-	0	-	-	-	-	-	Salmosa
 0013	0013	Other	Mouse	-	0	-	-	-	-	-	Orochi 2011
+0014	0013	Bluetooth	Mouse	-	0	-	-	-	-	-	Orochi 2011
 0015	0015	Other	Mouse	0	0	-	FF	-	-	-	Naga
 0016	0016	Other	Mouse	-	0	-	-	-	-	-	DeathAdder 3.5G
 0017	0017	Other	Mouse	-	0	-	-	-	-	-	Imperator (5600 DPI)
@@ -53,6 +54,7 @@
 0045	0045	Other	Mouse	0	16000	FF	-	FF	-	sleep=FF,threshold=FF	Mamba (Wireless)
 0046	0046	Main	Mouse	0	16000	FF	00	-	-	led=SFF05	Mamba TE
 0048	0048	Other	Mouse	0	8200	FF	FF	-	-	sleep=FF,threshold=FF,led=SFF01	Orochi (Wired)
+0049	0049	BLE	Mouse	-	0	-	-	-	-	-	Turret Mouse
 004A	004A	Other	Receiver	-	0	-	-	-	-	-	Turret Dock
 004B	004B	Other	Mouse	-	0	-	-	-	-	-	DeathAdder TP
 004C	004C	Other	Mouse	0	16000	FF	-	-	-	led=SFF05	Diamondback Chroma
@@ -62,6 +64,7 @@
 0050	0050	Main	Mouse	0	16000	3F	3F	-	-	led=S3F04,led=S3F01,led=S3F05	Naga Hex V2
 0053	0053	Main	Mouse	0	16000	FF	FF	-	-	led=SFF04,led=SFF01,led=SFF05	Naga Chroma
 0054	0054	Other	Mouse	0	3500	FF	FF	-	-	led=SFF04,led=SFF01	DeathAdder 3500
+0056	0048	BLE	Mouse	-	0	-	-	-	-	-	Orochi (Bluetooth)
 0059	0059	Main	Mouse	0	16000	3F	3F	3F	1F	stages=FF,sleep=FF,threshold=FF,led=E3F04,led=E3F01,led=E3F11,led=E3F10,hand=FF	Lancehead
 005A	0059	Receiver	Mouse	0	16000	3F	3F	3F	1F	stages=FF,sleep=FF,threshold=FF,led=E3F04,led=E3F01,led=E3F11,led=E3F10,hand=FF	Lancehead
 005B	005B	Other	Mouse	0	5000	FF	FF	-	-	led=SFF04,led=SFF01	Abyssus V2
@@ -222,6 +225,7 @@
 0203	0203	Main	Keyboard	1/2	0	SFF05	-	-	-	game	BlackWidow Chroma
 0204	0204	Other	Keyboard	1	0	SFF05	-	-	-	game	DeathStalker Chroma
 0205	0205	Other	Laptop	1	0	-	-	-	-	blade,logo	Blade Stealth
+0206	0206	BLE	Keyboard	-	0	-	-	-	-	-	Turret Keyboard
 0207	0207	Other	Keypad	1	0	SFF05	-	-	-	profile-leds	Orbweaver Chroma
 0208	0208	Other	Keypad	1	0	SFF05	-	-	-	profile-leds	Tartarus Chroma
 0209	0209	Main	Keyboard	1/2	0	SFF05	-	-	-	game	BlackWidow TE Chroma
