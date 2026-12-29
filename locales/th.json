@@ -7496,7 +7496,7 @@
   "Screen region": "พื้นที่หน้าจอ",
   "Screen regions at start": "พื้นที่หน้าจอเมื่อเริ่มต้น",
   "Screen unavailable on this connection": "ใช้หน้าจอไม่ได้ในการเชื่อมต่อนี้",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "โหมดหน้าจอใช้ตำแหน่งแบบสัมบูรณ์ โหมดหน้าต่างที่ใช้งานอยู่จะปรับพิกัดตามขนาดหน้าต่าง ส่วนโหมดจุดเริ่มต้นจะวัดจากตำแหน่งแรกของเคอร์เซอร์ สองโหมดหลังต้องเล่นผ่านแอป",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "โหมดหน้าจอใช้ตำแหน่งแบบสัมบูรณ์ โหมดหน้าต่างที่ใช้งานอยู่จะปรับพิกัดตามขนาดหน้าต่าง ส่วนโหมดจุดเริ่มต้นจะวัดจากตำแหน่งแรกของเคอร์เซอร์ ทั้งสามโหมดต้องเล่นผ่านแอป",
   "Scroll": "เลื่อน",
   "Scroll Acceleration": "การเร่งความเร็วในการเลื่อน",
   "Scroll Click": "คลิกล้อเลื่อน",

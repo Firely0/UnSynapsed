@@ -7496,7 +7496,7 @@
   "Screen region": "画面領域",
   "Screen regions at start": "開始時の画面領域",
   "Screen unavailable on this connection": "この接続では画面を使用できません",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "「スクリーン」は絶対座標を使います。「アクティブウィンドウ」はウィンドウのサイズに合わせて座標を調整します。「スタートポイント」はカーソルの初期位置を基準にします。後者の 2 つにはローカル再生が必要です。",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "「スクリーン」は絶対座標を使います。「アクティブウィンドウ」はウィンドウのサイズに合わせて座標を調整します。「スタートポイント」はカーソルの初期位置を基準にします。どのモードでもローカル再生が必要です。",
   "Scroll": "スクロール",
   "Scroll Acceleration": "スクロール加速",
   "Scroll Click": "ホイールクリック",

@@ -7496,7 +7496,7 @@
   "Screen region": "Regiunea ecranului",
   "Screen regions at start": "Regiunile ecranului la început",
   "Screen unavailable on this connection": "Ecranul nu este disponibil pentru această conexiune",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "Ecranul folosește poziții absolute. Primul plan se scalează la fereastra activă. Punctul de pornire măsoară din poziția inițială a cursorului. Ultimele două moduri necesită redare locală.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "Ecranul folosește poziții absolute. Primul plan se scalează la fereastra activă. Punctul de pornire măsoară din poziția inițială a cursorului. Toate cele trei moduri necesită redare locală.",
   "Scroll": "Derulați",
   "Scroll Acceleration": "Accelerație de defilare",
   "Scroll Click": "Clic pe rotiță",

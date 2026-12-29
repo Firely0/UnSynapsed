@@ -7496,7 +7496,7 @@
   "Screen region": "화면 영역",
   "Screen regions at start": "시작 시 화면 영역",
   "Screen unavailable on this connection": "이 연결에서는 화면을 사용할 수 없습니다",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "화면 모드는 절대 좌표를 사용합니다. 활성 창 모드는 현재 창 크기에 맞춰 좌표를 조정합니다. 시작 위치 모드는 커서의 처음 위치를 기준으로 합니다. 뒤의 두 모드에는 로컬 재생이 필요합니다.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "화면 모드는 절대 좌표를 사용합니다. 활성 창 모드는 현재 창 크기에 맞춰 좌표를 조정합니다. 시작 위치 모드는 커서의 처음 위치를 기준으로 합니다. 세 가지 모드 모두 로컬 재생이 필요합니다.",
   "Scroll": "스크롤",
   "Scroll Acceleration": "스크롤 가속",
   "Scroll Click": "휠 클릭",

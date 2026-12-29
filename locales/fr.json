@@ -7496,7 +7496,7 @@
   "Screen region": "Zone de l’écran",
   "Screen regions at start": "Zones de l’écran au démarrage",
   "Screen unavailable on this connection": "Écran indisponible avec cette connexion",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "Écran utilise des coordonnées absolues. Fenêtre active adapte les coordonnées aux dimensions de la fenêtre. Point de départ prend pour origine la position initiale du pointeur. Les deux derniers modes nécessitent la lecture locale.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "Écran utilise des coordonnées absolues. Fenêtre active adapte les coordonnées aux dimensions de la fenêtre. Point de départ prend pour origine la position initiale du pointeur. Les trois modes nécessitent la lecture locale.",
   "Scroll": "Défilement",
   "Scroll Acceleration": "Accélération du défilement",
   "Scroll Click": "Clic molette",

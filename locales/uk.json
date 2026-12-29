@@ -7496,7 +7496,7 @@
   "Screen region": "Ділянка екрана",
   "Screen regions at start": "Ділянки екрана на момент запуску",
   "Screen unavailable on this connection": "Екран недоступний за такого підключення",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "У режимі «Екран» використовуються абсолютні координати. «Активне вікно» масштабує їх за розмірами вікна. «Початкова точка» відлічує зміщення від початкового положення курсора. Для двох останніх режимів потрібне локальне відтворення.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "У режимі «Екран» використовуються абсолютні координати. «Активне вікно» масштабує їх за розмірами вікна. «Початкова точка» відлічує зміщення від початкового положення курсора. Для всіх трьох режимів потрібне локальне відтворення.",
   "Scroll": "Прокручування",
   "Scroll Acceleration": "Прискорення прокручування",
   "Scroll Click": "Натискання коліщатка",

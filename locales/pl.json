@@ -7496,7 +7496,7 @@
   "Screen region": "Obszar ekranu",
   "Screen regions at start": "Obszary ekranu w chwili uruchomienia",
   "Screen unavailable on this connection": "Ekran jest niedostępny przy tym połączeniu",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "Tryb „Ekran” używa współrzędnych bezwzględnych. „Aktywne okno” skaluje je do rozmiaru okna. „Punkt początkowy” mierzy przesunięcie od początkowej pozycji kursora. Dwa ostatnie tryby wymagają odtwarzania lokalnego.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "Tryb „Ekran” używa współrzędnych bezwzględnych. „Aktywne okno” skaluje je do rozmiaru okna. „Punkt początkowy” mierzy przesunięcie od początkowej pozycji kursora. Wszystkie trzy tryby wymagają odtwarzania lokalnego.",
   "Scroll": "Przewijanie",
   "Scroll Acceleration": "Przyspieszenie przewijania",
   "Scroll Click": "Kliknięcie kółkiem",

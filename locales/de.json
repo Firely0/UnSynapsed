@@ -7496,7 +7496,7 @@
   "Screen region": "Bildschirmbereich",
   "Screen regions at start": "Bildschirmbereiche beim Start",
   "Screen unavailable on this connection": "Bildschirm bei dieser Verbindung nicht verfügbar",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "„Bildschirm“ verwendet absolute Positionen. „Aktives Fenster“ passt die Koordinaten an die Fenstergröße an. „Startpunkt“ misst ab der ursprünglichen Cursorposition. Die letzten beiden Modi erfordern die lokale Wiedergabe.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "„Bildschirm“ verwendet absolute Positionen. „Aktives Fenster“ passt die Koordinaten an die Fenstergröße an. „Startpunkt“ misst ab der ursprünglichen Cursorposition. Alle drei Modi erfordern die lokale Wiedergabe.",
   "Scroll": "Scrollen",
   "Scroll Acceleration": "Scrollbeschleunigung",
   "Scroll Click": "Mausradklick",

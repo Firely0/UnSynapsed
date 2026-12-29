@@ -7496,7 +7496,7 @@
   "Screen region": "Ekran bölgesi",
   "Screen regions at start": "Başlangıçtaki ekran bölgeleri",
   "Screen unavailable on this connection": "Bu bağlantıda ekran kullanılamıyor",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "Ekran mutlak konumları kullanır. Etkin pencere koordinatları pencerenin boyutuna göre ölçekler. Başlangıç noktası imlecin ilk konumunu temel alır. Son iki mod yerel oynatma gerektirir.",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "Ekran mutlak konumları kullanır. Etkin pencere koordinatları pencerenin boyutuna göre ölçekler. Başlangıç noktası imlecin ilk konumunu temel alır. Üç mod da yerel oynatma gerektirir.",
   "Scroll": "Kaydırma",
   "Scroll Acceleration": "Kaydırma hızlandırması",
   "Scroll Click": "Tekerleğe tıklama",

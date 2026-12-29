@@ -7496,7 +7496,7 @@
   "Screen region": "屏幕区域",
   "Screen regions at start": "启动时的屏幕区域",
   "Screen unavailable on this connection": "当前连接下屏幕不可用",
-  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.": "“屏幕”使用绝对坐标。“前台窗口”根据当前活动窗口的大小缩放坐标。“起始点”以光标的初始位置为基准。后两种模式需要本地播放。",
+  "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.": "“屏幕”使用绝对坐标。“前台窗口”根据当前活动窗口的大小缩放坐标。“起始点”以光标的初始位置为基准。这三种模式都需要本地播放。",
   "Scroll": "滚动",
   "Scroll Acceleration": "滚动加速",
   "Scroll Click": "单击滚轮",

@@ -71,7 +71,7 @@ impl App {
                 565.,
                 tr("MOUSE MOVEMENT TRACKING"),
                 tr(
-                    "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. The last two modes need local playback.",
+                    "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.",
                 ),
             ),
         ] {
