@@ -161,7 +161,13 @@ impl Setting {
     pub(super) fn decode(self, pid: u16, data: &[u8]) -> Result<Value> {
         let n = match (self, data) {
             (Self::Active, [a, b]) if *a == 0 || a == b => *b,
-            (Self::Saver, [0, 0]) => 0,
+            // The receiver can retain the selected saver preset while the
+            // saver is disabled. The first byte is the enable flag; when it
+            // is zero, report the UI value as Off regardless of the slot.
+            (Self::Saver, [0, slot @ 0..=2]) => {
+                let _ = slot;
+                0
+            }
             (Self::Saver, [1, slot @ 0..=2]) => 1 + slot,
             (_, [n]) => *n,
             _ => bail!("Invalid {} report", self.group()),
@@ -198,5 +204,37 @@ impl Setting {
         let len = self.width(l.pid);
         l.request(31, 23, self.op(), len, &buf[..usize::from(len)])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod saver_decode_tests {
+    use super::{Setting, Value};
+
+    #[test]
+    fn disabled_screen_saver_reports_decode_as_off_even_when_a_preset_is_retained() {
+        for slot in 0..=2 {
+            assert_eq!(
+                Setting::Saver.decode(0x2b4, &[0, slot]).unwrap(),
+                Value::Oled(Setting::Saver, 0),
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_screen_saver_reports_decode_to_the_selected_preset() {
+        for slot in 0..=2 {
+            assert_eq!(
+                Setting::Saver.decode(0x2b4, &[1, slot]).unwrap(),
+                Value::Oled(Setting::Saver, slot + 1),
+            );
+        }
+    }
+
+    #[test]
+    fn screen_saver_rejects_out_of_range_slots_and_enable_flags() {
+        assert!(Setting::Saver.decode(0x2b4, &[0, 3]).is_err());
+        assert!(Setting::Saver.decode(0x2b4, &[1, 3]).is_err());
+        assert!(Setting::Saver.decode(0x2b4, &[2, 1]).is_err());
     }
 }
