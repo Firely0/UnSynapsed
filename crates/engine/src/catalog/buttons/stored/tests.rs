@@ -342,7 +342,9 @@ fn mixed_mode_export_and_review_abort_if_a_report_is_malformed_or_changes() {
         let mut request = edit("ScrollButton", ActionKind::Mouse, 104);
         request[0].extend(edit("KEY_1", ActionKind::Mouse, 104)[0].clone());
         let result = review_profile(&mut link, 0x1f, 1, &request, Some(&mut warnings));
-        let error = result.err().expect("a suspect reply must stop review");
+        let Err(error) = result else {
+            panic!("a suspect reply must stop review");
+        };
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert!(warnings.is_empty());
         assert!(state.borrow().writes.is_empty());
