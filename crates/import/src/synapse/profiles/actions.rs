@@ -479,7 +479,11 @@ pub(super) fn map_rows(p: &mut Profile, panel: Option<&str>, rows: &Value) -> Re
         };
         let panel = panel.or_else(|| legacy_panel(row, 6));
         let key = physical(panel, id)? + if shift { 256 } else { 0 };
-        ensure!(key != 1, "Primary click is protected");
+        // Only Standard left click is reserved. A spare click on a removable
+        // plate cannot guarantee the user will be able to click later.
+        if key == 1 {
+            continue;
+        }
         ensure!(!p.maps.contains_key(&key), "Duplicate button");
         let assignment = action(row).with_context(|| format!("Button {id}"))?;
         ensure!(

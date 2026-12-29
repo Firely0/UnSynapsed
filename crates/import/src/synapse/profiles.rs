@@ -365,6 +365,33 @@ fn catalog_action(row: &Value) -> Option<&Value> {
     }
 }
 
+fn standard_primary(row: &Value) -> bool {
+    row["inputID"] == "LeftClick" && row.get("isHyperShift").is_none_or(|v| v == false)
+}
+
+// Keep a usable macro in the library even for a profiles-only import.
+// A missing macro on this one reserved switch must not invalidate the
+// remaining (independently checked) assignments.
+fn protected_click(
+    row: &Value,
+    macros: &[Value],
+    names: &mut BTreeMap<String, String>,
+    out: &mut Library,
+    session: &mut reuse::Session,
+) -> &'static str {
+    if row["outputType"] == "macroGroup" {
+        if let Some(id) = row["macroGroup"]["guid"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            && resolve_macro(id, None, macros, names, out, session).is_ok()
+        {
+            return "Left click kept. The macro is available in the library.";
+        }
+        return "Left click kept. Its macro could not be imported.";
+    }
+    "Primary click is protected"
+}
+
 fn merge_catalog(
     p: &Product,
     records: &[records::Record],
@@ -439,6 +466,18 @@ fn merge_catalog(
                     continue;
                 }
                 let action_row = catalog_action(row);
+                if p.family == "Mouse" && panel.is_none() && standard_primary(row) {
+                    let note = protected_click(
+                        action_row.unwrap_or(row),
+                        macros,
+                        &mut batch.names,
+                        out,
+                        &mut batch.session,
+                    );
+                    warnings.push(format!("{name} · {note}"));
+                    totals.skipped += 1;
+                    continue;
+                }
                 if action_row.is_some_and(|a| {
                     row["inputType"] == "AnalogInput"
                         && (a["outputType"] == "defaultGroup"
@@ -656,6 +695,7 @@ fn merge_target(
         let checkpoint = batch.session.checkpoint();
         let mut resolved = BTreeMap::new();
         let mut notes = Vec::new();
+        let mut primary = None;
         let parsed = (|| -> Result<Profile> {
             let mut p = parse_record(&record.data, target, &mut notes)?;
             for value in p.macro_names.values_mut() {
@@ -679,6 +719,10 @@ fn merge_target(
                         .flatten(),
                 )
             {
+                if target == Target::Mouse && standard_primary(row) {
+                    ensure!(primary.replace(row).is_none(), "Duplicate button");
+                    continue;
+                }
                 if row["outputType"] == "macroGroup"
                     && let Some(expected) = actions::playback_layout(&row["macroGroup"])
                     && let Some(guid) = row["macroGroup"]["guid"].as_str()
@@ -707,6 +751,11 @@ fn merge_target(
             }
         };
         batch.names.extend(resolved);
+        if let Some(row) = primary {
+            notes.push(
+                protected_click(row, macros, &mut batch.names, out, &mut batch.session).into(),
+            );
+        }
         for note in notes {
             warnings.push(format!("{} · {note}", p.name));
         }
@@ -1459,6 +1508,27 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn catalog_primary_macro_stays_unbound_in_a_profiles_only_import() -> Result<()> {
+        let receiver = &crate::catalog::PRODUCTS[&0xa8];
+        let mut data = example();
+        data["mappings"] = json!([{"inputID":"LeftClick","outputType":"macroGroup",
+            "macroGroup":{"guid":"g","macroPlaybackOption":"Once"}}]);
+        data["sidePanelMappings"] = json!({});
+        let docs = [
+            json!({"path":"/account/devices/167/profiles/","common":{"itemsMap":{"id":true}}}),
+            doc("/account/devices/167/profiles/id", data),
+        ];
+        let ms = mouse_records().1;
+        let (lib, report) = convert_buttons(receiver, &Library::default(), &docs, &ms)?;
+        assert!(report.contains("Left click kept"), "{report}");
+        assert_eq!(lib.macros.len(), 1);
+        let layers = &lib.products[&167].entries["First"];
+        assert!(layers.iter().all(BTreeMap::is_empty));
+        assert_eq!(lib, convert_buttons(receiver, &lib, &docs, &ms)?.0);
+        Ok(())
+    }
+
+    #[test]
     fn catalog_profiles_follow_primary_pid_preserve_panels_and_do_not_overwrite() {
         let receiver = &crate::catalog::PRODUCTS[&0xa8];
         let mut profile = example();
@@ -1736,6 +1806,45 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn protected_click_keeps_the_profile_and_an_unbound_macro() -> Result<()> {
+        let (mut docs, mut ms) = mouse_records();
+        let mut data = example();
+        data["mappings"] = json!([
+            {"inputID":"LeftClick","outputType":"macroGroup",
+             "macroGroup":{"guid":"primary","macroPlaybackOption":"Once"}},
+            {"inputID":"LeftClick","isHyperShift":true,"outputType":"keyboardGroup",
+             "keyboardGroup":{"key":"KEY_A","modifiers":[]}}
+        ]);
+        let mut m = ms[0].clone();
+        m["name"] = json!("Spare");
+        m["guid"] = json!("primary");
+        m["appEngine"]["events"][1]["ms"] = json!(55);
+        ms.push(m);
+        docs[1] = doc("/account/devices/231/profiles/id", data.clone());
+        let (lib, report) = convert(&Library::default(), &docs, &ms)?;
+        assert!(report.contains("Left click kept"), "{report}");
+        assert_eq!(lib.profiles.len(), 1);
+        let profile = &lib.profiles[0];
+        assert!(!profile.maps.contains_key(&1));
+        assert_eq!(profile.maps[&257].value, 4);
+        assert_eq!(profile.macro_names.len(), 1);
+        assert_eq!(profile.macro_names[&65], "Exact name");
+        assert!(lib.macros.iter().any(|m| m.name == "Spare"));
+        assert_eq!(convert(&lib, &docs, &ms)?.0, lib);
+        let (partial, report) = convert(&Library::default(), &docs, &ms[..1])?;
+        assert!(report.contains("could not be imported"), "{report}");
+        assert_eq!(partial.profiles, lib.profiles);
+        assert_eq!(partial.macros.len(), 1);
+        // A conflicting mode on the skipped key cannot invalidate a
+        // working assignment to the same macro on the side plate.
+        data["mappings"][0]["macroGroup"] = json!({"guid":"g","macroPlaybackOption":"Sequence"});
+        docs[1] = doc("/account/devices/231/profiles/id", data);
+        assert_eq!(convert(&Library::default(), &docs, &ms)?.0, partial);
+        assert!(convert(&Library::default(), &docs, &ms[1..]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn named_profiles_are_idempotent_and_preserve_hidden_stages() {
         let (docs, ms) = mouse_records();
         let (lib, _) = convert(&Library::default(), &docs, &ms).unwrap();
@@ -1851,6 +1960,13 @@ mod tests {
         profile["scrollWheel"]["disabledModes"] = json!(["MicroTactile"]);
         assert_eq!(parse(&profile, Target::Mouse).unwrap().enabled, 3);
         profile["mappings"][0]["inputID"] = json!("LeftClick");
+        assert!(
+            !parse(&profile, Target::Mouse)
+                .unwrap()
+                .maps
+                .contains_key(&1)
+        );
+        profile["mappings"][0]["isHyperShift"] = json!("invalid");
         assert!(parse(&profile, Target::Mouse).is_err());
     }
 

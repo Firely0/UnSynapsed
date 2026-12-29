@@ -358,7 +358,14 @@ impl App {
             } else {
                 input_caption(&name)
             };
-            let tooltip = format!("{control} • {title}");
+            let tooltip = if id == 1 && !shift {
+                format!(
+                    "{control} • {title}\n{}",
+                    tr("Left click stays available even when you remove the side panel.")
+                )
+            } else {
+                format!("{control} • {title}")
+            };
             if side.is_none() && (id != 1 || shift) {
                 let target = hit(
                     ui,
