@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "Parowanie przerwane przez zamknięcie",
   "Pairing is available on this connection. Other options are stored locally.": "To połączenie umożliwia parowanie. Pozostałe opcje są zapisywane lokalnie.",
   "Pairing may have been sent. Check the receiver before trying again": "Żądanie parowania mogło zostać wysłane. Sprawdź odbiornik przed ponowną próbą",
+  "Pairing may replace the connection to the previous receiver.": "Sparowanie może zastąpić połączenie z poprzednim odbiornikiem.",
   "Pairing permissions": "Uprawnienia do parowania",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "Wysłano żądanie parowania. Połącz Pod w ustawieniach Bluetooth, gdy wskaźnik miga na purpurowo.",
   "Pairing session has ended": "Sesja parowania zakończyła się",

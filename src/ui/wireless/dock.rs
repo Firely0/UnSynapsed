@@ -502,6 +502,34 @@ mod tests {
     }
 
     #[test]
+    fn pairing_review_warns_before_confirming_a_new_receiver() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = crate::worker::Worker::scripted();
+        app.worker = worker;
+        app.pair.receiver_for(DOCK);
+        app.pair.pairing = Some(PairStage::Scanning);
+        let id = app
+            .worker
+            .submit(Job::Pair(DOCK, crate::pairing::Kind::Mouse))
+            .unwrap();
+        assert!(script.next_request().is_some());
+        app.pair.found = Some((id, vec![0x00b7]));
+        let warning = "Pairing may replace the connection to the previous receiver.";
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            labels(&ctx, |_| app.pair_dialog(&ctx));
+            let shown = labels(&ctx, |_| app.pair_dialog(&ctx));
+            assert!(shown.contains(tr(warning)), "{language:?}");
+            assert!(shown.contains(tr("Pair device")), "{language:?}");
+            assert_eq!(tr(warning) == warning, language == Language::English);
+            assert!(script.next_request().is_none());
+        }
+        Language::English.activate();
+    }
+
+    #[test]
     fn empty_dock_points_to_discovery_only_after_an_explicit_check() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);

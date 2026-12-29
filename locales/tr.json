@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "Kapanış nedeniyle eşleştirme kesildi",
   "Pairing is available on this connection. Other options are stored locally.": "Bu bağlantıda eşleştirme yapılabilir. Diğer seçenekler yerel olarak kaydedilir.",
   "Pairing may have been sent. Check the receiver before trying again": "Eşleştirme isteği gönderilmiş olabilir. Yeniden denemeden önce alıcıyı kontrol edin",
+  "Pairing may replace the connection to the previous receiver.": "Eşleştirme, önceki alıcıyla olan bağlantının yerini alabilir.",
   "Pairing permissions": "Eşleştirme izinleri",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "Eşleştirme istendi. Gösterge macenta renginde yanıp sönerken Bluetooth ayarlarından Pod’u bağlayın.",
   "Pairing session has ended": "Eşleştirme oturumu sona erdi",

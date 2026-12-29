@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "終了処理によりペアリングが中断されました",
   "Pairing is available on this connection. Other options are stored locally.": "この接続ではペアリングが可能です。その他のオプションはローカルに保存されます。",
   "Pairing may have been sent. Check the receiver before trying again": "ペアリング要求が送信された可能性があります。再試行する前にレシーバーを確認してください",
+  "Pairing may replace the connection to the previous receiver.": "ペアリングすると、以前のレシーバーとのペアリングが解除されることがあります。",
   "Pairing permissions": "ペアリングの権限",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "ペアリングを要求しました。インジケーターがマゼンタに点滅している間に Bluetooth 設定から Pod に接続してください。",
   "Pairing session has ended": "ペアリングセッションが終了しました",

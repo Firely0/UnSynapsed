@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "El cierre ha interrumpido el emparejamiento",
   "Pairing is available on this connection. Other options are stored locally.": "Esta conexión permite el emparejamiento. Las demás opciones se guardan en local.",
   "Pairing may have been sent. Check the receiver before trying again": "Es posible que se haya enviado la solicitud de emparejamiento. Comprueba el receptor antes de volver a intentarlo",
+  "Pairing may replace the connection to the previous receiver.": "Al emparejar el dispositivo, es posible que se pierda el enlace con el receptor anterior.",
   "Pairing permissions": "Permisos de emparejamiento",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "Se ha solicitado el emparejamiento. Conecta el Pod desde los ajustes de Bluetooth mientras el indicador parpadea en magenta.",
   "Pairing session has ended": "Ha finalizado la sesión de emparejamiento",

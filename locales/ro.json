@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "Asociere întreruptă de închidere",
   "Pairing is available on this connection. Other options are stored locally.": "Asocierea este disponibilă pe această conexiune. Alte opțiuni sunt stocate local.",
   "Pairing may have been sent. Check the receiver before trying again": "Este posibil ca împerecherea să fi fost trimisă. Verificați receptorul înainte de a încerca din nou",
+  "Pairing may replace the connection to the previous receiver.": "Asocierea poate înlocui conexiunea cu receptorul anterior.",
   "Pairing permissions": "Permisiuni de asociere",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "Asociere solicitată. Conectați podul din setările Bluetooth în timp ce indicatorul clipește magenta.",
   "Pairing session has ended": "Sesiunea de asociere s-a încheiat",

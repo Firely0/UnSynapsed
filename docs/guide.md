@@ -61,6 +61,10 @@ If the slot you need is occupied, **Unpair…** asks you to confirm removal. Hav
 
 The Mouse Dock V2 Pro and HyperFlux V2 can each host a compatible mouse and keyboard together. If they’re already paired, wake both and choose **Check receiver**. You can leave both pairings in place.
 
+**One mouse at two computers** · A receiver’s device slots do not tell you how many receivers a mouse remembers. If you already have two receivers, test each one alone with the mouse in 2.4 GHz mode before pairing anything. A new pairing may replace the old one. UnSynapsed cannot add receiver memory to the mouse.
+
+For example, the standard DeathAdder V3 Pro receiver (`00B7`) and the [Smooth Touch edition’s bundled HyperPolling receiver](https://mysupport.razer.com/app/answers/detail/a_id/20273) (`00C3`) are different. Razer specifies that the Smooth Touch edition pairs only with its supplied receiver. Neither bundled receiver is a standalone pairing target in the utility.
+
 **Compatible receivers** on a model’s **Overview** page lists pairing options even when the device is offline. Once the app verifies a connection, it shows the radio ID and the receiver carrying it. For example, a Naga V2 Pro can use radio 00A8 through the original [Mouse Dock Pro](https://www.razer.com/gaming-mice-accessories/razer-mouse-dock-pro) (USB 00A4).
 
 On the original dock, open **Customize → Check connection**. This reads saved pairings. Charging the mouse alone doesn’t pair it.

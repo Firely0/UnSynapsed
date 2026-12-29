@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "关闭时配对中断",
   "Pairing is available on this connection. Other options are stored locally.": "当前连接支持配对。其他选项保存在本地。",
   "Pairing may have been sent. Check the receiver before trying again": "配对请求可能已发出。请先检查接收器，再重试",
+  "Pairing may replace the connection to the previous receiver.": "配对可能会替换与原接收器的连接。",
   "Pairing permissions": "配对权限",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "已请求配对。请在指示灯闪烁洋红色时通过蓝牙设置连接 Pod。",
   "Pairing session has ended": "配对会话已结束",

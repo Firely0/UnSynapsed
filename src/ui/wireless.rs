@@ -787,6 +787,7 @@ impl App {
             if let Some((id, devices)) = &d.found {
                 heading(ui, tr("Compatible devices"));
                 caption(ui, tr("Only pair a device you recognize."));
+                caption(ui, tr("Pairing may replace the connection to the previous receiver."));
                 let mut choice = None;
                 for &pid in devices {
                     ui.horizontal_wrapped(|ui| {

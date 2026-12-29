@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "Сопряжение прервано при завершении работы",
   "Pairing is available on this connection. Other options are stored locally.": "Это подключение поддерживает сопряжение. Остальные параметры сохраняются локально.",
   "Pairing may have been sent. Check the receiver before trying again": "Запрос на сопряжение мог быть отправлен. Проверьте приёмник перед повторной попыткой",
+  "Pairing may replace the connection to the previous receiver.": "Новое сопряжение может заменить сопряжение с предыдущим приёмником.",
   "Pairing permissions": "Разрешения для сопряжения",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "Запрошено сопряжение. Подключите Pod в настройках Bluetooth, пока индикатор мигает пурпурным.",
   "Pairing session has ended": "Сеанс сопряжения завершён",

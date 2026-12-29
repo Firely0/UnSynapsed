@@ -6277,6 +6277,7 @@
   "Pairing interrupted by shutdown": "การปิดทำให้การจับคู่หยุดชะงัก",
   "Pairing is available on this connection. Other options are stored locally.": "การเชื่อมต่อนี้รองรับการจับคู่ ตัวเลือกอื่นจะบันทึกไว้ในเครื่อง",
   "Pairing may have been sent. Check the receiver before trying again": "คำขอจับคู่อาจถูกส่งไปแล้ว ตรวจสอบตัวรับสัญญาณก่อนลองอีกครั้ง",
+  "Pairing may replace the connection to the previous receiver.": "การจับคู่อาจแทนที่การเชื่อมต่อกับตัวรับสัญญาณเดิม",
   "Pairing permissions": "สิทธิ์ในการจับคู่",
   "Pairing requested. Connect the Pod from Bluetooth settings while the indicator flashes magenta.": "ส่งคำขอจับคู่แล้ว เชื่อมต่อ Pod ในการตั้งค่า Bluetooth ขณะที่ไฟแสดงสถานะกะพริบเป็นสีม่วงแดง",
   "Pairing session has ended": "เซสชันการจับคู่สิ้นสุดแล้ว",
