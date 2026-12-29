@@ -1005,7 +1005,9 @@ UnSynapsed reads the system management controller without elevated access. It di
 
 ### Run the AppImage
 
-Starting with 0.6.0, Linux x64 releases also include `UnSynapsed-Linux-x64.AppImage`. It bundles the XKB keyboard libraries and uses your system’s graphics drivers. Keep the image in a writable folder and run it directly. For a release, [verify the file](#verify-a-download) first. Test builds from GitHub Actions are unsigned.
+On Ubuntu 22.04, use version 0.7.1 or later. Earlier Linux builds can fail at startup because they require a newer version of glibc. If this prevents you from opening the app to update it, download the [latest release](https://github.com/remesis/UnSynapsed/releases/latest) and replace the old file.
+
+Linux x64 releases include `UnSynapsed-Linux-x64.AppImage`. It bundles the XKB keyboard libraries and uses your system’s graphics drivers. Keep the image in a writable folder and run it directly. For a release, [verify the file](#verify-a-download) first. Test builds from GitHub Actions are unsigned.
 
 ```sh
 chmod +x UnSynapsed-Linux-x64.AppImage
@@ -1100,7 +1102,7 @@ Choose the archive or AppImage for your operating system and processor from the 
 
 ```sh
 python -m pip install "cryptography>=41"
-python tools/verify-release.py --version 0.7.0 ../downloads/UnSynapsed-Windows-x64.zip
+python tools/verify-release.py --version 0.7.1 ../downloads/UnSynapsed-Windows-x64.zip
 ```
 
 The verifier checks both Ed25519 signatures and matches the file name, size and SHA-256 checksum to the signed release. It also accepts standalone executables with their signatures. Stop if any check fails. Extract a verified archive before running it. For an [AppImage](#run-the-appimage), keep the original name. For a standalone executable, rename it to `UnSynapsed.exe` on Windows or `UnSynapsed` on Linux and macOS. On Unix, use `chmod +x UnSynapsed` if needed.

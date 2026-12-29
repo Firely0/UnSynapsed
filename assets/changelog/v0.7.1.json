@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "version": "0.7.1",
+  "published_at": "2026-12-29",
+  "contributors": [
+    "lordzed"
+  ],
+  "sections": [
+    {
+      "id": "linux",
+      "title": "Linux compatibility and app listings",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "The x64 AppImage and portable archive now run on Ubuntu 22.04. This fixes a startup failure caused by newer system library requirements.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "The optional Linux Chroma client library now works with the C++ runtime on Ubuntu 22.04. Developers can find it in the Linux portable archive.",
+          "type": "compatibility"
+        },
+        {
+          "text": "The AppImage now includes an AppStream description and links to four screenshots showing the dashboard, mouse settings, Chroma Studio and Virtual 7.1.",
+          "type": "improvement"
+        }
+      ]
+    }
+  ]
+}

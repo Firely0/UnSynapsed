@@ -66,7 +66,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'docs'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.os == 'ubuntu-24.04' && needs.plan.outputs.mode == 'build' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -90,10 +90,17 @@ jobs:
       - name: Check that the app excludes the hardware simulator
         run: cargo check --locked --offline --config profile.dev.package.unsynapsed.debug-assertions=false
       - name: Test native Chroma clients against the local engine
+        if: needs.plan.outputs.mode != 'build' || runner.os != 'Linux'
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; else python_cmd=python3; fi
           "$python_cmd" tools/check-chroma.py --stage chroma-kit
+      - name: Build and check Linux binaries, Chroma clients and AppImage on Ubuntu 22.04
+        if: needs.plan.outputs.mode == 'build' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y squashfs-tools patchelf appstream desktop-file-utils
+          bash tools/build-linux.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: needs.plan.outputs.mode == 'build'
         with:
@@ -103,28 +110,13 @@ jobs:
           retention-days: 5
 
       # Build unsigned candidates. Release signatures are created offline.
-      - name: Build Windows and Linux binaries
-        if: needs.plan.outputs.mode == 'build' && runner.os != 'macOS'
+      - name: Build Windows binary
+        if: needs.plan.outputs.mode == 'build' && runner.os == 'Windows'
         shell: bash
         run: |
           cargo build --release --locked --offline
           mkdir candidates
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            cp target/release/UnSynapsed.exe candidates/UnSynapsed-Windows-x64.exe
-          else
-            cp target/release/UnSynapsed candidates/UnSynapsed-Linux-x64
-          fi
-      - name: Package and check the Linux x64 AppImage
-        if: needs.plan.outputs.mode == 'build' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y squashfs-tools patchelf libxkbcommon-x11-0
-          python3 tools/package-appimage.py candidates/UnSynapsed-Linux-x64 --download-runtime
-          candidates/UnSynapsed-Linux-x64 --catalog > "$RUNNER_TEMP/catalog.txt"
-          candidates/UnSynapsed-Linux-x64.AppImage --appimage-extract-and-run --catalog > "$RUNNER_TEMP/appimage.txt"
-          test -s "$RUNNER_TEMP/catalog.txt"
-          cmp "$RUNNER_TEMP/catalog.txt" "$RUNNER_TEMP/appimage.txt"
+          cp target/release/UnSynapsed.exe candidates/UnSynapsed-Windows-x64.exe
       - name: Build Apple Silicon and Intel binaries
         if: needs.plan.outputs.mode == 'build' && runner.os == 'macOS'
         run: |

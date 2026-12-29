@@ -29,7 +29,9 @@ Collect `UnSynapsed-Linux-x64.AppImage` alongside the Linux executable in `candi
 
 Run `appstreamcli validate-tree --strict --no-net squashfs-root` on the extracted AppImage. This checks the installed metadata and launcher offline. Open the four image URLs separately to verify the gallery.
 
-To package locally, use Ubuntu 24.04 amd64, Python 3.11+, `squashfs-tools`, `patchelf`, `libxkbcommon-x11-0` and its dependencies, the locked Cargo cache and a clean staging folder. Use `--sysroot PATH` if the Ubuntu libraries and notices are staged outside the system root. The [packager](../tools/package-appimage.py) verifies both the [upstream x86-64 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108) and its license against pinned SHA-256 values.
+For a release build, run `cargo fetch --locked` and then `bash tools/build-linux.sh` from a clean checkout on an Ubuntu 24.04 amd64 host with Docker, the CI Rust toolchain, Python 3.11+, `curl`, `squashfs-tools`, `patchelf`, `appstream` and `desktop-file-utils`. The script builds the executable and native Chroma kit in an offline Ubuntu 22.04 container and takes the XKB libraries and notices from that same environment. It checks the catalog on both systems and validates the packaged AppStream and desktop files. Collect `candidates/` and `chroma-kit/` together.
+
+For a packaging check with an existing executable, pass `--sysroot PATH` to select the matching Ubuntu root containing the XKB libraries and notices. Omitting it uses the host libraries, which can require a newer glibc. The [packager](../tools/package-appimage.py) verifies both the [upstream x86-64 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108) and its license against pinned SHA-256 values.
 
 ```sh
 python3 tools/package-appimage.py ../staging/UnSynapsed-Linux-x64 --runtime-dir ../runtime
@@ -58,7 +60,7 @@ The updater expects `UnSynapsed-release.json` (up to 16 KiB) and `UnSynapsed-rel
 | Linux | `UnSynapsed-Linux-x64` or `UnSynapsed-Linux-x64.AppImage` | `UnSynapsed-Linux-arm64` |
 | macOS | `UnSynapsed-macOS-x64` | `UnSynapsed-macOS-arm64` |
 
-These names specify the updater's accepted targets. The 0.7.0 release provides Windows x64, Linux x64 and both macOS architectures. Sign the Linux x64 AppImage as a separate asset alongside the portable executable and archive.
+These names specify the updater's accepted targets. The 0.7.1 release provides Windows x64, Linux x64 and both macOS architectures. Sign the Linux x64 AppImage as a separate asset alongside the portable executable and archive.
 
 ## Check the release
 
