@@ -33,6 +33,7 @@ pub(super) fn portable_steps(seq: &Sequence) -> bool {
             | Step::Delay(_)
             | Step::RandomDelay(..)
             | Step::Cursor(..)
+            | Step::MouseDelta(..)
             | Step::Foreground(..)
             | Step::Offset(..)
             | Step::Path(_)

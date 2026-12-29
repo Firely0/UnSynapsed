@@ -2,6 +2,30 @@
 //! inherit the dedicated mouse's erase or recovery paths.
 use super::*;
 
+impl Sequence {
+    /// Resolve nested calls before checking the device. A mouse movement
+    /// buried in a child must not make it into a keyboard profile.
+    pub fn playable_on<'a>(
+        &'a self,
+        pid: u16,
+        library: &[Self],
+    ) -> Result<std::borrow::Cow<'a, Self>> {
+        let seq = self.playable(library)?;
+        if seq
+            .steps
+            .iter()
+            .any(|s| matches!(s, crate::bindings::Step::MouseDelta(..)))
+        {
+            ensure!(
+                spec(pid).is_some_and(|s| s.protocol == "rz25" && s.allows_macro_bindings())
+                    && PRODUCTS.get(&pid).is_some_and(|p| p.family == "Mouse"),
+                "Mouse deltas require onboard playback on a compatible mouse."
+            );
+        }
+        Ok(seq)
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(in crate::catalog) struct Plan {
     existing: BTreeMap<String, u16>,
@@ -34,8 +58,7 @@ impl Plan {
                 .next()
                 .with_context(|| format!("Missing local macro “{name}”"))?;
             ensure!(candidates.next().is_none(), "Duplicate macro name “{name}”");
-            let seq = seq.playable(local)?.into_owned();
-            seq.encode()?;
+            let seq = seq.playable_on(l.pid, local)?.into_owned();
             wanted.insert(name, seq);
         }
         let mut existing = BTreeMap::new();

@@ -227,7 +227,7 @@ impl Plan {
                         .next()
                         .with_context(|| format!("Missing local macro “{name}”"))?;
                     ensure!(matching.next().is_none(), "Duplicate macro name “{name}”");
-                    Some(seq.playable(macros)?.into_owned())
+                    Some(seq.playable_on(p.pid, macros)?.into_owned())
                 } else {
                     None
                 };

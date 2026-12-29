@@ -819,6 +819,29 @@ fn only_a_rejected_first_page_of_the_fixed_keyboard_slot_is_optional() -> Result
 }
 
 #[test]
+fn device_counts_are_mouse_only_even_when_nested() -> Result<()> {
+    let nested = Sequence {
+        name: "Child".into(),
+        steps: vec![Step::MouseDelta(2000, 0)],
+    };
+    let root = Sequence {
+        name: "Parent".into(),
+        steps: vec![Step::Macro(nested.name.clone())],
+    };
+    let macros = [nested];
+    for pid in [0x85, 0xa7, 0xa8] {
+        assert_eq!(
+            root.playable_on(pid, &macros)?.encode()?,
+            [21, 7, 208, 0, 0]
+        );
+    }
+    for pid in [0x26c, 0x295, 0xffff] {
+        assert!(root.playable_on(pid, &macros).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Result<()> {
     let (mut link, state) = device(0xa7);
     let local = macro_sample(link.pid);

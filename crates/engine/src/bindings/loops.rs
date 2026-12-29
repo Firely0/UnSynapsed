@@ -162,7 +162,7 @@ impl Sequence {
                 }
                 Step::Path(path) => {
                     ensure!(
-                        local || path.space == super::motion::Space::Screen,
+                        local,
                         "Mouse movement on row {} requires local playback",
                         i + 1
                     );
@@ -184,7 +184,11 @@ impl Sequence {
                         i + 1
                     )
                 }
+                Step::MouseDelta(..) if local => {
+                    bail!("Mouse deltas require onboard playback on a compatible mouse.")
+                }
                 Step::Switch(_)
+                | Step::Cursor(..)
                 | Step::Foreground(..)
                 | Step::Offset(..)
                 | Step::Part(_)
@@ -280,7 +284,7 @@ impl Sequence {
                     | Step::Buttons(_)
                     | Step::Wheel(_)
                     | Step::Delay(_)
-                    | Step::Cursor(_, _)
+                    | Step::MouseDelta(_, _)
             )
         }) {
             ensure!(

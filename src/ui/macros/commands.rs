@@ -45,6 +45,7 @@ impl Commands {
                     | RunCommand(_)
                     | Launch { .. }
                     | Cursor(..)
+                    | MouseDelta(..)
                     | Foreground(..)
                     | Offset(..)
                     | Path(_),

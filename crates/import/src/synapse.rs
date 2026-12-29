@@ -686,6 +686,7 @@ fn checked(name: &str, steps: Vec<Step>) -> Result<Sequence> {
         matches!(
             step,
             Step::LoopStart(_)
+                | Step::Cursor(..)
                 | Step::Path(_)
                 | Step::Offset(..)
                 | Step::Foreground(..)

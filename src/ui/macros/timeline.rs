@@ -130,7 +130,7 @@ fn details(steps: &[Step], i: usize, pairs: &Pairs) -> (&'static str, Option<boo
             }
             .into(),
         ),
-        Path(_) | Cursor(..) | Offset(..) | Foreground(..) => {
+        Path(_) | Cursor(..) | MouseDelta(..) | Offset(..) | Foreground(..) => {
             ("cursor", None, notice(step.label()))
         }
         Part(_) => ("macro", None, crate::i18n::uppercase(&notice(step.label()))),

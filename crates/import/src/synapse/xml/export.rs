@@ -173,6 +173,7 @@ impl Document<'_> {
                     .context("Missing nested macro")?;
                 format!("<Type>7</Type><MPIndex>{index}</MPIndex><guid>{guid}</guid>")
             }
+            Step::MouseDelta(..) => bail!("Use JSON to keep mouse deltas in device counts."),
             Step::RandomDelay(..) => bail!("Synapse XML import loses randomized delays"),
             Step::Part(_) => bail!("Synapse XML import loses sequence or phased boundaries"),
             Step::Switch(_) => bail!(

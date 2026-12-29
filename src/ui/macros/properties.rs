@@ -868,6 +868,25 @@ impl App {
                         self.msg = "Splitting this path would exceed 100,000 rows.".into();
                     }
                 }
+                MouseDelta(mut x, mut y) => {
+                    ui.label(tr("Mouse delta"));
+                    ui.horizontal_wrapped(|ui| {
+                        let a = ui.add(DragValue::new(&mut x).prefix("X ")).changed();
+                        let b = ui.add(DragValue::new(&mut y).prefix("Y ")).changed();
+                        if a || b {
+                            edit = Some(MouseDelta(x, y));
+                        }
+                    });
+                    caption(
+                        ui,
+                        tr(
+                            "Relative movement in device counts. Onboard mouse playback only. The distance depends on the game’s sensitivity.",
+                        ),
+                    );
+                    if command(ui, tr("Use absolute position")).clicked() {
+                        edit = Some(Cursor(0, 0));
+                    }
+                }
                 Offset(mut x, mut y) => {
                     ui.label(tr("Start point (mouse cursor)"));
                     ui.horizontal_wrapped(|ui| {
@@ -910,7 +929,7 @@ impl App {
                                 "Position within the active window from 0 to 65,535. Requires local playback.",
                             )
                         } else {
-                            tr("Absolute coordinates from 0 to 65,535.")
+                            tr("Absolute coordinates from 0 to 65,535. Requires local playback.")
                         },
                     );
                     if command(
@@ -928,6 +947,9 @@ impl App {
                         } else {
                             Foreground(x, y)
                         });
+                    }
+                    if command(ui, tr("Use mouse delta")).clicked() {
+                        edit = Some(MouseDelta(0, 0));
                     }
                     if command(ui, tr("Use start point")).clicked() {
                         edit = Some(Offset(0, 0));

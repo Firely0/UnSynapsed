@@ -3170,7 +3170,7 @@ impl App {
             } else {
                 action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
-            let playback = sequence.map(|s| s.playable(&app.library.macros)).transpose();
+            let playback = sequence.map(|s| s.playable_on(p.pid, &app.library.macros)).transpose();
             let needs_trigger = input.requires_macro_shortcut(p);
             let inactive = if needs_trigger && app.load_error.is_none() {
                 app.shortcuts.unapproved_macro(action)
@@ -3554,7 +3554,7 @@ impl App {
                 .iter()
                 .find(|m| m.name == seq.name)
                 .is_some_and(|m| {
-                    m.playable(&self.library.macros)
+                    m.playable_on(p.pid, &self.library.macros)
                         .is_ok_and(|v| v.as_ref() == seq)
                 })
     }

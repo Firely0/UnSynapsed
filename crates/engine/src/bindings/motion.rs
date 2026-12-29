@@ -228,8 +228,11 @@ mod tests {
             ]
         ));
         assert_eq!(grouped.duration_ms(), 224);
-        assert_eq!(grouped.expanded_steps()?, raw.expanded_steps()?);
-        assert_eq!(grouped.encode()?, raw.encode()?);
+        assert_eq!(
+            grouped.expand_with(&Default::default(), true)?,
+            raw.expand_with(&Default::default(), true)?
+        );
+        assert!(grouped.encode().is_err() && raw.encode().is_err());
         assert!(grouped.same_import(&raw));
         assert!(!grouped.same_import(&seq(vec![Cursor(1, 2)])));
         assert_eq!(size(&grouped.steps), raw.steps.len());

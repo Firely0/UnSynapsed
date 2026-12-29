@@ -585,6 +585,9 @@ pub enum Step {
     Macro(String),
     #[serde(rename = "Macro")]
     LegacyMacro(String),
+    /// Signed device counts for one relative report from an onboard macro.
+    /// Never reinterpret a saved screen position or a desktop pixel offset.
+    MouseDelta(i16, i16),
 }
 impl Step {
     pub fn label(&self) -> String {
@@ -627,6 +630,7 @@ impl Step {
             Self::Delay(d) => format!("Wait   {d} ms"),
             Self::RandomDelay(low, high) => format!("Wait   {low}–{high} ms"),
             Self::Cursor(x, y) => format!("Cursor   {x}, {y}"),
+            Self::MouseDelta(x, y) => format!("Mouse delta   {x}, {y}"),
             Self::Foreground(x, y) => format!("Foreground   {x}, {y}"),
             Self::Path(ref path) => {
                 format!("Mouse Movement   {:.3}s", path.duration() as f64 / 1000.)
@@ -714,7 +718,9 @@ impl Sequence {
                     bytes.push(16 + n as u8);
                     bytes.extend(&ms.to_be_bytes()[4 - n..])
                 }
-                Step::Cursor(x, y) => {
+                // Synapse's OBM encoder stores relative mouseMove coordinates
+                // as two big-endian words. Screen positions never reach it.
+                Step::MouseDelta(x, y) => {
                     bytes.push(21);
                     bytes.extend(x.to_be_bytes());
                     bytes.extend(y.to_be_bytes())
@@ -724,6 +730,7 @@ impl Sequence {
                 | Step::RandomDelay(_, _)
                 | Step::HorizontalWheel(_)
                 | Step::Foreground(..)
+                | Step::Cursor(..)
                 | Step::Path(_)
                 | Step::Offset(..)
                 | Step::Part(_)
@@ -769,9 +776,9 @@ impl Sequence {
                     }
                     Step::Delay(n)
                 }
-                21 => Step::Cursor(
-                    u16::from_be_bytes([take()?, take()?]),
-                    u16::from_be_bytes([take()?, take()?]),
+                21 => Step::MouseDelta(
+                    i16::from_be_bytes([take()?, take()?]),
+                    i16::from_be_bytes([take()?, take()?]),
                 ),
                 _ => bail!("Unknown macro opcode {op:02X}. Original left intact"),
             })
@@ -783,6 +790,31 @@ impl Sequence {
 mod tests {
     use super::*;
     #[test]
+    fn device_movement_round_trips_signed_counts_and_rejects_desktop_positions() -> Result<()> {
+        let bytes = [0x15, 0x07, 0xd0, 0, 0, 0x15, 0xf8, 0x30, 0xff, 0xff];
+        let mut seq = Sequence::decode("Movement".into(), &bytes)?;
+        assert_eq!(
+            seq.steps,
+            [Step::MouseDelta(2000, 0), Step::MouseDelta(-2000, -1)]
+        );
+        assert_eq!(seq.encode()?, bytes);
+        assert!(Sequence::decode(String::new(), &bytes[..9]).is_err());
+        let stored: Sequence = serde_json::from_slice(&serde_json::to_vec(&seq)?)?;
+        assert_eq!(stored, seq);
+        assert!(seq.expand_with(&Default::default(), true).is_err());
+        for step in [
+            Step::Cursor(2000, 0),
+            Step::Offset(2000, 0),
+            Step::Foreground(2000, 0),
+        ] {
+            seq.steps = vec![step, Step::Delay(8)];
+            assert!(seq.encode().is_err());
+            assert_eq!(seq.expand_with(&Default::default(), true)?, seq.steps);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn macro_round_trip() {
         let mut seq = Sequence {
             steps: vec![
@@ -793,7 +825,7 @@ mod tests {
                 Step::Buttons(3),
                 Step::Buttons(0),
                 Step::Wheel(false),
-                Step::Cursor(301, 800),
+                Step::MouseDelta(301, -800),
                 Step::Media(0xcd),
                 Step::Media(0),
             ],
