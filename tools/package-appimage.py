@@ -138,6 +138,8 @@ Categories=Settings;HardwareSettings;
 X-AppImage-Version={version}
 """, "utf-8")
     copy(entry, root / "usr/share/applications" / entry.name)
+    metainfo = "io.github.remesis.UnSynapsed.metainfo.xml"
+    copy(ROOT / metainfo, root / "usr/share/metainfo" / metainfo)
     doc = root / "usr/share/doc/UnSynapsed"
     for path in ["LICENSE", "README.md", "CONTRIBUTING.md", "docs/guide.md",
                  "docs/hyperboost.md", "docs/system-audio.md", "docs/game-lighting.md",

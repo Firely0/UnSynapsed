@@ -23,7 +23,11 @@ For a local build use `python3 tools/check-chroma.py --stage <new-directory>` wi
 
 ### Linux x64 AppImage
 
-Collect `UnSynapsed-Linux-x64.AppImage` alongside the Linux executable in `candidates-Linux`. CI compares their catalog output. Check a normal launch on a Linux desktop. The packager sets a relative library search path on `squashfs-root/AppRun` for the bundled XKB libraries. The portable executable remains unchanged. Also check the five optional rules and third-party notices in `squashfs-root/usr/share/doc/UnSynapsed/`.
+Update the newest release in the [AppStream metadata](../io.github.remesis.UnSynapsed.metainfo.xml) with the version, date, release link and a short summary before building. Check that the screenshot URLs and dimensions match the [store images](screenshots/).
+
+Collect `UnSynapsed-Linux-x64.AppImage` alongside the Linux executable in `candidates-Linux`. CI compares their catalog output. Check a normal launch on a Linux desktop. The packager sets a relative library search path on `squashfs-root/AppRun` for the bundled XKB libraries. The portable executable remains unchanged. Also check the five optional rules, the AppStream metadata in `squashfs-root/usr/share/metainfo/` and third-party notices in `squashfs-root/usr/share/doc/UnSynapsed/`.
+
+Run `appstreamcli validate-tree --strict --no-net squashfs-root` on the extracted AppImage. This checks the installed metadata and launcher offline. Open the four image URLs separately to verify the gallery.
 
 To package locally, use Ubuntu 24.04 amd64, Python 3.11+, `squashfs-tools`, `patchelf`, `libxkbcommon-x11-0` and its dependencies, the locked Cargo cache and a clean staging folder. Use `--sysroot PATH` if the Ubuntu libraries and notices are staged outside the system root. The [packager](../tools/package-appimage.py) verifies both the [upstream x86-64 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108) and its license against pinned SHA-256 values.
 
