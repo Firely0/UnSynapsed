@@ -376,6 +376,14 @@ impl Default for Timeline {
         }
     }
 }
+/// The editor can preview a press. Live playback also supplies the time
+/// since each toggled layer turned on, indexed by the output's layer order.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyFrame<'a> {
+    pub press: Option<Press>,
+    pub elapsed: Option<&'a [Option<u32>]>,
+}
+
 impl Timeline {
     pub fn has_ambient_settings(&self) -> bool {
         !self.extents.is_empty() || self.ambient.is_some()
@@ -428,6 +436,10 @@ impl Timeline {
         layout::validate(&self.layers)?;
         for l in &self.layers {
             l.motion.validate(l.kind)?;
+            ensure!(
+                !l.motion.toggle_on_keys || !l.enabled() || l.can_toggle_keys(),
+                "Select mapped keys on a keyboard or keypad to toggle this layer."
+            );
             ensure!(l.angle < 360, "Choose a lighting angle below 360 degrees.");
             ensure!(
                 l.start < l.end && l.end <= self.length && l.opacity <= 100 && l.name.len() <= 256,
@@ -504,11 +516,41 @@ impl Timeline {
         peak: f32,
         press: Option<Press>,
     ) -> Result<Rgb> {
+        self.pixel_with_keys(
+            ms,
+            zone,
+            layout,
+            cell,
+            peak,
+            KeyFrame {
+                press,
+                elapsed: None,
+            },
+        )
+    }
+    pub(crate) fn pixel_with_keys(
+        &self,
+        ms: u32,
+        zone: u8,
+        layout: &layout::Layout,
+        cell: &layout::Cell,
+        peak: f32,
+        keys: KeyFrame<'_>,
+    ) -> Result<Rgb> {
         let now = ms % self.length.max(1);
         let [x, y, _, _] = cell.bounds;
-
         let mut rgb = [0; 3];
-        for l in self.layers.iter().rev() {
+        for (index, l) in self.layers.iter().enumerate().rev() {
+            let now = if l.motion.toggle_on_keys {
+                let age = match keys.elapsed {
+                    Some(times) => times.get(index).copied().flatten(),
+                    None => keys.press.map(|p| p.age_ms),
+                };
+                let Some(age) = age else { continue };
+                age % self.length.max(1)
+            } else {
+                now
+            };
             if !l.contains(zone)
                 || !(l.start..l.end).contains(&now)
                 || l.pixels
@@ -518,7 +560,7 @@ impl Timeline {
                 continue;
             }
             if l.kind == Kind::Reactive {
-                if let Some(press) = press {
+                if let Some(press) = keys.press {
                     rgb = l.react(rgb, press, now, self.length);
                 }
                 continue;
@@ -598,7 +640,7 @@ impl Timeline {
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for l in self.layers.iter().rev() {
-            if l.kind == Kind::Reactive
+            if l.uses_keys()
                 || l.pixels.is_some()
                 || !l.contains(id)
                 || !(l.start..l.end).contains(&now)

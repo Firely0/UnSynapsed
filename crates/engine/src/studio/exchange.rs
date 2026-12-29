@@ -26,6 +26,14 @@ pub struct Backup {
     timelines: BTreeMap<String, Timeline>,
 }
 impl Backup {
+    pub fn supports_version(version: u64) -> bool {
+        matches!(version, 1..=3)
+    }
+    fn has_key_toggles(timelines: &BTreeMap<String, Timeline>) -> bool {
+        timelines
+            .values()
+            .any(|t| t.layers.iter().any(|l| l.motion.toggle_on_keys))
+    }
     pub fn new(timelines: BTreeMap<String, Timeline>) -> Result<Self> {
         ensure!(
             (1..=256).contains(&timelines.len()),
@@ -37,16 +45,20 @@ impl Backup {
         }
         // Older readers ignore unknown timeline fields. Only require the new
         // format when importing as v1 would silently lose part of the scene.
-        let extended = timelines.values().any(Timeline::has_ambient_settings);
-        Ok(Self {
-            version: if extended { 2 } else { 1 },
-            timelines,
-        })
+        let version = if Self::has_key_toggles(&timelines) {
+            3
+        } else if timelines.values().any(Timeline::has_ambient_settings) {
+            2
+        } else {
+            1
+        };
+        Ok(Self { version, timelines })
     }
 
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
-            matches!(self.version, 1 | 2),
+            Self::supports_version(self.version.into())
+                && (self.version >= 3 || !Self::has_key_toggles(&self.timelines)),
             "Unsupported lighting backup version."
         );
         ensure!(
@@ -291,7 +303,7 @@ mod tests {
         assert_eq!(entries[0].data.as_ref(), Some(&t));
         assert!(entries[0].selected);
         let mut remaining = LIMIT;
-        assert!(parse(br#"{"version":3,"timelines":{}}"#, true, &mut remaining).is_err());
+        assert!(parse(br#"{"version":4,"timelines":{}}"#, true, &mut remaining).is_err());
         Ok(())
     }
 

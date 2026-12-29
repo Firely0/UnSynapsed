@@ -62,18 +62,55 @@ impl Panel {
     }
 }
 
+// A timeline has at most 32 layers. A single key may trigger several
+// layers, and several keys can toggle one layer without storing any text.
+const LAYERS: usize = 32;
+struct KeyMap {
+    usages: Vec<u8>,
+    layers: [u32; 256],
+}
+struct Toggles([Option<Instant>; LAYERS]);
+impl Toggles {
+    fn update(&mut self, map: &KeyMap, held: &[bool; 256], down: &[bool; 256], now: Instant) {
+        let mut changed = 0;
+        for &usage in &map.usages {
+            let i = usize::from(usage);
+            if down[i] && !held[i] {
+                changed |= map.layers[i];
+            }
+        }
+        // A chord in one sample triggers a shared layer just once.
+        while changed != 0 {
+            let index = changed.trailing_zeros() as usize;
+            self.0[index] = self.0[index].is_none().then_some(now);
+            changed &= changed - 1;
+        }
+    }
+    fn elapsed(&self, now: Instant, length: u32) -> [Option<u32>; LAYERS] {
+        self.0.map(|start| {
+            start.map(|s| (now.duration_since(s).as_millis() % u128::from(length.max(1))) as u32)
+        })
+    }
+}
+
 fn keys(
     panel: &Panel,
     t: &Timeline,
     map: &layout::Layout,
     supported: impl Fn(u8) -> bool,
-) -> Result<Vec<u8>> {
+) -> Result<KeyMap> {
+    ensure!(
+        t.layers.len() <= LAYERS,
+        "Choose a duration of 0.1 to 300 seconds and 1 to 32 layers."
+    );
+    let mut layers = [0; 256];
     let ids: Vec<_> = panel.zones.keys().copied().collect();
     let mut selected = std::collections::BTreeSet::new();
-    for layer in t
+    for (index, layer) in t
         .layers
         .iter()
-        .filter(|l| l.enabled() && l.kind == Kind::Reactive)
+        .enumerate()
+        .filter(|(_, l)| l.enabled() && l.uses_keys())
     {
         let mut found = false;
         for cell in &map.cells {
@@ -85,16 +122,29 @@ fn keys(
                     .is_none_or(|s| s.cells.contains(&cell.id))
                 && supported(key)
             {
+                if layer.motion.toggle_on_keys {
+                    layers[usize::from(key)] |= 1 << index;
+                }
                 selected.insert(key);
                 found = true;
             }
         }
-        ensure!(
-            found,
-            "Select a mapped keyboard key for each Reactive layer"
-        );
+        if layer.motion.toggle_on_keys {
+            ensure!(
+                found,
+                "Select mapped keys on a keyboard or keypad to toggle this layer."
+            );
+        } else {
+            ensure!(
+                found,
+                "Select a mapped keyboard key for each Reactive layer"
+            );
+        }
     }
-    Ok(selected.into_iter().collect())
+    Ok(KeyMap {
+        usages: selected.into_iter().collect(),
+        layers,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -119,7 +169,8 @@ impl Keyboard {
 
 pub(super) struct Input {
     keyboard: Keyboard,
-    keys: Vec<u8>,
+    keys: KeyMap,
+    toggles: Toggles,
     fades: Fades,
     failed: Option<anyhow::Error>,
 }
@@ -156,14 +207,15 @@ impl Input {
         #[cfg(not(windows))]
         let supported = onboard::output::supports;
         let keys = keys(panel, t, map, supported)?;
-        let mut keyboard = Keyboard::open(panel.pid, &keys)?;
+        let mut keyboard = Keyboard::open(panel.pid, &keys.usages)?;
         // Check access before enabling custom frames. Keys already held
         // when playback starts must be released before the first flash.
         let mut held = [false; 256];
-        keyboard.down(&keys, &mut held)?;
+        keyboard.down(&keys.usages, &mut held)?;
         Ok(Self {
             keyboard,
             keys,
+            toggles: Toggles([None; LAYERS]),
             fades: Fades::new(held),
             failed: None,
         })
@@ -177,9 +229,16 @@ impl Input {
             return Ok(());
         }
         let mut down = [false; 256];
-        self.keyboard.down(&self.keys, &mut down)?;
-        self.fades.update(&self.keys, down, Instant::now());
+        self.keyboard.down(&self.keys.usages, &mut down)?;
+        let now = Instant::now();
+        self.toggles
+            .update(&self.keys, &self.fades.held, &down, now);
+        self.fades.update(&self.keys.usages, down, now);
         Ok(())
+    }
+
+    pub(super) fn elapsed(&self, length: u32) -> [Option<u32>; LAYERS] {
+        self.toggles.elapsed(self.fades.now, length)
     }
 
     pub(super) fn press(&self, key: Option<u8>) -> Option<Press> {
@@ -226,6 +285,41 @@ impl Fades {
 mod tests {
     use super::*;
     use crate::studio::Layer;
+
+    #[test]
+    fn selected_keys_toggle_once_per_press_across_frames_and_restart_dark() {
+        let mut map = KeyMap {
+            usages: vec![4, 57],
+            layers: [0; 256],
+        };
+        map.layers[57] = 1 | (1 << 31);
+        map.layers[4] = 1;
+        let mut toggles = Toggles([None; LAYERS]);
+        let mut held = [false; 256];
+        held[57] = true;
+        let start = Instant::now();
+        let mut sample = |pressed: &[u8], ms| {
+            let mut down = [false; 256];
+            for &k in pressed {
+                down[usize::from(k)] = true;
+            }
+            let now = start + Duration::from_millis(ms);
+            toggles.update(&map, &held, &down, now);
+            held = down;
+            let times = toggles.elapsed(now, 4000);
+            (times[0], times[31])
+        };
+        assert_eq!(sample(&[57], 0), (None, None));
+        assert_eq!(sample(&[10], 16), (None, None));
+        assert_eq!(sample(&[57], 32), (Some(0), Some(0)));
+        assert_eq!(sample(&[57], 64), (Some(32), Some(32)));
+        assert_eq!(sample(&[], 4100), (Some(68), Some(68)));
+        assert_eq!(sample(&[4], 4132), (None, Some(100)));
+        assert_eq!(sample(&[], 4150), (None, Some(118)));
+        assert_eq!(sample(&[4, 57], 4200), (Some(0), None));
+        assert_eq!(sample(&[], 4216), (Some(16), None));
+        assert_eq!(sample(&[4], 4232), (None, None));
+    }
 
     #[test]
     fn reactive_preserves_a_short_tap_even_if_released_before_the_next_frame() {
@@ -309,6 +403,14 @@ mod tests {
                     zones: [(5, Region::new(0x1f, 5, 1 << 8))].into(),
                 };
                 assert_eq!(panel.stream_layout(&t)?, Some(id), "{pid:04X}.{id}");
+                let mut toggle = t.clone();
+                toggle.layers[0].change(Kind::Wave);
+                toggle.layers[0].motion.toggle_on_keys = true;
+                toggle.validate()?;
+                let input = keys(&panel, &toggle, map, onboard::output::supports)?;
+                assert_eq!(input.usages, [key.key.unwrap()]);
+                assert_eq!(input.layers[usize::from(key.key.unwrap())], 1);
+                assert!(panel.supports(&Program::Layers(toggle)), "{pid:04X}.{id}");
                 let program = Program::Layers(t);
                 assert!(panel.supports(&program), "{pid:04X}.{id}");
                 for (edition, other) in layout::variants(p.model) {
@@ -366,7 +468,10 @@ mod tests {
             layout: 1,
             cells: [a.id].into(),
         });
-        assert_eq!(keys(&panel, &t, map, onboard::output::supports)?, [4]);
+        assert_eq!(
+            keys(&panel, &t, map, onboard::output::supports)?.usages,
+            [4]
+        );
         assert!(keys(&panel, &t, map, |_| false).is_err());
         assert!(panel.supports(&Program::Layers(t.clone())));
         panel.map.as_mut().unwrap().frames = Err(FrameIssue::NoCustomFrame);

@@ -41,11 +41,34 @@ impl Layer {
     }
 }
 
+impl Layer {
+    pub fn can_toggle_keys(&self) -> bool {
+        let (Some(super::Output::Product(model)), Some(selection)) = (self.target, &self.pixels)
+        else {
+            return false;
+        };
+        self.quick.is_none()
+            && !matches!(self.kind, Kind::Audio | Kind::Battery | Kind::Reactive)
+            && crate::catalog::PRODUCTS
+                .get(&model)
+                .is_some_and(|p| matches!(p.family, "Keyboard" | "Keypad"))
+            && super::layout::find(model, selection.layout).is_some_and(|map| {
+                map.frames
+                    && map
+                        .visible()
+                        .any(|c| c.key.is_some() && selection.cells.contains(&c.id))
+            })
+    }
+
+    pub fn uses_keys(&self) -> bool {
+        self.kind == Kind::Reactive || self.motion.toggle_on_keys
+    }
+}
+
 impl Timeline {
+    /// All key-driven layers share the Reactive input and consent rules.
     pub fn reactive(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|l| l.enabled() && l.kind == Kind::Reactive)
+        self.layers.iter().any(|l| l.enabled() && l.uses_keys())
     }
 
     /// A whole-zone, single-color layer can use the device's own key
@@ -54,6 +77,7 @@ impl Timeline {
         let mut layers = self.layers.iter().filter(|l| l.enabled());
         let l = layers.next()?;
         if l.kind != Kind::Reactive
+            || l.motion.toggle_on_keys
             || l.pixels.is_some()
             || l.motion.random_color
             || l.quick.is_some()

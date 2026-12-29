@@ -65,7 +65,10 @@ impl<'de> Visitor<'de> for Row {
 pub(super) fn check(data: &[u8]) -> Result<()> {
     let header: Header = serde_json::from_slice(data)?;
     ensure!(
-        header.manifest.version == 1 && header.studio.is_none_or(|s| matches!(s.version, 1 | 2)),
+        header.manifest.version == 1
+            && header
+                .studio
+                .is_none_or(|s| exchange::Backup::supports_version(s.version)),
         Problem::Version
     );
     ensure!(
@@ -99,9 +102,10 @@ fn compact_untrusted_actions_never_reach_the_native_action_decoder() {
 
 #[test]
 fn unsupported_formats_and_overlong_inventories_are_distinct() -> Result<()> {
+    check(br#"{"manifest":{"version":1},"studio":{"version":3}}"#)?;
     for value in [
         serde_json::json!({"manifest":{"version":300}, "future":[]}),
-        serde_json::json!({"manifest":{"version":1}, "studio":{"version":3}}),
+        serde_json::json!({"manifest":{"version":1}, "studio":{"version":4}}),
     ] {
         let err = decode(&encode(&value)?).err().expect("unsupported format");
         assert_eq!(problem(&err), Problem::Version);

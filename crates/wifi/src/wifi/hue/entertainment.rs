@@ -108,7 +108,7 @@ impl Area {
                     && l.mask.is_empty()
                     && l.pixels.is_none()
                     && l.kind != Kind::Battery
-                    && l.kind != Kind::Reactive
+                    && !l.uses_keys()
                     && (l.kind != Kind::Audio || crate::meter::AVAILABLE))
         }) && t.layers.iter().any(|l| l.enabled())
             && t.validate().is_ok()

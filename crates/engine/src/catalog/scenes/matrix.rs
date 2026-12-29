@@ -458,12 +458,17 @@ impl Stream {
         if let Some(input) = &mut self.reactive {
             input.sample()?;
         }
+        let elapsed = self.reactive.as_ref().map(|input| input.elapsed(t.length));
         self.image(|_, cell| {
             let press = self
                 .reactive
                 .as_ref()
                 .and_then(|input| input.press(cell.key));
-            t.pixel_with_press(ms, zone(cell, &self.ids), &self.layout, cell, peak, press)
+            let keys = crate::studio::KeyFrame {
+                press,
+                elapsed: elapsed.as_ref().map(|times| times.as_slice()),
+            };
+            t.pixel_with_keys(ms, zone(cell, &self.ids), &self.layout, cell, peak, keys)
         })
     }
     pub(super) fn game_image(&self, frame: &crate::chroma::Frame) -> Result<Vec<u8>> {

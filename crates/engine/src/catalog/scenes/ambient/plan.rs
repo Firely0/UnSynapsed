@@ -257,8 +257,8 @@ pub fn configured_plan(
                 !selected
                     .layers
                     .iter()
-                    .any(|l| l.enabled() && matches!(l.kind, Kind::Audio | Kind::Reactive)),
-                "Turn off Audio Meter and Reactive layers before adding Ambient."
+                    .any(|l| l.enabled() && (l.kind == Kind::Audio || l.uses_keys())),
+                "Turn off Audio Meter and key-triggered layers before adding Ambient."
             );
             selected
         } else {

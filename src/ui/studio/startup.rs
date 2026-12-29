@@ -589,7 +589,7 @@ impl App {
         let reason = if saved.is_none() {
             tr("Save an effect in Studio first.")
         } else if !safe {
-            tr("Start Audio Meter and Reactive effects manually.")
+            tr("Start Audio Meter and key-triggered effects manually.")
         } else {
             tr("The selected onboard profile changed or the device is offline.")
         };

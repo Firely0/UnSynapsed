@@ -16,6 +16,9 @@ pub struct Motion {
     pub palette: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub random_color: bool,
+    /// Only the user's trigger choice persists. A new session starts dark.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub toggle_on_keys: bool,
     pub density: u8,
     pub gain: u16,
 }
@@ -31,6 +34,7 @@ impl Default for Motion {
             center: [500; 2],
             palette: false,
             random_color: false,
+            toggle_on_keys: false,
             density: 1,
             gain: 100,
         }

@@ -278,7 +278,8 @@ impl super::Timeline {
         for l in self.layers.iter().filter(|l| l.enabled()) {
             if l.pixels.is_some()
                 || l.target.is_some_and(|o| o != target)
-                || matches!(l.kind, super::Kind::Audio | super::Kind::Reactive)
+                || l.kind == super::Kind::Audio
+                || l.uses_keys()
             {
                 return false;
             }

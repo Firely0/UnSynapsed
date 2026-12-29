@@ -52,7 +52,16 @@ fn effect(name: &str) -> Result<Kind> {
         ),
     })
 }
-fn params(l: &mut Layer, p: &Value, notes: &mut BTreeSet<String>) -> Result<()> {
+fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>) -> Result<()> {
+    // Studio exports put these on the region or its containing effect.
+    // A region-specific playback choice takes precedence.
+    let setting = |field: &str| {
+        p.get(field)
+            .or_else(|| parent.get(field))
+            .and_then(Value::as_str)
+    };
+    let start = setting("playbackStart");
+    let end = setting("playbackEnd");
     if l.kind == Kind::Reactive {
         // Synapse Studio 4 (main.0b34ec4f.js, module 6257) triggers a
         // single fade per press. Its duration is independent of the clip.
@@ -66,9 +75,7 @@ fn params(l: &mut Layer, p: &Value, notes: &mut BTreeSet<String>) -> Result<()> 
             let color = rgb(&p["color"])?;
             l.stops = BTreeMap::from([(0, color), (1000, color)]);
         }
-        if p["playbackEnd"] == "toggle"
-            || p["playbackStart"].as_str().is_some_and(|s| s != "onPress")
-        {
+        if end == Some("toggle") || start.is_some_and(|s| s != "onPress") {
             notes.insert("Reactive fades once per press.".into());
         }
         return l.motion.validate(l.kind);
@@ -76,15 +83,13 @@ fn params(l: &mut Layer, p: &Value, notes: &mut BTreeSet<String>) -> Result<()> 
     if p["randomColor"] == true {
         notes.insert("Random colors use the stored colors.".into());
     }
-    if matches!(
-        p["playbackStart"].as_str(),
-        Some("onPress" | "onSelectedKeys")
-    ) || p["playbackEnd"] == "toggle"
-    {
+    if start == Some("onSelectedKeys") && end == Some("toggle") {
+        l.motion.toggle_on_keys = true;
+    } else if matches!(start, Some("onPress" | "onSelectedKeys")) || end == Some("toggle") {
         notes.insert("An input-triggered animation will run on the timeline clock.".into());
     }
-    if p["playbackEnd"] == "after" {
-        l.motion.cycles = number(&p["cycles"])
+    if end == Some("after") {
+        l.motion.cycles = number(p.get("cycles").unwrap_or(&parent["cycles"]))
             .filter(|c| (1..=100).contains(c))
             .context("Invalid repeat count.")? as u8;
     }
@@ -307,8 +312,16 @@ impl Reader<'_> {
                     l.folder = folder.cloned();
                     l.name = title.chars().filter(|c| !c.is_control()).take(48).collect();
                     l.visible = v["visible"] != false;
-                    params(&mut l, &r["params"], self.notes)?;
+                    params(&mut l, &r["params"], &v["params"], self.notes)?;
                     map_to_layer(&mut l, d, contents(&item["leds"])?, self.notes)?;
+                    if l.motion.toggle_on_keys && !l.can_toggle_keys() {
+                        // Keep the import editable, but never listen to an
+                        // unrelated device or guess at keys from LED positions.
+                        l.motion.toggle_on_keys = false;
+                        self.notes.insert(
+                            "An input-triggered animation will run on the timeline clock.".into(),
+                        );
+                    }
                     l.reverse = v["params"]["counterclockwise"] == true;
                     if let Some(pos) = coordinates(d) {
                         if let Some(prior) = self.positions.insert(l.target.unwrap(), pos)
@@ -498,6 +511,86 @@ mod tests {
             json!({"row":0,"col":1});
         let row = &parse(file.to_string().as_bytes()).unwrap()[0];
         assert!(row.data.is_none() && !row.selected);
+    }
+
+    #[test]
+    fn huntsman_wave_keeps_selected_caps_lock_toggle_and_restarts_from_off() -> Result<()> {
+        let mut file = fixture();
+        let map = layout::find(0x26c, 1).unwrap();
+        let key = map.visible().find(|c| c.key == Some(0x39)).unwrap();
+        file["profiles"][0]["devices"][0]["productId"] = json!(0x26c);
+        let l = &mut file["profiles"][0]["layers"][0]["layers"][0];
+        l["name"] = json!("wave");
+        l["regions"][0]["params"] = json!({
+            "playbackStart":"onSelectedKeys", "playbackEnd":"toggle",
+            "colorStops":[{"Stop":0,"Color":0x00ff00},{"Stop":100,"Color":0xff0000}]
+        });
+        l["regions"][0]["devices"][0]["leds"][0] = json!({"row":key.id/256,"col":key.id%256});
+        let entries = parse(file.to_string().as_bytes())?;
+        let e = &entries[0];
+        assert!(e.selected && e.notes.is_empty(), "{:?}", e.notes);
+        let timeline = e.data.as_ref().unwrap();
+        assert_eq!(timeline.level, 35);
+        assert!(timeline.layers[0].motion.toggle_on_keys);
+        let mut backup = Backup::new(BTreeMap::from([("Night".into(), timeline.clone())]))?;
+        assert_eq!(backup.version, 3);
+        let parsed = super::super::parse(&serde_json::to_vec(&backup)?, true, &mut {
+            16 * 1024 * 1024
+        })?;
+        assert_eq!(parsed[0].data.as_ref(), Some(timeline));
+        backup.version = 2;
+        assert!(backup.into_timelines().is_err());
+        assert!(timeline.reactive());
+        assert_eq!(
+            timeline.layers[0].pixels.as_ref().unwrap().cells,
+            BTreeSet::from([key.id])
+        );
+        let round: Timeline = serde_json::from_slice(&serde_json::to_vec(timeline)?)?;
+        assert_eq!(timeline, &round);
+        assert!(!crate::studio::Program::Layers(round).startup_safe(Output::Product(0x26c)));
+        let color = |cell, state| {
+            timeline.pixel_with_keys(
+                2000,
+                5,
+                map,
+                cell,
+                0.,
+                crate::studio::KeyFrame {
+                    press: None,
+                    elapsed: Some(&[state]),
+                },
+            )
+        };
+        assert_eq!(color(key, None)?, [0; 3]);
+        assert_ne!(color(key, Some(0))?, [0; 3]);
+        assert_eq!(color(key, Some(0))?, color(key, Some(timeline.length))?);
+        let other = map.visible().find(|c| c.key == Some(4)).unwrap();
+        assert_eq!(color(other, Some(0))?, [0; 3]);
+
+        // Effect-wide options also occur in exports. Never make "any key"
+        // listen globally when the user only selected one LED.
+        let l = &mut file["profiles"][0]["layers"][0]["layers"][0];
+        l["params"] = l["regions"][0]["params"].take();
+        l["regions"][0]["params"] = json!({"color":0xff0000});
+        assert!(
+            parse(file.to_string().as_bytes())?[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .layers[0]
+                .motion
+                .toggle_on_keys
+        );
+        file["profiles"][0]["layers"][0]["layers"][0]["regions"][0]["params"]["playbackStart"] =
+            json!("onPress");
+        let fallback = parse(file.to_string().as_bytes())?;
+        assert!(
+            !fallback[0].data.as_ref().unwrap().layers[0]
+                .motion
+                .toggle_on_keys
+        );
+        assert!(!fallback[0].notes.is_empty());
+        Ok(())
     }
 
     #[test]

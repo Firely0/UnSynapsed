@@ -363,6 +363,7 @@ impl App {
                 Phase::Done(text) => close = transfer_done(ui, text),
                 Phase::Review(exchange::Review { entries, sources }) => {
                     ui.label(tr("Import into Studio. Identical copies are skipped. Different effects with the same name get a new name."));
+                    ui.label(tr("Synapse effects start at 35% brightness. Adjust the level in Studio after importing."));
                     caption(ui, tr("This saves locally. It won't start playback or change the devices."));
                     pack_selection(ui, entries);
                     let remaining = ctx.content_rect().height() - ui.min_rect().height();

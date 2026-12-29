@@ -470,7 +470,7 @@ UnSynapsed checks the device, connection, profile and active slot before startin
 
 For the USB Chroma Addressable RGB Controller, **Lighting > Quick Effects** also offers **Play on … when UnSynapsed opens**. This starts the approved local profile's saved per-port effects after checking the connected LED layout, without opening the device page. It replaces any startup Studio timeline for that controller. **Stop live effect** stops playback for the current session. Clear the checkbox to prevent playback on future launches.
 
-Start **Audio Meter** and **Reactive** manually. Startup playback never opens an audio or key listener or shares your screen.
+Start **Audio Meter**, **Reactive** and timelines with key toggles manually. Startup playback never opens an audio or key listener or shares your screen.
 
 ## Linked Games
 
@@ -708,7 +708,9 @@ Under **Lighting → Open Studio**, select the keyboard and click a key. If you 
 
 Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.
 
-Individual keys, random colors and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
+To have a Wave or another effect switch on and off with Caps Lock, select just that key on the canvas and enable **Toggle layer on selected keys**. Start playback manually. The layer starts off and restarts on each new activation. If you select more than one key, any of them toggles the entire selection. It follows key presses during playback, so it can differ from the OS Caps Lock state. Studio imports this combination of selected-key start and toggle end from compatible Synapse effects. Imported Synapse timelines start at 35% brightness. Adjust the level before playing.
+
+Individual keys, random colors, key toggles and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
 
 On a 2023 or 2024 Blade 16 (USB ID `029F` or `02B7`), choose **Static** under **Quick Effect** and confirm the color. The 2023 model includes the lid logo in the review when zones are linked and the logo effect is available. To leave the lid alone, unlink the zones and choose the keyboard backlight. If the same color is already selected, use **Send keyboard color…**. The keyboard acknowledges the temporary color but cannot report it back. Sleep or reconnect can reset it.
 

@@ -90,6 +90,15 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
 pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
     let k = l.kind;
     let spec = panel::spec(k);
+    if l.motion.toggle_on_keys || l.can_toggle_keys() {
+        ui.checkbox(
+            &mut l.motion.toggle_on_keys,
+            tr("Toggle layer on selected keys"),
+        )
+        .on_hover_text(tr(
+            "Starts off. Press any selected key to toggle the whole layer during playback.",
+        ));
+    }
     if spec.timed {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Duration"));
