@@ -60,14 +60,7 @@ fn mix(form: &Form, pid: u16) -> Mix {
         eq: BANDS.map(|labels| labels.map(|b| n(EQ, b, -6, 6) as i8)),
     }
 }
-fn fields(
-    ui: &mut Ui,
-    form: &mut Form,
-    g: &Group,
-    pid: u16,
-    direct: bool,
-    header: Option<(&str, CardHeaderSwitch)>,
-) {
+fn fields(ui: &mut Ui, form: &mut Form, g: &Group, pid: u16, direct: bool) {
     for f in &g.fields {
         let label = f.label.as_str();
         if label == COPY && !surround(form) {
@@ -78,20 +71,6 @@ fn fields(
         let enabled = !(direct && label.starts_with("Front "))
             && (g.name != VOLUME || label == "Enabled" || !mix(form, pid).mute);
         ui.push_id(&k, |ui| {
-            if let Some((master, slot)) = header
-                && master == label
-                && f.kind == "toggle"
-            {
-                let mut on = matches!(form.get(&k).unwrap_or(&default), Preference::Toggle(true));
-                if ui
-                    .add_enabled_ui(enabled, |ui| slot.show(ui, &mut on, tr(label)))
-                    .inner
-                    .changed()
-                {
-                    form.set(k.clone(), Preference::Toggle(on));
-                }
-                return;
-            }
             ui.add_space(5.);
             if let Some(v) = ui
                 .add_enabled_ui(enabled, |ui| {
@@ -139,21 +118,20 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
         } else {
             "Select device"
         };
-        card_combo(
-            ui,
-            ("surround-output", n),
-            value.map_or(tr(placeholder), |key| list.label(key)),
-        )
-        .show_ui(ui, |ui| {
-            if n == 2 {
-                ui.selectable_value(value, None, tr(placeholder));
-            }
-            for o in &list.available {
-                if (o.pid == Some(r.pid)) == (n == 1) {
-                    ui.selectable_value(value, Some(o.key), &o.label);
+        egui::ComboBox::from_id_salt(("surround-output", n))
+            .width(ui.available_width().min(390.))
+            .truncate()
+            .selected_text(value.map_or(tr(placeholder), |key| list.label(key)))
+            .show_ui(ui, |ui| {
+                if n == 2 {
+                    ui.selectable_value(value, None, tr(placeholder));
                 }
-            }
-        });
+                for o in &list.available {
+                    if (o.pid == Some(r.pid)) == (n == 1) {
+                        ui.selectable_value(value, Some(o.key), &o.label);
+                    }
+                }
+            });
     }
     if !r.ready(list) {
         caption(
@@ -210,14 +188,7 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(if mic { 40 } else { 150 }));
         }
     }
-    pub(super) fn surround_card(
-        &mut self,
-        ui: &mut Ui,
-        p: &Product,
-        form: &mut Form,
-        g: &Group,
-        header: Option<(&str, CardHeaderSwitch)>,
-    ) {
+    pub(super) fn surround_card(&mut self, ui: &mut Ui, p: &Product, form: &mut Form, g: &Group) {
         let pid = p.pid;
         let profile = self
             .library
@@ -238,7 +209,7 @@ impl App {
         let playing = ours.map(|s| s.mode);
         let direct = playing == Some(Mode::Live) && route.source.is_none();
         if !demo {
-            self.local_gesture(ui, p, form, |ui, f| fields(ui, f, g, pid, direct, header));
+            self.local_gesture(ui, p, form, |ui, f| fields(ui, f, g, pid, direct));
             if let Some(s) = &self.surround
                 && s.route.pid == pid
                 && s.profile == profile
@@ -375,36 +346,5 @@ impl App {
                 Err(e) => self.info(e.to_string()),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn surround_volume_master_uses_header_without_changing_default() {
-        let panel = panels::for_tab(1392, "Surround")
-            .iter()
-            .find(|panel| panel.title == VOLUME)
-            .expect("surround volume fixture");
-        let group = Group {
-            name: VOLUME,
-            hardware: None,
-            fields: panel.fields.iter().collect(),
-            model_fields: vec![],
-        };
-        let ctx = Context::default();
-        let mut form = Form::default();
-        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-            ui.set_width(520.);
-            let slot = CardHeaderSwitch::reserve(ui, tr(VOLUME), None);
-            fields(ui, &mut form, &group, 1392, false, Some(("Enabled", slot)));
-        });
-        assert!(!frame.shapes.iter().any(|item| matches!(
-            &item.shape, Shape::Text(text) if text.galley.text() == tr("Enabled")
-        )));
-        assert!(form.draft.is_empty());
-        assert!(!mix(&form, 1392).mute);
     }
 }

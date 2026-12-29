@@ -153,9 +153,9 @@ impl App {
             }
             if let Some(m) = model {
                 caption(ui, tr("This preset covers both layers. Use Onboard profiles to save it to the device."));
-                radio_value(ui, draft, None, tr("Keep the device's current mode"));
+                ui.radio_value(draft, None, tr("Keep the device's current mode"));
                 for (i, &name) in m.modes.iter().enumerate() {
-                    radio_value(ui, draft, Some(i as u8), tr(name));
+                    ui.radio_value(draft, Some(i as u8), tr(name));
                 }
                 save = primary(ui, tr("Save locally"), *draft != current);
             }
@@ -473,10 +473,10 @@ impl App {
                         let ready = detected || wheels & bit == 0;
                         let mut selected = s.checked & bit != 0;
                         if ui
-                            .add_enabled_ui(ready && p.pid != pod::PID, |ui| {
-                                check_option(ui, &mut selected, playback_label(p, rule))
-                            })
-                            .inner
+                            .add_enabled(
+                                ready && p.pid != pod::PID,
+                                Checkbox::new(&mut selected, playback_label(p, rule)),
+                            )
                             .changed()
                         {
                             s.checked ^= bit;
@@ -526,7 +526,8 @@ impl App {
                     );
                 }
                 if s.permits_native() {
-                    if check_option(ui, &mut s.keep_native, tr("Keep original actions too"))
+                    if ui
+                        .checkbox(&mut s.keep_native, tr("Keep original actions too"))
                         .changed()
                         && s.keep_native
                     {
@@ -596,8 +597,7 @@ impl App {
                     );
                 }
             } else if armed == 0 && keyed && replacing != 0 && s.verified() == replacing {
-                check_option(
-                    ui,
+                ui.checkbox(
                     &mut s.checked_native,
                     tr("I checked that the original actions stayed off"),
                 );
@@ -767,7 +767,7 @@ impl App {
         if let Some(state) = self.product.joystick {
             ui.horizontal_wrapped(|ui| {
                 for (i, name) in ["Analog", "4-way", "8-way"].iter().enumerate() {
-                    radio_value(ui, &mut self.product.joystick_mode, Some(i as u8), tr(name));
+                    ui.radio_value(&mut self.product.joystick_mode, Some(i as u8), tr(name));
                 }
             });
             if let Some(mode) = self.product.joystick_mode
@@ -791,8 +791,8 @@ impl App {
 fn direction_choice(ui: &mut Ui, eight: &mut bool) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Thumbstick directions"));
-        radio_value(ui, eight, false, tr("4-way"));
-        radio_value(ui, eight, true, tr("8-way"));
+        ui.radio_value(eight, false, tr("4-way"));
+        ui.radio_value(eight, true, tr("8-way"));
     });
 }
 

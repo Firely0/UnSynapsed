@@ -342,159 +342,120 @@ impl App {
         }
     }
 
-    pub(super) fn controller_cards_visible(&self, p: &Product) -> bool {
-        self.product.shows_controller(p.pid)
-            && available(p)
-            && p.pid == p.model
-            && !p.bluetooth
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
-    }
-
-    pub(super) fn controller_connection_hint(&self, ui: &mut Ui, p: &Product) {
-        if self.product.shows_controller(p.pid)
-            && available(p)
-            && (p.pid != p.model || p.bluetooth)
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
-        {
-            caption(
-                ui,
-                tr("Connect by USB for quick remapping and live controller testing."),
-            );
+    pub(super) fn controller_cards(&mut self, ui: &mut Ui, p: &Product) {
+        if !self.product.shows_controller(p.pid) || !available(p) {
+            return;
         }
-    }
-
-    pub(super) fn controller_card_names(&self, p: &Product) -> Vec<&'static str> {
-        if !self.controller_cards_visible(p) {
-            return vec![];
+        let sensor = p
+            .layout()
+            .buttons
+            .iter()
+            .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b));
+        let direct = p.pid == p.model && !p.bluetooth;
+        if !sensor || !direct {
+            if sensor {
+                caption(
+                    ui,
+                    tr("Connect by USB for quick remapping and live controller testing."),
+                );
+            }
+            return;
         }
-        let mut names = vec![];
-        if Quick::ALL.iter().any(|q| q.available(p)) {
-            names.push("Quick Remapping");
-        }
-        names.extend(["Gamepad Tester", "Gamepad Input Customization"]);
-        names
-    }
-
-    // This is layout-only: the existing switch panel keeps ownership of its reads,
-    // local profile and verified writes.
-    pub(super) fn inline_controller_switches(&self, p: &Product) -> bool {
-        use crate::catalog::onboard::actuation as table;
-        self.controller_cards_visible(p)
-            && table::behavior::zones(p.pid)
-            && !table::behavior::interrupts(p.pid)
-            && !table::gaming::available(p.pid)
-            && !table::modtap::available(p.pid)
-            && !table::priority_on_customize(p.pid)
-    }
-
-    pub(super) fn controller_card(&mut self, ui: &mut Ui, p: &Product, name: &str) -> bool {
-        if !self.controller_card_names(p).contains(&name) {
-            return false;
-        }
+        ui.add_space(6.);
+        let width = ui.available_width();
+        let pair = width >= 780.;
+        let w = if pair { (width - 12.) * 0.5 } else { width };
         let mut edit = None;
         let set = self.library.products.get(&p.model);
         let mut keys = set.map(Keyboard::get).unwrap_or_default();
         let was = keys;
-        match name {
-            "Quick Remapping" => {
-                heading(ui, tr("QUICK REMAPPING"));
-                let options =
-                    Quick::ALL.map(|q| (q, q.available(p), set.is_some_and(|s| q.assigned(s))));
-                let action_width =
-                    text_width(ui, tr("Bind"), 14.).max(text_width(ui, tr("Unbind"), 14.)) + 22.;
-                for (q, _, enabled) in options.into_iter().filter(|(_, ok, _)| *ok) {
-                    let (id, label) = match q {
-                        Quick::Movement => ("WASD", tr("Left stick")),
-                        Quick::Triggers => ("Q / E", tr("Left and right triggers")),
-                    };
-                    let row_width = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        vec2(row_width, 28.),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            if ui
-                                .add_enabled(
-                                    self.pending.is_none(),
-                                    Button::new(if enabled { tr("Unbind") } else { tr("Bind") })
-                                        .min_size(vec2(action_width, 28.)),
-                                )
-                                .clicked()
-                            {
-                                edit = Some((q, !enabled));
-                            }
-                            // The action is reserved first, so translated labels wrap
-                            // only within the remaining space, never under the button.
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add_sized(
-                                    [54., 22.],
-                                    Label::new(RichText::new(id).color(if enabled {
-                                        GREEN
-                                    } else {
-                                        INK
-                                    })),
-                                );
+        let options = Quick::ALL.map(|q| (q, q.available(p), set.is_some_and(|s| q.assigned(s))));
+        let mut cards = |ui: &mut Ui| {
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                if options.iter().any(|(_, ok, _)| *ok) {
+                    card(ui, |ui| {
+                        heading(ui, tr("QUICK REMAPPING"));
+                        for (q, _, enabled) in options.iter().copied().filter(|(_, ok, _)| *ok) {
+                            let (id, label) = match q {
+                                Quick::Movement => ("WASD", tr("Left stick")),
+                                Quick::Triggers => ("Q / E", tr("Left and right triggers")),
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_sized([54., 22.], Label::new(RichText::new(id).color(if enabled { GREEN } else { INK })));
                                 ui.label("→");
-                                ui.add(Label::new(label).wrap());
+                                ui.label(label);
+                                if ui.add_enabled(self.pending.is_none(), Button::new(if enabled { tr("Unbind") } else { tr("Bind") })).clicked() {
+                                    edit = Some((q, !enabled));
+                                }
                             });
-                        },
-                    );
-                }
-            }
-            "Gamepad Input Customization" => {
-                heading(ui, tr("GAMEPAD INPUT CUSTOMIZATION"));
-                if can_toggle_input(p) {
-                    field_switch(ui, &mut keys.passthrough, tr(Keyboard::PASS));
-                    caption(
-                        ui,
-                        if keys.passthrough {
-                            tr("Keep typing with the other keys during playback.")
-                        } else {
-                            tr(
-                                "Mutes ordinary keys across keyboards while the selected game has focus. Escape and system shortcuts stay available.",
-                            )
-                        },
-                    );
-                    ui.add_space(7.);
-                }
-                ui.add_enabled_ui(keys.passthrough || !can_toggle_input(p), |ui| {
-                    field_switch(ui, &mut keys.override_mapped, tr(Keyboard::OVERRIDE));
-                    caption(
-                        ui,
-                        tr("Suppress keyboard input for mapped controls during playback."),
-                    );
-                });
-            }
-            "Gamepad Tester" => {
-                heading(ui, tr("GAMEPAD TESTER"));
-                let width = ui.available_width();
-                let wide = width >= 435.;
-                let content = |ui: &mut Ui| {
-                    let (bounds, _) =
-                        ui.allocate_exact_size(vec2(width.min(238.), 160.), Sense::hover());
-                    let b = photos::fit(bounds, SIZE);
-                    let frame = self.pad_observation(p.pid).unwrap_or_default();
-                    draw_preview(ui, &mut self.boards, b, frame);
-                    ui.vertical(|ui| {
-                        ui.set_width(if wide { width - 254. } else { width });
-                        self.controller_test(ui, p);
+                        }
                     });
-                };
-                if wide {
-                    ui.horizontal_top(content);
-                } else {
-                    ui.vertical(content);
+                    ui.add_space(6.);
                 }
-            }
-            _ => return false,
+                card(ui, |ui| {
+                    heading(ui, tr("GAMEPAD INPUT CUSTOMIZATION"));
+                    if can_toggle_input(p) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr(Keyboard::PASS));
+                            let (area, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
+                            toggle(ui, area.min, "pad passthrough", &mut keys.passthrough);
+                        });
+                        caption(
+                            ui,
+                            if keys.passthrough {
+                                tr("Keep typing with the other keys during playback.")
+                            } else {
+                                tr("Mutes ordinary keys across keyboards while the selected game has focus. Escape and system shortcuts stay available.")
+                            },
+                        );
+                        ui.add_space(7.);
+                    }
+                    ui.add_enabled_ui(keys.passthrough || !can_toggle_input(p), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr(Keyboard::OVERRIDE));
+                            let (area, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
+                            toggle(ui, area.min, "pad override", &mut keys.override_mapped);
+                        });
+                        caption(ui, tr("Suppress keyboard input for mapped controls during playback."));
+                    });
+                });
+            });
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                card(ui, |ui| {
+                    heading(ui, tr("GAMEPAD TESTER"));
+                    let width = ui.available_width();
+                    let wide = width >= 435.;
+                    let content = |ui: &mut Ui| {
+                        let (bounds, _) =
+                            ui.allocate_exact_size(vec2(width.min(238.), 160.), Sense::hover());
+                        let b = photos::fit(bounds, SIZE);
+                        let frame = self.pad_observation(p.pid).unwrap_or_default();
+                        draw_preview(ui, &mut self.boards, b, frame);
+                        ui.vertical(|ui| {
+                            ui.set_width(if wide { width - 254. } else { width });
+                            self.controller_test(ui, p);
+                        });
+                    };
+                    if wide {
+                        ui.horizontal_top(content);
+                    } else {
+                        ui.vertical(content);
+                    }
+                });
+            });
+        };
+        if pair {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                cards(ui);
+            });
+        } else {
+            cards(ui);
         }
         if edit.is_none() && was == keys {
-            return true;
+            return;
         }
         let mut next = self.library.clone();
         let profile = next.products.entry(p.model).or_default();
@@ -502,7 +463,7 @@ impl App {
             && let Err(e) = q.set(p, profile, enabled)
         {
             self.info(e.to_string());
-            return true;
+            return;
         }
         if was != keys {
             keys.save(profile);
@@ -510,7 +471,6 @@ impl App {
         if self.update_library(next) {
             self.hardware.message = "Saved to this profile. Enable Local key playback to use controller mappings in a game.".into();
         }
-        true
     }
 }
 

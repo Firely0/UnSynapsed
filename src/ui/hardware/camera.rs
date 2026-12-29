@@ -83,13 +83,14 @@ fn quality(ui: &mut Ui, d: &mut Dial) {
         d.value = if auto { last_mode } else { fixed };
     }
     if auto {
-        let template = *d;
-        power_presets(ui, &mut d.value, &[5, 7], |v| {
-            notice(Feature::Compression.display(Dial {
-                value: v,
-                ..template
-            }))
-            .to_string()
+        ui.horizontal_wrapped(|ui| {
+            for v in [5, 7] {
+                ui.selectable_value(
+                    &mut d.value,
+                    v,
+                    notice(Feature::Compression.display(Dial { value: v, ..*d })),
+                );
+            }
         });
         if d.value == -1 {
             caption(
@@ -102,7 +103,7 @@ fn quality(ui: &mut Ui, d: &mut Dial) {
     }
     ui.data_mut(|s| s.insert_temp(key, (last_mode, fixed)));
 }
-pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHeaderSwitch>) {
+pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial) {
     if p == Property::Isp(Feature::Compression) {
         quality(ui, d);
         return;
@@ -138,33 +139,22 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
             );
         }
         let values = f.options(*d);
-        let template = *d;
-        power_presets(ui, &mut d.value, &values, |v| {
-            notice(f.display(Dial {
-                value: v,
-                ..template
-            }))
-            .to_string()
+        ui.horizontal_wrapped(|ui| {
+            for &v in &values {
+                let name = f.display(Dial { value: v, ..*d });
+                ui.selectable_value(&mut d.value, v, notice(name));
+            }
         });
         return;
     }
     if matches!(p, Property::LowLight | Property::Isp(_)) {
         let mut on = d.value == 1;
-        master_switch(ui, header, &mut on, tr(p.label()));
+        field_switch(ui, &mut on, tr(p.label()));
         d.value = i32::from(on);
         return;
     }
     if let Some(auto) = d.auto.as_mut() {
-        if let Some(header) = header {
-            let alternate = if p == Property::Focus {
-                tr("Auto Focus")
-            } else {
-                tr("Auto Exposure")
-            };
-            header.dynamic(ui, auto, tr(p.group()), alternate);
-        } else {
-            field_switch(ui, auto, &trf!("Auto {0}", tr(p.label())));
-        }
+        field_switch(ui, auto, &trf!("Auto {0}", tr(p.label())));
         if *auto && matches!(p, Property::Exposure | Property::Focus) {
             return;
         }
@@ -224,7 +214,7 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             ui.label(format!("{:.2}×", f64::from(z.value) / 100.));
         });
     } else {
-        dial(ui, Property::Zoom, z, None);
+        dial(ui, Property::Zoom, z);
     }
     let enabled = v.axes[0].value > v.axes[0].min;
     if !enabled && before.axes[0].value != v.axes[0].value {
@@ -277,8 +267,8 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
                 }
             });
         });
-        dial(ui, Property::Pan, &mut v.axes[1], None);
-        dial(ui, Property::Tilt, &mut v.axes[2], None);
+        dial(ui, Property::Pan, &mut v.axes[1]);
+        dial(ui, Property::Tilt, &mut v.axes[2]);
     });
     if *v != before && v.preset == 0 {
         v.preset = destination;
@@ -332,7 +322,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, pic: &mut Picture) {
         ui.label(label);
         amount(ui, label, n, 0..=255, 1, "", true);
     }
-    dial(ui, Property::Balance, &mut pic.balance, None);
+    dial(ui, Property::Balance, &mut pic.balance);
 }
 
 #[cfg(test)]

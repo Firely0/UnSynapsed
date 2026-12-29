@@ -72,29 +72,15 @@ fn enabled(form: &Form, group: &str, label: &str) -> bool {
                 )
         })
 }
-pub(super) fn settings(
-    ui: &mut Ui,
-    form: &mut Form,
-    g: &Group,
-    header: Option<(&str, CardHeaderSwitch)>,
-) {
-    let mut fields = g.fields.clone();
-    if g.name == "Microphone" {
-        // Main volume belongs immediately below the master. Voice effects keep
-        // their own switch and level together beneath it.
-        fields.sort_by_key(|f| match f.label.as_str() {
-            "Enabled" => 0,
-            "Microphone Volume" | "Mic Volume" => 1,
-            _ => 2,
-        });
-    }
-    for toggle in &fields {
+pub(super) fn settings(ui: &mut Ui, form: &mut Form, g: &Group) {
+    for toggle in &g.fields {
         if toggle.kind == "range" && toggle.label.ends_with(" Level") {
             continue;
         }
         let name = toggle.label.as_str();
         let k = key(MIC, g.name, name);
         ui.push_id(&k, |ui| {
+            ui.add_space(4.);
             if toggle.kind != "toggle" {
                 if let Some(v) = edit(ui, toggle, form.get(&k), false) {
                     form.set(k.clone(), v);
@@ -102,16 +88,7 @@ pub(super) fn settings(
                 return;
             }
             let mut on = enabled(form, g.name, name);
-            if master_switch(
-                ui,
-                header
-                    .filter(|(label, _)| *label == name)
-                    .map(|(_, slot)| slot),
-                &mut on,
-                tr(name),
-            )
-            .changed()
-            {
+            if field_switch(ui, &mut on, tr(name)).changed() {
                 if name == GATE && matches!(form.get(&k), Some(Preference::Choice(_))) {
                     let old = read(form, g.name, LEVEL, 2);
                     form.set(key(MIC, g.name, LEVEL), Preference::Number(old));

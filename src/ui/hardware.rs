@@ -1284,16 +1284,6 @@ impl App {
     }
 
     pub(super) fn product_controls(&mut self, ui: &mut Ui, pid: u16, filter: Option<(&str, &str)>) {
-        self.product_controls_with_header(ui, pid, filter, None);
-    }
-
-    pub(in crate::ui) fn product_controls_with_header(
-        &mut self,
-        ui: &mut Ui,
-        pid: u16,
-        filter: Option<(&str, &str)>,
-        header: Option<(Control, CardHeaderSwitch)>,
-    ) {
         let p = &PRODUCTS[&pid];
         if self.hardware.selected != Some(pid) && !self.hardware.readings.is_empty() {
             // display_profile updates the edit buffer in place. Never seed it
@@ -1419,7 +1409,6 @@ impl App {
             rate_limit,
             views,
             curves,
-            header: None,
         };
         let fly_separate = filter.is_some_and(|(_, group)| group == "Sensitivity")
             && self.fly_stage_row_available(p);
@@ -1446,7 +1435,10 @@ impl App {
             && self.hardware.reading == Some(pid)
             && self.hardware.readings.is_empty()
         {
-            loading_row(ui, tr("Reading device settings…"));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                caption(ui, tr("Reading device settings…"));
+            });
             return;
         }
         if filter.is_some_and(|(_, group)| group == "Polling Rate")
@@ -1482,8 +1474,7 @@ impl App {
                     if c.label() == "Polling" && !performance_card {
                         ui.label(tr("The frequency (Hz) of data updates in a second."));
                     }
-                    let show_name = header.is_none_or(|(owner, _)| owner != *c)
-                        && c.label() != "Polling"
+                    let show_name = c.label() != "Polling"
                         && !group.eq_ignore_ascii_case(c.label())
                         && !(group == "LED Indicator" && matches!(c, Control::Indicator(_)));
                     let initial = match *c {
@@ -1539,9 +1530,9 @@ impl App {
                         if let Value::Oled(crate::catalog::oled::Setting::Active, n) = draft
                             && filter.is_some()
                         {
-                            self.product.oled.select(ui, pid, n, header.filter(|(owner, _)| *owner == *c).map(|(_, slot)| slot));
+                            self.product.oled.select(ui, pid, n);
                         } else if !wheel_card || !wheel_editor(ui, *c, draft) {
-                            value_editor(ui, pid, *c, draft, &mut options, editor_options.for_control(*c, header));
+                            value_editor(ui, pid, *c, draft, &mut options, editor_options);
                         }
                         if !power_card && matches!(c, Control::Threshold(_)) {
                             caption(ui, threshold_status(None, stored));
@@ -1722,7 +1713,7 @@ impl App {
                     caption(ui, trf!("{0} · Manage device lighting is off in Settings.", tr(c.label())));
                     return;
                 }
-                let show_name = header.is_none_or(|(owner, _)| owner != *c) && filter.is_none_or(|(_, group)| {
+                let show_name = filter.is_none_or(|(_, group)| {
                     !(group == "Polling Rate" && c.label() == "Polling"
                         || group.eq_ignore_ascii_case(control_title(pid, *c)))
                 });
@@ -1960,9 +1951,9 @@ impl App {
                 } else if let Value::Oled(crate::catalog::oled::Setting::Active, n) = edit
                     && filter.is_some()
                 {
-                    self.product.oled.select(ui, pid, n, header.filter(|(owner, _)| *owner == *c).map(|(_, slot)| slot));
+                    self.product.oled.select(ui, pid, n);
                 } else if !wheel_card || !menu || !wheel_editor(ui, *c, edit) {
-                    value_editor(ui, pid, *c, edit, &mut options, editor_options.for_control(*c, header));
+                    value_editor(ui, pid, *c, edit, &mut options, editor_options);
                 }
                 if wheel_card && menu && *old != *edit {
                     // Keep the wheel rail stationary throughout a live drag.
@@ -2581,25 +2572,34 @@ struct CardProfiles {
 // Reserve only a compact header slot; the existing editor still owns the
 // toggle, its enabled state, profile actions and completed-edit handling.
 pub(in crate::ui) fn idle_power_heading(ui: &mut Ui, title: &str) {
-    let header = CardHeaderSwitch::reserve(ui, title, None);
-    if let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) {
-        ui.data_mut(|d| d.insert_temp(id.with("idle-power-header"), header));
-    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(crate::i18n::uppercase(title))
+                .size(15.)
+                .color(GREEN),
+        );
+        let (rect, _) = ui.allocate_exact_size(vec2(32., 26.), Sense::hover());
+        if let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) {
+            ui.data_mut(|d| d.insert_temp(id.with("idle-power-header"), rect));
+        }
+    });
+    ui.add_space(6.);
 }
 
 fn idle_power_header_switch(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
     let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) else {
         return false;
     };
-    let Some(header) = ui.data_mut(|d| {
+    let Some(rect) = ui.data_mut(|d| {
         let key = id.with("idle-power-header");
-        let slot = d.get_temp::<CardHeaderSwitch>(key);
-        d.remove::<CardHeaderSwitch>(key);
-        slot
+        let rect = d.get_temp::<Rect>(key);
+        d.remove::<Rect>(key);
+        rect
     }) else {
         return false;
     };
-    header.show(ui, on, label);
+    let mut header = child(ui, rect, "idle-power-header-switch");
+    header_switch(&mut header, on, label);
     true
 }
 
@@ -2648,7 +2648,7 @@ fn card_options(ui: &mut Ui, card: &CardProfiles) {
             caption(ui, detail.as_str());
         }
         for &(label, choice) in &entry.actions {
-            if command(ui, label).clicked() {
+            if ui.button(label).clicked() {
                 let frame = ui.ctx().cumulative_frame_nr();
                 ui.data_mut(|d| d.insert_temp(entry.id, (choice, entry.snapshot, frame)));
                 ui.ctx().request_repaint();
@@ -2672,18 +2672,15 @@ fn card_options(ui: &mut Ui, card: &CardProfiles) {
 pub(in crate::ui) fn end_card_profiles(ui: &mut Ui, id: Id, at: Pos2, tip: &str) {
     let card = ui.data_mut(|d| {
         d.remove::<Id>(card_scope());
-        d.remove::<CardHeaderSwitch>(id.with("idle-power-header"));
+        d.remove::<Rect>(id.with("idle-power-header"));
         d.remove_temp::<CardProfiles>(id).unwrap_or_default()
     });
-    let has_help = !tip.is_empty();
+    let profile_only = tip.is_empty();
     if card.entries.is_empty() && card.model_values.is_empty() {
-        if has_help {
+        if !profile_only {
             help(ui, at, tip);
         }
         return;
-    }
-    if has_help {
-        help(ui, at - vec2(24., 0.), tip);
     }
     let r = Rect::from_center_size(at, Vec2::splat(20.));
     let mut sub = child(ui, r, id.with("help"));
@@ -2692,11 +2689,11 @@ pub(in crate::ui) fn end_card_profiles(ui: &mut Ui, id: Id, at: Pos2, tip: &str)
     sub.visuals_mut().button_frame = false;
     let response = sub
         .menu_button(
-            RichText::new("•••").color(Color32::TRANSPARENT).size(10.),
+            RichText::new("?").color(Color32::TRANSPARENT).size(12.),
             |ui| {
                 ui.set_min_width(186.);
                 ui.set_max_width(312.);
-                if has_help {
+                if !profile_only {
                     ui.label(tip);
                 }
                 // A combined card can include many controls. Keep actions at
@@ -2710,8 +2707,40 @@ pub(in crate::ui) fn end_card_profiles(ui: &mut Ui, id: Id, at: Pos2, tip: &str)
             },
         )
         .response;
-    paint_card_icon(ui, response.rect.center(), response.hovered(), false);
-    response.on_hover_text(tr("Open profile options and device values."));
+    if profile_only {
+        text(
+            ui,
+            response.rect.center(),
+            Align2::CENTER_CENTER,
+            "•••",
+            13.,
+            INK,
+        );
+        response.on_hover_text(tr("Open profile options and device values."));
+        return;
+    }
+    // Paint the same circular treatment as the standard card help icon.
+    ui.painter().circle_filled(
+        response.rect.center(),
+        7.,
+        if response.hovered() {
+            EDGE
+        } else {
+            Color32::from_gray(71)
+        },
+    );
+    text(
+        ui,
+        response.rect.center(),
+        Align2::CENTER_CENTER,
+        "?",
+        12.,
+        Color32::WHITE,
+    );
+    response.on_hover_text(format!(
+        "{tip}\n{}",
+        tr("Open profile options and device values.")
+    ));
 }
 
 fn profile_menu(
@@ -2825,16 +2854,6 @@ fn profile_menu(
         }
         return choice;
     }
-    let numeric_row = !inline
-        && matches!(
-            value,
-            Value::Monitor(_)
-                | Value::MicrophoneVolume(_)
-                | Value::MonitorLevel(_)
-                | Value::Brightness(_)
-                | Value::LimitedBrightness(_)
-                | Value::Camera(_)
-        );
     let mut options = |ui: &mut Ui| {
         if tracking {
             ui.label(tr("Choose the same lift-off distance for all surfaces."));
@@ -2850,80 +2869,71 @@ fn profile_menu(
             };
             ui.label(RichText::new(detail).color(INK));
         } else if show_name && !compact_power_toggle && !switch && !dsp && !gaming && !wheel {
-            let label = tr(control_title(pid, c));
-            if numeric_row && ui.available_width() >= 120. {
-                // Reserve enough space for the options button before laying
-                // out the title. Long translations wrap without pushing it
-                // to a separate row; the slider below keeps its full width.
-                let width = ui.available_width() - 46. - ui.spacing().item_spacing.x;
-                ui.allocate_ui_with_layout(
-                    vec2(width, 25.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_width(width);
-                        let title = if live.is_some() {
-                            RichText::new(label).size(14.).color(GREEN)
-                        } else {
-                            RichText::new(label)
-                        };
-                        ui.add(Label::new(title).wrap());
-                    },
-                );
-            } else if live.is_some() {
-                overline(ui, label);
+            if live.is_some() {
+                overline(ui, tr(control_title(pid, c)));
             } else {
-                ui.label(label);
+                ui.label(tr(control_title(pid, c)));
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.visuals_mut().button_frame = false;
-            ui.menu_button(RichText::new("•••").size(13.), |ui| {
-                ui.visuals_mut().button_frame = true;
-                ui.set_min_width(186.);
-                ui.set_max_width(312.);
-                overline(ui, tr(control_title(pid, c)));
-                if power_detail.is_some() && matches!(c, Control::Threshold(_)) {
-                    caption(
-                        ui,
-                        threshold_status(
-                            live.and_then(|v| match v {
-                                Value::Threshold(n) => Some(n),
-                                _ => None,
-                            }),
-                            stored,
-                        ),
-                    );
-                }
-                if let Some(v) = live {
-                    caption(ui, trf!("On device · {0}", reading(pid, c, v)));
-                }
-                if let Some(v) = stored {
-                    caption(ui, trf!("Saved · {0}", reading(pid, c, v)));
-                }
-                ui.separator();
-                let can_save = savable(pid, c, value);
-                if !can_save && matches!(c, Control::Threshold(_)) {
-                    caption(
-                        ui,
-                        tr("Choose a percentage on the slider to save it to the profile."),
-                    );
-                }
-                let mut item = |title: &str, choice: Choice| {
-                    if command(ui, title).clicked() {
-                        action = choice;
-                        ui.close();
+            ui.menu_button(
+                RichText::new(
+                    if tracking || wheel || performance || power_detail.is_some() {
+                        "❔"
+                    } else {
+                        "•••"
+                    },
+                )
+                .size(13.),
+                |ui| {
+                    ui.visuals_mut().button_frame = true;
+                    ui.set_min_width(186.);
+                    ui.set_max_width(312.);
+                    overline(ui, tr(control_title(pid, c)));
+                    if power_detail.is_some() && matches!(c, Control::Threshold(_)) {
+                        caption(
+                            ui,
+                            threshold_status(
+                                live.and_then(|v| match v {
+                                    Value::Threshold(n) => Some(n),
+                                    _ => None,
+                                }),
+                                stored,
+                            ),
+                        );
                     }
-                };
-                if can_save {
-                    item(tr("Save to profile"), Choice::Save);
-                }
-                if stored.is_some_and(|v| v != value) {
-                    item(tr("Load saved value"), Choice::Load);
-                }
-                if live.is_some_and(|v| v != value) {
-                    item(tr("Use device value"), Choice::Device);
-                }
-            })
+                    if let Some(v) = live {
+                        caption(ui, trf!("On device · {0}", reading(pid, c, v)));
+                    }
+                    if let Some(v) = stored {
+                        caption(ui, trf!("Saved · {0}", reading(pid, c, v)));
+                    }
+                    ui.separator();
+                    let can_save = savable(pid, c, value);
+                    if !can_save && matches!(c, Control::Threshold(_)) {
+                        caption(
+                            ui,
+                            tr("Choose a percentage on the slider to save it to the profile."),
+                        );
+                    }
+                    let mut item = |title: &str, choice: Choice| {
+                        if ui.button(title).clicked() {
+                            action = choice;
+                            ui.close();
+                        }
+                    };
+                    if can_save {
+                        item(tr("Save to profile"), Choice::Save);
+                    }
+                    if stored.is_some_and(|v| v != value) {
+                        item(tr("Load saved value"), Choice::Load);
+                    }
+                    if live.is_some_and(|v| v != value) {
+                        item(tr("Use device value"), Choice::Device);
+                    }
+                },
+            )
             .response
             .on_hover_text(trf!("{0} · Profile options", tr(c.label())));
         });
@@ -3077,155 +3087,6 @@ pub(super) fn reading(pid: u16, c: Control, value: Value) -> String {
     }
 }
 
-/// Only verified card-level switches qualify. The group must have exactly
-/// one hardware control, or an explicitly recognized master plus its level.
-pub(in crate::ui) fn header_control(
-    p: &crate::catalog::Product,
-    tab: &str,
-    group: &str,
-) -> Option<Control> {
-    let pid = p.pid;
-    if group == "Sensitivity" && tab == "Performance" && !crate::catalog::two_way_dpi(pid) {
-        let stages = p
-            .controls
-            .iter()
-            .copied()
-            .find(|c| matches!(c, Control::Stages { .. }));
-        return if crate::catalog::can_resize_stages(pid) && stages.is_some() {
-            stages
-        } else if crate::catalog::local_stages(pid) && stages.is_none() {
-            p.controls
-                .iter()
-                .copied()
-                .find(|c| matches!(c, Control::Dpi { .. }))
-        } else {
-            None
-        };
-    }
-    if matches!(
-        group,
-        "Scroll Wheel"
-            | "Gaming Mode"
-            | "Brightness"
-            | "Effects"
-            | "Circularity Mode"
-            | "D-pad Directions"
-    ) {
-        return None;
-    }
-    let mut controls = p
-        .controls
-        .iter()
-        .copied()
-        .filter(|c| c.tab_for(pid) == tab && control_group(*c) == group);
-    let first = controls.next()?;
-    let multiple = controls.next().is_some();
-    // A separate switch and level belong to the same master card only
-    // where the existing protocol explicitly models that relationship.
-    let c = if multiple {
-        use crate::catalog::{sidetone, sound, timers};
-        let mut masters = p.controls.iter().copied().filter(|c| {
-            c.tab_for(pid) == tab
-                && control_group(*c) == group
-                && matches!(
-                    c,
-                    Control::Sidetone(sidetone::Field::Enabled)
-                        | Control::Sound(sound::Setting::Sidetone | sound::Setting::Power)
-                        | Control::Timer(timers::Field::Dim | timers::Field::Automatic, _)
-                        | Control::Oled(crate::catalog::oled::Setting::Active)
-                        | Control::SilenceDetection
-                        | Control::MicMute
-                        | Control::MicrophoneMute
-                        | Control::Camera(crate::catalog::camera::Property::Isp(
-                            crate::catalog::camera::Feature::Hdr
-                        ))
-                )
-        });
-        let candidate = masters.next()?;
-        if masters.next().is_some() {
-            return None;
-        }
-        candidate
-    } else {
-        first
-    };
-    if c.read_only() {
-        return None;
-    }
-    use crate::catalog::{
-        display::Panel,
-        dsp::{Field, Setting},
-    };
-    let eligible = match (c, starting_value(pid, c)) {
-        (Control::Processor(Field::Multi | Field::Dial | Field::Eq), _) => false,
-        (
-            Control::Processor(_),
-            Some(Value::Processor(
-                Setting::Switch(_)
-                | Setting::Gate(_)
-                | Setting::Compressor(_)
-                | Setting::Suppression { .. }
-                | Setting::Reverb { .. }
-                | Setting::DeEsser(_),
-            )),
-        ) => true,
-        (
-            Control::FreeSpin
-            | Control::Handedness(_)
-            | Control::FunctionRow { .. }
-            | Control::BladeGame
-            | Control::GameMode { .. },
-            _,
-        ) => false,
-        (
-            Control::System(
-                crate::catalog::system::Field::Charge | crate::catalog::system::Field::AutoPair,
-            ),
-            _,
-        ) => true,
-        (Control::Tracking, _) => {
-            crate::catalog::calibration::Family::for_pid(pid).is_some_and(|f| f.maximum().is_some())
-        }
-        (Control::Oled(crate::catalog::oled::Setting::Active), _) => true,
-        (Control::Display(_), Some(Value::Panel(Panel::Counter(_) | Panel::Enabled(_)))) => true,
-        (Control::Camera(prop), _)
-            if (!multiple
-                || prop
-                    == crate::catalog::camera::Property::Isp(
-                        crate::catalog::camera::Feature::Hdr,
-                    ))
-                && !camera::covers(pid, c) =>
-        {
-            use crate::catalog::camera::Property;
-            matches!(prop, Property::Focus | Property::Exposure)
-                && matches!(prop.draft(pid), Some(Value::Optics(d)) if d.auto.is_some())
-                || matches!(prop, Property::Isp(f) if f.toggle())
-                || prop == Property::LowLight
-        }
-        (
-            Control::SilenceTimeout | Control::Sound(crate::catalog::sound::Setting::Idle),
-            Some(Value::Sleep(_)),
-        ) => power::zero_disables(pid),
-        (
-            _,
-            Some(
-                Value::Toggle(_)
-                | Value::Haptics { .. }
-                | Value::Motors(_)
-                | Value::Optimizer(_)
-                | Value::Cancellation { .. }
-                | Value::Rotation(..)
-                | Value::Dynamic(_),
-            ),
-        ) => true,
-        (
-            Control::Sidetone(_) | Control::Sound(crate::catalog::sound::Setting::SideLevel),
-            Some(Value::MonitorLevel(_)),
-        ) => pid == crate::catalog::kraken::INLINE,
-        _ => false,
-    };
-    eligible.then_some(c)
-}
 pub(crate) fn control_group(c: Control) -> &'static str {
     match c {
         Control::BladeGame | Control::GameMode { .. } => crate::catalog::gaming::TITLE,
@@ -3790,15 +3651,6 @@ struct EditorOptions {
     rate_limit: u16,
     views: crate::catalog::camera::Views,
     curves: crate::catalog::dsp::Presets,
-    header: Option<CardHeaderSwitch>,
-}
-impl EditorOptions {
-    fn for_control(mut self, c: Control, header: Option<(Control, CardHeaderSwitch)>) -> Self {
-        self.header = header
-            .filter(|(owner, _)| *owner == c)
-            .map(|(_, slot)| slot);
-        self
-    }
 }
 fn value_editor(
     ui: &mut Ui,
@@ -3811,7 +3663,6 @@ fn value_editor(
         rate_limit,
         views,
         curves,
-        header,
     }: EditorOptions,
 ) {
     if matches!(c, Control::BladeGame | Control::GameMode { .. }) {
@@ -3820,11 +3671,11 @@ fn value_editor(
     }
     match (c, edit) {
         (Control::SmartDimming, Value::SmartDimming(on, level)) => {
-            header_row(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.;
-                leading_header_switch(ui, on, tr("SMART DIMMING"));
+                field_switch(ui, on, tr("SMART DIMMING"));
                 if crate::catalog::smart_dimming::unofficial_native(pid) {
-                    crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.show_inline(ui);
+                    crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.show(ui);
                 }
             });
             caption(
@@ -3840,7 +3691,7 @@ fn value_editor(
         (Control::Ports, Value::Ports(p)) => super::ports::edit(ui, pid, p),
         (Control::CoolingLights, Value::CoolingLights(x, y)) => super::cooler::levels(ui, x, y),
         (Control::Cooler(part), Value::Cooler(v)) => super::cooler::modes(ui, part, v),
-        (Control::Processor(s), Value::Processor(v)) => dsp::editor(ui, pid, s, v, &curves, header),
+        (Control::Processor(s), Value::Processor(v)) => dsp::editor(ui, pid, s, v, &curves),
         (Control::Camera(_), Value::Framing(v)) => camera::framing(ui, v, views),
         #[cfg(not(target_os = "macos"))]
         (Control::BoardColor(_), Value::BoardColor(rgb)) => {
@@ -3849,9 +3700,10 @@ fn value_editor(
             }
         }
         (Control::BluetoothLight, Value::LimitedBrightness(level)) => {
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
             let mut pct = ((u16::from(*level) * 100 + 76) / 153) as u8;
             let old = pct;
-            card_slider(ui, "light", &mut pct, 0..=100, true);
+            slider(ui, b.min, b.width(), "light", &mut pct, 0..=100, true);
             if pct != old {
                 *level = ((u16::from(pct) * 153 + 50) / 100) as u8;
             }
@@ -3865,10 +3717,20 @@ fn value_editor(
             Control::Sound(crate::catalog::sound::Setting::Haptic),
             Value::Haptics { enabled, level },
         ) => {
-            master_switch(ui, header, enabled, tr("Enabled"));
+            field_switch(ui, enabled, tr("Enabled"));
             ui.add_enabled_ui(*enabled, |ui| {
                 if pid == 0x51a {
-                    card_slider(ui, "nari-intensity", level, 20..=100, *enabled);
+                    let (b, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                    slider(
+                        ui,
+                        b.min,
+                        b.width(),
+                        "nari-intensity",
+                        level,
+                        20..=100,
+                        *enabled,
+                    );
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         for (n, label) in [(1, tr("Low")), (2, tr("Medium")), (3, tr("High"))] {
@@ -3898,13 +3760,15 @@ fn value_editor(
             amount(ui, "perception", value, 0..=100, 1, "%", true);
         }
         (Control::Haptics, Value::Haptics { enabled, level }) => {
-            if master_switch(ui, header, enabled, tr("Enabled")).changed()
+            if field_switch(ui, enabled, tr("Enabled")).changed()
                 && matches!(pid, 0xf45 | 0x567 | 0x568 | 0x59f)
             {
                 *level = if *enabled { 4 } else { 0 };
             }
             if *enabled {
-                card_slider(ui, "intensity", level, 1..=6, true);
+                let (b, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                slider(ui, b.min, b.width(), "intensity", level, 1..=6, true);
             }
         }
         (
@@ -3917,7 +3781,7 @@ fn value_editor(
                 if on {
                     ui.data_mut(|d| d.insert_temp(key, *seconds));
                 }
-                if master_switch(ui, header, &mut on, tr("Enabled")).changed() {
+                if field_switch(ui, &mut on, tr("Enabled")).changed() {
                     *seconds = if on {
                         ui.data(|d| d.get_temp::<u16>(key))
                             .filter(|&s| s != 0 && power::valid_silence_timeout(pid, s))
@@ -3940,7 +3804,9 @@ fn value_editor(
                 ui.label(tr("Enter power saving mode after (minutes)"));
                 let mut n = (*seconds / 60).clamp(15, 60) as u8;
                 let initial = n;
-                card_slider(ui, "sleep-min", &mut n, 15..=60, true);
+                let (b, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                slider(ui, b.min, b.width(), "sleep-min", &mut n, 15..=60, true);
                 if n != initial {
                     *seconds = u16::from(n) * 60;
                 }
@@ -3949,29 +3815,31 @@ fn value_editor(
         (Control::Sound(_), Value::Sleep(sec)) => {
             let mut minutes = (*sec / 60) as u8;
             let initial = minutes;
-            card_slider(ui, "minutes", &mut minutes, 15..=60, true);
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+            slider(ui, b.min, b.width(), "minutes", &mut minutes, 15..=60, true);
             if minutes != initial {
                 *sec = u16::from(minutes) * 60;
             }
         }
         (Control::AudioEnhancement, Value::AudioEnhancement(eq)) => nommo::editor(ui, eq),
         (_, Value::MicrophoneVolume(value) | Value::Monitor(value)) => {
-            card_slider(ui, "monitor", value, 0..=100, true);
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+            slider(ui, b.min, b.width(), "monitor", value, 0..=100, true);
         }
-        (Control::Display(f), Value::Panel(v)) => display::editor(ui, pid, f, v, header),
-        (Control::Camera(p), Value::Optics(v)) => camera::dial(ui, p, v, header),
+        (Control::Display(f), Value::Panel(v)) => display::editor(ui, pid, f, v),
+        (Control::Camera(p), Value::Optics(v)) => camera::dial(ui, p, v),
         (Control::Camera(_), Value::Picture(pic)) => camera::editor(ui, pid, pic),
         (Control::Camera(_), Value::Camera(value)) => {
-            card_slider(ui, "image", value, 0..=255, true);
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+            slider(ui, b.min, b.width(), "image", value, 0..=255, true);
         }
         (Control::Gamepad(setting), Value::Trigger(t)) => {
             use crate::catalog::gamepad::Trigger;
             let mut digital = t.digital();
-            if let Some(next) =
-                option_strip(ui, &[tr("Analog"), tr("Digital")], usize::from(digital))
-            {
-                digital = next != 0;
-            }
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut digital, false, tr("Analog"));
+                ui.selectable_value(&mut digital, true, tr("Digital"));
+            });
             if digital != t.digital() {
                 let local = ui.id().with("previous-trigger");
                 let previous = ui.data_mut(|data| {
@@ -3998,15 +3866,16 @@ fn value_editor(
                 Trigger::Analog { start, end } => trigger_range(ui, start, end),
                 Trigger::Digital { point, rapid } => {
                     ui.label(tr("Actuation point (%)"));
-                    card_slider(ui, "actuation", point, 1..=100, true);
+                    let (b, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                    slider(ui, b.min, b.width(), "actuation", point, 1..=100, true);
                     field_switch(ui, rapid, tr("Rapid Trigger"));
                 }
             }
         }
         (Control::Gamepad(_), Value::UsbMode(current)) => {
             for mode in crate::catalog::gamepad::UsbMode::MODES {
-                radio_value(
-                    ui,
+                ui.radio_value(
                     current,
                     mode,
                     format!("{}   ·   {}", tr(mode.label()), mode.shortcut()),
@@ -4021,7 +3890,7 @@ fn value_editor(
             if enabled {
                 ui.data_mut(|d| d.insert_temp(key, *steps));
             }
-            if master_switch(ui, header, &mut enabled, tr("Enabled")).changed() {
+            if field_switch(ui, &mut enabled, tr("Enabled")).changed() {
                 *steps = if enabled {
                     ui.data(|d| d.get_temp(key)).unwrap_or([4; 4])
                 } else {
@@ -4083,7 +3952,7 @@ fn value_editor(
                 tr("Choose how the D-pad handles opposite directions pressed together."),
             );
             for &option in crate::catalog::gamepad::socd_options(pid) {
-                radio_value(ui, mode, option, tr(option.label()));
+                ui.radio_value(mode, option, tr(option.label()));
             }
         }
         (Control::PerformanceMode, Value::PerformanceMode(mode)) => cooling::editor(ui, pid, mode),
@@ -4127,7 +3996,7 @@ fn value_editor(
             });
         }
         (Control::System(_), Value::Optimizer(rule)) => {
-            if master_switch(ui, header, &mut rule.enabled, tr("Enabled")).changed()
+            if field_switch(ui, &mut rule.enabled, tr("Enabled")).changed()
                 && !rule.enabled
                 && let Some(full) = rule.full.as_mut()
             {
@@ -4164,7 +4033,8 @@ fn value_editor(
             }
         }
         (Control::GameChat, Value::MonitorLevel(n)) => {
-            card_slider(ui, "game-chat", n, 0..=20, true);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+            slider(ui, r.min, r.width(), "game-chat", n, 0..=20, true);
             if command(ui, tr("Center")).clicked() {
                 *n = 10;
             }
@@ -4212,22 +4082,15 @@ fn value_editor(
             Control::Listening(crate::catalog::listening::Field::NommoSource),
             Value::AudioMode(mode),
         ) => {
-            let choices = crate::catalog::listening::Field::NommoSource.choices();
-            let labels = choices
-                .iter()
-                .map(|choice| tr(choice.label()))
-                .collect::<Vec<_>>();
-            let selected = choices
-                .iter()
-                .position(|choice| *choice == *mode)
-                .unwrap_or(choices.len());
-            if let Some(next) = option_strip(ui, &labels, selected) {
-                *mode = choices[next];
-            }
+            ui.horizontal_wrapped(|ui| {
+                for &choice in crate::catalog::listening::Field::NommoSource.choices() {
+                    ui.selectable_value(mode, choice, tr(choice.label()));
+                }
+            });
         }
         (Control::Listening(f), Value::AudioMode(mode)) => {
             for &m in f.choices() {
-                radio_value(ui, mode, m, tr(m.label()));
+                ui.radio_value(mode, m, tr(m.label()));
             }
             if f == crate::catalog::listening::Field::Source {
                 caption(
@@ -4259,7 +4122,7 @@ fn value_editor(
             }
             let mut on = *state != 0;
             ui.horizontal_wrapped(|ui| {
-                master_switch(ui, header, &mut on, tr("Enabled"));
+                field_switch(ui, &mut on, tr("Enabled"));
                 ui.add_enabled_ui(on, |ui| {
                     ui.selectable_value(&mut mode, ANC, "ANC");
                     ui.selectable_value(&mut mode, AMBIENT, tr("Ambient"));
@@ -4268,7 +4131,17 @@ fn value_editor(
             *state = if on { mode } else { 0 };
             if adjustable(pid) {
                 if *state == ANC {
-                    card_slider(ui, "anc-level", &mut strength, 1..=10, true);
+                    let (b, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                    slider(
+                        ui,
+                        b.min,
+                        b.width(),
+                        "anc-level",
+                        &mut strength,
+                        1..=10,
+                        true,
+                    );
                 }
                 *level = if *state == ANC { strength } else { 0 };
             }
@@ -4296,7 +4169,7 @@ fn value_editor(
                     ui.data_mut(|d| d.insert_temp(memory, *n));
                 }
                 let mut on = *n > 0;
-                if master_switch(ui, header, &mut on, tr("Enabled")).changed() {
+                if field_switch(ui, &mut on, tr("Enabled")).changed() {
                     *n = if on {
                         ui.data(|d| d.get_temp::<u8>(memory)).unwrap_or(8)
                     } else {
@@ -4307,7 +4180,16 @@ fn value_editor(
             let mut v = sidetone::display(pid, *n);
             let before = v;
             let max = if sidetone::percentage(pid) { 100 } else { 15 };
-            card_slider(ui, "monitor-volume", &mut v, 0..=max, true);
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+            slider(
+                ui,
+                b.min,
+                b.width(),
+                "monitor-volume",
+                &mut v,
+                0..=max,
+                true,
+            );
             if before != v
                 && let Some(value) = sidetone::raw(pid, v)
             {
@@ -4315,7 +4197,8 @@ fn value_editor(
             }
         }
         (Control::Prompt(crate::catalog::prompts::Setting::Volume), Value::MonitorLevel(n)) => {
-            card_slider(ui, "voice-prompt-volume", n, 1..=15, true);
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+            slider(ui, b.min, b.width(), "voice-prompt-volume", n, 1..=15, true);
         }
         (
             Control::Valkyrie(crate::catalog::valkyrie::Setting::Sidetone(max)),
@@ -4373,8 +4256,7 @@ fn value_editor(
                     let mut enabled = *raw & (1 << i) != 0;
                     let last = enabled && raw.count_ones() == 1;
                     if ui
-                        .add_enabled_ui(!last, |ui| check_option(ui, &mut enabled, tr(label)))
-                        .inner
+                        .add_enabled(!last, Checkbox::new(&mut enabled, tr(label)))
                         .changed()
                     {
                         *raw ^= 1 << i;
@@ -4382,7 +4264,7 @@ fn value_editor(
                 }
             } else {
                 for &(option, label) in s.options() {
-                    radio_value(ui, raw, option, tr(label));
+                    ui.radio_value(raw, option, tr(label));
                 }
             }
         }
@@ -4394,7 +4276,7 @@ fn value_editor(
         (Control::Dpi { max, .. }, value @ Value::Dpi(..))
         | (Control::Stages { max, .. }, value @ Value::Stages { .. }) => {
             let prior = *value;
-            sensitivity::catalog(ui, pid, max, value, options, header);
+            sensitivity::catalog(ui, pid, max, value, options);
             // The editor only draws active rows. An untouched hidden row
             // in a hardware report must not trigger a stage-table write.
             if let (
@@ -4418,10 +4300,8 @@ fn value_editor(
         (_, Value::Polling(hz)) => {
             polling_editor(ui, pid, c, hz, rate_limit);
         }
-        (Control::Rotation, Value::Rotation(on, degrees)) => {
-            sensor::rotation(ui, on, degrees, header)
-        }
-        (Control::Dynamic, Value::Dynamic(config)) => sensor::dynamic(ui, config, header),
+        (Control::Rotation, Value::Rotation(on, degrees)) => sensor::rotation(ui, on, degrees),
+        (Control::Dynamic, Value::Dynamic(config)) => sensor::dynamic(ui, config),
         (Control::SurfaceTracking, Value::SurfaceTracking(level)) => {
             let mut manual = level.is_some();
             let id = ui.id().with(("lift-off", pid));
@@ -4439,7 +4319,9 @@ fn value_editor(
             }
             if let Some(n) = level {
                 ui.label(tr("Lift-off range"));
-                card_slider(ui, "lift-off-range", n, 1..=10, true);
+                let (b, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                slider(ui, b.min, b.width(), "lift-off-range", n, 1..=10, true);
             }
         }
         (Control::Tracking, Value::Tracking(sensor)) => {
@@ -4449,19 +4331,9 @@ fn value_editor(
             };
             let mut asymmetric = matches!(sensor, Asymmetric { .. });
             let id = ui.id().with(("calibration", pid));
-            let changed = family.maximum().is_some()
-                && if let Some(header) = header {
-                    header
-                        .dynamic(
-                            ui,
-                            &mut asymmetric,
-                            tr("Smart Tracking"),
-                            tr("Asymmetric Cut-Off"),
-                        )
-                        .on_hover_text(tr("Set independent lift-off and landing distances."))
-                        .changed()
-                } else {
-                    ui.horizontal_wrapped(|ui| {
+            if family.maximum().is_some()
+                && ui
+                    .horizontal_wrapped(|ui| {
                         let changed =
                             check_option(ui, &mut asymmetric, tr("Enable Asymmetric Cut-off"))
                                 .changed();
@@ -4474,8 +4346,7 @@ fn value_editor(
                         changed
                     })
                     .inner
-                };
-            if changed {
+            {
                 let was = *sensor;
                 *sensor = ui.data_mut(|d| {
                     d.insert_temp(id.with(!asymmetric), was);
@@ -4571,23 +4442,23 @@ fn value_editor(
                 *gaming = i != 0;
             }
         }
-        (Control::MicMute | Control::MicrophoneMute, Value::Toggle(muted)) if header.is_some() => {
-            // The wire value is mute, the card-level switch is microphone on.
-            // Only invert the presentation, never the stored/protocol value.
-            let mut enabled = !*muted;
-            if master_switch(ui, header, &mut enabled, tr("Enabled")).changed() {
-                *muted = !enabled;
-            }
-        }
-        (_, Value::Toggle(on)) if header.is_some() => {
-            master_switch(ui, header, on, tr(control_title(pid, c)));
-        }
         (_, Value::Toggle(on)) if idle_power_toggle(pid, c) => {
             idle_power_switch(ui, on, tr(control_title(pid, c)));
         }
         (_, Value::Toggle(on)) => {
-            let label = if *on { tr("On") } else { tr("Off") };
-            field_switch(ui, on, label);
+            ui.horizontal(|ui| {
+                let (b, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
+                toggle(ui, b.min, "enabled", on);
+                if ui
+                    .add(
+                        eframe::egui::Label::new(if *on { tr("On") } else { tr("Off") })
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    *on = !*on;
+                }
+            });
         }
         (Control::Timer(which, _), Value::Sleep(seconds)) => {
             use crate::catalog::timers::{Field, PRESETS, Range};
@@ -4602,8 +4473,12 @@ fn value_editor(
                 Range::Minutes(min, max) => {
                     let mut n = (*seconds / 60).clamp(u16::from(min), u16::from(max)) as u8;
                     let initial = n;
-                    card_slider(
+                    let (b, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                    slider(
                         ui,
+                        b.min,
+                        b.width(),
                         if which.dim() {
                             "dim-after-min"
                         } else {
@@ -4633,9 +4508,10 @@ fn value_editor(
         }
         (_, Value::Sleep(seconds)) => {
             let minutes = (*seconds as f32 / 60.).round() as u16;
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
             let mut n = minutes.clamp(1, 15) as u8;
             let initial = n;
-            card_slider(ui, "sleep-min", &mut n, 1..=15, true);
+            slider(ui, b.min, b.width(), "sleep-min", &mut n, 1..=15, true);
             if n != initial {
                 *seconds = u16::from(n) * 60;
             }
@@ -4649,7 +4525,9 @@ fn value_editor(
                 } else {
                     "threshold-atheris"
                 };
-                card_slider(ui, id, &mut percent, min..=max, true);
+                let (b, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                slider(ui, b.min, b.width(), id, &mut percent, min..=max, true);
                 if old != percent
                     && let Some(raw) = power::threshold_raw(pid, percent.into())
                 {
@@ -4689,14 +4567,14 @@ fn value_editor(
         (Control::DischargeCurve, Value::Chemistry(kind)) => {
             ui.horizontal_wrapped(|ui| {
                 for option in crate::catalog::power::Chemistry::OPTIONS {
-                    radio_value(ui, kind, option, tr(option.name()));
+                    ui.radio_value(kind, option, tr(option.name()));
                 }
             });
         }
         (_, Value::Indicator(mode)) => {
             ui.vertical(|ui| {
                 for m in 1..=3 {
-                    radio_value(ui, mode, m, notice(Value::Indicator(m).display()));
+                    ui.radio_value(mode, m, notice(Value::Indicator(m).display()));
                 }
             });
         }
@@ -4717,7 +4595,7 @@ fn value_editor(
             };
             let key = ui.id().with(("pad-level", c.label()));
             let mut on = raw != 0 || mixed;
-            if field_switch(ui, &mut on, tr("Enabled")).changed() {
+            if ui.checkbox(&mut on, tr("Enabled")).changed() {
                 raw = if on {
                     ui.data(|d| d.get_temp::<u8>(key)).unwrap_or(255)
                 } else {
@@ -4730,9 +4608,10 @@ fn value_editor(
                     tr("The two levels differ. Adjust the slider to set both."),
                 );
             }
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
             let mut pc = (u16::from(raw) * 100).div_ceil(255) as u8;
             let was = pc;
-            card_slider(ui, "pad-level", &mut pc, 0..=100, true);
+            slider(ui, b.min, b.width(), "pad-level", &mut pc, 0..=100, true);
             if pc != was {
                 raw = (u16::from(pc) * 255 / 100) as u8;
             }
@@ -4783,9 +4662,10 @@ fn value_editor(
             }
         }
         (_, Value::Brightness(level)) => {
+            let (b, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
             let mut percent = ((u16::from(*level) * 100 + 127) / 255) as u8;
             let initial = percent;
-            card_slider(ui, "level", &mut percent, 0..=100, true);
+            slider(ui, b.min, b.width(), "level", &mut percent, 0..=100, true);
             if percent != initial {
                 *level = ((u16::from(percent) * 255 + 50) / 100) as u8;
             }
@@ -4797,45 +4677,6 @@ fn value_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shared_header_targets_only_eligible_card_masters() {
-        assert!(matches!(
-            header_control(&PRODUCTS[&0xa7], "Performance", "Sensitivity"),
-            Some(Control::Stages { .. })
-        ));
-        assert!(matches!(
-            header_control(&PRODUCTS[&0x46], "Performance", "Sensitivity"),
-            Some(Control::Dpi { .. })
-        ));
-        assert_eq!(
-            header_control(&PRODUCTS[&0xc7], "Performance", "Sensitivity"),
-            None
-        );
-        assert_eq!(
-            header_control(&PRODUCTS[&0xa7], "Customize", "Scroll Wheel"),
-            None
-        );
-        assert_eq!(
-            header_control(&PRODUCTS[&0x58e], "Effects", "Noise Gate"),
-            Some(Control::Processor(crate::catalog::dsp::Field::Gate))
-        );
-        for p in PRODUCTS.values() {
-            for &c in &p.controls {
-                let tab = c.tab_for(p.pid);
-                let group = control_group(c);
-                if matches!(c, Control::Oled(crate::catalog::oled::Setting::Active)) {
-                    assert_eq!(header_control(p, tab, group), Some(c));
-                }
-                if let Some(master) = header_control(p, tab, group) {
-                    assert!(p.controls.contains(&master));
-                    assert_eq!(master.tab_for(p.pid), tab);
-                    assert_eq!(control_group(master), group);
-                    assert!(!master.read_only());
-                }
-            }
-        }
-    }
 
     #[test]
     fn argb_live_rows_require_every_active_port() {
@@ -5395,53 +5236,6 @@ mod tests {
                 assert!(!app.writes.in_progress() && app.pending.is_none());
                 assert!(app.library == original_library);
             }
-        }
-    }
-
-    #[test]
-    fn numeric_profile_menu_stays_beside_its_title_in_compact_cards() {
-        let ctx = Context::default();
-        let c = Control::HapticZone(crate::catalog::freyja::Zone::LeftLeg);
-        let pid = 0xf45;
-        let name = tr(control_title(pid, c));
-        for width in [180., 520.] {
-            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-                let mut card = child(
-                    ui,
-                    rect(Pos2::ZERO, 0., 0., width, 200.),
-                    "numeric-profile-row",
-                );
-                let value = Value::Monitor(50);
-                assert!(
-                    profile_menu(
-                        &mut card,
-                        pid,
-                        c,
-                        value,
-                        Some(value),
-                        Some(value),
-                        (true, false),
-                    ) == Choice::Keep
-                );
-            });
-            let find = |label: &str| {
-                frame
-                    .shapes
-                    .iter()
-                    .find_map(|item| match &item.shape {
-                        Shape::Text(t) if t.galley.text() == label => {
-                            Some(t.visual_bounding_rect())
-                        }
-                        _ => None,
-                    })
-                    .expect("numeric profile row label")
-            };
-            let title = find(name);
-            let menu = find("•••");
-            assert!(title.right() < menu.left());
-            assert!(menu.center().y >= title.top() - 4.);
-            assert!(menu.center().y <= title.bottom() + 4.);
-            assert!(menu.right() <= width);
         }
     }
 

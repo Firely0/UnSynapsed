@@ -114,15 +114,20 @@ impl App {
             );
         }
         let a = a + vec2(0., 36.);
-        text(
+        let smart = text(
             ui,
-            a + vec2(40. + 32. + HEADER_SWITCH_GAP, 159.),
+            a + vec2(40., 159.),
             Align2::LEFT_CENTER,
             tr("SMART POLLING RATE SWITCHER"),
             13.,
             INK,
         );
-        toggle(ui, a + vec2(40., 150.), "smart", &mut self.p.smart);
+        toggle(
+            ui,
+            pos2((smart.right() + 14.).max(a.x + 255.), a.y + 149.),
+            "smart",
+            &mut self.p.smart,
+        );
         fit_label(
             ui,
             rect(a, 40., 169., 520., 39.),
@@ -267,14 +272,22 @@ impl App {
             self.shared_rate_panel(ui, cap, tr("POLLING CAP"));
             return;
         }
-        let title = panel_at_switch(
+        let title = panel_at(
             ui,
             rect(cap, 0., 0., 600., 158.),
             tr("POLLING CAP"),
             tr("Reduce polling on battery while UnSynapsed is running. Charging suspends the cap."),
         );
-        toggle(ui, cap + vec2(40., 33.), "eco", &mut self.p.eco);
-        let at = pos2(title.right() + 10., title.center().y);
+        toggle(
+            ui,
+            pos2((title.right() + 14.).max(cap.x + 153.), cap.y + 33.),
+            "eco",
+            &mut self.p.eco,
+        );
+        let at = pos2(
+            (title.right() + 14.).max(cap.x + 153.) + 42.,
+            title.center().y,
+        );
         crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show_compact(
             ui,
             at,
@@ -356,13 +369,18 @@ impl App {
         let mut l = l.unwrap_or_else(|| Light::for_zone(zone));
         let before = l;
         let mut on = !l.disabled;
-        panel_at_switch(
+        let title = panel_at(
             ui,
             rect(o, 0., 0., 600., 167.),
             tr("BRIGHTNESS"),
             tr("Choose a mouse zone under … or Advanced Effects."),
         );
-        toggle(ui, o + vec2(40., 33.), "brightness", &mut on);
+        toggle(
+            ui,
+            pos2((title.right() + 14.).max(o.x + 140.), o.y + 33.),
+            "brightness",
+            &mut on,
+        );
         l.disabled = !on;
         slider(
             ui,
@@ -462,7 +480,7 @@ impl App {
         let mut sub = child(ui, rect(a, 40., top, 520., 348. - top), "effects");
         let (copy, both) = sub
             .horizontal_wrapped(|ui| {
-                preset::effect_combo_compact(ui, "effect", tr(FX[l.effect as usize]), |ui| {
+                preset::effect_combo(ui, "effect", tr(FX[l.effect as usize]), |ui| {
                     for (i, s) in FX.iter().enumerate() {
                         if !Light::available(i as u8, false) {
                             continue;
@@ -597,7 +615,7 @@ impl App {
         }
         {
             let a = a + vec2(0., 370.);
-            let title = panel_at_switch(
+            let title = panel_at(
                 ui,
                 rect(a, 0., 0., 600., 207.),
                 tr("SMART DIMMING"),
@@ -605,14 +623,11 @@ impl App {
                     "Applies a temporary brightness reduction on wireless connections during pointer movement.",
                 ),
             );
+            let x = (title.right() + 14.).max(a.x + 169.);
             if on {
-                toggle(ui, a + vec2(40., 33.), "dimming", &mut p.dim);
+                toggle(ui, pos2(x, a.y + 33.), "dimming", &mut p.dim);
             } else {
-                let at = a + vec2(40., 33.);
-                ui.painter()
-                    .rect_filled(Rect::from_min_size(at, vec2(32., 18.)), 9, EDGE);
-                ui.painter().circle_filled(at + vec2(9., 9.), 7., PANEL);
-                label_at(ui, a, title.right() + 14. - a.x, 42., tr("Brightness off"));
+                label_at(ui, a, x - a.x, 42., tr("Brightness off"));
             }
             fit_label(
                 ui,

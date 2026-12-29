@@ -15,10 +15,8 @@ fn visible_for_sampling(ui: &Ui) -> bool {
 
 fn units(ui: &mut Ui, rpm: &mut bool) {
     ui.label(tr("Display"));
-    let mut selected = usize::from(*rpm);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(136.), 36.), Sense::hover());
-    segments(ui, r, "fan-display-units", &["%", "RPM"], &mut selected);
-    *rpm = selected == 1;
+    ui.selectable_value(rpm, false, "%");
+    ui.selectable_value(rpm, true, "RPM");
 }
 
 fn presets(ui: &mut Ui, pid: u16, program: &mut Program) {
@@ -33,35 +31,21 @@ fn curve(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, fahrenhei
         ui.horizontal_wrapped(|ui| units(ui, rpm));
         presets(ui, pid, program);
     }
-    ui.label(tr("Temperature"));
-    let sources = vent::sources(pid);
-    let labels = sources
-        .iter()
-        .map(|sensor| tr(sensor.name()))
-        .collect::<Vec<_>>();
-    let selected = sources
-        .iter()
-        .position(|sensor| *sensor == program.source)
-        .unwrap_or(sources.len());
-    if let Some(i) = option_strip(ui, &labels, selected) {
-        program.source = sources[i];
-    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("Temperature"));
+        for &sensor in vent::sources(pid) {
+            ui.selectable_value(&mut program.source, sensor, tr(sensor.name()));
+        }
+    });
     super::performance::graph::external(ui, pid, program, *rpm, fahrenheit);
 }
 
 fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
-    let modes = vent::modes(pid);
-    let labels = modes
-        .iter()
-        .map(|mode| tr(mode.label(pid)))
-        .collect::<Vec<_>>();
-    let selected = modes
-        .iter()
-        .position(|mode| *mode == program.mode)
-        .unwrap_or(modes.len());
-    if let Some(i) = option_strip(ui, &labels, selected) {
-        program.mode = modes[i];
-    }
+    ui.horizontal_wrapped(|ui| {
+        for &m in vent::modes(pid) {
+            ui.selectable_value(&mut program.mode, m, tr(m.label(pid)));
+        }
+    });
     match program.mode {
         Mode::Auto if pid == CORE => {
             caption(ui, tr("The enclosure manages its fan automatically."));
@@ -242,7 +226,7 @@ impl App {
         if pid == PWM {
             ui.horizontal_wrapped(|ui| {
                 let linked_now =
-                    check_option(ui, &mut plans.linked, tr("Link ports")).changed() && plans.linked;
+                    ui.checkbox(&mut plans.linked, tr("Link ports")).changed() && plans.linked;
                 if (!plans.linked && small(ui, tr("Copy to all fans")).clicked())
                     || linked_now
                     || (plans.linked && program != base)

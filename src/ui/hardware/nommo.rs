@@ -65,8 +65,11 @@ pub(super) fn editor(ui: &mut Ui, eq: &mut Equalizer) {
         if old != gains {
             eq.edit(gains);
         }
-        if card_action_row(ui, Some(tr("Gain (dB)")), &[tr("Reset bands")]) == Some(0) {
-            eq.reset();
-        }
+        ui.horizontal_wrapped(|ui| {
+            caption(ui, tr("Gain (dB)"));
+            if small(ui, tr("Reset bands")).clicked() {
+                eq.reset();
+            }
+        });
     }
 }

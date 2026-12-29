@@ -1064,14 +1064,13 @@ impl App {
                     && (crate::catalog::onboard::actuation::supported(p.pid)
                         || crate::game_keys::response::supported(p.pid))
                 {
-                    self.switch_panel(ui, p, false, false);
+                    self.switch_panel(ui, p, false);
                 } else if section == "Customize"
                     && (crate::catalog::onboard::actuation::behavior::zones(p.pid)
                         || crate::catalog::onboard::actuation::modtap::available(p.pid)
                         || crate::catalog::onboard::actuation::priority_on_customize(p.pid))
-                    && !self.inline_controller_switches(p)
                 {
-                    self.switch_panel(ui, p, true, false);
+                    self.switch_panel(ui, p, true);
                 }
                 self.setting_cards(ui, p, section, mapping);
                 return;
@@ -2184,18 +2183,10 @@ impl App {
                 &mut self.product.layer,
             );
         }
-        if crate::product::keymaps::supported(p.model)
-            || controller::available(p)
-            || (!oled_keyboard(p) && self.playback.contains_key(&p.pid))
-        {
-            let full = self.settings_page_width(p, "Customize", ui.available_width());
-            centered_card_grid(ui, full, |ui| {
-                self.map_bar(ui, p);
-                self.controller_connection_hint(ui, p);
-                if !oled_keyboard(p) && self.playback.contains_key(&p.pid) {
-                    self.special_inputs(ui, p);
-                }
-            });
+        self.map_bar(ui, p);
+        self.controller_cards(ui, p);
+        if !oled_keyboard(p) && self.playback.contains_key(&p.pid) {
+            self.special_inputs(ui, p);
         }
     }
 

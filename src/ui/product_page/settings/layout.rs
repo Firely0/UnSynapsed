@@ -28,45 +28,6 @@ fn place(plan: &Plan, name: &str) -> Option<(Column, usize)> {
             .map(|index| (c, index))
     })
 }
-// One measure for every card in a shared column. Wide rows and the
-// page footer use the complete grid, not an unrelated maximum width.
-fn page_measure(available: f32, two: bool, wide: bool) -> f32 {
-    let available = (available - 32.).max(1.);
-    if two && available >= CARD_GRID_BREAKPOINT || wide {
-        available.min(2. * 520. + CARD_COLUMN_GAP)
-    } else {
-        available.min(520.)
-    }
-}
-
-pub(super) fn page_width(p: &Product, section: &str, groups: &[Group], available: f32) -> f32 {
-    let cols = Columns::new(plan(p.model, section), groups);
-    let shared = shared_customize_grid(p, section)
-        || (section == "Actuation"
-            && (crate::catalog::onboard::actuation::supported(p.pid)
-                || crate::game_keys::response::supported(p.pid)));
-    page_measure(
-        available,
-        shared || (!cols.left.is_empty() && !cols.right.is_empty()),
-        !cols.wide.is_empty() || (groups.is_empty() && !shared),
-    )
-}
-
-fn shared_customize_grid(p: &Product, section: &str) -> bool {
-    use crate::catalog::onboard::actuation::behavior;
-    section == "Customize"
-        && (super::super::controller::available(p)
-            || (behavior::zones(p.pid) && behavior::interrupts(p.pid)))
-}
-
-// Keep standalone links inside existing two-column Customize pages too.
-fn inline_properties(p: &Product, section: &str, cols: &Columns<'_>) -> bool {
-    shared_customize_grid(p, section)
-        || (matches!(section, "Customize" | "Performance")
-            && !cols.left.is_empty()
-            && !cols.right.is_empty())
-}
-
 fn actions(name: &str) -> &'static [Pane] {
     use Pane::*;
     match name {
@@ -200,15 +161,6 @@ pub(super) fn has_pane(model: u16, section: &str, name: &str) -> bool {
         && (plan(model, section).is_some_and(|plan| place(plan, name).is_some())
             || screens::laptop_rate(model) == Some(name))
 }
-// Standalone system links belong after the editable settings. Mixed cards
-// (for example a volume control with a mixer link) keep their original place.
-fn property_only(p: &Product, section: &str, g: &Group) -> bool {
-    has_pane(p.model, section, g.name)
-        && g.fields.is_empty()
-        && g.model_fields.is_empty()
-        && g.hardware.is_none()
-        && !screens::handles(p.pid, g.name)
-}
 fn title(name: &str) -> &str {
     match name {
         "Mixer Settings" | "Input Settings" if cfg!(windows) => "Windows Properties",
@@ -258,16 +210,28 @@ impl App {
         form: &mut Form,
         live: bool,
     ) {
-        if section == "Customize"
-            && g.name == "Switch Dead-Zone"
-            && self.inline_controller_switches(p)
-        {
-            self.switch_panel(ui, p, true, true);
-            return;
-        }
         let has = has_pane(p.model, section, g.name);
         let only_link =
             has && g.fields.is_empty() && g.hardware.is_none() && !screens::handles(p.pid, g.name);
+        let inset = ((ui.available_width() - 430.) / 4.).clamp(18., 40.) as i8;
+        let compact_power = section == "Power"
+            && matches!(
+                g.name,
+                "Wireless Power Saving"
+                    | "Low Power Mode"
+                    | "Dim Lighting"
+                    | "Low Battery Warning Display"
+            );
+        let padding = Margin::symmetric(
+            inset,
+            if g.hardware == Some("LED Indicator") {
+                16
+            } else if compact_power || section == "OLED" || g.name == "Scroll Wheel" {
+                24
+            } else {
+                30
+            },
+        );
         let tip = match (section, g.name) {
             (_, "LED Indicator") if g.hardware == Some("LED Indicator") => Some(""),
             ("Power", "Low Battery Warning Display") => Some(""),
@@ -353,54 +317,71 @@ impl App {
             _ => None,
         };
         let card_id = ui.id().with((p.pid, section, g.name, "profile-card"));
-        // A card-level menu is always available to native controls in the
-        // card, whether or not the card also has descriptive help.
-        hardware::begin_card_profiles(ui, card_id);
-        let rendered = card_frame(ui, CARD_PADDING, |ui| {
-            begin_card_header(ui);
-            if only_link {
-                heading(ui, tr(title(g.name)));
-            } else if section != "Customize" || !self.controller_card(ui, p, g.name) {
-                self.render_group(ui, p, section, g, form, live);
-            }
-            if g.name == "Volume"
-                && crate::catalog::levels::outputs::pages::volume_mixer(p.model, section)
-            {
-                ui.add_space(4.);
-                if command(
-                    ui,
-                    if p.model == 1442 {
-                        tr("System Volume Mixer")
-                    } else {
-                        tr("Volume Mixer")
-                    },
-                )
-                .clicked()
-                    && let Err(e) = Pane::Mixer.open()
-                {
-                    self.info(format!("Could not open the volume mixer. {e}"));
+        if tip.is_some() {
+            hardware::begin_card_profiles(ui, card_id);
+        }
+        let rendered = Frame::new()
+            .fill(PANEL)
+            .corner_radius(5)
+            .inner_margin(padding)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if only_link {
+                    heading(ui, tr(title(g.name)));
+                } else {
+                    self.render_group(ui, p, section, g, form, live);
                 }
-            }
-            if has {
-                self.preferences_links(ui, p.pid, g.name);
-            }
-            if let Some((name, problem)) = &form.report
-                && *name == g.name
-            {
-                ui.add_space(6.);
-                caption(ui, problem);
-                ui.horizontal_wrapped(|ui| {
-                    if self.hardware.connected.contains(&p.pid)
-                        && primary(ui, tr("Read controls"), self.pending.is_none())
+                if g.name == "Volume"
+                    && crate::catalog::levels::outputs::pages::volume_mixer(p.model, section)
+                {
+                    ui.add_space(6.);
+                    if ui
+                        .link(if p.model == 1442 {
+                            tr("System Volume Mixer")
+                        } else {
+                            tr("Volume Mixer")
+                        })
+                        .clicked()
+                        && let Err(e) = Pane::Mixer.open()
                     {
-                        self.send(Job::Inspect(p.pid));
+                        self.info(format!("Could not open the volume mixer. {e}"));
                     }
-                    self.device_report_button(ui, Some(p.pid));
-                });
-            }
-            finish_card_header(ui)
-        });
-        // One consistent help position, even for cards with specialized tips.
+                }
+                if has {
+                    self.preferences_links(ui, p.pid, g.name);
+                }
+                if let Some((name, problem)) = &form.report
+                    && *name == g.name
+                {
+                    ui.add_space(6.);
+                    caption(ui, problem);
+                    ui.horizontal_wrapped(|ui| {
+                        if self.hardware.connected.contains(&p.pid)
+                            && primary(ui, tr("Read controls"), self.pending.is_none())
+                        {
+                            self.send(Job::Inspect(p.pid));
+                        }
+                        self.device_report_button(ui, Some(p.pid));
+                    });
+                }
+            });
+        if let Some(tip) = tip {
+            let polling_tip = (g.hardware == Some("Polling Rate") && p.switching()).then(|| {
+                format!("{tip}\n{}", tr("Use a separate polling rate for full-screen apps while UnSynapsed is running."))
+            });
+            hardware::end_card_profiles(
+                ui,
+                card_id,
+                rendered.response.rect.right_top()
+                    + if tip.is_empty() && g.hardware != Some("LED Indicator") {
+                        vec2(-f32::from(inset) - 10., 33.)
+                    } else {
+                        vec2(-17., 17.)
+                    },
+                polling_tip.as_deref().unwrap_or(tip),
+            );
+        }
+        // Keep these tooltips separate from the existing profile menu.
         let corner_tip = match g.name {
             name if name.eq_ignore_ascii_case("Gaming Mode") => {
                 let mut tip = tr(AUTO_GAMING_MODE).to_owned();
@@ -413,8 +394,8 @@ impl App {
             "Snap Tap" => Some(tr("Prioritize the latest pressed key. Set up Local key playback for a game. Gaming Mode can additionally gate Snap Tap.").to_owned()),
             _ => None,
         };
-        let fly_tip = if g.name == "On-the-fly Sensitivity" {
-            Some(format!(
+        if g.name == "On-the-fly Sensitivity" {
+            let tip = format!(
                 "{}\n{}\n{}\n{}",
                 tr("Hold the assigned mouse button and scroll to adjust DPI."),
                 tr("Live adjustment only"),
@@ -424,32 +405,21 @@ impl App {
                     tr("Customize"),
                     tr("On-the-fly Sensitivity")
                 ),
-            ))
-        } else {
-            None
-        };
-        let polling_tip = tip.filter(|_| g.hardware == Some("Polling Rate") && p.switching())
-            .map(|tip| format!("{tip}\n{}", tr("Use a separate polling rate for full-screen apps while UnSynapsed is running.")));
-        let tip = corner_tip
-            .as_deref()
-            .or(fly_tip.as_deref())
-            .or(polling_tip.as_deref())
-            .or(tip)
-            .unwrap_or("");
-        hardware::end_card_profiles(
-            ui,
-            card_id,
-            pos2(
-                rendered.response.rect.right() - f32::from(CARD_PADDING) - 10.,
-                rendered.inner.unwrap_or(
-                    rendered.response.rect.top()
-                        + f32::from(CARD_PADDING)
-                        + CARD_HEADER_HEIGHT / 2.,
-                ),
-            ),
-            tip,
-        );
-        ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.));
+            );
+            help(
+                ui,
+                rendered.response.rect.right_top() + vec2(-17., 17.),
+                &tip,
+            );
+        }
+        if let Some(tip) = corner_tip {
+            help(
+                ui,
+                rendered.response.rect.right_top() + vec2(-17., 17.),
+                &tip,
+            );
+        }
+        ui.add_space((20. - ui.spacing().item_spacing.y).max(0.));
     }
     #[cfg(windows)]
     pub(super) fn aligned_lighting_owner(
@@ -458,10 +428,21 @@ impl App {
         p: &Product,
         groups: &[Group],
     ) -> bool {
-        let width = page_width(p, "Lighting", groups, ui.available_width());
+        let available = ui.available_width();
+        let left = ((available - 1220.) / 2.).max(16.);
+        let full = available - 2. * left;
+        let cols = Columns::new(plan(p.model, "Lighting"), groups);
+        let two = full >= 880. && !cols.left.is_empty() && !cols.right.is_empty();
+        let width = if two || !cols.wide.is_empty() {
+            full
+        } else {
+            full.min(600.)
+        };
+        let column_width = if two { (full - 20.) * 0.5 } else { width };
+        let inset = ((column_width - 430.) / 4.).clamp(18., 40.) as i8;
         let mut blocked = false;
         strip(ui, width, |ui| {
-            blocked = self.device_lighting_owner(ui, p.pid, CARD_PADDING);
+            blocked = self.device_lighting_owner(ui, p.pid, inset);
         });
         blocked
     }
@@ -475,97 +456,41 @@ impl App {
         form: &mut Form,
         live: bool,
     ) {
-        let mut cols = Columns::new(plan(p.model, section), groups);
-        let paired = !cols.left.is_empty() && !cols.right.is_empty();
-        let inline = inline_properties(p, section, &cols);
-        for col in [
-            &mut cols.left,
-            &mut cols.right,
-            &mut cols.center,
-            &mut cols.wide,
-        ] {
-            col.retain(|g| !property_only(p, section, g));
-        }
-        if section == "Customize" {
-            cols.arrange_controller();
-            cols.arrange_snap_tap();
-        }
-        if inline {
-            for g in groups.iter().filter(|g| property_only(p, section, g)) {
-                cols.append_property(g);
-            }
-        }
+        let cols = Columns::new(plan(p.model, section), groups);
         let full = ui.available_width();
-        let two = full >= CARD_GRID_BREAKPOINT
-            && (shared_customize_grid(p, section)
-                || paired
-                || (!cols.left.is_empty() && !cols.right.is_empty()));
-        let column = card_column_width(full, two);
+        let two = full >= 880. && !cols.left.is_empty() && !cols.right.is_empty();
+        let width = if two {
+            (full - 20.) * 0.5
+        } else {
+            full.min(600.)
+        };
         let scope = self.card_scope(p);
-        let mut render = |ui: &mut Ui, groups: &[&Group]| {
-            for &g in groups {
+        let mut render = |ui: &mut Ui, column: &[&Group]| {
+            for &g in column {
                 ui.push_id((scope, section, g.name), |ui| {
-                    self.render_card(ui, p, section, g, form, live);
+                    self.render_card(ui, p, section, g, form, live)
                 });
             }
         };
         render(ui, &cols.wide);
         if !cols.center.is_empty() {
-            strip(ui, column, |ui| render(ui, &cols.center));
+            strip(ui, full.min(600.), |ui| render(ui, &cols.center));
         }
         if two {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = CARD_COLUMN_GAP;
+                ui.spacing_mut().item_spacing.x = 20.;
                 for col in [&cols.left, &cols.right] {
                     ui.vertical(|ui| {
-                        ui.set_width(column);
-                        render(ui, col);
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.x = 10.;
+                        render(ui, col)
                     });
                 }
             });
-        } else {
-            render(ui, &cols.left);
-            render(ui, &cols.right);
-        }
-    }
-
-    pub(super) fn render_property_cards(
-        &mut self,
-        ui: &mut Ui,
-        p: &Product,
-        section: &str,
-        groups: &[Group],
-        form: &mut Form,
-        live: bool,
-    ) {
-        if inline_properties(p, section, &Columns::new(plan(p.model, section), groups)) {
-            return;
-        }
-        let properties: Vec<_> = groups
-            .iter()
-            .filter(|g| property_only(p, section, g))
-            .collect();
-        if properties.is_empty() {
-            return;
-        }
-        let full = ui.available_width();
-        let two = full >= CARD_GRID_BREAKPOINT;
-        let column = card_column_width(full, two);
-        let scope = self.card_scope(p);
-        let mut render = |ui: &mut Ui, g: &Group| {
-            ui.push_id((scope, section, g.name), |ui| {
-                self.render_card(ui, p, section, g, form, live);
-            });
-        };
-        for row in properties.chunks(if two { 2 } else { 1 }) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = CARD_COLUMN_GAP;
-                for &g in row {
-                    ui.vertical(|ui| {
-                        ui.set_width(column);
-                        render(ui, g);
-                    });
-                }
+        } else if !cols.left.is_empty() || !cols.right.is_empty() {
+            strip(ui, width, |ui| {
+                render(ui, &cols.left);
+                render(ui, &cols.right);
             });
         }
     }
@@ -582,19 +507,6 @@ fn strip(ui: &mut Ui, width: f32, show: impl FnOnce(&mut Ui)) {
         });
     });
 }
-// Stable layout estimates avoid moving interactive cards between frames.
-fn column_weight(groups: &[&Group]) -> usize {
-    groups.iter().map(|g| match g.name {
-        "Gaming Mode" | "Snap Tap" => 250,
-        "On-the-fly Sensitivity" => 350,
-        "Sensitivity Matcher" => 100,
-        "Gamepad Tester" | "Thumbstick Mapping" | "Polling Rate" => 210,
-        "Gamepad Input Customization" | "Quick Remapping" => 160,
-        "Switch Dead-Zone" => 110,
-        "Keyboard Properties" | "Game Controller Properties" | "Input Settings" => 115,
-        _ => 150,
-    } + 18).sum()
-}
 #[derive(Default)]
 struct Columns<'a> {
     left: Vec<&'a Group>,
@@ -603,107 +515,6 @@ struct Columns<'a> {
     center: Vec<&'a Group>,
 }
 impl<'a> Columns<'a> {
-    fn append_property(&mut self, g: &'a Group) {
-        if column_weight(&self.left) < column_weight(&self.right) {
-            self.left.push(g);
-        } else {
-            self.right.push(g);
-        }
-    }
-
-    // Keep Snap Tap beside Gaming Mode when a separate polling card exists.
-    // Preserve the original layout for devices without either capability.
-    fn arrange_snap_tap(&mut self) {
-        let is_polling = |g: &Group| group_name(g.name) == "Polling Rate";
-        if !self.left.iter().chain(&self.right).any(|g| is_polling(g)) {
-            return;
-        }
-        let Some(snap) = self
-            .left
-            .iter()
-            .chain(&self.right)
-            .find(|g| g.name == "Snap Tap")
-            .copied()
-        else {
-            return;
-        };
-        self.left.retain(|g| g.name != "Snap Tap");
-        self.right.retain(|g| g.name != "Snap Tap");
-        for col in [&mut self.left, &mut self.right] {
-            if let Some(index) = col.iter().rposition(|g| is_polling(g)) {
-                col.insert(index + 1, snap);
-                break;
-            }
-        }
-    }
-
-    fn arrange_controller(&mut self) {
-        let names = [
-            "Quick Remapping",
-            "Gamepad Tester",
-            "Gamepad Input Customization",
-            "Switch Dead-Zone",
-            "Gaming Mode",
-            "Polling Rate",
-            "Snap Tap",
-            "Thumbstick Input Mode",
-            "Thumbstick Mapping",
-        ];
-        if !self
-            .left
-            .iter()
-            .chain(&self.right)
-            .chain(&self.center)
-            .chain(&self.wide)
-            .any(|g| g.name == "Gamepad Tester")
-        {
-            return;
-        }
-        let mut fixed = [None; 9];
-        for col in [
-            &mut self.left,
-            &mut self.right,
-            &mut self.center,
-            &mut self.wide,
-        ] {
-            col.retain(|g| {
-                if let Some(i) = names.iter().position(|name| *name == group_name(g.name)) {
-                    fixed[i] = Some(*g);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let rest = std::mem::take(&mut self.left)
-            .into_iter()
-            .chain(std::mem::take(&mut self.right))
-            .collect::<Vec<_>>();
-        self.left.extend(
-            [fixed[0], fixed[2], fixed[4], fixed[7]]
-                .into_iter()
-                .flatten(),
-        );
-        self.right.extend(
-            [fixed[1], fixed[5], fixed[6], fixed[8]]
-                .into_iter()
-                .flatten(),
-        );
-        // Keep related cards together; distribute remaining device-specific cards.
-        if let Some(zone) = fixed[3] {
-            self.left.insert(0, zone);
-        }
-        for g in rest {
-            if g.name == "Macro & Keystroke Interruption" && fixed[3].is_some() {
-                self.right.insert(0, g);
-            } else if column_weight(&self.left) <= column_weight(&self.right) {
-                self.left.push(g);
-            } else {
-                self.right.push(g);
-            }
-        }
-    }
-
     fn new(reference: Option<&Plan>, groups: &'a [Group]) -> Self {
         let mut result = Self::default();
         let mut ranked = groups
@@ -752,33 +563,6 @@ impl<'a> Columns<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn shared_grid_uses_equal_columns_and_aligned_wide_rows() {
-        let grid = page_measure(1252., true, false);
-        assert_eq!(grid, 1060.);
-        assert_eq!((grid - CARD_COLUMN_GAP) / 2., 520.);
-        assert_eq!(page_measure(912., true, false), 880.);
-        assert_eq!(page_measure(872., true, false), 520.);
-        assert_eq!(page_measure(352., false, false), 320.);
-        assert_eq!(page_measure(872., false, true), 840.);
-        assert_eq!(page_measure(1252., false, true), grid);
-    }
-
-    #[test]
-    fn keypad_customize_uses_the_shared_page_measure() {
-        for model in [555, 580, 747] {
-            let p = &PRODUCTS[&model];
-            let groups = ["Keyboard Properties", "Game Controller Properties"].map(|name| Group {
-                name,
-                hardware: None,
-                fields: vec![],
-                model_fields: vec![],
-            });
-            assert_eq!(page_width(p, "Customize", &groups, 1252.), 1060.);
-            assert_eq!(page_width(p, "Customize", &groups, 872.), 520.);
-        }
-    }
-
     #[test]
     fn device_columns_follow_the_source_and_every_card_survives() {
         let mut seen = std::collections::BTreeSet::new();
@@ -829,85 +613,6 @@ mod tests {
         assert!(has_pane(719, "Customize", "Input Settings"));
         assert!(has_pane(563, "Customize", "Trackpad"));
         assert!(!has_pane(515, "Customize", "Trackpad"));
-    }
-
-    #[test]
-    fn controller_cards_share_columns_with_regular_settings() {
-        let groups = [
-            "Quick Remapping",
-            "Gamepad Tester",
-            "Gamepad Input Customization",
-            "Switch Dead-Zone",
-            "Gaming Mode",
-            "Polling Rate",
-        ]
-        .map(|name| Group {
-            name,
-            hardware: None,
-            fields: vec![],
-            model_fields: vec![],
-        });
-        let mut cols = Columns::new(None, &groups);
-        cols.arrange_controller();
-        assert_eq!(
-            cols.left.iter().map(|g| g.name).collect::<Vec<_>>(),
-            [
-                "Switch Dead-Zone",
-                "Quick Remapping",
-                "Gamepad Input Customization",
-                "Gaming Mode"
-            ]
-        );
-        assert_eq!(
-            cols.right.iter().map(|g| g.name).collect::<Vec<_>>(),
-            ["Gamepad Tester", "Polling Rate"]
-        );
-    }
-
-    #[test]
-    fn properties_fill_shorter_keyboard_column() {
-        let groups = [
-            "Gaming Mode",
-            "Snap Tap",
-            "Polling Rate",
-            "Keyboard Properties",
-        ]
-        .map(|name| Group {
-            name,
-            hardware: None,
-            fields: vec![],
-            model_fields: vec![],
-        });
-        let mut cols = Columns::default();
-        cols.left.extend([&groups[0], &groups[1]]);
-        cols.right.push(&groups[2]);
-        cols.arrange_snap_tap();
-        cols.append_property(&groups[3]);
-        assert_eq!(
-            cols.right.iter().map(|g| g.name).collect::<Vec<_>>(),
-            ["Polling Rate", "Snap Tap"]
-        );
-        assert_eq!(
-            cols.left.iter().map(|g| g.name).collect::<Vec<_>>(),
-            ["Gaming Mode", "Keyboard Properties"]
-        );
-    }
-
-    #[test]
-    fn standalone_properties_do_not_consume_functional_slots() {
-        let p = &PRODUCTS[&555];
-        let group = Group {
-            name: "Keyboard Properties",
-            hardware: None,
-            fields: vec![],
-            model_fields: vec![],
-        };
-        assert!(property_only(p, "Customize", &group));
-        let mixed = Group {
-            hardware: Some("Polling Rate"),
-            ..group
-        };
-        assert!(!property_only(p, "Customize", &mixed));
     }
 
     #[test]

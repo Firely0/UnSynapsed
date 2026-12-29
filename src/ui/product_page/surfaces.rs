@@ -973,8 +973,7 @@ mod tests {
             } else {
                 initial
             };
-            // Compact numeric fields place endpoint labels above the rail.
-            let (edited, change) = click(label(&frame, "10").unwrap() + vec2(0., 25.));
+            let (edited, change) = click(label(&frame, "10").unwrap() - vec2(0., 21.));
             if model == 0xa3 {
                 assert!(matches!(change, Some(Decision::Lift(10))));
             } else {

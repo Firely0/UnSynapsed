@@ -228,10 +228,12 @@ impl Form {
             _ => None,
         };
         let mut value = stored.unwrap_or(33);
-        let toggled = header_row(ui, |ui| {
-            leading_header_switch(ui, &mut enabled, tr("BRIGHTNESS")).changed()
-        })
-        .inner;
+        let toggled = ui
+            .horizontal(|ui| {
+                ui.label(RichText::new(tr("BRIGHTNESS")).size(15.).color(GREEN));
+                field_switch(ui, &mut enabled, "").changed()
+            })
+            .inner;
         ui.add_space(6.);
         if toggled && enabled && value == 0 {
             value = 33;
