@@ -945,6 +945,32 @@ fn oled_dial_uses_the_receiver_and_all_nine_mode_flags() -> Result<()> {
 }
 
 #[test]
+fn oled_screen_saver_retained_slots_are_reply_only() -> Result<()> {
+    let rx = model(oled::RECEIVER).unwrap();
+    for slot in 1..=2 {
+        let reply = rx.transact(&packet([2, 23, 0x96, 0, 0, 0]), |cmd, value| {
+            assert_eq!(cmd, Display(oled::Setting::Saver));
+            assert_eq!(value, None);
+            let sent = rx.frame(cmd, value, 5);
+            let mut wire = sent;
+            wire[1] = 2;
+            wire[9..11].copy_from_slice(&[0, slot]);
+            let echoed = rx.decode(cmd, &sent, &wire)?;
+            wire[6] = 2;
+            assert_eq!(rx.decode(cmd, &sent, &wire)?, echoed);
+            Ok(echoed)
+        })?;
+        assert_eq!(&reply[8..10], &[0, slot]);
+        let write = packet([2, 23, 22, 0, slot, 0]);
+        assert!(
+            rx.transact(&write, |_, _| panic!("forwarded a reply as a write"))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn oled_receiver_screensaver_and_home_screen_have_distinct_wire_lengths() -> Result<()> {
     let rx = model(oled::RECEIVER).unwrap();
     for (op, bytes) in [
@@ -952,6 +978,7 @@ fn oled_receiver_screensaver_and_home_screen_have_distinct_wire_lengths() -> Res
         (4, &[4]),
         (6, &[0]),
         (13, &[3]),
+        (22, &[0, 0]),
         (22, &[1, 2]),
     ] {
         for get in [true, false] {

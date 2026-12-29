@@ -274,6 +274,11 @@ impl Model {
                     u16::from(a)
                 };
                 if op < 128 {
+                    // A disabled saver can report a remembered preset, but the
+                    // only supported command to turn it off is [0, 0].
+                    if field == oled::Setting::Saver && a == 0 {
+                        ensure!(b == 0, "Unexpected screen payload");
+                    }
                     field.decode(oled::RECEIVER, &p[8..8 + usize::from(len)])?;
                 } else {
                     ensure!(raw == 0, "Unexpected screen selector");
