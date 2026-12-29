@@ -1079,6 +1079,7 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
         "charging",
         "lost ack",
         "refused",
+        "refused restore",
         "changed",
         "external",
         "slot",
@@ -1106,7 +1107,8 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
                     .insert((MOUSE, 15, 2, vec![0, 4]), vec![0, 4, 1, 0, 0, 1, 8, 9, 10]);
             }
             let contact = case != "no contact" && !(case == "unplugged" && awake.get());
-            if case == "refused" && d[6..8] == [15, 2] {
+            if (case == "refused" || case == "refused restore" && awake.get()) && d[6..8] == [15, 2]
+            {
                 observed
                     .borrow_mut()
                     .push(d[8..8 + usize::from(d[5])].to_vec());
@@ -1131,7 +1133,8 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
                         !awake.get() || !matches!(case, "reused slot" | "slot"),
                         "new profile received a SET"
                     );
-                    assert_eq!((d[1], d[8], d[9]), (MOUSE, 0, 4));
+                    assert_eq!((d[1], d[8]), (MOUSE, 0));
+                    assert!(d[9] == 4 || (d[9] == 5 && d[7] == 4));
                     if d[7] == 2 {
                         observed
                             .borrow_mut()
@@ -1154,7 +1157,9 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
                     sleep_off: true,
                     ..Default::default()
                 },
-                lights: [(4, blue)].into(),
+                // The thumb grid has no charging override. Its brightness
+                // must still recover if the logo's effect changes.
+                lights: [(4, blue), (5, Light { effect: 0, ..blue })].into(),
                 ..Default::default()
             },
         )?;
@@ -1173,24 +1178,51 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
         }
         wake.set(true);
         let result = rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()));
-        if matches!(case, "slot" | "reused slot") {
+        assert_eq!(
+            crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 5])?,
+            [
+                0,
+                5,
+                if matches!(case, "slot" | "reused slot") {
+                    0
+                } else {
+                    100
+                }
+            ],
+            "{case}"
+        );
+        if matches!(
+            case,
+            "slot" | "reused slot" | "external" | "refused restore"
+        ) {
             assert!(result.is_err());
-        } else if case != "external" {
+            // stop() must not brighten an effect it no longer owns or
+            // retry a restore whose outcome could not be established.
+            assert_eq!(
+                crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                [0, 4, 0],
+                "{case}"
+            );
+            if case == "refused restore" {
+                assert_eq!(&*writes.borrow(), &[off.clone(), before.clone()]);
+            } else {
+                assert_eq!(&*writes.borrow(), std::slice::from_ref(&off));
+            }
+            continue;
+        } else {
             result?;
         }
-        if covers && !matches!(case, "external" | "slot" | "reused slot" | "refused") {
+        if covers && case != "refused" {
             assert_eq!(&*writes.borrow(), &[off.clone(), before.clone()], "{case}");
             let (current, raw) = l.read_light_raw(4, 0)?;
             assert!(blue.matches_effect(&current));
             assert_eq!(raw, 100);
         } else {
             assert_eq!(writes.borrow().len(), usize::from(covers), "{case}");
-            if !matches!(case, "slot" | "reused slot" | "external") {
-                assert_eq!(
-                    crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
-                    [0, 4, 100]
-                );
-            }
+            assert_eq!(
+                crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                [0, 4, 100]
+            );
         }
     }
     Ok(())

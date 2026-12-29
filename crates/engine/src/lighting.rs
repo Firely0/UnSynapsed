@@ -189,7 +189,14 @@ impl Rule {
             && let Some(effects) = &mut self.charging
         {
             for (&id, z) in &self.zones {
-                effects.restore(l, id, z.last)?;
+                if let Err(e) = effects.restore(l, id, z.last) {
+                    // A refusal, lost restore or competing effect retires
+                    // the entire zone. stop() may still recover its peers.
+                    if !effects.owns(id) {
+                        self.zones.remove(&id);
+                    }
+                    return Err(e);
+                }
             }
         }
         for (&id, z) in &mut self.zones {
