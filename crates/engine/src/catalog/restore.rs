@@ -861,6 +861,12 @@ impl Request {
                 unreadable.push(key);
                 continue;
             };
+            // A legacy timer can report a value outside the writable grid.
+            // Only an explicit edit may replace a timer we cannot put back.
+            if matches!(control, Control::Sleep(_)) && !compatible(pid, previous, previous, control)
+            {
+                continue;
+            }
             let target = target.resolve(control, previous)?;
             // Repair only the observed firmware reset, never another color,
             // an off state, a custom stream or a newly discovered region.

@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "如果滑鼠放在充電板上，請先拿起滑鼠，再移動以喚醒滑鼠。",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "如果滾輪只能捲動畫面而無法調整音量，請結束 Synapse 並檢查目前使用的內建設定檔。",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "若有兩個符合的介面，請按住這個鍵盤的左 Shift 鍵，然後按一下「識別」。請按住按鍵直到檢查完成。",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "如果變更此計時器，UnSynapsed 將無法還原為目前顯示的精確值。",
   "If you hear your voice twice, lower {0}.": "如果聽到自己的聲音有回音，請調低「{0}」的音量。",
   "Image": "影像",
   "Image Preset": "影像預設",

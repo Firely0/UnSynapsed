@@ -569,6 +569,38 @@ fn bluetooth_brightness_follows_the_profile_after_a_scan_and_requires_the_same_s
 }
 
 #[test]
+fn reconnect_preserves_sleep_timers_the_editor_cannot_restore() -> Result<()> {
+    let control = Control::Sleep(crate::model::BASE);
+    let target = Value::Sleep(300);
+    let saved = Saved {
+        values: BTreeMap::from([(setting_key(control), Target::Setting(target))]),
+        ..Default::default()
+    };
+    for pid in [0x003e, 0x003f] {
+        let unit = Unit::new(pid, b"mouse", 1);
+        for (seconds, expected) in [(10_800, 0), (125, 0), (300, 0), (120, 1)] {
+            let request = Request::from_device(unit, &saved).unwrap();
+            let mut timer = Value::Sleep(seconds);
+            let count = request.run(
+                |_| false,
+                |change| {
+                    if let Some(change) = change {
+                        assert_eq!(
+                            (change.control, change.previous, change.next),
+                            (control, timer, target)
+                        );
+                        timer = change.next;
+                    }
+                    Ok(vec![(control, Ok(timer))])
+                },
+            )?;
+            assert_eq!(count, expected, "{pid:04X}, {seconds} seconds");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn power_calibration_and_audio_follow_their_model_scope() {
     let sleep = |pid| {
         PRODUCTS[&pid]

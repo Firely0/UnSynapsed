@@ -2561,6 +2561,7 @@ fn profile_threshold(pid: u16, raw: u8) -> Option<u8> {
 fn savable(pid: u16, c: Control, v: Value) -> bool {
     use crate::catalog::camera::Property;
     !matches!(v, Value::Effect(8, _))
+        && !matches!((c, v), (Control::Sleep(_), Value::Sleep(seconds)) if !power::valid_timeout(pid, seconds))
         && !matches!(v, Value::Threshold(raw) if profile_threshold(pid, raw).is_none())
         && !matches!((c,v),(Control::Camera(Property::Isp(f)),Value::Optics(d)) if f.coarse(d))
 }
@@ -4655,6 +4656,10 @@ fn value_editor(
             } else {
                 trf!("{0} min {1} sec", *seconds / 60, *seconds % 60)
             });
+            caption(
+                ui,
+                tr("If you change this timer, UnSynapsed can’t restore the exact value shown."),
+            );
             ui.horizontal_wrapped(|ui| {
                 for minutes in 1..=15 {
                     ui.selectable_value(seconds, minutes * 60, trf!("{0} min", minutes));
@@ -5710,6 +5715,7 @@ mod tests {
 
     #[test]
     fn nonstandard_idle_values_stay_visible_without_changing_the_timer() {
+        let warning = "If you change this timer, UnSynapsed can’t restore the exact value shown.";
         for (seconds, label) in [(10_800, "180 min"), (125, "2 min 5 sec")] {
             let ctx = Context::default();
             let mut value = Value::Sleep(seconds);
@@ -5725,7 +5731,8 @@ mod tests {
                 );
             });
             assert_eq!(value, Value::Sleep(seconds));
-            for text in [label, "1 min", "15 min"] {
+            assert!(!savable(0x3f, Control::Sleep(0xff), value));
+            for text in [label, warning, "1 min", "15 min"] {
                 assert!(
                     output
                         .shapes
@@ -5733,6 +5740,21 @@ mod tests {
                         .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == text) }),
                     "{text}"
                 );
+            }
+        }
+        for p in PRODUCTS.values() {
+            for &c in &p.controls {
+                if matches!(c, Control::Sleep(_)) {
+                    for seconds in [30, 60, 125, 300, 900, 10_800] {
+                        let value = Value::Sleep(seconds);
+                        assert_eq!(
+                            savable(p.pid, c, value),
+                            crate::catalog::saved::compatible(p.pid, value, value, c),
+                            "{:04X} {seconds}",
+                            p.pid
+                        );
+                    }
+                }
             }
         }
     }

@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "マウスが充電パッドに載っている場合は、パッドから外して動かし、スリープから復帰させてください。",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "ホイールを回すと音量が変わらずにスクロールする場合は、Synapse を終了し、現在のオンボードプロファイルを確認してください。",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "該当するインターフェイスが 2 つある場合は、このキーボードの左 Shift キーを押しながら「識別」をクリックしてください。確認が終わるまでキーを離さないでください。",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "このタイマーを変更すると、UnSynapsed では表示されている値に正確に戻せません。",
   "If you hear your voice twice, lower {0}.": "声が二重に聞こえるときは「{0}」の音量を下げてください。",
   "Image": "画像",
   "Image Preset": "画像プリセット",

@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "Se o mouse estiver na base de carregamento, tire-o e mova-o para ativá-lo.",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "Se a roda rolar a página em vez de ajustar o volume, feche o Synapse e verifique o perfil integrado ativo.",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "Se duas interfaces corresponderem, segure o Shift esquerdo deste teclado e clique em Identificar. Mantenha a tecla pressionada até a verificação terminar.",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "Se você alterar este temporizador, o UnSynapsed não poderá restaurar o valor exato exibido.",
   "If you hear your voice twice, lower {0}.": "Se ouvir sua voz duas vezes, reduza o volume em “{0}”.",
   "Image": "Imagem",
   "Image Preset": "Predefinição de imagem",

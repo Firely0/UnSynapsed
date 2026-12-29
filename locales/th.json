@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "หากเมาส์อยู่บนแผ่นชาร์จ ให้ยกออกแล้วขยับเพื่อปลุกเมาส์",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "หากหมุนล้อแล้วหน้าจอเลื่อนแทนการปรับระดับเสียง ให้ปิด Synapse แล้วตรวจสอบโปรไฟล์ที่ใช้งานอยู่ในอุปกรณ์",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "หากพบอินเทอร์เฟซที่ตรงกันสองรายการ ให้กด Shift ซ้ายบนแป้นพิมพ์นี้ค้างไว้แล้วคลิก “ระบุอุปกรณ์” กดปุ่มค้างไว้จนกว่าจะตรวจสอบเสร็จ",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "หากเปลี่ยนเวลานี้ UnSynapsed จะไม่สามารถคืนค่าให้ตรงกับค่าที่แสดงได้",
   "If you hear your voice twice, lower {0}.": "หากได้ยินเสียงตัวเองซ้อนกัน ให้ลดระดับเสียงใน “{0}”",
   "Image": "รูปภาพ",
   "Image Preset": "ค่าภาพที่ตั้งไว้",

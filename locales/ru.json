@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "Если мышь на зарядной площадке, снимите её и подвигайте, чтобы вывести из спящего режима.",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "Если колесо прокручивает страницу вместо регулировки громкости, закройте Synapse и проверьте активный встроенный профиль.",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "Если подходят два интерфейса, зажмите левый Shift на этой клавиатуре и нажмите «Опознать». Удерживайте клавишу до конца проверки.",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "Если изменить этот таймер, UnSynapsed не сможет восстановить в точности указанное значение.",
   "If you hear your voice twice, lower {0}.": "Если вы слышите свой голос дважды, уменьшите громкость в разделе «{0}».",
   "Image": "Изображение",
   "Image Preset": "Предустановка изображения",

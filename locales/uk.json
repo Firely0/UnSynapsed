@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "Якщо миша на зарядній панелі, зніміть її й порухайте нею, щоб вивести з режиму сну.",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "Якщо коліщатко прокручує сторінку замість регулювання гучності, закрийте Synapse і перевірте активний профіль у пам’яті пристрою.",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "Якщо підходять два інтерфейси, затисніть лівий Shift на цій клавіатурі й натисніть «Визначити». Утримуйте клавішу до завершення перевірки.",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "Якщо змінити цей таймер, UnSynapsed не зможе відновити саме те значення, яке зараз показано.",
   "If you hear your voice twice, lower {0}.": "Якщо чуєте свій голос двічі, зменште гучність у розділі «{0}».",
   "Image": "Зображення",
   "Image Preset": "Пресет зображення",

@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "Fare şarj pedindeyse uyandırmak için pedden kaldırıp hareket ettirin.",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "Tekerlek ses düzeyini değiştirmek yerine sayfayı kaydırıyorsa Synapse'i kapatıp etkin dahili profili kontrol edin.",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "İki arayüz eşleşiyorsa bu klavyedeki sol Shift tuşunu basılı tutup Tanımla’ya tıklayın. Denetim bitene kadar tuşu bırakmayın.",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "Bu zamanlayıcıyı değiştirirseniz UnSynapsed gösterilen değeri tam olarak geri yükleyemez.",
   "If you hear your voice twice, lower {0}.": "Sesinizi iki kez duyuyorsanız “{0}” bölümündeki ses düzeyini düşürün.",
   "Image": "Görüntü",
   "Image Preset": "Görüntü ön ayarı",

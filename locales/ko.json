@@ -3504,6 +3504,7 @@
   "If the mouse is on the charging pad, lift it off and move it to wake it.": "마우스가 충전 패드 위에 있으면 들어서 옮긴 뒤 움직여 절전 모드에서 깨우세요.",
   "If the wheel scrolls instead of adjusting volume, close Synapse and check the active onboard profile.": "휠로 볼륨이 조절되지 않고 스크롤되는 경우 Synapse를 종료하고 활성 온보드 프로필을 확인하세요.",
   "If two keyboard interfaces match, hold Left Shift on this keyboard and click Identify. Keep holding until the check finishes.": "일치하는 인터페이스가 두 개이면 이 키보드의 왼쪽 Shift 키를 누른 채 식별을 클릭하세요. 확인이 끝날 때까지 키를 누르고 계세요.",
+  "If you change this timer, UnSynapsed can’t restore the exact value shown.": "이 타이머를 변경하면 UnSynapsed에서 표시된 값으로 정확히 복원할 수 없습니다.",
   "If you hear your voice twice, lower {0}.": "목소리가 두 번 들리면 ‘{0}’의 볼륨을 낮추세요.",
   "Image": "이미지",
   "Image Preset": "이미지 프리셋",
