@@ -298,6 +298,25 @@ impl std::fmt::Display for DefaultNameRejected {
 }
 impl std::error::Error for DefaultNameRejected {}
 
+/// Exhausted the reply window. A transport error, explicit refusal, or
+/// valid but unexpected payload is distinct from this condition.
+#[derive(Debug)]
+pub(crate) struct NoMatchingReply {
+    tx: u8,
+    class: u8,
+    op: u8,
+}
+impl std::fmt::Display for NoMatchingReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "No matching reply to {:02X} {:02X}/{:02X}. Wake the device and close other controllers",
+            self.tx, self.class, self.op
+        )
+    }
+}
+impl std::error::Error for NoMatchingReply {}
+
 /// Only an explicit refusal of the live high-speed GET permits the separate
 /// read-only shared-dock path. A missed or malformed response does not.
 #[derive(Debug)]
@@ -685,9 +704,7 @@ impl Link {
                 }
             }
         }
-        bail!(
-            "No matching reply to {tx:02X} {class:02X}/{op:02X}. Wake the device and close other controllers"
-        )
+        bail!(NoMatchingReply { tx, class, op })
     }
     /// Check the actual receiver before arming a rule or writing a rate.
     /// A sleeping second device still occupies a radio slot.

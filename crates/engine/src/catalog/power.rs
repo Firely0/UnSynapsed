@@ -232,6 +232,75 @@ pub(super) fn threshold_transactions(link: &Link, tx: u8) -> Result<(u8, u8)> {
     Ok((tx, if link.pid == 0xb4 { BASE } else { tx }))
 }
 
+// These five rzDevice25 families (middleware listed above) send
+// getCriticalLevel and setCriticalLevel through the *same* mouse endpoint
+// with rotating low-five-bit transaction IDs, also on the original dongle.
+// Some receivers time out on the older FF query (#15). Keep a working
+// address and never switch paths between the preflight and verification.
+#[derive(Clone, Copy)]
+pub(super) enum ThresholdRoute {
+    Registered(u8, u8),
+    MouseCounter,
+}
+
+impl ThresholdRoute {
+    pub(super) fn read(self, link: &mut Link) -> Result<Value> {
+        let tx = match self {
+            Self::Registered(get, _) => get,
+            Self::MouseCounter => crate::link::fresh_transaction(),
+        };
+        match link.request(tx, 7, 0x81, 1, &[])?.as_slice() {
+            &[v] if readable_threshold(link.pid, v) => Ok(Value::Threshold(v)),
+            _ => anyhow::bail!("Unsupported battery threshold"),
+        }
+    }
+
+    pub(super) fn write(self, link: &mut Link, level: u8) -> Result<()> {
+        ensure!(
+            writable_threshold(link.pid, level),
+            "Unsupported battery threshold"
+        );
+        let tx = match self {
+            Self::Registered(_, set) => set,
+            Self::MouseCounter => crate::link::fresh_transaction(),
+        };
+        link.request(tx, 7, 1, 1, &[level])?;
+        Ok(())
+    }
+}
+
+pub(super) fn read_threshold(link: &mut Link, tx: u8) -> Result<(ThresholdRoute, Value)> {
+    let (get, set) = threshold_transactions(link, tx)?;
+    let route = ThresholdRoute::Registered(get, set);
+    let error = match route.read(link) {
+        Ok(value) => return Ok((route, value)),
+        Err(e) => e,
+    };
+    let timed_out = error.is::<crate::link::NoMatchingReply>()
+        || error
+            .downcast_ref::<crate::link::DeviceStatus>()
+            .and_then(|s| s.code_for(link.pid))
+            == Some(4);
+    if !timed_out
+        || get != BASE
+        || link.io.paired_receiver().is_some()
+        || !PRODUCTS.get(&link.pid).is_some_and(|p| {
+            matches!(p.model, 0xa5 | 0xaa | 0xaf | 0xcc | 0xd6)
+                && p.controls.contains(&Control::Threshold(BASE))
+                && p.controls.contains(&Control::Sleep(MOUSE))
+        })
+    {
+        return Err(error);
+    }
+    let route = ThresholdRoute::MouseCounter;
+    let value = route.read(link)?;
+    ensure!(
+        route.read(link)? == value && link.io.paired_receiver().is_none(),
+        "Device setting changed. Read controls again"
+    );
+    Ok((route, value))
+}
+
 const RATE_WARNING: &str = "Low Power Mode requires a polling rate of 1,000 Hz or less.";
 const RATE_UNKNOWN: &str =
     "Live polling rate unavailable. Wake the mouse and refresh before changing Low Power Mode.";
@@ -387,6 +456,7 @@ mod tests {
         lose_ack: bool,
         delayed: bool,
         pending: Option<u8>,
+        base_status: Option<u8>,
         timers: std::collections::VecDeque<Vec<u8>>,
         last: Vec<u8>,
         packets: Rc<RefCell<Vec<[u8; 3]>>>,
@@ -422,6 +492,9 @@ mod tests {
                 (tx, 1, 7, op @ (0x81 | 1)) => {
                     self.packets.borrow_mut().push([tx, op, b[8]]);
                     if op == 0x81 {
+                        if tx == BASE && self.base_status.is_some() {
+                            return Ok(());
+                        }
                         if self.unshare_on_read {
                             self.shared = false;
                         }
@@ -442,7 +515,11 @@ mod tests {
         fn recv(&mut self) -> Result<[u8; 90]> {
             let mut b: [u8; 90] = self.last.as_slice().try_into()?;
             ensure!(!self.lose_ack || b[7] != 1, "Missing acknowledgement");
-            b[0] = 2;
+            b[0] = if (b[1], b[7]) == (BASE, 0x81) {
+                self.base_status.unwrap_or(2)
+            } else {
+                2
+            };
             b[88] = b[2..88].iter().fold(0, |a, v| a ^ v);
             Ok(b)
         }
@@ -507,6 +584,73 @@ mod tests {
                     .is_err()
             );
             assert_eq!(*packets.borrow(), [[BASE, 0x81, 0]]);
+        }
+    }
+
+    #[test]
+    fn direct_threshold_timeout_requires_two_matching_mouse_reads_and_one_write() {
+        let control = Control::Threshold(BASE);
+        for pid in [0xa5, 0xa6, 0xaa, 0xab, 0xaf, 0xb0, 0xcc, 0xcd, 0xd6, 0xd7] {
+            assert!(PRODUCTS[&pid].controls.contains(&control));
+            for lose_ack in [true, false] {
+                let mouse = Mouse {
+                    raw: 77,
+                    base_status: Some(4),
+                    lose_ack,
+                    ..Default::default()
+                };
+                let packets = mouse.packets.clone();
+                control
+                    .change(
+                        &mut mouse.link(pid),
+                        Value::Threshold(77),
+                        Value::Threshold(13),
+                    )
+                    .unwrap();
+                let log = packets.borrow();
+                assert_eq!(log[..4], [[BASE, 0x81, 0]; 4]);
+                let low = &log[4..];
+                assert_eq!(low.len(), 4);
+                assert!(low.iter().all(|p| p[0] < 31));
+
+                assert_eq!(
+                    low.iter().map(|p| (p[1], p[2])).collect::<Vec<_>>(),
+                    [(0x81, 0), (0x81, 0), (1, 13), (0x81, 0)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_threshold_fallback_rejects_unconfirmed_or_unrelated_addresses() {
+        for (pid, base_status, raw, pending, n) in [
+            (0xab, 4, 77, Some(64), 2),
+            (0xab, 4, 11, None, 1),
+            (0xab, 4, 64, None, 2),
+            (0xab, 3, 77, None, 0),
+            (0xab, 5, 77, None, 0),
+            (0xab, 2, 0, None, 0),
+            (0x3f, 4, 50, None, 0),
+            (0x9c, 4, 50, None, 0),
+        ] {
+            let mouse = Mouse {
+                raw,
+                base_status: Some(base_status),
+                pending,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            assert!(
+                Control::Threshold(BASE)
+                    .change(
+                        &mut mouse.link(pid),
+                        Value::Threshold(77),
+                        Value::Threshold(13)
+                    )
+                    .is_err()
+            );
+            assert!(packets.borrow().iter().all(|p| p[1] == 0x81));
+            assert_eq!(packets.borrow().iter().filter(|p| p[0] != BASE).count(), n);
         }
     }
 

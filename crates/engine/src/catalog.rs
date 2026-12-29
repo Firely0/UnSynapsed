@@ -1966,13 +1966,7 @@ impl Control {
             }
             Self::Timer(which, tx) => which.read(l, tx)?,
             Self::Sleep(tx) => power::read_timeout(l, tx)?,
-            Self::Threshold(tx) => {
-                let (get, _) = power::threshold_transactions(l, tx)?;
-                match l.request(get, 7, 0x81, 1, &[])?.as_slice() {
-                    &[v] if power::readable_threshold(l.pid, v) => Value::Threshold(v),
-                    _ => bail!("Unsupported battery threshold"),
-                }
-            }
+            Self::Threshold(tx) => power::read_threshold(l, tx)?.1,
             Self::DischargeCurve if matches!(l.pid, 0xb8 | 0xe0) => {
                 let [index] = <[u8; 1]>::try_from(l.request(31, 7, 0x94, 1, &[])?.as_slice())?;
                 Value::Chemistry(
@@ -2249,10 +2243,18 @@ impl Control {
             return vibration::change(l, a, b);
         }
         // Stages must patch the current report and check it in the same step.
+        let mut threshold = None;
         if !matches!(self, Self::Stages { .. }) {
             *evidence = Some(WriteEvidence::NotSent);
+            let current = if let Self::Threshold(tx) = self {
+                let (route, value) = power::read_threshold(l, tx)?;
+                threshold = Some(route);
+                value
+            } else {
+                self.read_checked(l, Some(slot))?
+            };
             ensure!(
-                self.read_checked(l, Some(slot))? == old && self.edit_slot(l)? == slot,
+                current == old && self.edit_slot(l)? == slot,
                 "Device setting changed. Read controls again"
             );
             *evidence = None;
@@ -2326,14 +2328,14 @@ impl Control {
                 }
                 l.request(0x1f, 7, 3, 2, &seconds.to_be_bytes())?;
             }
-            (Self::Threshold(tx), Value::Threshold(level))
+            (Self::Threshold(_), Value::Threshold(level))
                 if power::writable_threshold(l.pid, level) =>
             {
-                let (_, set) = power::threshold_transactions(l, tx)?;
-                if let Err(error) = l.request(set, 7, 1, 1, &[level]) {
+                let route = threshold.context("Read controls first")?;
+                if let Err(error) = route.write(l, level) {
                     // The device can apply a SET even if its reply was lost.
                     // Verify the exact byte on the same handle, never resend.
-                    if settled_value(old, || self.read(l)).is_ok_and(|actual| actual == new) {
+                    if settled_value(old, || route.read(l)).is_ok_and(|actual| actual == new) {
                         return Ok(());
                     }
                     return Err(error.context("Could not verify the battery threshold"));
@@ -2411,11 +2413,14 @@ impl Control {
         // proves that the command completed, even if the GET then fails.
         *evidence = Some(WriteEvidence::Sent);
         let actual = match self {
+            Self::Threshold(_) => {
+                let route = threshold.context("Read controls first")?;
+                settled_value(old, || route.read(l))
+            }
             _ if self.keyboard_backlight(l.pid) => self.backlight_after_write(l, slot, old),
             Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. }
-            | Self::Threshold(_)
             | Self::Sleep(_)
             | Self::Brightness { extended: true, .. }
             | Self::Zone { .. } => settled_value(old, || self.read_checked(l, Some(slot))),
