@@ -1061,6 +1061,141 @@ pub(crate) fn charging_dock(
     })
 }
 
+#[test]
+fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() -> Result<()> {
+    use crate::lighting::{Lighting, PowerEvent};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    let blue = Light {
+        effect: 1,
+        rgb: [0, 0, 252],
+        ..Light::default()
+    };
+    let before = crate::device::effect_data(0, 4, blue);
+    let off = vec![0, 4, 0, 0, 0, 0];
+    for case in [
+        "charging",
+        "lost ack",
+        "refused",
+        "changed",
+        "external",
+        "slot",
+        "reused slot",
+        "unplugged",
+        "unknown",
+        "no contact",
+    ] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let observed = writes.clone();
+        let wake = Rc::new(Cell::new(false));
+        let awake = wake.clone();
+        let mut initial = Some(match case {
+            "unknown" => vec![0, 4, 8, 0, 0, 0],
+            "changed" => vec![0, 4, 1, 0, 0, 1, 5, 5, 5],
+            _ => before.clone(),
+        });
+        let mut l = intercept(move |mouse, d| {
+            if let Some(effect) = initial.take() {
+                mouse.values.insert((MOUSE, 15, 2, vec![0, 4]), effect);
+            }
+            if awake.get() && case == "external" {
+                mouse
+                    .values
+                    .insert((MOUSE, 15, 2, vec![0, 4]), vec![0, 4, 1, 0, 0, 1, 8, 9, 10]);
+            }
+            let contact = case != "no contact" && !(case == "unplugged" && awake.get());
+            if case == "refused" && d[6..8] == [15, 2] {
+                observed
+                    .borrow_mut()
+                    .push(d[8..8 + usize::from(d[5])].to_vec());
+                bail!("Effect unavailable while charging")
+            }
+            mouse.send(d)?;
+            match (d[6], d[7]) {
+                (0, 0xbb) => mouse.reply = response(d, &[contact.into()]),
+                (7, 0x84) => mouse.reply = response(d, &[0, contact.into()]),
+                (5, 0x84) if case == "slot" && awake.get() => mouse.reply = response(d, &[2]),
+                (5, 0x84) if case == "reused slot" => mouse.reply = response(d, &[2]),
+                (5, 0x88) if case == "reused slot" => {
+                    let key = Slot {
+                        id: 2,
+                        label: "Work".into(),
+                        identity: Some([if awake.get() { 5 } else { 3 }; 16]),
+                    };
+                    mouse.reply = response(d, &header_page(d, &key));
+                }
+                (15, 4 | 2) => {
+                    assert!(
+                        !awake.get() || !matches!(case, "reused slot" | "slot"),
+                        "new profile received a SET"
+                    );
+                    assert_eq!((d[1], d[8], d[9]), (MOUSE, 0, 4));
+                    if d[7] == 2 {
+                        observed
+                            .borrow_mut()
+                            .push(d[8..8 + usize::from(d[5])].to_vec());
+                        if case == "lost ack" {
+                            bail!("Missing reply")
+                        }
+                    }
+                }
+                _ => assert!(d[7] >= 128),
+            }
+            Ok(())
+        });
+        let mut rules = Lighting::default();
+        rules.enable(
+            &mut l,
+            &Profile {
+                target: Target::Mouse,
+                options: LightOptions {
+                    sleep_off: true,
+                    ..Default::default()
+                },
+                lights: [(4, blue)].into(),
+                ..Default::default()
+            },
+        )?;
+        for _ in 0..2 {
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            assert_eq!(
+                crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                [0, 4, 0]
+            );
+        }
+        let covers = !matches!(case, "unknown" | "changed" | "no contact");
+        if covers {
+            assert_eq!(&*writes.borrow(), std::slice::from_ref(&off), "{case}");
+        } else {
+            assert!(writes.borrow().is_empty(), "{case}");
+        }
+        wake.set(true);
+        let result = rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()));
+        if matches!(case, "slot" | "reused slot") {
+            assert!(result.is_err());
+        } else if case != "external" {
+            result?;
+        }
+        if covers && !matches!(case, "external" | "slot" | "reused slot" | "refused") {
+            assert_eq!(&*writes.borrow(), &[off.clone(), before.clone()], "{case}");
+            let (current, raw) = l.read_light_raw(4, 0)?;
+            assert!(blue.matches_effect(&current));
+            assert_eq!(raw, 100);
+        } else {
+            assert_eq!(writes.borrow().len(), usize::from(covers), "{case}");
+            if !matches!(case, "slot" | "reused slot" | "external") {
+                assert_eq!(
+                    crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
+                    [0, 4, 100]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Simulate the paired mouse reports independently of each other. Reject
 /// writes and reads addressed to the base instead of the mouse.
 pub fn power_reports(read: impl Fn() -> (u8, u8, u8) + 'static) -> Link {

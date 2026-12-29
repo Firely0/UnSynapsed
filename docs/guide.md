@@ -840,7 +840,7 @@ On supported devices, open **Lighting → Switch Off Lighting**. When desktop po
 
 UnSynapsed tries to switch off live lighting when the system signals sleep or, on Windows, shutdown. Windows can finish shutting down before the device responds. After waking, check the brightness if the device disconnected, you changed profiles or another rule or controller adjusted the level.
 
-For a Naga V3 Pro paired to a Mouse Dock V2 Pro, set the rule on the mouse and the dock separately. Enable it on both to dim both on PC sleep. The display rule is independent and also works while the PC stays awake. These options change live brightness only. A charging mouse must still answer lighting requests, and firmware may keep a charging indicator lit.
+For a Naga V3 Pro paired to a Mouse Dock V2 Pro, enable **Sleep or Shutdown** on both the mouse and the dock to dim both. The display rule works independently while the PC stays awake. When the dock confirms contact, UnSynapsed also requests **Off** for mouse effects that still match the profile and can be restored exactly. On wake it checks the active slot, effect and brightness before restoring them. These changes use live settings only. The firmware can still light the charge indicator after USB suspends.
 
 ### Display and idle rules on Wayland
 

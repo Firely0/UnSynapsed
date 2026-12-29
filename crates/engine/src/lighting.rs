@@ -1,5 +1,6 @@
 //! Host-side lighting policies use only the live zone selector. Never cycle
 //! stored profile brightness on every motion event.
+mod charging;
 use crate::link::commands as cmd;
 use crate::{
     activity::{self, Activity},
@@ -54,6 +55,7 @@ struct Rule {
     options: LightOptions,
     slot: u8,
     zones: BTreeMap<u8, Zone>,
+    charging: Option<charging::Effects>,
 }
 struct Zone {
     base: u8,
@@ -127,6 +129,12 @@ impl Rule {
             Err(_) if phase == Phase::Resume => return Ok(Ready::Unavailable),
             slot => ensure!(slot? == self.slot, "Onboard profile changed"),
         }
+        if let Some(effects) = &self.charging {
+            match effects.same_bank(l) {
+                Err(_) if phase == Phase::Resume => return Ok(Ready::Unavailable),
+                same => ensure!(same?, "Lighting slot changed"),
+            }
+        }
         Ok(state)
     }
 
@@ -137,7 +145,12 @@ impl Rule {
         // Suspend has one opportunity to check it before USB goes away.
         let recheck =
             phase == Phase::Suspend && l.pid == DOCK && !self.zones.contains_key(&DOCK_ZONE);
-        if !recheck && self.zones.values().all(|z| z.last == target(z)) {
+        let masked = self
+            .charging
+            .as_ref()
+            .is_some_and(charging::Effects::active);
+        if !recheck && (!masked || percent == 0) && self.zones.values().all(|z| z.last == target(z))
+        {
             return Ok(());
         }
         let state = self.ready(l, phase)?;
@@ -170,6 +183,15 @@ impl Rule {
                 z.last = z.base;
             }
         }
+        // Return the effect before raising the level. If the display is
+        // still asleep, leave the override in place until it wakes too.
+        if percent != 0
+            && let Some(effects) = &mut self.charging
+        {
+            for (&id, z) in &self.zones {
+                effects.restore(l, id, z.last)?;
+            }
+        }
         for (&id, z) in &mut self.zones {
             let value = target(z);
             if value == z.last {
@@ -187,16 +209,19 @@ impl Rule {
                 anyhow::bail!("Brightness did not read back on zone {id}");
             }
         }
+        if recheck
+            && matches!(state, Ready::Docked)
+            && let Some(effects) = &mut self.charging
+        {
+            effects.blank(l, &self.zones);
+        }
         Ok(())
     }
     fn restore(mut self, l: &mut Link) -> Result<()> {
-        if self.zones.values().all(|z| z.last == z.base) {
-            return Ok(());
-        }
         // Restore unaffected zones even if another controller owns one now.
         let mut result = Ok(());
         for (id, zone) in std::mem::take(&mut self.zones) {
-            if zone.last == zone.base {
+            if zone.last == zone.base && !self.charging.as_ref().is_some_and(|c| c.owns(id)) {
                 continue;
             }
             self.zones.insert(id, zone);
@@ -285,9 +310,14 @@ impl Lighting {
     }
 
     pub fn overriding(&self, target: Target) -> bool {
-        self.active
-            .get(&target)
-            .is_some_and(|rule| rule.scale != 100 || rule.zones.values().any(|z| z.base != z.last))
+        self.active.get(&target).is_some_and(|rule| {
+            rule.scale != 100
+                || rule.zones.values().any(|z| z.base != z.last)
+                || rule
+                    .charging
+                    .as_ref()
+                    .is_some_and(charging::Effects::active)
+        })
     }
     pub fn has_sessions(&self) -> bool {
         !self.active.is_empty()
@@ -372,6 +402,7 @@ impl Lighting {
             options,
             slot,
             zones,
+            charging: charging::Effects::prepare(l, p, slot),
         }))
     }
     pub fn needs_sleep(&self) -> bool {
@@ -783,6 +814,7 @@ mod tests {
             Target::Dock,
             Rule {
                 scale: 100,
+                charging: None,
                 slot: 1,
                 options: LightOptions {
                     display: true,
@@ -826,6 +858,7 @@ mod tests {
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
             let mut rule = Rule {
                 scale: 100,
+                charging: None,
                 slot: 1,
                 options: LightOptions::default(),
                 zones: [(
@@ -849,6 +882,7 @@ mod tests {
         }
         let mut rule = Rule {
             scale: 100,
+            charging: None,
             slot: 1,
             options: LightOptions::default(),
             zones: [(
