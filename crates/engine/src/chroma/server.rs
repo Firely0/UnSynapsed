@@ -319,6 +319,7 @@ async fn listen(
     mut extras: Extras,
     feed: Feed,
     mut stop: oneshot::Receiver<()>,
+    ready: impl FnOnce(),
 ) -> io::Result<()> {
     let limit = Arc::new(Semaphore::new(8));
     let web_limit = Arc::new(Semaphore::new(MAX_APPS + 2));
@@ -329,6 +330,9 @@ async fn listen(
         s.listening = true;
         s.ports = extras.ports();
     }
+    // A consumer can request a session-scoped grant as soon as it learns
+    // the ports. Publish the generation before waking that consumer.
+    ready();
     loop {
         tokio::select! {
             _=&mut stop=>return Ok(()),
@@ -368,7 +372,7 @@ pub(super) fn serve(feed: Feed, stop: oneshot::Receiver<()>) -> io::Result<()> {
         .build()?;
     LocalSet::new().block_on(&runtime, async {
         let socket = Listener::bind(DISCOVERY).map_err(discovery_error)?;
-        listen(socket, Extras::bind(), feed, stop).await
+        listen(socket, Extras::bind(), feed, stop, || {}).await
     })
 }
 
@@ -400,7 +404,7 @@ pub(super) fn test_server(
     LocalSet::new().block_on(&runtime, async {
         let socket = Listener::bind(0).unwrap();
         let ws = Listener::bind(0).unwrap();
-        ready.send((socket.port, ws.port)).unwrap();
+        let ports = (socket.port, ws.port);
         let extras = Extras {
             ws: Some(ws),
             wss: None,
@@ -409,6 +413,8 @@ pub(super) fn test_server(
             origin: None,
             tls_requested: false,
         };
-        listen(socket, extras, feed, stop).await.unwrap();
+        listen(socket, extras, feed, stop, || ready.send(ports).unwrap())
+            .await
+            .unwrap();
     });
 }

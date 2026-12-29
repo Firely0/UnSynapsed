@@ -58,6 +58,7 @@ pub fn with_servers(f: impl FnOnce(&Feed, u16, u16)) {
     let (ready, port) = std::sync::mpsc::channel();
     let task = std::thread::spawn(move || server::test_server(server_feed, ready, cancel));
     let discovery = port.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert!(feed.generation().is_some() && feed.ports().websocket);
     f(&feed, discovery.0, discovery.1);
     stop.send(()).unwrap();
     task.join().unwrap();

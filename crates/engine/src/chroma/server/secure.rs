@@ -99,7 +99,7 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
             let ws = Listener::bind(0).unwrap();
             let https = Listener::bind(0).unwrap();
             let wss = Listener::bind(0).unwrap();
-            ready.send((https.port, wss.port, ws.port)).unwrap();
+            let ports = (https.port, wss.port, ws.port);
             let extras = Extras {
                 ws: Some(ws),
                 wss: Some(wss),
@@ -108,10 +108,13 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
                 origin: Some(Arc::from(ORIGIN)),
                 tls_requested: true,
             };
-            listen(plain, extras, feed, cancel).await.unwrap();
+            listen(plain, extras, feed, cancel, || ready.send(ports).unwrap())
+                .await
+                .unwrap();
         });
     });
     let (https, wss, native) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(host.generation().is_some() && host.ports().browser);
     let registration = registration("TLS client", "game");
     let allowed = format!("Access-Control-Allow-Origin: {ORIGIN}\r\n");
     let preflight = web(connect(&config, https), https, "OPTIONS", ROOT, Value::Null);
