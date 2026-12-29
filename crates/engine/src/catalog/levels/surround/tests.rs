@@ -75,6 +75,122 @@ fn block(s: &mut Sink, frames: usize) -> Vec<f32> {
     s.render(out.len(), 2, |i, v| out[i] = v);
     out
 }
+
+fn preview_bus(solo: Option<usize>) -> Shared {
+    let mut bus = Shared::new(Mix {
+        headphones: Some(Default::default()),
+        ..Mix::default()
+    });
+    let mut meters = system::Meters::default();
+    meters.solo = solo;
+    bus.meters = Some(Arc::new(meters));
+    bus
+}
+
+#[test]
+fn preview_waits_for_the_last_complete_buffer_at_the_actual_output_rate() {
+    for (rate, solo) in [
+        (32_000, Some(0)),
+        (44_100, Some(3)),
+        (48_000, None),
+        (96_000, Some(5)),
+        (192_000, Some(7)),
+    ] {
+        let bus = preview_bus(solo);
+        let mut sink = Sink::new(bus.clone(), Mode::Test, rate, true, None);
+        let frames = rate as usize / 10;
+        // Outputs can receive several silent buffers before the first
+        // callback is acknowledged. None of them belongs to the sweep.
+        for _ in 0..3 {
+            assert!(block(&mut sink, frames).iter().all(|&v| v == 0.));
+        }
+        let start = Instant::now();
+        let mut preview = Preview::begin(&bus, start).unwrap();
+        let steps = if solo.is_some() { 10 } else { 80 };
+        for step in 1..=steps {
+            let data = block(&mut sink, frames);
+            if step % 10 == 3 {
+                assert!(data.iter().any(|v| v.abs() > 0.0001), "{rate}: {step}");
+            }
+            let now = start + Duration::from_millis(step * 100);
+            assert!(preview.running(now).unwrap());
+        }
+        // Zero frames and partial frames cannot acknowledge the final block.
+        sink.render(0, 2, |_, _| unreachable!());
+        sink.render(1, 2, |_, v| assert_eq!(v, 0.));
+        let end = start + Duration::from_millis(steps * 100 + 25);
+        assert!(preview.running(end).unwrap());
+        block(&mut sink, 1);
+        assert!(!preview.running(end).unwrap());
+        drop(preview);
+        assert!(!bus.opened.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn stalled_or_trickling_preview_callbacks_cannot_pass_on_wall_time() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for (solo, end) in [(Some(3), 1000), (None, 8000)] {
+        let bus = preview_bus(solo);
+        let progress = &bus.meters.as_ref().unwrap().preview_ms;
+        let mut preview = Preview::begin(&bus, start).unwrap();
+        for ms in (100..=end).step_by(100) {
+            progress.store((ms - 1) as u32, Ordering::Release);
+            assert!(preview.running(at(ms)).unwrap());
+        }
+        assert!(preview.running(at(end + 2000)).is_err());
+        drop(preview);
+        assert!(!bus.opened.load(Ordering::Acquire));
+    }
+    let bus = preview_bus(Some(6));
+    let mut preview = Preview::begin(&bus, start).unwrap();
+    assert!(preview.running(at(2000)).is_err());
+    drop(preview);
+    let mut preview = Preview::begin(&bus, start).unwrap();
+    for tick in 1..=3 {
+        let progress = &bus.meters.as_ref().unwrap().preview_ms;
+        progress.store(tick, Ordering::Release);
+        assert_eq!(
+            preview.running(at(u64::from(tick) * 1000)).is_err(),
+            tick == 3
+        );
+    }
+}
+
+#[test]
+fn preview_stop_and_failure_take_precedence_during_startup_and_after_the_last_sweep() {
+    let start = Instant::now();
+    for failed in [false, true] {
+        let bus = preview_bus(Some(2));
+        bus.stop();
+        if failed {
+            bus.fail();
+        }
+        let starting = Preview::begin(&bus, start);
+        assert_eq!(starting.is_err(), failed);
+        assert!(!bus.opened.load(Ordering::Acquire));
+
+        let bus = preview_bus(None);
+        let mut playing = Preview::begin(&bus, start).unwrap();
+        bus.meters
+            .as_ref()
+            .unwrap()
+            .preview_ms
+            .store(8000, Ordering::Release);
+        let end = start + Duration::from_secs(8);
+        // A server can queue the tail ahead of real playback time.
+        assert!(playing.running(end - Duration::from_millis(1)).unwrap());
+        bus.stop();
+        if failed {
+            bus.fail();
+        }
+        assert_eq!(playing.running(end).is_err(), failed);
+        drop(playing);
+        assert!(!bus.opened.load(Ordering::Acquire));
+    }
+}
+
 #[test]
 fn alignment_controls_the_correct_side_and_test_has_no_live_input() {
     for (rear, delay) in [(true, 10), (false, -10)] {

@@ -6,6 +6,37 @@ use cpal::{
     Device, SampleFormat, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "macos")]
+use apple::Listener;
+#[cfg(target_os = "macos")]
+pub use apple::player::Player;
+#[cfg(target_os = "macos")]
+pub(super) use apple::{
+    direct::{play_player, redirect_player, redirect_target},
+    player::{player_source, players},
+};
+#[cfg(windows)]
+type Listener = Stream;
+mod system;
+pub(super) use system::system;
+
+#[cfg(target_os = "macos")]
+pub(super) fn direct_stereo(id: &str) -> bool {
+    apple::direct::supported(id)
+}
+
+#[cfg(windows)]
+pub(super) fn channels(id: &str) -> Option<u16> {
+    windows::channels(id).ok()
+}
+#[cfg(target_os = "macos")]
+pub(super) fn channels(id: &str) -> Option<(u16, Option<super::system::Loopback>)> {
+    apple::channels(id)
+}
 fn playback(id: &str) -> Result<(Device, SampleFormat, StreamConfig)> {
     let mut endpoints = cpal::default_host()
         .output_devices()?
@@ -28,15 +59,59 @@ fn output(id: &str, shared: &Shared, mode: Mode, rear: bool, tap: Option<Tap>) -
         Sink::new(shared.clone(), mode, rate, rear, tap)
     })
 }
+// CPAL can queue play() before the device has actually started. Wait on
+// the session worker for a complete, still-silent render callback before
+// starting the system listener or requesting a temporary default change.
+fn wait_for_output(bus: &Shared) -> Result<()> {
+    wait_for_render(bus, Duration::from_secs(2))
+}
+fn wait_for_render(bus: &Shared, timeout: Duration) -> Result<()> {
+    const STOPPED: &str = "Playback stopped. Check the selected audio devices.";
+    let meters = bus.meters.as_ref().context(STOPPED)?;
+    let start = Instant::now();
+    while !bus.stopped() && !meters.rendering.load(Ordering::Acquire) {
+        ensure!(start.elapsed() < timeout, STOPPED);
+        thread::park_timeout(Duration::from_millis(5));
+    }
+    ensure!(!bus.failed.load(Ordering::Acquire), STOPPED);
+    Ok(())
+}
+fn follow_preview(bus: &Shared, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+    wait_for_output(bus)?;
+    if bus.preview_stopped()? {
+        return Ok(());
+    }
+    check()?;
+    let mut checked = Instant::now();
+    let mut preview = Preview::begin(bus, checked)?;
+    while preview.running(Instant::now())? {
+        if checked.elapsed() >= Duration::from_secs(1) {
+            check()?;
+            checked = Instant::now();
+        }
+        thread::park_timeout(Duration::from_millis(20));
+    }
+    if !bus.preview_stopped()? {
+        check()?;
+    }
+    bus.preview_stopped().map(|_| ())
+}
 fn render_to<R: Render>(
     id: &str,
     shared: &Shared,
     create: impl FnOnce(u32) -> R,
 ) -> Result<Stream> {
     let (device, format, config) = playback(id)?;
+    #[cfg(windows)]
+    let format = if shared.meters.is_some() {
+        windows::headphone_output(id, &config, format)?
+    } else {
+        format
+    };
     let channels = usize::from(config.channels);
     let mut sink = create(config.sample_rate);
     let errors = shared.clone();
+    let bus = shared.clone();
     macro_rules! open {
         ($ty:ty) => {
             device.build_output_stream(
@@ -45,6 +120,16 @@ fn render_to<R: Render>(
                     sink.render(data.len(), channels, |i, v| {
                         data[i] = <$ty as cpal::FromSample<f32>>::from_sample_(v)
                     });
+                    // Stop can race the computation of a block. Recheck
+                    // here before handing even an unsigned PCM buffer back.
+                    if bus.stopped() || !bus.opened.load(Ordering::Acquire) {
+                        data.fill(<$ty as cpal::FromSample<f32>>::from_sample_(0.0));
+                    }
+                    if data.len() >= channels
+                        && let Some(meters) = &bus.meters
+                    {
+                        meters.rendering.store(true, Ordering::Release);
+                    }
                 },
                 move |_| errors.fail(),
                 Some(Duration::from_secs(2)),
@@ -78,28 +163,29 @@ fn microphone(id: &str) -> Result<(Device, SampleFormat, StreamConfig)> {
     );
     Ok((device, caps.sample_format(), config))
 }
-fn monitor(input: &Source, shared: &Shared, front: bool) -> Result<(Stream, Option<Tap>, Tap)> {
+fn monitor(input: &Source, shared: &Shared, front: bool) -> Result<(Listener, Option<Tap>, Tap)> {
     let (stream, mut taps) = fanout(input, shared, 1 + usize::from(front))?;
     let rear = taps.pop().context("Missing monitor tap")?;
     Ok((stream, taps.pop(), rear))
 }
-fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Stream, Vec<Tap>)> {
+fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Listener, Vec<Tap>)> {
     let (device, format, config) = match input {
         Source::Microphone(mic) => microphone(&mic.name)?,
         Source::SelectedInput(id) => microphone(id)?,
+        #[cfg(target_os = "macos")]
+        Source::Monitor(id) => return apple::listen(id, shared, count, shared.meters.is_some()),
+        #[cfg(windows)]
         Source::Monitor(id) => {
-            // Only use a render-only endpoint. CPAL's WASAPI path opens it in
-            // loopback mode. Core Audio uses a device tap, never an input stream
-            // from a capture-capable device.
+            ensure!(
+                crate::foreground::on_console(),
+                "Playback stopped. Check the selected audio devices."
+            );
+            // Headphone routes use windows::listen for an exact speaker
+            // mask. Independent speaker pairs and mixers keep CPAL.
             let (device, format, config) = playback(id)?;
             ensure!(
                 !device.supports_input(),
                 "Select an output-only device as the signal source."
-            );
-            #[cfg(target_os = "macos")]
-            ensure!(
-                objc2::available!(macos = 14.2),
-                "System audio routing requires macOS 14.2 or later."
             );
             (device, format, config)
         }
@@ -110,6 +196,8 @@ fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Stream, Vec<
         .collect::<Vec<_>>();
     let taps = outputs.clone();
     let session = shared.clone();
+    #[cfg(windows)]
+    let loopback = matches!(input, Source::Monitor(_));
     let errors = shared.clone();
     macro_rules! open {
         ($ty:ty) => {
@@ -117,6 +205,11 @@ fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Stream, Vec<
                 config,
                 move |data: &[$ty], _| {
                     if session.stopped() || !session.opened.load(Ordering::Acquire) {
+                        return;
+                    }
+                    #[cfg(windows)]
+                    if loopback && !crate::foreground::on_console() {
+                        session.fail();
                         return;
                     }
                     for tap in &taps {
@@ -137,9 +230,49 @@ fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Stream, Vec<
         SampleFormat::U16 => open!(u16),
         _ => bail!("Use a standard PCM or floating point playback source."),
     };
+    #[cfg(target_os = "macos")]
+    let s = Listener::from(s);
     Ok((s, outputs))
 }
+// A Core Audio tap can go silent after its source changes or disconnects.
+// Recheck on the existing worker clock, never from the audio callback.
+#[cfg(target_os = "macos")]
+fn check(inputs: &[Listener]) -> Result<()> {
+    inputs.iter().try_for_each(Listener::check)
+}
+#[cfg(windows)]
+fn check(_: &[Listener]) -> Result<()> {
+    // WASAPI disconnects surface through the CPAL error callback.
+    Ok(())
+}
+
 pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(source) = windows::headphone_source(&devices, &bus, mode)? {
+        // Reuse the exact-mask WASAPI path, including its render watchdog.
+        // The device page needs only private meters for this worker and
+        // never has permission to change the Windows playback default.
+        let mut bus = bus;
+        bus.meters = Some(Default::default());
+        return system(source.to_owned(), devices.rear, bus, None);
+    }
+    if bus.meters.is_some() {
+        ensure!(
+            mode == Mode::Test && devices.front.is_none() && devices.source.is_none(),
+            "Check the speaker volumes and the selected outputs."
+        );
+        #[cfg(target_os = "macos")]
+        return apple::speaker::preview(&devices.rear, &bus);
+        #[cfg(windows)]
+        {
+            let speaker = output(&devices.rear, &bus, mode, true, None)?;
+            if bus.preview_stopped()? {
+                return Ok(());
+            }
+            speaker.play()?;
+            return follow_preview(&bus, || Ok(()));
+        }
+    }
     let (source, front, rear) = if let Some(id) = &devices.source {
         let (s, a, b) = monitor(id, &bus, devices.front.is_some())?;
         (Some(s), a, Some(b))
@@ -162,13 +295,13 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
         s.play()?
     }
     b.play()?;
-    bus.follow(mode)
+    bus.follow(mode, || check(source.as_slice()))
 }
 
 pub(super) fn spectrum(id: String, bus: &Shared, worker: &mut spectrum::Worker) -> Result<()> {
     let (stream, _, tap) = monitor(&Source::Monitor(id), bus, false)?;
     stream.play()?;
-    worker.follow(&tap, || Ok(()))
+    worker.follow(&tap, || check(std::slice::from_ref(&stream)))
 }
 
 pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Result<()> {
@@ -202,8 +335,60 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
     if live.bus.stopped() {
         return Ok(());
     }
-    for stream in outputs.iter().chain(&inputs) {
+    for stream in &outputs {
         stream.play()?;
     }
-    live.bus.follow(Mode::Live)
+    for stream in &inputs {
+        stream.play()?;
+    }
+    live.bus.follow(Mode::Live, || check(&inputs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_start_requires_a_callback_and_distinguishes_stop_from_failure() {
+        let mut bus = Shared::new(Default::default());
+        assert!(wait_for_render(&bus, Duration::ZERO).is_err());
+        bus.meters = Some(Arc::default());
+        assert!(wait_for_render(&bus, Duration::ZERO).is_err());
+        let rendering = &bus.meters.as_ref().unwrap().rendering;
+        rendering.store(true, Ordering::Release);
+        wait_for_render(&bus, Duration::ZERO).unwrap();
+        assert!(!bus.opened.load(Ordering::Acquire));
+        rendering.store(false, Ordering::Release);
+        bus.stop();
+        wait_for_render(&bus, Duration::ZERO).unwrap();
+        bus.fail();
+        rendering.store(true, Ordering::Release);
+        assert!(wait_for_render(&bus, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn preview_cannot_open_after_stop_or_a_failed_startup_check() {
+        let mut bus = Shared::new(Default::default());
+        bus.meters = Some(Arc::default());
+        bus.stop();
+        follow_preview(&bus, || unreachable!()).unwrap();
+        assert!(!bus.opened.load(Ordering::Acquire));
+
+        let mut bus = Shared::new(Default::default());
+        bus.meters = Some(Arc::default());
+        bus.meters
+            .as_ref()
+            .unwrap()
+            .rendering
+            .store(true, Ordering::Release);
+        assert!(follow_preview(&bus, || bail!("output changed")).is_err());
+        assert!(!bus.opened.load(Ordering::Acquire));
+        follow_preview(&bus, || {
+            assert!(!bus.opened.load(Ordering::Acquire));
+            bus.stop();
+            Ok(())
+        })
+        .unwrap();
+        assert!(!bus.opened.load(Ordering::Acquire));
+    }
 }

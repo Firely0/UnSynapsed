@@ -61,9 +61,13 @@ pub const POINTS: [Position; 11] = [
     point("A11", "Top back left", "TBL", -135, -150, -125),
     point("A9", "Top front left", "TFL", -45, -55, -40),
 ];
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Plan {
     pub angles: [i16; 11],
+    /// Per-channel attenuation, including the nondirectional LFE. The same
+    /// canonical order as system::CHANNELS. Never boost a calibrated source.
+    pub levels: [u8; 8],
     pub distance: u8,
     pub enabled: bool,
     pub competitive: bool,
@@ -76,6 +80,7 @@ impl Default for Plan {
     fn default() -> Self {
         Self {
             angles: POINTS.map(|p| p.azimuth),
+            levels: [100; 8],
             distance: 50,
             enabled: true,
             competitive: false,
@@ -92,6 +97,7 @@ impl Plan {
             .iter()
             .zip(POINTS)
             .all(|(a, p)| (p.min..=p.max).contains(a))
+            && self.levels.into_iter().all(|gain| gain <= 100)
             && (1..=100).contains(&self.distance)
             && self.eq.iter().all(|v| (-12..=12).contains(v))
             && [self.bass, self.voice, self.normalize]

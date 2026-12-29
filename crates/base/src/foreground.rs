@@ -127,6 +127,45 @@ fn polling_fullscreen_distinguishes_maximized_and_borderless() {
     ));
 }
 
+/// A locked PC can keep playing media. Never follow the audio or display
+/// of another local user when Windows detaches or reassigns the console.
+#[cfg(windows)]
+pub fn on_console() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+        fn WTSGetActiveConsoleSessionId() -> u32;
+    }
+    static SESSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let session = SESSION.get().copied().or_else(|| {
+        let mut id = 0;
+        // SAFETY: Current PID and a valid DWORD output. The process never
+        // changes sessions. Retry a failed lookup outside the audio callback.
+        let known = unsafe { ProcessIdToSessionId(std::process::id(), &mut id) != 0 };
+        known.then(|| *SESSION.get_or_init(|| id))
+    });
+    // SAFETY: No arguments. Windows returns u32::MAX during a switch.
+    same_console(session, unsafe { WTSGetActiveConsoleSessionId() })
+}
+
+#[cfg(windows)]
+fn same_console(session: Option<u32>, console: u32) -> bool {
+    !matches!(console, 0 | u32::MAX) && session == Some(console)
+}
+
+#[cfg(windows)]
+#[test]
+fn only_the_attached_user_owns_the_console() {
+    for session in [None, Some(0), Some(7), Some(8), Some(u32::MAX)] {
+        for console in [0, 7, u32::MAX] {
+            assert_eq!(
+                same_console(session, console),
+                console == 7 && session == Some(7)
+            );
+        }
+    }
+}
+
 /// Whether the calling thread's desktop currently receives user input.
 #[cfg(windows)]
 pub fn interactive() -> bool {

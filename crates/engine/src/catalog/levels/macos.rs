@@ -313,6 +313,19 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
     Ok((current_endpoint(flow)?, list))
 }
 pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
+    // A stopped session must still be able to restore its previous output.
+    request_endpoint(flow, current, target, || Ok(()))?;
+    confirm_endpoint(flow, current, target)
+}
+
+// An accepted HAL request can take effect even if reading it back fails.
+// Temporary playback sessions arm rollback between request and confirmation.
+pub(super) fn request_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut ids = devices()?
         .into_iter()
         .filter(|&id| endpoint_id(id, flow).as_deref() == Some(target));
@@ -321,28 +334,114 @@ pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result
         .filter(|_| ids.next().is_none())
         .context("Audio device changed")?;
     let property = address(default_selector(flow), None);
-    ensure!(
-        can_write(1, &property)
-            && current_endpoint(flow)? == current
-            && endpoint_id(id, flow).as_deref() == Some(target),
-        "Audio devices changed."
-    );
-    // SAFETY: Both default device properties take a single
-    // AudioObjectID on the system object. Leave system alert output alone.
-    let r =
-        unsafe { AudioObjectSetPropertyData(1, &property, 0, null(), 4, (&raw const id).cast()) };
-    ensure!(r == 0, "Core Audio did not accept that audio device.");
-    for _ in 0..20 {
-        if current_endpoint(flow)
-            .ok()
-            .as_deref()
-            .is_some_and(|n| n != current)
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    apply_endpoint(
+        || {
+            Ok(can_write(1, &property)
+                && current_endpoint(flow)? == current
+                && endpoint_id(id, flow).as_deref() == Some(target))
+        },
+        before_write,
+        // SAFETY: Both default device properties take a single
+        // AudioObjectID on the system object. Leave system alert output alone.
+        || unsafe {
+            AudioObjectSetPropertyData(1, &property, 0, null(), 4, (&raw const id).cast())
+        },
+    )
+}
+
+fn apply_endpoint(
+    verify: impl FnOnce() -> Result<bool>,
+    before_write: impl FnOnce() -> Result<()>,
+    write: impl FnOnce() -> i32,
+) -> Result<()> {
+    ensure!(verify()?, "Audio devices changed.");
+    // HAL queries can block while the user presses Stop. Check the
+    // session after the last query, immediately before the setter.
+    before_write()?;
+    ensure!(write() == 0, "Core Audio did not accept that audio device.");
     Ok(())
+}
+
+#[test]
+fn stopping_during_hal_validation_skips_the_write_but_allows_restore() {
+    let stopped = std::cell::Cell::new(false);
+    let result = apply_endpoint(
+        || {
+            stopped.set(true);
+            Ok(true)
+        },
+        || {
+            ensure!(!stopped.get(), "stopped");
+            Ok(())
+        },
+        || panic!("changed the default after Stop"),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "stopped");
+    assert!(apply_endpoint(|| Ok(false), || unreachable!(), || unreachable!()).is_err());
+    let mut restored = false;
+    apply_endpoint(
+        || Ok(true),
+        || Ok(()),
+        || {
+            restored = true;
+            0
+        },
+    )
+    .unwrap();
+    assert!(restored);
+}
+
+pub(super) fn confirm_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
+    await_endpoint(
+        current,
+        target,
+        || current_endpoint(flow),
+        || std::thread::sleep(std::time::Duration::from_millis(10)),
+    )
+}
+
+fn await_endpoint(
+    current: &str,
+    target: &str,
+    mut read: impl FnMut() -> Result<String>,
+    mut wait: impl FnMut(),
+) -> Result<()> {
+    for _ in 0..100 {
+        if let Ok(active) = read() {
+            if active == target {
+                return Ok(());
+            }
+            ensure!(active == current, "Default audio device changed.");
+        }
+        wait();
+    }
+    ensure!(
+        read()? == target,
+        "The system did not confirm the new audio device."
+    );
+    Ok(())
+}
+
+#[test]
+fn hal_confirmation_tolerates_late_readback_but_stops_on_another_selection() {
+    let mut reads = 0;
+    await_endpoint(
+        "old",
+        "new",
+        || {
+            reads += 1;
+            match reads {
+                1..=30 => Ok("old".into()),
+                31..=39 => anyhow::bail!("temporary device list change"),
+                _ => Ok("new".into()),
+            }
+        },
+        || {},
+    )
+    .unwrap();
+    assert_eq!(reads, 40);
+    assert!(await_endpoint("old", "new", || Ok("manual".into()), || panic!()).is_err());
+    assert!(await_endpoint("old", "new", || Ok("old".into()), || {}).is_err());
 }
 
 fn microphone_rate(pid: u16) -> Result<(u32, rates::Format)> {

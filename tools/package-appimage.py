@@ -140,11 +140,22 @@ X-AppImage-Version={version}
     copy(entry, root / "usr/share/applications" / entry.name)
     doc = root / "usr/share/doc/UnSynapsed"
     for path in ["LICENSE", "README.md", "CONTRIBUTING.md", "docs/guide.md",
-                 "docs/hyperboost.md", "integrations/wayland/README.md",
+                 "docs/hyperboost.md", "docs/system-audio.md", "docs/game-lighting.md",
+                 "docs/controls.md", "integrations/wayland/README.md",
                  "assets/devices/README.md", "assets/audio/README.md", "assets/unicode-license.txt",
                  "assets/languages/flags/LICENSE.md", "assets/languages/fonts/OFL.txt",
                  "release/public-key.hex", "tools/verify-release.py"]:
         copy(ROOT / path, doc / path)
+    # Keep the optional library and its example out of the single-file app.
+    landing = doc / "integrations/chroma/README.md"
+    landing.parent.mkdir(parents=True)
+    landing.write_text(
+        "# Native Chroma client\n\n"
+        "For the library, header and example use the Linux portable archive. "
+        f"[View the integration guide](https://github.com/remesis/UnSynapsed/blob/v{version}/integrations/chroma/README.md).\n",
+        "utf-8",
+    )
+    landing.chmod(0o644)
     rules = sorted((ROOT / "devices").glob("*-unsynapsed-*.rules"))
     if not rules:
         raise ValueError("Linux device rules missing")

@@ -118,6 +118,38 @@ impl List {
 
 type Render = (String, String, Option<u16>);
 pub type Endpoints = (String, Vec<Render>);
+
+// Reserve literal names first, including names such as "Headset (2)".
+// Stable IDs decide which duplicate gets a suffix across rescans. Sort
+// only references so cycling and selection keep their original order.
+pub(super) fn distinguish_labels<'a, K: Ord>(entries: impl Iterator<Item = (K, &'a mut String)>) {
+    let mut entries: Vec<_> = entries.collect();
+    let mut used: BTreeSet<_> = entries
+        .iter()
+        .map(|(_, label)| label.to_lowercase())
+        .collect();
+    if used.len() == entries.len() {
+        return;
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, label) in entries {
+        let n = counts.entry(label.to_lowercase()).or_insert(0usize);
+        *n += 1;
+        if *n == 1 {
+            continue;
+        }
+        loop {
+            let candidate = format!("{label} ({n})");
+            if used.insert(candidate.to_lowercase()) {
+                *label = candidate;
+                break;
+            }
+            *n += 1;
+        }
+    }
+}
+
 pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     ensure!(
         (1..=1024).contains(&devices.len()),
@@ -126,7 +158,6 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     let mut keys = BTreeSet::new();
     let mut available = vec![];
     let active = key(current);
-    let mut labels = std::collections::BTreeMap::new();
     for (id, label, pid) in devices {
         let k = key(id);
         ensure!(
@@ -139,16 +170,11 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
             .filter(|c| !c.is_control())
             .take(160)
             .collect::<String>();
-        let mut label = if name.is_empty() {
+        let label = if name.is_empty() {
             "Audio device".to_string()
         } else {
             name
         };
-        let n = labels.entry(label.clone()).or_insert(0u32);
-        *n += 1;
-        if *n > 1 {
-            label.push_str(&format!(" ({n})"))
-        }
         available.push(Output {
             key: k,
             label,
@@ -158,6 +184,12 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     ensure!(
         keys.contains(&active),
         "The default audio device changed. Refresh the device list."
+    );
+    distinguish_labels(
+        devices
+            .iter()
+            .zip(&mut available)
+            .map(|((id, ..), output)| (id, &mut output.label)),
     );
     Ok(List { active, available })
 }
@@ -202,6 +234,32 @@ mod tests {
                 .to_vec(),
         )
     }
+    #[test]
+    fn duplicate_picker_labels_reserve_literal_suffixes_and_survive_reordering() -> Result<()> {
+        let mut devices = speakers();
+        devices.1.extend([
+            ("D".into(), "Headset (2)".into(), None),
+            ("E".into(), "headset (3)".into(), None),
+            ("F".into(), " Headset\n".into(), None),
+            ("G".into(), "Headset (2)".into(), None),
+        ]);
+        for _ in 0..2 {
+            let list = describe(&devices)?;
+            assert_eq!(list.active, key("A"));
+            assert_eq!(list.label(key("B")), "Headset");
+            assert_eq!(list.label(key("C")), "Headset (4)");
+            assert_eq!(list.label(key("D")), "Headset (2)");
+            assert_eq!(list.label(key("E")), "headset (3)");
+            assert_eq!(list.label(key("F")), "Headset (5)");
+            assert_eq!(list.label(key("G")), "Headset (2) (2)");
+            for (output, (id, ..)) in list.available.iter().zip(&devices.1) {
+                assert_eq!(output.key, key(id));
+            }
+            devices.1.reverse();
+        }
+        Ok(())
+    }
+
     #[test]
     fn speaker_notification_only_toggles_an_exact_usb_pair() -> Result<()> {
         let mut data = speakers();

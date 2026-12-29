@@ -2,95 +2,12 @@
 //! by Bill Gardner and Keith Martin. See assets/audio/README.md.
 use super::{Band, Frame, Mode, Pair, TAU, spatial::Plan};
 
-const DATA: &[u8; 66 * 512] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/audio/kemar-diffuse.pcm"
-));
-const UPPER: [u16; 29] = [
-    0, 6, 13, 19, 26, 32, 39, 45, 51, 58, 64, 71, 77, 84, 90, 96, 103, 109, 116, 122, 129, 135,
-    141, 148, 154, 161, 167, 174, 180,
-];
+mod dynamics;
+mod hrtf;
+use dynamics::{Equalizer, Limiter};
+use hrtf::{Filter, Responses};
 
-fn response(direction: usize, sample: usize, ear: usize) -> f32 {
-    let offset = direction * 512 + 4 * sample + ear * 2;
-    f32::from(i16::from_le_bytes([DATA[offset], DATA[offset + 1]])) / 32768.
-}
-struct Filter {
-    kernel: Vec<Pair>,
-    history: Vec<f32>,
-    pos: usize,
-    left: usize,
-    angle: i16,
-}
-impl Filter {
-    fn new(rate: u32) -> Self {
-        let n = (rate as usize * 128).div_ceil(44100) + 1;
-        Self {
-            kernel: vec![[0.; 2]; n],
-            history: vec![0.; 2 * n],
-            pos: 0,
-            left: 0,
-            angle: i16::MAX,
-        }
-    }
-    fn set(&mut self, rate: u32, angle: i16, overhead: bool) {
-        if self.angle == angle {
-            return;
-        }
-        self.angle = angle;
-        // Interpolate the two closest measured azimuths and mirror the ears.
-        let az = angle.unsigned_abs().min(180);
-        let (a, b, t) = if overhead {
-            let hi = UPPER.partition_point(|v| *v < az).max(1);
-            (
-                37 + hi - 1,
-                37 + hi,
-                f32::from(az - UPPER[hi - 1]) / f32::from(UPPER[hi] - UPPER[hi - 1]),
-            )
-        } else {
-            (
-                usize::from(az / 5),
-                usize::from((az / 5 + 1).min(36)),
-                f32::from(az % 5) / 5.,
-            )
-        };
-        self.kernel.fill([0.; 2]);
-        for j in 0..128 {
-            let offset = j as f32 * rate as f32 / 44100.;
-            let i = offset as usize;
-            let frac = offset.fract();
-            for ear in 0..2 {
-                let side = ear ^ usize::from(angle < 0);
-                let value = response(a, j, side) * (1. - t) + response(b, j, side) * t;
-                self.kernel[i][ear] += value * (1. - frac);
-                self.kernel[i + 1][ear] += value * frac;
-            }
-        }
-    }
-    fn add(&mut self, input: f32, out: &mut Pair) {
-        let n = self.kernel.len();
-        if input != 0. {
-            self.left = n;
-        }
-        if self.left == 0 {
-            return;
-        }
-        self.left -= 1;
-        self.pos = if self.pos == 0 { n - 1 } else { self.pos - 1 };
-        self.history[self.pos] = input;
-        self.history[self.pos + n] = input;
-        let mut v = [0.; 2];
-        for (&sample, coeff) in self.history[self.pos..self.pos + n]
-            .iter()
-            .zip(&self.kernel)
-        {
-            v[0] += sample * coeff[0];
-            v[1] += sample * coeff[1];
-        }
-        out[0] += v[0];
-        out[1] += v[1];
-    }
-}
+#[derive(Clone, Copy)]
 pub(super) struct Tone {
     band: Band,
     gain: f32,
@@ -133,8 +50,16 @@ impl Tone {
     }
 }
 pub(super) struct Renderer {
+    responses: Responses,
     speakers: [Filter; 11],
-    tone: [Tone; 12],
+    eq: Equalizer,
+    limiter: Limiter,
+    blend: f32,
+    gains: [f32; 8],
+    distance: f32,
+    competitive: f32,
+    normalize: f32,
+    step: f32,
     plan: Plan,
     order: [usize; 11],
     envelope: f32,
@@ -145,9 +70,18 @@ pub(super) struct Renderer {
 }
 impl Renderer {
     pub fn new(rate: u32, p: Plan) -> Self {
+        let responses = Responses::new(rate);
         let mut r = Self {
-            speakers: std::array::from_fn(|_| Filter::new(rate)),
-            tone: std::array::from_fn(|_| Tone::new()),
+            speakers: std::array::from_fn(|_| Filter::new(&responses)),
+            responses,
+            eq: Equalizer::new(rate, p),
+            limiter: Limiter::new(rate),
+            blend: f32::from(p.enabled),
+            gains: p.levels.map(|v| f32::from(v) * 0.01),
+            distance: f32::from(p.distance) * 0.01,
+            competitive: f32::from(p.competitive),
+            normalize: f32::from(p.normalize) * 0.01,
+            step: 200. / rate as f32,
             plan: p,
             order: p.order(),
             envelope: 0.25,
@@ -160,22 +94,19 @@ impl Renderer {
         r
     }
     pub fn update(&mut self, p: Plan) {
+        if self.plan.eq != p.eq || self.plan.bass != p.bass || self.plan.voice != p.voice {
+            self.eq.set(self.rate, p);
+        }
         self.order = p.order();
         self.plan = p;
         for (i, s) in self.speakers.iter_mut().enumerate() {
-            s.set(self.rate, p.angles[i], i >= 7);
+            s.set(&self.responses, p.angles[i], i >= 7);
         }
-        let rate = self.rate as f32;
-        for (i, hz) in [
-            31., 63., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            self.tone[i].set(rate, hz, f32::from(p.eq[i]), 1.4);
-        }
-        self.tone[10].set(rate, 90., 0.08 * f32::from(p.bass), 0.7);
-        self.tone[11].set(rate, 2400., 0.06 * f32::from(p.voice), 0.8);
+    }
+    /// Apply only after master gain and the endpoint EQ so turning down the
+    /// volume creates headroom for correlated channels and boosted bands.
+    pub fn output(&mut self, sample: Pair) -> Pair {
+        self.limiter.apply(sample, 0.98)
     }
     pub fn channel(&self, frame: u64, mode: Mode) -> Option<usize> {
         if let Mode::Audition { height, channel } = mode {
@@ -205,7 +136,7 @@ impl Renderer {
         (noise * 0.044 + note * 0.022) * (local * 30.).min(1.) * ((0.74 - local) * 12.).min(1.)
     }
 
-    pub fn stereo(&mut self, input: Frame, frame: u64, mode: Mode) -> Pair {
+    pub fn stereo(&mut self, mut input: Frame, frame: u64, mode: Mode) -> Pair {
         let mut x = [0.; 11];
         let test = matches!(mode, Mode::Audition { .. });
         if test {
@@ -213,47 +144,75 @@ impl Renderer {
                 x[i] = self.test_sound(frame);
             }
         } else {
-            let [fl, fr, fc, _, bl, br, sl, sr] = input.surround;
-            x[..7].copy_from_slice(&[fc, fr, sr, br, bl, sl, fl]);
+            // Slew in 5 ms at every endpoint rate. This is after the source
+            // meters and any stereo expansion, before HRTF or downmix.
+            for ((sample, gain), percent) in input
+                .surround
+                .iter_mut()
+                .zip(&mut self.gains)
+                .zip(self.plan.levels)
+            {
+                let goal = f32::from(percent) * 0.01;
+                *gain += (goal - *gain).clamp(-self.step, self.step);
+                *sample *= *gain;
+            }
+            x[..7].copy_from_slice(
+                &super::super::system::SPEAKER_CHANNELS.map(|i| input.surround[i]),
+            );
         }
         let low = if !test { input.surround[3] * 0.32 } else { 0. };
+        // Keep subwoofer content centred in both paths. Take 5 ms to switch
+        // between the virtual speakers and the conventional stereo mix.
+        let ramp = |v: &mut f32, target: f32| {
+            *v += (target - *v).clamp(-self.step, self.step);
+        };
+        ramp(&mut self.distance, f32::from(self.plan.distance) * 0.01);
+        ramp(&mut self.competitive, f32::from(self.plan.competitive));
+        ramp(&mut self.normalize, f32::from(self.plan.normalize) * 0.01);
         let mut y = [low; 2];
-        if self.plan.enabled {
+        if self.plan.enabled || self.blend > 0. {
             for (s, sample) in self.speakers.iter_mut().zip(x) {
                 s.add(sample, &mut y);
             }
-            let dist = f32::from(self.plan.distance) * 0.01;
-            let width = if self.plan.competitive {
-                1.18
-            } else {
-                1. - dist * 0.18
-            };
+            let normal = 1. - self.distance * 0.18;
+            let width = normal + (1.18 - normal) * self.competitive;
             let centre = (y[0] + y[1]) * 0.5;
-            let level = 0.54 - dist * 0.16;
+            let level = 0.54 - self.distance * 0.16;
             y = y.map(|v| (centre + (v - centre) * width) * level);
-        } else {
-            y[0] += (x[6] + (x[0] + x[4] + x[5] + x[9] + x[10]) * 0.707) * 0.6;
-            y[1] += (x[1] + (x[0] + x[2] + x[3] + x[7] + x[8]) * 0.707) * 0.6;
+            ramp(&mut self.blend, f32::from(self.plan.enabled));
+            if self.blend == 0. {
+                for s in &mut self.speakers {
+                    s.clear();
+                }
+            }
         }
-        for band in &mut self.tone {
-            y = band.apply(y);
+        if self.blend < 1. {
+            let k = std::f32::consts::FRAC_1_SQRT_2;
+            let dry = [
+                low + (x[6] + (x[0] + x[4] + x[5] + x[9] + x[10]) * k) * 0.6,
+                low + (x[1] + (x[0] + x[2] + x[3] + x[7] + x[8]) * k) * 0.6,
+            ];
+            y = std::array::from_fn(|i| dry[i] + (y[i] - dry[i]) * self.blend);
         }
-        if self.plan.normalize > 0 {
-            let peak = y[0].abs().max(y[1].abs());
-            self.envelope += (peak - self.envelope)
-                * if peak > self.envelope {
-                    self.attack
-                } else {
-                    self.release
-                };
+        y = self.eq.apply(y, self.step);
+        // Track even while normalization is off. Enabling it in the middle
+        // of a loud passage must not apply a stale quiet-passage gain.
+        let peak = y[0].abs().max(y[1].abs());
+        self.envelope += (peak - self.envelope)
+            * if peak > self.envelope {
+                self.attack
+            } else {
+                self.release
+            };
+        if self.normalize > 0. {
             let level = (0.22 / self.envelope.max(0.005)).sqrt().clamp(0.15, 2.);
-            let gain = 1. + (level - 1.) * f32::from(self.plan.normalize) * 0.01;
+            let gain = 1. + (level - 1.) * self.normalize;
             for sample in &mut y {
                 *sample *= gain;
             }
         }
-        if test {
-            y.map(|z| z.clamp(-0.08, 0.08))
+        if test || mode == Mode::Test {
+            self.limiter.apply(y, 0.08)
         } else {
             y
         }
@@ -263,31 +222,6 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn ears_mirror_and_rear_positions_have_separate_responses() {
-        for rate in [32000, 44100, 48000, 96000, 192000] {
-            for upper in [false, true] {
-                let mut f = Filter::new(rate);
-                f.set(rate, 90, upper);
-                let h = f.kernel.clone();
-                let level = |ear: usize| h.iter().map(|row| row[ear].powi(2)).sum::<f32>();
-                assert!(level(1) > level(0) * 2.);
-                f.set(rate, -90, upper);
-                assert!(
-                    h.iter()
-                        .zip(&f.kernel)
-                        .all(|(x, y)| x[0] == y[1] && x[1] == y[0])
-                );
-                f.set(rate, 145, upper);
-                let back = f.kernel.clone();
-                f.set(rate, 35, upper);
-                assert_ne!(back, f.kernel);
-                for angle in -180..=180 {
-                    f.set(rate, angle, upper);
-                }
-            }
-        }
-    }
     #[test]
     fn surround_voice_locations_stay_bounded_and_feedback_follows_the_audition() {
         let mut p = Plan {

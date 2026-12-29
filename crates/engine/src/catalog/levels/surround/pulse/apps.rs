@@ -1,7 +1,7 @@
 //! PipeWire applications can select a temporary, processed input or output.
 //! Only an explicit Start opens audio. pw-cat supplies one virtual node with
 //! no automatic links. Our own mixer connects the opposite end to the exact
-//! headset selected in the UI. Nothing is installed or made the default.
+//! headset selected in the UI. The optional system route is in routed.rs.
 use super::*;
 use crate::catalog::levels::Flow;
 use std::{
@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-const TOOL: &str = "/usr/bin/pw-cat";
+pub(super) const TOOL: &str = "/usr/bin/pw-cat";
 
 impl Session {
     pub fn start_processed(route: Route, profile: String, mix: Mix) -> Result<Self> {
@@ -64,7 +64,14 @@ fn output_name(r: Route, endpoints: &outputs::Endpoints) -> Result<String> {
         .context("Choose a physical USB audio output.")
 }
 
-struct Node(Child);
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Device {
+    Mic,
+    Stereo,
+    Surround,
+}
+
+pub(super) struct Node(Child);
 impl Drop for Node {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -73,24 +80,50 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn command(mic: bool, name: &str, directory: &Path, help: &[u8]) -> Command {
-        let (mode, class, label) = if mic {
-            ("--playback", "Source", "UnSynapsed Mic")
-        } else {
-            ("--record", "Sink", "UnSynapsed Audio")
+    fn tool(device: Device) -> Command {
+        let mut cmd = unsynapsed_base::launcher::child_command(TOOL);
+        if device == Device::Surround {
+            // Use the system client and plugins. Only the validated
+            // runtime directory below can select a PipeWire server.
+            cmd.current_dir("/")
+                .env_clear()
+                .env("LC_ALL", "C")
+                .env("HOME", "/dev/null")
+                .env("XDG_CONFIG_HOME", "/dev/null");
+        }
+        cmd
+    }
+
+    fn command(device: Device, name: &str, directory: &Path, help: &[u8]) -> Command {
+        let (mode, class, label) = match device {
+            Device::Mic => ("--playback", "Source", "UnSynapsed Mic"),
+            Device::Stereo => ("--record", "Sink", "UnSynapsed Audio"),
+            Device::Surround => ("--record", "Sink", "UnSynapsed 7.1"),
         };
+        let mic = device == Device::Mic;
+        let surround = device == Device::Surround;
         // Keep consuming while the last app is disconnected. Reconnecting
         // must not replay voice samples buffered before that app joined.
+        let group = if surround {
+            format!(" node.link-group={name}")
+        } else {
+            String::new()
+        };
         let properties = format!(
             "{{ media.class=Audio/{class} node.name={name} node.description=\"{label}\" \
-             node.virtual=true node.always-process=true priority.session=0 }}"
+             node.virtual=true node.always-process=true priority.session=0{group} }}"
         );
-        let mut cmd = unsynapsed_base::launcher::child_command(TOOL);
+        let mut cmd = Self::tool(device);
         // Older pw-cat treats "-" as raw PCM. Newer versions expect a file
         // header on stdin before publishing the mic and write one on stdout.
         // We only open the selected headset after the node is published.
         if help.split(u8::is_ascii_whitespace).any(|s| s == b"--raw") {
             cmd.arg("--raw");
+        }
+        if surround {
+            // PipeWire calls back-left and back-right RL and RR. Request
+            // the DSP's order explicitly rather than using a layout alias.
+            cmd.args(["--channel-map", "FL,FR,FC,LFE,RL,RR,SL,SR"]);
         }
         cmd.env("PIPEWIRE_RUNTIME_DIR", directory)
             .env_remove("PIPEWIRE_REMOTE")
@@ -105,7 +138,7 @@ impl Node {
                 "--rate",
                 "48000",
                 "--channels",
-                "2",
+                if surround { "8" } else { "2" },
                 "--format",
                 "f32",
                 "--properties",
@@ -118,15 +151,15 @@ impl Node {
         cmd
     }
 
-    fn start(mic: bool, name: &str) -> Result<Self> {
+    pub(super) fn start(device: Device, name: &str) -> Result<Self> {
         let pipe = backend::local_socket("pipewire-0")
             .context("Start PipeWire and pipewire-pulse to process audio for apps.")?;
         let directory = Path::new(&pipe)
             .parent()
             .context("Missing PipeWire socket directory")?;
-        let help = backend::run_mixer(unsynapsed_base::launcher::child_command(TOOL).arg("--help"))
+        let help = backend::run_mixer(Self::tool(device).arg("--help"))
             .context("Could not start pw-cat. Check the PipeWire command-line tools.")?;
-        let mut cmd = Self::command(mic, name, directory, &help);
+        let mut cmd = Self::command(device, name, directory, &help);
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: before exec use only Linux syscalls and an errno value.
         // Tie the node to this thread even if the application crashes.
@@ -145,7 +178,7 @@ impl Node {
             .map(Self)
             .context("Could not start pw-cat. Check the PipeWire command-line tools.")
     }
-    fn check(&mut self) -> Result<()> {
+    pub(super) fn check(&mut self) -> Result<()> {
         ensure!(
             self.0.try_wait()?.is_none(),
             "PipeWire closed the temporary audio device."
@@ -177,6 +210,53 @@ fn ready(pipe: &impl AsRawFd, events: i16) -> Result<bool> {
     Ok(fd.revents & events != 0)
 }
 
+/// A pipe read can split a float or a multichannel frame. Keep only its
+/// unfinished suffix between reads, even when the writer is interrupted.
+pub(super) struct Pcm<const CHANNELS: usize> {
+    buffer: [u8; 8192],
+    leftover: usize,
+}
+impl<const CHANNELS: usize> Pcm<CHANNELS> {
+    pub(super) fn new() -> Self {
+        Self {
+            buffer: [0; 8192],
+            leftover: 0,
+        }
+    }
+
+    pub(super) fn read(&mut self, node: &mut Node, tap: &Tap) -> Result<()> {
+        let reader = node
+            .0
+            .stdout
+            .as_mut()
+            .context("No virtual playback source")?;
+        if ready(reader, libc::POLLIN)? {
+            self.receive(reader, tap)?;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, reader: &mut impl Read, tap: &Tap) -> Result<()> {
+        let n = match reader.read(&mut self.buffer[self.leftover..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
+            result => result?,
+        };
+        ensure!(n != 0, "The application playback source closed.");
+        let total = self.leftover + n;
+        let end = total - total % (CHANNELS * 4);
+        tap.feed(end / 4, CHANNELS, |i| {
+            f32::from_le_bytes(
+                self.buffer[4 * i..4 * i + 4]
+                    .try_into()
+                    .expect("full sample"),
+            )
+        });
+        self.buffer.copy_within(end..total, 0);
+        self.leftover = total - end;
+        Ok(())
+    }
+}
+
 fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
     let client = connect()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -188,7 +268,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
         if mic { "input" } else { "output" },
         std::process::id()
     );
-    let mut node = Node::start(mic, &name)?;
+    let mut node = Node::start(if mic { Device::Mic } else { Device::Stereo }, &name)?;
     let mut buffer = [0u8; 2048];
     let tap = Tap::new(RATE);
     let sink = Sink::new(
@@ -256,7 +336,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
     }
     bus.opened.store(true, Ordering::Release);
     let mut check = Instant::now();
-    let mut leftover = 0;
+    let mut pcm = Pcm::<2>::new();
     while !bus.stopped() {
         if check.elapsed() >= Duration::from_secs(1) {
             node.check()?;
@@ -272,22 +352,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
                 writer.write_all(&buffer)?;
             }
         } else {
-            let reader = node
-                .0
-                .stdout
-                .as_mut()
-                .context("No virtual playback source")?;
-            if ready(reader, libc::POLLIN)? {
-                let n = reader.read(&mut buffer[leftover..])?;
-                ensure!(n != 0, "The application playback source closed.");
-                let total = leftover + n;
-                let end = total / 8 * 8;
-                tap.feed(end / 4, 2, |i| {
-                    f32::from_le_bytes(buffer[4 * i..4 * i + 4].try_into().unwrap())
-                });
-                buffer.copy_within(end..total, 0);
-                leftover = total - end;
-            }
+            pcm.read(&mut node, &tap)?;
         }
     }
     ensure!(
@@ -306,16 +371,32 @@ mod tests {
         let legacy = b"  --format   Sample format (default s16)\n";
         let current = b"  -a, --raw    RAW mode\n";
         for (help, raw) in [(legacy.as_slice(), false), (current.as_slice(), true)] {
-            for (mic, mode, class) in [
-                (true, "--playback", "Audio/Source"),
-                (false, "--record", "Audio/Sink"),
+            for (device, mode, class) in [
+                (Device::Mic, "--playback", "Audio/Source"),
+                (Device::Stereo, "--record", "Audio/Sink"),
+                (Device::Surround, "--record", "Audio/Sink"),
             ] {
-                let command = Node::command(mic, "unsynapsed.test", Path::new("/test"), help);
+                let command = Node::command(device, "unsynapsed.test", Path::new("/test"), help);
                 let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
                 assert_eq!(args.contains(&"--raw"), raw);
                 assert!(args.contains(&mode));
                 assert!(args.windows(2).any(|a| a == ["--target", "0"]));
                 assert!(args.windows(2).any(|a| a == ["--format", "f32"]));
+                assert!(args.windows(2).any(|a| a == ["--rate", "48000"]));
+                if device == Device::Surround {
+                    assert!(args.windows(2).any(|a| a == ["--channels", "8"]));
+                    assert!(
+                        args.windows(2)
+                            .any(|a| a == ["--channel-map", "FL,FR,FC,LFE,RL,RR,SL,SR"])
+                    );
+                    assert!(
+                        args.iter()
+                            .any(|a| a.contains("node.link-group=unsynapsed.test"))
+                    );
+                } else {
+                    assert!(args.windows(2).any(|a| a == ["--channels", "2"]));
+                    assert!(!args.contains(&"--channel-map"));
+                }
                 assert!(args.iter().any(|a| a.contains(class)));
                 assert_eq!(args.last(), Some(&"-"));
             }
@@ -349,5 +430,43 @@ mod tests {
         assert!(output_name(route, &endpoints).is_err());
         route.rear = None;
         assert!(output_name(route, &endpoints).is_err());
+    }
+
+    #[test]
+    fn partial_pipe_reads_reach_the_renderer_in_the_original_channel_order() {
+        fn render(tap: Tap) -> Vec<f32> {
+            let bus = Shared::new(Mix {
+                headphones: Some(spatial::Plan::default()),
+                ..Default::default()
+            });
+            bus.opened.store(true, Ordering::Release);
+            let mut sink = Sink::new(bus, Mode::Live, RATE, true, Some(tap));
+            let mut samples = vec![0.; 1024];
+            sink.render(samples.len(), 2, |i, sample| samples[i] = sample);
+            samples
+        }
+        fn compare<const N: usize>() {
+            let mut values = vec![0f32; 2304 * N];
+            for channel in 0..N {
+                values[(channel * 48 + 10) * N + channel] = 0.5;
+            }
+            let direct = Tap::new(RATE);
+            direct.feed(values.len(), N, |i| values[i]);
+            let expected = render(direct);
+            assert!(expected.iter().any(|&x| x != 0.));
+
+            let bytes: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+            let mut pcm = Pcm::<N>::new();
+            let split = Tap::new(RATE);
+            for mut chunk in bytes.chunks(293) {
+                pcm.receive(&mut chunk, &split).unwrap();
+                assert!(pcm.leftover < N * 4);
+            }
+            assert_eq!(pcm.leftover, 0);
+            assert!(pcm.receive(&mut std::io::empty(), &split).is_err());
+            assert_eq!(render(split), expected);
+        }
+        compare::<2>();
+        compare::<8>();
     }
 }

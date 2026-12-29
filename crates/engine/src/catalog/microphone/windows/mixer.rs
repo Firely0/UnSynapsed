@@ -348,52 +348,9 @@ fn policy_client() -> Result<Com<Policy>> {
         })
     }
 }
+mod defaults;
+pub(in crate::catalog) use defaults::{DefaultChange, switch_roles};
+
 pub(in crate::catalog) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
-    use windows_sys::Win32::Media::Audio::{eConsole, eMultimedia};
-    let (_apartment, devices) = enumerator()?;
-    let policy = policy_client()?;
-    let set = |name: &str, role: i32| -> Result<()> {
-        let id = name.encode_utf16().chain([0]).collect::<Vec<_>>();
-        // SAFETY: SetDefaultEndpoint is method 11 after IUnknown. The ID
-        // is a live, NUL-terminated IMMDevice ID, held through the call.
-        unsafe {
-            check(
-                (policy.vtable().methods.set_default)(policy.raw(), id.as_ptr(), role),
-                "Default audio device",
-            )?;
-        }
-        ensure!(
-            endpoint_default(flow, &devices, role)? == name,
-            "Windows did not confirm that audio device."
-        );
-        Ok(())
-    };
-    let (active, outputs) = endpoints(flow)?;
-    ensure!(
-        active == current && outputs.iter().any(|(id, _, _)| id == target),
-        "Audio devices changed."
-    );
-    // Keep distinct roles independent. Only adjust the selected direction.
-    // Leave communications and any concurrent manual changes alone.
-    let together = endpoint_default(flow, &devices, eConsole).as_deref().ok() == Some(current);
-    ensure!(
-        endpoint_default(flow, &devices, eMultimedia)? == current,
-        "Default audio device changed."
-    );
-    set(target, eMultimedia)?;
-    if together
-        && endpoint_default(flow, &devices, eConsole).as_deref().ok() == Some(current)
-        && let Err(e) = set(target, eConsole)
-    {
-        if endpoint_default(flow, &devices, eMultimedia)
-            .ok()
-            .as_deref()
-            == Some(target)
-        {
-            set(current, eMultimedia)
-                .with_context(|| format!("{e:#}. Could not confirm the old audio device."))?;
-        }
-        return Err(e);
-    }
-    Ok(())
+    switch_roles(flow, current, target, || Ok(())).map(|_| ())
 }

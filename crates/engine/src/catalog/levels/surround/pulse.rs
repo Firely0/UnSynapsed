@@ -1,7 +1,10 @@
-//! Route through the user's own PulseAudio/PipeWire server. Only a sink's
-//! verified monitor or an explicit input can be a source. Never request
-//! the default input.
+//! Route through the user's own PulseAudio/PipeWire server. Capture only
+//! verified playback monitors, explicit inputs or our own virtual sink.
+//! Never request the default input.
 mod apps;
+mod auth;
+mod layout;
+mod routed;
 use super::{
     dsp::{Sink, Tap},
     *,
@@ -13,7 +16,8 @@ use pulseaudio::{
         stream::{BufferAttr, StreamFlags},
     },
 };
-use std::{ffi::CString, os::unix::net::UnixStream};
+pub use routed::streams::{AppStream, StreamKey, StreamRoutes};
+use std::ffi::CString;
 const RATE: u32 = 48000;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const CHECK_AUDIO: &str = "Check the selected audio device and levels.";
@@ -54,31 +58,18 @@ fn buffers(channels: u8) -> BufferAttr {
         ..Default::default()
     }
 }
-fn layout(map: &p::ChannelMap) -> p::ChannelMap {
+fn surround_map() -> p::ChannelMap {
     use p::ChannelPosition::*;
-    let pair = |a, b| [a, b].iter().all(|ch| map.into_iter().any(|p| p == *ch));
-    if pair(RearLeft, RearRight) && pair(FrontCenter, Lfe) {
-        if pair(SideLeft, SideRight) {
-            p::ChannelMap::new([
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                Lfe,
-                RearLeft,
-                RearRight,
-                SideLeft,
-                SideRight,
-            ])
-        } else {
-            p::ChannelMap::new([FrontLeft, FrontRight, FrontCenter, Lfe, RearLeft, RearRight])
-        }
-    } else if pair(RearLeft, RearRight) {
-        p::ChannelMap::new([FrontLeft, FrontRight, RearLeft, RearRight])
-    } else if pair(SideLeft, SideRight) {
-        p::ChannelMap::new([FrontLeft, FrontRight, SideLeft, SideRight])
-    } else {
-        p::ChannelMap::stereo()
-    }
+    p::ChannelMap::new([
+        FrontLeft,
+        FrontRight,
+        FrontCenter,
+        Lfe,
+        RearLeft,
+        RearRight,
+        SideLeft,
+        SideRight,
+    ])
 }
 
 async fn capture(
@@ -132,14 +123,34 @@ async fn capture(
         }
     };
     let index = source.index;
-    let channel_map = layout(&source.channel_map);
-    let n = channel_map.num_channels();
+    let layout = layout::Layout::select(input, bus, &source.channel_map)?;
+    let n = layout.map.num_channels();
+    ensure!(
+        !layout.discrete() || n == source.sample_spec.channels,
+        "Monitor format changed"
+    );
+    record(client, index, layout, bus, taps, p::Props::new()).await
+}
+
+async fn record(
+    client: &Client,
+    index: u32,
+    layout: layout::Layout,
+    bus: &Shared,
+    taps: Vec<Tap>,
+    props: p::Props,
+) -> Result<RecordStream> {
+    let n = layout.map.num_channels();
     let params = p::RecordStreamParams {
         sample_spec: spec(n),
-        channel_map,
+        channel_map: layout.map,
         source_index: Some(index),
-        flags: flags(),
+        flags: StreamFlags {
+            no_remix_channels: layout.discrete(),
+            ..flags()
+        },
         buffer_attr: buffers(n),
+        props,
         ..Default::default()
     };
     let shared = bus.clone();
@@ -148,70 +159,104 @@ async fn capture(
             if shared.stopped() || !shared.opened.load(Ordering::Acquire) {
                 return;
             }
-            if !data.len().is_multiple_of(4 * usize::from(n)) {
+            if !layout.feed(data, &taps) {
                 shared.fail();
-                return;
-            }
-            for tap in &taps {
-                tap.feed(data.len() / 4, usize::from(n), |i| {
-                    f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().expect("full sample"))
-                });
             }
         })
         .await?;
     ensure!(
-        s.sink() == index && s.sample_spec() == &spec(n),
+        s.sink() == index
+            && s.sample_spec() == &spec(n)
+            && (!layout.discrete() || s.channel_map() == &layout.map),
         "Monitor format changed"
     );
     Ok(s)
 }
-type Ready = Arc<std::sync::atomic::AtomicUsize>;
+#[derive(Default)]
+struct PlaybackState {
+    primed: std::sync::atomic::AtomicUsize,
+    rendered: AtomicBool,
+    system: Option<Shared>,
+}
+type Ready = Arc<PlaybackState>;
+impl PlaybackState {
+    fn for_system(bus: &Shared) -> Ready {
+        Arc::new(Self {
+            system: Some(bus.clone()),
+            ..Self::default()
+        })
+    }
+}
 async fn output(
     client: &Client,
     id: &str,
     ready: Ready,
-    mut sink: impl Render,
+    sink: impl Render,
 ) -> Result<PlaybackStream> {
     let device = client.sink_info_by_name(CString::new(id)?).await?;
     ensure!(
         device.name.as_bytes() == id.as_bytes(),
         "The output was replaced"
     );
+    playback(client, device.index, ready, sink, p::Props::new()).await
+}
+async fn playback(
+    client: &Client,
+    index: u32,
+    ready: Ready,
+    sink: impl Render,
+    props: p::Props,
+) -> Result<PlaybackStream> {
     let params = p::PlaybackStreamParams {
         sample_spec: spec(2),
         channel_map: p::ChannelMap::stereo(),
-        sink_index: Some(device.index),
+        sink_index: Some(index),
         // PulseAudio groups streams with equal IDs onto a single sink.
         // The speaker pair is clocked by two independent devices.
-        sync_id: device.index,
+        sync_id: index,
         flags: flags(),
         buffer_attr: buffers(2),
+        props,
         ..Default::default()
     };
-    // The server can open an idle sink and accept the initial fill
-    // seconds before it actually clocks samples. Prime with silence.
-    let mut remaining = RATE as usize / 20;
-    let cb = move |bytes: &mut [u8]| {
-        if remaining > 0 {
-            remaining = remaining.saturating_sub(bytes.len() / 8);
-            if remaining == 0 {
-                ready.fetch_add(1, Ordering::Release);
-            }
-        }
-        let len = bytes.len() / 8 * 8;
-        sink.render(len / 4, 2, |i, v| {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
-        });
-        len
-    };
+    let cb = playback_callback(ready, sink);
     let stream = client
         .create_playback_stream(params, cb.as_playback_source())
         .await?;
     ensure!(
-        stream.sink() == device.index && stream.sample_spec() == &spec(2),
+        stream.sink() == index && stream.sample_spec() == &spec(2),
         "Speakers changed"
     );
     Ok(stream)
+}
+fn playback_callback(ready: Ready, mut sink: impl Render) -> impl FnMut(&mut [u8]) -> usize {
+    // The server can accept an initial fill before it clocks samples.
+    // Publish readiness only after writing the final silent buffer.
+    let mut remaining = RATE as usize / 20;
+    move |bytes| {
+        let len = bytes.len() / 8 * 8;
+        sink.render(len / 4, 2, |i, v| {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
+        });
+        // Stop or route loss can race a whole render block. Recheck before
+        // returning these float samples to the pinned playback stream.
+        if let Some(bus) = &ready.system
+            && (bus.stopped() || !bus.opened.load(Ordering::Acquire))
+        {
+            bytes[..len].fill(0);
+        }
+        if remaining > 0 {
+            remaining = remaining.saturating_sub(len / 8);
+            if remaining == 0 {
+                ready.primed.fetch_add(1, Ordering::Release);
+            }
+        } else if len > 0 {
+            // A server can answer timing queries while the speaker is
+            // suspended. Only count complete frames after the initial fill.
+            ready.rendered.store(true, Ordering::Release);
+        }
+        len
+    }
 }
 struct Streams {
     ready: Ready,
@@ -220,6 +265,13 @@ struct Streams {
 }
 impl Streams {
     async fn open(client: &Client, devices: Endpoints, bus: &Shared, mode: Mode) -> Result<Self> {
+        if bus.meters.is_some() {
+            ensure!(
+                mode == Mode::Test && devices.front.is_none() && devices.source.is_none(),
+                CHECK_AUDIO
+            );
+            return routed::existing::preview(client, &devices.rear, bus).await;
+        }
         let taps = |enabled| {
             if devices.source.is_some() && enabled {
                 Some(Tap::new(RATE))
@@ -319,26 +371,16 @@ impl Streams {
     }
 }
 fn connect() -> Result<Client> {
-    let socket = UnixStream::connect(backend::socket()?)?;
+    let path = backend::socket()?;
+    let (socket, _) =
+        unsynapsed_base::local::socket(std::path::Path::new(&path)).context(CHECK_AUDIO)?;
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
-    // Use the standard Pulse client configuration. PipeWire may use only
-    // peer credentials. The native protocol always expects 256 bytes.
-    let auth = pulseaudio::cookie_path_from_env().and_then(|file| {
-        use std::io::Read;
-        let mut f = std::fs::File::open(file).ok()?;
-        let info = f.metadata().ok()?;
-        let mut data = [0; 256];
-        if !info.is_file() || info.len() != data.len() as u64 {
-            return None;
-        }
-        f.read_exact(&mut data).ok()?;
-        Some(data)
-    });
     Ok(Client::new_unix(
         c"UnSynapsed",
         socket,
-        Some(auth.unwrap_or([0; 256])),
+        Some(auth::cookie()),
     )?)
 }
 pub(super) fn spectrum(id: String, bus: &Shared, worker: &mut spectrum::Worker) -> Result<()> {
@@ -368,6 +410,52 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
         })
 }
 
+pub(super) fn system(
+    output: String,
+    bus: Shared,
+    take_default: Option<outputs::Key>,
+) -> Result<()> {
+    routed::start(output, bus, take_default)
+}
+
+pub(super) struct Devices {
+    pub(super) endpoints: outputs::Endpoints,
+    pub(super) sources: Vec<(Key, u16)>,
+    pub(super) redirect_targets: Vec<Key>,
+    pub(super) pipewire: bool,
+}
+
+pub(super) fn devices() -> Result<Devices> {
+    routed::existing::devices()
+}
+
+fn tool_available(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub(super) fn temporary_output(pipewire: bool) -> system::TemporaryOutput {
+    use system::TemporaryOutput;
+    if !pipewire {
+        TemporaryOutput::Unsupported
+    } else if backend::local_socket("pipewire-0").is_err() {
+        TemporaryOutput::MissingSocket
+    } else if !tool_available(apps::TOOL) {
+        TemporaryOutput::MissingTool
+    } else {
+        TemporaryOutput::Available
+    }
+}
+
+pub(super) fn existing(
+    source: String,
+    output: String,
+    bus: Shared,
+    take_default: Option<outputs::Key>,
+) -> Result<()> {
+    routed::existing::start(source, output, bus, take_default)
+}
+
 pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Result<()> {
     let client = connect()?;
     tokio::runtime::Builder::new_current_thread()
@@ -383,14 +471,34 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
         })
 }
 
-async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
+fn wait_ready(ready: &Ready, count: usize, bus: &Shared) -> Result<()> {
     let priming = Instant::now();
-    while !bus.stopped() && streams.ready.load(Ordering::Acquire) < streams.outputs.len() {
+    while !bus.stopped() && ready.primed.load(Ordering::Acquire) < count {
         ensure!(
             priming.elapsed() < Duration::from_secs(5),
             "The selected audio outputs did not start."
         );
         thread::park_timeout(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
+    wait_ready(&streams.ready, streams.outputs.len(), &bus)?;
+    if mode == Mode::Test && bus.meters.is_some() {
+        let mut checked = Instant::now();
+        let mut preview = Preview::begin(&bus, checked)?;
+        while preview.running(Instant::now())? {
+            if checked.elapsed() >= Duration::from_secs(1) {
+                audio_request(TIMEOUT, streams.check()).await?;
+                checked = Instant::now();
+            }
+            thread::park_timeout(Duration::from_millis(20));
+        }
+        if !bus.preview_stopped()? {
+            audio_request(TIMEOUT, streams.check()).await?;
+        }
+        return bus.preview_stopped().map(|_| ());
     }
     if bus.stopped() {
         return Ok(());
@@ -398,7 +506,7 @@ async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
     bus.opened.store(true, Ordering::Release);
     let start = Instant::now();
     let mut checked = start;
-    while !bus.stopped() && mode.duration().is_none_or(|end| start.elapsed() < end) {
+    while !bus.stopped() && bus.duration(mode).is_none_or(|end| start.elapsed() < end) {
         if checked.elapsed() >= Duration::from_secs(1) {
             audio_request(TIMEOUT, streams.check()).await?;
             checked = Instant::now();
@@ -410,4 +518,86 @@ async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
         "Audio server returned an invalid block."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_output_stopped_during_render_hands_back_only_silence() {
+        struct Probe {
+            bus: Shared,
+            halt: fn(&Shared),
+        }
+        impl Render for Probe {
+            fn render(&mut self, samples: usize, _: usize, mut set: impl FnMut(usize, f32)) {
+                for i in 0..samples {
+                    set(i, 0.5);
+                }
+                (self.halt)(&self.bus);
+            }
+        }
+        for (halt, expected) in [
+            (Shared::stop as fn(&Shared), 0_f32),
+            (Shared::fail, 0.),
+            (|bus| bus.opened.store(false, Ordering::Release), 0.),
+            (|_| {}, 0.5),
+        ] {
+            let bus = Shared::new(Mix::default());
+            bus.opened.store(true, Ordering::Release);
+            let mut callback =
+                playback_callback(PlaybackState::for_system(&bus), Probe { bus, halt });
+            let mut data = [0xff; 17];
+            assert_eq!(callback(&mut data), 16);
+            for sample in data[..16].chunks_exact(4) {
+                assert_eq!(sample, expected.to_le_bytes());
+            }
+            assert_eq!(data[16], 0xff);
+        }
+    }
+
+    #[test]
+    fn output_only_reports_ready_once_the_whole_silent_fill_has_rendered() {
+        const FRAMES: usize = RATE as usize / 20;
+        struct Probe {
+            ready: Ready,
+            frames: usize,
+        }
+        impl Render for Probe {
+            fn render(&mut self, samples: usize, n: usize, mut set: impl FnMut(usize, f32)) {
+                assert_eq!(
+                    self.ready.primed.load(Ordering::Acquire),
+                    usize::from(self.frames >= FRAMES)
+                );
+                self.frames += samples / n;
+                for i in 0..samples {
+                    set(i, 0.);
+                }
+            }
+        }
+        for sizes in [[7, FRAMES * 8 - 1, 8, 8], [FRAMES * 16, 8, 0, 8]] {
+            let ready = Ready::default();
+            let mut callback = playback_callback(
+                ready.clone(),
+                Probe {
+                    ready: ready.clone(),
+                    frames: 0,
+                },
+            );
+            let mut written = 0;
+            for size in sizes {
+                let mut data = vec![0xff; size];
+                let len = callback(&mut data);
+                assert_eq!(len, size / 8 * 8);
+                assert!(data[..len].iter().all(|&v| v == 0));
+                assert!(data[len..].iter().all(|&v| v == 0xff));
+                written += len;
+                assert_eq!(
+                    ready.primed.load(Ordering::Acquire),
+                    usize::from(written >= FRAMES * 8)
+                );
+            }
+        }
+    }
 }

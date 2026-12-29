@@ -13,51 +13,22 @@ use windows_sys::Win32::{
     },
     Foundation::RECT,
     Graphics::Gdi::*,
-    System::Threading::GetCurrentProcessId,
     UI::{HiDpi::*, WindowsAndMessaging::MONITORINFOF_PRIMARY},
 };
 
 type Source = [u16; 32];
 type Listed = Vec<(Source, Screen)>;
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
-    fn WTSGetActiveConsoleSessionId() -> u32;
-}
-
-fn on_console(session: Option<u32>, console: u32, interactive: bool) -> bool {
-    interactive && !matches!(console, 0 | u32::MAX) && session == Some(console)
-}
-
 fn guard(_: Screen) -> Result<()> {
-    ensure!(!crate::TEST_SUPPORT, INACTIVE);
-    let mut session = 0;
-    // SAFETY: query only the current process. Windows returns u32::MAX
-    // while detaching the console. A locked desktop can keep the same ID.
-    let (session, console) = unsafe {
-        let known = ProcessIdToSessionId(GetCurrentProcessId(), &mut session) != 0;
-        (known.then_some(session), WTSGetActiveConsoleSessionId())
-    };
     ensure!(
-        on_console(session, console, crate::foreground::interactive()),
+        !crate::TEST_SUPPORT && crate::foreground::on_console() && crate::foreground::interactive(),
         INACTIVE
     );
     Ok(())
 }
 
 #[test]
-fn only_the_current_interactive_console_can_be_sampled() {
-    assert!(on_console(Some(7), 7, true));
-    for session in [None, Some(0), Some(7), Some(8), Some(u32::MAX)] {
-        for console in [0, 7, u32::MAX] {
-            assert!(!on_console(session, console, false));
-            assert_eq!(
-                on_console(session, console, true),
-                console == 7 && session == Some(7)
-            );
-        }
-    }
+fn tests_cannot_sample_the_desktop() {
     assert!(guard(Screen::new(1, [0, 0], [800, 600], true, ())).is_err());
 }
 

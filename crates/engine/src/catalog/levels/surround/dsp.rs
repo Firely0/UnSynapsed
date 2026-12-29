@@ -6,8 +6,14 @@ use std::{
     collections::VecDeque,
     f32::consts::{FRAC_1_SQRT_2, TAU},
 };
+mod ambience;
 pub(super) mod console;
 mod headphones;
+#[cfg(test)]
+mod quality;
+mod resample;
+#[cfg(test)]
+mod startup;
 mod voice;
 type Pair = [f32; 2];
 #[derive(Default, Clone, Copy)]
@@ -101,39 +107,127 @@ pub(super) struct Input {
     pos: f64,
     window: Option<(Frame, Frame)>,
     clock: f64,
+    previous: usize,
+    burst: f64,
+    reserve: f64,
+    waited: usize,
+    padding: usize,
+    converter: Option<resample::Converter>,
 }
 impl Input {
+    const MAX_BUFFER: f64 = 0.080;
+    const MAX_BURST: f64 = 0.132;
+    const MAX_BACKLOG: f64 = 0.240;
+
     pub(super) fn new(tap: Tap) -> Self {
         Self {
             tap,
             pos: 0.,
             window: None,
             clock: 1.,
+            previous: 0,
+            burst: 0.,
+            reserve: 0.,
+            waited: 0,
+            padding: 0,
+            converter: None,
+        }
+    }
+    fn headphones(tap: Tap, rate: u32) -> Self {
+        let mut input = Self::new(tap);
+        input.converter = Some(resample::Converter::new(input.tap.rate, rate));
+        // Audio already waiting when playback opens is not a timed refill.
+        input.previous = input.tap.data.len();
+        input
+    }
+    fn begin_render(&mut self, frames: usize, rate: u32) {
+        if self.converter.is_some() {
+            // One output request can drain many 256-frame chunks. Allow
+            // 5 ms of jitter, or a third of a large capture burst. Leave
+            // room for one more burst before the stale-audio threshold.
+            let period = frames as f64 / f64::from(rate);
+            self.reserve =
+                (period + 0.005).clamp(self.burst / 3., Self::MAX_BACKLOG - Self::MAX_BURST);
         }
     }
     pub(super) fn read(&mut self, out: &mut [Frame], rate: u32) {
         out.fill(Frame::default());
         let queue = &self.tap.data;
         let source = self.tap.rate;
-        let target = f64::from(source) * 0.04;
+        if rate == 0 || source == 0 || out.is_empty() {
+            return;
+        }
+        let mut target = f64::from(source) * 0.04;
         let mut queued = queue.len();
-        if queued > source as usize / 6 {
+        // Two large callbacks can coincide. Only discard stale audio above
+        // that combined backlog, still below the 250 ms queue capacity.
+        let stale =
+            (Self::MAX_BUFFER + self.burst + self.reserve).clamp(1. / 6., Self::MAX_BACKLOG);
+        if queued > (f64::from(source) * stale) as usize {
             for _ in target as usize..queued {
                 queue.pop();
             }
             self.window = None;
+            self.previous = 0;
+            self.burst = 0.;
+            self.waited = 0;
             queued = queue.len();
             self.pos = 0.;
         }
-        if rate == 0 || source == 0 || (self.window.is_none() && (queued as f64) < target) {
+        if self.window.is_none() && queued == 0 {
+            self.waited = 0;
             return;
         }
+        if self.converter.is_some() {
+            // Centre the clock on half the recent burst plus a playback
+            // reserve. Keep the normal 40 ms floor and age out outliers.
+            let seconds = out.len() as f64 / f64::from(rate);
+            let refill = queued.saturating_sub(self.previous) as f64 / f64::from(source);
+            self.previous = queued;
+            self.burst = (self.burst * (1. - seconds / 15.))
+                .max(refill + seconds)
+                .min(Self::MAX_BURST);
+            let buffer = (0.5 * self.burst + self.reserve.max(0.014)).min(Self::MAX_BUFFER);
+            target = target.max(f64::from(source) * buffer);
+        }
+        let mut out = out;
         let (mut a, mut b) = match self.window.take() {
             Some(pair) => pair,
-            None => match (queue.pop(), queue.pop()) {
-                (Some(a), Some(b)) => (a, b),
-                _ => return,
-            },
+            None => {
+                // A single large packet can fill the target yet run dry
+                // before the next one arrives. Leave a callback in reserve.
+                // Bound both waits so even isolated short sounds can drain.
+                let wait = if (queued as f64) < target {
+                    target / f64::from(source)
+                } else if (queued as f64) < f64::from(source) * (self.burst + self.reserve) {
+                    self.reserve
+                } else {
+                    0.
+                };
+                if wait > 0. {
+                    let limit = (wait * f64::from(rate)).ceil() as usize;
+                    let skip = limit.saturating_sub(self.waited).min(out.len());
+                    self.waited += skip;
+                    out = &mut out[skip..];
+                    if out.is_empty() {
+                        return;
+                    }
+                }
+                self.waited = 0;
+                let Some(a) = queue.pop() else {
+                    return;
+                };
+                let next = queue.pop();
+                self.padding = usize::from(next.is_none());
+                let b = next.unwrap_or_default();
+                // Leave a few frames for interpolation when the first
+                // large capture and render blocks coincide.
+                self.clock = if self.burst >= 0.04 { 0.998 } else { 1. };
+                if let Some(filter) = &mut self.converter {
+                    filter.reset(a, b);
+                }
+                (a, b)
+            }
         };
         // Two USB endpoints have independent clocks. Correct steady drift
         // gently and restart with silence on a real underrun.
@@ -142,18 +236,37 @@ impl Input {
         let inc = f64::from(source) / f64::from(rate) * self.clock;
         for stereo in out {
             while self.pos >= 1. {
-                let Some(next) = queue.pop() else {
-                    self.pos = 0.;
-                    return;
+                let next = if let Some(next) = queue.pop() {
+                    self.padding = 0;
+                    next
+                } else {
+                    // Drain the last interpolation pair or finite filter
+                    // history before discarding the window on underrun.
+                    let tail = self.converter.as_ref().map_or(1, |f| f.tail_frames());
+                    if self.padding >= tail {
+                        self.pos = 0.;
+                        self.previous = 0;
+                        self.burst = 0.;
+                        return;
+                    }
+                    self.padding += 1;
+                    Frame::default()
                 };
                 self.pos -= 1.;
                 (a, b) = (b, next);
+                if let Some(filter) = &mut self.converter {
+                    filter.push(next);
+                }
             }
-            let lerp = |x: f32, y: f32| x + (y - x) * self.pos as f32;
-            *stereo = Frame {
-                front: std::array::from_fn(|i| lerp(a.front[i], b.front[i])),
-                rear: std::array::from_fn(|i| lerp(a.rear[i], b.rear[i])),
-                surround: std::array::from_fn(|i| lerp(a.surround[i], b.surround[i])),
+            *stereo = if let Some(filter) = &self.converter {
+                filter.sample(self.pos)
+            } else {
+                let lerp = |x: f32, y: f32| x + (y - x) * self.pos as f32;
+                Frame {
+                    front: std::array::from_fn(|i| lerp(a.front[i], b.front[i])),
+                    rear: std::array::from_fn(|i| lerp(a.rear[i], b.rear[i])),
+                    surround: std::array::from_fn(|i| lerp(a.surround[i], b.surround[i])),
+                }
             };
             self.pos += inc;
         }
@@ -219,6 +332,7 @@ impl Band {
 }
 
 pub(super) struct Sink {
+    ambience: Option<ambience::Field>,
     shared: Shared,
     mode: Mode,
     rate: u32,
@@ -234,20 +348,28 @@ pub(super) struct Sink {
 }
 impl Sink {
     pub fn new(shared: Shared, mode: Mode, rate: u32, rear: bool, tap: Option<Tap>) -> Self {
-        let mix = Mix::default();
-        let mic = shared
+        // Snapshot once before starting playback. A busy control thread
+        // on the first callback must not substitute default volume or EQ.
+        let mix = shared
             .mix
             .lock()
             .ok()
-            .and_then(|m| m.mic)
-            .map(|p| Box::new(voice::Monitor::new(rate, p)));
-        let headphones = shared
-            .mix
-            .lock()
-            .ok()
-            .and_then(|m| m.headphones)
+            .map(|m| *m)
+            .filter(Mix::valid)
+            .unwrap_or_else(|| {
+                shared.fail();
+                Mix {
+                    mute: true,
+                    master: 0,
+                    ..Default::default()
+                }
+            });
+        let mic = mix.mic.map(|p| Box::new(voice::Monitor::new(rate, p)));
+        let headphones = mix
+            .headphones
             .map(|p| Box::new(headphones::Renderer::new(rate, p)));
         Self {
+            ambience: shared.meters.as_ref().map(|_| ambience::Field::new(rate)),
             mode,
             rate,
             rear,
@@ -255,17 +377,38 @@ impl Sink {
             frames: 0,
             delay: VecDeque::with_capacity(rate as usize / 10 + 2),
             mix,
-            bands: std::array::from_fn(|i| Band::new(i, 0, rate)),
+            bands: std::array::from_fn(|i| Band::new(i, mix.eq[usize::from(rear)][i], rate)),
             gain: 0.,
-            input: tap.map(Input::new),
+            input: tap.map(|tap| {
+                if headphones.is_some() {
+                    Input::headphones(tap, rate)
+                } else {
+                    Input::new(tap)
+                }
+            }),
             headphones,
             mic,
         }
     }
     fn update(&mut self) {
-        let Ok(model) = self.shared.mix.try_lock() else {
-            return;
+        let model = match self.shared.mix.try_lock() {
+            Ok(model) => *model,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                self.shared.fail();
+                return;
+            }
         };
+        if model == self.mix {
+            return;
+        }
+        if !model.valid()
+            || model.mic.is_some() != self.mic.is_some()
+            || model.headphones.is_some() != self.headphones.is_some()
+        {
+            self.shared.fail();
+            return;
+        }
         let side = usize::from(self.rear);
         for (i, b) in self.bands.iter_mut().enumerate() {
             if self.mix.eq[side][i] != model.eq[side][i] {
@@ -286,7 +429,7 @@ impl Sink {
         {
             monitor.update(p);
         }
-        self.mix = *model;
+        self.mix = model;
     }
     fn demo(&self, frame: u64) -> Pair {
         let time = frame as f32 / self.rate as f32;
@@ -327,6 +470,16 @@ impl Render for Sink {
             }
             return;
         }
+        if self.mode == Mode::Test
+            && samples >= n
+            && let Some(meters) = &self.shared.meters
+        {
+            // Count only earlier, complete callbacks. Closing the output
+            // during this callback could still replace its samples with
+            // silence. The silent startup callback never advances frames.
+            let ms = self.frames * 1000 / u64::from(self.rate);
+            meters.preview_ms.store(ms as u32, Ordering::Release);
+        }
         let delay = (if self.rear {
             self.mix.delay
         } else {
@@ -347,11 +500,28 @@ impl Render for Sink {
                 / 10000.
         };
         let mut peak = 0_f32;
+        let mut peaks = [0f32; 8];
+        let expand = self.mix.headphones.is_some_and(|p| p.enabled)
+            && self
+                .shared
+                .meters
+                .as_ref()
+                .is_some_and(|m| m.expand.load(Ordering::Relaxed));
+        if let Some(input) = &mut self.input {
+            input.begin_render(samples / n, self.rate);
+        }
         let mut buf = [Frame::default(); 256];
         for start in (0..samples / n).step_by(buf.len()) {
             let len = buf.len().min(samples / n - start);
             if let Some(input) = self.input.as_mut() {
                 input.read(&mut buf[..len], self.rate);
+            }
+            if let Some(field) = &mut self.ambience {
+                if self.mode == Mode::Test {
+                    let solo = self.shared.meters.as_ref().and_then(|m| m.solo);
+                    ambience::identify(&mut buf[..len], self.rate, self.frames, solo);
+                }
+                field.process(&mut buf[..len], expand, &mut peaks);
             }
             if let Some(h) = &self.headphones {
                 self.shared.playing.store(
@@ -376,11 +546,13 @@ impl Render for Sink {
                     p = b.apply(p)
                 }
                 self.gain += (gain - self.gain) * 0.008;
-                let v = if self.mix.mute {
-                    [0.; 2]
-                } else {
-                    p.map(|v| clean(v * self.gain))
-                };
+                let mut v = p.map(|v| v * self.gain);
+                if let Some(h) = &mut self.headphones
+                    && self.mode == Mode::Live
+                {
+                    v = h.output(v);
+                }
+                let v = if self.mix.mute { [0.; 2] } else { v.map(clean) };
                 self.delay.push_back(v);
                 let ready = if self.delay.len() > delay {
                     self.delay.pop_front().unwrap_or_default()
@@ -391,6 +563,9 @@ impl Render for Sink {
                     set((start + j) * n + c, ready.get(c).copied().unwrap_or(0.));
                 }
             }
+        }
+        if let Some(meters) = &self.shared.meters {
+            meters.publish(peaks);
         }
         if self.mic.is_some() {
             self.shared
@@ -405,6 +580,77 @@ impl Render for Sink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headphone_callbacks_keep_playing_across_packet_sizes_and_layouts() {
+        for (capture, playback) in [(480, 480), (480, 4096), (4096, 480)] {
+            let tap = Tap::new(48_000);
+            let bus = Shared::new(Mix {
+                rear: 100,
+                headphones: Some(spatial::Plan {
+                    enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let mut sink = Sink::new(bus.clone(), Mode::Live, 48_000, true, Some(tap.clone()));
+            bus.opened.store(true, Ordering::Release);
+            let mut sent = 0;
+            let mut out = vec![[0.; 2]; 24_576];
+            for (block, frames) in out.chunks_mut(playback).enumerate() {
+                // The capture clock runs 200 ppm slow. Keep the left channel
+                // constant while switching the right surround pair on and off.
+                let due = block * playback * 9_998 / 10_000;
+                while sent + capture <= due {
+                    let width = [2, 6, 8, 2][sent / 4096 % 4];
+                    tap.feed(capture * width, width, |i| {
+                        let channel = i % width;
+                        0.25 * f32::from(channel == 0 || width > 2 && channel == width - 1)
+                    });
+                    sent += capture;
+                }
+                sink.render(frames.len() * 2, 2, |i, v| frames[i / 2][i % 2] = v);
+            }
+            let first = out.iter().position(|f| f[0] > 0.1).unwrap();
+            if capture == playback {
+                assert!(first < 2_500);
+            }
+            assert!(
+                out[first + 64..].iter().all(|f| f[0] > 0.14),
+                "gap with {capture} capture and {playback} playback frames"
+            );
+            for (i, active) in [false, true, true, false].into_iter().enumerate() {
+                assert_eq!(out[first + i * 4096 + 2048][1] > 0.05, active);
+            }
+        }
+    }
+
+    #[test]
+    fn coincident_large_callbacks_cover_a_late_capture_packet() {
+        let tap = Tap::new(48_000);
+        let mut input = Input::headphones(tap.clone(), 48_000);
+        let mut out = vec![Frame::default(); 3 * 4096];
+        // The second packet arrives just before rendering, the third just
+        // after. The queue can briefly exceed the usual 1/6 second limit.
+        for (frames, count) in out.chunks_mut(4096).zip([4096, 4096, 0]) {
+            tap.feed(count, 1, |_| 0.25);
+            input.begin_render(frames.len(), 48_000);
+            for chunk in frames.chunks_mut(256) {
+                input.read(chunk, 48_000);
+            }
+        }
+        let first = out.iter().position(|f| f.front[0] > 0.1).unwrap();
+        assert!(first < 4096 + 512);
+        assert!(
+            out[first + 64..]
+                .iter()
+                .all(|f| (f.front[0] - 0.25).abs() < 1e-5)
+        );
+        // A genuinely full queue still discards the old filter history.
+        tap.feed(12_000, 1, |_| 0.);
+        input.read(&mut out[..256], 48_000);
+        assert!(out[..256].iter().all(|f| f.front == [0.; 2]));
+    }
 
     #[test]
     fn overlap_does_not_silence_buffered_audio() {

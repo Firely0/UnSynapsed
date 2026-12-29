@@ -1,46 +1,23 @@
 //! Local-only connections. The optional Umbriel query must reach the same
 //! compositor process as the Wayland socket, even in a nested session.
 use super::{Instant, Output, all_off};
+use crate::local::socket;
 use rustix::{
     event::{PollFd, PollFlags, poll},
-    net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt::socket_peercred},
-    process::{Pid, geteuid},
+    process::Pid,
 };
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     env, fs,
     io::{Read, Write},
-    os::{
-        fd::BorrowedFd,
-        unix::{
-            fs::{FileTypeExt, MetadataExt},
-            net::UnixStream,
-        },
-    },
+    os::{fd::BorrowedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
 };
 
 pub(super) struct Peer {
     pid: Pid,
     umbriel: PathBuf,
-}
-
-fn socket(path: &Path) -> Option<(UnixStream, Pid)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_socket() || meta.uid() != geteuid().as_raw() {
-        return None;
-    }
-    let fd = net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-        None,
-    )
-    .ok()?;
-    net::connect(&fd, &SocketAddrUnix::new(path).ok()?).ok()?;
-    let peer = socket_peercred(&fd).ok()?;
-    (peer.uid == geteuid()).then(|| (UnixStream::from(fd), peer.pid))
 }
 
 pub(super) fn readable(fd: BorrowedFd<'_>, until: Instant) -> Option<()> {

@@ -6,6 +6,8 @@ pub mod daytime;
 pub mod foreground;
 pub mod keycodes;
 pub mod launcher;
+#[cfg(target_os = "linux")]
+pub mod local;
 pub mod meter;
 pub mod pointer;
 pub mod power_events;

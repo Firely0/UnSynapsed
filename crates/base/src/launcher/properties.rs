@@ -133,6 +133,15 @@ impl Pane {
     }
 }
 
+/// Speaker layouts live in this built-in utility, outside Sound settings.
+#[cfg(target_os = "macos")]
+pub fn audio_midi_setup() -> Result<()> {
+    super::spawn(
+        super::child_command("/usr/bin/open")
+            .arg("/System/Applications/Utilities/Audio MIDI Setup.app"),
+    )
+}
+
 #[cfg(windows)]
 fn system_dir() -> Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;

@@ -85,6 +85,10 @@ fn main() {
         .unwrap();
     fs::write(out.join("keys.json.snap"), packed).unwrap();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // Both our tap and CPAL reference functions added in macOS 14.2.
+        // Older systems must reach the availability checks before dyld
+        // requires the process tap entry points.
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,CoreAudio");
         // rfd links this macOS 11 framework for save dialogs. Our open and
         // folder panels don't use it. Keep it optional on older Intel Macs.
         if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
@@ -98,9 +102,9 @@ fn main() {
 <key>NSBluetoothPeripheralUsageDescription</key>
 <string>Access the selected Bluetooth accessory when you scan paired devices.</string>
 <key>NSMicrophoneUsageDescription</key>
-<string>Hear the selected headset microphone only while Mic Preview is active.</string>
+<string>Use an input you choose for mic preview, stream mixing or a virtual audio loopback while its session is running.</string>
 <key>NSAudioCaptureUsageDescription</key>
-<string>Use playback audio only while a speaker mix or display visualizer is running.</string>
+<string>Process playback locally while you run system surround, audio mixing, a visualizer or audio-reactive effects.</string>
 <key>NSAppleEventsUsageDescription</key>
 <string>Read the current Music track and artist when you enable media information on a display.</string>
 </dict></plist>"#).unwrap();

@@ -1,5 +1,6 @@
 //! Session-only audio routing. Mic preview and the stream mixer open only
-//! selected inputs. No default-device changes, file recording or virtual drivers.
+//! selected inputs. Only the explicit system route can temporarily select a
+//! playback default. No file recording or driver installation.
 use super::{
     backend,
     outputs::{self, Key, List},
@@ -26,8 +27,11 @@ mod pulse;
 use native::play;
 #[cfg(target_os = "linux")]
 use pulse::play;
+#[cfg(target_os = "linux")]
+pub use pulse::{AppStream, StreamKey, StreamRoutes};
 pub mod spatial;
 pub mod spectrum;
+pub mod system;
 #[cfg(test)]
 mod tests;
 pub mod voice;
@@ -226,6 +230,7 @@ impl Route {
 
 #[derive(Clone)]
 struct Shared {
+    meters: Option<Arc<system::Meters>>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     mix: Arc<Mutex<Mix>>,
@@ -236,12 +241,20 @@ struct Shared {
 impl Shared {
     fn new(mix: Mix) -> Self {
         Self {
+            meters: None,
             stop: Default::default(),
             failed: Default::default(),
             mix: Arc::new(Mutex::new(mix)),
             opened: Default::default(),
             playing: Default::default(),
             peak: Default::default(),
+        }
+    }
+    fn duration(&self, mode: Mode) -> Option<Duration> {
+        if mode == Mode::Test && self.meters.as_ref().is_some_and(|m| m.solo.is_some()) {
+            Some(Duration::from_secs(1))
+        } else {
+            mode.duration()
         }
     }
     fn stopped(&self) -> bool {
@@ -253,11 +266,20 @@ impl Shared {
     fn fail(&self) {
         self.failed.store(true, Ordering::Release);
     }
+    fn preview_stopped(&self) -> Result<bool> {
+        ensure!(!self.failed.load(Ordering::Acquire), PREVIEW_FAILED);
+        Ok(self.stop.load(Ordering::Acquire))
+    }
     #[cfg(any(windows, target_os = "macos"))]
-    fn follow(&self, mode: Mode) -> Result<()> {
+    fn follow(&self, mode: Mode, mut check: impl FnMut() -> Result<()>) -> Result<()> {
         let start = Instant::now();
+        let mut last_check = start;
         self.opened.store(true, Ordering::Release);
-        while !self.stopped() && mode.duration().is_none_or(|end| start.elapsed() < end) {
+        while !self.stopped() && self.duration(mode).is_none_or(|end| start.elapsed() < end) {
+            if mode == Mode::Live && last_check.elapsed() >= Duration::from_secs(2) {
+                check()?;
+                last_check = Instant::now();
+            }
             thread::park_timeout(Duration::from_millis(20));
         }
         ensure!(
@@ -267,6 +289,64 @@ impl Shared {
         Ok(())
     }
 }
+
+const PREVIEW_FAILED: &str = "Playback stopped. Check the selected audio devices.";
+
+// The preview's wall clock starts after silent output priming. It cannot
+// prove that the last pulse was rendered, especially for a one-second solo.
+// Require both the elapsed time and completed buffers from the same sink.
+struct Preview<'a> {
+    bus: &'a Shared,
+    meters: &'a system::Meters,
+    duration: Duration,
+    started: Instant,
+    advanced: Instant,
+    position_ms: u32,
+}
+impl<'a> Preview<'a> {
+    fn begin(bus: &'a Shared, now: Instant) -> Result<Self> {
+        let preview = Self {
+            bus,
+            meters: bus.meters.as_deref().context(PREVIEW_FAILED)?,
+            duration: bus.duration(Mode::Test).context(PREVIEW_FAILED)?,
+            started: now,
+            advanced: now,
+            position_ms: 0,
+        };
+        if !bus.preview_stopped()? {
+            bus.opened.store(true, Ordering::Release);
+        }
+        Ok(preview)
+    }
+    fn running(&mut self, now: Instant) -> Result<bool> {
+        if self.bus.preview_stopped()? {
+            return Ok(false);
+        }
+        let position = self.meters.preview_ms.load(Ordering::Acquire);
+        if position > self.position_ms {
+            self.position_ms = position;
+            self.advanced = now;
+        }
+        let elapsed = now.duration_since(self.started);
+        if elapsed >= self.duration && Duration::from_millis(position.into()) >= self.duration {
+            return Ok(false);
+        }
+        // Bound a completely stalled device and a stream that keeps
+        // requesting tiny blocks but never clocks the whole test.
+        const GRACE: Duration = Duration::from_secs(2);
+        ensure!(
+            now.duration_since(self.advanced) < GRACE && elapsed < self.duration + GRACE,
+            PREVIEW_FAILED
+        );
+        Ok(true)
+    }
+}
+impl Drop for Preview<'_> {
+    fn drop(&mut self) {
+        self.bus.opened.store(false, Ordering::Release);
+    }
+}
+
 pub struct Session {
     pub route: Route,
     pub mode: Mode,
@@ -326,7 +406,14 @@ impl Session {
         let bus = shared.clone();
         let handle = thread::Builder::new()
             .name("audio-processing".into())
-            .spawn(crate::catalog::units::scoped(move || run(bus)))?;
+            .spawn(crate::catalog::units::scoped(move || {
+                // CPAL accepts an existing MTA, but otherwise initializes an
+                // STA for the thread's lifetime. Keep the MTA through output
+                // creation, the periodic endpoint checks and route cleanup.
+                #[cfg(windows)]
+                let _runtime = crate::catalog::winrt::Runtime::enter()?;
+                run(bus)
+            }))?;
         Ok(Self {
             route,
             mode,
@@ -363,9 +450,10 @@ impl Session {
     pub fn poll(&mut self) -> Option<Result<()>> {
         if self.handle.as_ref()?.is_finished() {
             return Some(
-                self.handle.take()?.join().unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!("Speaker playback ended unexpectedly."))
-                }),
+                self.handle
+                    .take()?
+                    .join()
+                    .unwrap_or_else(|_| Err(system::RestoreError::WORKER.into())),
             );
         }
         None
