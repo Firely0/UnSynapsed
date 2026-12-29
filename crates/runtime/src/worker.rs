@@ -3550,10 +3550,24 @@ impl Session {
                 }
                 let stored = plan.storage().map(|p| p.slot.id);
                 let write_only = plan.write_only();
-                let result = self
+                let checked = self
                     .extra
                     .get(pid)
-                    .apply_quick_lighting_observed(plan, write)
+                    .apply_quick_lighting_observed(plan, write);
+                // An idle rule or another controller can change a live value
+                // between rendering the panel and releasing the slider. Rebase
+                // the panel once, never the user's gesture or slot approval.
+                if let Err(error) = &checked
+                    && error.is::<crate::catalog::quick_lighting::StaleLighting>()
+                    && *write == Some(WriteEvidence::NotSent)
+                    && stored.is_none()
+                    && !write_only
+                    && scenes::require_management().is_ok()
+                    && let Ok(rows) = self.read_base_controls(pid)
+                {
+                    return Ok(Reply::RefreshedAfterError(pid, rows, error.to_string()));
+                }
+                let result = checked
                     .with_context(|| if *write == Some(WriteEvidence::NotSent) {
                         "Lighting check failed before any changes. Read controls again"
                     } else {
@@ -3657,7 +3671,7 @@ impl Session {
                     |pid| {
                         // The user can hand lighting to another controller
                         // during USB preflight or while a read is in flight.
-                        if change.control.keyboard_backlight(pid) {
+                        if change.control.device_lighting() {
                             scenes::require_management()?;
                         }
                         self.read_base_controls(pid).inspect_err(|e| {

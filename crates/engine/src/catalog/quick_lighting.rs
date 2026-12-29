@@ -12,6 +12,17 @@ use anyhow::{Context, Result, bail, ensure};
 
 pub mod matrix;
 
+/// A different value was observed before an edit. Recovery also needs
+/// independent proof that no earlier zone in the plan was written.
+#[derive(Debug)]
+pub struct StaleLighting;
+impl std::fmt::Display for StaleLighting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lighting changed since the last read")
+    }
+}
+impl std::error::Error for StaleLighting {}
+
 /// 00CD through Mouse Dock Pro: 0F/02 [00,00,04,01,28,00]
 /// acknowledged; all three 0F/82 reports independently echoed Wave.
 /// The per-region 0F/81 catalogue remains 012F. OpenRazer documents
@@ -88,7 +99,7 @@ pub(super) fn global_wave_set(
         let (_, old) = values.next().context("Read all live effects first")?;
         ensure!(
             values.next().is_none() && control.read_at(l, 0)? == *old,
-            "Lighting changed since the last read"
+            StaleLighting
         );
     }
     let data = presets::data(0, 0, value)?;
@@ -169,6 +180,13 @@ pub fn single_backlight(pid: u16, controls: impl IntoIterator<Item = Control>) -
 }
 
 impl Control {
+    pub(super) fn lighting_channel(self) -> bool {
+        matches!(
+            self,
+            Self::Zone { .. } | Self::Effect { .. } | Self::Brightness { .. }
+        )
+    }
+
     pub fn keyboard_backlight(self, pid: u16) -> bool {
         matches!(
             self,
@@ -622,10 +640,7 @@ impl Plan {
             // Pin the reviewed bank even if the user cycles profiles during
             // verification. A late acknowledgement only warrants another GET.
             let slot = baseline.unwrap_or(1);
-            ensure!(
-                control.read_at(l, slot)? == old,
-                "Lighting changed since the last read"
-            );
+            ensure!(control.read_at(l, slot)? == old, StaleLighting);
             self.verify_zones(l)?;
             onboard::guard(l, baseline)?;
             attempted();
@@ -918,7 +933,7 @@ impl Session {
             ensure!(
                 allowed.contains(&(c.control, live))
                     && c.control.read_checked(&mut l, slot)? == live,
-                "Lighting changed since the last read"
+                StaleLighting
             );
             if plan.stored.is_some() {
                 ensure!(

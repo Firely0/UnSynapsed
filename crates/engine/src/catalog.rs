@@ -2254,6 +2254,9 @@ impl Control {
             } else {
                 self.read_checked(l, Some(slot))?
             };
+            if current != old && self.lighting_channel() {
+                bail!(quick_lighting::StaleLighting);
+            }
             ensure!(
                 current == old && self.edit_slot(l)? == slot,
                 "Device setting changed. Read controls again"
@@ -3221,6 +3224,14 @@ impl Session {
         let (mut l, allowed) = self.0.take().context("Read controls first")?;
         let slot = self.2.take();
         onboard::guard(&mut l, slot)?;
+        if l.pid == c.pid
+            && c.control.lighting_channel()
+            && allowed
+                .iter()
+                .any(|&(control, v)| control == c.control && v != c.previous)
+        {
+            bail!(quick_lighting::StaleLighting);
+        }
         ensure!(
             l.pid == c.pid && allowed.contains(&(c.control, c.previous)),
             "Control not available"
@@ -4660,7 +4671,14 @@ mod tests {
             )
             .unwrap();
             let mut session = Session::from_controls(link, allowed, Some(1));
-            assert_eq!(session.apply_quick_lighting(plan).is_err(), stale);
+            let mut write = None;
+            let result = session.apply_quick_lighting_observed(plan, &mut write);
+            if stale {
+                assert!(result.unwrap_err().is::<quick_lighting::StaleLighting>());
+                assert_eq!(write, Some(WriteEvidence::NotSent));
+            } else {
+                result.unwrap();
+            }
             let rows = writes.borrow();
             assert_eq!(rows.len(), if stale { 0 } else { 4 });
             assert!(rows.iter().all(|packet| packet[0] == 0x1f

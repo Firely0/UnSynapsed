@@ -128,6 +128,59 @@ fn a_lighting_opt_out_preserves_the_nonlighting_part_of_a_reconnect() -> Result<
 }
 
 #[test]
+fn stale_brightness_rearms_only_the_same_panel_without_applying_a_draft() -> Result<()> {
+    use crate::catalog::WriteEvidence;
+    for (quick, slot) in [(true, 2), (false, 2), (true, 3)] {
+        let mut state = Session::default();
+        let link = |slot, level| {
+            keyboard(slot, level, |d| {
+                assert!(d[7] >= 128, "unexpected lighting SET")
+            })
+        };
+        with_control_links(
+            vec![link(2, 127), link(2, 90), link(slot, 91)],
+            || -> Result<()> {
+                let Reply::Controls(_, Ok(rows)) = state.dispatch(Job::Inspect(KEYBOARD))? else {
+                    panic!("Missing keyboard controls")
+                };
+                let values = rows
+                    .into_iter()
+                    .filter_map(|(c, v)| Some((c, v.ok()?)))
+                    .collect::<Vec<_>>();
+                let plan = Plan::build(KEYBOARD, &values, Some(56), None)?;
+                let control = plan.live_edits()[0].control;
+                // Another read observed a new level after the slider gesture began.
+                state.dispatch(Job::Inspect(KEYBOARD))?;
+                let job = if quick {
+                    Job::QuickLighting(plan)
+                } else {
+                    Job::Change(plan.live_edits()[0])
+                };
+                state.before_lighting_change(&job)?;
+                let switched = Cell::new(false);
+                let (reply, _, write) = state.dispatch_editor(job, &|reply| {
+                    assert!(matches!(reply, Reply::CatalogSlot(KEYBOARD, 3, _)));
+                    switched.set(true);
+                });
+                assert_eq!(write, Some(WriteEvidence::NotSent));
+                let Reply::RefreshedAfterError(KEYBOARD, rows, message) = reply? else {
+                    panic!("A stale gesture must leave the editor usable")
+                };
+                assert!(message.contains("Lighting changed since the last read"));
+                assert_eq!(switched.get(), slot != 2);
+                if slot == 2 {
+                    assert!(rows.contains(&(control, Ok(Value::Brightness(91)))));
+                } else {
+                    assert!(rows.is_empty());
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn opt_out_during_editor_preflight_cancels_direct_and_quick_lighting_writes() -> Result<()> {
     for quick in [false, true] {
         let mut state = Session::default();

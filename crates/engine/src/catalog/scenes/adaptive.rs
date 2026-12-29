@@ -1248,30 +1248,14 @@ impl Rules {
                 return true;
             }
             *next = now + Duration::from_secs(4);
-            // A confirmed ownership/profile/level mismatch is terminal. Only
-            // unreadable state is eligible for another attempt on this link.
-            let safe = (|| -> Result<bool> {
-                if Profile::current(&mut rule.link)? != rule.profile
-                    || !rule.same_route()?
-                    || scenes.0.values().any(|p| p.link.pid == rule.link.pid)
-                {
-                    return Ok(false);
-                }
-                for level in &rule.changed {
-                    let raw = Level::read(&mut rule.link, level.control)?;
-                    if raw != level.last && level.pending != Some(raw) {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            })();
-            match safe {
-                Ok(false) => false,
-                Ok(true) => {
-                    rule.restore(scenes).is_err() && !rule.changed.is_empty() && !final_attempt
-                }
-                Err(_) => !final_attempt,
+            if scenes.0.values().any(|p| p.link.pid == rule.link.pid) {
+                return false;
             }
+            // restore_levels verifies the original profile and layout, then
+            // checks ownership per channel. An external edit to one zone
+            // must not strand the remaining zones at zero on wake. Only a
+            // failed preflight can leave a channel eligible for another try.
+            rule.restore_levels().is_err() && !rule.changed.is_empty() && !final_attempt
         });
     }
     fn options(&self) -> impl Iterator<Item = (u16, Options)> + '_ {
@@ -2592,6 +2576,34 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn deferred_wake_restores_only_zones_still_owned_after_a_competing_edit() -> Result<()> {
+        let pid = 0xf2c;
+        let (link, state) = super::super::mode_tests::device(pid, &[3]);
+        state.borrow_mut().regions = vec![26, 1, 3, 1, 1, 28, 1, 3, 1, 1];
+        let mut current = display_rule(link, None)?;
+        let mut rules = Rules::default();
+        let mut bank = Bank::default();
+        current.apply(&mut bank, 0)?;
+        current.controls[0].write_at(
+            &mut current.link,
+            0,
+            Value::Brightness(0),
+            Value::Brightness(224),
+        )?;
+        state.borrow_mut().writes.clear();
+        // Wake arrived before the connection could report its layout.
+        rules.active.insert(pid, current);
+        state.borrow_mut().fail_lighting = Some((0x80, 1));
+        assert!(rules.stop(Some(pid), &mut bank).is_err());
+        assert!(rules.recovering(pid));
+        assert!(state.borrow().writes.is_empty());
+        rules.retry_restore(&mut bank, Instant::now() + Duration::from_secs(5), false);
+        assert!(!rules.recovering(pid));
+        assert_eq!(state.borrow().writes, [vec![15, 4, 0, 28, 127]]);
+        Ok(())
+    }
+
     #[test]
     fn deferred_restore_keeps_original_level_and_yields_to_external_change() -> Result<()> {
         let mut rules = Rules::default();

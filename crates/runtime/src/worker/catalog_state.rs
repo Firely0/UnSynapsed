@@ -90,7 +90,9 @@ pub(super) fn change_reply(
 ) -> Reply {
     use crate::catalog::Control;
     if let Err(e) = edit {
-        if (control.keyboard_backlight(pid) || matches!(
+        if (control.keyboard_backlight(pid)
+            || e.is::<crate::catalog::quick_lighting::StaleLighting>()
+            || matches!(
             control,
             Control::PlaybackEq
                 | Control::MicEq
