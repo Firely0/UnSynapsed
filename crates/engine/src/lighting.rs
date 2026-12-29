@@ -69,11 +69,24 @@ fn read(l: &mut Link, id: u8) -> Result<u8> {
     );
     Ok(r[2])
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Normal,
+    Suspend,
+    Resume,
+}
+
+enum Ready {
+    Unavailable,
+    Connected,
+    Docked,
+}
+
 impl Rule {
     /// Check the target on the existing handle before every change. A
     /// charging mouse can answer lighting while its sensor reports no DPI.
     /// Only the base's own zone is independent of the mouse profile.
-    fn ready(&self, l: &mut Link, waking: bool) -> Result<bool> {
+    fn ready(&self, l: &mut Link, phase: Phase) -> Result<Ready> {
         use crate::pairing::{Inventory, Status};
         let dock = self.zones.contains_key(&DOCK_ZONE);
         if dock {
@@ -82,55 +95,80 @@ impl Rule {
                 "Wrong lighting connection"
             );
         }
+        let mut state = Ready::Connected;
         let sensor = if l.pid == DOCK {
             let awake = match Inventory::dock_mouse_status(l) {
-                Err(_) if waking => return Ok(false),
+                Err(_) if phase == Phase::Resume => return Ok(Ready::Unavailable),
                 Ok(Status::Awake) => true,
                 Ok(Status::Asleep) => false,
                 Ok(_) => anyhow::bail!("Receiver pairings changed. Check the receiver again."),
                 Err(e) => return Err(e),
             };
             if dock {
-                return Ok(true);
+                return Ok(state);
             }
-            if l.on_dock() == Some(true) {
+            // Contact and charging are separate radio reports. With an
+            // idle sensor, current can be reported before contact. Neither
+            // substitutes for the pairing, slot and live zone checks.
+            if l.on_dock() == Some(true)
+                || ((!awake || phase != Phase::Normal) && matches!(l.charging(), Ok(true)))
+            {
+                state = Ready::Docked;
                 Ok(())
             } else if awake {
                 l.verify_sensor()
             } else {
-                return Ok(false);
+                return Ok(Ready::Unavailable);
             }
         } else {
             l.verify()
         };
         match sensor.and_then(|_| l.slot()) {
-            Err(_) if waking => return Ok(false),
+            Err(_) if phase == Phase::Resume => return Ok(Ready::Unavailable),
             slot => ensure!(slot? == self.slot, "Onboard profile changed"),
         }
-        Ok(true)
+        Ok(state)
     }
 
-    fn change(&mut self, l: &mut Link, percent: u8, waking: bool) -> Result<()> {
+    fn change(&mut self, l: &mut Link, percent: u8, phase: Phase) -> Result<()> {
         self.scale = percent;
         let target = |z: &Zone| ((u16::from(z.base) * u16::from(percent) + 50) / 100) as u8;
-        if self.zones.values().all(|z| z.last == target(z)) {
+        // A charge transition can reload the live base after display-off.
+        // Suspend has one opportunity to check it before USB goes away.
+        let recheck =
+            phase == Phase::Suspend && l.pid == DOCK && !self.zones.contains_key(&DOCK_ZONE);
+        if !recheck && self.zones.values().all(|z| z.last == target(z)) {
             return Ok(());
         }
-        // Sleep and resume can precede the radio. Keep the rule armed
-        // while its paired mouse sleeps. Retry reads only, never a SET.
-        if !self.ready(l, waking)? {
+        let state = self.ready(l, phase)?;
+        if matches!(state, Ready::Unavailable) {
             return Ok(());
         }
-        // Check the complete set before changing any of it.
+        // Check every zone before changing any of them. Only accept the
+        // known pre-dim level on a docked mouse at the power transition.
+        let mut reset = Vec::new();
         for (&id, z) in &self.zones {
             let level = match read(l, id) {
-                Err(_) if waking => return Ok(()),
+                Err(_) if phase == Phase::Resume => return Ok(()),
                 level => level?,
             };
+            if level != z.last
+                && matches!(state, Ready::Docked)
+                && phase != Phase::Normal
+                && level == z.base
+            {
+                reset.push(id);
+                continue;
+            }
             ensure!(
                 level == z.last,
                 "Zone {id} was changed by another controller"
             );
+        }
+        for id in reset {
+            if let Some(z) = self.zones.get_mut(&id) {
+                z.last = z.base;
+            }
         }
         for (&id, z) in &mut self.zones {
             let value = target(z);
@@ -162,7 +200,7 @@ impl Rule {
                 continue;
             }
             self.zones.insert(id, zone);
-            if let Err(e) = self.change(l, 100, false) {
+            if let Err(e) = self.change(l, 100, Phase::Normal) {
                 result = Err(e)
             } else if self.zones[&id].last != self.zones[&id].base {
                 result = Err(anyhow::anyhow!("Mouse unavailable • wake or reconnect"));
@@ -456,7 +494,17 @@ impl Lighting {
                 failure = Err(e);
                 continue;
             }
-            if let Err(e) = r.change(l, percent, waking) {
+            if let Err(e) = r.change(
+                l,
+                percent,
+                if sleeping {
+                    Phase::Suspend
+                } else if waking {
+                    Phase::Resume
+                } else {
+                    Phase::Normal
+                },
+            ) {
                 let _ = self.stop(l, target);
                 failure = Err(e).context("Lighting stopped. Check the current brightness");
             }
@@ -547,6 +595,78 @@ mod tests {
                     writes.borrow().as_slice(),
                     [(DOCK_ZONE, 0), (4, 0), (DOCK_ZONE, 100), (4, 100)]
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_checks_charging_when_a_sleeping_mouse_has_no_contact_bit() -> Result<()> {
+        for charge in [0, 1, 2, 3, 4, 5, 6, 255] {
+            let awake = Rc::new(Cell::new(true));
+            let seen = awake.clone();
+            let mut l = crate::simulation::charging_dock(
+                move || (seen.get(), false, charge, 1),
+                |_, _| Ok(()),
+            );
+            let mut rules = pair(&mut l)?;
+            awake.set(false);
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            let dark = matches!(charge, 1 | 4 | 5);
+            assert_eq!(read(&mut l, 4)?, if dark { 0 } else { 100 });
+            assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+            rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            assert_eq!(read(&mut l, 4)?, 100);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_rechecks_only_the_confirmed_charging_mouse_after_display_off() -> Result<()> {
+        for (contact, level, accept) in [(true, 100, true), (true, 88, false), (false, 100, false)]
+        {
+            let written = Rc::new(RefCell::new(Vec::new()));
+            let sink = written.clone();
+            let mut l = crate::simulation::lighting_dock(
+                move || (!contact, contact, 1),
+                move |id, n| {
+                    sink.borrow_mut().push((id, n));
+                    Ok(())
+                },
+            );
+            let mut rules = pair(&mut l)?;
+            let mouse = rules.active.get_mut(&Target::Mouse).unwrap();
+            mouse.options.display = true;
+            mouse.zones.insert(
+                1,
+                Zone {
+                    base: 100,
+                    last: 100,
+                },
+            );
+            display(&mut rules, &mut l, true)?;
+            assert_eq!((read(&mut l, 1)?, read(&mut l, 4)?), (0, 0));
+            cmd::BRIGHTNESS.write_on(&mut l, MOUSE, 3, &[0, 4, level])?;
+            written.borrow_mut().clear();
+            let result = rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()));
+            assert_eq!(result.is_ok(), accept);
+            assert_eq!(read(&mut l, 4)?, if accept { 0 } else { level });
+            assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+            if accept {
+                assert_eq!(&*written.borrow(), &[(DOCK_ZONE, 0), (4, 0)]);
+                // A zone already restored by the charger on wake needs no SET.
+                cmd::BRIGHTNESS.write_on(&mut l, MOUSE, 3, &[0, 1, 100])?;
+                written.borrow_mut().clear();
+                rules
+                    .active
+                    .get_mut(&Target::Mouse)
+                    .unwrap()
+                    .options
+                    .display = false;
+                rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+                assert_eq!(&*written.borrow(), &[(DOCK_ZONE, 100), (4, 100)]);
+            } else {
+                assert!(written.borrow().iter().all(|(id, _)| *id != 4));
             }
         }
         Ok(())
@@ -717,13 +837,13 @@ mod tests {
                 )]
                 .into(),
             };
-            rule.change(&mut link, 25, false).unwrap();
+            rule.change(&mut link, 25, Phase::Normal).unwrap();
             assert_eq!(read(&mut link, id).unwrap(), 25);
             assert_eq!(
                 cmd::BRIGHTNESS.read_on(&mut link, tx, 3, &[1, id]).unwrap(),
                 [1, id, 100]
             );
-            rule.change(&mut link, 0, false).unwrap();
+            rule.change(&mut link, 0, Phase::Normal).unwrap();
             rule.restore(&mut link).unwrap();
             assert_eq!(read(&mut link, id).unwrap(), 100);
         }
@@ -740,7 +860,7 @@ mod tests {
             )]
             .into(),
         };
-        rule.change(&mut link, 50, false).unwrap();
+        rule.change(&mut link, 50, Phase::Normal).unwrap();
         cmd::BRIGHTNESS
             .write_on(&mut link, MOUSE, 3, &[0, 4, 177])
             .unwrap();

@@ -1015,18 +1015,39 @@ fn intercept<F: FnMut(&mut Mouse, &[u8; 90]) -> Result<()> + 'static>(hook: F) -
 #[cfg(test)]
 pub(crate) fn lighting_dock(
     state: impl Fn() -> (bool, bool, u8) + 'static,
+    written: impl FnMut(u8, u8) -> Result<()> + 'static,
+) -> Link {
+    charging_dock(
+        move || {
+            let (awake, contact, slot) = state();
+            (awake, contact, contact.into(), slot)
+        },
+        written,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn charging_dock(
+    state: impl Fn() -> (bool, bool, u8, u8) + 'static,
     mut written: impl FnMut(u8, u8) -> Result<()> + 'static,
 ) -> Link {
     intercept(move |mouse, d| {
-        let (awake, contact, slot) = state();
+        let (awake, contact, charge, slot) = state();
         let [hi, lo] = DONGLE.to_be_bytes();
         mouse.slots = Some([2, u8::from(awake), hi, lo, 0, 255, 255]);
         mouse.send(d)?;
         match (d[6], d[7]) {
             (0, 0xbb) => mouse.reply = response(d, &[contact.into()]),
+            (7, 0x84) => {
+                assert_eq!((d[1], d[5], d[8]), (MOUSE, 2, 0));
+                mouse.reply = response(d, &[0, charge])
+            }
             (4, 0x85) => assert!(awake && !contact, "The sensor is asleep"),
             (5, 0x84) => {
-                assert!(awake || contact, "No mouse profile available");
+                assert!(
+                    awake || contact || matches!(charge, 1 | 4 | 5),
+                    "No mouse profile available"
+                );
                 mouse.reply = response(d, &[slot]);
             }
             (15, 4) => {

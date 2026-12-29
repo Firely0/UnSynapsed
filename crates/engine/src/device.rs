@@ -349,13 +349,16 @@ impl Link {
         let pct = u16::from(raw) * 100;
         (((pct + 637) / 1275) * 5).clamp(5, 100) as u8
     }
-    pub fn power(&mut self) -> Result<(u8, bool)> {
-        let charging = match cmd::CHARGING.read(self, 2, &[0])?.as_slice() {
+    pub(crate) fn charging(&mut self) -> Result<bool> {
+        Ok(match cmd::CHARGING.read(self, 2, &[0])?.as_slice() {
             [0, 1 | 4 | 5] => true,
             // No charge, charging failed, foreign object or charge limit.
             [0, 0 | 2 | 3 | 6] => false,
             _ => bail!("Invalid mouse charging status"),
-        };
+        })
+    }
+    pub fn power(&mut self) -> Result<(u8, bool)> {
+        let charging = self.charging()?;
         let [0, level] = cmd::BATTERY.read(self, 2, &[0])?[..] else {
             bail!("Invalid mouse battery level");
         };

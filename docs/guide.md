@@ -837,6 +837,8 @@ For a Naga V3 Pro paired to a Mouse Dock V2 Pro, set the rule on the mouse and t
 
 Open a supported device’s **Lighting → Switch Off Lighting** card and enable **Sleep or Shutdown**. Leave UnSynapsed running. On Linux systems with logind, the app asks for a short delay to turn off live lighting before sleep or shutdown. It skips this step during receiver pairing. When you wake the computer or cancel shutdown, brightness returns unless another rule still dims the device or another controller changed the level. This setting is off by default and leaves onboard profiles unchanged.
 
+If a charging mouse has already gone dark with the display, UnSynapsed checks its live brightness again before sleep. If the charger has restored the original brightness, the sleep rule can turn it back down. Once the USB connection suspends, the device firmware controls any charging lights.
+
 The dedicated mouse and dock editors remember confirmed changes separately on this computer. In editors with **Start saved rules**, reconnect the device and read its controls before starting rules edited offline. Use **Stop rules** to stop those rules for that device. Devices that disconnect during sleep use the usual [reconnect checks](#what-happens-on-reconnect).
 
 ### Game lighting
