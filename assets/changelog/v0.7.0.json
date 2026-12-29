@@ -1,0 +1,746 @@
+{
+  "schema_version": 1,
+  "version": "0.7.0",
+  "published_at": "2026-12-29",
+  "contributors": [
+    "AnuragSakharkar",
+    "Firely0",
+    "dudedagger42",
+    "Lordzed"
+  ],
+  "sections": [
+    {
+      "id": "system-audio",
+      "title": "Virtual 7.1 for games, movies and browsers",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Open Settings > Audio to play desktop sound through stereo headphones. The same local renderer works with Razer and other brands on Windows, macOS and Linux.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Set up a 7.1 playback source once per listening session. Stereo, 5.1 and 7.1 tracks can play back to back without a mode switch. Leave UnSynapsed running in the tray while you listen.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Use the Input channels meters to see which channels reach the renderer. A browser or player can send stereo even when the playback device is configured for eight channels.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Test 7.1 plays a short sound at each speaker position. Use Test this speaker to check one channel, drag speakers around the listener or set individual levels, including the subwoofer.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Choose Flat, Music, Movie or Game, or keep a custom ten-band equalizer. These listening settings are separate from a headset’s hardware EQ.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Use Bass Boost, Voice Clarity and Sound Normalization together or separately. Reset to default keeps your listening volume.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Widen stereo sources is optional. It backs off when surround channels carry sound and returns when stereo resumes. It cannot recreate channels a player has already mixed down.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Sound adjustments stay on this computer. Playback starts only when you ask. Stop or quit to end the session. No new driver is installed and no audio is saved.",
+          "type": "information"
+        },
+        {
+          "text": "For surround, turn off encoded passthrough and let your player decode to multichannel PCM. Protected or exclusive playback and apps using another output can bypass the mix.",
+          "type": "information"
+        }
+      ]
+    },
+    {
+      "id": "audio-routing",
+      "title": "Choosing the output and routing individual apps",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "Choose the headphones and source separately. Where available, Use as the system default until stopped moves apps that follow the system default. Stop tries to restore the previous output while preserving later manual changes.",
+          "type": "new-feature"
+        },
+        {
+          "text": "After restarting, Refresh devices can reselect the headphones and source from your last working session. You still choose when to start and whether to switch the system default.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Windows can listen to a separate playback output, such as unused HDMI or an existing virtual cable. Choose 7.1 with side and back speakers for eight channels. A physical source can still be audible.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Windows App audio lists playing programs. Set volume or mute, save an app’s preferred output or choose System default to clear it. Saved app choices persist separately from the temporary surround session.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "On macOS 14.2 and later, use a separate playback source or select a playing app. The renderer follows assigned speaker positions. A separately installed BlackHole 16ch device can provide a silent multichannel source.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "macos"
+            ]
+          }
+        },
+        {
+          "text": "On eligible Macs, process one stereo output in place or redirect a selected player to headphones. These options are experimental. Start with both volumes low because the original sound can resume when processing stops.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "macos"
+            ]
+          }
+        },
+        {
+          "text": "Linux can create a temporary eight-channel output on PipeWire with pipewire-pulse. Send the whole desktop to it or pick individual playing streams. Stop returns those streams where possible and removes the temporary output.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "On Linux, an existing PulseAudio or PipeWire output can supply the audio instead. Choose a separate headphone output. The source can remain audible. Both servers support a temporary default, and PipeWire also lets you move a playing stream.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Both streams have to start before a temporary default takes effect. Playback checks for disconnected outputs, stops on a Windows console user switch and waits for cleanup during normal app exit.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "BlackHole 16ch works with its factory speaker labels or your own supported assignments. If a player uses an unmapped factory channel, the renderer stops and points you to Audio MIDI Setup.",
+          "type": "new-feature",
+          "targets": {
+            "platforms": [
+              "macos"
+            ]
+          }
+        },
+        {
+          "text": "The app saves a working device pair even if the session finishes starting in the tray. If it cannot restore the original output on Stop, it tells you to check system sound settings.",
+          "type": "improvement"
+        },
+        {
+          "text": "Open Windows Sound Properties or the Windows Volume Mixer from the Audio page. On a Mac, open Audio MIDI Setup. Audio and Chroma both include setup guides.",
+          "type": "improvement"
+        },
+        {
+          "text": "On a Mac, UnSynapsed checks for fresh audio before and after a default change. Compatible physical headsets can use a playback tap without opening their microphones.",
+          "type": "improvement"
+        },
+        {
+          "text": "Linux now distinguishes silence from a stalled headphone output. PipeWire also gets a second check for a stream that briefly disappears during a move.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "A Windows app output that fails to save stays visible during Exit. On macOS, cancelling during device discovery can stop the default change before it happens.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "game-lighting",
+      "title": "Game lighting and Chroma apps",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Settings > Lighting lists connected Chroma clients. Pause an app, give it priority or let different apps control different device types. Saved choices work when an app reconnects.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Keep Manage device lighting enabled for the devices you want a game to use. Allow Chroma game lighting is optional. Your previous lighting resumes where the device permits it.",
+          "type": "information"
+        },
+        {
+          "text": "Games can send a virtual Desktop picture across devices or address supported models individually. Keyboard overlays, mouse side strips, extended mouse mats and regional key layouts use the available lighting map.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Active Hue Entertainment and supported Wi-Fi light streams can follow Chroma Link when you opt in. You can keep other room lights on their own settings.",
+          "type": "new-feature"
+        },
+        {
+          "text": "A running Seiren Emote animation can follow Chroma Link and resume when game colors stop. Its existing brightness setting stays in effect.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "0F1B"
+            ]
+          }
+        },
+        {
+          "text": "The original Kraken Kitty Edition lighting controller now uses the Chroma Link canvas. Strider Chroma maps the entire 15- or 20-position mouse mat image across its 19 lights.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "0F19",
+              "0C05"
+            ]
+          }
+        },
+        {
+          "text": "The Kraken V4 Pro hub can display game lighting using the same checked pixels as Studio. The cable and Bluetooth connections have different capabilities.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "0568"
+            ],
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "On the wired DeathAdder Elite, games can set the wheel and logo colors separately at up to four updates per second. The app checks both zones before changing them.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "005C"
+            ],
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Four older Kraken USB headsets can follow games with one shared color change per second. Start with a lit Static or single-color Breathing effect.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "0504",
+              "0510",
+              "0527",
+              "0560"
+            ],
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "The Chroma Hardware Development Kit (HDK) can follow game colors on configured LED strips. UnSynapsed checks the active ports and strip lengths before sending frames.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Windows now distinguishes a reserved Chroma port from another server already using it. Ambient can still run when game lighting is unavailable.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "The separate Local API avoids the ports needed by enabled Chroma listeners. Browser access to game lighting stays off by default.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Saved lighting permissions apply before the first client connects. When a device changes hands, the player checks ownership before sending or restoring colors.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "If one app fills a keyboard and another highlights a key, both show up as sending colors. Clearing the highlight respects a manual lighting change.",
+          "type": "improvement"
+        },
+        {
+          "text": "For supported devices, a game or Quick Effect can follow a hardware brightness change without restoring stale brightness on Stop. A changed lighting effect or layout stops the restore.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "The SDK checks cable and receiver conflicts within each device editor. A reset device stays out of the eligible list until its worker releases the lighting hold.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "chroma-developers",
+      "title": "Chroma protocols and the optional developer kit",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "The local REST service handles device queries, grouped effects, model-specific colors and chunked requests. Games can stream frames over WebSocket.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Older REST games can send breathing, spectrum and wave effects. The host also handles numeric static colors, extended keyboards and key overlays from existing web clients.",
+          "type": "compatibility"
+        },
+        {
+          "text": "A native game and an approved website can use separate WebSocket connections at the same time. Secure WebSocket and HTTPS use your own certificate. Browser access requires an explicit HTTPS origin.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Portable archives include an optional native client in integrations/chroma. Choose x64 or Win32 on Windows. Linux gets an x64 library and macOS gets a universal library.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Integrations can create and recall effects, play animations from memory or files, set named lighting events, and query connected models. Windows clients can also receive session notifications.",
+          "type": "new-feature"
+        },
+        {
+          "text": "The native client can play a set of six .chroma animations together and choose idle animations for individual device types.",
+          "type": "new-feature"
+        },
+        {
+          "text": "The optional client implements 536 of 552 calls in the public Unicode animation interface. It includes 150 scripting adapters, plus the separate core API and a size-checked memory loader.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Edit timing and colors in memory, fade or mirror frames, layer one animation over another and preview individual keys. The original clip can keep playing while you work on a copy.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Developers can create .chroma files and save edited snapshots. A clip can replace only its own most recent unchanged export. Other files are left alone.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Choose when to preload frames, check the connection, receive diagnostics and opt in to forwarding logical animation names to local lighting events. File paths stay private.",
+          "type": "new-feature"
+        },
+        {
+          "text": "The app runs independently of Synapse. Games that require Razer’s signed runtime, their own fixed service or a specific plugin still need support from the developer. No game files or system libraries are replaced.",
+          "type": "information"
+        },
+        {
+          "text": "Existing compatible REST games need only the app. The standalone executables, AppImage and in-app updater include the host. Download a portable archive if you also want the developer files.",
+          "type": "information"
+        }
+      ]
+    },
+    {
+      "id": "animations",
+      "title": "Importing animations and responding to game events",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Import a local .chroma animation under Settings > Lighting > Chroma animations. Preview it on screen with game lighting off, or run a ten-second device test when lighting is enabled.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Create a blank animation for any of seven canvas layouts. Paint or fill a frame, adjust its duration, duplicate or reorder frames, and undo or redo edits.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Save changes replaces one event and layout. Save as copy keeps the original. The editor warns before discarding a draft or quitting with unsaved edits.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Receive from lets a local client send one animation to the editor after you approve it. The transfer expires after 60 seconds. The source file stays on the client.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Assign the same event name to clips for different devices. An event-aware game can play them together. Export individual clips or remove them from the local library.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Compatible games can trigger local lighting for events such as damage, low health and cooldowns. Key highlights are visual only. They never press keys or start macros.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Short effects can play over a loop or an idle animation. The previous layer returns when the effect ends. Effects for a specific model can leave other devices on the shared animation.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Chroma Studio imports compatible .chroma files as editable timelines and exports supported timelines as single-device animations. Keep your Studio backup to preserve layers and target selections.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "The app recognizes 120 documented and published WYVRN lighting patterns, including key highlights and cooldowns. UnSynapsed renders its own versions of these effects.",
+          "type": "new-feature"
+        }
+      ]
+    },
+    {
+      "id": "lighting-studio",
+      "title": "Chroma Studio and Quick Effects",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Open Chroma Studio in place of Gamer Room. Studio, Quick Effects and Ambient stay together. Play and sync controls live here, keeping the dashboard focused on devices.",
+          "type": "compatibility"
+        },
+        {
+          "text": "Find startup lighting in Settings and Wi-Fi lights under Devices & Modules. Existing shortcuts, saved scenes and selections carry over.",
+          "type": "compatibility"
+        },
+        {
+          "text": "Play one quick effect on a device or use Play in sync for a group. The device card shows what is running. Stop playback from any of the three Studio tabs.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Quick Effects uses built-in effects where available and can play additional animations from the app when the connection has a verified LED layout. An unsupported route stays out of the group.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Adjust colors directly and keep separate choices for each connected port on the USB Chroma Addressable RGB Controller. A saved local profile can start its approved effects when the app opens.",
+          "type": "improvement",
+          "targets": {
+            "models": [
+              "Chroma Addressable RGB Controller"
+            ]
+          }
+        },
+        {
+          "text": "Toggle layer on selected keys lets a key such as Caps Lock turn a Studio layer on and off. Each layer has its own clock. The selection survives scene and workspace backups. Start playback manually to listen for keys.",
+          "type": "new-feature",
+          "targets": {
+            "categories": [
+              "keyboards"
+            ],
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Stopping a scene checks which connection owns the lights. Exit and restart wait for recovery, with a time limit if a device stops answering.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "lighting-devices",
+      "title": "Keyboard, laptop, mouse and dock lighting",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Per-key effects now display on the BlackWidow V4 Tenkeyless HyperSpeed over USB and its dedicated receiver. Unchanged frames skip unnecessary writes.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "02D5",
+              "02D7"
+            ]
+          }
+        },
+        {
+          "text": "BlackWidow V4 Pro uses the eight mapped rows of its larger lighting report, so live effects stay within the LED layout.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "028D"
+            ]
+          }
+        },
+        {
+          "text": "The 2023 Blade 16 can display a temporary static keyboard color. A separate keyboard edit leaves the lid alone. A failed linked edit attempts to restore the previous logo setting.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "029F"
+            ]
+          }
+        },
+        {
+          "text": "A keyboard brightness change can be confirmed against the active slot when the optional profile header is unavailable. Reapplying it after reconnect still needs a verified profile.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keyboards"
+            ],
+            "capabilities": [
+              "brightness"
+            ]
+          }
+        },
+        {
+          "text": "On the BlackWidow V4 Pro 75%, a disabled OLED screen saver now reads Off even if the keyboard remembers its previous preset.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "02B3",
+              "02B4"
+            ]
+          }
+        },
+        {
+          "text": "On Windows and macOS you can choose sleep and charging lighting separately for a mouse and its dock. On wake, the app checks live brightness before restoring lights so a change from another controller can stay in place.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice",
+              "mouse-docks"
+            ],
+            "capabilities": [
+              "sleep-lighting"
+            ],
+            "platforms": [
+              "windows",
+              "macos"
+            ]
+          }
+        },
+        {
+          "text": "A fresh charging report can now confirm a docked mouse even if the contact indicator is late. The app checks again at suspend and resume.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice",
+              "mouse-docks"
+            ]
+          }
+        },
+        {
+          "text": "Basilisk V3 X HyperSpeed recognizes Off and Spectrum on the wheel. If the receiver reports the live color for the saved slot, review warns that UnSynapsed cannot verify or undo a color save.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00B9"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "mouse-profiles",
+      "title": "Mouse profiles, assignments and macros",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Export the bindings a mouse can confirm even when another button returns an ambiguous layer. Buttons that cannot be verified stay out of onboard profile saves.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "button-mapping"
+            ]
+          }
+        },
+        {
+          "text": "When left click is protected, an import can keep the rest of the profile and valid macros, including unassigned ones. Missing source macros get a warning.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Customize explains why a side plate change can prevent an assignment. Confirm the attached plate before saving.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Onboard mouse movement uses signed horizontal and vertical counts. The editor keeps those relative steps separate from desktop coordinates through backup, nested macros, device readback and export.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "The recording help now explains which modes need UnSynapsed running. Screen positions, window positions and recorded pointer paths stay in local playback.",
+          "type": "improvement"
+        },
+        {
+          "text": "Use an Inter-Device shortcut to hold a keypad’s Hypershift layer. Pressed actions stay tied to their original assignments until you release them, even across modifier changes.",
+          "type": "new-feature",
+          "targets": {
+            "categories": [
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Calibration includes Read controls so you can wake a supported mouse and check the sensor before setting up a custom surface.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "calibration"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "device-communication",
+      "title": "Headset EQ, device reads and older connections",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Supported BlackShark V3 and V3 Pro variants now honor the headset EQ switch when you choose a preset or adjust a band.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0576",
+              "0577",
+              "0579",
+              "057A",
+              "0A4E",
+              "0A51",
+              "0A55",
+              "0A58",
+              "101B",
+              "101C",
+              "101E"
+            ]
+          }
+        },
+        {
+          "text": "On Windows, the BlackShark V2 Pro connection 0555 uses the settings interface for its audio reports.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0555"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "On Windows, Barracuda and Barracuda Pro now check the settings report when the system lists several matching interfaces. A receipt alone cannot count as a setting or firmware value.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0583",
+              "0584"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Windows HID reads can handle an extra count for an unnumbered report, including on the Naga Epic Chroma Dock. A malformed reply still fails validation.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Reclusa Mini 65% can read a wired profile when the keyboard returns only its mode.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "02F4"
+            ]
+          }
+        },
+        {
+          "text": "Recognize four older Bluetooth connections for the Orochi 2011, Orochi RGB and original Turret keyboard and mouse. They appear in the catalog without inheriting wired controls.",
+          "type": "compatibility",
+          "targets": {
+            "pids": [
+              "0014",
+              "0049",
+              "0056",
+              "0206"
+            ]
+          }
+        },
+        {
+          "text": "Older mice can show an exact sleep timer in seconds after a second matching read. Edits still use the supported whole-minute choices.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "On supported dual-link mice, a timed-out low-battery threshold read can recover through the direct channel after two matching replies.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "capabilities": [
+              "battery"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "desktop",
+      "title": "Language, settings and diagnostics",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "Română joins the language picker and first-run detection. The app now has 16 interface languages.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Device settings share responsive columns, card headers, switches and numeric inputs. Standalone system links sit below editable controls. Keyboard navigation and smaller windows are covered too.",
+          "type": "improvement"
+        },
+        {
+          "text": "Partial device reports list up to four other unavailable controls while keeping the first device response separate. The report uses catalog labels and omits private paths and values.",
+          "type": "improvement"
+        },
+        {
+          "text": "The --read-controls report includes the app build. On supported Windows devices it distinguishes a missing Dynamic Lighting interface, multiple possible matches and an unverified owner.",
+          "type": "improvement",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Mac builds keep the newer system audio functions optional so older macOS versions can reach the supported features.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "macos"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
