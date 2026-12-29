@@ -2223,6 +2223,7 @@ impl App {
     }
 
     fn room_quick_effect(&mut self, ui: &mut Ui) {
+        let available = self.room_effects(ui.ctx());
         compact_card(ui, |ui| {
             self.quick_heading(ui, Screen::GamerRoom);
             let state = &mut self.desk.prefs;
@@ -2238,7 +2239,7 @@ impl App {
                 }
             });
             let before = state.quick_light;
-            room_effect_controls(ui, &mut state.quick_light);
+            room_effect_controls(ui, &mut state.quick_light, available);
             if before != state.quick_light {
                 state.quick_name.clear();
             }
@@ -2283,7 +2284,7 @@ impl App {
                 }
             });
             let l = &mut state.light;
-            room_effect_controls(ui, l);
+            room_effect_controls(ui, l, [true; FX.len()]);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -2535,14 +2536,20 @@ impl App {
 
 // A single local editor for both preset drafts. Only explicit playback or
 // saving a named scene changes anything outside these UI fields.
-fn room_effect_controls(ui: &mut Ui, l: &mut Light) {
+fn room_effect_controls(ui: &mut Ui, l: &mut Light, available: [bool; FX.len()]) {
     ui.horizontal_wrapped(|ui| {
         for (i, name) in FX.iter().enumerate() {
-            if (i != 10 || crate::meter::AVAILABLE)
-                && ui
-                    .selectable_value(&mut l.effect, i as u8, tr(name))
-                    .changed()
-            {
+            if i == 10 && !crate::meter::AVAILABLE {
+                continue;
+            }
+            let response = ui
+                .add_enabled(
+                    available[i],
+                    Button::selectable(l.effect == i as u8, tr(name)),
+                )
+                .on_disabled_hover_text(tr("No compatible lighting zones"));
+            if response.clicked() && available[i] {
+                l.effect = i as u8;
                 l.random = false;
             }
         }

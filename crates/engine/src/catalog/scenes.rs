@@ -34,6 +34,7 @@ mod port;
 mod profile;
 pub use profile::ProfileLighting;
 mod reactive;
+mod room;
 use super::hanbo;
 use super::strips;
 use super::units::{Scope, Unit};
@@ -743,6 +744,10 @@ impl Panel {
     }
 
     pub fn supports(&self, program: &Program) -> bool {
+        self.resolve(program).is_some()
+    }
+
+    fn supports_render(&self, program: &Program) -> bool {
         if self.zones.values().any(|r| r.shared_argb)
             && !matches!(program, Program::Layers(t) if self.stream_layout(t).is_ok_and(|m| m.is_some()))
         {
@@ -1212,9 +1217,22 @@ impl Player {
         // without the static preset. Token zero cannot come from Studio.
         let custom_game = group.token == 0 && matches!(fresh.lighting_map(), Some((_, true)));
         ensure!(
-            panel == &fresh && (custom_game || fresh.supports(&program)),
+            panel == &fresh,
             "Lighting capabilities changed. Check the device again."
         );
+        // Rebuild the same live program the picker checked, this time from
+        // the fresh endpoint. Game streams have their own validated frames.
+        let program = if custom_game {
+            program
+        } else {
+            match fresh
+                .resolve(&program)
+                .context("Lighting capabilities changed. Check the device again.")?
+            {
+                std::borrow::Cow::Owned(render) => render,
+                std::borrow::Cow::Borrowed(_) => program,
+            }
+        };
         if let Some(old) = prior {
             old.check_previous(&fresh, &key, &original)?;
         }
@@ -2596,41 +2614,49 @@ mod frame_quick_tests {
 
     #[test]
     fn frame_quick_requires_verified_layout_and_prefers_native_effects() {
-        let pid = 0x00cc;
-        let mut panel = Panel {
-            pid,
-            receiver: None,
-            slot: None,
-            zones: [1, 4, 10]
-                .into_iter()
-                .map(|id| (id, Region::new(0x1f, id, 0x12f)))
-                .collect(),
-            map: Some(matrix::Map {
-                id: 0,
-                frames: Ok(()),
-                ports: None,
-            }),
-            wiring: None,
-        };
-        let mut prefs = Preferences::from([
-            ("Quick Effect".into(), Preference::Choice("Fire".into())),
-            ("Animation frame rate".into(), Preference::Number(20)),
-        ]);
-        let program = panel.quick_frame(|k| prefs.get(k)).unwrap();
-        assert_eq!(program.frame_interval(), Duration::from_millis(50));
-        assert!(program.frame_quick_startup_safe(Output::Product(pid)));
-        assert!(panel.supports(&program));
-        prefs.insert(
-            "Quick Effect".into(),
-            Preference::Choice("Spectrum Cycling".into()),
-        );
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
-        prefs.insert("Quick Effect".into(), Preference::Choice("Wave".into()));
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
-        prefs.insert("Quick Effect".into(), Preference::Choice("Tidal".into()));
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_some());
-        panel.map.as_mut().unwrap().frames = Err(FrameIssue::NoCustomFrame);
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+        for pid in [0x00aa, 0x00ab, 0x00cc, 0x00cd] {
+            let model = PRODUCTS[&pid].model;
+            let mut panel = Panel {
+                pid,
+                receiver: None,
+                slot: None,
+                zones: [1, 4, 10]
+                    .into_iter()
+                    .map(|id| (id, Region::new(0x1f, id, 0x12f)))
+                    .collect(),
+                map: Some(matrix::Map {
+                    id: 0,
+                    frames: Ok(()),
+                    ports: None,
+                }),
+                wiring: None,
+            };
+            let mut prefs = Preferences::from([
+                ("Quick Effect".into(), Preference::Choice("Fire".into())),
+                ("Animation frame rate".into(), Preference::Number(20)),
+            ]);
+            let program = panel.quick_frame(|k| prefs.get(k)).unwrap();
+            assert_eq!(program.frame_interval(), Duration::from_millis(50));
+            assert!(program.frame_quick_startup_safe(Output::Product(model)));
+            assert!(panel.supports(&program));
+            let fire = Program::Preset(Light {
+                effect: 8,
+                ..Default::default()
+            });
+            assert!(panel.supports(&fire), "Studio Fire on {pid:04X}");
+            prefs.insert(
+                "Quick Effect".into(),
+                Preference::Choice("Spectrum Cycling".into()),
+            );
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+            prefs.insert("Quick Effect".into(), Preference::Choice("Wave".into()));
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+            prefs.insert("Quick Effect".into(), Preference::Choice("Tidal".into()));
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_some());
+            panel.map.as_mut().unwrap().frames = Err(FrameIssue::NoCustomFrame);
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+            assert!(!panel.supports(&fire));
+        }
     }
 
     // A parameter change must not perform any USB transactions, open a

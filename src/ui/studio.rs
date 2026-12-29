@@ -917,6 +917,54 @@ impl App {
             Output::Product(model) => self.panel(model).is_some(),
         }
     }
+    // Check each live connection, including its verified layout and cable
+    // map. Keep offline scene authoring available. The worker always checks
+    // the actual program again before replacing any live effect.
+    pub(super) fn room_effects(&self, ctx: &Context) -> [bool; FX.len()] {
+        let mut available = [false; FX.len()];
+        let mut online = false;
+        for out in self.scene_outputs() {
+            if !self.can_play_target(out) || self.scene_route(out).is_none() {
+                continue;
+            }
+            online = true;
+            let effects = match out {
+                Output::Product(model) => {
+                    let Some(panel) = self.prepared_panel(model) else {
+                        continue;
+                    };
+                    // Constructing a frame selection visits every mapped LED.
+                    // Cache by the full checked panel, not only by product ID.
+                    ctx.data_mut(|data| {
+                        let id = Id::new(("room-effects", model));
+                        let last =
+                            data.get_temp_mut_or_default::<Option<(Panel, [bool; FX.len()])>>(id);
+                        if let Some((previous, effects)) = last
+                            && *previous == panel
+                        {
+                            return *effects;
+                        }
+                        let effects = std::array::from_fn(|i| {
+                            panel.supports(&Program::Preset(Light {
+                                effect: i as u8,
+                                ..Light::default()
+                            }))
+                        });
+                        *last = Some((panel, effects));
+                        effects
+                    })
+                }
+                Output::Mouse | Output::Dock => {
+                    std::array::from_fn(|i| Light::available(i as u8, out == Output::Dock))
+                }
+            };
+            for (enabled, supported) in available.iter_mut().zip(effects) {
+                *enabled |= supported;
+            }
+        }
+        if online { available } else { [true; FX.len()] }
+    }
+
     pub(super) fn scene_supported(&self, p: &Program, t: Output) -> bool {
         let selected = p.for_output(t);
         let p = selected.as_ref();
@@ -1198,7 +1246,17 @@ impl App {
                             pos2(right, tile.top() + 60.),
                         );
                         if status.width() > 2. {
-                            fit_label(&tile_ui, status, Align::Min, tr("Running"), 12., GREEN);
+                            let label = if let Some(Program::Preset(l)) = self
+                                .studio
+                                .running(target)
+                                .and_then(|(_, r)| r.targets.get(&target))
+                                && let Some(name) = FX.get(l.effect as usize)
+                            {
+                                trf!("Running · {0}", tr(name))
+                            } else {
+                                tr("Running").to_owned()
+                            };
+                            fit_label(&tile_ui, status, Align::Min, &label, 12., GREEN);
                         }
                     }
                     let action = Rect::from_min_max(
@@ -1348,6 +1406,31 @@ mod tests {
             let (columns, tile) = room_tile_grid(width, 8.);
             assert!((1..=4).contains(&columns));
             assert!(tile * columns as f32 + 8. * (columns - 1) as f32 <= width + 0.01);
+        }
+    }
+
+    #[test]
+    fn quick_effects_follow_the_live_map_and_keep_the_disconnected_editor_open() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x28d;
+        assert_eq!(app.room_effects(&ctx), [true; FX.len()]);
+        app.hardware.connected.push(pid);
+        let unit = Unit::new(pid, b"check", 1);
+        app.hardware.arrivals.insert(pid, unit);
+        for frames in [true, false, true] {
+            app.studio
+                .panels
+                .insert(pid, (unit, Ok(Panel::ambient_sample(pid, 5, 1, frames))));
+            let effects = app.room_effects(&ctx);
+            assert!(effects[1]);
+            assert!(!effects[7]);
+            for i in [4, 5, 6, 8, 9] {
+                assert_eq!(effects[i], frames, "effect {i}");
+            }
+            assert_eq!(effects[10], frames && crate::meter::AVAILABLE);
+            assert_eq!(effects, app.room_effects(&ctx));
+            assert!(app.studio.current.is_empty());
         }
     }
 

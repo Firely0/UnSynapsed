@@ -892,6 +892,103 @@ fn ambient_backlight(pid: u16, [rows, cols]: [u8; 2]) -> Result<(Player, Rc<RefC
 }
 
 #[test]
+fn quick_room_presets_map_to_live_frames_and_restore_the_previous_effect() -> Result<()> {
+    for (pid, rows, cols) in [(0x28d, 9, 24), (0x26c, 6, 22)] {
+        for effect in [4, 6, 8, 9] {
+            let (mut link, state) = device(pid, &[3]);
+            state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
+            let routes = radio::Routes::new();
+            let (panel, _, saved) = Panel::capture(&mut link, &routes)?;
+            assert!(panel.frame_check().is_ok());
+            let program = Program::Preset(Light {
+                effect,
+                level: 34,
+                ..Default::default()
+            });
+            assert!(panel.supports(&program), "{pid:04X} {effect}");
+            if effect == 6 {
+                let dual = Light {
+                    effect,
+                    rgb: [1, 240, 85],
+                    alt: [55, 112, 35],
+                    ..Default::default()
+                };
+                let preset = Program::Preset(dual);
+                let live = panel.resolve(&preset).unwrap();
+                let Program::Layers(t) = live.as_ref() else {
+                    panic!("Expected two pulses")
+                };
+                let layer = &t.layers[0];
+                for (phase, expected) in [
+                    (0.0, [0; 3]),
+                    (0.25, dual.rgb),
+                    (0.5, [0; 3]),
+                    (0.75, dual.alt),
+                ] {
+                    assert_eq!(layer.sample(phase, 0, None, 0.)?, expected);
+                }
+            }
+            let can_play = |effect| {
+                panel.supports(&Program::Preset(Light {
+                    effect,
+                    ..Default::default()
+                }))
+            };
+            assert!([0, 1, 3].into_iter().all(can_play));
+            assert!(can_play(5));
+            assert!(!can_play(7));
+            assert_eq!(can_play(10), crate::meter::AVAILABLE);
+            assert!(!can_play(11));
+            let target = Output::Product(pid);
+            let group = Group {
+                pid: 0,
+                slot: 0,
+                token: 88,
+                targets: [(target, program.clone())].into(),
+                panels: [(pid, panel.clone())].into(),
+                replacing: Default::default(),
+                start: Instant::now(),
+            };
+            let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+            assert!(
+                matches!(&player.program, Program::Layers(t) if t.level == 34 && !t.reactive())
+            );
+            player.start -= Duration::from_millis(360);
+            player.frame()?;
+            let frames = || {
+                state
+                    .borrow()
+                    .writes
+                    .iter()
+                    .filter(|w| w[1] == 3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let first = frames();
+            assert_eq!(first.len(), if pid == 0x28d { 8 } else { 6 });
+            player.start -= Duration::from_millis(730);
+            player.frame()?;
+            let all = frames();
+            assert!(all.len() > first.len(), "{pid:04X} {effect}");
+            assert!(
+                all.iter()
+                    .all(|row| row[4] < first.len() as u8 && row[6] < cols)
+            );
+            player.restore()?;
+            let last = state.borrow();
+            let restored = last.writes.iter().rev().find(|row| row[1] == 2).unwrap();
+            assert_eq!(restored[2..4], [0, 5]);
+            let color = super::super::presets::decode(&restored[2..], panel.zones[&5].mask, 0, 5)?;
+            assert_eq!(color, saved[&5].color);
+            if let Some(level) = last.writes.iter().rev().find(|row| row[1] == 4) {
+                assert_eq!(Value::Brightness(level[4]), saved[&5].level);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn blackwidow_pro_ambient_uses_only_mapped_rows_of_the_reported_region() -> Result<()> {
     use crate::studio::ambient::{Grid, TILES};
     let (mut player, state) = ambient_backlight(0x28d, [9, 24])?;
