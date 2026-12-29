@@ -161,13 +161,9 @@ impl Setting {
     pub(super) fn decode(self, pid: u16, data: &[u8]) -> Result<Value> {
         let n = match (self, data) {
             (Self::Active, [a, b]) if *a == 0 || a == b => *b,
-            // The receiver can retain the selected saver preset while the
-            // saver is disabled. The first byte is the enable flag; when it
-            // is zero, report the UI value as Off regardless of the slot.
-            (Self::Saver, [0, slot @ 0..=2]) => {
-                let _ = slot;
-                0
-            }
+            // The BlackWidow V4 Pro 75% receiver (02B4) can still report a
+            // preset while disabled. Only the first byte controls activation.
+            (Self::Saver, [0, 0..=2]) => 0,
             (Self::Saver, [1, slot @ 0..=2]) => 1 + slot,
             (_, [n]) => *n,
             _ => bail!("Invalid {} report", self.group()),
@@ -209,32 +205,53 @@ impl Setting {
 
 #[cfg(test)]
 mod saver_decode_tests {
-    use super::{Setting, Value};
+    use super::{RECEIVER, Setting, Value};
 
     #[test]
     fn disabled_screen_saver_reports_decode_as_off_even_when_a_preset_is_retained() {
-        for slot in 0..=2 {
-            assert_eq!(
-                Setting::Saver.decode(0x2b4, &[0, slot]).unwrap(),
-                Value::Oled(Setting::Saver, 0),
-            );
+        for pid in [0x2b3, 0x2b4, RECEIVER] {
+            for slot in 0..=2 {
+                assert_eq!(
+                    Setting::Saver.decode(pid, &[0, slot]).unwrap(),
+                    Value::Oled(Setting::Saver, 0),
+                );
+            }
         }
     }
 
     #[test]
     fn enabled_screen_saver_reports_decode_to_the_selected_preset() {
-        for slot in 0..=2 {
-            assert_eq!(
-                Setting::Saver.decode(0x2b4, &[1, slot]).unwrap(),
-                Value::Oled(Setting::Saver, slot + 1),
-            );
+        for pid in [0x2b3, 0x2b4, RECEIVER] {
+            for slot in 0..=2 {
+                assert_eq!(
+                    Setting::Saver.decode(pid, &[1, slot]).unwrap(),
+                    Value::Oled(Setting::Saver, slot + 1),
+                );
+            }
         }
     }
 
     #[test]
-    fn screen_saver_rejects_out_of_range_slots_and_enable_flags() {
-        assert!(Setting::Saver.decode(0x2b4, &[0, 3]).is_err());
-        assert!(Setting::Saver.decode(0x2b4, &[1, 3]).is_err());
-        assert!(Setting::Saver.decode(0x2b4, &[2, 1]).is_err());
+    fn screen_saver_rejects_bad_lengths_values_and_unsupported_connections() {
+        for pid in [0x2b3, 0x2b4, RECEIVER] {
+            for data in [
+                &[][..],
+                &[0],
+                &[1],
+                &[0, 0, 0],
+                &[0, 3],
+                &[1, 3],
+                &[2, 1],
+                &[0, 255],
+            ] {
+                assert!(
+                    Setting::Saver.decode(pid, data).is_err(),
+                    "{pid:04X} {data:?}"
+                );
+            }
+        }
+        for pid in [0x2b5, 0x567, 0x56c] {
+            assert!(Setting::Saver.decode(pid, &[0, 1]).is_err());
+        }
     }
 }

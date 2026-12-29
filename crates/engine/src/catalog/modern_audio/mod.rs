@@ -164,20 +164,10 @@ pub(in crate::catalog) fn validate_display(sent: &Frame, wire: &Frame, width: u8
             && wire[7..9] == sent[7..9]
             && wire[63] == 0
             && (wire[62] == 0 || wire[62] == xor(&wire[..62])),
-        "Unexpected OLED receiver reply: header={:02X?}, sent={:02X?}, checksum={:02X}, expected={:02X}, tail={:02X}",
-        &wire[..9],
-        &sent[7..9],
-        wire[62],
-        xor(&wire[..62]),
-        wire[63]
+        "Unexpected OLED receiver reply"
     );
     let count = usize::from(wire[6]);
-    ensure!(
-        count <= 53,
-        "Invalid display response length: count={}, raw={:02X?}",
-        count,
-        &wire[9..62]
-    );
+    ensure!(count <= 53, "Invalid display response length");
     if sent[8] < 128 {
         ensure!(
             count == 0 || (wire[6] == sent[6] && wire[9..9 + count] == sent[9..9 + count]),
@@ -190,11 +180,7 @@ pub(in crate::catalog) fn validate_display(sent: &Frame, wire: &Frame, width: u8
     // RGBLizard/razer-kraken-v4-pro-linux, captures/oled-custom-upload.
     ensure!(
         width <= 53 && (wire[6] == width || wire[6] == sent[6]),
-        "Invalid OLED response size: expected width={}, sent length={}, actual length={}, raw={:02X?}",
-        width,
-        sent[6],
-        wire[6],
-        &wire[9..9 + count.min(53)]
+        "Invalid OLED response size"
     );
     Ok(width.into())
 }
@@ -288,6 +274,11 @@ impl Model {
                     u16::from(a)
                 };
                 if op < 128 {
+                    // A disabled saver can report a remembered preset, but the
+                    // only supported command to turn it off is [0, 0].
+                    if field == oled::Setting::Saver && a == 0 {
+                        ensure!(b == 0, "Unexpected screen payload");
+                    }
                     field.decode(oled::RECEIVER, &p[8..8 + usize::from(len)])?;
                 } else {
                     ensure!(raw == 0, "Unexpected screen selector");
@@ -694,16 +685,7 @@ impl Model {
             if sent[8] < 128 {
                 return Ok(0);
             }
-            field
-                .decode(oled::RECEIVER, &wire[9..9 + count])
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "{e}; OLED op={:#04x}, count={}, raw={:02X?}",
-                        sent[8],
-                        count,
-                        &wire[9..9 + count]
-                    )
-                })?;
+            field.decode(oled::RECEIVER, &wire[9..9 + count])?;
             return Ok(if count == 1 {
                 u16::from(wire[9])
             } else {

@@ -511,26 +511,6 @@ impl Link {
                     }));
                 }
                 let b = self.io.recv()?;
-                // Temporary, narrowly-scoped USB diagnostic for the
-                // BlackWidow V4 Pro 75% Screen Saver GET. Log the complete
-                // feature report before filtering so stale/mismatched replies
-                // are visible too. Debug builds only; no device data is logged
-                // for any other command or product.
-                #[cfg(debug_assertions)]
-                if self.pid == 0x02b4 && tx == 0x1f && class == 23 && op == 0x96 {
-                    eprintln!(
-                        "OLED_SAVER_RAW_RX attempt={} poll={} status={} len={} tx={:02X} class={:02X} op={:02X} checksum_valid={} raw={:02X?}",
-                        attempt,
-                        poll + 1,
-                        b[0],
-                        b[5],
-                        b[1],
-                        b[6],
-                        b[7],
-                        valid_checksum(&b),
-                        b,
-                    );
-                }
                 if b[1] != cmd[1] || b[6..8] != cmd[6..8] || b[5] > 80 {
                     continue;
                 }
