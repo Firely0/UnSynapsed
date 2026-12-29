@@ -85,6 +85,12 @@ struct Playback {
 }
 
 const SAMPLE: Duration = Duration::from_millis(50);
+const AFTER_WRITE: Duration = Duration::from_millis(5);
+
+// Respect both the display's frame rate and recovery time after a slow transfer.
+fn next_write(started: Instant, finished: Instant) -> Instant {
+    (started + SAMPLE).max(finished + AFTER_WRITE)
+}
 
 impl Playback {
     fn deadline(&self) -> Instant {
@@ -114,14 +120,13 @@ impl Playback {
         if let Some(row) = next {
             if next != self.overlay {
                 self.clip.draw([row; 8], &mut self.link)?;
-                self.earliest = now + SAMPLE;
+                self.earliest = next_write(now, Instant::now());
             }
         } else if self.overlay.is_some() || advanced {
             self.clip.show(self.index, &mut self.link)?;
-            self.earliest = now + SAMPLE;
+            self.earliest = next_write(now, Instant::now());
         }
         self.overlay = next;
-        self.earliest = self.earliest.max(Instant::now() + Duration::from_millis(5));
         Ok(())
     }
 }
@@ -146,7 +151,7 @@ impl Display {
                 io: open_interface(PID, INTERFACE, Some((12, 1)))?,
             },
         };
-        self.start(clip, link)?;
+        self.start(clip, link, Instant::now)?;
         Ok(self.grant())
     }
     fn grant(&self) -> Weak<GameLink> {
@@ -168,8 +173,13 @@ impl Display {
     pub fn showing_game(&self) -> bool {
         self.0.as_ref().is_some_and(|s| s.overlay.is_some())
     }
-    fn start(&mut self, clip: Animation, mut link: Link) -> Result<bool> {
-        let start = Instant::now();
+    fn start(
+        &mut self,
+        clip: Animation,
+        mut link: Link,
+        mut clock: impl FnMut() -> Instant,
+    ) -> Result<bool> {
+        let start = clock();
         let due = start + Duration::from_millis(clip.frames[0].ms.into());
         clip.show(0, &mut link)?;
         if clip.frames.len() > 1 {
@@ -179,9 +189,9 @@ impl Display {
                 index: 0,
                 game: Arc::default(),
                 sample: start + SAMPLE,
-                earliest: start + SAMPLE,
+                earliest: next_write(start, clock()),
                 overlay: None,
-                due: due.max(Instant::now() + Duration::from_millis(5)),
+                due,
             });
         }
         Ok(self.0.is_some())

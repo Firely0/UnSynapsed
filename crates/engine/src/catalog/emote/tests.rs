@@ -62,7 +62,7 @@ fn playback_stops_on_failure_and_an_incomplete_picture_never_activates() -> Resu
     link.pid = PID;
     clip.frames.push(Frame::default());
     let mut screen = Display::default();
-    assert!(screen.start(clip, link)?);
+    assert!(screen.start(clip, link, Instant::now)?);
     let due = screen.deadline().unwrap();
     screen.tick(due - Duration::from_millis(1))?;
     assert_eq!(rows.borrow().len(), 5);
@@ -73,14 +73,13 @@ fn playback_stops_on_failure_and_an_incomplete_picture_never_activates() -> Resu
     screen.tick(due + Duration::from_secs(30))?;
     Ok(())
 }
-// Schedule against a future clock so starting the local server under
-// load cannot count as time spent displaying a frame.
-fn advance_clock(d: &mut Display) {
-    let s = d.0.as_mut().unwrap();
-    let later = Duration::from_secs(60);
-    s.due += later;
-    s.earliest += later;
-    s.sample += later;
+// Script both ends of the initial transfer. The fake transport still
+// waits between rows, and a busy runner can delay any of those waits.
+fn start_animation(d: &mut Display, clip: Animation, link: Link, write_ms: u64) -> Result<Instant> {
+    let start = Instant::now() + Duration::from_secs(60);
+    let mut times = [start, start + Duration::from_millis(write_ms)].into_iter();
+    assert!(d.start(clip, link, || times.next().unwrap())?);
+    Ok(start)
 }
 
 #[test]
@@ -99,8 +98,7 @@ fn game_columns_only_during_a_granted_stream_and_resume_the_clip() -> Result<()>
     });
     let mut d = Display::default();
     assert!(d.grant().upgrade().is_none());
-    d.start(clip, link)?;
-    advance_clock(&mut d);
+    start_animation(&mut d, clip, link, 21)?;
     let grant = d.grant();
     with_server(|feed, discovery| {
         let response = send(
@@ -177,13 +175,14 @@ fn emote_checking_an_idle_link_does_not_skip_short_local_frames() -> Result<()> 
         ],
         brightness: 100,
     };
-    d.start(clip, link)?;
-    advance_clock(&mut d);
+    let start = start_animation(&mut d, clip, link, 21)?;
     with_server(|feed, _| {
         d.grant().upgrade().unwrap().follow(Some(feed));
         let poll = d.deadline().unwrap();
+        assert_eq!(poll, start + SAMPLE);
         d.tick(poll).unwrap();
         assert_eq!(rows.borrow().len(), 5);
+        assert_eq!(d.deadline(), Some(start + Duration::from_millis(75)));
         d.tick(poll + Duration::from_millis(25)).unwrap();
         assert_eq!(rows.borrow().len(), 10);
         d.tick(poll + Duration::from_millis(100)).unwrap();
@@ -192,6 +191,34 @@ fn emote_checking_an_idle_link_does_not_skip_short_local_frames() -> Result<()> 
     assert!(d.set(None)?.upgrade().is_none());
     assert!(d.deadline().is_none());
     Ok(())
+}
+
+#[test]
+fn emote_following_a_game_respects_the_end_of_a_slow_first_transfer() -> Result<()> {
+    let (link, rows) = capture(10);
+    let mut d = Display::default();
+    let clip = Animation {
+        frames: vec![
+            Frame {
+                ms: 75,
+                ..Default::default()
+            };
+            2
+        ],
+        brightness: 100,
+    };
+    let start = start_animation(&mut d, clip, link, 92)?;
+    crate::chroma::testing::with_server(|feed, _| {
+        d.grant().upgrade().unwrap().follow(Some(feed));
+        let ready = start + Duration::from_millis(97);
+        assert_eq!(d.deadline(), Some(ready));
+        d.tick(ready - Duration::from_millis(1)).unwrap();
+        assert_eq!(rows.borrow().len(), 5);
+        d.tick(ready).unwrap();
+        assert_eq!(rows.borrow().len(), 10);
+        assert_eq!(d.deadline(), Some(ready + SAMPLE));
+    });
+    d.stop()
 }
 #[test]
 fn png_gif_profile_roundtrips_and_export_is_non_destructive() -> Result<()> {
@@ -249,7 +276,7 @@ fn lighting_handoff_prevents_activating_an_incomplete_or_uncommitted_picture() {
         clip.frames.push(Frame::default());
         let mut screen = Display::default();
         let result = crate::catalog::scenes::with_management(&blocked, || {
-            screen.start(clip, link)?;
+            screen.start(clip, link, Instant::now)?;
             screen.tick(screen.deadline().unwrap())
         });
         assert_eq!(reports.borrow().len(), after);
