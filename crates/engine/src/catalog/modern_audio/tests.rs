@@ -1000,11 +1000,12 @@ fn oled_receiver_screensaver_and_home_screen_have_distinct_wire_lengths() -> Res
             }
         }
     }
+    // A disabled saver may retain its previously selected preset.
+    assert!(rx.parse(&packet([2, 23, 22, 0, 1, 0])).is_ok());
     for p in [
         [1, 23, 3, 29, 0, 0],
         [1, 23, 13, 8, 0, 0],
         [1, 23, 18, 10, 0, 0],
-        [2, 23, 22, 0, 1, 0],
         [2, 23, 22, 1, 3, 0],
         [2, 23, 13, 0, 0, 0],
         [1, 23, 0x86, 1, 0, 0],
