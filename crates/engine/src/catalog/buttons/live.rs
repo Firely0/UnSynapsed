@@ -539,10 +539,20 @@ impl Active {
                     .encode()?
                 }
             };
-            let old = target.read(&mut self.link).context(Step::Layers)?;
-            let mut initial = previous
-                .iter()
-                .find(|c| c.target == target && key_action(c.new) == key_action(old))
+            let prior = previous.iter().find(|c| c.target == target);
+            let old = if prior.is_some() {
+                target.read(&mut self.link).context(Step::Layers)?
+            } else {
+                let Some(old) = target
+                    .unowned_change(&mut self.link, new)
+                    .context(Step::Layers)?
+                else {
+                    continue;
+                };
+                old
+            };
+            let mut initial = prior
+                .filter(|c| key_action(c.new) == key_action(old))
                 .copied();
             if key_action(old) != key_action(new) {
                 if Binding::from_report(&old).is_none() || old[0] == 22 {

@@ -95,7 +95,18 @@ impl BankCheck {
         id: u8,
     ) -> Result<Option<Vec<Record>>> {
         let pair = route.observe_layers(link, slot, id, |_, _, _| Ok(()))?;
-        if let [a, b] = pair.as_slice()
+        Ok(self.proven(route, link, slot, id, &pair)?.then_some(pair))
+    }
+
+    pub(super) fn proven(
+        &mut self,
+        route: Route,
+        link: &mut Link,
+        slot: u8,
+        id: u8,
+        pair: &[Record],
+    ) -> Result<bool> {
+        if let [a, b] = pair
             && bank_proof(link, slot)
             && a.reported == b.reported
         {
@@ -107,12 +118,12 @@ impl BankCheck {
                     "The mouse button changed"
                 );
                 if !proven {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             self.0 = Some(key);
         }
-        Ok(Some(pair))
+        Ok(true)
     }
 }
 

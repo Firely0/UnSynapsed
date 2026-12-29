@@ -471,6 +471,29 @@ impl super::Target {
         Ok(sample.action)
     }
 
+    // A live profile often includes unchanged wheel tilts. The requested
+    // layer must echo back and be stable in both directions. A match can
+    // only skip work. It cannot claim ownership or authorize a SET.
+    pub(super) fn unowned_change(self, link: &mut Link, next: [u8; 7]) -> Result<Option<[u8; 7]>> {
+        if !selectors::bank_proof(link, 0) || self.turn_capable() {
+            return self.read(link).map(Some);
+        }
+        let route = self.live_route();
+        route.check(link, route.tx)?;
+        let pair = route.observe_layers(link, 0, self.id, |_, _, _| Ok(()))?;
+        let current = pair[usize::from(self.shift)];
+        if current.reported == u8::from(self.shift)
+            && super::key_action(current.action) == super::key_action(next)
+        {
+            return Ok(None);
+        }
+        ensure!(
+            selectors::BankCheck::default().proven(route, link, 0, self.id, &pair)?,
+            selectors::indistinguishable(self.id)
+        );
+        Ok(Some(current.action))
+    }
+
     pub(super) fn check_live_pair(
         self,
         link: &mut Link,

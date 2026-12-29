@@ -1213,7 +1213,7 @@ The [native checks](../CONTRIBUTING.md#checks-and-test-builds) run formatting, C
 
 **The Naga V2 Pro uses experimental catalog controls.** Windows checks read DPI, polling, charge status, battery threshold, standard tracking distance and two live zones on a wired V2. A separate wired check changed, read back and restored one button on the unattached six-button plate without changing either saved slot. The physical press and the new layer checks through a receiver still need testing.
 
-Some V2 firmware reports Standard for both layers. UnSynapsed checks the replies in both orders. If both actions match, another button with the same fixed mode in that profile must demonstrate that the layers work independently before an edit. A fixed layer reply still blocks new onboard macro allocation.
+Some V2 firmware reports Standard for both layers. UnSynapsed checks the replies in both orders. When you select a local profile, a matching action on the reported layer can stay untouched. If both actions match, another button with the same fixed mode in that profile must demonstrate that the layers work independently before an edit. A fixed layer reply still blocks new onboard macro allocation.
 
 If the first Standard reply after HyperShift repeats the HyperShift action, or only the reported length changes on a recognized action, UnSynapsed rechecks both layers in both orders. It never retries a write to resolve that mismatch.
 

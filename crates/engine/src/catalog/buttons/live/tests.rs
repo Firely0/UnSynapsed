@@ -17,6 +17,7 @@ struct State {
     macro_key: u8,
     driver: u8,
     fixed_siblings: Option<[[u8; 7]; 2]>,
+    echoes_both: Option<u8>,
     during_witness: Option<fn(&mut State)>,
     reject_before_send: bool,
     change_slot_on_refusal: bool,
@@ -86,7 +87,7 @@ impl Transport for Mouse {
                         change(&mut state);
                     }
                     let mut address = b[8..11].to_vec();
-                    if state.fixed_siblings.is_some() {
+                    if state.fixed_siblings.is_some() && state.echoes_both != Some(b[9]) {
                         address[2] = 0;
                     }
                     let action = i.map(|i| state.values[i]).unwrap_or_else(|| {
@@ -135,6 +136,7 @@ fn mouse() -> (Link, Rc<RefCell<State>>) {
         macro_key: 4,
         driver: 0,
         fixed_siblings: None,
+        echoes_both: None,
         during_witness: None,
         reject_before_send: false,
         change_slot_on_refusal: false,
@@ -617,6 +619,59 @@ fn wrong_slot_plate_or_unknown_assignment_abort_before_writing() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn fixed_layer_echo_can_confirm_a_noop_but_cannot_grant_a_write() -> Result<()> {
+    for (pid, receiver) in [(0xa7, None), (0xa8, None), (0xa8, Some((0xa4, false)))] {
+        for (shift, value) in [(false, FOUR), (true, FOUR), (false, TWO)] {
+            let (mut link, device) = mouse();
+            link.pid = pid;
+            {
+                let mut s = device.borrow_mut();
+                s.receiver = receiver;
+                s.switches = [(52, 0), (82, 0)];
+                s.values = [value, TWO];
+                s.fixed_siblings = Some(s.values);
+            }
+            let mut profile = request()?;
+            profile.plan.pid = pid;
+            profile.plan.plate = None;
+            profile.plan.keys.truncate(1);
+            profile.plan.keys[0].id = 52;
+            profile.plan.keys[0].shift = shift;
+            let mut profiles = BTreeMap::new();
+            let result = profile.apply_on(link, &mut profiles);
+            if !shift && value == FOUR {
+                result?;
+                assert_eq!(profiles[&pid].changed_buttons(), 0);
+            } else {
+                assert!(format!("{:#}", result.err().unwrap()).contains("fixed layer echo"));
+                assert!(profiles.is_empty());
+            }
+            assert!(device.borrow().writes.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_tilt_does_not_block_an_independently_verified_button() -> Result<()> {
+    let (link, device) = mouse();
+    {
+        let mut state = device.borrow_mut();
+        state.switches[0] = (52, 0);
+        state.values = [FOUR, TWO];
+        state.fixed_siblings = Some(state.values);
+        state.echoes_both = Some(82);
+    }
+    let mut profile = request()?;
+    profile.plan.keys[0].id = 52;
+    let mut profiles = BTreeMap::new();
+    profile.apply_on(link, &mut profiles)?;
+    assert_eq!(profiles[&0xa7].changed_buttons(), 1);
+    assert_eq!(device.borrow().writes, [82]);
+    Ok(())
+}
+
 #[test]
 fn v2_failed_layer_proof_cannot_claim_an_external_change_for_rollback() -> Result<()> {
     let (link, device) = mouse();
