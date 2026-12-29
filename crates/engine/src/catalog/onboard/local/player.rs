@@ -548,6 +548,18 @@ impl<S: Sink> Player<S> {
         }
         Ok(())
     }
+    fn layer_changed(&mut self, before: bool) -> Result<()> {
+        if before != self.maps.shifted() {
+            let layered = self.maps.layered;
+            self.cancel_switched(|i| layered & (1 << i) != 0)?;
+        }
+        Ok(())
+    }
+    pub(super) fn external_shift(&mut self, down: bool) -> Result<()> {
+        let before = self.maps.shifted();
+        self.maps.external = down;
+        self.layer_changed(before)
+    }
     pub(super) fn event(&mut self, i: usize, program: &Program, down: bool) -> Result<()> {
         let program = if matches!(
             program,
@@ -558,9 +570,8 @@ impl<S: Sink> Player<S> {
             let (chosen, changed) = self.maps.key(i, program, down)?;
             if was != 0 && self.maps.current() != was {
                 self.cancel_switched(|_| true)?;
-            } else if shifted != self.maps.shifted() {
-                let layered = self.maps.layered;
-                self.cancel_switched(|i| layered & (1 << i) != 0)?;
+            } else {
+                self.layer_changed(shifted)?;
             }
             if changed {
                 self.release(i)?;

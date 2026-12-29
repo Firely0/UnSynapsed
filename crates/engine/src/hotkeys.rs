@@ -201,8 +201,45 @@ fn registrations(keys: &BTreeSet<Chord>, mouse: &BTreeSet<Chord>, failed: &Error
         .collect()
 }
 
+/// Track the release of the exact shortcut that started a held action.
+/// Wayland cannot query global key state. Even a second press of the
+/// same function key has a different activation.
+#[derive(Clone)]
+pub enum HeldKey {
+    Function(u8),
+    #[cfg(target_os = "linux")]
+    Activation(crate::hotkeys::wayland::Hold),
+}
+impl HeldKey {
+    pub fn pressed(&self) -> anyhow::Result<bool> {
+        match self {
+            Self::Function(k) => crate::controls::pressed(*k),
+            #[cfg(target_os = "linux")]
+            Self::Activation(hold) => Ok(hold.pressed()),
+        }
+    }
+}
+impl From<u8> for HeldKey {
+    fn from(key: u8) -> Self {
+        Self::Function(key)
+    }
+}
+
+/// A held shortcut cannot outlive a registration, queue reset or dialog
+/// that suspends shortcut handling, even if the same key is registered again.
+pub(crate) struct DeviceHold {
+    epoch: std::sync::Weak<()>,
+    key: HeldKey,
+}
+impl DeviceHold {
+    pub(crate) fn pressed(&self) -> bool {
+        self.epoch.upgrade().is_some() && self.key.pressed().unwrap_or(false)
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
+    hold_epoch: Arc<()>,
     #[cfg(target_os = "linux")]
     portal: Option<wayland::Listener>,
     #[cfg(target_os = "linux")]
@@ -234,7 +271,40 @@ impl Registry {
         )
     }
 
+    pub(crate) fn device_hold(&self, chord: Chord, at: Instant) -> Option<DeviceHold> {
+        if chord.mods != 0
+            || !chord.valid()
+            || !self.registered(chord)
+            || self.overflowed()
+            || self.discarded_through.is_some_and(|t| at <= t)
+            || at.elapsed() >= TRIGGER_LIFETIME
+        {
+            return None;
+        }
+        let key = HeldKey::Function(chord.usage);
+        #[cfg(target_os = "linux")]
+        let key = if wayland::session() {
+            if !self.approved(chord, wayland::Kind::Device) {
+                return None;
+            }
+            HeldKey::Activation(self.portal_hold(chord, at)?)
+        } else {
+            key
+        };
+        Some(DeviceHold {
+            epoch: Arc::downgrade(&self.hold_epoch),
+            key,
+        })
+    }
+
+    fn cancel_holds(&mut self) {
+        if Arc::weak_count(&self.hold_epoch) != 0 {
+            self.hold_epoch = Arc::default();
+        }
+    }
+
     fn retire_input(&mut self) {
+        self.cancel_holds();
         // A listener rebuild drops its queue, possibly including a stop
         // press. A toggle from that listener must end even if the new
         // listener immediately registers the same key.
@@ -397,6 +467,7 @@ impl Registry {
     /// Free the queue without resetting registrations or portal approvals.
     /// A listener may still be resolving a press's original window.
     pub fn discard_pending(&mut self) {
+        self.cancel_holds();
         if let Some(input) = &self.input {
             for _ in input.try_iter().take(PRESS_CAPACITY) {}
         }
@@ -535,6 +606,26 @@ mod tests {
         tx.send(press(held, Instant::now())).unwrap();
         assert_eq!(registry.poll(), Some(held));
     }
+    #[test]
+    fn a_held_layer_expires_even_if_the_same_shortcut_is_reused() {
+        let mut registry = Registry::default();
+        let key = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let at = Instant::now();
+        assert!(registry.device_hold(key, at).is_none());
+        registry.requested.insert(key);
+        let first = Arc::downgrade(&registry.hold_epoch);
+        registry.discard_pending();
+        assert!(first.upgrade().is_none());
+        assert!(registry.device_hold(key, at).is_none());
+        let second = Arc::downgrade(&registry.hold_epoch);
+        registry.retire_input();
+        assert!(second.upgrade().is_none());
+        assert!(registry.device_hold(key, at - TRIGGER_LIFETIME).is_none());
+    }
+
     #[test]
     fn discarding_backlog_rejects_late_notifications_but_keeps_the_registration() {
         let key = Chord {

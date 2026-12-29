@@ -172,6 +172,7 @@ pub(super) fn eligible(action: &Destination) -> bool {
             | Destination::MouseButton6 { .. }
             | Destination::HorizontalScroll { .. }
             | Destination::WheelButton(_)
+            | Destination::Hypershift { .. }
             | Destination::Keymap { .. }
             | Destination::Macro {
                 method: Playback::Toggle | Playback::Held | Playback::Queue,

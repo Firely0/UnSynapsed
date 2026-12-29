@@ -6,6 +6,7 @@ use super::{
     inputs::{self, Route},
     keypad, output, pod, reports, stick, wheel,
 };
+use crate::hotkeys::{Chord, DeviceHold, Registry};
 use crate::{bindings::Sequence, game_keys::depth::Mappings, model::Library, product::Assignment};
 use anyhow::{Context, Result, ensure};
 pub use automatic::Automatic;
@@ -18,6 +19,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use std::{collections::BTreeSet, sync::Mutex};
 mod diagnostic;
 #[cfg(target_os = "linux")]
 pub(crate) mod dpi;
@@ -231,10 +233,12 @@ fn rules_for(
     auto: Option<&Automatic>,
 ) -> (Vec<Rule>, Vec<String>) {
     let (mut rules, mut issues) = rules_for_layer(p, set, name, macros, eight, auto, false);
-    // Treat a saved shift binding as dormant until a modifier in this
-    // very map has also been enabled. Never intercept a key just because
-    // an imported profile happens to have a secondary layer.
-    if rules.iter().any(|r| r.program == Program::Modifier) {
+    // Only a local modifier or a separately enabled device shortcut may
+    // activate this layer. Both paths still require individual approvals.
+    if rules.iter().any(|r| r.program == Program::Modifier)
+        || auto.is_some_and(|a| !a.shortcuts.is_empty())
+            && crate::product::keymaps::supported(p.model)
+    {
         let (secondary, errors) = rules_for_layer(p, set, name, macros, eight, auto, true);
         issues.extend(errors);
         for alt in secondary {
@@ -389,9 +393,44 @@ fn selected_rules(
     (rules, warnings, defaults)
 }
 
+/// The keypad player checks releases directly, including when the window
+/// is hidden. Dropping a session discards its holds. Multiple shortcuts
+/// may be held together without releasing one another.
+struct ShiftLinks {
+    allowed: BTreeSet<Chord>,
+    holds: Mutex<BTreeMap<Chord, DeviceHold>>,
+    started: Instant,
+}
+impl ShiftLinks {
+    fn new(allowed: BTreeSet<Chord>) -> Self {
+        Self {
+            allowed,
+            holds: Mutex::default(),
+            started: Instant::now(),
+        }
+    }
+    fn press(&self, registry: &Registry, key: Chord, at: Instant) {
+        if self.allowed.contains(&key)
+            && at >= self.started
+            && let Some(hold) = registry.device_hold(key, at)
+            && let Ok(mut holds) = self.holds.lock()
+        {
+            holds.insert(key, hold);
+        }
+    }
+    fn shifted(&self) -> bool {
+        let Ok(mut holds) = self.holds.lock() else {
+            return false;
+        };
+        holds.retain(|_, hold| hold.pressed());
+        !holds.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct Control {
     automatic: u32,
+    links: Option<ShiftLinks>,
     inactive: std::sync::OnceLock<Vec<(u32, &'static str)>>,
     identifying: AtomicBool,
     active_map: AtomicU32,
@@ -489,7 +528,14 @@ impl Session {
             0
         };
         let checked = checked | automatic;
-        let state = Arc::new(Control::automatic(automatic));
+        let mut control = Control::automatic(automatic);
+        if let Some(plan) = auto
+            && !plan.shortcuts.is_empty()
+            && crate::product::keymaps::supported(p.model)
+        {
+            control.links = Some(ShiftLinks::new(plan.shortcuts.clone()));
+        }
+        let state = Arc::new(control);
         let ctl = state.clone();
         let input = rules.clone();
         let worker = thread::Builder::new().name("local controls".into()).spawn(
@@ -511,6 +557,19 @@ impl Session {
             state,
             worker: Some(worker),
         }))
+    }
+    pub fn shortcuts_current(&self, keys: &BTreeSet<Chord>) -> bool {
+        self.state
+            .links
+            .as_ref()
+            .map_or(keys.is_empty(), |l| l.allowed == *keys)
+    }
+    pub fn hold_shift(&self, registry: &Registry, key: Chord, at: Instant) {
+        if self.playing()
+            && let Some(links) = &self.state.links
+        {
+            links.press(registry, key, at);
+        }
     }
     pub fn automatic(&self) -> bool {
         self.state.automatic != 0
@@ -1042,6 +1101,9 @@ fn listen(
             *player = Some(Player::new(output, rules.len()));
             deadline = None;
             ctl.playing.store(true, Ordering::Release);
+        }
+        if let (Some(links), Some(p)) = (&ctl.links, player.as_mut()) {
+            p.external_shift(links.shifted())?;
         }
         drain_events(device, capture, eight, media_keys, |kind, sample| {
             dispatch(rules, &mut gates, ctl, player.as_mut(), kind, sample)

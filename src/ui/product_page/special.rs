@@ -219,6 +219,7 @@ impl App {
                     && (self.editor.game_take.is_some()
                         || self.catalog_inactive(*pid, false)
                         || self.foreground_inputs(*pid)
+                        || !session.shortcuts_current(&self.shift_shortcuts(*pid))
                         || self.local_approvals().get(pid).is_none_or(|a| a.paused)))
                 || !self.hardware.connected.contains(pid)
                 || self.hardware.radios.contains_key(pid)

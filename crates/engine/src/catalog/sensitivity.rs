@@ -404,29 +404,7 @@ impl LiveDpi {
     }
 }
 
-/// Keep a queued wheel adjustment tied to the same held shortcut.
-/// Wayland cannot query global key state. Even a second press of the
-/// same function key has a different activation.
-#[derive(Clone)]
-pub enum WheelKey {
-    Function(u8),
-    #[cfg(target_os = "linux")]
-    Activation(crate::hotkeys::wayland::Hold),
-}
-impl WheelKey {
-    pub fn pressed(&self) -> Result<bool> {
-        match self {
-            Self::Function(k) => crate::controls::pressed(*k),
-            #[cfg(target_os = "linux")]
-            Self::Activation(hold) => Ok(hold.pressed()),
-        }
-    }
-}
-impl From<u8> for WheelKey {
-    fn from(key: u8) -> Self {
-        Self::Function(key)
-    }
-}
+pub use crate::hotkeys::HeldKey as WheelKey;
 /// A program may temporarily hold the live DPI just like a clutch key.
 /// Dropping the session invalidates even a request still in the worker queue.
 pub enum Trigger {

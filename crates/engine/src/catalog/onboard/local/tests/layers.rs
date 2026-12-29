@@ -322,3 +322,61 @@ fn keypad_layer_changes_do_not_interrupt_other_switches() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn inter_device_holds_only_enable_approved_keys_and_release_the_pressed_layer() -> Result<()> {
+    for pid in [0x022b, 0x0244] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        layer(&mut lib, pid, false).insert("KEY_2".into(), key(7));
+        layer(&mut lib, pid, true).insert("KEY_2".into(), key(9));
+        layer(&mut lib, pid, true).insert("KEY_3".into(), key(10));
+        let mut plan = Automatic::default();
+        plan.record_layer(p, &lib, false, &["KEY_2"], true)?;
+        let linked = plan.with_shortcuts(
+            [Chord {
+                usage: 104,
+                mods: 0,
+            }]
+            .into(),
+        );
+        assert!(linked.requested(&lib.products[&pid]));
+        assert!(!linked.awaits_modifier(p, &lib, false));
+        let cold: Automatic = serde_json::from_slice(&serde_json::to_vec(&linked)?)?;
+        assert_eq!(cold, plan);
+        assert!(selected_rules(p, &lib, false, Some(&cold)).0.is_empty());
+        let (rules, errors, _) = selected_rules(p, &lib, false, Some(&linked));
+        assert!(errors.is_empty());
+        assert_eq!(rules.len(), 1);
+        let key = &rules[0].program;
+        let out = Log::default();
+        let mut player = Player::new(&out, 2);
+        player.external_shift(true)?;
+        player.event(0, key, true)?;
+        player.external_shift(false)?;
+        player.event(0, key, false)?;
+        player.event(1, &Program::Modifier, true)?;
+        player.external_shift(true)?;
+        player.event(1, &Program::Modifier, false)?;
+        player.event(0, key, true)?;
+        player.event(0, key, false)?;
+        player.external_shift(false)?;
+        player.event(0, key, true)?;
+        player.external_shift(true)?;
+        player.event(0, key, false)?;
+        assert_eq!(
+            *out.0.borrow(),
+            [
+                (9, true),
+                (9, false),
+                (9, true),
+                (9, false),
+                (31, true),
+                (31, false)
+            ]
+        );
+        layer(&mut lib, pid, true).remove("KEY_2");
+        assert!(selected_rules(p, &lib, false, Some(&linked)).0.is_empty());
+    }
+    Ok(())
+}

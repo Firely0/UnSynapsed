@@ -84,12 +84,14 @@ impl App {
             return;
         }
         self.playback_errors.remove(&p.pid);
+        let linked = !self.shift_shortcuts(p.pid).is_empty();
         let approved = self
             .library
             .products
             .get(&p.model)
-            .is_some_and(|s| plan.requested(s));
-        let dormant = !preview && plan.awaits_modifier(p, &self.library, self.local_stick_mode(p));
+            .is_some_and(|s| plan.requested_with(s, linked));
+        let dormant =
+            !preview && !linked && plan.awaits_modifier(p, &self.library, self.local_stick_mode(p));
         if !self.stop_playback(p.pid) || !self.save_local_approval(p.pid, plan) {
             return;
         }
@@ -157,7 +159,9 @@ impl App {
                 }
                 let p = PRODUCTS.get(&pid)?;
                 let set = self.library.products.get(&p.model)?;
-                (self.playback_error(p).is_none() && a.requested(set)).then_some(pid)
+                let keys = self.shift_shortcuts(pid);
+                (self.playback_error(p).is_none() && a.requested_with(set, !keys.is_empty()))
+                    .then_some((pid, keys))
             })
             .collect::<Vec<_>>();
         // A locked or elevated desktop cannot accept playback. Poll only
@@ -167,7 +171,7 @@ impl App {
             _ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
-        for pid in candidates {
+        for (pid, keys) in candidates {
             let p = &PRODUCTS[&pid];
             let eight =
                 inputs::stick_preference(p, &self.library.products[&p.model]).unwrap_or(false);
@@ -176,7 +180,7 @@ impl App {
                 &self.library,
                 eight,
                 self.worker.input_mode(),
-                &self.local_approvals()[&pid],
+                &self.local_approvals()[&pid].with_shortcuts(keys),
             ) {
                 Ok(Some(session)) => {
                     self.playback.insert(pid, session);
@@ -249,7 +253,7 @@ impl App {
                 .library
                 .products
                 .get(&p.model)
-                .is_some_and(|s| a.requested(s))
+                .is_some_and(|s| a.requested_with(s, !self.shift_shortcuts(p.pid).is_empty()))
             && (a.paused || self.playback_error(p).is_some())
         {
             let label = if a.paused {

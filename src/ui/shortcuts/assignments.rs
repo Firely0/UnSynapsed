@@ -100,6 +100,7 @@ impl Destination {
         matches!(
             self,
             Destination::Text(_)
+                | Destination::Hypershift { .. }
                 | Destination::Keymap {
                     action: MapAction::Hold(_),
                     ..
@@ -386,6 +387,7 @@ impl App {
             ),
             Destination::Room(choice) => choice.label(),
             Destination::Lighting { name, .. } => trf!("Lighting · {0}", name),
+            Destination::Hypershift { pid } => shift_title(*pid),
             Destination::Keymap { action, .. } => notice(action.label()),
             Destination::Macro { name, .. } => name.clone(),
             Destination::Launch(a) => a.label(),
@@ -1217,7 +1219,9 @@ impl App {
                                 // from a held mouse button. Explicit global
                                 // shortcuts remain available below.
                                 _ => {
-                                    !matches!(action, Destination::Macro { .. })
+                                    (!matches!(action, Destination::Hypershift { .. })
+                                        || self.trigger_can_hold())
+                                        && !matches!(action, Destination::Macro { .. })
                                         && action.wheel_model().is_none()
                                 }
                             })
@@ -1237,6 +1241,8 @@ impl App {
                             .filter(|l| {
                                 l.enabled
                                     && !l.mouse6()
+                                    && (!matches!(l.action, Destination::Hypershift { .. })
+                                        || self.trigger_can_hold())
                                     && !matches!(l.action, Destination::WheelButton(_))
                                     && !self.shortcuts.registry.errors.contains_key(&l.chord)
                             })
@@ -1424,6 +1430,14 @@ impl App {
             ui.colored_label(Color32::LIGHT_RED, reserved_message(key));
         } else if let Some(link) = self.button_link(binding.as_ref().unwrap_or(current)) {
             let title = self.shortcut_title(&link.action);
+            if matches!(link.action, Destination::Hypershift { .. }) {
+                caption(
+                    ui,
+                    tr(
+                        "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
+                    ),
+                );
+            }
             caption(
                 ui,
                 trf!("App shortcut · {0} · {1}", link.chord.label(), title),

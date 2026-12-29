@@ -168,6 +168,7 @@ pub(super) struct Navigation {
     permanent: u8,
     held: Vec<(usize, u8)>,
     modifiers: u32,
+    pub external: bool,
     pub layered: u32,
     pins: [Option<(u8, bool)>; 32],
 }
@@ -176,7 +177,7 @@ impl Navigation {
         self.held.last().map_or(self.permanent, |&(_, id)| id)
     }
     pub fn shifted(&self) -> bool {
-        self.modifiers != 0
+        self.external || self.modifiers != 0
     }
 
     // Pin both selections on the press. Releasing a modifier or a held map

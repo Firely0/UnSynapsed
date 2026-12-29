@@ -66,6 +66,9 @@ pub(super) enum Destination {
         model: u16,
         action: backlight::Action,
     },
+    Hypershift {
+        pid: u16,
+    },
     Keymap {
         pid: u16,
         slot: Slot,
@@ -94,6 +97,17 @@ pub(super) struct Link {
     action: Destination,
     enabled: bool,
 }
+fn keypad_target(pid: u16) -> bool {
+    PRODUCTS
+        .get(&pid)
+        .is_some_and(|p| crate::product::keymaps::supported(p.model))
+        && crate::catalog::onboard::local::supported(pid)
+}
+
+fn shift_title(pid: u16) -> String {
+    trf!("{0} · Hold Hypershift", games::device_name(pid))
+}
+
 impl Link {
     fn mouse6(&self) -> bool {
         matches!(self.action, Destination::MouseButton6 { .. })
@@ -138,6 +152,7 @@ impl Link {
                         Destination::Profile { slot, scene, .. } => {
                             slot.id > 0 && scene.as_ref().is_none_or(|(_, s)| !s.trim().is_empty())
                         }
+                        Destination::Hypershift { pid } => e.chord.mods == 0 && keypad_target(*pid),
                         Destination::Keymap { pid, slot, action } => {
                             *pid == crate::catalog::onboard::joystick::PID
                                 && slot.id > 0
@@ -543,6 +558,22 @@ impl App {
     fn available_chords(&self) -> BTreeSet<Chord> {
         self.active_shortcuts().0
     }
+    // Never start a shifted-only session for a failed or unapproved shortcut.
+    // The registered trigger is independent of the keypad's playback state.
+    pub(super) fn shift_shortcuts(&self, pid: u16) -> BTreeSet<Chord> {
+        if !keypad_target(pid) {
+            return BTreeSet::new();
+        }
+        self.global_links()
+            .iter()
+            .filter(|l| {
+                l.enabled
+                    && matches!(l.action, Destination::Hypershift { pid: target } if target == pid)
+                    && self.shortcuts.registry.registered(l.chord)
+            })
+            .map(|l| l.chord)
+            .collect()
+    }
     fn active_shortcuts(&self) -> (BTreeSet<Chord>, BTreeMap<Chord, sensitivity::Registration>) {
         let mut held = BTreeMap::new();
         let keys = self
@@ -552,7 +583,9 @@ impl App {
                 l.enabled
                     && !(self.hardware.lighting_disabled && l.action.lighting_only())
                     && match &l.action {
-                        Destination::Keymap { pid, .. } => self.hardware.connected.contains(pid),
+                        Destination::Keymap { pid, .. } | Destination::Hypershift { pid } => {
+                            self.hardware.connected.contains(pid)
+                        }
                         Destination::MouseButton6 { model } => self.button6_available(*model),
                         Destination::HorizontalScroll { model, .. } => {
                             self.shortcut_model_online(*model)
@@ -751,6 +784,17 @@ impl App {
                 }
             }
         }
+        for pid in self
+            .hardware
+            .connected
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            if keypad_target(pid) {
+                items.push((Hypershift { pid }, shift_title(pid)));
+            }
+        }
         let pid = crate::catalog::onboard::joystick::PID;
         if self.hardware.connected.contains(&pid)
             && let Some(p) = PRODUCTS.get(&pid)
@@ -829,6 +873,7 @@ impl App {
             || matches!(
                 action,
                 Destination::Launch(_)
+                    | Destination::Hypershift { .. }
                     | Destination::Macro { .. }
                     | Destination::Combined(_)
                     | Destination::Text(_)
@@ -902,6 +947,12 @@ impl App {
             }
             Cycle { model, backward } => {
                 self.cycle_profiles(model, backward);
+                return;
+            }
+            Hypershift { pid } => {
+                if let Some(session) = self.playback.get(&pid) {
+                    session.hold_shift(&self.shortcuts.registry, key, at);
+                }
                 return;
             }
             Keymap { pid, slot, action } => {
@@ -1374,6 +1425,7 @@ impl App {
                     Destination::Lighting { name, .. } => {
                         trf!("Lighting · {0} · Unavailable", name)
                     }
+                    Destination::Hypershift { pid } => trf!("{0} · Unavailable", shift_title(*pid)),
                     Destination::Keymap { action, .. } => trf!("{0} · Unavailable", notice(action.label())),
                     Destination::Macro { name, revision, method } => {
                         if actions
@@ -1642,6 +1694,18 @@ impl App {
                         );
                     }
                     action.valid(d.key.mods)
+                } else if matches!(d.action, Some(Destination::Hypershift { .. })) {
+                    caption(
+                        ui,
+                        tr("Choose a function key without modifiers. Release it to switch back."),
+                    );
+                    caption(
+                        ui,
+                        tr(
+                            "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
+                        ),
+                    );
+                    d.key.mods == 0
                 } else if combined {
                     d.key.mods == 0
                 } else {
@@ -1800,6 +1864,7 @@ impl Destination {
             | Self::Mic(_)
             | Self::Speakers(_)
             | Self::AudioEq(_)
+            | Self::Hypershift { .. }
             | Self::Keymap { .. } => Some(Kind::Device),
         }
     }
@@ -2033,11 +2098,43 @@ mod tests {
             ),
             (Destination::Text(Default::default()), Kind::Text),
             (Destination::MouseButton6 { model: 0xcc }, Kind::Mouse),
+            (Destination::Hypershift { pid: 0x22b }, Kind::Device),
             (Destination::Mixer(1), Kind::Device),
         ] {
             assert_eq!(action.portal_kind(), Some(kind));
         }
     }
+    #[test]
+    fn linked_shift_needs_a_held_key_and_a_connected_keypad() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let key = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        for pid in [0x22b, 0x244, 0x50, 0x53, 0xe7] {
+            let action = Destination::Hypershift { pid };
+            let mut link = Link {
+                chord: key,
+                enabled: true,
+                action: action.clone(),
+            };
+            let supported = matches!(pid, 0x22b | 0x244);
+            assert_eq!(Link::valid(std::slice::from_ref(&link)), supported);
+            link.chord.mods = 1;
+            assert!(!Link::valid(&[link]));
+            assert!(!app.destinations().iter().any(|(item, _)| item == &action));
+            app.hardware.connected.push(pid);
+            assert_eq!(
+                app.destinations().iter().any(|(item, _)| item == &action),
+                supported
+            );
+            assert!(App::dispatch_ready(&action, true, false));
+            assert!(!action.device_shortcut());
+            assert!(app.shift_shortcuts(pid).is_empty());
+        }
+    }
+
     #[test]
     fn desktop_shortcuts_survive_an_unrelated_device_request() {
         let launch = Destination::Launch(Launch::Program {

@@ -15,6 +15,10 @@ pub struct Automatic {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shifted: Approvals,
     pub paused: bool,
+    // Rebuilt from the user's current App Shortcuts. Never take a modifier
+    // from an imported profile or store a second copy in approvals.
+    #[serde(skip)]
+    pub(super) shortcuts: BTreeSet<Chord>,
 }
 
 fn stamp(p: &Product, id: &str, shift: bool, program: &Program) -> Result<[u8; 32]> {
@@ -75,19 +79,28 @@ impl Automatic {
         }
     }
     // A dormant secondary layer alone must not start the input listener.
-    pub fn requested(&self, set: &Profiles) -> bool {
-        if self.buttons.contains_key(&set.selected) {
-            return true;
+    pub fn with_shortcuts(&self, shortcuts: BTreeSet<Chord>) -> Self {
+        Self {
+            shortcuts,
+            ..self.clone()
         }
-        let Some(active) = keymaps::member(set, &set.selected) else {
-            return false;
+    }
+    pub fn requested(&self, set: &Profiles) -> bool {
+        self.requested_with(set, !self.shortcuts.is_empty())
+    }
+    pub fn requested_with(&self, set: &Profiles, linked: bool) -> bool {
+        let active = |map: &Approvals| {
+            map.contains_key(&set.selected)
+                || keymaps::member(set, &set.selected).is_some_and(|current| {
+                    map.keys()
+                        .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
+                })
         };
-        self.buttons
-            .keys()
-            .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == active.bank))
+        active(&self.buttons) || (linked && active(&self.shifted))
     }
     pub fn awaits_modifier(&self, p: &Product, lib: &Library, eight: bool) -> bool {
-        keymaps::supported(p.model)
+        self.shortcuts.is_empty()
+            && keymaps::supported(p.model)
             && lib.products.get(&p.model).is_some_and(|set| {
                 let active = |shift| {
                     rules_for_layer(p, set, &set.selected, &lib.macros, eight, Some(self), shift).0

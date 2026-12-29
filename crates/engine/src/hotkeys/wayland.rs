@@ -138,6 +138,45 @@ mod tests {
         assert!(access.restrict(kinds[2]).check_timeline(&keys).is_err());
     }
     #[test]
+    fn linked_keypad_tracks_the_approved_activation_and_session_only() {
+        use crate::hotkeys::{DeviceHold, HeldKey, Registry};
+        let state = Arc::new(State::default());
+        let mut registry = Registry::default();
+        let chord = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let first = Instant::now();
+        let second = first + std::time::Duration::from_millis(1);
+        let key = |at| {
+            HeldKey::Activation(Hold {
+                state: Arc::downgrade(&state),
+                chord,
+                at,
+            })
+        };
+        assert!(state.update(chord, true, first));
+        let hold = DeviceHold {
+            epoch: Arc::downgrade(&registry.hold_epoch),
+            key: key(first),
+        };
+        assert!(hold.pressed());
+        assert!(!state.update(chord, false, first));
+        assert!(state.update(chord, true, second));
+        assert!(!hold.pressed());
+        let next = DeviceHold {
+            epoch: Arc::downgrade(&registry.hold_epoch),
+            key: key(second),
+        };
+        assert!(next.pressed());
+        registry.discard_pending();
+        assert!(!next.pressed());
+        assert!(key(second).pressed().unwrap());
+        state.closed.store(true, Ordering::SeqCst);
+        assert!(!key(second).pressed().unwrap());
+    }
+
+    #[test]
     fn activation_is_edge_triggered_and_release_is_independent() {
         let state = State::default();
         let update = |key, down| state.update(key, down, Instant::now());

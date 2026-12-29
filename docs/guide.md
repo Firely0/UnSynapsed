@@ -335,6 +335,10 @@ On Windows, start with **Customize > [Check Windows support](#windows-input-supp
 
 For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. To switch to a different keymap instead, use **Switch Keymap** on Standard.
 
+To hold the layer from a mouse, connect the keypad and save its **Hypershift** assignments locally. On the mouse, select a button you can hold and choose **Inter-Device > your keypad · Hold Hypershift**. Save the assignment and keep UnSynapsed running. Release the button to return to Standard. You can also set an unmodified function key under **App Shortcuts**. On Wayland, approve the shortcut when prompted.
+
+The shortcut is shared by any device that sends the same function key. An existing onboard Hypershift button changes only its own device unless you reassign it. Local playback must be active on the keypad. The same access requirements apply as for other keypad assignments.
+
 Keep UnSynapsed running. On Windows the keypad still needs a compatible input filter for local replacement. A saved assignment alone doesn’t confirm that playback is active. Check **Local playback** before testing. After importing a profile, save the assignments you want to enable.
 
 **Tartarus Pro (`0244`)** · Testing switch travel for actuation or controller assignments can suspend normal typing on **all 20 main keys**, even if you selected only one. During playback, switching away from the game stops the assigned output but can leave the keypad in travel mode. Choose **Stop** in **Local key playback** or **Stop test** in the controller tester. If the app closed unexpectedly or the keys still do not type normally, unplug the keypad and reconnect it. This [whole-keypad mode](https://github.com/openrazer/openrazer/issues/2916) is separate from ordinary key assignments.
