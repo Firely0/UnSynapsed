@@ -592,7 +592,7 @@ fn mouse_control_identity_does_not_depend_on_device_mode() {
 fn keyboard_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Result<()> {
     for pid in [
         0x0226, 0x0228, 0x0257, 0x0269, 0x026b, 0x026c, 0x028d, 0x0295, 0x02a6, 0x02b3, 0x02b4,
-        0x02d1, 0x02ea,
+        0x02d1, 0x02ea, 0x02f4,
     ] {
         let (mut link, state) = device(pid);
         state.borrow_mut().short_mode = true;
@@ -640,7 +640,7 @@ fn huntsman_profile_save_pins_the_short_mode_and_still_verifies_keys() -> Result
 
 #[test]
 fn keyboard_short_mode_is_scoped_to_the_profile_route() -> Result<()> {
-    for pid in [0x0228, 0x0257, 0x026c, 0x0295] {
+    for pid in [0x0228, 0x0257, 0x026c, 0x0295, 0x02f4] {
         let (mut link, state) = device(pid);
         state.borrow_mut().short_mode = true;
         let inv = inspect(&mut link)?;
@@ -667,7 +667,7 @@ fn keyboard_short_mode_is_scoped_to_the_profile_route() -> Result<()> {
         }
         assert!(state.borrow().writes.is_empty());
     }
-    for pid in [0x025a, 0x0292, 0x0290, 0x00a7] {
+    for pid in [0x025a, 0x0292, 0x0290, 0x02f5, 0x00a7] {
         let (mut link, state) = device(pid);
         state.borrow_mut().mode_reply = Some(vec![3]);
         assert!(inspect(&mut link).is_err());

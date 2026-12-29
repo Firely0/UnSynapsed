@@ -327,16 +327,18 @@ fn accepts_mode_only(l: &Link, tx: u8, purpose: ModeRead) -> bool {
         ModeRead::Lighting => matches!(s.protocol, "rz25" | "oled"),
         ModeRead::Inputs => false,
         ModeRead::Buttons => matches!((l.pid, tx, s.protocol), (0x0228 | 0x0295, 0, "rz25")),
-        // Restrict short profile replies to wired-only keyboards. Dual-link
-        // models can use a separate handler even on a cable.
+        // Reclusa Mini 65% (#70) also returned a single mode on the cable.
+        // Scope this exception to the profile operation and that connection.
+        // Its original receiver and Bluetooth use different handlers.
         ModeRead::Profiles => {
             s.protocol == "rz25"
                 && tx == 0
                 && p.variant == "Main"
                 && l.io.paired_receiver().is_none()
-                && !PRODUCTS
-                    .values()
-                    .any(|other| other.model == p.model && other.variant == "Receiver")
+                && (l.pid == 0x02f4
+                    || !PRODUCTS
+                        .values()
+                        .any(|other| other.model == p.model && other.variant == "Receiver"))
         }
     }
 }
