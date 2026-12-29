@@ -1,7 +1,8 @@
 //! Quick edits target live decorative zones, or the keyboard's own
 //! brightness control when the only zone is its backlight.
 //! Saving a verified static color to a slot needs its own review and
-//! confirmation. A separately confirmed write-only command never edits a zone.
+//! confirmation. A temporary keyboard frame is never saved or replayed.
+//! A linked 2023 Blade 16 can also include its separately verified lid zone.
 use super::{
     Change, Control, Link, PRODUCTS, Session, Value, effect_control, onboard, presets, regions,
     scenes, system::static_frame, units,
@@ -413,6 +414,39 @@ impl Plan {
         })
     }
 
+    fn temporary(pid: u16, action: WriteOnly) -> Self {
+        Self {
+            pid,
+            edits: Vec::new(),
+            zones: Vec::new(),
+            global_wave: false,
+            shared_argb: None,
+            stored: None,
+            write_only: Some(action),
+        }
+    }
+
+    /// Review the keyboard zone alone. Even when the lid was read with
+    /// the keyboard, an unlinked gesture never grants access to the lid.
+    pub fn keyboard_color(change: Change, actual: &[(Control, Value)]) -> Result<Self> {
+        let Change {
+            pid,
+            control,
+            previous,
+            next,
+        } = change;
+        let Value::Effect(1, color) = next else {
+            bail!("Unknown lighting zone");
+        };
+        ensure!(
+            static_frame::keyboard_static(pid, control, next)
+                && actual.contains(&(control, previous)),
+            "Keyboard lighting changed. Read controls again."
+        );
+        let frame = static_frame::Frame::prepare(pid, actual, color)?;
+        Ok(Self::temporary(pid, WriteOnly::Static(frame)))
+    }
+
     pub fn build(
         pid: u16,
         actual: &[(Control, Value)],
@@ -441,30 +475,42 @@ impl Plan {
             "Set brightness separately."
         );
         let write_only = match effect {
-            Some(Value::Effect(1, color)) if pid == static_frame::PID => Some(WriteOnly::Static(
-                static_frame::Frame::prepare(pid, actual, color)?,
-            )),
+            Some(Value::Effect(1, color)) if static_frame::supported(pid) => Some(
+                WriteOnly::Static(static_frame::Frame::prepare(pid, actual, color)?),
+            ),
             Some(v) if matrix::mask(pid, actual).is_some() => Some(WriteOnly::Standard(
                 matrix::Command::prepare(pid, actual, v)?,
             )),
             _ => None,
         };
+        let linked_lid = pid == static_frame::PID_2023
+            && matches!(write_only, Some(WriteOnly::Static(_)))
+            && actual.iter().any(|(c, _)| {
+                matches!(
+                    c,
+                    Control::Zone { zone: 4, .. } | Control::Effect { zone: 4, .. }
+                )
+            });
         if write_only.is_some() {
             ensure!(level.is_none(), "Set brightness separately.");
-            return Ok(Self {
-                pid,
-                edits: Vec::new(),
-                zones: Vec::new(),
-                global_wave: false,
-                shared_argb: None,
-                stored: None,
-                write_only,
-            });
+        }
+        if !linked_lid && let Some(action) = write_only {
+            return Ok(Self::temporary(pid, action));
         }
         let zones = Zone::read(pid, actual)?;
+        if linked_lid {
+            ensure!(
+                zones.len() == 2 && zones.iter().all(|z| z.tx == 31 && matches!(z.id, 4 | 5)),
+                "Read both logo and backlight levels first."
+            );
+        }
         let mut edits = Vec::new();
         if let Some(next) = effect {
             for zone in &zones {
+                if linked_lid && zone.id == 5 {
+                    // The matrix command handles only this zone.
+                    continue;
+                }
                 let (control, previous) = zone.effect.with_context(|| {
                     format!("Read the current effect for zone {} first", zone.id)
                 })?;
@@ -510,13 +556,13 @@ impl Plan {
             }
         }
         ensure!(
-            edits.iter().any(|c| c.previous != c.next),
+            linked_lid || edits.iter().any(|c| c.previous != c.next),
             "All live zones already match"
         );
         Ok(Self {
             pid,
             edits,
-            write_only: None,
+            write_only,
             stored: None,
             zones: zones.into_iter().map(Zone::control).collect(),
             global_wave,
@@ -645,7 +691,6 @@ impl Plan {
                 WriteOnly::Static(frame) => frame.confirmation(),
                 WriteOnly::Standard(command) => command.confirmation(),
             });
-            return msg;
         }
         for c in self.edits.iter().filter(|c| c.previous != c.next) {
             msg.push_str(&format!(
@@ -654,6 +699,9 @@ impl Plan {
                 c.previous.display(),
                 c.next.display()
             ));
+        }
+        if self.write_only() {
+            return msg;
         }
         if self.external() {
             msg.push_str("\n\nThis replaces live custom lighting (mode 8). UnSynapsed cannot reconstruct that effect. Close other lighting controllers first.");
@@ -797,11 +845,17 @@ impl Session {
             return result;
         }
         if let Some(action) = &plan.write_only {
-            *evidence = None;
-            return match action {
-                WriteOnly::Static(frame) => frame.apply(&mut l, &allowed),
-                WriteOnly::Standard(command) => command.apply(&mut l, &allowed),
+            if plan.edits.is_empty() {
+                *evidence = None;
+                return match action {
+                    WriteOnly::Static(frame) => frame.apply(&mut l, &allowed),
+                    WriteOnly::Standard(command) => command.apply(&mut l, &allowed),
+                };
+            }
+            let WriteOnly::Static(frame) = action else {
+                bail!("Unknown lighting zone");
             };
+            frame.check(&mut l, &allowed)?;
         }
         plan.verify_zones(&mut l)?;
         for c in &plan.edits {
@@ -908,7 +962,14 @@ impl Session {
                     "Lighting changed during verification"
                 );
             }
-            plan.guard(&mut l, slot)
+            plan.guard(&mut l, slot)?;
+            // Finish with the non-readable part. On a refused row the
+            // guarded rollback below can still restore the previous lid.
+            if let Some(WriteOnly::Static(frame)) = &plan.write_only {
+                *evidence = None;
+                frame.apply(&mut l, &allowed)?;
+            }
+            Ok(())
         })();
         if let Err(e) = write {
             if let Some(previous) = previous_wave.filter(|_| global_route) {

@@ -5,6 +5,7 @@ use crate::catalog::{
     power::{self, shared_power},
     saved::{compatible, setting_key, starting_value},
     sensitivity::selected_dpi,
+    system::static_frame,
 };
 mod camera;
 mod cooling;
@@ -2021,6 +2022,14 @@ impl App {
                     sensor_edit = committed && matches!(*c, Control::Dpi { .. } | Control::Stages { .. });
                     save = Some((key, *edit, options.clone()));
                 }
+                // The regular preset can echo the exact color while the
+                // keyboard stays dark. Allow an explicit retry of that color.
+                let keyboard_color = static_frame::keyboard_static(pid, *c, *edit);
+                if !preview && ready && !changed && keyboard_color
+                    && command(ui, tr("Send keyboard color…")).clicked()
+                {
+                    write = Some(change);
+                }
                 let immediate =
                     !preview && ready && changed && committed && !matches!(*c, Control::Tracking | Control::SurfaceTracking | Control::Cooler(_) | Control::Ports);
                 if immediate {
@@ -2103,6 +2112,10 @@ impl App {
             }
         }
         if let Some(change) = write {
+            if static_frame::keyboard_static(pid, change.control, change.next) {
+                self.review_keyboard_color(change);
+                return;
+            }
             if crate::catalog::freyja::supported(pid)
                 && matches!(change.next, Value::Haptics { enabled: false, .. })
             {

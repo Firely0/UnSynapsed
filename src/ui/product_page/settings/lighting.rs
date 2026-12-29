@@ -345,6 +345,14 @@ impl App {
             color,
         })
     }
+    pub(in crate::ui) fn review_keyboard_color(&mut self, change: crate::catalog::Change) {
+        let actual = self.live_rows(change.pid);
+        match Plan::keyboard_color(change, &actual) {
+            Ok(plan) => self.confirmation = Some(Job::QuickLighting(plan)),
+            Err(e) => self.hardware.message = e.to_string(),
+        }
+    }
+
     fn live_rows(&self, pid: u16) -> Vec<(Control, Value)> {
         if self.hardware.selected != Some(pid)
             || !self.hardware.connected.contains(&pid)
@@ -356,7 +364,7 @@ impl App {
             self.hardware.readings.iter().any(|(c, v, _)| {
                 matches!(c, Control::Zone { .. } | Control::Chroma(_)) && v.is_err()
             });
-        let standalone = pid == static_frame::PID
+        let standalone = static_frame::supported(pid)
             || (matrix::supported(pid)
                 && !self
                     .hardware
@@ -1237,6 +1245,67 @@ mod tests {
             assert_eq!(form.saved, values);
             assert!(app.pending.is_none() && app.confirmation.is_none());
         }
+    }
+
+    #[test]
+    fn blade_keyboard_color_reviews_only_the_selected_keyboard_and_can_retry_the_same_color() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x029f;
+        let color = Value::Effect(1, [5, 91, 213]);
+        let keyboard = Control::Effect {
+            tx: 31,
+            zone: 5,
+            mask: 0x10f,
+        };
+        let lid = Control::Effect {
+            tx: 31,
+            zone: 4,
+            mask: 0x10f,
+        };
+        let edit = crate::catalog::Change {
+            pid,
+            control: keyboard,
+            previous: color,
+            next: color,
+        };
+        app.open_product(pid);
+        app.hardware.connected.push(pid);
+        app.hardware.selected = Some(pid);
+        app.hardware.received(
+            pid,
+            Ok(vec![
+                (
+                    Control::Zone { tx: 31, zone: 5 },
+                    Ok(Value::Brightness(120)),
+                ),
+                (keyboard, Ok(color)),
+                (
+                    Control::Zone { tx: 31, zone: 4 },
+                    Ok(Value::Brightness(120)),
+                ),
+                (lid, Ok(Value::Effect(1, [0, 255, 0]))),
+            ]),
+        );
+        assert!(static_frame::keyboard_static(pid, keyboard, color));
+        assert!(!static_frame::keyboard_static(pid, lid, color));
+        assert!(!static_frame::keyboard_static(
+            pid,
+            keyboard,
+            Value::Effect(3, [0; 3])
+        ));
+        assert!(!static_frame::keyboard_static(0x029e, keyboard, color));
+        app.review_keyboard_color(edit);
+        let Some(Job::QuickLighting(plan)) = app.confirmation.take() else {
+            panic!("expected keyboard color review")
+        };
+        assert!(plan.confirmation().contains("#055BD5"));
+        assert!(!plan.confirmation().contains(lid.label()));
+        assert!(plan.live_edits().is_empty() && app.pending.is_none());
+
+        app.hardware.connected.clear();
+        app.review_keyboard_color(edit);
+        assert!(app.confirmation.is_none() && app.pending.is_none());
     }
 
     #[test]

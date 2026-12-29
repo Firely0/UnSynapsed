@@ -79,7 +79,7 @@ app = "Lazer"
 os = "Windows"
 date = "2026-12-20"
 how = "One color on the whole keyboard, seen on the keyboard"
-differs = "Sent as six standard matrix rows. This app does that only on the 2024 model, and separate zones weren't tried"
+differs = "Sent as six standard matrix rows. This app does that for one color on the whole keyboard, and separate zones weren't tried"
 
 [[tests]]
 covers = ["cooling"]

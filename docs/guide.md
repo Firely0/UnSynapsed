@@ -708,7 +708,7 @@ Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, M
 
 Individual keys, random colors and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
 
-On a 2024 Blade 16 (USB ID `02B7`), link the keyboard zones, select **Static** under **Quick Effect** and confirm the color. The app sends a temporary color to the whole keyboard. The keyboard acknowledges the commands but cannot report that color back. Sleep or reconnect can reset it.
+On a 2023 or 2024 Blade 16 (USB ID `029F` or `02B7`), choose **Static** under **Quick Effect** and confirm the color. The 2023 model includes the lid logo in the review when zones are linked and the logo effect is available. To leave the lid alone, unlink the zones and choose the keyboard backlight. If the same color is already selected, use **Send keyboard color…**. The keyboard acknowledges the temporary color but cannot report it back. Sleep or reconnect can reset it.
 
 To adjust **lift-off distance (LOD)** on the wired Cobra or original Viper Mini, choose **Read controls** and open **Calibration**. These experimental settings use relative levels from 1 to 10. Lower levels stop tracking sooner when you lift the mouse. The actual distance depends on the surface. Neither model offers a separate landing adjustment.
 
