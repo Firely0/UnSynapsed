@@ -236,6 +236,10 @@ def extra_route(pid, shared, desc, record):
         return path
     if record["reports"] != desc or (record["transport"] == "Shared") != shared:
         raise ValueError(f"Conflicting release details for {pid}")
+    if record["transport"] in ("BLE", "Bluetooth"):
+        if record["connection"] != f"Bluetooth {pid}":
+            raise ValueError(f"Conflicting Bluetooth address for {pid}")
+        path["kind"] = "Bluetooth"
     if record["input_test"]:
         path.update(access="read", features=["Optional input test (read only)"])
     elif not record["has_controls"]:
@@ -269,14 +273,16 @@ def load(source, platform, records, art, notes):
     # The dashboard totals exclude legacy and ambiguous IDs. Older
     # releases describe those records only in the CLI listing.
     lines = (source / f"{platform}.txt").read_text(encoding="utf8").splitlines()
-    extras = [r for r in records if r[2] in ("Other", "Shared")]
+    dashboard = {m["id"] for m in models}
+    extras = [r for r in records if r[2] in ("Other", "Shared")
+              or (r[2] in ("BLE", "Bluetooth") and r[1] not in dashboard)]
     additional = {c["pid"]: c for c in doc.get("additional_connections", [])}
     if "additional_connections" in doc and (len(additional) != len(doc["additional_connections"])
             or set(additional) != {row[0] for row in extras}):
         raise ValueError(f"Additional connection mismatch for {platform}")
     legacy_pairs = doc.get("legacy_software_snap_tap", [])
     legacy_ids = {pid for pid, _, flavor, family, *_ in extras
-                  if flavor == "Other" and family in ("Keyboard", "Keypad", "Laptop")}
+                  if flavor != "Shared" and family in ("Keyboard", "Keypad", "Laptop")}
     if (not isinstance(legacy_pairs, list)
             or any(not isinstance(pid, str) or pid not in legacy_ids for pid in legacy_pairs)
             or len(set(legacy_pairs)) != len(legacy_pairs)):
@@ -287,6 +293,8 @@ def load(source, platform, records, art, notes):
         # second. Multiple USB modes can have the same model and name.
         prefix = f"{model_id}  {flavor:10} {family:12} {name:44} "
         record = additional.get(pid)
+        if flavor in ("BLE", "Bluetooth") and (not record or record["transport"] != flavor):
+            raise ValueError(f"Missing Bluetooth inventory for {pid}")
         if record is not None:
             prefix = f"{record['connection']:26}  {prefix}"
         matches = [line.split(prefix, 1)[1] for line in lines if prefix in line]

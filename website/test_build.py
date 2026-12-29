@@ -100,6 +100,33 @@ class SnapTapTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.legacy(legacy_software_snap_tap=invalid)
 
+    def test_legacy_bluetooth_keeps_its_transport_and_software_only_access(self):
+        records = [["0206", "0206", "BLE", "Keyboard", "Turret Keyboard"],
+                   ["0014", "0013", "Bluetooth", "Mouse", "Orochi 2011"]]
+        desc = "Identification only"
+        doc = dict(platform="linux", products=0, models=[], legacy_software_snap_tap=["0206"],
+                   additional_connections=[])
+        lines = []
+        for pid, model, flavor, family, name in records:
+            address = f"Bluetooth {pid}"
+            doc["additional_connections"].append(dict(
+                pid=pid, connection=address, reports=desc, transport=flavor,
+                has_controls=False, desktop_inputs=[], input_test=False))
+            lines.append(f"{address:26}  {model}  {flavor:10} {family:12} {name:44} {desc} · 0 inputs")
+        with TemporaryDirectory() as temp:
+            source = Path(temp)
+            (source / "linux.json").write_text(json.dumps(doc), encoding="utf8")
+            (source / "linux.txt").write_text("\n".join(lines), encoding="utf8")
+            keyboard, mouse = build.load(source, "linux", records, set(), {})
+            for device in [keyboard, mouse]:
+                self.assertEqual(device["paths"][0]["kind"], "Bluetooth")
+            self.assertEqual(keyboard["paths"][0]["access"], "local")
+            self.assertEqual(mouse["paths"][0]["access"], "id")
+            doc["additional_connections"][0]["connection"] = "USB 1532:0206"
+            (source / "linux.json").write_text(json.dumps(doc), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Bluetooth|unique"):
+                build.load(source, "linux", records, set(), {})
+
     def test_structured_legacy_inventory_keeps_snap_tap_and_input_access(self):
         rows = [
             ["0113", "0113", "Other", "Keypad", "Orbweaver"],

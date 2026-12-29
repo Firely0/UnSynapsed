@@ -287,6 +287,13 @@ pub fn catalog_input_count(p: &Product) -> usize {
     }
 }
 
+// Some legacy devices use a Bluetooth transport instead of the "Other"
+// variant. Keep that detail without inventing a dashboard model or inheriting
+// commands from the USB connection.
+fn additional_connection(p: &Product) -> bool {
+    matches!(p.variant, "Shared" | "Other") || (p.bluetooth && !LAYOUTS.contains_key(&p.model))
+}
+
 // Keep these separate from the vendor dashboard totals and the per-model
 // onboard table, neither of which covers all historical connections.
 fn additional(p: &Product) -> Value {
@@ -317,7 +324,7 @@ pub fn report() -> Value {
     for (&model, layout) in LAYOUTS.iter() {
         let variants = PRODUCTS
             .values()
-            .filter(|p| p.model == model && !matches!(p.variant, "Shared" | "Other"))
+            .filter(|p| p.model == model && !additional_connection(p))
             .collect::<Vec<_>>();
         let main = &PRODUCTS[&model];
         let fields = layout
@@ -403,7 +410,7 @@ pub fn report() -> Value {
     // Publish their software capability without changing their hardware scope.
     let legacy_software_snap_tap = PRODUCTS
         .values()
-        .filter(|p| p.variant == "Other" && crate::game_keys::software_snap_tap(p))
+        .filter(|p| additional_connection(p) && crate::game_keys::software_snap_tap(p))
         .map(|p| format!("{:04X}", p.pid))
         .collect::<Vec<_>>();
     json!({
@@ -417,7 +424,7 @@ pub fn report() -> Value {
         "shared_ids": shared_ids,
         "legacy_software_snap_tap": legacy_software_snap_tap,
         "additional_connections": PRODUCTS.values()
-            .filter(|p| matches!(p.variant,"Shared" | "Other"))
+            .filter(|p| additional_connection(p))
             .map(additional).collect::<Vec<_>>(),
         "scope": concat!(
             "Compiled support only. Check each connection for writable controls, separate commands ",
@@ -477,10 +484,8 @@ mod tests {
         }
         for pid in legacy {
             let pid = pid.as_str().unwrap();
-            assert_eq!(
-                PRODUCTS[&u16::from_str_radix(pid, 16).unwrap()].variant,
-                "Other"
-            );
+            let p = &PRODUCTS[&u16::from_str_radix(pid, 16).unwrap()];
+            assert!(additional_connection(p) && p.variant != "Shared");
             assert!(routes.insert(pid, "software").is_none());
         }
         for p in PRODUCTS.values() {
@@ -501,6 +506,7 @@ mod tests {
         assert_eq!(routes["02D6"], "software");
         assert_eq!(routes["02E3"], "firmware");
         assert_eq!(routes["0113"], "software");
+        assert_eq!(routes["0206"], "software");
     }
 
     #[test]
