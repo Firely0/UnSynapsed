@@ -43,7 +43,8 @@ def check(build, arch, stage):
         run("cmake", "--install", build, "--config", "Release", "--prefix", stage)
         if sys.platform == "darwin":
             library = stage / "libUnSynapsedChroma.dylib"
-            run("lipo", "-verify_arch", "x86_64", "arm64", library)
+            # Apple's lipo treats every argument after -verify_arch as a CPU.
+            run("lipo", library, "-verify_arch", "x86_64", "arm64")
             run("codesign", "--force", "--sign", "-", "--timestamp=none", library)
             run("codesign", "--verify", "--all-architectures", library)
 
