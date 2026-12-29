@@ -1,9 +1,11 @@
 //! A dial preset is part of an onboard save. Software playback is a
 //! separate session. Saving starts replacement, with a manual diagnostic mode.
 mod automatic;
+mod mouse_shift;
 use super::*;
 use crate::catalog::onboard::{Request, cooling, joystick, local, pod};
 use inputs::Route;
+pub(in crate::ui) use mouse_shift::MouseShifts;
 
 pub(super) fn windows_filter_hint(ui: &mut Ui, route: Route, pid: u16) {
     if cfg!(windows) && route.windows_filter(pid) {
@@ -204,6 +206,7 @@ impl App {
     }
 
     pub(in crate::ui) fn poll_playback(&mut self, ctx: &Context) {
+        self.poll_mouse_shifts(ctx);
         if self.playback.is_empty() && self.local_approvals().is_empty() {
             return;
         }
@@ -219,7 +222,10 @@ impl App {
                     && (self.editor.game_take.is_some()
                         || self.catalog_inactive(*pid, false)
                         || self.foreground_inputs(*pid)
-                        || !session.shortcuts_current(&self.shift_shortcuts(*pid))
+                        || !session.links_current(
+                            &self.shift_shortcuts(*pid),
+                            self.mouse_hold(*pid).as_ref(),
+                        )
                         || self.local_approvals().get(pid).is_none_or(|a| a.paused)))
                 || !self.hardware.connected.contains(pid)
                 || self.hardware.radios.contains_key(pid)
@@ -358,6 +364,7 @@ impl App {
             );
             return;
         }
+        self.mouse_shift_panel(ui, p);
         let session = self.playback.get(&p.pid);
         if session.is_none_or(|s| s.automatic())
             && !self.foreground_inputs(p.pid)

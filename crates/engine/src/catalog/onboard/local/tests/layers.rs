@@ -333,12 +333,13 @@ fn inter_device_holds_only_enable_approved_keys_and_release_the_pressed_layer() 
         layer(&mut lib, pid, true).insert("KEY_3".into(), key(10));
         let mut plan = Automatic::default();
         plan.record_layer(p, &lib, false, &["KEY_2"], true)?;
-        let linked = plan.with_shortcuts(
+        let linked = plan.with_links(
             [Chord {
                 usage: 104,
                 mods: 0,
             }]
             .into(),
+            None,
         );
         assert!(linked.requested(&lib.products[&pid]));
         assert!(!linked.awaits_modifier(p, &lib, false));

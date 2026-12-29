@@ -15,10 +15,14 @@ pub struct Automatic {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shifted: Approvals,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_shift: Option<mouse_shift::Link>,
     // Rebuilt from the user's current App Shortcuts. Never take a modifier
     // from an imported profile or store a second copy in approvals.
     #[serde(skip)]
     pub(super) shortcuts: BTreeSet<Chord>,
+    #[serde(skip)]
+    pub(super) mouse_hold: Option<mouse_shift::Hold>,
 }
 
 fn stamp(p: &Product, id: &str, shift: bool, program: &Program) -> Result<[u8; 32]> {
@@ -79,27 +83,34 @@ impl Automatic {
         }
     }
     // A dormant secondary layer alone must not start the input listener.
-    pub fn with_shortcuts(&self, shortcuts: BTreeSet<Chord>) -> Self {
+    pub fn with_links(&self, shortcuts: BTreeSet<Chord>, mouse: Option<mouse_shift::Hold>) -> Self {
         Self {
             shortcuts,
+            mouse_hold: mouse.filter(|h| self.mouse_shift.is_some_and(|link| h.matches(link))),
             ..self.clone()
         }
     }
+    pub(super) fn linked(&self) -> bool {
+        !self.shortcuts.is_empty() || self.mouse_hold.is_some()
+    }
     pub fn requested(&self, set: &Profiles) -> bool {
-        self.requested_with(set, !self.shortcuts.is_empty())
+        self.requested_with(set, self.linked())
+    }
+    fn active(map: &Approvals, set: &Profiles) -> bool {
+        map.contains_key(&set.selected)
+            || keymaps::member(set, &set.selected).is_some_and(|current| {
+                map.keys()
+                    .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
+            })
+    }
+    pub fn has_shift(&self, set: &Profiles) -> bool {
+        Self::active(&self.shifted, set)
     }
     pub fn requested_with(&self, set: &Profiles, linked: bool) -> bool {
-        let active = |map: &Approvals| {
-            map.contains_key(&set.selected)
-                || keymaps::member(set, &set.selected).is_some_and(|current| {
-                    map.keys()
-                        .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
-                })
-        };
-        active(&self.buttons) || (linked && active(&self.shifted))
+        Self::active(&self.buttons, set) || (linked && self.has_shift(set))
     }
     pub fn awaits_modifier(&self, p: &Product, lib: &Library, eight: bool) -> bool {
-        self.shortcuts.is_empty()
+        !self.linked()
             && keymaps::supported(p.model)
             && lib.products.get(&p.model).is_some_and(|set| {
                 let active = |shift| {

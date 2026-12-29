@@ -179,6 +179,7 @@ pub struct App {
         crate::catalog::levels::surround::Session,
     >,
     playback: std::collections::BTreeMap<u16, crate::catalog::onboard::local::Session>,
+    mouse_shifts: product_page::MouseShifts,
     playback_errors: std::collections::BTreeMap<u16, (String, String)>,
     wake: crate::wake::Wake,
     worker: Worker,
@@ -295,6 +296,7 @@ impl App {
             #[cfg(target_os = "linux")]
             app_audio: Default::default(),
             playback: Default::default(),
+            mouse_shifts: Default::default(),
             playback_errors: Default::default(),
             tray: None,
             notices: Default::default(),

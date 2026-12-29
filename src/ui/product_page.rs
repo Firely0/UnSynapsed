@@ -13,6 +13,7 @@ mod oled;
 mod pad_calibration;
 mod pod;
 mod special;
+pub(super) use special::MouseShifts;
 mod strokes;
 mod surfaces;
 mod switchblade;

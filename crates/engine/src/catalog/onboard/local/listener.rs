@@ -128,6 +128,58 @@ fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>
     Ok(opened)
 }
 
+/// Native mouse modifiers are never replacement triggers. Open just the
+/// descriptor-checked private array. On Linux a single hidraw endpoint can
+/// multiplex other report IDs, which are ignored without decoding them.
+pub(super) struct MouseInput(Device);
+impl MouseInput {
+    pub(super) fn open(pid: u16) -> Result<Self> {
+        let accept = |d: &[u8]| {
+            if reports::accepts_snapshot(d, 4, |n| n == 15) {
+                SPECIAL
+            } else {
+                0
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let mut list = Device::open(pid, accept)?;
+        #[cfg(not(target_os = "macos"))]
+        let mut list = open(pid, accept)?;
+        ensure!(list.len() == 1, "No compatible mouse key report");
+        Ok(Self(list.pop().unwrap().0))
+    }
+    fn read(&self, wait: bool, consume: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        let mut buf = [0; 256];
+        #[cfg(target_os = "macos")]
+        let n = self.0.read(&mut buf)?;
+        #[cfg(not(target_os = "macos"))]
+        let n = self.0.read_timeout(&mut buf, if wait { 32 } else { 0 })?;
+        if n == 0 {
+            #[cfg(target_os = "macos")]
+            if wait {
+                std::thread::park_timeout(std::time::Duration::from_millis(2));
+            }
+            return Ok(false);
+        }
+        if buf[0] == 4 {
+            ensure!(n == 16, "Unexpected special-key report");
+            consume(&buf[1..16])?;
+        }
+        Ok(true)
+    }
+    pub(super) fn flush(&self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        for _ in 0..256 {
+            if !self.read(false, &mut consume)? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Mouse input did not settle")
+    }
+    pub(super) fn wait(&self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.read(true, &mut consume).map(|_| ())
+    }
+}
+
 struct Source {
     device: Device,
     mask: u16,

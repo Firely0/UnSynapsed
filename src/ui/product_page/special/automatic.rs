@@ -84,7 +84,7 @@ impl App {
             return;
         }
         self.playback_errors.remove(&p.pid);
-        let linked = !self.shift_shortcuts(p.pid).is_empty();
+        let linked = !self.shift_shortcuts(p.pid).is_empty() || self.mouse_hold(p.pid).is_some();
         let approved = self
             .library
             .products
@@ -148,6 +148,8 @@ impl App {
             .filter_map(|(&pid, a)| {
                 if a.paused
                     || self.playback.contains_key(&pid)
+                    // Don't take over the keypad twice while the mouse opens.
+                    || self.opening_mouse_link(pid)
                     || !self.hardware.connected.contains(&pid)
                     || self.hardware.radios.contains_key(&pid)
                     || !local::supported(pid)
@@ -160,8 +162,10 @@ impl App {
                 let p = PRODUCTS.get(&pid)?;
                 let set = self.library.products.get(&p.model)?;
                 let keys = self.shift_shortcuts(pid);
-                (self.playback_error(p).is_none() && a.requested_with(set, !keys.is_empty()))
-                    .then_some((pid, keys))
+                let mouse = self.mouse_hold(pid);
+                (self.playback_error(p).is_none()
+                    && a.requested_with(set, !keys.is_empty() || mouse.is_some()))
+                .then_some((pid, keys, mouse))
             })
             .collect::<Vec<_>>();
         // A locked or elevated desktop cannot accept playback. Poll only
@@ -171,7 +175,7 @@ impl App {
             _ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
-        for (pid, keys) in candidates {
+        for (pid, keys, mouse) in candidates {
             let p = &PRODUCTS[&pid];
             let eight =
                 inputs::stick_preference(p, &self.library.products[&p.model]).unwrap_or(false);
@@ -180,7 +184,7 @@ impl App {
                 &self.library,
                 eight,
                 self.worker.input_mode(),
-                &self.local_approvals()[&pid].with_shortcuts(keys),
+                &self.local_approvals()[&pid].with_links(keys, mouse),
             ) {
                 Ok(Some(session)) => {
                     self.playback.insert(pid, session);
@@ -249,11 +253,12 @@ impl App {
             ui.label(trf!("Saved, inactive · {0}", notice(msg)));
         }
         if let Some(a) = self.local_approvals().get(&p.pid)
-            && self
-                .library
-                .products
-                .get(&p.model)
-                .is_some_and(|s| a.requested_with(s, !self.shift_shortcuts(p.pid).is_empty()))
+            && self.library.products.get(&p.model).is_some_and(|s| {
+                a.requested_with(
+                    s,
+                    !self.shift_shortcuts(p.pid).is_empty() || a.mouse_shift.is_some(),
+                )
+            })
             && (a.paused || self.playback_error(p).is_some())
         {
             let label = if a.paused {

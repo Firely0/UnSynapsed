@@ -32,6 +32,7 @@ impl Recovery {
 impl App {
     pub(super) fn stop_playback_for_exit(&mut self) -> bool {
         let mut released = self.shortcuts.stop_for_exit();
+        self.mouse_shifts = Default::default();
         // Local playback is independent of the desktop shortcuts. Join
         // every session now, while its worker can still restore input mode.
         // Dropping the sessions after installer handoff loses these results.

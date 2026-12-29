@@ -643,6 +643,25 @@ mod tests {
     const FOUND: [u8; 8] = [5, 0x37, 2, 1, 0, 232, 0, 0];
 
     #[test]
+    fn mouse_hypershift_requires_an_awake_unambiguous_private_report() -> Result<()> {
+        use crate::catalog::{onboard::local::mouse_shift::Source, units::Unit};
+        let unit = Unit::new(DOCK, b"dock", 1);
+        let check = |list: Inventory| Source::identify(unit, Some(&list)).map(|s| s.mouse());
+        assert_eq!(check(Inventory::parse(DOCK, &ACTIVE)?), Some(DONGLE));
+        assert!(Source::identify(unit, None).is_none());
+        assert_eq!(check(Inventory::parse(DOCK_PRO, &ACTIVE)?), None);
+        for data in [
+            EMPTY,
+            SLEEP,
+            [2, 1, 0, 232, 1, 2, 0xc7],
+            [2, 1, 0, 0xa8, 0, 255, 255],
+        ] {
+            assert_eq!(check(Inventory::parse(DOCK, &data)?), None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_confirmed_mouse_radios() {
         let mut seen = std::collections::BTreeSet::new();
         for &(pid, _) in MICE {

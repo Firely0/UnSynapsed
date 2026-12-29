@@ -26,6 +26,7 @@ pub(crate) mod dpi;
 mod listener;
 pub use diagnostic::special_input_diagnostic;
 mod maps;
+pub mod mouse_shift;
 pub mod record_switch;
 pub use listener::{
     MagneticInput, SpeakerInput, StandEvent, StandInput, SurfaceEvent, SurfaceInput, TravelInput,
@@ -233,11 +234,10 @@ fn rules_for(
     auto: Option<&Automatic>,
 ) -> (Vec<Rule>, Vec<String>) {
     let (mut rules, mut issues) = rules_for_layer(p, set, name, macros, eight, auto, false);
-    // Only a local modifier or a separately enabled device shortcut may
-    // activate this layer. Both paths still require individual approvals.
+    // The modifier may be local or linked. Each shifted key still needs
+    // its own approval, independent of the source of the modifier.
     if rules.iter().any(|r| r.program == Program::Modifier)
-        || auto.is_some_and(|a| !a.shortcuts.is_empty())
-            && crate::product::keymaps::supported(p.model)
+        || auto.is_some_and(Automatic::linked) && crate::product::keymaps::supported(p.model)
     {
         let (secondary, errors) = rules_for_layer(p, set, name, macros, eight, auto, true);
         issues.extend(errors);
@@ -398,13 +398,15 @@ fn selected_rules(
 /// may be held together without releasing one another.
 struct ShiftLinks {
     allowed: BTreeSet<Chord>,
+    mouse: Option<mouse_shift::Hold>,
     holds: Mutex<BTreeMap<Chord, DeviceHold>>,
     started: Instant,
 }
 impl ShiftLinks {
-    fn new(allowed: BTreeSet<Chord>) -> Self {
+    fn new(plan: &Automatic) -> Self {
         Self {
-            allowed,
+            allowed: plan.shortcuts.clone(),
+            mouse: plan.mouse_hold.clone(),
             holds: Mutex::default(),
             started: Instant::now(),
         }
@@ -424,6 +426,10 @@ impl ShiftLinks {
         };
         holds.retain(|_, hold| hold.pressed());
         !holds.is_empty()
+            || self
+                .mouse
+                .as_ref()
+                .is_some_and(|mouse| mouse.pressed(self.started))
     }
 }
 
@@ -530,10 +536,10 @@ impl Session {
         let checked = checked | automatic;
         let mut control = Control::automatic(automatic);
         if let Some(plan) = auto
-            && !plan.shortcuts.is_empty()
+            && plan.linked()
             && crate::product::keymaps::supported(p.model)
         {
-            control.links = Some(ShiftLinks::new(plan.shortcuts.clone()));
+            control.links = Some(ShiftLinks::new(plan));
         }
         let state = Arc::new(control);
         let ctl = state.clone();
@@ -558,11 +564,13 @@ impl Session {
             worker: Some(worker),
         }))
     }
-    pub fn shortcuts_current(&self, keys: &BTreeSet<Chord>) -> bool {
+    pub fn links_current(&self, keys: &BTreeSet<Chord>, mouse: Option<&mouse_shift::Hold>) -> bool {
         self.state
             .links
             .as_ref()
-            .map_or(keys.is_empty(), |l| l.allowed == *keys)
+            .map_or(keys.is_empty() && mouse.is_none(), |l| {
+                l.allowed == *keys && l.mouse.as_ref() == mouse
+            })
     }
     pub fn hold_shift(&self, registry: &Registry, key: Chord, at: Instant) {
         if self.playing()
