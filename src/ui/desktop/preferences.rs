@@ -1838,7 +1838,14 @@ impl App {
                 && enabled
                 && let Some(feed) = self.worker.chroma.get()
             {
-                caption(ui, feed.status());
+                let status = feed.status();
+                // App names are supplied by games and may themselves match
+                // UI messages. Translate only our own startup and error text.
+                if status.starts_with("Connected · ") {
+                    caption(ui, status);
+                } else {
+                    caption(ui, notice(status));
+                }
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }

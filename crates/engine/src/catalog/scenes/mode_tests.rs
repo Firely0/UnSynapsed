@@ -892,6 +892,35 @@ fn ambient_backlight(pid: u16, [rows, cols]: [u8; 2]) -> Result<(Player, Rc<RefC
 }
 
 #[test]
+fn blackwidow_pro_ambient_uses_only_mapped_rows_of_the_reported_region() -> Result<()> {
+    use crate::studio::ambient::{Grid, TILES};
+    let (mut player, state) = ambient_backlight(0x28d, [9, 24])?;
+    let grid = Grid([[9, 24, 48]; TILES]);
+    player.frame_in(&mut ambient::Batch::synthetic(player.token, AREA, grid))?;
+    player.restore()?;
+    let writes = &state.borrow().writes;
+    let rows: Vec<_> = writes.iter().filter(|w| w[1] == 3).collect();
+    assert_eq!(rows.len(), 8);
+    for (index, row) in rows.into_iter().enumerate() {
+        assert_eq!(row[4..7], [index as u8, 0, 23]);
+    }
+    for (pid, shape, paired) in [
+        (0x28d, [9, 23], false),
+        (0x28d, [24, 9], false),
+        (0x28d, [9, 24], true),
+        (0x26c, [9, 24], false),
+    ] {
+        let (mut link, state) = device(pid, &[3]);
+        state.borrow_mut().paired = paired;
+        state.borrow_mut().regions = vec![5, 1, 3, shape[0], shape[1]];
+        let capture = Panel::capture(&mut link, &Default::default());
+        assert!(!capture.is_ok_and(|(panel, _, _)| panel.frame_check().is_ok()));
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn same_native_group_keeps_one_wake_when_transfer_times_diverge() -> Result<()> {
     use crate::{
         live_effects::LiveEffects,

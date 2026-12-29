@@ -159,18 +159,42 @@ async fn listen(socket: Listener, feed: Feed, mut stop: oneshot::Receiver<()>) -
     }
 }
 
+fn discovery_error(error: io::Error) -> io::Error {
+    let message = match error.kind() {
+        io::ErrorKind::AddrInUse => {
+            "Port 54235 is in use. Close the other Chroma server, then turn game lighting off and on."
+        }
+        io::ErrorKind::PermissionDenied => {
+            "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently."
+        }
+        _ => return error,
+    };
+    io::Error::new(error.kind(), message)
+}
+
 pub(super) fn serve(feed: Feed, stop: oneshot::Receiver<()>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    LocalSet::new().block_on(&runtime,async {
-        let socket=Listener::bind(DISCOVERY).map_err(|e|{
-            if e.kind()==io::ErrorKind::AddrInUse{
-                io::Error::new(e.kind(),"Port 54235 is in use. Close the other Chroma server, then turn game lighting off and on.")
-            }else{e}
-        })?;
-        listen(socket,feed,stop).await
+    LocalSet::new().block_on(&runtime, async {
+        let socket = Listener::bind(DISCOVERY).map_err(discovery_error)?;
+        listen(socket, feed, stop).await
     })
+}
+
+#[test]
+fn discovery_denial_explains_the_reserved_port_without_assuming_a_conflict() {
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::AddrInUse] {
+        let error = discovery_error(kind.into());
+        assert_eq!(error.kind(), kind);
+        assert!(error.to_string().contains(&DISCOVERY.to_string()));
+        assert_eq!(
+            error.to_string().contains("Ambient"),
+            kind == io::ErrorKind::PermissionDenied
+        );
+    }
+    let original = io::Error::from_raw_os_error(1234);
+    assert_eq!(discovery_error(original).raw_os_error(), Some(1234));
 }
 
 #[cfg(any(test, feature = "test-support"))]

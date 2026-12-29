@@ -163,6 +163,7 @@
   "Accept video call": "Aceitar chamada de vídeo",
   "Access allowed": "Acesso permitido",
   "Access denied": "Acesso negado",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "Acesso negado à porta local 54235. Feche os outros servidores Chroma e verifique se a porta está reservada antes de reiniciar a iluminação dos jogos. A iluminação ambiente funciona de forma independente.",
   "Accessory": "Acessório",
   "Acknowledgement lost": "Confirmação de recebimento perdida",
   "Action": "Ação",

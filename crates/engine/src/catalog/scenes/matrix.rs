@@ -122,9 +122,9 @@ fn verify(
         }
         return Ok(());
     }
-    // The 022B and 0298 captures are for the direct USB backlight.
+    // These captures are for the direct USB backlight.
     // A different selector or another region cannot share this map.
-    if matches!(l.pid, 0x022b | 0x0298) {
+    if matches!(l.pid, 0x022b | 0x028d | 0x0298) {
         if tx != 0x1f || l.io.paired_receiver().is_some() {
             return Err(FrameIssue::Unverified);
         }
@@ -210,6 +210,12 @@ fn verify(
                     && id == 5
                     && dimensions == [6, 22]
                     && (layout.rows, layout.cols) == (6, 18));
+            // #69: BlackWidow V4 Pro advertises 9 x 24, but its regional
+            // LED tables use only rows 0..7. Never enlarge the output map.
+            let captured = captured
+                || (l.pid == 0x028d
+                    && dimensions == [9, 24]
+                    && (layout.rows, layout.cols) == (8, 24));
             if (keyboard || !dimensions.contains(&0))
                 && !captured
                 && dimensions != [layout.cols, layout.rows]

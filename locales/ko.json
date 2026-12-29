@@ -163,6 +163,7 @@
   "Accept video call": "영상 통화 받기",
   "Access allowed": "접근 허용됨",
   "Access denied": "접근 거부됨",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "로컬 포트 54235에 대한 액세스가 거부되었습니다. 다른 Chroma 서버를 닫고 포트가 예약되어 있는지 확인한 후 게임 조명을 다시 시작하세요. 앰비언트 조명은 별도로 작동합니다.",
   "Accessory": "액세서리",
   "Acknowledgement lost": "수신 확인이 누락됨",
   "Action": "동작",

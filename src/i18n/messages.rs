@@ -555,6 +555,7 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         || matches!(
             pattern.key,
             "The pad now reports {0}."
+                | "Game lighting stopped. {0}"
                 | "Could not read the current setting ({0})."
                 | "Advanced Shortcut Control input release: {0}; restoration: {1}"
                 | "Advanced Shortcut Control input: {0}; restore: {1}"
@@ -720,8 +721,13 @@ mod tests {
     #[test]
     fn lighting_failures_keep_each_device_and_its_readback_separate() {
         let levels = "[22, 15, 36]";
+        let port = "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.";
         for &lang in Language::ALL {
             lang.activate();
+            assert_eq!(
+                notice(format!("Game lighting stopped. {port}")),
+                trf!("Game lighting stopped. {0}", tr(port))
+            );
             assert_eq!(
                 notice(format!(
                     "Could not confirm lighting restoration.\n\nShared ARGB discovery failed: Inactive ARGB port\nStored wheel, logo and underglow brightness differ: {levels}\nTimeout"

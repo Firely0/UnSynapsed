@@ -163,6 +163,7 @@
   "Accept video call": "Görüntülü aramayı kabul et",
   "Access allowed": "Erişime izin verildi",
   "Access denied": "Erişim reddedildi",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "Yerel 54235 bağlantı noktasına erişim reddedildi. Oyun aydınlatmasını yeniden başlatmadan önce diğer Chroma sunucularını kapatın ve bağlantı noktasının ayrılmış olup olmadığını kontrol edin. Ortam aydınlatması bağımsız çalışır.",
   "Accessory": "Aksesuar",
   "Acknowledgement lost": "Alındı onayı kayboldu",
   "Action": "Eylem",

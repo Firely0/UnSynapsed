@@ -163,6 +163,7 @@
   "Accept video call": "รับสายวิดีโอ",
   "Access allowed": "อนุญาตให้เข้าถึง",
   "Access denied": "ปฏิเสธการเข้าถึง",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "การเข้าถึงพอร์ตภายในเครื่อง 54235 ถูกปฏิเสธ ปิดเซิร์ฟเวอร์ Chroma อื่นและตรวจสอบว่ามีการจองพอร์ตไว้หรือไม่ก่อนเริ่มระบบไฟเกมใหม่ ไฟตามบรรยากาศทำงานแยกต่างหาก",
   "Accessory": "อุปกรณ์เสริม",
   "Acknowledgement lost": "ไม่ได้รับการยืนยัน",
   "Action": "การทำงาน",

@@ -163,6 +163,7 @@
   "Accept video call": "Прийняти відеовиклик",
   "Access allowed": "Доступ дозволено",
   "Access denied": "У доступі відмовлено",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "Доступ до локального порту 54235 заборонено. Закрийте інші сервери Chroma й перевірте, чи не зарезервовано порт, перш ніж перезапускати ігрове підсвічування. Фонове підсвічування працює незалежно.",
   "Accessory": "Аксесуар",
   "Acknowledgement lost": "Підтвердження не отримано",
   "Action": "Дія",

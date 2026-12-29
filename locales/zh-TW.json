@@ -163,6 +163,7 @@
   "Accept video call": "接聽視訊通話",
   "Access allowed": "允許存取",
   "Access denied": "拒絕存取",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "存取本機連接埠 54235 遭拒。請關閉其他 Chroma 伺服器並檢查該連接埠是否已保留，然後重新啟動遊戲燈效。環境燈效可獨立運作。",
   "Accessory": "配件",
   "Acknowledgement lost": "未收到確認回應",
   "Action": "動作",

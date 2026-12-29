@@ -843,6 +843,8 @@ The dedicated mouse and dock editors remember confirmed changes separately on th
 2. Launch a game or app that uses the [Chroma REST API](https://assets.razerzone.com/dev_portal/REST/html/index.html). Keep UnSynapsed running, including in the tray. Settings shows connected apps and whether they are sending colors.
 3. Exit the game or turn off **Allow Chroma game lighting** to resume your previous lighting where the device permits it. A stalled game session expires after 15 seconds without a valid request. If another controller has changed a zone, UnSynapsed leaves that change alone.
 
+Ambient screen lighting works without **Allow Chroma game lighting**. If Windows denies access to local port 54235 (error 10013), close other Chroma servers and check whether Windows has reserved the port. Turn game lighting off and back on to retry. Leave it off if you only use Ambient.
+
 Games have priority over background lighting apps. Among clients of the same type, the newest session sending colors to a device takes priority. Editing lighting yourself takes that device back from the current game. Automatic brightness rules can also take precedence.
 
 Support depends on a live lighting route for each device. Keyboard, mouse, headset, mouse mat, keypad and Chroma Link effects use the available LEDs or zones. A connected game can send colors even if no device can display them. Game colors never go into onboard profiles. The lighting service does not capture keyboard or mouse input.

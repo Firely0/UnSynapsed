@@ -163,6 +163,7 @@
   "Accept video call": "ビデオ通話に応答",
   "Access allowed": "アクセス許可",
   "Access denied": "アクセス拒否",
+  "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.": "ローカルポート 54235 へのアクセスが拒否されました。他の Chroma サーバーを終了し、ポートが予約されていないか確認してからゲームライティングを再起動してください。アンビエントは独立して動作します。",
   "Accessory": "アクセサリ",
   "Acknowledgement lost": "受信確認が届きませんでした",
   "Action": "アクション",
