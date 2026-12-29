@@ -708,6 +708,8 @@ Use one RGB controller per device. To leave a device to OpenRGB, [turn off light
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
+On some Basilisk V3 X HyperSpeed receivers (USB ID `00B9`), the wheel reports its live color when asked for slot 1. In this case the review warns that the previous stored color is unavailable. Make a note of the old color before confirming. The mouse can acknowledge the save, but UnSynapsed cannot verify or undo it. Exit UnSynapsed, then turn the mouse off and on to check what it kept. To change it back, select the old color and save it again.
+
 Under **Lighting → Open Studio**, select the keyboard and click a key. If you see only **Backlight**, check the message above the canvas and choose **Check lighting again**. The keyboard must report a recognized layout, matching LED dimensions and custom frame support. **Offline preview** lets you edit individual keys locally while live control is unavailable.
 
 Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.

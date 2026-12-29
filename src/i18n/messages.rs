@@ -621,6 +621,27 @@ fn translate(text: &str, depth: u8) -> String {
     {
         return location;
     }
+    // Static color reviews have no previous value on an acknowledgement-only
+    // connection. Match a known zone and a complete RGB value in either form.
+    if !text.contains('\n')
+        && let Some((zone, changes)) = text.split_once(" · ")
+        && zone.ends_with(" effect")
+        && let Some(label) = Language::current().translation(zone)
+    {
+        let (before, after) = changes
+            .split_once(" → ")
+            .map_or((None, changes), |(a, b)| (Some(a), b));
+        if let Some(rgb) = after.strip_prefix("Static #")
+            && rgb.len() == 6
+            && rgb.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let after = translate(after, depth + 1);
+            return match before {
+                Some(value) => format!("{label} · {} → {after}", translate(value, depth + 1)),
+                None => format!("{label} · {after}"),
+            };
+        }
+    }
     // Automatic and PWM fan reports put the mode before a numeric reading.
     if let Some((mode, reading)) = text.split_once(" · ")
         && matches!(
@@ -743,6 +764,51 @@ mod tests {
                     ),
                     tr("Timeout"),
                 )
+            );
+        }
+        Language::English.activate();
+    }
+
+    #[test]
+    fn wheel_save_warning_keeps_the_slot_device_and_rgb_value() {
+        let warning = "This mouse only acknowledges the command. UnSynapsed cannot read, verify or restore the stored color. To undo this change, select the old color and save it again.";
+        let device = "Basilisk V3 X HyperSpeed (1532:00B9)";
+        for &lang in Language::ALL {
+            lang.activate();
+            let text = notice(format!(
+                "Save the static color from “Studio” to {device}, onboard slot 1 (Default)?\n\nWheel effect · Static #123ABC\n\n{warning}"
+            ));
+            assert!(
+                text.starts_with(&trf!(
+                    "Save the static color from “{0}” to {1}, onboard slot {2} ({3})?",
+                    "Studio",
+                    device,
+                    1,
+                    "Default"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "{} · {}",
+                    tr("Wheel effect"),
+                    trf!("Static #{0}", "123ABC")
+                )),
+                "{text}"
+            );
+            assert!(text.ends_with(&tr(warning)), "{text}");
+            assert_eq!(
+                notice("Logo effect · Static #FFFFFF → Static #123ABC"),
+                format!(
+                    "{} · {} → {}",
+                    tr("Logo effect"),
+                    trf!("Static #{0}", "FFFFFF"),
+                    trf!("Static #{0}", "123ABC")
+                )
+            );
+            assert_eq!(
+                notice("My effect · Static #123ABC"),
+                "My effect · Static #123ABC"
             );
         }
         Language::English.activate();

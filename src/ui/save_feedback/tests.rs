@@ -46,6 +46,45 @@ fn submit(app: &mut App, script: &Script, c: Change) -> RequestId {
 }
 
 #[test]
+fn a_live_wheel_color_cannot_verify_a_slot_save() {
+    let pid = 0x00b9;
+    // The live GET can match the requested color even when the slot is
+    // inaccessible. Only a verified addressed write can produce Stored.
+    let readings = || {
+        Ok(vec![(
+            Control::Effect {
+                tx: 0x1f,
+                zone: 1,
+                mask: 0x10b,
+            },
+            Ok(Value::Effect(1, [1, 2, 3])),
+        )])
+    };
+    let mut event = crate::worker::Delivery {
+        completed: None,
+        status: None,
+        write: Some(WriteEvidence::Sent),
+        reply: Reply::UnverifiedLighting(pid, Some(1), readings()),
+    };
+    assert_eq!(
+        Operation::Acknowledge.result(pid, &event),
+        Some(Outcome::Acknowledged)
+    );
+    assert_eq!(Operation::StaticColor(1).result(pid, &event), None);
+    event.reply = Reply::QuickLighting(pid, Some(1), readings());
+    assert_eq!(
+        Operation::StaticColor(1).result(pid, &event),
+        Some(Outcome::Stored(1))
+    );
+    event.reply = Reply::UnverifiedLighting(pid, Some(1), Err("Connection lost".into()));
+    event.write = None;
+    assert_eq!(
+        Operation::Acknowledge.result(pid, &event),
+        Some(Outcome::Uncertain)
+    );
+}
+
+#[test]
 fn local_brightness_and_the_device_result_remain_distinct() {
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();

@@ -200,8 +200,56 @@ fn tartarus_v2_effect(b: &mut Vec<u8>) {
     }
 }
 
+// #70: the 00B9 wheel sometimes retains a previous one-color palette
+// and speed in the fixed-size Off/Spectrum report. Normalize only the
+// observed unused fields. In particular, never repair a selector mismatch.
+fn normalize_wheel(b: &mut Vec<u8>) {
+    if b.len() == 12 && matches!(b[..], [0, 1, 0 | 3, 1, 40, 1, ..]) {
+        b.truncate(6);
+        b[3..].fill(0);
+    }
+}
+
+pub(super) enum ColorRead {
+    Stored(Value),
+    // An exact live echo can guard a manual save. It is never the previous
+    // slot value, and cannot be used to verify, undo or replay a write.
+    LiveEcho(Vec<u8>),
+}
+
+/// #70: a power cycle with the app closed confirmed the wheel SET, even
+/// though this receiver answers the slot 1 GET with a slot 0 report.
+/// Keep all other callers (especially full-profile writes) strictly addressed.
+pub(super) fn read_static_color(l: &mut Link, control: Control, slot: u8) -> Result<ColorRead> {
+    if let Control::Effect {
+        tx: 0x1f,
+        zone: 1,
+        mask,
+    } = control
+        && (l.pid, slot) == (0x00b9, 1)
+        && l.io.paired_receiver().is_none()
+    {
+        let bytes = effect_report(l, 0x1f, slot, 1)?;
+        if matches!(bytes.len(), 6 | 9 | 12) && bytes.starts_with(&[0, 1]) {
+            let mut live = bytes.clone();
+            normalize_wheel(&mut live);
+            let value = super::presets::decode(&live, mask, 0, 1)?;
+            ensure!(
+                super::presets::supported(mask, value),
+                "Unknown lighting options. Select a standard effect before replacing this zone."
+            );
+            return Ok(ColorRead::LiveEcho(bytes));
+        }
+        return super::presets::decode(&bytes, mask, slot, 1).map(ColorRead::Stored);
+    }
+    control.read_at(l, slot).map(ColorRead::Stored)
+}
+
 fn effect_report(l: &mut Link, tx: u8, slot: u8, zone: u8) -> Result<Vec<u8>> {
     let mut b = l.request(tx, 15, 0x82, 80, &[slot, zone])?;
+    if (l.pid, tx, slot, zone) == (0x00b9, 0x1f, 0, 1) && l.io.paired_receiver().is_none() {
+        normalize_wheel(&mut b);
+    }
     // BlackWidow V4 Pro (#20) can return one unused RGB triplet on the
     // live keyboard backlight. Synapse's Spectrum decoder ignores that
     // color and its encoder sends none. The RGB bytes were not in the
@@ -930,6 +978,46 @@ mod tests {
             io: Box::new(Reply(bytes, [0; 90])),
         };
         effect_report(&mut link, 0x1f, 0, 5)
+    }
+
+    #[test]
+    fn basilisk_x_wheel_normalizes_only_the_observed_live_options() -> Result<()> {
+        fn read(pid: u16, tx: u8, zone: u8, slot: u8, bytes: &'static [u8]) -> Result<Value> {
+            let mut link = Link {
+                pid,
+                io: Box::new(Reply(bytes, [0; 90])),
+            };
+            Control::Effect {
+                tx,
+                zone,
+                mask: 0x10b,
+            }
+            .read_at(&mut link, slot)
+        }
+        const CYCLING: &[u8] = &[0, 1, 3, 1, 40, 1, 20, 40, 60, 0, 0, 0];
+        assert_eq!(read(0xb9, 0x1f, 1, 0, CYCLING)?, Value::Effect(3, [0; 3]));
+        assert_eq!(
+            read(0xb9, 0x1f, 1, 0, &[0, 1, 0, 1, 40, 1, 3, 2, 1, 0, 0, 0])?,
+            Value::Effect(0, [0; 3])
+        );
+        for bytes in [
+            &CYCLING[..11],
+            &[0, 1, 1, 1, 40, 1, 1, 2, 3, 0, 0, 0],
+            &[0, 1, 3, 1, 40, 2, 1, 2, 3, 0, 0, 0],
+            &[1, 1, 3, 1, 40, 1, 1, 2, 3, 0, 0, 0],
+        ] {
+            assert!(read(0xb9, 0x1f, 1, 0, bytes).is_err());
+        }
+        for (pid, tx, slot, zone) in [
+            (0xb9, 0x1f, 1, 1),
+            (0xba, 0x1f, 0, 1),
+            (0xaa, 0x1f, 0, 1),
+            (0xb9, 0, 0, 1),
+            (0xb9, 0x1f, 0, 4),
+        ] {
+            assert!(read(pid, tx, zone, slot, CYCLING).is_err());
+        }
+        Ok(())
     }
 
     #[test]

@@ -56,7 +56,7 @@ impl Session {
                 Ok(
                     Reply::Controls(_, rows)
                     | Reply::QuickLighting(_, _, rows)
-                    | Reply::UnverifiedLighting(_, rows),
+                    | Reply::UnverifiedLighting(_, _, rows),
                 ) if rows.is_ok() => {
                     *rows = Err("The active profile changed. Read controls again.".into());
                 }

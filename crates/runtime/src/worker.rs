@@ -381,7 +381,7 @@ pub enum Reply {
     ),
     StaticColorReview(u16, Result<crate::catalog::quick_lighting::Plan, String>),
     QuickLighting(u16, Option<u8>, Result<crate::catalog::Readings, String>),
-    UnverifiedLighting(u16, Result<crate::catalog::Readings, String>),
+    UnverifiedLighting(u16, Option<u8>, Result<crate::catalog::Readings, String>),
     Wheel(
         u16,
         Result<Box<crate::wheel::Snapshot>, String>,
@@ -3550,7 +3550,7 @@ impl Session {
                         .inspect_err(|_| *write = Some(WriteEvidence::Sent)))
                     .map_err(|e| device_error(e, status));
                 return Ok(if write_only {
-                    Reply::UnverifiedLighting(pid, result)
+                    Reply::UnverifiedLighting(pid, stored, result)
                 } else {
                     Reply::QuickLighting(pid, stored, result)
                 });

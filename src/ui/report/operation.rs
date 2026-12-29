@@ -542,7 +542,7 @@ impl Completed {
             Reply::Controls(id, result)
             | Reply::QuickLighting(id, _, result)
             | Reply::StreamLevel(id, _, result)
-            | Reply::UnverifiedLighting(id, result)
+            | Reply::UnverifiedLighting(id, _, result)
                 if *id == pid =>
             {
                 match result {

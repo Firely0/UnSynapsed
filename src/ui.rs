@@ -1666,16 +1666,18 @@ impl App {
                         }
                     }
                 }
-                Reply::UnverifiedLighting(pid, result) => {
+                Reply::UnverifiedLighting(pid, slot, result) => {
                     let ok = result.is_ok();
-                    if ok {
+                    if ok && slot.is_none() {
                         self.studio.preview_succeeded(pid);
                     }
                     self.hardware.received(pid, result);
                     if ok && self.hardware.selected == Some(pid) {
-                        self.hardware.message =
+                        self.hardware.message = if slot.is_some() {
+                            "The mouse acknowledged the command. With UnSynapsed closed, turn the mouse off and on to check the color."
+                        } else {
                             "Lighting command acknowledged. Check the device for the result."
-                                .into();
+                        }.into();
                     }
                 }
                 Reply::QuickLighting(pid, slot, result) => {

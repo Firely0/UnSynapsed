@@ -4292,6 +4292,133 @@ mod tests {
     }
 
     #[test]
+    fn basilisk_x_static_save_requires_a_reviewed_stable_echo_and_never_retries() -> Result<()> {
+        use super::quick_lighting::StaticColor;
+        use crate::link::Transport;
+
+        struct Mouse(Simulated, bool);
+        impl Transport for Mouse {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                self.0.send(b)?;
+                if self.1 && b[6..11] == [15, 2, 1, 1, 1] {
+                    bail!("Lost wheel acknowledgement")
+                }
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.0.recv()
+            }
+        }
+        let pid = 0xb9;
+        let color = [1, 2, 3];
+        let request = StaticColor {
+            pid,
+            slot: crate::model::Slot::named(1, "Default"),
+            profile: "Local".into(),
+            color,
+        };
+        for scenario in [
+            "stored",
+            "ack",
+            "lost",
+            "live",
+            "slot",
+            "twin",
+            "wrong-zone",
+            "short",
+            "palette",
+            "stream",
+        ] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            let live = Value::Effect(1, color);
+            let control = Control::Effect {
+                tx: 0x1f,
+                zone: 1,
+                mask: 0x10b,
+            };
+            let report = match scenario {
+                "stored" => vec![1, 1, 3, 0, 0, 0],
+                "short" => vec![0, 1, 3],
+                "palette" => vec![0, 1, 1, 0, 0, 1],
+                "wrong-zone" => vec![0, 4, 3, 0, 0, 0],
+                "stream" => vec![0, 1, 8, 0, 0, 0],
+                "ack" => vec![0, 1, 3, 1, 40, 1, 10, 20, 30, 0, 0, 0],
+                _ => presets::data(0, 1, live)?,
+            };
+            sim.values.insert((0, 4, 0, 0), vec![0, 0]);
+            sim.values.insert((15, 0, 0, 0), vec![1, 1, 1, 1, 1]);
+            sim.values.insert((15, 2, 0, 1), presets::data(0, 1, live)?);
+            sim.values.insert((15, 2, 1, 1), report);
+            let allowed = vec![
+                (Control::Zone { tx: 0x1f, zone: 1 }, Value::Brightness(127)),
+                (control, live),
+            ];
+            let mut session = Session::from_controls(
+                Link {
+                    pid,
+                    io: Box::new(Mouse(sim, scenario == "lost")),
+                },
+                allowed,
+                None,
+            );
+            let review = session.review_static_color(request.clone());
+            assert!(writes.borrow().is_empty());
+            if matches!(scenario, "wrong-zone" | "short" | "palette" | "stream") {
+                assert!(review.is_err(), "{scenario}");
+                continue;
+            }
+            let mut plan = review.with_context(|| scenario)?;
+            let unverified = scenario != "stored";
+            assert_eq!(plan.write_only(), unverified);
+            assert_eq!(
+                plan.confirmation()
+                    .contains("cannot read, verify or restore"),
+                unverified
+            );
+            assert!(plan.live_edits().is_empty() && plan.observed_edits().is_empty());
+            assert!(plan.matches_preferences(None, Some(live)));
+            assert!(!plan.matches_preferences(None, Some(Value::Effect(1, [4; 3]))));
+            // No amount of successful probing authorizes the write.
+            assert!(session.apply_quick_lighting(plan).is_err());
+            assert!(writes.borrow().is_empty());
+            plan = session.review_static_color(request.clone())?;
+            plan.approve_storage();
+            if matches!(scenario, "live" | "slot") {
+                let (l, _) = session.0.as_mut().unwrap();
+                let selector = u8::from(scenario == "slot");
+                l.request(0x1f, 15, 2, 6, &[selector, 1, 3, 0, 0, 0])?;
+                writes.borrow_mut().clear();
+            }
+            let mut evidence = None;
+            let run = || session.apply_quick_lighting_observed(plan, &mut evidence);
+            let result = if scenario == "twin" {
+                units::Scope::Device(units::Unit::new(pid, b"twin", 1)).run(run)
+            } else {
+                run()
+            };
+            if matches!(scenario, "twin" | "live" | "slot") {
+                assert!(result.is_err() && writes.borrow().is_empty(), "{scenario}");
+                assert!(matches!(evidence, Some(WriteEvidence::NotSent)));
+                continue;
+            }
+            if scenario == "lost" {
+                assert!(result.is_err() && evidence.is_none());
+            } else {
+                result?;
+                if unverified {
+                    assert!(matches!(evidence, Some(WriteEvidence::Sent)));
+                }
+            }
+            assert_eq!(
+                *writes.borrow(),
+                [vec![0x1f, 15, 2, 1, 1, 1, 0, 0, 1, 1, 2, 3]]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn static_color_review_only_changes_restorable_effects_on_the_reviewed_slot() -> Result<()> {
         use super::quick_lighting::StaticColor;
         use crate::link::Transport;

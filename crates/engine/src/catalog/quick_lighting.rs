@@ -1,8 +1,9 @@
 //! Quick edits target live decorative zones, or the keyboard's own
 //! brightness control when the only zone is its backlight.
-//! Saving a verified static color to a slot needs its own review and
+//! Saving a static color to a slot needs its own review and
 //! confirmation. A temporary keyboard frame is never saved or replayed.
 //! A linked 2023 Blade 16 can also include its separately verified lid zone.
+use super::onboard_settings::{ColorRead, read_static_color};
 use super::{
     Change, Control, Link, PRODUCTS, Session, Value, effect_control, onboard, presets, regions,
     scenes, system::static_frame, units,
@@ -293,7 +294,7 @@ impl Zone {
     }
 }
 /// A request to inspect a slot. An onboard brightness capability only
-/// permits the probe. The slot must confirm each effect independently.
+/// permits the probe. It does not by itself establish write support.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaticColor {
     pub pid: u16,
@@ -328,6 +329,7 @@ struct Stored {
     unit: Option<units::Unit>,
     mode: onboard::LightingMode,
     live: Value,
+    echo: Option<(Control, Vec<u8>)>,
     approved: bool,
 }
 
@@ -646,6 +648,9 @@ impl Plan {
     /// The reviewed gesture may be a preview that differs from what is on
     /// disk. This compares the intended values only, never device readback.
     pub fn matches_preferences(&self, level: Option<u8>, effect: Option<Value>) -> bool {
+        if let Some(request) = self.storage() {
+            return effect == Some(Value::Effect(1, request.color));
+        }
         if let Some((_, _, value)) = self.shared_argb {
             return effect == Some(value);
         }
@@ -667,7 +672,7 @@ impl Plan {
     }
 
     pub fn write_only(&self) -> bool {
-        self.write_only.is_some()
+        self.write_only.is_some() || self.stored.as_ref().is_some_and(|s| s.echo.is_some())
     }
     pub fn external(&self) -> bool {
         self.write_only()
@@ -686,6 +691,16 @@ impl Plan {
         } else {
             format!("Apply lighting to {device}?\n")
         };
+        if let Some(stored) = &self.stored
+            && let Some((control, _)) = &stored.echo
+        {
+            msg.push_str(&format!(
+                "\n{} · {}",
+                control.label(),
+                Value::Effect(1, stored.request.color).display()
+            ));
+            msg.push_str("\n\nThis mouse only acknowledges the command. UnSynapsed cannot read, verify or restore the stored color. To undo this change, select the old color and save it again.");
+        }
         if let Some(action) = &self.write_only {
             msg.push_str(&match action {
                 WriteOnly::Static(frame) => frame.confirmation(),
@@ -734,9 +749,9 @@ impl Plan {
     }
 }
 impl Session {
-    /// Only offer a write after reading a complete restorable preset from
-    /// every slot-addressed zone. A uniform fallback to Spectrum can be
-    /// reviewed without first changing the live effect or its brightness.
+    /// Require a restorable preset from every slot-addressed zone. The
+    /// single-zone exception in read_static_color requires a separate
+    /// acknowledgement-only review and cannot join a reversible edit.
     pub fn review_static_color(&mut self, request: StaticColor) -> Result<Plan> {
         let (l, allowed) = self.0.as_mut().context("Read controls first")?;
         let pid = request.pid;
@@ -770,6 +785,7 @@ impl Session {
                 unit: units::selected(),
                 mode,
                 live: active,
+                echo: None,
                 approved: false,
             })),
         };
@@ -784,12 +800,26 @@ impl Session {
                     && effect_control(l, z.tx, z.id)? == control,
                 "Live lighting changed. Refresh and review again."
             );
-            let previous = control.read_at(l, slot).with_context(|| {
+            let snapshot = read_static_color(l, control, slot).with_context(|| {
                 format!(
                     "Cannot verify {} in slot {slot}. No color was stored",
                     control.label()
                 )
             })?;
+            let previous = match snapshot {
+                ColorRead::Stored(previous) => previous,
+                ColorRead::LiveEcho(report) => {
+                    ensure!(
+                        plan.zones.len() == 1
+                            && presets::supported_on(pid, mask, next, Some(live))
+                            && matches!(read_static_color(l, control, slot)?, ColorRead::LiveEcho(fresh) if fresh == report),
+                        "Stored lighting changed since review"
+                    );
+                    plan.stored.as_mut().context("Read controls first")?.echo =
+                        Some((control, report));
+                    continue;
+                }
+            };
             ensure!(
                 presets::supported_on(pid, mask, next, Some(previous))
                     && presets::supported_on(pid, mask, previous, Some(next)),
@@ -804,7 +834,7 @@ impl Session {
         }
         plan.guard(l, self.2)?;
         ensure!(
-            plan.edits.iter().any(|c| c.previous != c.next),
+            plan.write_only() || plan.edits.iter().any(|c| c.previous != c.next),
             "Slot {slot} already stores this color."
         );
         Ok(plan)
@@ -858,6 +888,31 @@ impl Session {
             frame.check(&mut l, &allowed)?;
         }
         plan.verify_zones(&mut l)?;
+        if let Some(stored) = &plan.stored
+            && let Some((control, expected)) = &stored.echo
+        {
+            let id = stored.request.slot.id;
+            ensure!(
+                plan.edits.is_empty()
+                    && plan.zones.len() == 1
+                    && allowed.contains(&(*control, stored.live))
+                    && control.read_checked(&mut l, slot)? == stored.live
+                    && matches!(read_static_color(&mut l, *control, id)?, ColorRead::LiveEcho(fresh) if fresh == *expected),
+                "Stored lighting changed since review"
+            );
+            plan.guard(&mut l, slot)?;
+            // One SET, with no rollback or retry. The slot's previous
+            // contents are unknown even when a fresh GET looks identical.
+            let next = Value::Effect(1, stored.request.color);
+            let (result, sent) =
+                crate::link::observe_edit(|| control.write_at(&mut l, id, stored.live, next));
+            *evidence = match sent {
+                crate::link::EditWrite::NotSent => Some(super::WriteEvidence::NotSent),
+                crate::link::EditWrite::Attempted => None,
+                crate::link::EditWrite::Acknowledged => Some(super::WriteEvidence::Sent),
+            };
+            return result;
+        }
         for c in &plan.edits {
             let live = plan.stored.as_ref().map_or(c.previous, |s| s.live);
             ensure!(

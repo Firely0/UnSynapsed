@@ -346,7 +346,7 @@ impl Operation {
             }
             (
                 Self::Acknowledge,
-                UnverifiedLighting(p, Ok(_)) | StreamLevel(p, _, Ok(_)) | UsbMode(p, _),
+                UnverifiedLighting(p, _, Ok(_)) | StreamLevel(p, _, Ok(_)) | UsbMode(p, _),
             ) if *p == pid => Outcome::Acknowledged,
             (Self::Button(target, destination), Button(actual, Ok(_), true, _))
                 if target == actual =>
@@ -387,7 +387,7 @@ impl Operation {
                 | RefreshedAfterError(..)
                 | UnconfirmedRate(..)
                 | Controls(_, Err(_))
-                | UnverifiedLighting(_, Err(_))
+                | UnverifiedLighting(_, _, Err(_))
                 | StreamLevel(_, _, Err(_))
                 | QuickLighting(_, _, Err(_))
                 | Button(_, Err(_), ..)
