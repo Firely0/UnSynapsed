@@ -3398,6 +3398,7 @@
   "Hold 5 seconds": "按住 5 秒",
   "Hold F13–F20 and scroll to change DPI.": "按住 F13–F20 并滚动以更改 DPI。",
   "Hold F13–F24 and scroll to change DPI.": "按住 F13–F24 并滚动以更改 DPI。",
+  "Hold Hypershift on the keypad or a linked mouse. Manage links under Local playback.": "在游戏小键盘或已关联的鼠标上按住 Hypershift。可在“本地播放”中管理关联。",
   "Hold a Standard key mapped to Hypershift to use this layer.": "按住“标准”层中分配给 Hypershift 的按键即可使用此层。",
   "Hold a button and scroll to adjust DPI.": "按住按键并滚动滚轮以调整 DPI。",
   "Hold all keys and buttons in this macro until you release the assigned control. Requires UnSynapsed.": "按住此宏中的所有键和按钮，直到松开分配的控件。需要运行 UnSynapsed。",

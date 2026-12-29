@@ -42,6 +42,22 @@ fn source_name(pid: u16, usb: u16) -> String {
 }
 
 impl App {
+    pub(in crate::ui::product_page) fn keypad_shift_hint(&self, p: &Product) -> &'static str {
+        if crate::product::keymaps::supported(p.model)
+            && !self.hardware.radios.contains_key(&p.pid)
+            && self.hardware.arrivals.contains_key(&p.pid)
+            && (self
+                .local_approvals()
+                .get(&p.pid)
+                .is_some_and(|a| a.mouse_shift.is_some())
+                || !self.shift_sources().is_empty())
+        {
+            "Hold Hypershift on the keypad or a linked mouse. Manage links under Local playback."
+        } else {
+            "Hold a Standard key mapped to Hypershift to use this layer."
+        }
+    }
+
     fn shift_sources(&self) -> Vec<Source> {
         if !self.hardware.inventory_current {
             return Vec::new();
@@ -348,6 +364,7 @@ mod tests {
         for &language in Language::ALL {
             language.activate();
             configure_fonts(&ctx);
+            assert!(tr(app.keypad_shift_hint(p)).contains(tr("Local playback")));
             let shown = labels(&ctx, &mut app, pid);
             assert!(
                 shown.contains("Naga V3 Pro") && shown.contains("00E8"),
@@ -386,6 +403,8 @@ mod tests {
         assert!(app.mouse_shifts.check.is_none());
         assert!(app.mouse_shifts.watching.is_empty());
         assert!(app.local_approvals()[&pid].mouse_shift.is_none());
+        app.hardware.arrivals.remove(&mouse);
+        assert!(!app.keypad_shift_hint(p).contains("mouse"));
         Ok(())
     }
 }

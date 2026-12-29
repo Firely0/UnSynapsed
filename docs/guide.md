@@ -346,7 +346,7 @@ For a second layer in the same keymap, select **Standard**. Assign a key you can
 2. Choose **Check** for the mouse and connection you’re using. Press and release its Hypershift button within 20 seconds. This only checks for the mouse’s button signal.
 3. Choose **Link Hypershift** once the app detects both events. Keep UnSynapsed running. The link stays on this computer across restarts. Repeat for another keypad, or choose **Unlink Hypershift** to stop following the mouse.
 
-The check is available on select Naga and Basilisk connections. A dock must identify a single awake mouse with no other paired device. Some firmware switches layers internally without reporting the hold. If the check times out, the app leaves the link and mouse unchanged. Switching from a cable to a receiver requires a new check. If a release is lost, the keypad stops following the hold after two minutes. Release and press again to resume.
+The check is available on select Naga and Basilisk connections. A dock must identify a single awake mouse with no other paired device. Some firmware switches layers internally without reporting the hold. If the check times out, the app leaves the link and mouse unchanged. If you change connections, including moving to a different USB port on some systems, unlink the old mouse and check again. If a release is lost, the keypad stops following the hold after two minutes. Release and press again to resume.
 
 **Use a shortcut instead** · To shift only the keypad, assign **Inter-Device > your keypad · Hold Hypershift** to a mouse button or set an unmodified function key under **App Shortcuts**. Any device sending that key can trigger it. On Wayland, approve the shortcut when prompted. Both methods require local playback on the keypad.
 

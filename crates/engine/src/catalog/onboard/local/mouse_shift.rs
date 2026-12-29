@@ -25,6 +25,7 @@ const MAX_HOLD: Duration = Duration::from_secs(120);
 pub struct Link {
     usb: u16,
     mouse: u16,
+    connection: [u8; 16],
 }
 impl Link {
     pub fn mouse(self) -> u16 {
@@ -76,6 +77,7 @@ impl Source {
         Link {
             usb: self.unit.pid,
             mouse: self.mouse,
+            connection: self.unit.connection_key(),
         }
     }
     pub fn matches(self, link: Link) -> bool {
@@ -287,7 +289,12 @@ mod tests {
             assert!(Source::identify(Unit::paired(pid, b"ble"), None).is_none());
         }
         assert_eq!(pids, [0xb9, 0xd3, 0xd4, 0xe2, 0xe3, 0xe7, 0xe8, 0xea, 0xeb]);
-        assert!(!mouse(0xe7).matches(mouse(0xe8).link()));
+        let link = mouse(0xe8).link();
+        assert!(!mouse(0xe7).matches(link));
+        let source =
+            |endpoint: &[u8]| Source::identify(Unit::new(0xe8, endpoint, 2), None).unwrap();
+        assert!(source(b"mouse").matches(link));
+        assert!(!source(b"other receiver").matches(link));
     }
 
     #[test]
@@ -327,6 +334,82 @@ mod tests {
         assert!(!s.verified(t));
         s.snapshot(&sample(KEY), t + MAX_HOLD)?;
         assert_eq!(s.status(t + MAX_HOLD), Status::Held);
+        Ok(())
+    }
+
+    #[test]
+    fn keypad_five_follows_the_mouse_and_releases_the_key_that_was_pressed() -> Result<()> {
+        use super::super::{Assignment, Library, Player, selected_rules, tests::Log};
+        use crate::bindings::{ActionKind, Binding};
+
+        for pid in [0x022b, 0x0244] {
+            let p = &PRODUCTS[&pid];
+            let mut library = Library::default();
+            let set = library.products.entry(p.model).or_default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            for (layer, value) in layers.iter_mut().zip([33, 37]) {
+                // 4, 8
+                layer.insert(
+                    "KEY_5".into(),
+                    Assignment {
+                        binding: Binding {
+                            value,
+                            ..Binding::new(ActionKind::Shortcut)
+                        },
+                        name: None,
+                    },
+                );
+            }
+            let mut plan = Automatic::default();
+            for shift in [false, true] {
+                plan.record_layer(p, &library, false, &["KEY_5"], shift)?;
+            }
+            let signal = Arc::<Mutex<SignalState>>::default();
+            let link = mouse(0xe8).link();
+            plan.mouse_shift = Some(link);
+            let hold = Hold {
+                link,
+                signal: Arc::downgrade(&signal),
+            };
+            let active = plan.with_links(Default::default(), Some(hold));
+            let links = ShiftLinks::new(&active);
+            let (rules, errors, _) = selected_rules(p, &library, false, Some(&active));
+            assert!(errors.is_empty() && rules.len() == 1);
+            let key = &rules[0].program;
+            let log = Log::default();
+            let mut player = Player::new(&log, 1);
+            let mut event = |down| {
+                player.external_shift(links.shifted())?;
+                player.event(0, key, down)
+            };
+            // Press first, then lift the mouse modifier before releasing Key 5.
+            signal
+                .lock()
+                .unwrap()
+                .snapshot(&sample(KEY), Instant::now())?;
+            event(true)?;
+            signal
+                .lock()
+                .unwrap()
+                .snapshot(&sample(0), Instant::now())?;
+            event(false)?;
+            event(true)?;
+            event(false)?;
+            // Losing the mouse must neither strand 8 nor shift the next press.
+            signal
+                .lock()
+                .unwrap()
+                .snapshot(&sample(KEY), Instant::now())?;
+            event(true)?;
+            drop(signal);
+            event(false)?;
+            event(true)?;
+            event(false)?;
+            assert_eq!(
+                *log.0.borrow(),
+                [(37, true), (37, false), (33, true), (33, false)].repeat(2)
+            );
+        }
         Ok(())
     }
 

@@ -44,6 +44,11 @@ impl Unit {
     pub fn persistent(self) -> Self {
         Self { arrival: 0, ..self }
     }
+    /// Local permission key for a connection. Never use it to reopen a
+    /// handle without checking the current arrival.
+    pub(super) fn connection_key(self) -> [u8; 16] {
+        self.location
+    }
     /// Give a paired child its own preference key. This is a logical
     /// identity only. Always open the actual receiver in a physical scope.
     pub fn endpoint(self, pid: u16) -> Self {

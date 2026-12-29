@@ -110,6 +110,8 @@ impl App {
         let mut eight = original_mode;
         let mut direction = None;
         let layer = self.product.layer;
+        let shift_hint =
+            (route == Route::StickGroup && layer == 1).then(|| self.keypad_shift_hint(p));
         let old = set.and_then(|s| s.entries[&s.selected][layer].get(&b.id));
         let current = set.and_then(|s| inputs::preset(p, s));
         let draft = self.product.dial_draft.get_or_insert(current);
@@ -123,8 +125,8 @@ impl App {
             } else {
                 heading(ui, &input_caption(&b.label));
             }
-            if route == Route::StickGroup && layer == 1 {
-                ui.label(tr("Hold a Standard key mapped to Hypershift to use this layer."));
+            if let Some(hint) = shift_hint {
+                ui.label(tr(hint));
             } else {
                 ui.label(tr(route.description()));
             }

@@ -3309,11 +3309,11 @@ impl App {
                     caption(ui, tr(WHEEL_LINK));
                 }
             } else if let Some(route) = route {
+                let native = route.native_volume(&draft.binding);
                 caption(ui, tr(route.description()));
                 if layer == 1 {
-                    caption(ui, tr("Hold a Standard key mapped to Hypershift to use this layer."));
+                    caption(ui, tr(app.keypad_shift_hint(p)));
                 }
-                let native = route.native_volume(&draft.binding);
                 caption(
                     ui,
                     if native {

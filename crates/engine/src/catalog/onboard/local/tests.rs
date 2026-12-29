@@ -484,7 +484,7 @@ fn enabling_is_limited_to_tested_keys_and_expires_on_profile_edits() {
 }
 
 #[derive(Default)]
-struct Log(RefCell<Vec<(u8, bool)>>);
+pub(super) struct Log(pub(super) RefCell<Vec<(u8, bool)>>);
 impl player::Sink for &Log {
     fn send(&mut self, key: player::Key, down: bool) -> Result<()> {
         let player::Key::Keyboard(key) = key else {

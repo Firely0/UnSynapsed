@@ -3398,6 +3398,7 @@
   "Hold 5 seconds": "5 saniye basılı tut",
   "Hold F13–F20 and scroll to change DPI.": "DPI değerini değiştirmek için F13–F20 tuşlarından birini basılı tutup kaydırın.",
   "Hold F13–F24 and scroll to change DPI.": "DPI değerini değiştirmek için F13–F24 tuşlarından birini basılı tutup kaydırın.",
+  "Hold Hypershift on the keypad or a linked mouse. Manage links under Local playback.": "Tuş takımında veya bağlı bir farede Hypershift’i basılı tutun. Bağlantıları “Yerel oynatma” bölümünden yönetebilirsiniz.",
   "Hold a Standard key mapped to Hypershift to use this layer.": "Bu katmanı kullanmak için Standart katmanda Hypershift atanmış bir tuşu basılı tutun.",
   "Hold a button and scroll to adjust DPI.": "DPI ayarlamak için bir tuşu basılı tutup tekerleği kaydırın.",
   "Hold all keys and buttons in this macro until you release the assigned control. Requires UnSynapsed.": "Atanan kontrolü bırakana kadar bu makrodaki tüm tuş ve düğmeleri basılı tut. UnSynapsed gerekir.",

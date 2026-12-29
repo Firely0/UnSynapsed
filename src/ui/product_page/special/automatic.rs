@@ -102,7 +102,7 @@ impl App {
         self.hardware.message = if preview {
             "Preview saved. This edit is inactive."
         } else if dormant {
-            "Hold a Standard key mapped to Hypershift to use this layer."
+            self.keypad_shift_hint(p)
         } else if !approved {
             "Local assignment cleared."
         } else if self.hardware.radios.contains_key(&p.pid) {
