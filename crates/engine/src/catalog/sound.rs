@@ -296,7 +296,7 @@ fn open_reports(pid: u16, interface: Option<i32>) -> Result<Box<dyn Reports>> {
                     crate::mac::Interrupt::open(pid, interface.context("Missing USB interface")?)?;
                 if matches!(pid, 0x53a | 0x53c) {
                     ensure!(
-                        wired::mabel_reports(&io.descriptor()?)?,
+                        wired::mxic_reports(&io.descriptor()?, 1)?,
                         "Missing USB control interface"
                     );
                 }
@@ -544,9 +544,7 @@ pub(super) fn firmware() -> Result<super::firmware::Component> {
 
 fn current_firmware(io: &mut dyn Reports) -> Result<super::firmware::Component> {
     use super::firmware::Component;
-    idle(io)?;
-    mxic_send(io, 2, 224, None)?;
-    let headset = mxic_reply(2, 224, &io.input(150)?)? == 1;
+    let headset = mxic_exchange(io, 2, 224, None)? == 1;
     let (command, header): (&[u8], [u8; 3]) = if headset {
         (&[2, 0, 0], [2, 1, 24])
     } else {
@@ -556,9 +554,9 @@ fn current_firmware(io: &mut dyn Reports) -> Result<super::firmware::Component> 
     request[2] = 5 + command.len() as u8;
     request[9] = command.len() as u8;
     request[10..10 + command.len()].copy_from_slice(command);
-    idle(io)?;
+    mxic_input::idle(io, 2, false)?;
     mxic_deliver(io, 2, &request)?;
-    let reply = io.input(150)?;
+    let reply = mxic_input::read(io, 2)?;
     let n = header[2];
     ensure!(
         reply.len() == 64

@@ -416,6 +416,9 @@ fn control_collection(pid: u16, usage: (u16, u16)) -> bool {
         // has feature report 07 (openrazer/openrazer#2844). Linux exposes
         // the whole interface through a single hidraw path.
         _ if cfg!(windows) && blackshark_v3_x(pid) => usage == (0xff82, 1),
+        // #66: 0555 interface 3 exposes both the volume keys (000C:1,
+        // three bytes in only) and a 64-byte bidirectional FF00:1 path.
+        0x555 if cfg!(windows) => usage == (0xff00, 1),
         _ => true,
     }
 }
@@ -456,7 +459,8 @@ fn unambiguous_path<'a>(
 // media collection may share it. Inspect report sizes before sending
 // anything, without choosing between distinct compatible receivers.
 #[cfg(any(not(target_os = "macos"), test))]
-fn mabel_endpoint<'a, T, D>(
+fn mxic_endpoint<'a, T, D>(
+    report: u8,
     paths: impl Iterator<Item = (&'a [u8], D)>,
     mut inspect: impl FnMut(D) -> Result<(T, Vec<u8>)>,
 ) -> Result<T> {
@@ -468,7 +472,7 @@ fn mabel_endpoint<'a, T, D>(
             continue;
         }
         let (device, descriptor) = inspect(entry)?;
-        if super::sound::wired::mabel_reports(&descriptor)? {
+        if super::sound::wired::mxic_reports(&descriptor, report)? {
             ensure!(found.is_none(), "Ambiguous USB control interface");
             found = Some(device);
         }
@@ -490,9 +494,21 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
         same_device(d) && control_collection(pid, (d.usage_page(), d.usage()))
     };
     let mut choices = api.device_list().filter(|d| matches(d));
-    if matches!(pid, 0x53a | 0x53c) {
+    // The later Barracudas use MXIC report 02. If Windows splits the
+    // interface, validate the actual report sizes instead of assuming
+    // that their usage page matches the BlackShark's.
+    let inspect_report = match pid {
+        0x53a | 0x53c => Some(1),
+        0x583 | 0x584
+            if cfg!(windows) && api.device_list().filter(|d| matches(d)).nth(1).is_some() =>
+        {
+            Some(2)
+        }
+        _ => None,
+    };
+    if let Some(report) = inspect_report {
         ensure!(interface == 3, "Wrong USB headset interface");
-        return mabel_endpoint(choices.map(|d| (d.path().to_bytes(), d)), |d| {
+        return mxic_endpoint(report, choices.map(|d| (d.path().to_bytes(), d)), |d| {
             let device = crate::catalog::units::open_hid(d, &api)
                 .context("Cannot open USB control interface")?;
             let opened = device.get_device_info()?;
@@ -519,6 +535,7 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
         crate::catalog::units::open_hid(d, &api).context("Cannot open USB control interface")?;
     let verify = super::sound::wired::registered(pid)
         || v2::supported(pid)
+        || matches!(pid, 0x555 | 0x583 | 0x584)
         || modern::output_usage(pid).is_some();
     if verify {
         let opened = device.get_device_info()?;
@@ -635,21 +652,21 @@ mod tests {
         let b = (b"b".as_slice(), 2);
         let c = (b"c".as_slice(), 0);
         for paths in [[c, a, a], [a, c, a]] {
-            assert_eq!(mabel_endpoint(paths.into_iter(), inspect)?, 1);
+            assert_eq!(mxic_endpoint(1, paths.into_iter(), inspect)?, 1);
         }
         for paths in [[a, b], [b, a], [c, c], [(b"".as_slice(), 1), a]] {
-            assert!(mabel_endpoint(paths.into_iter(), inspect).is_err());
+            assert!(mxic_endpoint(1, paths.into_iter(), inspect).is_err());
         }
         for n in 0..control.len() {
-            assert!(mabel_endpoint([a].into_iter(), |_| Ok((1, control[..n].to_vec()))).is_err());
+            assert!(mxic_endpoint(1, [a].into_iter(), |_| Ok((1, control[..n].to_vec()))).is_err());
         }
         for (index, value) in [(1, 2), (5, 62), (5, 64), (6, 0x91), (8, 0x81)] {
             let mut bad = control;
             bad[index] = value;
-            assert!(mabel_endpoint([a].into_iter(), |_| Ok((1, bad.to_vec()))).is_err());
+            assert!(mxic_endpoint(1, [a].into_iter(), |_| Ok((1, bad.to_vec()))).is_err());
         }
         let partial = [0x85, 1, 0x75, 1, 0x96, 0xf7, 1, 0x81, 2, 0x91, 2];
-        assert!(mabel_endpoint([a].into_iter(), |_| Ok((1, partial.to_vec()))).is_err());
+        assert!(mxic_endpoint(1, [a].into_iter(), |_| Ok((1, partial.to_vec()))).is_err());
         Ok(())
     }
 
@@ -680,6 +697,43 @@ mod tests {
                 assert!(!control_collection(pid, usage));
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blackshark_2023_selects_settings_but_never_picks_between_two_receivers() {
+        for usages in [[(12, 1), (0xff00, 1)], [(0xff00, 1), (12, 1)]] {
+            assert!(
+                usages
+                    .into_iter()
+                    .filter(|&u| control_collection(0x555, u))
+                    .eq([(0xff00, 1)])
+            );
+        }
+        assert!(!control_collection(0x555, (0xff00, 2)));
+        assert!(!unambiguous_path(
+            0x555,
+            b"one",
+            [b"two".as_slice()].into_iter()
+        ));
+    }
+
+    #[test]
+    fn later_barracuda_needs_both_directions_on_report_two() -> Result<()> {
+        let descriptor = |n| Ok((n, vec![0x85, n, 0x75, 8, 0x95, 63, 0x81, 2, 0x91, 2]));
+        let a = (b"a".as_slice(), 1);
+        let b = (b"b".as_slice(), 2);
+        let c = (b"c".as_slice(), 2);
+        assert_eq!(mxic_endpoint(2, [a, b].into_iter(), descriptor)?, 2);
+        assert!(mxic_endpoint(2, [b, c].into_iter(), descriptor).is_err());
+        assert!(
+            mxic_endpoint(2, [b].into_iter(), |id| Ok((
+                id,
+                vec![0x85, 2, 0x75, 8, 0x95, 63, 0x81, 2]
+            )))
+            .is_err()
+        );
+        Ok(())
     }
 
     #[cfg(windows)]

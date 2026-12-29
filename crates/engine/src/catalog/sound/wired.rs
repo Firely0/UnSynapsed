@@ -136,11 +136,12 @@ impl Lengths {
     }
 }
 
-// The original Barracuda receivers use the same descriptor size parser as
-// wired audio, but report 01 carries both Mabel requests and replies.
-pub(in crate::catalog) fn mabel_reports(bytes: &[u8]) -> Result<bool> {
-    let lengths = Lengths::parse_for(bytes, &[1])?;
-    Ok(lengths.input[1] == 64 && lengths.output[1] == 64)
+// Both MXIC generations send 64 bytes in each direction. The report
+// number is part of the route, not a choice between available sizes.
+pub(in crate::catalog) fn mxic_reports(bytes: &[u8], report: u8) -> Result<bool> {
+    let id = usize::from(report);
+    let lengths = Lengths::parse_for(bytes, &[id])?;
+    Ok(lengths.input[id] == 64 && lengths.output[id] == 64)
 }
 
 pub(in crate::catalog) struct Endpoint {
