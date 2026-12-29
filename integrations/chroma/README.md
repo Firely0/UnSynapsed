@@ -45,6 +45,8 @@ The x64 build produces `UnSynapsedChroma64.dll` and its `.lib` import library. W
 
 Use a recent GCC or Clang toolchain with C++20 standard library support. Build for the same CPU architecture as your application.
 
+The Mac library bundled in both portable archives targets macOS 11 and later. It includes Intel and Apple Silicon code. To build the same universal library from source, add `-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"` to the first CMake command.
+
 ```sh
 cmake -S integrations/chroma -B target/chroma -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build target/chroma --config Release

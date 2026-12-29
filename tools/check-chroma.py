@@ -33,7 +33,10 @@ def check(build, arch, stage):
         options += ["-A", arch]
         exe = build / "Release" / "chroma-test-client.exe"
     elif sys.platform == "darwin":
-        options.append("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64")
+        # Both slices use std::binary_semaphore, available since macOS 11.
+        # Keep the minimum independent of the macOS version running CI.
+        options += ["-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
+                    "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"]
     run("cmake", "-S", "integrations/chroma", "-B", build, *options)
     run("cmake", "--build", build, "--config", "Release", "--parallel", "3")
     run("ctest", "--test-dir", build, "-C", "Release", "--output-on-failure")
