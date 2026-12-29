@@ -184,11 +184,16 @@ pub(super) fn read_timeout(l: &mut Link, tx: u8) -> Result<Value> {
         && PRODUCTS
             .get(&l.pid)
             .is_some_and(|p| p.controls.contains(&Control::Sleep(BASE)));
+    // A Naga Epic Chroma on its 003F dock returned 2A 30 (10,800 s).
+    // Only display this out-of-range value after an identical second GET.
+    // It is not a supported SET or an eligible profile value.
+    let epic_idle = matches!(l.pid, 0x003e | 0x003f) && seconds == 10_800;
+    let writable = valid_timeout(l.pid, seconds);
     ensure!(
-        valid_timeout(l.pid, seconds) || (legacy && (60..=900).contains(&seconds)),
+        writable || (legacy && ((60..=900).contains(&seconds) || epic_idle)),
         "Unsupported sleep timer (07/83 · {seconds} s)"
     );
-    if !padding.is_empty() || !valid_timeout(l.pid, seconds) {
+    if !padding.is_empty() || !writable {
         ensure!(
             legacy && padding.iter().all(|&b| b == 0) && l.request(tx, 7, 0x83, 2, &[])? == data,
             "Unsupported sleep timer (07/83 · {} B)",
@@ -910,6 +915,48 @@ mod tests {
                 assert!(sleep.change(&mut l, exact, Value::Sleep(60)).is_err());
                 assert!(writes.borrow().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn epic_long_idle_report_requires_a_stable_read_and_is_never_a_write_choice() {
+        let sleep = Control::Sleep(BASE);
+        let long = Value::Sleep(10_800);
+        let report = vec![0x2a, 0x30];
+        for pid in [0x3e, 0x3f] {
+            let mouse = Mouse {
+                timers: [
+                    report.clone(),
+                    report.clone(),
+                    report.clone(),
+                    report.clone(),
+                    vec![3, 132],
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            let mut link = mouse.link(pid);
+            assert_eq!(sleep.read(&mut link).unwrap(), long);
+            assert!(packets.borrow().is_empty());
+            assert!(!valid_timeout(pid, 10_800));
+            assert!(!crate::catalog::saved::compatible(pid, long, long, sleep));
+            sleep.change(&mut link, long, Value::Sleep(900)).unwrap();
+            assert_eq!(packets.take(), [[3, 3, 132]]);
+        }
+        for (pid, receiver, reply) in [
+            (0x3f, None, vec![0x2a, 0x31]),
+            (0x3f, Some(HYPERPOLLING), report.clone()),
+            (0x86, None, report.clone()),
+        ] {
+            let mouse = Mouse {
+                timers: [report.clone(), reply].into(),
+                receiver,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            assert!(sleep.read(&mut mouse.link(pid)).is_err());
+            assert!(packets.borrow().is_empty());
         }
     }
 

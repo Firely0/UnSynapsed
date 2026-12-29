@@ -121,6 +121,7 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
 
 ### Other device families
 
+- **Naga Epic Chroma** can report a 180-minute sleep timer. UnSynapsed shows it after two matching reads. The editor can set 1–15 minutes. If you change the timer, the editor cannot restore 180 minutes.
 - **Blade Pro (2014) and DeathStalker Ultimate** have ten programmable [Switchblade keys and an LCD trackpad](switchblade.md). Key assignments run locally. Open **Display** to send key icons or a trackpad image.
 - **Turret** mice and keyboards for Xbox One and Gears of War 5 can report battery level and charging over their individual USB cables. The shared receivers cannot identify a single battery. **BlackWidow V4 Low-profile HyperSpeed** and **Joro** have battery readings over USB and their receivers. If the reading is missing, wake the device and select **Refresh**.
 - **Kraken Tournament Edition (2019)** needs its USB Audio Controller (`1532:0520`). Use **Mic** for sidetone and microphone level. Under **Sound**, select the system playback channel for Game or Chat when both are available. The physical controls adjust bass and Game/Chat balance. The analog headset alone has no USB settings. THX Spatial Audio processing requires separate software.

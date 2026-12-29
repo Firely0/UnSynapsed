@@ -4647,10 +4647,14 @@ fn value_editor(
                 }
             });
         }
-        (Control::Sleep(_), Value::Sleep(seconds)) if !seconds.is_multiple_of(60) => {
+        (Control::Sleep(_), Value::Sleep(seconds)) if !power::valid_timeout(pid, *seconds) => {
             // Show exactly what the timer returned. Do not snap it to the
             // nearest minute on render or make that minute unselectable.
-            ui.label(trf!("{0} min {1} sec", *seconds / 60, *seconds % 60));
+            ui.label(if seconds.is_multiple_of(60) {
+                trf!("{0} min", *seconds / 60)
+            } else {
+                trf!("{0} min {1} sec", *seconds / 60, *seconds % 60)
+            });
             ui.horizontal_wrapped(|ui| {
                 for minutes in 1..=15 {
                     ui.selectable_value(seconds, minutes * 60, trf!("{0} min", minutes));
@@ -5702,6 +5706,35 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn nonstandard_idle_values_stay_visible_without_changing_the_timer() {
+        for (seconds, label) in [(10_800, "180 min"), (125, "2 min 5 sec")] {
+            let ctx = Context::default();
+            let mut value = Value::Sleep(seconds);
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(320.);
+                value_editor(
+                    ui,
+                    0x3f,
+                    Control::Sleep(0xff),
+                    &mut value,
+                    &mut StageOptions::default(),
+                    EditorOptions::default(),
+                );
+            });
+            assert_eq!(value, Value::Sleep(seconds));
+            for text in [label, "1 min", "15 min"] {
+                assert!(
+                    output
+                        .shapes
+                        .iter()
+                        .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == text) }),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
