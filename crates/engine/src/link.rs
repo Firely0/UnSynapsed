@@ -65,10 +65,25 @@ impl Transport for hidapi::HidDevice {
     fn recv(&mut self) -> Result<[u8; 90]> {
         let mut b = [0; 91];
         let n = self.get_feature_report(&mut b)?;
-        ensure!(n == 91 && b[0] == 0, "Short HID response ({n})");
-        Ok(b[1..].try_into().unwrap())
+        unnumbered_reply(&b, n)
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+fn unnumbered_reply(wire: &[u8; 91], n: usize) -> Result<[u8; 90]> {
+    // HIDAPI 0.15 windows/hid.c, hid_get_report, adds a byte for ID 0.
+    // Some Windows stacks already counted that byte (Naga Epic Chroma
+    // Dock, 003F). Only the count changes. Keep the exact same buffer,
+    // offsets and Link checks for checksum, transaction, command and status.
+    ensure!(n >= wire.len(), "Short HID response ({n})");
+    ensure!(wire[0] == 0, "Invalid HID report");
+    ensure!(
+        n == wire.len() || (cfg!(windows) && n == wire.len() + 1),
+        "Invalid report length"
+    );
+    Ok(wire[1..].try_into()?)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn control_collection(
     pid: u16,
@@ -856,6 +871,108 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unnumbered_feature_counts_never_shift_or_truncate_the_body() {
+        let mut wire = [0; 91];
+        let body = packet(0x1f, 15, 0x82, 80, &[0xa5; 80]).unwrap();
+        wire[1..].copy_from_slice(&body);
+        assert_eq!(unnumbered_reply(&wire, 91).unwrap(), body);
+        for n in [0, 1, 89, 90, 93, usize::MAX] {
+            assert!(unnumbered_reply(&wire, n).is_err());
+        }
+        if cfg!(windows) {
+            assert_eq!(unnumbered_reply(&wire, 92).unwrap(), body);
+        } else {
+            assert!(unnumbered_reply(&wire, 92).is_err());
+        }
+        wire[0] = 7;
+        for n in [91, 92] {
+            assert!(unnumbered_reply(&wire, n).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn epic_chroma_dock_reads_controls_when_windows_already_counted_the_zero_id() {
+        use crate::catalog::{PRODUCTS, Value, polling};
+        // 1532:003F reported 92 on the Read controls page. Simulate
+        // distinct readbacks through the same read-only session as the CLI.
+        struct Dock([u8; 91]);
+        impl Transport for Dock {
+            fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
+                assert!(cmd[7] >= 0x80);
+                let data: &[u8] = match (cmd[6], cmd[7]) {
+                    (0, 0x87 | 0x93) => &[1, 2, 3, 0],
+                    (4, 0x85) => &[0, 6, 64, 6, 64, 0, 0],
+                    (0, 0x85) => &[1],
+                    (7, 0x80) => &[0, 204],
+                    (7, 0x84) => &[0, 0],
+                    (7, 0x83) => &[1, 44],
+                    (7, 0x81) => &[25],
+                    (3, 0x83) => &[1, cmd[9], cmd[9] * 10],
+                    _ => panic!("Unexpected command {:02X?}", &cmd[5..8]),
+                };
+                let mut reply = packet(cmd[1], cmd[6], cmd[7], data.len() as u8, data)?;
+                reply[0] = 2;
+                self.0[1..].copy_from_slice(&reply);
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                unnumbered_reply(&self.0, 92)
+            }
+        }
+        let link = Link {
+            pid: 0x003f,
+            io: Box::new(Dock([0; 91])),
+        };
+        let (rows, _) = polling::diagnostic::read(&PRODUCTS[&link.pid], link).unwrap();
+        let readings: Vec<_> = rows.into_iter().map(|(_, v)| v.unwrap()).collect();
+        assert_eq!(
+            readings,
+            [
+                Value::Dpi(1600, 1600),
+                Value::Polling(1000),
+                Value::Battery(80, false),
+                Value::Sleep(300),
+                Value::Threshold(25),
+                Value::Brightness(10),
+                Value::Brightness(50),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extra_count_cannot_bypass_reply_validation_or_repeat_a_write() {
+        struct BadAck(usize, [u8; 91]);
+        impl Transport for BadAck {
+            fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
+                assert_eq!(self.1[1], 0, "unexpected repeat write");
+                let mut reply = *cmd;
+                reply[0] = 2;
+                reply[self.0] ^= 1;
+                if self.0 != 88 {
+                    // Wrong command and transaction must fail even with a good checksum.
+                    reply[88] = crc(&reply);
+                }
+                self.1[1..].copy_from_slice(&reply);
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                unnumbered_reply(&self.1, 92)
+            }
+        }
+        for field in [1, 6, 7, 88] {
+            let mut link = Link {
+                pid: 0x003f,
+                io: Box::new(BadAck(field, [0; 91])),
+            };
+            let err = link.request(0xff, 0, 5, 1, &[1]).unwrap_err();
+            assert!(err.to_string().contains("No matching reply"), "{err}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn lamp_array_never_competes_for_the_vendor_control_path() {
