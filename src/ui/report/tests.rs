@@ -1062,6 +1062,8 @@ fn an_inspection_adopts_its_observed_slot_and_replaces_a_previous_comparison() {
             );
             let panel = vec![
                 (c.control, Err("private error".into())),
+                (Control::Chroma(31), Err("private light error".into())),
+                (Control::Sleep(31), Err("private unrelated control".into())),
                 (
                     Control::Zone { tx: 31, zone: 5 },
                     Ok(Value::Brightness(255)),
@@ -1072,10 +1074,18 @@ fn an_inspection_adopts_its_observed_slot_and_replaces_a_previous_comparison() {
             let text = report(&app, pid);
             assert!(text.contains(&format!("Active slot = {slot}")), "{text}");
             assert!(
-                text.contains("Operation = read controls") && text.contains("Controls read = 1/2"),
+                text.contains("Operation = read controls") && text.contains("Controls read = 1/4"),
                 "{text}"
             );
             assert!(text.contains("First unavailable control = Backlight brightness"));
+            assert!(
+                text.contains(&format!(
+                    "Also unavailable = {}",
+                    Control::Chroma(31).label()
+                )),
+                "{text}"
+            );
+            assert!(!text.contains(Control::Sleep(31).label()));
             assert!(!text.contains("private"));
         }
         app.send(Job::Change(c));

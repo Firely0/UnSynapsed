@@ -1137,7 +1137,7 @@ When a mouse profile fails to activate, **Activation step** can identify the che
 
 Review the English report, then choose **Copy report** to put exactly that text on the clipboard. Save details shown above the report stay local. Opening or copying the report uses the current session’s information. It sends no hardware commands, runs no diagnostics and uploads nothing. To update a reading, close the preview, select **Read controls** or **Rescan USB**, then reopen the report.
 
-The report includes the build, OS family and inventory result. Where available it also includes the catalog model and connection IDs, route, active slot number, last matching operation, read counts and a numeric device status. An `unknown` field means the app could not verify it. The report omits serials, paths, usernames, profile names, macros, assignments, tokens, screen contents, raw error text and device replies.
+The report includes the build, OS family and inventory result. Where available it also includes the catalog model and connection IDs, route, active slot number, last matching operation, read counts, up to four unavailable control names and a numeric device status. The first unavailable control stays separate so the status of one read cannot be mistaken for another. An `unknown` field means the app could not verify it. The report omits serials, paths, usernames, profile names, macros, assignments, tokens, screen contents, raw error text and device replies.
 
 #### Trace lighting playback
 

@@ -59,7 +59,7 @@ pub(in crate::ui) struct Completed {
     verification: Option<&'static str>,
     // Local UI only. This identifier is never written into the shared text.
     pub(in crate::ui) save_revision: Option<u64>,
-    failed_control: Option<Control>,
+    failed_controls: Vec<Control>,
     unavailable: Option<usize>,
     // Opening or switching can establish a new active slot. Only retain that
     // operation if this exact result also made it into the current editor.
@@ -531,7 +531,7 @@ impl Completed {
             activation: None,
             verification: None,
             save_revision: None,
-            failed_control: None,
+            failed_controls: Vec::new(),
             unavailable: None,
             selected: None,
         };
@@ -759,9 +759,13 @@ impl Completed {
     fn readings(&mut self, rows: &Readings) {
         let read = rows.iter().filter(|(_, result)| result.is_ok()).count();
         self.read = Some((read, rows.len()));
-        self.failed_control = rows
+        // Multiple independent failures can be hidden behind one partial
+        // read. Keep the typed controls only, never the device error text.
+        self.failed_controls = rows
             .iter()
-            .find_map(|(c, value)| value.is_err().then_some(*c));
+            .filter_map(|(c, value)| value.is_err().then_some(*c))
+            .take(4)
+            .collect();
         if read < rows.len() {
             self.result = if read == 0 {
                 Outcome::Unavailable
@@ -789,7 +793,9 @@ impl Completed {
             ("Control", self.request.control),
             (
                 "First unavailable control",
-                self.failed_control
+                self.failed_controls
+                    .first()
+                    .copied()
                     .filter(|c| Some(*c) != self.request.control),
             ),
         ] {
@@ -798,6 +804,25 @@ impl Completed {
                 && let Some(name) = catalog.diagnostic_label(control)
             {
                 lines.push(format!("{label} = {name}"));
+            }
+        }
+        if let Some(catalog) = PRODUCTS.get(&self.request.device.product()) {
+            let mut others = Vec::new();
+            for &c in self.failed_controls.iter().skip(1) {
+                if Some(c) != self.request.control
+                    && let Some(name) = catalog.diagnostic_label(c)
+                    && !others.contains(&name)
+                    && Some(name)
+                        != self
+                            .failed_controls
+                            .first()
+                            .and_then(|&first| catalog.diagnostic_label(first))
+                {
+                    others.push(name);
+                }
+            }
+            if !others.is_empty() {
+                lines.push(format!("Also unavailable = {}", others.join(", ")));
             }
         }
         lines.push(format!("Result = {}", self.result.label()));
