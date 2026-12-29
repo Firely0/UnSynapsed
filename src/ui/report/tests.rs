@@ -911,6 +911,50 @@ fn dedicated_help_opens_the_right_preview_even_after_a_long_private_error() {
 }
 
 #[test]
+fn failed_receiver_eq_includes_only_the_operation_and_verified_recovery() {
+    use crate::catalog::{
+        Change, Control, Value, WriteEvidence,
+        bands::order::{Edit, Step},
+    };
+    let pid = 0x057a;
+    let mut app = App::workspace(&Context::default());
+    connect(&mut app, pid, 9);
+    let change = Change {
+        pid,
+        control: Control::PlaybackEq,
+        previous: Value::StoreEq(Edit::Activate(1)),
+        next: Value::StoreEq(Edit::Curve([-3; 10])),
+    };
+    app.prepare_report(&Job::Change(change));
+    let event = Delivery {
+        completed: None,
+        status: None,
+        write: Some(WriteEvidence::Equalizer {
+            step: Step::Commit,
+            recovered: true,
+        }),
+        reply: Reply::RefreshedAfterError(
+            pid,
+            vec![(Control::PlaybackEq, Ok(change.previous))],
+            "private EQ step = misleading".into(),
+        ),
+    };
+    let completed = app.report_reply(&event).unwrap();
+    app.record_report(completed);
+    let text = report(&app, pid);
+    assert!(
+        text.contains("Operation = Edit EQ bands\nControl = Audio Equalizer"),
+        "{text}"
+    );
+    assert!(text.contains("EQ step = finish update\nPrevious EQ table = verified"));
+    assert!(!text.contains("private") && !text.contains("misleading") && !text.contains("-3"));
+    assert_eq!(
+        app.failed_edit_label(pid, change.control),
+        "Unconfirmed Audio Equalizer edit. Previous EQ table verified."
+    );
+}
+
+#[test]
 fn a_partial_headset_recovery_distinguishes_the_change_from_the_failed_read() {
     use crate::catalog::{Change, Control, Value};
     let pid = 0x0567;

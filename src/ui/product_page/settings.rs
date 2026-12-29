@@ -2013,7 +2013,7 @@ impl App {
                                 .find(|g| g.hardware == Some(hardware::control_group(control)))
                         {
                             let problem = if changed.is_some() {
-                                tr("Change could not be verified. Read the device again").to_owned()
+                                self.failed_edit_label(p.pid, control)
                             } else {
                                 trf!("Could not read {0}", tr(control.label()))
                             };

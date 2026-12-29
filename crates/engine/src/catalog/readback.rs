@@ -18,6 +18,10 @@ pub enum WriteEvidence {
     },
     Different(Value),
     Dedicated(crate::device::Difference),
+    Equalizer {
+        step: super::bands::order::Step,
+        recovered: bool,
+    },
 }
 
 impl Value {

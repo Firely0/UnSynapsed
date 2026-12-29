@@ -2157,7 +2157,7 @@ impl Control {
             let (Value::StoredEq(b), Value::StoreEq(cmd)) = (old, new) else {
                 bail!("Expected an onboard playback edit")
             };
-            return bands::order::change(l, b, cmd);
+            return bands::order::change(l, b, cmd, evidence);
         }
         if self == Self::PlaybackEq && speakers::v2::supported(l.pid) {
             let (Value::NommoEq(a), Value::NommoEq(b)) = (old, new) else {

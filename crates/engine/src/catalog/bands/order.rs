@@ -5,6 +5,7 @@ use super::{
     Link,
     v4::{decode, encode},
 };
+use crate::catalog::WriteEvidence;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -346,7 +347,26 @@ fn levels(d: &mut impl Device, i: u8) -> Result<Curve> {
     ensure!(*j == i, "Unexpected playback curve position");
     decode(g)
 }
-fn table(d: &mut impl Device, all: bool) -> Result<Table> {
+// Always verify the whole directory. A user selecting a preset only needs
+// its curve and the previous one. Keep that pair stable across activation,
+// readback and recovery, even when the active flag moves. Reordering or
+// replacing presets can move any curve and still requires a full snapshot.
+#[derive(Clone, Copy)]
+enum Curves {
+    Active,
+    Pair(u8, u8),
+    All,
+}
+impl Curves {
+    fn includes(self, slot: Slot) -> bool {
+        match self {
+            Self::Active => slot.active,
+            Self::Pair(a, b) => slot.id == a || slot.id == b,
+            Self::All => true,
+        }
+    }
+}
+fn table(d: &mut impl Device, curves: Curves) -> Result<Table> {
     ensure!(supports(d.pid()), "Expected stored EQ support");
     let mut t = Table {
         slots: [Slot::default(); N],
@@ -355,7 +375,7 @@ fn table(d: &mut impl Device, all: bool) -> Result<Table> {
     for i in 0..N {
         let s = read_slot(d, i as u8)?;
         t.slots[i] = s;
-        if all || s.active {
+        if curves.includes(s) {
             t.bands[i] = levels(d, i as u8)?;
         }
     }
@@ -380,7 +400,7 @@ fn set_processing(d: &mut impl Device, on: bool) -> Result<()> {
     Ok(())
 }
 fn read_board(d: &mut impl Device) -> Result<Board> {
-    let t = table(d, false)?;
+    let t = table(d, Curves::Active)?;
     let mut b = t.board()?;
     // A missing optional switch must not take away previously usable
     // presets. Only a valid, current reading permits changing the switch.
@@ -415,21 +435,36 @@ fn active_mask(t: &Table) -> [u8; 11] {
     }
     b
 }
-fn batch(d: &mut impl Device, a: &Table, b: &Table) -> Result<()> {
+/// Fixed labels for copied reports. Never expose gains, preset IDs or
+/// arbitrary device errors in diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Begin,
+    Curve,
+    Order,
+    Commit,
+    Footsteps,
+    Verify,
+    Processing,
+}
+fn batch(d: &mut impl Device, a: &Table, b: &Table, step: &mut Step) -> Result<()> {
     if a == b {
         return Ok(());
     }
     // Always close a batch after an ambiguous acknowledgement, including
     // on the begin report. Do not retry a write before reading the table.
     let attempt = (|| -> Result<()> {
+        *step = Step::Begin;
         d.call(97, &[1])?;
         for i in 0..N {
             if a.bands[i] != b.bands[i] {
                 let mut g = [i as u8; 11];
                 g[1..].copy_from_slice(&b.bands[i].map(encode));
+                *step = Step::Curve;
                 d.call(21, &g)?;
             }
             if a.slots[i] != b.slots[i] || a.bands[i] != b.bands[i] {
+                *step = Step::Order;
                 d.call(96, &b.slots[i].bytes(i as u8))?;
             }
         }
@@ -437,27 +472,63 @@ fn batch(d: &mut impl Device, a: &Table, b: &Table) -> Result<()> {
     })();
     let closed = d.call(97, &[2]).context("EQ batch close not confirmed");
     attempt?;
+    *step = Step::Commit;
     closed?;
     Ok(())
 }
+
+fn consistent(t: &Table, a: &Table, b: &Table) -> bool {
+    (0..N).all(|i| {
+        (t.slots[i] == a.slots[i] || t.slots[i] == b.slots[i])
+            && (t.bands[i] == a.bands[i] || t.bands[i] == b.bands[i])
+    })
+}
+
 fn transition(
     d: &mut impl Device,
     before: &Table,
     after: &Table,
-    old: [u8; 11],
-    new: [u8; 11],
+    curves: Curves,
+    old: Option<[u8; 11]>,
+    new: Option<[u8; 11]>,
+    step: &mut Step,
 ) -> Result<()> {
-    batch(d, before, after)?;
-    if old != new {
-        d.call(107, &new)?;
-    }
     ensure!(
-        table(d, true)? == *after && steps(d)? == new,
-        "Headset did not confirm EQ changes"
+        (0..N).all(
+            |i| (before.slots[i] == after.slots[i] && before.bands[i] == after.bands[i])
+                || curves.includes(before.slots[i]) && curves.includes(after.slots[i])
+        ),
+        "Playback curve changed. Read again."
     );
-    Ok(())
+    batch(d, before, after, step)?;
+    if let Some(mask) = new
+        && old != new
+    {
+        *step = Step::Footsteps;
+        d.call(107, &mask)?;
+    }
+    *step = Step::Verify;
+    // A directory scan can straddle the moment the headset activates
+    // the new preset. Allow one more read of a known intermediate state.
+    // Never retry a SET, accept a partial result or ignore an outside edit.
+    for _ in 0..2 {
+        let observed = table(d, curves)?;
+        let mask = new.map(|_| steps(d)).transpose()?;
+        if observed == *after && mask == new {
+            return Ok(());
+        }
+        if !consistent(&observed, before, after) || (mask != old && mask != new) {
+            break;
+        }
+    }
+    bail!("Headset did not confirm EQ changes")
 }
-fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> {
+fn change_device_observed(
+    d: &mut impl Device,
+    previous: Board,
+    cmd: Edit,
+    evidence: &mut Option<WriteEvidence>,
+) -> Result<()> {
     if let Edit::Power(on) = cmd {
         let before = previous.processing.context("Read onboard EQ first")?;
         ensure!(
@@ -474,7 +545,12 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
     }
     let enable =
         previous.processing == Some(false) && matches!(cmd, Edit::Play(_) | Edit::Curve(_));
-    let a = table(d, true)?;
+    let curves = match cmd {
+        Edit::Activate(id) | Edit::Play(id) => Curves::Pair(previous.active, id),
+        Edit::Curve(_) => Curves::Pair(previous.active, previous.active),
+        _ => Curves::All,
+    };
+    let a = table(d, curves)?;
     ensure!(
         a.board()?
             == Board {
@@ -491,11 +567,14 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
         }
         return Ok(());
     }
-    let old = steps(d)?;
+    // Editing gains in place never changes the footstep preset or position.
+    let old = (!matches!(cmd, Edit::Curve(_)))
+        .then(|| steps(d))
+        .transpose()?;
     let new = if active_mask(&a) == active_mask(&b) {
         old
     } else {
-        active_mask(&b)
+        Some(active_mask(&b))
     };
     for (i, s) in a.slots.iter().enumerate() {
         if s.active || *s != b.slots[i] || a.bands[i] != b.bands[i] {
@@ -512,8 +591,10 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
         );
     }
     let mut power_sent = false;
-    let result = transition(d, &a, &b, old, new).and_then(|()| {
+    let mut step = Step::Begin;
+    let result = transition(d, &a, &b, curves, old, new, &mut step).and_then(|()| {
         if enable {
+            step = Step::Processing;
             // Enable only after the requested bank was confirmed. Never
             // enable a stale curve while an upload is still in progress.
             ensure!(!processing(d)?, "Onboard EQ changed. Read again.");
@@ -524,20 +605,21 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
     });
     if let Err(e) = result {
         let repair = (|| -> Result<()> {
-            let observed = table(d, true)?;
-            let h = steps(d)?;
+            let observed = table(d, curves)?;
+            let h = old.map(|_| steps(d)).transpose()?;
             ensure!(
-                (h == old || h == new)
-                    && (0..N).all(|i| (observed.slots[i] == a.slots[i]
-                        || observed.slots[i] == b.slots[i])
-                        && (observed.bands[i] == a.bands[i] || observed.bands[i] == b.bands[i])),
+                (h == old || h == new) && consistent(&observed, &a, &b),
                 "The headset also changed outside this edit"
             );
             if power_sent && processing(d)? {
                 set_processing(d, false)?;
             }
-            transition(d, &observed, &a, h, old)
+            transition(d, &observed, &a, curves, h, old, &mut Step::Begin)
         })();
+        *evidence = Some(WriteEvidence::Equalizer {
+            step,
+            recovered: repair.is_ok(),
+        });
         match repair {
             Ok(()) => bail!("{e:#}. Previous EQ table verified."),
             Err(err) => {
@@ -547,15 +629,26 @@ fn change_device(d: &mut impl Device, previous: Board, cmd: Edit) -> Result<()> 
     }
     Ok(())
 }
-pub fn change(l: &mut Link, b: Board, cmd: Edit) -> Result<()> {
-    change_device(l, b, cmd)
+pub(in crate::catalog) fn change(
+    l: &mut Link,
+    b: Board,
+    cmd: Edit,
+    evidence: &mut Option<WriteEvidence>,
+) -> Result<()> {
+    change_device_observed(l, b, cmd, evidence)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn change_device(d: &mut impl Device, b: Board, cmd: Edit) -> Result<()> {
+        change_device_observed(d, b, cmd, &mut None)
+    }
     struct Fake {
         t: Table,
+        delayed: Option<Slot>,
+        inaccessible: Option<u8>,
+        supports_steps: bool,
         batch: bool,
         mask: [u8; 11],
         inject: Option<u8>,
@@ -576,6 +669,9 @@ mod tests {
         };
         Fake {
             t,
+            delayed: None,
+            inaccessible: None,
+            supports_steps: true,
             batch: false,
             mask: active_mask(&t),
             inject: None,
@@ -604,9 +700,24 @@ mod tests {
                         self.gate = Some(pos);
                     }
                 }
-                224 => return Ok(self.t.slots[i].bytes(pos).to_vec()),
-                149 => return Ok([&[pos][..], &self.t.bands[i].map(encode)].concat()),
-                235 => return Ok(self.mask.to_vec()),
+                224 => {
+                    if i == 0
+                        && !self.batch
+                        && self.writes.contains(&97)
+                        && let Some(s) = self.delayed.take()
+                    {
+                        return Ok(s.bytes(pos).to_vec());
+                    }
+                    return Ok(self.t.slots[i].bytes(pos).to_vec());
+                }
+                149 => {
+                    ensure!(self.inaccessible != Some(pos), "Unused curve unavailable");
+                    return Ok([&[pos][..], &self.t.bands[i].map(encode)].concat());
+                }
+                235 => {
+                    ensure!(self.supports_steps, "Footstep settings unavailable");
+                    return Ok(self.mask.to_vec());
+                }
                 97 => {
                     assert_ne!(self.batch, pos == 1);
                     self.batch = pos == 1;
@@ -632,6 +743,64 @@ mod tests {
             }
             Ok(Vec::new())
         }
+    }
+    #[test]
+    fn one_previous_directory_row_after_batch_close_triggers_a_read_not_a_second_batch()
+    -> Result<()> {
+        let mut io = mock();
+        let before = read_board(&mut io)?;
+        io.delayed = Some(io.t.slots[0]);
+        change_device(&mut io, before, Edit::Activate(1))?;
+        assert_eq!(read_board(&mut io)?.active, 1);
+        assert_eq!(io.writes, [97, 96, 96, 97, 107]);
+        Ok(())
+    }
+    #[test]
+    fn ordinary_edits_do_not_depend_on_unrelated_curves_or_rewrite_other_banks() -> Result<()> {
+        let mut io = mock();
+        io.inaccessible = Some(8);
+        let before = read_board(&mut io)?;
+        let bands = io.t.bands;
+        change_device(&mut io, before, Edit::Activate(1))?;
+        assert_eq!(io.t.bands, bands);
+        assert_eq!(io.writes, [97, 96, 96, 97, 107]);
+        let current = read_board(&mut io)?;
+        assert_eq!(current.active, 1);
+        io.supports_steps = false;
+        io.writes.clear();
+        change_device(&mut io, current, Edit::Curve([4; 10]))?;
+        let mut expected = bands;
+        expected[1] = [4; 10];
+        assert_eq!(io.t.bands, expected);
+        assert_eq!(io.writes, [97, 21, 96, 97]);
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_affected_rows_still_block_edits_and_reordering() -> Result<()> {
+        let mut io = mock();
+        let before = read_board(&mut io)?;
+        for (slot, edit) in [
+            (0, Edit::Curve([1; 10])),
+            (1, Edit::Activate(1)),
+            (
+                8,
+                Edit::Place {
+                    id: 2,
+                    enabled: true,
+                    before: Some(0),
+                },
+            ),
+        ] {
+            io.inaccessible = Some(slot);
+            assert!(change_device(&mut io, before, edit).is_err());
+            assert!(io.writes.is_empty());
+        }
+        io.inaccessible = None;
+        io.supports_steps = false;
+        assert!(change_device(&mut io, before, Edit::Activate(1)).is_err());
+        assert!(io.writes.is_empty());
+        Ok(())
     }
     #[test]
     fn user_playback_edits_enable_the_dsp_after_success_without_replacing_stored_curves()
@@ -782,7 +951,12 @@ mod tests {
     }
     #[test]
     fn partial_table_assignment_closes_batch_and_restores_previous_data() -> Result<()> {
-        for op in [97, 21, 96, 107] {
+        for (op, step) in [
+            (97, Step::Begin),
+            (21, Step::Curve),
+            (96, Step::Order),
+            (107, Step::Footsteps),
+        ] {
             let mut io = mock();
             let a = io.t;
             let mask = io.mask;
@@ -792,7 +966,15 @@ mod tests {
                 enabled: true,
                 before: Some(0),
             };
-            assert!(change_device(&mut io, a.board()?, c).is_err());
+            let mut evidence = None;
+            assert!(change_device_observed(&mut io, a.board()?, c, &mut evidence).is_err());
+            assert_eq!(
+                evidence,
+                Some(WriteEvidence::Equalizer {
+                    step,
+                    recovered: true
+                })
+            );
             assert!(!io.batch);
             assert_eq!(io.t, a);
             assert_eq!(io.mask, mask);

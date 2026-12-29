@@ -1404,6 +1404,100 @@ fn listening_commands_are_bound_to_family_and_reject_invalid_modes() -> Result<(
 }
 
 #[test]
+fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result<()> {
+    use crate::catalog::{
+        PRODUCTS, Value,
+        bands::order::{self, Edit},
+    };
+    use crate::link::Link;
+
+    struct Headset {
+        model: Model,
+        active: [bool; 9],
+        mask: [u8; 11],
+        enabled: u8,
+        batch: bool,
+        reply: Option<[u8; 90]>,
+    }
+    impl Transport for Headset {
+        fn send(&mut self, p: &[u8; 90]) -> Result<()> {
+            let sent = self.model.eq_frame(p, 0)?;
+            assert_eq!(sent[9], if self.model.receiver { 128 } else { 0 });
+            let data = &sent[13..13 + sent[12] as usize];
+            let payload = match (sent[10], data) {
+                (0x60, &[i]) => vec![
+                    i,
+                    i,
+                    u8::from(i < 5),
+                    self.active[i as usize] as u8,
+                    order::PRESETS[i as usize].0,
+                    0,
+                ],
+                (0x15, &[i @ 0..=1]) => [vec![i], vec![i; 10]].concat(),
+                (0x1e, []) => vec![self.enabled],
+                (0x6b, []) => self.mask.to_vec(),
+                (0xe1, &[flag @ 1..=2]) => {
+                    assert_ne!(self.batch, flag == 1);
+                    self.batch = flag == 1;
+                    vec![0]
+                }
+                (0xe0, &[i, voice, 1, active, preset, 0]) if self.batch => {
+                    assert_eq!((voice, preset), (i, i));
+                    self.active[i as usize] = active == 1;
+                    vec![0]
+                }
+                (0xeb, mask) if !self.batch => {
+                    self.mask.copy_from_slice(mask);
+                    vec![0]
+                }
+                (0x9e, [1]) if !self.batch => {
+                    self.enabled = 1;
+                    vec![0]
+                }
+                _ => panic!("Unexpected headset EQ request {:02x} {data:?}", sent[10]),
+            };
+            let mut answer = audio_answer(sent, 0);
+            answer[6] = 4 + payload.len() as u8;
+            answer[12] = payload.len() as u8;
+            answer[13..62].fill(0);
+            answer[13..13 + payload.len()].copy_from_slice(&payload);
+            answer[62] = xor(&answer[..62]);
+            self.reply = Some(self.model.eq_reply(p, &sent, &answer)?);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.reply.take().context("Missing headset EQ response")
+        }
+    }
+
+    let eq = Control::PlaybackEq;
+    for &pid in PRODUCTS.keys().filter(|&&pid| order::supports(pid)) {
+        let mut link = Link {
+            pid,
+            io: Box::new(Headset {
+                model: model(pid).unwrap(),
+                active: std::array::from_fn(|i| i == 0),
+                mask: [0; 11],
+                enabled: 0,
+                batch: false,
+                reply: None,
+            }),
+        };
+        let before = eq.read(&mut link)?;
+        eq.change(&mut link, before, Value::StoreEq(Edit::Play(1)))?;
+        let Value::StoredEq(after) = eq.read(&mut link)? else {
+            panic!()
+        };
+        assert_eq!(
+            (after.active, after.processing, after.gains),
+            (1, Some(true), [1; 10]),
+            "{pid:04x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn stored_preset_switch_stays_on_the_blackshark_playback_endpoint() -> Result<()> {
     let mut seen = 0;
     for &pid in crate::catalog::PRODUCTS

@@ -55,6 +55,7 @@ pub(in crate::ui) struct Completed {
     result: Outcome,
     status: Option<u8>,
     activation: Option<crate::catalog::buttons::live::Step>,
+    equalizer: Option<(crate::catalog::bands::order::Step, bool)>,
     read: Option<(usize, usize)>,
     verification: Option<&'static str>,
     // Local UI only. This identifier is never written into the shared text.
@@ -111,6 +112,19 @@ impl App {
             )
             && last.request.current(self))
         .then_some(control)
+    }
+    pub(in crate::ui) fn failed_edit_label(&self, pid: u16, control: Control) -> String {
+        if let Some(last) = self.current_report(Device::Catalog(pid))
+            && last.request.control == Some(control)
+            && matches!(last.result, Outcome::Reread)
+        {
+            let label = trf!("Unconfirmed {0} edit", tr(control.label()));
+            if matches!(last.equalizer, Some((_, true))) {
+                return trf!("{0}. Previous EQ table verified.", label);
+            }
+            return label;
+        }
+        tr("Change could not be verified. Read the device again").to_owned()
     }
 
     pub(in crate::ui) fn audio_report_button(&mut self, ui: &mut Ui, pid: u16, panel: Audio) {
@@ -336,7 +350,15 @@ impl Request {
             ),
             Job::Change(change) | Job::ManualRate(change, _) => {
                 control = Some(change.control);
-                (Catalog(change.pid), "change control")
+                let action = match change.next {
+                    crate::catalog::Value::StoreEq(cmd)
+                        if change.control == Control::PlaybackEq =>
+                    {
+                        cmd.label()
+                    }
+                    _ => "change control",
+                };
+                (Catalog(change.pid), action)
             }
             Job::Switch(s) => {
                 switching_to = Some(s.target.clone());
@@ -529,6 +551,7 @@ impl Completed {
             status: event.status.and_then(|status| status.code_for(pid)),
             read: None,
             activation: None,
+            equalizer: None,
             verification: None,
             save_revision: None,
             failed_controls: Vec::new(),
@@ -692,6 +715,13 @@ impl Completed {
             Reply::Activated(request, snap, _) if request.pid == pid => completed.snapshot(snap),
             _ => return None,
         }
+        if let Some(crate::catalog::WriteEvidence::Equalizer { step, recovered }) = event.write
+            && completed.request.control == Some(Control::PlaybackEq)
+            && crate::catalog::bands::order::supports(pid)
+            && matches!(completed.result, Outcome::Reread | Outcome::Failed)
+        {
+            completed.equalizer = Some((step, recovered));
+        }
         if completed.switch_failed() {
             // An acknowledged SET could have released a lighting effect
             // before slot selection. It cannot confirm the profile switch.
@@ -831,6 +861,27 @@ impl Completed {
         }
         if let Some(step) = self.activation {
             lines.push(format!("Activation step = {step}"));
+        }
+        if let Some((step, recovered)) = self.equalizer {
+            use crate::catalog::bands::order::Step;
+            let operation = match step {
+                Step::Begin => "begin update",
+                Step::Curve => "write curve",
+                Step::Order => "write preset",
+                Step::Commit => "finish update",
+                Step::Footsteps => "update footstep bands",
+                Step::Verify => "verify presets",
+                Step::Processing => "enable processing",
+            };
+            lines.push(format!("EQ step = {operation}"));
+            lines.push(
+                if recovered {
+                    "Previous EQ table = verified"
+                } else {
+                    "Previous EQ table = unconfirmed"
+                }
+                .into(),
+            );
         }
         lines.push(format!("Device status = {}", number(self.status)));
         if let Some((read, total)) = self.read {
