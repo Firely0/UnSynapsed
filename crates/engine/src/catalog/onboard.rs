@@ -709,7 +709,10 @@ impl Review {
     }
     pub fn includes_key(&self, input: &crate::product::Input, shift: bool) -> bool {
         let p = &PRODUCTS[&self.source.pid];
-        inputs::route(p, input).is_none() && !self.bank.is_some_and(|f| f.hidden(p, input, shift))
+        self.source.layers[usize::from(shift)].contains_key(&input.id)
+            && inputs::route(p, input).is_none()
+            && !self.bank.is_some_and(|f| f.hidden(p, input, shift))
+            && self.keys.includes(input, shift)
     }
     pub fn key_count(&self) -> usize {
         self.keys.len()
@@ -735,7 +738,7 @@ impl Review {
             "Name the local profile first"
         );
         let bank = inputs::FunctionBank::read(l, &source)?;
-        let (stored, skipped) = inputs::partition(&PRODUCTS[&source.pid], &source.layers, bank);
+        let (stored, mut skipped) = inputs::partition(&PRODUCTS[&source.pid], &source.layers, bank);
         buttons::validate_stored(source.pid, &stored)?;
         let inventory = inspect(l)?;
         for a in stored
@@ -763,7 +766,7 @@ impl Review {
         };
         let address = keymap::Address::read(l, target)?;
         let (keys, tuning) = keymap::with_target(l, address, temporary, |l| {
-            let mut keys = buttons::review_stored(l, s.tx, target, &stored)?;
+            let mut keys = buttons::review_profile(l, s.tx, target, &stored, Some(&mut skipped))?;
             let tuning = source.tuning.review(l, target)?;
             tuning.expect_press(&mut keys)?;
             Ok((keys, tuning))

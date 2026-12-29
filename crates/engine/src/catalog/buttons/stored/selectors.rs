@@ -85,7 +85,7 @@ impl BankCheck {
             .with_context(|| indistinguishable(id))
     }
 
-    // Only an export may omit a stable but unproven pair. All other
+    // An export or a reviewed profile may omit a stable but unproven pair. All other
     // failures, including a changing inventory, must abort the entire read.
     pub(super) fn verified(
         &mut self,
@@ -114,6 +114,10 @@ impl BankCheck {
         }
         Ok(Some(pair))
     }
+}
+
+pub(super) fn skipped(label: &str) -> String {
+    format!("Skipped {label}. The mouse did not distinguish Standard from HyperShift.")
 }
 
 pub(super) fn indistinguishable(id: u8) -> String {

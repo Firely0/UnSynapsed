@@ -263,6 +263,8 @@ On the Naga V3 Pro, the [lockable ring finger button](https://www.razer.com/gami
 
 ### Storing profiles on the device
 
+If a mouse returns the same layer number for Standard and HyperShift, UnSynapsed checks the two assignments independently. A button whose layers stay indistinguishable appears under **Kept locally** in the review. Both layers of that button stay untouched. You can still confirm other verified changes. If a reply changes during the check, the save stops.
+
 Open a supported device and choose the memory chip beside its profile menu to see the active slot. Select a linked profile to switch to that slot. Selecting an unlinked profile loads its local settings and activates compatible live controls. A one-slot model can remember a configuration but cannot cycle.
 
 If **BlackWidow V4 Pro** shows **Unexpected profile count**, select **Refresh**. The app leaves the slots untouched if it cannot verify the list. If the error persists, include the line beginning with `028D` in your report. It shows the device's capacity, occupied count and a short list of numeric IDs without profile names.

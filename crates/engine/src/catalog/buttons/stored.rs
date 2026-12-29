@@ -541,13 +541,19 @@ pub(crate) struct StoredKeys {
     original: BTreeMap<u8, Vec<Record>>,
 }
 
-pub(crate) fn review_stored(
+// A direct edit has no exclusion list. Require the entire request.
+fn review_stored(link: &mut Link, tx: u8, slot: u8, layers: &Layers) -> Result<StoredKeys> {
+    review_profile(link, tx, slot, layers, None)
+}
+
+pub(crate) fn review_profile(
     link: &mut Link,
     tx: u8,
     slot: u8,
     layers: &Layers,
+    mut skipped: Option<&mut Vec<String>>,
 ) -> Result<StoredKeys> {
-    let (route, edits) = plan(link.pid, layers)?;
+    let (route, mut edits) = plan(link.pid, layers)?;
     route.check(link, tx)?;
     let s = spec(link.pid).context("No profile storage")?;
     ensure!(
@@ -564,9 +570,28 @@ pub(crate) fn review_stored(
                 ids.contains(&id),
                 "Input {id} is unavailable on this device"
             );
-            let pair = bank
-                .read(route, link, slot, id)
-                .with_context(|| format!("Cannot read input {id} in slot {slot}"))?;
+            let Some(pair) = bank
+                .verified(route, link, slot, id)
+                .with_context(|| format!("Cannot read input {id} in slot {slot}"))?
+            else {
+                // As on export, only a stable but unproven pair can be
+                // excluded. A stale or malformed reply above still aborts.
+                let warnings = skipped
+                    .as_deref_mut()
+                    .with_context(|| selectors::indistinguishable(id))?;
+                let p = &PRODUCTS[&link.pid];
+                let input = p
+                    .layout()
+                    .buttons
+                    .iter()
+                    .find(|input| {
+                        physical(p, *s, input) == Some(id)
+                            && layers.iter().any(|layer| layer.contains_key(&input.id))
+                    })
+                    .context("Unknown device input")?;
+                warnings.push(selectors::skipped(&input.label));
+                continue;
+            };
             if fixed_selector(link, slot, &pair) {
                 // Verify intermediate states too. A first edit that would
                 // hide its sibling cannot be confirmed before the second.
@@ -602,6 +627,13 @@ pub(crate) fn review_stored(
             }
             original.insert(id, pair);
         }
+        if edits.len() != original.len() {
+            ensure!(
+                route.inventory(link)? == ids,
+                "Device changed. Review the profile again"
+            );
+            edits.retain(|id, _| original.contains_key(id));
+        }
     }
     Ok(StoredKeys {
         route,
@@ -636,6 +668,14 @@ impl StoredKeys {
         }
         Ok(())
     }
+    pub(crate) fn includes(&self, input: &Input, shift: bool) -> bool {
+        let pid = self.route.pid;
+        spec(pid)
+            .and_then(|s| physical(&PRODUCTS[&pid], *s, input))
+            .and_then(|id| self.edits.get(&id))
+            .is_some_and(|a| a[usize::from(shift)].is_some())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.edits.values().flatten().flatten().count()
     }

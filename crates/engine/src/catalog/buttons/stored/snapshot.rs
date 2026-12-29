@@ -99,9 +99,7 @@ pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) 
             .with_context(|| format!("Cannot verify {label} in slot {slot}"));
     }
     for (_, label) in skipped {
-        warnings.push(format!(
-            "Skipped {label}. The mouse did not distinguish Standard from HyperShift."
-        ));
+        warnings.push(selectors::skipped(label));
     }
     Ok(layers)
 }

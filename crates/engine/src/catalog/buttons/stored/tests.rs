@@ -285,8 +285,19 @@ fn naga_x_exports_verified_side_buttons_without_guessing_the_scroll_layers() -> 
     let unsafe_edit = edit("ScrollButton", ActionKind::Mouse, 104);
     assert!(review_stored(&mut link, 0x1f, 1, &unsafe_edit).is_err());
     assert!(state.borrow().writes.is_empty());
-    let edit = edit("KEY_1", ActionKind::Mouse, 104);
-    review_stored(&mut link, 0x1f, 1, &edit)?.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    let mut requested = edit("KEY_1", ActionKind::Mouse, 104);
+    requested[0].extend(unsafe_edit[0].clone());
+    requested[1].extend(unsafe_edit[0].clone());
+    let mut excluded = vec![];
+    let reviewed = review_profile(&mut link, 0x1f, 1, &requested, Some(&mut excluded))?;
+    assert_eq!(excluded, warnings);
+    assert_eq!(reviewed.len(), 1);
+    for input in &PRODUCTS[&0x96].layout().buttons {
+        assert_eq!(reviewed.includes(input, false), input.id == "KEY_1");
+        assert!(!reviewed.includes(input, true));
+    }
+    assert!(state.borrow().writes.is_empty());
+    reviewed.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
     let st = state.borrow();
     assert_eq!(st.writes, [[1, 64, 0, 1, 1, 104, 0, 0, 0, 0]]);
     assert!(st.reads.iter().all(|(_, a)| a[0] == 1));
@@ -294,7 +305,7 @@ fn naga_x_exports_verified_side_buttons_without_guessing_the_scroll_layers() -> 
 }
 
 #[test]
-fn mixed_mode_export_still_aborts_if_a_report_is_malformed_or_changes() {
+fn mixed_mode_export_and_review_abort_if_a_report_is_malformed_or_changes() {
     for corrupt in [false, true] {
         let (mut link, state) = device(0x96);
         {
@@ -325,6 +336,13 @@ fn mixed_mode_export_still_aborts_if_a_report_is_malformed_or_changes() {
         } else {
             "The mouse button changed"
         };
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(warnings.is_empty());
+        state.borrow_mut().reads.clear();
+        let mut request = edit("ScrollButton", ActionKind::Mouse, 104);
+        request[0].extend(edit("KEY_1", ActionKind::Mouse, 104)[0].clone());
+        let result = review_profile(&mut link, 0x1f, 1, &request, Some(&mut warnings));
+        let error = result.err().expect("a suspect reply must stop review");
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert!(warnings.is_empty());
         assert!(state.borrow().writes.is_empty());
