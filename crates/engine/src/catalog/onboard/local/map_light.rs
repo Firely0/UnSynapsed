@@ -143,6 +143,34 @@ struct Saved {
     lamp: Lamp,
     original: Vec<u8>,
     last: Vec<u8>,
+    // On failure, readback can be missing. Keep both the last verified
+    // color and the attempted transition until a fresh recovery read.
+    pending: Option<Vec<u8>>,
+}
+
+impl Saved {
+    fn changed(&self) -> bool {
+        self.pending.is_some() || self.original != self.last
+    }
+
+    fn restore(&self, link: &mut Link) -> Result<()> {
+        let now = self.lamp.read(link)?;
+        if now == self.original {
+            return Ok(());
+        }
+        let attempted = |value: &[u8]| {
+            self.pending
+                .as_ref()
+                .is_some_and(|target| self.lamp.same(value, target))
+        };
+        if self.lamp.same(&now, &self.last) || attempted(&now) {
+            // A failed transition back to the baseline is already a
+            // failed restoration. Report it without repeating the write.
+            ensure!(self.pending.as_ref() != Some(&self.original), CHANGED);
+            self.lamp.set(link, &self.original)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Indicator {
@@ -197,6 +225,7 @@ impl Indicator {
                 lamp,
                 last: original.clone(),
                 original,
+                pending: None,
             });
         }
         Ok(Self {
@@ -220,32 +249,30 @@ impl Indicator {
         self.check()?;
         // Detect a manual edit even to an LED we wouldn't change this time.
         for s in &self.saved {
+            ensure!(s.pending.is_none(), CHANGED);
             ensure!(s.lamp.same(&s.lamp.read(&mut self.link)?, &s.last), CHANGED);
         }
         for s in &mut self.saved {
             let next = s.lamp.target(rgb);
             if !s.lamp.same(&next, &s.last) {
+                if let Err(e) = s.lamp.set(&mut self.link, &next) {
+                    s.pending = Some(next);
+                    return Err(e);
+                }
                 s.last = next;
-                s.lamp.set(&mut self.link, &s.last)?;
             }
         }
         Ok(())
     }
 
     pub fn restore(mut self) -> Result<()> {
-        if self.saved.iter().all(|s| s.original == s.last) {
+        if !self.saved.iter().any(Saved::changed) {
             return Ok(());
         }
         self.check()?;
         let mut status = Ok(());
-        for s in self.saved.iter().rev().filter(|s| s.original != s.last) {
-            let result = s.lamp.read(&mut self.link).and_then(|now| {
-                if s.lamp.same(&now, &s.last) {
-                    s.lamp.set(&mut self.link, &s.original)?;
-                }
-                Ok(())
-            });
-            status = status.and(result);
+        for s in self.saved.iter().rev().filter(|s| s.changed()) {
+            status = status.and(s.restore(&mut self.link));
         }
         status.context("Lighting changed during recovery")
     }

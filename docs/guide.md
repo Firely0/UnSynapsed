@@ -483,7 +483,7 @@ On Windows, start with **Customize > [Check Windows support](#windows-input-supp
 
 **Tartarus Pro and Tartarus V2** · Open **Customize → Local playback → Assign a control…** and choose **Key 01**. Select **Keyboard Function**, choose a key such as **F** and select **Save locally**. Wait for **Local playback · On**. In a text editor, check that Key 01 types just the assigned letter and that the number row on your regular keyboard still works normally.
 
-For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. To switch to a different keymap instead, use **Switch Keymap** on Standard.
+For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. If you clear the last active Hypershift assignment in the bank, the modifier key returns to its ordinary action. To switch to a different keymap instead, use **Switch Keymap** on Standard.
 
 While a local keymap bank is playing, the Tartarus V2 can show maps 1–8 on its three indicators. The Tartarus Pro can use its light strip if it reports a reversible live color. Maps 1–8 use red, green, blue, yellow, magenta, cyan, white and off, in that order. A held keymap changes the indicators until you let go. Stopping playback restores the previous lights if the same keypad is still connected and the lights are unchanged. The active map stays visible in the app even when lighting control is off or unavailable.
 
@@ -698,7 +698,9 @@ The library, button labels, desktop settings and Wi-Fi light list use separate w
 
 Before merging, the app saves the original local files together in a `workspace-before-restore-…` folder beside the library. Keep that folder private. It can contain device-specific settings, access tokens and permissions. Share only the filtered portable archive with someone you trust. If a merge is interrupted, reopen the app to finish the checked save.
 
-The preview lists duplicate names, unknown models, unsupported connections and missing macro references. Profiles on different models can share a name. A matching name in your library cannot replace a missing macro in a backup. Conflicting keypad numbers are left unassigned so both mappings can survive.
+The preview lists duplicate names, unknown models, unsupported connections and missing macro references. Profiles on different models can share a name. A matching name in your library cannot replace a missing macro in a backup.
+
+Conflicting keypad numbers are left unassigned so both mappings can survive. If a map is skipped, the preview counts any switch that would lose its target or lead to a different map as an omitted assignment. A bank with at least two remaining maps keeps the switches whose destinations stay the same.
 
 The archive leaves out device slots, pairing credentials, app permissions, game links, automatic playback, launch approvals and screen captures. Macros that type text, open an app or website, run commands, or switch profiles or lighting are skipped, along with dependent calls and assignments. Supported macros keep their events, timing, loops and folders.
 

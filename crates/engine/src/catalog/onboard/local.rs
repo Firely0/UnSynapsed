@@ -210,6 +210,7 @@ fn profile_rules(
             true
         }
     });
+    maps::omit_unused_modifiers(std::slice::from_mut(&mut rules), auto.is_some());
     (rules, warnings)
 }
 fn trigger(
@@ -260,19 +261,6 @@ fn rules_for(
             if let Err(e) = maps::add_shift(p.model, &mut rules, alt) {
                 issues.push(format!("{label} · {e}"));
             }
-        }
-        // A key may have no target left after clearance, a profile change
-        // or an imported action losing approval. Leave its native action alone.
-        if !rules
-            .iter()
-            .any(|r| matches!(r.program, Program::Layers(_)))
-        {
-            rules.retain(|r| {
-                !matches!(
-                    (r.trigger, &r.program),
-                    (Trigger::Special(_), Program::Modifier)
-                )
-            });
         }
     }
     (rules, issues)
@@ -863,9 +851,10 @@ fn dispatch<S: player::Sink>(
     let enabled = ctl.armed.load(Ordering::Acquire);
     let replacing = ctl.replace.load(Ordering::Acquire);
     let isolated = ctl.isolated.load(Ordering::Acquire);
-    // Process releases first, then modifiers before ordinary presses from
-    // the same physical report. Preserve input order within each group.
-    let mut presses = [0u32; 2];
+    // One stick sample can include two axes. Process releases, then
+    // Hypershift before a layered switch and switches before their targets.
+    // Preserve input order within each group.
+    let mut presses = [0u32; 3];
     for down in [false, true] {
         for (i, rule) in rules.iter().enumerate() {
             let bit = 1 << i;
@@ -937,12 +926,16 @@ fn dispatch<S: player::Sink>(
                 && let Some(p) = player.as_deref_mut()
             {
                 if down {
-                    let modifier = match &rule.program {
-                        Program::Modifier => true,
-                        Program::Bank(bank) => bank.selects_layer(p.active_map())?,
-                        _ => false,
+                    let command = match &rule.program {
+                        Program::Bank(bank) => bank.active_command(p.active_map())?,
+                        command => command,
                     };
-                    presses[usize::from(!modifier)] |= bit;
+                    let group = match command.layer(p.shifted()) {
+                        Program::Modifier => 0,
+                        Program::Navigate(_) => 1,
+                        _ => 2,
+                    };
+                    presses[group] |= bit;
                 } else {
                     p.event(i, &rule.program, false)?;
                     ctl.set_active_map(p.active_map());

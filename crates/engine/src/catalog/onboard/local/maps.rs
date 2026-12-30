@@ -127,11 +127,8 @@ pub(super) struct Bank {
     pub travel: Vec<Option<crate::game_keys::depth::Rule>>,
 }
 impl Bank {
-    pub(super) fn selects_layer(&self, current: u8) -> Result<bool> {
-        let command = self.select(if current == 0 { self.start } else { current })?;
-        // A four-way sample may press the map clutch and its target together.
-        // Select the map before processing the other axis, regardless of layout.
-        Ok(matches!(command, Program::Modifier | Program::Navigate(_)))
+    pub(super) fn active_command(&self, current: u8) -> Result<&Program> {
+        self.select(if current == 0 { self.start } else { current })
     }
     fn select(&self, id: u8) -> Result<&Program> {
         self.order
@@ -220,6 +217,24 @@ pub(super) fn add_shift(model: u16, rules: &mut Vec<Rule>, alt: Rule) -> Result<
     Ok(())
 }
 
+/// Losing the last approved target must leave a modifier's native key alone.
+/// Check the whole bank since an already held modifier can span a switch.
+/// Keep isolated keypad and stick buttons available for explicit input tests.
+pub(super) fn omit_unused_modifiers(layers: &mut [Vec<Rule>], automatic: bool) {
+    if !layers
+        .iter()
+        .flatten()
+        .any(|r| matches!(r.program, Program::Layers(_)))
+    {
+        for rules in layers {
+            rules.retain(|r| {
+                r.program != Program::Modifier
+                    || !automatic && !matches!(r.trigger, Trigger::Special(_))
+            });
+        }
+    }
+}
+
 fn fallback(trigger: Trigger) -> Caption {
     Caption::Default(match trigger {
         Trigger::Stick(id) => stick::navigation(id),
@@ -258,7 +273,11 @@ pub(super) fn build(
             "Test all maps in Local playback before enabling switch travel."
         );
         sensors.push(switches);
-        for r in &rows {
+        layers.push(rows);
+    }
+    omit_unused_modifiers(&mut layers, auto.is_some());
+    for (id, rows) in order.iter().zip(&layers) {
+        for r in rows {
             if let Program::Navigate(a) = r.program.standard() {
                 a.target(*id, &order)
                     .with_context(|| format!("Keymap {id} · {} → {}", r.input, a.label()))?;
@@ -267,7 +286,6 @@ pub(super) fn build(
                 triggers.push((r.trigger, r.input));
             }
         }
-        layers.push(rows);
     }
     if triggers.iter().any(|(t, _)| matches!(t, Trigger::Stick(_))) {
         for input in &p.layout().buttons {
@@ -427,7 +445,7 @@ impl Navigation {
             .context("Invalid keypad input.")?
             .unwrap_or_default();
         let command = match program {
-            Program::Bank(bank) => bank.select(if id == 0 { bank.start } else { id })?,
+            Program::Bank(bank) => bank.active_command(id)?,
             _ => program,
         };
         Ok(command.layer(shift))

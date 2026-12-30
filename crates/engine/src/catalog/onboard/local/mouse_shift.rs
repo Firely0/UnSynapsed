@@ -737,6 +737,29 @@ mod tests {
         assert!(first.shifted() && second.shifted() && late.shifted());
         drop(signal);
         assert!(!first.shifted() && !second.shifted() && !late.shifted());
+
+        // Reconnecting the same mouse creates a new source. A stale
+        // pre-session press must not carry over to either keypad.
+        let fresh = Arc::<Mutex<SignalState>>::default();
+        let hold = Hold {
+            link,
+            signal: Arc::downgrade(&fresh),
+        };
+        let resumed = cold.with_links(Default::default(), Some(hold));
+        assert_ne!(active.mouse_hold, resumed.mouse_hold);
+        fresh
+            .lock()
+            .unwrap()
+            .snapshot(&sample(KEY), Instant::now() - Duration::from_secs(1))?;
+        let next = ShiftLinks::new(&resumed);
+        assert!(!next.shifted());
+        fresh.lock().unwrap().snapshot(&sample(0), Instant::now())?;
+        fresh
+            .lock()
+            .unwrap()
+            .snapshot(&sample(KEY), Instant::now())?;
+        assert!(next.shifted());
+        assert!(!first.shifted() && !second.shifted() && !late.shifted());
         Ok(())
     }
 }

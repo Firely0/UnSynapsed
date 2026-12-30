@@ -7977,6 +7977,7 @@
   "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.": "«Salva» aggiunge {0} a «Scorciatoie app» dopo la conferma del mouse. Qualsiasi tastiera può attivare la scorciatoia mentre questo mouse è collegato.",
   "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.": "Salva aggiunge {0} a Scorciatoie app. Qualsiasi tastiera può attivare la scorciatoia mentre UnSynapsed è in esecuzione.",
   "Save afterwards to update the local macro.": "Salva al termine per aggiornare la macro locale.",
+  "Save an action on this profile’s Hypershift layer to enable the modifier.": "Per attivare il modificatore, salva un’azione sul livello Hypershift di questo profilo.",
   "Save an assignment or setting to a local profile first.": "Salva prima un’assegnazione o un’impostazione in un profilo locale.",
   "Save an effect in Studio first.": "Salva prima un effetto in Studio.",
   "Save and assign": "Salva e assegna",

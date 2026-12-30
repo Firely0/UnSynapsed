@@ -7977,6 +7977,7 @@
   "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.": "“Kaydet” ile fare atamayı onayladığında {0}, “Uygulama kısayolları” bölümüne eklenir. Bu fare bağlıyken kısayol her klavyeden tetiklenebilir.",
   "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.": "“Kaydet” ile {0}, “Uygulama kısayolları” bölümüne eklenir. UnSynapsed çalışırken kısayol her klavyeden tetiklenebilir.",
   "Save afterwards to update the local macro.": "Yerel makroyu güncellemek için daha sonra kaydedin.",
+  "Save an action on this profile’s Hypershift layer to enable the modifier.": "Değiştirici tuşu etkinleştirmek için bu profilin Hypershift katmanına bir eylem kaydedin.",
   "Save an assignment or setting to a local profile first.": "Önce bir atamayı veya ayarı yerel profile kaydedin.",
   "Save an effect in Studio first.": "Önce Stüdyo’da bir efekt kaydedin.",
   "Save and assign": "Kaydet ve ata",

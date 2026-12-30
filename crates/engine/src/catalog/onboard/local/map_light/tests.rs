@@ -11,6 +11,9 @@ struct Device {
     stripe: Vec<u8>,
     writes: usize,
     fail_led: u8,
+    decline_stripe: bool,
+    lose_read_after_write: bool,
+    lose_read: bool,
     mode: u8,
 }
 fn keypad(pid: u16) -> (Link, Rc<RefCell<Device>>) {
@@ -19,6 +22,9 @@ fn keypad(pid: u16) -> (Link, Rc<RefCell<Device>>) {
         stripe: vec![0, 11, 1, 0, 0, 1, 20, 31, 45],
         writes: 0,
         fail_led: 0,
+        decline_stripe: false,
+        lose_read_after_write: false,
+        lose_read: false,
         mode: 3,
     }));
     (
@@ -57,12 +63,15 @@ impl Transport for Mock {
             }
             (15, 0x82) => {
                 assert_eq!(&req[..2], &[0, 11]);
+                ensure!(!std::mem::take(&mut d.lose_read), "No readback");
                 d.stripe.clone()
             }
             (15, 2) => {
                 assert!(matches!(req, [0, 11, 1, 0, 0..=1, 1, _, _, _]));
                 d.writes += 1;
+                ensure!(!std::mem::take(&mut d.decline_stripe), "Unavailable");
                 d.stripe = req.to_vec();
+                d.lose_read = std::mem::take(&mut d.lose_read_after_write);
                 req.to_vec()
             }
             other => panic!("unexpected {other:?}"),
@@ -137,6 +146,67 @@ fn partial_write_restores_only_the_leds_we_changed() -> Result<()> {
     assert_eq!(state.borrow().leds, [0, 1, 1]);
     Ok(())
 }
+#[test]
+fn a_failed_map_change_restores_either_observed_color_but_leaves_a_manual_edit_alone() -> Result<()>
+{
+    for (applied, manual) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (link, state) = keypad(0x0244);
+        let original = state.borrow().stripe.clone();
+        let mut x = Indicator::capture(link)?;
+        x.display(1)?;
+        state.borrow_mut().decline_stripe = !applied;
+        state.borrow_mut().lose_read_after_write = applied;
+        assert!(x.display(2).is_err());
+        assert_eq!(
+            &state.borrow().stripe[6..],
+            if applied { &[0, 255, 0] } else { &[255, 0, 0] }
+        );
+        assert!(x.display(2).is_err());
+        assert_eq!(state.borrow().writes, 2);
+        if manual {
+            state.borrow_mut().stripe[6..].copy_from_slice(&[10, 12, 34]);
+        }
+        x.restore()?;
+        if manual {
+            assert_eq!(state.borrow().stripe[6..], [10, 12, 34]);
+            assert_eq!(state.borrow().writes, 2);
+        } else {
+            assert_eq!(state.borrow().stripe, original);
+            assert_eq!(state.borrow().writes, 3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn returning_to_the_same_color_still_restores_the_exact_stripe_payload() -> Result<()> {
+    let (link, state) = keypad(0x0244);
+    state.borrow_mut().stripe[6..].copy_from_slice(&[255, 0, 0]);
+    let original = state.borrow().stripe.clone();
+    let mut x = Indicator::capture(link)?;
+    x.display(2)?;
+    x.display(1)?;
+    assert_eq!(state.borrow().stripe[4], 1);
+    x.restore()?;
+    assert_eq!(state.borrow().stripe, original);
+    Ok(())
+}
+
+#[test]
+fn a_failed_return_to_the_original_led_is_reported_without_a_second_attempt() -> Result<()> {
+    let (link, state) = keypad(0x022b);
+    let mut x = Indicator::capture(link)?;
+    x.display(1)?;
+    assert_eq!(state.borrow().leds, [1, 0, 0]);
+    state.borrow_mut().fail_led = 12;
+    assert!(x.display(2).is_err());
+    state.borrow_mut().fail_led = 0;
+    assert!(x.restore().is_err());
+    assert_eq!(state.borrow().leds, [1, 1, 0]);
+    assert_eq!(state.borrow().writes, 4);
+    Ok(())
+}
+
 #[test]
 fn custom_unreadable_or_stored_stripe_is_untouched() {
     for stripe in [

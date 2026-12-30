@@ -241,14 +241,36 @@ pub(super) fn unknown_route(item: &Item) -> Option<u16> {
         .find(|id| !PRODUCTS.contains_key(id))
 }
 
+type Orders = BTreeMap<(u16, String), Vec<u8>>;
+
+/// Snapshot the numeric order before dropping profiles. A missing
+/// intermediate map can otherwise make Next point somewhere new.
+pub(super) fn map_order(profiles: &[(u16, Item)]) -> Orders {
+    let mut banks = Orders::new();
+    for (id, item) in profiles {
+        let Item::Controls(c) = item else { continue };
+        let Some(member) = keymap(c) else { continue };
+        if keymaps::supported(*id) && (1..=8).contains(&member.id) && name(&member.bank, 512) {
+            let ids = banks.entry((*id, member.bank.clone())).or_default();
+            if let Err(at) = ids.binary_search(&member.id) {
+                ids.insert(at, member.id);
+            }
+        }
+    }
+    banks
+}
+
 /// A skipped profile cannot make a retained keypad profile ambiguous.
-pub(super) fn resolve_keymaps(profiles: &mut [(u16, Item)], report: &mut Report) {
+pub(super) fn resolve_keymaps(
+    profiles: &mut [(u16, Item)],
+    original: &Orders,
+    report: &mut Report,
+) {
     let conflicts = duplicate_keys(profiles.iter().filter_map(|(id, item)| {
         let Item::Controls(c) = item else { return None };
         let member = keymap(c)?;
         Some((*id, member.bank.clone(), member.id))
     }));
-    let mut banks = BTreeMap::<(u16, String), Vec<u8>>::new();
     for (id, item) in profiles.iter_mut() {
         let Item::Controls(c) = item else { continue };
         let Some(member) = keymap(c) else { continue };
@@ -256,26 +278,27 @@ pub(super) fn resolve_keymaps(profiles: &mut [(u16, Item)], report: &mut Report)
             report.conflicting_keymaps.insert(member.id);
             report.omitted.settings += 1;
             c.preferences.remove(keymaps::FIELD);
-        } else {
-            banks
-                .entry((*id, member.bank.clone()))
-                .or_default()
-                .push(member.id);
         }
     }
+    let banks = map_order(profiles);
     for (id, item) in profiles {
         let Item::Controls(c) = item else { continue };
         if !keymaps::supported(*id) {
             continue;
         }
         // Resolve only within this backup and this model's surviving bank.
-        let group =
-            keymap(c).and_then(|m| banks.get(&(*id, m.bank.clone())).map(|ids| (m.id, ids)));
+        let group = keymap(c).and_then(|m| {
+            let key = (*id, m.bank.clone());
+            Some((m.id, original.get(&key)?, banks.get(&key)?))
+        });
         let before = c.buttons[0].len();
         c.buttons[0].retain(|_, a| {
             Action::from_binding(&a.binding).is_none_or(|action| {
-                group.is_some_and(|(active, ids)| {
-                    ids.len() >= 2 && action.target(active, ids).is_ok()
+                group.is_some_and(|(active, prior, ids)| {
+                    ids.len() >= 2
+                        && action
+                            .target(active, ids)
+                            .is_ok_and(|target| action.target(active, prior).ok() == Some(target))
                 })
             })
         });

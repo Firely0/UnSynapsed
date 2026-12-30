@@ -7977,6 +7977,7 @@
   "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.": "点击“保存”后，鼠标确认按键分配时才会将 {0} 添加到“应用快捷键”。连接此鼠标时，任何键盘都能触发该快捷键。",
   "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.": "单击“保存”会将 {0} 添加到“应用快捷键”。UnSynapsed 运行时，任何键盘都能触发它。",
   "Save afterwards to update the local macro.": "完成后请保存以更新本地宏。",
+  "Save an action on this profile’s Hypershift layer to enable the modifier.": "请在此配置文件的 Hypershift 层保存一个操作，以启用修饰键。",
   "Save an assignment or setting to a local profile first.": "请先将分配或设置保存到本地配置文件。",
   "Save an effect in Studio first.": "请先在工作室中保存效果。",
   "Save and assign": "保存并分配",

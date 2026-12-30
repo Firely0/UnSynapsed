@@ -146,13 +146,24 @@ impl Automatic {
         self.requested_with(set, self.linked())
     }
     fn active(&self, map: &Approvals, set: &Profiles) -> bool {
+        self.active_where(map, set, |_| true)
+    }
+    fn active_where(
+        &self,
+        map: &Approvals,
+        set: &Profiles,
+        matches: impl Fn(&str) -> bool,
+    ) -> bool {
         let name = self.target(set);
         !name.is_empty()
             && set.entries.contains_key(name)
-            && (map.contains_key(name)
+            && (map.contains_key(name) && matches(name)
                 || keymaps::member(set, name).is_some_and(|current| {
-                    map.keys()
-                        .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
+                    map.keys().any(|n| {
+                        n != name
+                            && keymaps::member(set, n).is_some_and(|m| m.bank == current.bank)
+                            && matches(n)
+                    })
                 }))
     }
     pub fn has_shift(&self, set: &Profiles) -> bool {
@@ -160,6 +171,30 @@ impl Automatic {
     }
     pub fn requested_with(&self, set: &Profiles, linked: bool) -> bool {
         self.active(&self.buttons, set) || (linked && self.has_shift(set))
+    }
+    /// A saved modifier by itself waits for a target. Don't turn this into
+    /// a playback error that blocks a cross-map link when it returns.
+    pub fn awaits_target(&self, p: &Product, set: &Profiles, linked: bool) -> bool {
+        if !self.active(&self.buttons, set) {
+            return false;
+        }
+        let modifier = |name: &str, id: &str| {
+            set.entries
+                .get(name)
+                .and_then(|layers| layers[0].get(id))
+                .is_some_and(|a| a.binding.kind == crate::bindings::ActionKind::HyperShift)
+        };
+        if self.active_where(&self.buttons, set, |name| {
+            self.buttons[name].keys().any(|id| {
+                !modifier(name, id) || !self.matches(p, name, id, false, &Program::Modifier)
+            })
+        }) {
+            return false;
+        }
+        !self.active_where(&self.shifted, set, |name| {
+            (linked || self.buttons.contains_key(name))
+                && self.shifted[name].keys().any(|id| !modifier(name, id))
+        })
     }
     pub fn awaits_standard(&self, p: &Product, lib: &Library, ids: &[&str]) -> bool {
         let Some(set) = lib.products.get(&p.model) else {

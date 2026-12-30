@@ -7977,6 +7977,7 @@
   "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.": "‘저장’을 선택하면 마우스가 할당을 확인한 후 {0} 단축키가 ‘앱 단축키’에 추가됩니다. 이 마우스가 연결되어 있으면 모든 키보드에서 사용할 수 있습니다.",
   "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.": "‘저장’을 선택하면 {0} 단축키가 ‘앱 단축키’에 추가됩니다. UnSynapsed가 실행 중이면 모든 키보드에서 사용할 수 있습니다.",
   "Save afterwards to update the local macro.": "이후 저장하여 로컬 매크로를 업데이트하세요.",
+  "Save an action on this profile’s Hypershift layer to enable the modifier.": "보조 키를 사용하려면 이 프로필의 Hypershift 레이어에 동작을 저장하세요.",
   "Save an assignment or setting to a local profile first.": "먼저 할당이나 설정을 로컬 프로필에 저장하세요.",
   "Save an effect in Studio first.": "먼저 스튜디오에서 효과를 저장하세요.",
   "Save and assign": "저장 및 할당",

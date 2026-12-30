@@ -362,6 +362,7 @@ pub fn prepare_cancellable(
         }
     }
     let duplicates = ProfileNames::new(&mut profiles);
+    let order = policy::map_order(&profiles);
     profiles.retain_mut(|(id, item)| {
         if cancelled() {
             return false;
@@ -390,7 +391,7 @@ pub fn prepare_cancellable(
         true
     });
     checkpoint(&cancelled)?;
-    policy::resolve_keymaps(&mut profiles, &mut report);
+    policy::resolve_keymaps(&mut profiles, &order, &mut report);
     macros.retain(|m| linked.contains(&m.name));
     let mut scenes = scenes;
     let mut studio = studio;
@@ -651,6 +652,7 @@ impl Bundle {
             "Invalid backup profile name"
         );
         let duplicates = ProfileNames::new(&mut self.profiles);
+        let order = policy::map_order(&self.profiles);
         let mut eligible = Vec::new();
         let mut totals = BTreeMap::new();
         for (id, mut item) in self.profiles {
@@ -694,7 +696,7 @@ impl Bundle {
             report.profile_omissions(skipped);
             eligible.push((id, item));
         }
-        policy::resolve_keymaps(&mut eligible, report);
+        policy::resolve_keymaps(&mut eligible, &order, report);
         for (id, item) in eligible {
             // Validate the complete library once, after all inserts.
             report.staged(existing, Kind::profile(id, &item), item.name());

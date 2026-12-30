@@ -4,6 +4,8 @@
 use super::*;
 
 const SCROLL_WARNING: &str = "The volume wheel may scroll while special keys use software mode. Stop playback to release these controls.";
+const MODIFIER_HINT: &str =
+    "Save an action on this profile’s Hypershift layer to enable the modifier.";
 
 fn automatic_rows(
     ui: &mut Ui,
@@ -125,6 +127,13 @@ impl App {
             .get(&p.model)
             .is_some_and(|s| plan.requested_with(s, linked));
         let needs_standard = shift && !preview && plan.awaits_standard(p, &self.library, ids);
+        let awaits_target = !preview
+            && approved
+            && self
+                .library
+                .products
+                .get(&p.model)
+                .is_some_and(|s| plan.awaits_target(p, s, linked));
         let dormant =
             !preview && !linked && plan.awaits_modifier(p, &self.library, self.local_stick_mode(p));
         if !self.stop_playback(p.pid) || !self.save_local_approval(p.pid, plan) {
@@ -132,12 +141,14 @@ impl App {
         }
         self.saved_locally(
             p.pid,
-            approved && !preview && !self.hardware.radios.contains_key(&p.pid),
+            approved && !preview && !awaits_target && !self.hardware.radios.contains_key(&p.pid),
         );
         self.hardware.message = if preview {
             "Preview saved. This edit is inactive."
         } else if needs_standard {
             "Save a supported Standard assignment first"
+        } else if awaits_target {
+            MODIFIER_HINT
         } else if dormant {
             self.keypad_shift_hint(p)
         } else if !approved {
@@ -199,8 +210,10 @@ impl App {
                 let set = self.library.products.get(&p.model)?;
                 let keys = self.shift_shortcuts(pid);
                 let mouse = self.mouse_hold(pid);
+                let linked = !keys.is_empty() || mouse.is_some();
                 (self.playback_error(p).is_none()
-                    && a.requested_with(set, !keys.is_empty() || mouse.is_some()))
+                    && a.requested_with(set, linked)
+                    && !a.awaits_target(p, set, linked))
                 .then_some((pid, keys, mouse))
             })
             .collect::<Vec<_>>();
@@ -316,6 +329,18 @@ impl App {
         }
         false
     }
+}
+
+#[test]
+fn a_waiting_modifier_has_a_translated_save_hint() {
+    for &language in Language::ALL {
+        language.activate();
+        assert_eq!(notice(MODIFIER_HINT), tr(MODIFIER_HINT));
+        if language != Language::English {
+            assert_ne!(tr(MODIFIER_HINT), MODIFIER_HINT);
+        }
+    }
+    Language::English.activate();
 }
 
 #[test]

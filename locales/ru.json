@@ -7977,6 +7977,7 @@
   "Save adds {0} to App Shortcuts after the mouse confirms it. Any keyboard can trigger it while this mouse is connected.": "Команда «Сохранить» добавит {0} в раздел «Горячие клавиши», когда мышь подтвердит назначение. Пока эта мышь подключена, сочетание работает на любой клавиатуре.",
   "Save adds {0} to App Shortcuts. Any keyboard can trigger it while UnSynapsed runs.": "Команда «Сохранить» добавит {0} в раздел «Горячие клавиши». Пока запущен UnSynapsed, сочетание работает на любой клавиатуре.",
   "Save afterwards to update the local macro.": "Затем сохраните изменения, чтобы обновить локальный макрос.",
+  "Save an action on this profile’s Hypershift layer to enable the modifier.": "Чтобы включить модификатор, сохраните действие на слое Hypershift этого профиля.",
   "Save an assignment or setting to a local profile first.": "Сначала сохраните назначение или настройку в локальном профиле.",
   "Save an effect in Studio first.": "Сначала сохраните эффект в Студии.",
   "Save and assign": "Сохранить и назначить",

@@ -276,6 +276,116 @@ fn both_stick_axes_can_arrive_together_and_diagonals_follow_only_external_holds(
 }
 
 #[test]
+fn automatic_playback_leaves_unused_keypad_modifiers_native() -> Result<()> {
+    for (pid, source, target) in [
+        (0x0050, "KEY_1", "KEY_2"),
+        (0x0053, "KEY_1", "KEY_2"),
+        (0x022b, "KEY_SPACEBAR", "KEY_2"),
+        (0x0244, "KEY_SPACEBAR", "KEY_2"),
+        (0x022b, "KEY_RIGHT_ARROW", "KEY_UP_ARROW"),
+        (0x0244, "KEY_RIGHT_ARROW", "KEY_UP_ARROW"),
+        (0x02eb, "KEY_RIGHT_ARROW", "KEY_UP_ARROW"),
+    ] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        layer(&mut lib, pid, false).insert(source.into(), modifier());
+        layer(&mut lib, pid, true).insert(target.into(), key(9));
+        let mut plan = Automatic::default();
+        plan.record(p, &lib, false, &[source])?;
+        assert!(!plan.can_resume(p, &lib), "{pid:04x} {source}");
+        assert!(plan.awaits_target(p, &lib.products[&pid], false));
+        plan.record_layer(p, &lib, false, &[target], true)?;
+        assert!(!plan.awaits_target(p, &lib.products[&pid], false));
+        assert!(plan.can_resume(p, &lib));
+        layer(&mut lib, pid, true).insert(target.into(), key(10));
+        assert!(!plan.can_resume(p, &lib));
+        layer(&mut lib, pid, true).insert(target.into(), key(9));
+        assert!(plan.can_resume(p, &lib));
+        plan.forget_layer("Default", &[target], true);
+        assert!(!plan.can_resume(p, &lib));
+        assert!(plan.awaits_target(p, &lib.products[&pid], true));
+        // Another reviewed direction keeps the whole stick in navigation
+        // mode. Restore right instead of silently swallowing it.
+        layer(&mut lib, pid, false).insert(target.into(), key(4));
+        plan.record(p, &lib, false, &[target])?;
+        assert!(!plan.awaits_target(p, &lib.products[&pid], false));
+        let (rules, errors, _) = selected_rules(p, &lib, false, Some(&plan));
+        assert!(errors.is_empty());
+        assert!(!rules.iter().any(|r| r.program == Program::Modifier));
+        if source == "KEY_RIGHT_ARROW" {
+            assert_eq!(rules.len(), 4);
+            assert_eq!(
+                rules[index(&rules, Trigger::Stick("KEY_RIGHT_ARROW"))].program,
+                Program::Chord(vec![0x4f])
+            );
+        } else {
+            assert_eq!(rules.len(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bank_keeps_a_modifier_while_another_map_can_use_it() -> Result<()> {
+    use crate::product::keymaps::{self, Member};
+    for pid in [0x022b, 0x0244, 0x02eb] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        let set = lib.products.entry(pid).or_default();
+        for (id, name) in [(1, "Default"), (8, "End")] {
+            set.entries.entry(name.into()).or_default();
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    id,
+                    bank: "Maps".into(),
+                }),
+            )?;
+        }
+        let mut plan = Automatic::default();
+        set.selected = "End".into();
+        layer(&mut lib, pid, true).insert("KEY_UP_ARROW".into(), key(8));
+        plan.record_layer(p, &lib, false, &["KEY_UP_ARROW"], true)?;
+        lib.products.get_mut(&pid).unwrap().selected = "Default".into();
+        layer(&mut lib, pid, false).insert("KEY_RIGHT_ARROW".into(), modifier());
+        plan.record(p, &lib, false, &["KEY_RIGHT_ARROW"])?;
+        assert!(!plan.can_resume(p, &lib));
+        assert!(plan.awaits_target(p, &lib.products[&pid], false));
+        assert!(!plan.awaits_target(p, &lib.products[&pid], true));
+        let linked = plan.with_links(
+            [Chord {
+                usage: 104,
+                mods: 0,
+            }]
+            .into(),
+            None,
+        );
+        let (rules, errors, _) = selected_rules(p, &lib, false, Some(&linked));
+        assert!(errors.is_empty());
+        assert_eq!(rules.len(), 4);
+        let right = index(&rules, Trigger::Stick("KEY_RIGHT_ARROW"));
+        let up = index(&rules, Trigger::Stick("KEY_UP_ARROW"));
+        assert!(linked.can_resume(p, &lib));
+        let sleeping = linked.with_links(Default::default(), None);
+        assert!(!sleeping.can_resume(p, &lib));
+        assert!(sleeping.awaits_target(p, &lib.products[&pid], false));
+        let out = Log::default();
+        let mut player = Player::new(&out, rules.len());
+        let Program::Bank(bank) = &rules[right].program else {
+            unreachable!()
+        };
+        player.event(right, &rules[right].program, true)?;
+        player.step(bank, crate::bindings::keymaps::Action::Next)?;
+        player.event(up, &rules[up].program, true)?;
+        player.event(right, &rules[right].program, false)?;
+        player.event(up, &rules[up].program, false)?;
+        assert_eq!(*out.0.borrow(), [(8, true), (8, false)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_saved_layer_neither_arms_a_neighbor_nor_gives_an_import_approval() -> Result<()> {
     for pid in [0x22b, 0x244] {
         let p = &PRODUCTS[&pid];
@@ -470,6 +580,111 @@ fn approved_bank_starts_on_the_activated_map_even_with_a_different_editor_select
         plan.follow("Other", Some("Renamed"));
         assert_eq!(plan.selection(), Some("Renamed"));
         assert!(selected_rules(p, &lib, false, Some(&plan)).0.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_map_clutch_with_a_shifted_override_precedes_the_other_stick_axis() -> Result<()> {
+    use crate::{
+        bindings::keymaps::Action,
+        product::keymaps::{self, Member},
+    };
+    for pid in [0x022b, 0x0244, 0x02eb] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        let mut plan = Automatic::default();
+        for (id, name) in [(6, "Alternate"), (1, "Default")] {
+            let set = lib.products.entry(pid).or_default();
+            set.selected = name.into();
+            let layers = set.entries.entry(name.into()).or_default();
+            if id == 1 {
+                layers[0].insert(
+                    "KEY_RIGHT_ARROW".into(),
+                    Assignment {
+                        binding: Action::Hold(6).binding(),
+                        name: None,
+                    },
+                );
+                layers[1].insert("KEY_RIGHT_ARROW".into(), key(18));
+                layers[0].insert("KEY_DOWN_ARROW".into(), modifier());
+            }
+            layers[0].insert("KEY_UP_ARROW".into(), key(4 + u16::from(id)));
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    id,
+                    bank: "Maps".into(),
+                }),
+            )?;
+            plan.record(
+                p,
+                &lib,
+                false,
+                &["KEY_RIGHT_ARROW", "KEY_UP_ARROW", "KEY_DOWN_ARROW"],
+            )?;
+            plan.record_layer(p, &lib, false, &["KEY_RIGHT_ARROW"], true)?;
+        }
+        let linked = plan.with_links(
+            [Chord {
+                usage: 104,
+                mods: 0,
+            }]
+            .into(),
+            None,
+        );
+        let (mut rules, errors, _) = selected_rules(p, &lib, false, Some(&linked));
+        assert!(errors.is_empty());
+        assert_eq!(rules.len(), 4);
+        // Both layouts should select map 6 even if Up is visited first.
+        for _ in 0..2 {
+            rules.reverse();
+            for (shifted, local) in [(false, false), (true, false), (false, true)] {
+                let out = Log::default();
+                let ctl = Control::default();
+                ctl.armed.store(15, Ordering::Release);
+                let mut gates = Vec::new();
+                gates.resize_with(4, Gate::default);
+                let mut player = Player::new(&out, 4);
+                player.external_shift(shifted)?;
+                let mut sample = |p: &mut Player<_>, axes| {
+                    dispatch(
+                        &rules,
+                        &mut gates,
+                        &ctl,
+                        Some(p),
+                        Signal::Stick,
+                        Sample::Dirs(axes),
+                    )
+                };
+                if local {
+                    sample(
+                        &mut player,
+                        [Some("KEY_DOWN_ARROW"), Some("KEY_RIGHT_ARROW")],
+                    )?;
+                    assert_eq!(player.active_map(), 1);
+                    sample(&mut player, [None, Some("KEY_RIGHT_ARROW")])?;
+                    sample(&mut player, [None, None])?;
+                    assert_eq!(*out.0.borrow(), [(18, true), (18, false)]);
+                    continue;
+                }
+                sample(&mut player, [Some("KEY_UP_ARROW"), Some("KEY_RIGHT_ARROW")])?;
+                assert_eq!(player.active_map(), if shifted { 1 } else { 6 });
+                player.external_shift(!shifted)?;
+                sample(&mut player, [Some("KEY_UP_ARROW"), None])?;
+                assert_eq!(player.active_map(), 1);
+                sample(&mut player, [None, None])?;
+                if shifted {
+                    assert_eq!(out.0.borrow().len(), 4);
+                    for edge in [(5, true), (5, false), (18, true), (18, false)] {
+                        assert!(out.0.borrow().contains(&edge));
+                    }
+                } else {
+                    assert_eq!(*out.0.borrow(), [(10, true), (10, false)], "{pid:04x}");
+                }
+            }
+        }
     }
     Ok(())
 }
