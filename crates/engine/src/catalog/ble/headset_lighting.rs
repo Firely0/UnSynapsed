@@ -76,22 +76,30 @@ pub fn compatible(pid: u16, scene: &Timeline) -> bool {
     if !supported(pid) {
         return false;
     }
+    // The picker checks every saved timeline while it is open. Mirror
+    // Timeline::selected without cloning layers for unrelated devices.
     let target = Output::Product(pid);
-    let selected = scene.selected(target);
-    selected.matrix_layout() == Some(0)
-        && !selected.reactive()
-        && selected.layers.iter().filter(|l| l.enabled()).all(|l| {
-            l.target == Some(target)
-                && l.instance.is_none()
-                && l.mask.is_empty()
-                && l.pixels.as_ref().is_some_and(|p| {
-                    p.layout == 0 && !p.cells.is_empty() && p.cells.iter().all(|&id| id < 2)
-                })
-                && !l.has_screen_data()
-                && l.quick.is_none()
-                && l.projection.is_none()
-                && !matches!(l.kind, Kind::Audio | Kind::Battery | Kind::Reactive)
-        })
+    let mut found = false;
+    for layer in &scene.layers {
+        if layer.target.is_some_and(|out| out != target) || !layer.enabled() {
+            continue;
+        }
+        if layer.target.is_none()
+            || layer.instance.is_some()
+            || !layer.mask.is_empty()
+            || layer.uses_keys()
+            || layer.has_screen_data()
+            || layer.quick.is_some()
+            || matches!(layer.kind, Kind::Audio | Kind::Battery)
+            || !layer.pixels.as_ref().is_some_and(|p| {
+                p.layout == 0 && !p.cells.is_empty() && p.cells.iter().all(|&id| id < 2)
+            })
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 fn colors(pid: u16, scene: &Timeline, elapsed: Duration) -> Result<[u8; 6]> {
@@ -512,17 +520,21 @@ impl Player {
         self.last = Stamp::now();
         Ok(())
     }
-    pub(in crate::catalog) fn sample_elapsed(&self) -> bool {
+    // The worker checks this even when a queue of other requests prevents
+    // normal frame ticks. A delayed wake must still retire the old claim.
+    pub(in crate::catalog) fn release_due(&self) -> bool {
         !self.suspended
-            && matches!(self.source, Source::Sample(_))
-            && self.last.when.elapsed() >= SAMPLE_FOR
-            && self.last.recent(MAX_GAP)
+            && (!self.last.recent(MAX_GAP)
+                || (matches!(self.source, Source::Sample(_))
+                    && self.last.when.elapsed() >= SAMPLE_FOR))
     }
-    pub(in crate::catalog) fn finish_sample(self) -> Result<()> {
-        let Source::Sample(restored) = &self.source else {
+    pub(in crate::catalog) fn finish_timer(self) -> Result<()> {
+        let on_time = self.last.when.elapsed() >= SAMPLE_FOR && self.last.recent(MAX_GAP);
+        self.restore()?;
+        ensure!(on_time, CHECK);
+        let Source::Sample(restored) = self.source else {
             anyhow::bail!(CHECK);
         };
-        self.restore()?;
         restored.store(true, Ordering::Release);
         Ok(())
     }

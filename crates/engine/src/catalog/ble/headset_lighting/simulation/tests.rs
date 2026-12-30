@@ -21,7 +21,7 @@ fn one_steady_color_test_requires_a_timed_verified_return_before_approval() -> R
             assert_eq!(sample.generation(), 7);
             for _ in 0..5 {
                 player.frame()?;
-                assert!(!player.sample_elapsed());
+                assert!(!player.release_due());
             }
             assert_eq!(io.sent(), [START.to_vec(), sample_rgb.clone()]);
             if condition == 9 {
@@ -297,6 +297,28 @@ fn only_explicit_two_cell_visual_layers_are_accepted() {
 }
 
 #[test]
+fn the_picker_needs_explicit_layers_for_this_headset_only() {
+    let mut scene = timeline(0x534);
+    scene.layers[0].kind = Kind::Audio;
+    scene.layers[1].kind = Kind::Reactive;
+    assert!(!compatible(PID, &scene));
+    scene.layers.extend(timeline(PID).layers);
+    assert!(compatible(PID, &scene));
+    assert!(!compatible(0x534, &scene));
+    let layer = &mut scene.layers[0];
+    layer.target = None;
+    layer.kind = Kind::Static;
+    assert!(!compatible(PID, &scene));
+    scene.layers[0].visible = false;
+    assert!(compatible(PID, &scene));
+    scene.layers[2].motion.toggle_on_keys = true;
+    assert!(!compatible(PID, &scene));
+    scene.layers[2].visible = false;
+    scene.layers[3].visible = false;
+    assert!(!compatible(PID, &scene));
+}
+
+#[test]
 fn master_opt_out_and_shutdown_deadline_outrank_a_pending_restore() -> Result<()> {
     Scope::Device(paired(PID)).run(|| -> Result<()> {
         for disabled in [true, false] {
@@ -369,6 +391,44 @@ fn a_stall_or_clock_jump_stops_without_emitting_a_catch_up_frame() -> Result<()>
             assert!(bank.tick().is_err());
             assert_eq!(io.sent(), [START.to_vec(), PIXELS.to_vec(), STOP.to_vec()]);
             assert!(!bank.has_headset());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_busy_worker_retires_stale_samples_and_layers_even_without_a_frame_tick() -> Result<()> {
+    Scope::Device(paired(PID)).run(|| -> Result<()> {
+        for testing in [true, false] {
+            for handoff in [true, false] {
+                let io = script(PID, 0);
+                let initial = [(Control::BluetoothLight, Value::Brightness(123))];
+                let mut grant = None;
+                let (mut player, sample) = if testing {
+                    let r = inspect(&io.pinned(), &initial, &mut grant, 7)?;
+                    let (p, s) = Player::sample_on(io.pinned(), &mut grant, r)?;
+                    (p, Some(s))
+                } else {
+                    (io.begin()?, None)
+                };
+                player.last.when -= MAX_GAP;
+                player.last.wall -= MAX_GAP;
+                if handoff {
+                    io.mode.set(3);
+                }
+                let mut bank = scenes::Bank::default();
+                bank.test_headset(player);
+                assert!(bank.headset_power(false, 7).is_err());
+                assert!(!bank.has_headset());
+                bank.headset_power(false, 7)?;
+                bank.tick()?;
+                if let Some(sample) = sample {
+                    assert!(!sample.showing() && !sample.ready());
+                    assert!(sample.claim(&mut grant).is_err());
+                }
+                assert_eq!(io.sent().len(), if handoff { 2 } else { 3 });
+                assert_eq!(io.sent().contains(&STOP.to_vec()), !handoff);
+            }
         }
         Ok(())
     })

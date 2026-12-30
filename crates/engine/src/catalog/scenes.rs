@@ -1931,9 +1931,9 @@ impl Bank {
     pub fn stop_headset(&mut self) -> Result<()> {
         self.3.take().map_or(Ok(()), |player| player.stop())
     }
-    fn check_headset_test(&mut self) -> Result<()> {
-        if let Some(player) = self.3.take_if(|player| player.sample_elapsed()) {
-            player.finish_sample()?;
+    fn check_headset_timer(&mut self) -> Result<()> {
+        if let Some(player) = self.3.take_if(|player| player.release_due()) {
+            player.finish_timer()?;
         }
         Ok(())
     }
@@ -1945,7 +1945,7 @@ impl Bank {
         }
         // The timer must also advance when other requests keep the
         // worker busy instead of entering its regular frame loop.
-        self.check_headset_test()
+        self.check_headset_timer()
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(in crate::catalog) fn test_headset(&mut self, p: headset_lighting::Player) {
@@ -2479,7 +2479,7 @@ impl Bank {
                 }
             }
         }
-        if let Err(failure) = self.check_headset_test() {
+        if let Err(failure) = self.check_headset_timer() {
             restore_failure = Some(failure);
         }
         if let Some(player) = self.3.as_mut()

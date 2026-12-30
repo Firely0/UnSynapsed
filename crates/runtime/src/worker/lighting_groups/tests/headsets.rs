@@ -72,6 +72,90 @@ fn manual_check_needs_one_direct_current_paired_editor() -> Result<()> {
 }
 
 #[test]
+fn queued_color_tests_and_playback_recheck_arrival_power_permission_and_editor() -> Result<()> {
+    let _guard = scenes::install_device_lighting(Default::default());
+    for pid in IDS {
+        let unit = Monitor::paired(pid);
+        let other = Unit::paired(pid, b"replacement");
+        for play in [false, true] {
+            for event in ["sleep", "wake", "swap", "revoked", "disabled", "editor"] {
+                let mut state = paired(unit);
+                let (mut monitor, review) = Monitor::check(pid, 7)?;
+                let job = if play {
+                    Job::PlayHeadset {
+                        sample: monitor.test_colors(review)?,
+                        token: 17,
+                        timeline: Box::default(),
+                    }
+                } else {
+                    Job::TestHeadsetColors(review)
+                };
+                let before = monitor.writes();
+                let request = Request {
+                    id: RequestId(17),
+                    arrival: Some(unit),
+                    job,
+                };
+                assert_eq!(request.job.arrival_pid(), Some(pid));
+                assert!(request.job.writes_lighting());
+                for release in [LightingRelease::All, LightingRelease::Device(unit)] {
+                    assert!(release.cancel_submission(&request.job, Some(unit)));
+                    assert!(release.cancel_request(&request, &state));
+                }
+                assert!(!LightingRelease::Device(other).cancel_request(&request, &state));
+                let power = match event {
+                    "sleep" => (true, 7),
+                    "wake" => (false, 8),
+                    "swap" => {
+                        state.arrivals.insert(pid, other);
+                        (false, 7)
+                    }
+                    _ => (false, 7),
+                };
+                let failure = |reply| match reply {
+                    Reply::HeadsetTest(id, Err(e)) if !play && id == pid => e,
+                    Reply::Scene(Err(e)) if play => e,
+                    _ => panic!("unexpected headset reply for {event}"),
+                };
+                let rejected = std::cell::Cell::new(false);
+                let checked = state.preflight(request, power, &|_, reply| {
+                    let expected = if event == "swap" {
+                        "The device reconnected. Read the settings again."
+                    } else {
+                        "Check headset lighting again."
+                    };
+                    assert_eq!(failure(reply), expected);
+                    rejected.set(true);
+                });
+                if matches!(event, "sleep" | "wake" | "swap") {
+                    assert!(checked.is_none() && rejected.get());
+                } else {
+                    // The master grant may change after the worker dequeues
+                    // an action. Even with permission, another editor's
+                    // one-use approval cannot start this worker's player.
+                    let job = checked.unwrap().job;
+                    match event {
+                        "disabled" => state.manage_lighting(false),
+                        "revoked" => state.lighting_revoked.store(true, Ordering::Release),
+                        _ => {}
+                    }
+                    let (reply, _, _) = state.dispatch_editor(job, &|_| panic!());
+                    let expected = if event == "editor" {
+                        "Read Bluetooth controls again"
+                    } else {
+                        scenes::MANAGEMENT_DISABLED
+                    };
+                    assert_eq!(failure(reply?), expected);
+                }
+                assert!(!state.panels.has_headset());
+                assert_eq!(monitor.writes(), before);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stop_brightness_and_global_release_restore_only_the_current_owned_headset() -> Result<()> {
     for pid in IDS {
         for action in 0..9 {

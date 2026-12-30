@@ -202,8 +202,8 @@ impl Monitor {
             let (mut p, sample) = Player::sample_on(self.0.pinned(), &mut self.1, review)?;
             p.last.when -= SAMPLE_FOR;
             p.last.wall -= SAMPLE_FOR;
-            ensure!(p.sample_elapsed(), CHECK);
-            p.finish_sample()?;
+            ensure!(p.release_due(), CHECK);
+            p.finish_timer()?;
             Ok(sample)
         })
     }
