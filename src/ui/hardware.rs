@@ -1298,6 +1298,21 @@ impl App {
         filter: Option<(&str, &str)>,
         header: Option<(Control, CardHeaderSwitch)>,
     ) {
+        self.filtered_controls(ui, pid, filter, header, None);
+    }
+
+    pub(in crate::ui) fn keyboard_effect_control(&mut self, ui: &mut Ui, pid: u16, c: Control) {
+        self.filtered_controls(ui, pid, Some(("Lighting", "Effects")), None, Some(c));
+    }
+
+    fn filtered_controls(
+        &mut self,
+        ui: &mut Ui,
+        pid: u16,
+        filter: Option<(&str, &str)>,
+        header: Option<(Control, CardHeaderSwitch)>,
+        keyboard_effect: Option<Control>,
+    ) {
         let p = &PRODUCTS[&pid];
         if self.hardware.selected != Some(pid) && !self.hardware.readings.is_empty() {
             // display_profile updates the edit buffer in place. Never seed it
@@ -1677,6 +1692,9 @@ impl App {
             && complete_argb_live_brightness(&self.hardware.readings);
         let lighting_blocked = self.hardware.lighting_paused(pid);
         for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
+            if keyboard_effect.is_some_and(|only| only != *c) {
+                continue;
+            }
             if hide_stored_basilisk
                 && matches!(
                     c,
@@ -1965,6 +1983,13 @@ impl App {
                     && filter.is_some()
                 {
                     self.product.oled.select(ui, pid, n, header.filter(|(owner, _)| *owner == *c).map(|(_, slot)| slot));
+                } else if keyboard_effect == Some(*c)
+                    && static_frame::supported(pid)
+                    && let Control::Effect { mask, zone: 5, tx: 31 } = *c
+                {
+                    // Static also has a separately reviewed frame command.
+                    // Keep the actual mask unchanged for every hardware edit.
+                    super::preset::zone(ui, pid, mask | 2, edit);
                 } else if !wheel_card || !menu || !wheel_editor(ui, *c, edit) {
                     value_editor(ui, pid, *c, edit, &mut options, editor_options.for_control(*c, header));
                 }

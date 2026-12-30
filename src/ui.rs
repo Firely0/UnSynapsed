@@ -969,6 +969,32 @@ impl App {
             self.info("The device connection changed. Review the setting again.");
         }
     }
+    // A controller switch can change both the current effect and its mask.
+    // Invalidate the previous review even if the USB attachment stayed put.
+    #[cfg(windows)]
+    fn lighting_controller_changed(
+        &mut self,
+        pid: u16,
+        owner: crate::catalog::dynamic_lighting::Owner,
+    ) {
+        self.studio.refresh_panel(pid);
+        let review = match self.confirmation.as_ref() {
+            Some(Job::Change(c)) if c.control.device_lighting() => Some(c.pid),
+            Some(Job::QuickLighting(plan)) => Some(plan.pid),
+            Some(Job::PowerLight(request)) => Some(request.pid),
+            _ => None,
+        };
+        if review == Some(pid) {
+            self.confirmation = None;
+            self.info("The device connection changed. Review the setting again.");
+        }
+        if owner == crate::catalog::dynamic_lighting::Owner::App
+            && !self.hardware.lighting_paused(pid)
+        {
+            self.hardware.queue_read(pid);
+        }
+    }
+
     fn replies(&mut self) {
         while !self.stopped {
             let event = match self.worker.rx.try_recv() {
@@ -1062,22 +1088,20 @@ impl App {
                     }
                 }
                 #[cfg(windows)]
-                Reply::LightingOwner(pid, result) => match result {
-                    Ok(mode) => {
-                        self.hardware.owners.insert(pid, mode);
-                        self.msg = if mode == crate::catalog::dynamic_lighting::Owner::Windows {
-                            "Device released to Windows. Enable Dynamic Lighting in Windows Settings.".into()
-                        } else {
-                            "UnSynapsed can control this device’s lighting again.".into()
-                        };
-                    }
-                    Err(error) => {
-                        if let Some(owner) = self.hardware.owners.get_mut(&pid) {
-                            *owner = crate::catalog::dynamic_lighting::Owner::Unverified;
-                        }
-                        self.msg = error;
-                    }
-                },
+                Reply::LightingOwner(_, _) if !completed => continue,
+                #[cfg(windows)]
+                Reply::LightingOwner(pid, result) => {
+                    use crate::catalog::dynamic_lighting::Owner;
+                    let mode = result.as_ref().copied().unwrap_or(Owner::Unverified);
+                    self.hardware.owners.insert(pid, mode);
+                    self.lighting_controller_changed(pid, mode);
+                    self.msg = match result {
+                        Ok(Owner::Windows) => "Device released to Windows. Enable Dynamic Lighting in Windows Settings.".into(),
+                        Ok(Owner::App) => "UnSynapsed can control this device’s lighting again.".into(),
+                        Ok(Owner::Unverified) => "Could not verify the lighting controller. Refresh the device.".into(),
+                        Err(error) => error,
+                    };
+                }
                 Reply::Acknowledged => {}
                 Reply::Firmware(target, version) => {
                     self.firmware.installed(event.completed, target, version)
@@ -1399,6 +1423,15 @@ impl App {
                     self.pair
                         .retain_review(&self.hardware, result.as_ref().ok());
                     if let Ok(scan) = &result {
+                        #[cfg(windows)]
+                        for (&pid, &owner) in &scan.owners {
+                            if self.hardware.connected.contains(&pid)
+                                && self.hardware.owners.get(&pid) != Some(&owner)
+                                && self.hardware.same_connection(pid, scan)
+                            {
+                                self.lighting_controller_changed(pid, owner);
+                            }
+                        }
                         self.retain_dock_light(scan);
                         for pid in self.hardware.lost_connections(scan) {
                             self.disconnect_catalog(pid);

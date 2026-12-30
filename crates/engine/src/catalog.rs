@@ -521,6 +521,13 @@ impl Product {
     /// an advertised endpoint. Never format device bytes, masks or errors.
     /// A label is not permission to operate the control.
     pub fn diagnostic_label(&self, control: Control) -> Option<&'static str> {
+        // On Blades the lid switch and Chroma zone 4 have similar labels
+        // but use independent commands. Keep their stored keys unchanged.
+        let label = || match control {
+            Control::System(system::Field::Lid) => "Lid logo effect",
+            Control::Effect { zone: 4, .. } if self.family == "Laptop" => "Chroma logo effect",
+            _ => control.label(),
+        };
         if let Control::Gamepad(bound) = control {
             // Reads bind the slot, peer and alternate trigger state. Match only
             // the advertised field for diagnostics, never for a device write.
@@ -532,7 +539,7 @@ impl Product {
         if self.controls.contains(&control)
             || control.polling_control() && self.controls.iter().any(|c| c.polling_control())
         {
-            return Some(control.label());
+            return Some(label());
         }
         let (Control::Zone { tx, zone } | Control::Effect { tx, zone, .. }) = control else {
             return None;
@@ -545,7 +552,7 @@ impl Product {
             } else {
                 supported_region(self.pid, tx, zone)
             };
-            return allowed.then(|| control.label());
+            return allowed.then(label);
         }
         (matches!(control, Control::Effect { .. })
             && self.controls.iter().any(|&c| {
@@ -557,7 +564,7 @@ impl Product {
                             extended: true,
                         }
             }))
-        .then(|| control.label())
+        .then(label)
     }
 
     pub fn open_controls(&self) -> Result<Link> {
@@ -3887,6 +3894,174 @@ mod tests {
         assert_eq!((count, overrides), (16, 8));
         Ok(())
     }
+    #[test]
+    fn blade_keyboard_effect_checks_its_own_live_mask_and_never_writes_the_lid() -> Result<()> {
+        let pid = system::static_frame::PID;
+        let tx = 0x1f;
+        let previous = Value::Effect(3, [0; 3]);
+        let allowed = [
+            (Control::Zone { tx, zone: 4 }, Value::Brightness(127)),
+            (Control::Zone { tx, zone: 5 }, Value::Brightness(127)),
+            (
+                Control::Effect {
+                    tx,
+                    zone: 5,
+                    mask: 0x10d,
+                },
+                previous,
+            ),
+        ];
+        let control = quick_lighting::Zone::separate_keyboard_effect(pid, &allowed).unwrap();
+        for case in ["ok", "stale", "mask", "region", "no echo"] {
+            let mut sim = Simulated::default();
+            let mut regions = vec![4, 25, 5, 1, 1];
+            if case != "region" {
+                regions.extend([5, 25, 3, 6, 16]);
+            }
+            sim.values.insert((15, 0, 0, 0), regions);
+            let ids = if case == "mask" {
+                vec![5, 0, 3, 8]
+            } else {
+                vec![5, 0, 2, 3, 8]
+            };
+            sim.values.insert((15, 1, 0, 0), ids);
+            sim.values.insert((15, 2, 0, 4), vec![0, 4]);
+            let mode = if case == "stale" { 0 } else { 3 };
+            sim.values.insert((15, 2, 0, 5), vec![0, 5, mode, 0, 0, 0]);
+            sim.ignore_write = case == "no echo";
+            let writes = sim.writes.clone();
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let lid = Control::Effect {
+                tx,
+                zone: 4,
+                mask: 0x10d,
+            };
+            assert!(lid.read(&mut link).is_err());
+            let mut session = Session::from_controls(link, allowed.to_vec(), None);
+            let result = session.apply(Change {
+                pid,
+                control,
+                previous,
+                next: Value::Effect(2, [3, 9, 4]),
+            });
+            assert_eq!(result.is_ok(), case == "ok", "{case}: {result:?}");
+            if matches!(case, "ok" | "no echo") {
+                assert_eq!(
+                    *writes.borrow(),
+                    [vec![tx, 15, 2, 0, 5, 2, 1, 0, 1, 3, 9, 4]]
+                );
+            } else {
+                assert!(writes.borrow().is_empty(), "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_off_lid_can_be_read_without_a_style_but_cannot_be_changed_blindly() -> Result<()> {
+        use system::{Field, Logo};
+        let control = Control::System(Field::Lid);
+        for product in PRODUCTS.values().filter(|p| p.controls.contains(&control)) {
+            let profile = u8::from(matches!(product.pid, 0x2e0 | 0x2e1));
+            for bad in [
+                vec![profile, 4],
+                vec![profile ^ 1, 4, 0],
+                vec![profile, 5, 0],
+                vec![profile, 4, 3],
+            ] {
+                for state in [0, 1] {
+                    let mut sim = Simulated::default();
+                    sim.values
+                        .insert((3, 0, profile, 4), vec![profile, 4, state]);
+                    sim.values.insert((3, 2, profile, 4), bad.clone());
+                    let writes = sim.writes.clone();
+                    let mut link = Link {
+                        pid: product.pid,
+                        io: Box::new(sim),
+                    };
+                    if state == 0 {
+                        let old = control.read(&mut link)?;
+                        assert_eq!(old, Value::Logo(Logo::Off));
+                        assert!(
+                            control
+                                .change(&mut link, old, Value::Logo(Logo::Breathing))
+                                .is_err()
+                        );
+                    } else {
+                        assert!(control.read(&mut link).is_err());
+                    }
+                    assert!(writes.borrow().is_empty());
+                }
+                let mut sim = Simulated::default();
+                sim.values.insert((3, 0, profile, 4), bad);
+                let mut link = Link {
+                    pid: product.pid,
+                    io: Box::new(sim),
+                };
+                assert!(control.read(&mut link).is_err());
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn grouped_blade_lighting_checks_an_off_lid_before_writing_the_keyboard() {
+        use system::{Field, Logo, banks::*, follow::*};
+        let pid = system::static_frame::PID;
+        let keyboard = Control::BladeBrightness;
+        let lid = Control::System(Field::Lid);
+        for (style, target) in [
+            (vec![0, 4], Logo::Breathing),
+            (vec![0, 4], Logo::Off),
+            (vec![0, 4, 0], Logo::Breathing),
+        ] {
+            let mut io = Simulated::default();
+            let writes = io.writes.clone();
+            let blocked = target != Logo::Off && style.len() < 3;
+            io.values.insert((3, 2, 0, 4), style);
+            let link = Link {
+                pid,
+                io: Box::new(io),
+            };
+            let expected = vec![
+                (keyboard, Value::Brightness(127)),
+                (lid, Value::Logo(Logo::Off)),
+            ];
+            let mut session = Session::from_controls(link, expected.clone(), None);
+            let mut banks = Banks::default();
+            banks.shared.lights.keyboard = Some(Brightness {
+                enabled: true,
+                level: 100,
+            });
+            banks.shared.lights.lid = Some(target);
+            let request = Request {
+                pid,
+                profile: "Lighting".into(),
+                banks,
+                action: Action::Follow,
+                expected,
+            };
+            let result = Rule::change(
+                None,
+                &mut session,
+                request,
+                Supply::default(),
+                Default::default(),
+            );
+            assert_eq!(result.is_err(), blocked);
+            let mut packets = Vec::new();
+            if !blocked {
+                packets.push(vec![31, 3, 3, 1, 5, 255]);
+                if target != Logo::Off {
+                    packets.extend([vec![31, 3, 2, 0, 4, 2], vec![31, 3, 0, 0, 4, 1]]);
+                }
+            }
+            assert_eq!(*writes.borrow(), packets);
+        }
+    }
+
     #[test]
     fn system_lighting_validates_location_and_preserves_old_profiles() -> Result<()> {
         use system::{Field, Logo};

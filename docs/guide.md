@@ -732,6 +732,8 @@ To have a Wave or another effect switch on and off with Caps Lock, select just t
 
 Individual keys, random colors, key toggles and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
 
+Some Blades report the keyboard and lid effects separately. If only the keyboard effect can be read, the keyboard’s **Quick Effects** stay available. The lid and your saved link preference stay unchanged. In a device report, **Chroma logo effect** identifies the lighting zone and **Lid logo effect** identifies the laptop’s independent lid control.
+
 On a 2023 or 2024 Blade 16 (USB ID `029F` or `02B7`), choose **Static** under **Quick Effect** and confirm the color. The 2023 model includes the lid logo in the review when zones are linked and the logo effect is available. To leave the lid alone, unlink the zones and choose the keyboard backlight. If the same color is already selected, use **Send keyboard color…**. The keyboard acknowledges the temporary color but cannot report it back. Sleep or reconnect can reset it.
 
 To adjust **lift-off distance (LOD)** on the wired Cobra or original Viper Mini, choose **Read controls** and open **Calibration**. These experimental settings use relative levels from 1 to 10. Lower levels stop tracking sooner when you lift the mouse. The actual distance depends on the surface. Neither model offers a separate landing adjustment.

@@ -6,6 +6,18 @@ use crate::worker::{Reply, script::Script};
 use unsynapsed_engine::simulation::{keyboard, with_control_links, with_library_root};
 
 fn lighting(ctx: &Context, app: &mut App, pid: u16, events: Vec<Event>) -> FullOutput {
+    // Keep Blade power-source cards independent of the host battery.
+    if crate::catalog::system::dual_power(pid) {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new("current system supply"),
+                (
+                    std::time::Instant::now(),
+                    crate::catalog::system::banks::Supply::default(),
+                ),
+            );
+        });
+    }
     crate::ui::offscreen_frame(
         ctx,
         RawInput {
@@ -74,6 +86,217 @@ fn inspect(
     }
     script.deliver(Some(id), Reply::Controls(pid, Ok(rows)));
     app.replies();
+}
+
+#[test]
+fn blade_quick_effect_edits_only_the_verified_keyboard_and_keeps_static_review() {
+    for (mode, choice) in [(3, "Breathing"), (3, "Static"), (8, "Breathing")] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let pid = static_frame::PID;
+            let unit = Unit::new(pid, b"blade", 1);
+            let lid = Value::Effect(1, [12, 34, 56]);
+            let linked = Preference::Choice("Wave".into());
+            let ctx = Context::default();
+            let (mut app, script) = editor(&ctx, &dir, unit);
+            app.open_product(pid);
+            let mut rows = blade_with_unreadable_lid(mode);
+            let first_error = if mode == 8 {
+                rows.reverse();
+                "Lid logo effect"
+            } else {
+                "Chroma logo effect"
+            };
+            inspect(&ctx, &mut app, &script, unit, None, rows);
+            let mut draft = Form::default();
+            draft
+                .draft
+                .insert(effects("Color"), Preference::Color([12; 3]));
+            app.prepare_quick_lighting(pid, &mut draft);
+            assert!(draft.keyboard_effect.is_none());
+            let model = PRODUCTS[&pid].model;
+            let mut library = app.library.clone();
+            let book = library.products.entry(model).or_default();
+            book.settings
+                .entry(book.selected.clone())
+                .or_default()
+                .entry(pid)
+                .or_default()
+                .insert("effect-4".into(), lid);
+            book.preferences
+                .entry(book.selected.clone())
+                .or_default()
+                .insert(effects("Quick Effect"), linked.clone());
+            app.commit_library(library).unwrap();
+            let position = |app: &mut App, label: &str| {
+                let frame = lighting(&ctx, app, pid, Vec::new());
+                frame
+                    .shapes
+                    .iter()
+                    // The foreground combo shares Static and Breathing with
+                    // the independent lid power-source card underneath.
+                    .rev()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == tr(label) => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing {label}"))
+            };
+            position(
+                &mut app,
+                "Quick effects change only the keyboard. The lid logo stays unchanged.",
+            );
+            position(&mut app, &trf!("Could not read {0}", tr(first_error)));
+            let current = if mode == 8 {
+                "Select…"
+            } else {
+                "Spectrum Cycling"
+            };
+            for label in [current, choice] {
+                let pos = position(&mut app, label);
+                click_lighting(&ctx, &mut app, pid, pos);
+            }
+            assert!(app.desk.message.is_none(), "{:?}", app.desk.message);
+            let book = &app.library.products[&model];
+            let saved = &book.settings[&book.selected][&pid];
+            assert_eq!(saved["effect-4"], lid);
+            assert_eq!(
+                book.preferences[&book.selected][&effects("Quick Effect")],
+                linked
+            );
+            if choice == "Static" {
+                let Some(Job::QuickLighting(plan)) = app.confirmation.as_ref() else {
+                    panic!("Expected the temporary keyboard color review")
+                };
+                assert!(plan.write_only() && plan.live_edits().is_empty());
+            } else if mode == 8 {
+                let Some(Job::Change(change)) = app.confirmation.as_ref() else {
+                    panic!("Replacing an active custom frame requires review")
+                };
+                assert_eq!(change.previous, Value::Effect(8, [0; 3]));
+                assert_eq!(change.next, Value::Effect(2, [0, 255, 0]));
+            } else {
+                let Some((_, Job::Change(change), Some(arrival))) = script.next_request() else {
+                    panic!("Expected a single keyboard edit")
+                };
+                assert_eq!(arrival, unit);
+                assert_eq!(
+                    change.control,
+                    Control::Effect {
+                        tx: 31,
+                        zone: 5,
+                        mask: 0x10d
+                    }
+                );
+                assert_eq!(change.previous, Value::Effect(3, [0; 3]));
+                assert_eq!(change.next, Value::Effect(2, [0, 255, 0]));
+                assert_eq!(saved["effect-5"], change.next);
+            }
+            assert!(script.next_request().is_none());
+        });
+    }
+}
+
+fn blade_with_unreadable_lid(mode: u8) -> Readings {
+    let tx = 0x1f;
+    let effect = |zone| Control::Effect {
+        tx,
+        zone,
+        mask: 0x10d,
+    };
+    vec![
+        (Control::BladeBrightness, Ok(Value::Brightness(127))),
+        (Control::Zone { tx, zone: 5 }, Ok(Value::Brightness(127))),
+        (effect(5), Ok(Value::Effect(mode, [0; 3]))),
+        (Control::Zone { tx, zone: 4 }, Ok(Value::Brightness(127))),
+        (effect(4), Err("Lid style unavailable".into())),
+        (
+            Control::System(crate::catalog::system::Field::Lid),
+            Err("Lid unavailable".into()),
+        ),
+    ]
+}
+
+#[cfg(windows)]
+#[test]
+fn returning_from_windows_requires_a_fresh_read_on_the_same_attachment() {
+    use crate::catalog::dynamic_lighting::Owner;
+    use crate::worker::Inventory;
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let pid = static_frame::PID;
+        let unit = Unit::new(pid, b"blade", 1);
+        let (mut app, script) = editor(&ctx, &dir, unit);
+        app.open_product(pid);
+        let refresh = |app: &mut App| {
+            assert!(app.hardware.pending_read(pid));
+            assert!(app.live_rows(pid).is_empty());
+            inspect(&ctx, app, &script, unit, None, blade_with_unreadable_lid(3));
+            let mut form = Form::default();
+            app.prepare_quick_lighting(pid, &mut form);
+            form.keyboard_effect.unwrap()
+        };
+        let rescan = |app: &mut App, owner| {
+            let inventory = Inventory {
+                usb: vec![pid],
+                arrivals: [(pid, unit)].into(),
+                owners: [(pid, owner)].into(),
+                ..Default::default()
+            };
+            script.deliver(None, Reply::Products(Ok(inventory), false));
+            app.replies();
+        };
+        let control = refresh(&mut app);
+        app.review_keyboard_color(crate::catalog::Change {
+            pid,
+            control,
+            previous: Value::Effect(3, [0; 3]),
+            next: Value::Effect(1, [3; 3]),
+        });
+        assert!(app.confirmation.is_some());
+        rescan(&mut app, Owner::Unverified);
+        assert!(app.confirmation.is_none() && app.live_rows(pid).is_empty());
+        assert!(!app.hardware.pending_read(pid));
+        rescan(&mut app, Owner::App);
+        refresh(&mut app);
+        rescan(&mut app, Owner::App);
+        assert!(!app.hardware.pending_read(pid));
+        app.send(Job::LightingOwner(pid, Owner::App));
+        let (id, _, _) = script.next_request().unwrap();
+        script.deliver(
+            Some(id),
+            Reply::LightingOwner(pid, Err("No confirmation".into())),
+        );
+        app.replies();
+        assert_eq!(app.hardware.owners[&pid], Owner::Unverified);
+        assert!(app.live_rows(pid).is_empty() && !app.hardware.pending_read(pid));
+        for replaced in [false, true] {
+            rescan(&mut app, Owner::Windows);
+            assert!(app.live_rows(pid).is_empty());
+            app.send(Job::LightingOwner(pid, Owner::Windows));
+            let Some((id, Job::LightingOwner(_, _), Some(arrival))) = script.next_request() else {
+                panic!("Expected the lighting controller request")
+            };
+            assert_eq!(arrival, unit);
+            if replaced {
+                app.hardware
+                    .arrivals
+                    .insert(pid, Unit::new(pid, b"blade", 2));
+            }
+            script.deliver(Some(id), Reply::LightingOwner(pid, Ok(Owner::App)));
+            app.replies();
+            assert!(app.live_rows(pid).is_empty());
+            if replaced {
+                assert_eq!(app.hardware.owners[&pid], Owner::Windows);
+            } else {
+                refresh(&mut app);
+            }
+            assert!(script.next_request().is_none());
+        }
+    });
 }
 
 #[test]

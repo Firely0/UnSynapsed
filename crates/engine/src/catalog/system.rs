@@ -181,42 +181,54 @@ fn led(l: &mut Link, op: u8, profile: u8, zone: u8) -> Result<u8> {
         _ => bail!("Unexpected system lighting reply"),
     }
 }
-fn lid(l: &mut Link) -> Result<(u8, u8)> {
-    let profile = led_selector(l.pid);
-    let state = led(l, 0, profile, 4)?;
-    let effect = led(l, 2, profile, 4)?;
-    ensure!(
-        state <= 1 && matches!(effect, 0 | 2),
-        "Unrecognized lid lighting mode"
-    );
-    Ok((state, effect))
+fn lid_on(l: &mut Link) -> Result<bool> {
+    match led(l, 0, led_selector(l.pid), 4)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => bail!("Unrecognized lid lighting mode"),
+    }
 }
-fn displayed_logo(state: (u8, u8)) -> Logo {
-    match state {
-        (0, _) => Logo::Off,
-        (1, 2) => Logo::Breathing,
-        _ => Logo::Static,
+fn lid_style(l: &mut Link) -> Result<Logo> {
+    match led(l, 2, led_selector(l.pid), 4)? {
+        0 => Ok(Logo::Static),
+        2 => Ok(Logo::Breathing),
+        _ => bail!("Unrecognized lid lighting mode"),
+    }
+}
+
+// Synapse 695 module 6737 (getLogoLightingFromDevice) stops at Off.
+// Its hidden style can be unreadable while the LED is switched off.
+fn read_logo(l: &mut Link) -> Result<Logo> {
+    if lid_on(l)? {
+        lid_style(l)
+    } else {
+        Ok(Logo::Off)
     }
 }
 
 fn write_logo(l: &mut Link, old: Value, target: Logo) -> Result<()> {
-    let (on, effect) = lid(l)?;
+    // The display-only shortcut above never authorizes a write. Require
+    // both fields even when the logo was off at the time of review.
+    let on = lid_on(l)?;
+    let effect = lid_style(l)?;
     ensure!(
-        old == Value::Logo(displayed_logo((on, effect))),
+        old == Value::Logo(if on { effect } else { Logo::Off }),
         "The lid effect changed. Refresh before editing it."
     );
-    let state = u8::from(target != Logo::Off);
-    let style = if target == Logo::Breathing { 2 } else { 0 };
+    let state = target != Logo::Off;
+    let style = if state { target } else { Logo::Static };
     let profile = led_selector(l.pid);
     if effect != style {
-        l.request(TX, 3, 2, 3, &[profile, 4, style])?;
-        ensure!(
-            led(l, 2, profile, 4)? == style,
-            "Could not confirm lid effect"
-        );
+        let raw = if style == Logo::Breathing { 2 } else { 0 };
+        l.request(TX, 3, 2, 3, &[profile, 4, raw])?;
+        ensure!(lid_style(l)? == style, "Could not confirm lid effect");
     }
     if on != state {
-        l.request(TX, 3, 0, 3, &[profile, 4, state])
+        ensure!(
+            lid_on(l)? == on,
+            "The lid effect changed. Refresh before editing it."
+        );
+        l.request(TX, 3, 0, 3, &[profile, 4, u8::from(state)])
             .context("Lid effect may have changed. Check the logo power setting.")?;
     }
     Ok(())
@@ -280,7 +292,7 @@ impl Field {
     pub(super) fn read(self, l: &mut Link) -> Result<Value> {
         ensure!(self.supported(l.pid), "Unknown system control");
         Ok(match self {
-            Self::Lid => Value::Logo(displayed_logo(lid(l)?)),
+            Self::Lid => Value::Logo(read_logo(l)?),
             Self::Charge => Value::Optimizer(read_charge(l)?),
             Self::AutoPair => match l.request(TX, 0, 0xd5, 1, &[])?.as_slice() {
                 &[v @ 0..=1] => Value::Toggle(v == 1),

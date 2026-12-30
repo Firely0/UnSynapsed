@@ -156,6 +156,12 @@ fn zone_override(p: &Product, key: &str, level: bool) -> bool {
 }
 
 impl Form {
+    fn has_effect_draft(&self) -> bool {
+        self.draft
+            .keys()
+            .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"))
+    }
+
     fn linked(&self, model: u16, level: bool) -> bool {
         presets::together(model, level, |k| self.get(k))
     }
@@ -353,7 +359,7 @@ impl App {
 
     fn live_rows(&self, pid: u16) -> Vec<(Control, Value)> {
         if self.hardware.selected != Some(pid)
-            || !self.hardware.connected.contains(&pid)
+            || !self.hardware.allows_lighting(pid)
             || self.hardware.pending_read(pid)
         {
             return Vec::new();
@@ -433,7 +439,7 @@ impl App {
         p: &Product,
         form: &Form,
     ) -> Option<crate::studio::Program> {
-        if !form.linked(p.model, false) {
+        if form.keyboard_effect.is_some() || !form.linked(p.model, false) {
             return None;
         }
         let actual = self.live_rows(p.pid);
@@ -468,10 +474,7 @@ impl App {
         let ready = self.scene_ready()
             && self.can_play_target(target)
             && !self.catalog_preview(p.pid)
-            && !form
-                .draft
-                .keys()
-                .any(|k| k.starts_with("Lighting\u{1f}Effects\u{1f}"));
+            && !form.has_effect_draft();
 
         if started {
             self.studio.live_regions(ui, target);
@@ -891,10 +894,25 @@ impl App {
         pid: u16,
         form: &mut Form,
     ) -> Option<SavedLighting> {
+        form.keyboard_effect = None;
         let actual = self.live_rows(pid);
         let live = Live::read(pid, &actual)?;
         let product = PRODUCTS.get(&pid)?;
         if self.catalog_preview(pid) {
+            return None;
+        }
+        // Use the existing single-zone editor and its effect-5 receipt.
+        // A linked preference or pending draft must never turn into a
+        // partial write or clear the saved lid override.
+        if !self.hardware.radios.contains_key(&pid)
+            && self
+                .hardware
+                .arrival(pid)
+                .is_some_and(|u| u.pid == pid && !u.bluetooth)
+            && !form.has_effect_draft()
+            && let Some(keyboard) = Zone::separate_keyboard_effect(pid, &actual)
+        {
+            form.keyboard_effect = Some(keyboard);
             return None;
         }
         let levels = form.linked(product.model, true);
@@ -978,9 +996,10 @@ impl App {
         let Some(product) = PRODUCTS.get(&pid) else {
             return;
         };
-        let levels = form.linked(product.model, true);
-        let linked_effects =
-            !crate::studio::quick::handles(pid) && form.linked(product.model, false);
+        let levels = form.keyboard_effect.is_none() && form.linked(product.model, true);
+        let linked_effects = form.keyboard_effect.is_none()
+            && !crate::studio::quick::handles(pid)
+            && form.linked(product.model, false);
         if live.is_some() && self.catalog_preview(pid) {
             return;
         }

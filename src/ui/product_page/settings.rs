@@ -747,6 +747,7 @@ struct Form {
     saved: Preferences,
     draft: Preferences,
     mixed_levels: Vec<(&'static str, u8)>,
+    keyboard_effect: Option<crate::catalog::Control>,
     // One support action per page, outside the failed editor's disabled UI.
     report: Option<(&'static str, String)>,
 }
@@ -1601,6 +1602,20 @@ impl App {
                         self.open_studio(crate::studio::Output::Product(p.model));
                     }
                     return;
+                } else if let Some(keyboard) = form.keyboard_effect {
+                    caption(
+                        ui,
+                        tr("Quick effects change only the keyboard. The lid logo stays unchanged."),
+                    );
+                    if crate::catalog::system::static_frame::supported(p.pid) {
+                        caption(
+                            ui,
+                            tr(
+                                "Static sets the entire keyboard until sleep or reconnect. The keyboard cannot report this color back.",
+                            ),
+                        );
+                    }
+                    self.keyboard_effect_control(ui, p.pid, keyboard);
                 } else {
                     caption(ui, tr("Apply a quick effect to the linked zones."));
                     self.edit_quick_lighting(ui, p, g, form);
@@ -2015,7 +2030,12 @@ impl App {
                             let problem = if changed.is_some() {
                                 self.failed_edit_label(p.pid, control)
                             } else {
-                                trf!("Could not read {0}", tr(control.label()))
+                                let label = if p.family == "Laptop" {
+                                    p.diagnostic_label(control).unwrap_or_else(|| control.label())
+                                } else {
+                                    control.label()
+                                };
+                                trf!("Could not read {0}", tr(label))
                             };
                             form.report = Some((card.name, problem));
                         }
@@ -2023,6 +2043,7 @@ impl App {
                     self.render_columns(ui, p, section, &groups, &mut form, live);
                 }
                 if studio_in_card
+                    && form.keyboard_effect.is_none()
                     && let Some(group) = groups.iter().find(|g| g.name == "Effects").and_then(|g| g.hardware)
                 {
                     ui.push_id((self.card_scope(p), "individual-effects"), |ui| {

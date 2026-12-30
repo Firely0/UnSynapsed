@@ -175,6 +175,11 @@ impl Rule {
                 t.control.label()
             );
             if t.last != next {
+                // The Off read omits the hidden lid style. Verify it before
+                // any other write in a group that will turn the lid back on.
+                if t.last == Value::Logo(Logo::Off) {
+                    super::lid_style(l)?;
+                }
                 edits.push((i, pos, next));
             }
         }

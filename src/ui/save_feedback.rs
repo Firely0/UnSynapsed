@@ -128,6 +128,8 @@ impl Scope {
 // assignments, macro bytes, user text or complete profiles are kept here.
 enum Operation {
     Inspect,
+    #[cfg(windows)]
+    LightingController,
     Switch,
     Controls(Vec<Change>),
     Acknowledge,
@@ -237,6 +239,8 @@ impl State {
         if let Some(request) = &pending {
             let supersedes = match request.operation {
                 Operation::Restore => false,
+                #[cfg(windows)]
+                Operation::LightingController => false,
                 Operation::Inspect => self.last.as_ref().is_some_and(|last| {
                     last.scope.pid() == request.scope.pid() && last.outcome.needs_review()
                 }),
@@ -262,6 +266,14 @@ impl State {
 }
 
 impl Operation {
+    fn attachment_only(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(self, Self::LightingController) {
+            return true;
+        }
+        matches!(self, Self::Inspect | Self::Switch)
+    }
+
     fn failure(&self, write: Option<WriteEvidence>) -> Outcome {
         match (write, self) {
             (Some(WriteEvidence::NotSent | WriteEvidence::RuleStopped { sent: false }), _) => {
@@ -433,6 +445,10 @@ impl App {
         };
         let (pid, operation) = match job {
             Job::Inspect(pid) => (*pid, Inspect),
+            // A controller handoff belongs to the USB attachment, independent
+            // of the active profile. Discard late replies after replacement.
+            #[cfg(windows)]
+            Job::LightingOwner(pid, _) => (*pid, LightingController),
             Job::ReadKeys(pid, _) if *pid == self.pid => {
                 return Some(Request {
                     scope: Scope::dedicated(self, Target::Mouse),
@@ -537,11 +553,10 @@ impl App {
             && let Some(request) = &self.saves.pending
         {
             self.saves.expired = self.stopped
-                || match request.operation {
-                    Operation::Inspect | Operation::Switch => {
-                        !request.scope.connected_to_same_unit(self)
-                    }
-                    _ => !request.scope.current(self),
+                || if request.operation.attachment_only() {
+                    !request.scope.connected_to_same_unit(self)
+                } else {
+                    !request.scope.current(self)
                 };
         }
         self.saves.expired
@@ -612,9 +627,8 @@ impl App {
         {
             self.msg = "The device or profile changed. Read controls again.".into();
         }
-        // These operations can discover another bank themselves. Only a
-        // different physical arrival invalidates the whole operation.
-        if matches!(operation, Operation::Inspect | Operation::Switch) {
+        // These operations discover a bank or apply to the whole attachment.
+        if operation.attachment_only() {
             if !self.saves.expired && scope.connected_to_same_unit(self) {
                 return Ordinary;
             }
@@ -625,7 +639,9 @@ impl App {
                 self.switched(Err(
                     "The device or profile changed. Read controls again.".into()
                 ));
-            } else if matches!(scope.editor, Editor::Catalog(_)) {
+            } else if matches!(operation, Operation::Inspect)
+                && matches!(scope.editor, Editor::Catalog(_))
+            {
                 self.hardware.discard_read(pid);
             }
             return Discard;

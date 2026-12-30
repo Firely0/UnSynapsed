@@ -246,6 +246,34 @@ impl Zone {
             zone: self.id,
         }
     }
+    /// Blades expose the lid independently in System Lighting. If that
+    /// zone's Chroma effect is unreadable, the normal individual keyboard
+    /// editor can still use its own mask. Never drop a zone from a linked plan.
+    pub fn separate_keyboard_effect(pid: u16, actual: &[(Control, Value)]) -> Option<Control> {
+        if !super::system::dual_power(pid) || !super::system::has_logo(pid) {
+            return None;
+        }
+        let zones = Self::read(pid, actual).ok()?;
+        if zones.len() != 2
+            || !zones.iter().all(|z| z.tx == 0x1f)
+            || !zones.iter().any(|z| z.id == 4 && z.effect.is_none())
+            || actual
+                .iter()
+                .filter(|(c, _)| matches!(c, Control::Effect { .. }))
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let (c @ Control::Effect { mask, .. }, value) = zones.iter().find(|z| z.id == 5)?.effect?
+        else {
+            return None;
+        };
+        (mask & !(1 << 8) != 0
+            && (presets::supported(mask, value)
+                || (value == Value::Effect(8, [0; 3]) && mask & (1 << 8) != 0)))
+            .then_some(c)
+    }
     /// Use the same reading for the slider, the review and the write.
     /// A failed backlight read must not silently switch destinations.
     pub fn levels(
@@ -1251,6 +1279,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn separate_keyboard_effect_requires_exact_blade_zones_and_a_known_keyboard_mode() {
+        let keyboard = Control::Effect {
+            tx: TX,
+            zone: 5,
+            mask: 0x10f,
+        };
+        let mut actual = vec![
+            (Control::Zone { tx: TX, zone: 5 }, Value::Brightness(120)),
+            (Control::Zone { tx: TX, zone: 4 }, Value::Brightness(80)),
+            (keyboard, Value::Effect(3, [0; 3])),
+        ];
+        let available = Zone::separate_keyboard_effect;
+        let mut eligible = 0;
+        for p in PRODUCTS.values() {
+            let expected = p.family == "Laptop"
+                && p.controls.contains(&Control::BladeBrightness)
+                && p.controls
+                    .contains(&Control::System(crate::catalog::system::Field::Lid))
+                && p.controls.contains(&Control::Chroma(TX));
+            assert_eq!(
+                available(p.pid, &actual),
+                expected.then_some(keyboard),
+                "{:04X}",
+                p.pid
+            );
+            eligible += usize::from(expected);
+        }
+        assert_eq!(eligible, 26);
+        let pid = static_frame::PID;
+        // The linked editor still requires the unreadable lid.
+        assert!(Plan::build(pid, &actual, None, Some(Value::Effect(2, [3, 9, 4]))).is_err());
+        for i in 0..actual.len() {
+            let mut invalid = actual.clone();
+            invalid.remove(i);
+            assert!(available(pid, &invalid).is_none());
+            invalid.extend([actual[i], actual[i]]);
+            assert!(available(pid, &invalid).is_none());
+        }
+        for extra in [
+            (Control::Zone { tx: TX, zone: 1 }, Value::Brightness(99)),
+            (
+                Control::Effect {
+                    tx: TX,
+                    zone: 4,
+                    mask: 0x10f,
+                },
+                Value::Effect(1, [1; 3]),
+            ),
+            (
+                Control::Effect {
+                    tx: 0xff,
+                    zone: 4,
+                    mask: 0x10f,
+                },
+                Value::Effect(1, [1; 3]),
+            ),
+        ] {
+            actual.push(extra);
+            assert!(available(pid, &actual).is_none());
+            actual.pop();
+        }
+        actual[2].1 = Value::Effect(8, [0; 3]);
+        assert_eq!(available(pid, &actual), Some(keyboard));
+        actual[2].1 = Value::Effect(3, [1; 3]);
+        assert!(available(pid, &actual).is_none());
+    }
     #[test]
     fn only_a_single_known_keyboard_backlight_uses_the_profile_control() {
         for p in PRODUCTS.values() {
