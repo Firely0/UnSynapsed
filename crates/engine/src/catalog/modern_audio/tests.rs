@@ -130,6 +130,88 @@ fn hammerhead_alternate_get_requires_a_verified_unsupported_reply() -> Result<()
 }
 
 #[test]
+fn kraken_v4_reads_only_the_first_version_from_the_selected_local_endpoint() {
+    use crate::catalog::{audio::firmware, firmware::Target};
+    for (pid, receiver, first) in [(0x056b, false, [1, 8, 2, 0]), (0x056c, true, [2, 1, 0, 4])] {
+        let m = model(pid).unwrap();
+        assert_eq!(m.interface, 5);
+        assert_eq!(output_usage(pid), Some((0xff14, 1)));
+        assert!(!m.feature());
+        assert!(firmware::local_only(pid));
+        assert_eq!(firmware::supported(pid), !receiver);
+        assert_eq!(firmware::dongle_supported(pid), receiver);
+        let target = Target { pid, via: None };
+        assert!(target.readable());
+        assert_eq!(target.has_receiver(), receiver);
+        assert!(
+            !Target {
+                pid,
+                via: Some(0xa4)
+            }
+            .readable()
+        );
+        let op = if receiver { 0x93 } else { 0x87 };
+        let request = packet([4, 0, op, 0, 0, 0]);
+        let mut wire = [0; 64];
+        wire[..13].copy_from_slice(&[2, 2, 96, 0, 0, 0, 28, 0, 0, 0, 2, 1, 24]);
+        wire[13..17].copy_from_slice(&first);
+        wire[17..21].copy_from_slice(&[8, 0, 0, 0]);
+        wire[33..37].copy_from_slice(&[9, 9, 9, 9]);
+        wire[62] = xor(&wire[..62]);
+        let result = m
+            .local_firmware(&request, |sent| {
+                let mut expected = [0; 64];
+                expected[..13].copy_from_slice(&[2, 0, 96, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0]);
+                expected[62] = 100;
+                assert_eq!(sent, &expected);
+                m.interrupt_reply(sent, |buf, _| {
+                    *buf = wire;
+                    Ok(buf.len())
+                })
+            })
+            .unwrap();
+        assert_eq!(result[5..8], [4, 0, op]);
+        assert_eq!(result[8..12], first);
+        assert_eq!(result[88], xor(&result[2..88]));
+        for i in 0..90 {
+            let mut other = request;
+            other[i] ^= 1;
+            assert!(
+                m.local_firmware(&other, |_| panic!("unexpected transfer"))
+                    .is_err()
+            );
+        }
+        for i in (0..13).chain([62, 63]) {
+            let mut bad = wire;
+            bad[i] ^= 1;
+            if i != 62 {
+                bad[62] = xor(&bad[..62]);
+            }
+            assert!(m.local_firmware(&request, |_| Ok(bad)).is_err());
+        }
+        for invalid in [0, 255] {
+            let mut bad = wire;
+            bad[13..17].fill(invalid);
+            bad[62] = xor(&bad[..62]);
+            assert!(m.local_firmware(&request, |_| Ok(bad)).is_err());
+        }
+        let mut remote = wire;
+        remote[9] = 128;
+        remote[62] = xor(&remote[..62]);
+        assert!(m.local_firmware(&request, |_| Ok(remote)).is_err());
+        for n in [0, 63] {
+            assert!(
+                m.local_firmware(&request, |sent| m.interrupt_reply(sent, |buf, _| {
+                    *buf = wire;
+                    Ok(n)
+                }))
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn firmware_uses_the_local_usb_target_and_highest_component() {
     use crate::catalog::audio::firmware;
     let mut wire = [0; 64];

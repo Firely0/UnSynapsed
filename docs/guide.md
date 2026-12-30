@@ -1342,7 +1342,15 @@ These are project signatures. Windows Authenticode and Apple Developer ID signin
 
 Open **Settings > Devices > Device firmware** and choose a connected device. For another unit of the same model, open its numbered dashboard card first. **Read installed firmware** reads the connected hardware offline where supported. **Check firmware** also looks up Razer’s published version for that model. A receiver can have its own version. Check a shared dock separately.
 
+Read each result by component. A matching version describes only the device or receiver on that line. If the page names another USB connection, select that ID to check the other component. A missing response means this read produced no usable number. A missing listing means Razer gave no number for that component. If the format differs or the updater guide cannot be verified, use **Razer Support** to check your exact model.
+
 Some audio receivers report just one component at a time. The check leaves the current connection mode alone. A receiver version only describes the USB receiver. Supported cameras on Windows and Linux can report firmware without starting a video stream. Stream Controller and Stream Controller X show their three-part installed versions without comparing them to four-part Synapse versions.
+
+For Kraken V4, select the **056B** USB cable to read the headset or **056C** to read the receiver. Each reports its own version. The check never switches the receiver into another mode to read the headset.
+
+For Freyja and Soma Sensa HD Haptics, connect the USB receiver and wake the seat. The receiver has a separate version. If only that version appears, check that the seat is powered on and paired, then read again. These checks do not use Bluetooth.
+
+Ripsaw HD reports its version through the **0D03** USB control interface. The capture and audio interfaces alone cannot supply the version.
 
 The online check requests the selected model’s public Synapse manifest from `apps.razer.com`. Serial numbers, installed versions and profile data stay local. Opening Settings starts no online lookup. If you hit a request limit, wait for the countdown before trying again.
 
@@ -1350,7 +1358,11 @@ The app saves the last device reading per connection and the last listing per mo
 
 Some versions require another device such as a HyperFlux V2 pad. If that connection is missing or the updater guide cannot be matched to the model, the listing stays visible without an update recommendation. The app links to reviewed Razer Support articles for the selected model. Opening a guide or support page requires a separate click.
 
-If Razer lists an updater guide, confirm the exact model and connection on that page before downloading anything. Some listings are incomplete or older than Razer Support. Use **Razer Support** to check missing versions, BIOS or embedded controller updates. UnSynapsed never installs or flashes firmware.
+A guide labeled with a model number can be available before you check online. Match that number to the label on your device first. For example, the [Goliathus Chroma guide](https://mysupport.razer.com/app/answers/detail/a_id/1637) applies to **RZ02-025001** only. These [separate guides](firmware-listings.md) supply no version for comparison.
+
+Features can require a newer version than the one listed. For example, Viper V2 Pro needs mouse firmware **2.0.2.0** or later for 8,000 Hz on a compatible receiver with one device paired. A listing of **1.4.1.0** can match the installed version and still fall short of that minimum. Refresh the polling controls to check the live rate and available choices. For Kitsune in PC mode, the Synapse support minimum describes when Synapse considers the device supported. It does not establish which updater to use.
+
+If Razer lists an updater guide, confirm the exact model and connection on that page before downloading anything. Some listings are incomplete or older than Razer Support. Use **Razer Support** to check missing versions. For laptops, check BIOS, embedded controller and GPU firmware (VBIOS) separately for your exact configuration. UnSynapsed never installs or flashes firmware.
 
 ### Manual updates
 

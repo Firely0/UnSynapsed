@@ -170,6 +170,39 @@ fn kraken_targets_one_region_and_requires_matching_confirmation() {
 }
 
 #[test]
+fn ripsaw_firmware_requires_a_complete_version_response_in_character_codes() {
+    use crate::catalog::firmware::Target;
+    let read = |command, digits: &[u8; 4], length| {
+        let mut io = Script::default();
+        io.expect(&[90, 22], 17);
+        let mut reply = [0; 17];
+        reply[..2].copy_from_slice(&[90, command]);
+        reply[6..10].copy_from_slice(digits);
+        io.respond(&reply, length);
+        capture_version(&mut io)
+    };
+    assert_eq!(read(22, b"0910", 17).unwrap(), [0, 9, 1, 0]);
+    for digits in [b"0000", b"1.23", b"320a", &[1, 2, 3, 4], &[0xff; 4]] {
+        assert!(read(22, digits, 17).is_err());
+    }
+    assert!(read(11, b"1234", 17).is_err());
+    for length in [0, 9, 16, 18] {
+        assert!(read(22, b"1234", length).is_err());
+    }
+    for pid in [0x0d01, 0x0d02] {
+        assert!(!Target { pid, via: None }.readable());
+    }
+    assert!(
+        Target {
+            pid: RIPSAW_HD,
+            via: None
+        }
+        .read(&[0x0d01, 0x0d02], &Default::default())
+        .is_err()
+    );
+}
+
+#[test]
 fn ripsaw_writes_only_the_selected_channel() {
     let mut io = Script::default();
     io.expect(&[90, 11], 17);

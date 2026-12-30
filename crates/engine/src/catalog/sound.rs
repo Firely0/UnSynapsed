@@ -146,7 +146,7 @@ impl Device {
             0x584 => (Self::Mxic(2), Some(3), &[Sidetone, SideLevel, Idle]),
             // Kate has no fixed claimInterface in the manifest. Require a
             // single USB HID interface and a valid volume response.
-            0xd03 => (Self::Ripsaw, None, &[Master, Pc, Hdmi, Mic]),
+            RIPSAW_HD => (Self::Ripsaw, None, &[Master, Pc, Hdmi, Mic]),
             _ => bail!("Unknown sound control route"),
         })
     }
@@ -277,7 +277,7 @@ fn open_reports(pid: u16, interface: Option<i32>) -> Result<Box<dyn Reports>> {
         let index = if let Some(index) = interface {
             index
         } else {
-            ensure!(pid == 0xd03, "Missing USB interface");
+            ensure!(pid == RIPSAW_HD, "Missing USB interface");
             let api = hidapi::HidApi::new()?;
             let mut hid = api
                 .device_list()
@@ -740,6 +740,25 @@ impl bands::Io for Eq<'_> {
         Ok(())
     }
 }
+pub(super) const RIPSAW_HD: u16 = 0x0d03;
+
+pub(super) fn ripsaw_firmware() -> Result<[u8; 4]> {
+    let (_, interface, _) = Device::route(RIPSAW_HD)?;
+    capture_version(open_reports(RIPSAW_HD, interface)?.as_mut())
+}
+
+fn capture_version(io: &mut dyn Reports) -> Result<[u8; 4]> {
+    // Product 3331, rzDeviceKateT2. Its distinct firmware GET uses
+    // character codes in the four bytes also used for monitor levels.
+    let data = ripsaw(io, 22, 0)?;
+    let digits: [u8; 4] = data[6..10].try_into()?;
+    ensure!(
+        digits.iter().all(u8::is_ascii_digit) && digits != *b"0000",
+        "No usable firmware version"
+    );
+    Ok(digits.map(|digit| digit - b'0'))
+}
+
 fn ripsaw(io: &mut dyn Reports, cmd: u8, level: u8) -> Result<[u8; 17]> {
     let mut data = [0; 17];
     data[0] = 90;

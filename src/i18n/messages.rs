@@ -1372,6 +1372,19 @@ mod tests {
             );
         }
         assert_eq!(
+            notice(
+                "Slot 2 saved rate 8000 Hz. With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware 3.0.1.0 or later."
+            ),
+            format!(
+                "{} {}",
+                trf!("Slot {0} saved rate {1} Hz.", 2, 8000),
+                trf!(
+                    "With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware {0} or later.",
+                    "3.0.1.0"
+                )
+            )
+        );
+        assert_eq!(
             notice("Polling change unconfirmed. The rate in profile 2 now reads 8000 Hz"),
             trf!(
                 "Polling change unconfirmed. The {0} now reads {1} Hz",

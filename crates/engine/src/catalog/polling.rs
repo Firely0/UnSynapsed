@@ -274,6 +274,29 @@ fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
     }
 }
 
+/// The mouse firmware floor for a specific polling route. A zero floor
+/// means there is no version to advertise. Eligibility still depends on
+/// a live read, pairing and the available rate selectors.
+pub fn mouse_requirement(
+    pid: u16,
+    via: Option<u16>,
+    shared_dock: bool,
+) -> Option<(u16, super::firmware::Version)> {
+    let (hz, raw) = match via {
+        None => (8000, bundled_threshold(pid)?),
+        Some(receiver) => {
+            let shared = receiver == DOCK && shared_dock;
+            paired_mouse(pid, receiver, shared, None)?;
+            if shared {
+                (2000, shared_minimum(pid)?)
+            } else {
+                (8000, mouse_rates(pid)?.1)
+            }
+        }
+    };
+    Some((hz, super::firmware::Version::reported(raw)?))
+}
+
 pub(crate) fn mouse_firmware(link: &mut Link) -> Option<[u8; 4]> {
     let version: [u8; 4] = link.request(MOUSE, 0, 0x87, 4, &[]).ok()?.try_into().ok()?;
     (version != [0; 4] && version != [255; 4]).then_some(version)
@@ -514,6 +537,11 @@ fn mouse_limit_hint(
     if via == Some(DOCK) && shared_dock && mouse_rates(pid).is_some() {
         if control_limit(pid, via, shared_dock, Some(control)) == 2000 {
             return Some("Up to 2,000 Hz while two devices are paired to the dock.".into());
+        }
+        if let Some((2000, required)) = mouse_requirement(pid, via, shared_dock) {
+            return Some(format!(
+                "With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware {required} or later."
+            ));
         }
         return Some("Up to 1,000 Hz while two devices are paired to the dock.".into());
     }
@@ -3227,6 +3255,45 @@ mod tests {
         }
     }
     #[test]
+    fn feature_minimum_is_specific_to_the_mouse_and_current_receiver() {
+        use super::super::firmware::Version;
+        let v = |raw| Version::reported(raw).unwrap();
+        assert_eq!(mouse_requirement(0xa5, None, false), None);
+        assert_eq!(mouse_requirement(0xa6, None, false), None);
+        assert_eq!(mouse_requirement(0xa6, Some(0xcf), false), None);
+        assert_eq!(mouse_requirement(0xa6, Some(0xa4), false), None);
+        assert_eq!(
+            mouse_requirement(0xa6, Some(0xb3), false),
+            Some((8000, v([2, 0, 2, 0])))
+        );
+        assert_eq!(mouse_requirement(0xa6, Some(DOCK), true), None);
+        assert_eq!(
+            mouse_requirement(0xab, Some(DOCK), true),
+            Some((2000, v([3, 0, 1, 0])))
+        );
+        assert_eq!(
+            mouse_requirement(0xab, Some(DOCK), false),
+            Some((8000, v([2, 0, 2, 0])))
+        );
+        assert_eq!(
+            mouse_requirement(0xc3, None, false),
+            Some((8000, v([2, 0, 0, 0])))
+        );
+        for &pid in PRODUCTS.keys() {
+            for &(receiver, _) in crate::pairing::RECEIVERS {
+                for shared in [false, true] {
+                    if let Some((hz, _)) = mouse_requirement(pid, Some(receiver), shared) {
+                        let control =
+                            paired_mouse(pid, receiver, shared && receiver == DOCK, Some([9; 4]))
+                                .unwrap();
+                        assert!(control.rates_for(pid).contains(&hz));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_dock_uses_only_the_reviewed_mouse_firmware_thresholds() -> Result<()> {
         let thresholds = [
             (0xab, [3, 0, 1, 0]),
@@ -3284,6 +3351,11 @@ mod tests {
                 d.borrow_mut().firmware = firmware;
                 let slow = for_link(&mut link, control(pid));
                 assert_eq!(slow.rates_for(pid), [125, 500, 1000]);
+                let requirement = super::super::firmware::Version::reported(required).unwrap();
+                assert!(
+                    mouse_hint(pid, Some(DOCK), true, slow)
+                        .is_some_and(|hint| hint.contains(&requirement.to_string()))
+                );
                 assert!(fast.change(&mut link, old, Value::Polling(2000)).is_err());
             }
             d.borrow_mut().firmware = required;
