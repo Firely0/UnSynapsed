@@ -1395,10 +1395,17 @@ pub fn local_stages(pid: u16) -> bool {
 pub fn valid_stage(pid: u16, xy: [u16; 2]) -> bool {
     stages::check_pair(pid, xy).is_ok()
 }
-/// Basic shows the active value only. The firmware continues cycling
-/// through all visible rows in both modes.
+/// Pro Click's firmware retains a legacy Basic/Advanced flag. Keep this
+/// capability for profile import and stage-table compatibility; the product
+/// page now presents the shared Sensitivity Stages editor instead.
 pub fn two_way_dpi(pid: u16) -> bool {
     matches!(pid, 0xc7 | 0xc8 | 0xd0 | 0xd1)
+}
+/// Whether the product page should expose the legacy Basic/Advanced mode
+/// selector. Pro Click V2 now uses the shared sensitivity-stage editor; the
+/// underlying firmware/import compatibility remains covered by two_way_dpi.
+pub fn two_way_dpi_mode(pid: u16) -> bool {
+    two_way_dpi(pid) && !matches!(pid, 0xc7 | 0xc8 | 0xd0 | 0xd1)
 }
 pub fn can_resize_stages(pid: u16) -> bool {
     stages::can_resize(pid)

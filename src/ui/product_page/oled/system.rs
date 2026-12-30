@@ -117,30 +117,43 @@ impl Panel {
         if let Some((at, token)) = change {
             self.pick(at, token);
         }
-        ui.horizontal_wrapped(|ui| {
+        let interval_and_date = |ui: &mut Ui, layout: &mut Slides| {
             ui.label(tr("Slide interval"));
-            for n in [3, 5, 10] {
-                ui.selectable_value(&mut self.layout.seconds, n, trf!("{0} sec", n));
-            }
-            ui.separator();
-            ui.label(tr("Temperature"));
-            ui.selectable_value(&mut self.layout.fahrenheit, false, "°C");
-            ui.selectable_value(&mut self.layout.fahrenheit, true, "°F");
-        });
-        ui.horizontal_wrapped(|ui| {
+            preset_choices(ui, &mut layout.seconds, &[3, 5, 10], |n| trf!("{0} sec", n));
             ui.label(tr("Date"));
-            for (kind, text) in [
-                (Date::Month, "mm/dd/yyyy"),
-                (Date::Day, "dd/mm/yyyy"),
-                (Date::Year, "yyyy/mm/dd"),
-            ] {
-                ui.selectable_value(&mut self.layout.day, kind, tr(text));
-            }
-            ui.separator();
+            preset_choices(
+                ui,
+                &mut layout.day,
+                &[Date::Month, Date::Day, Date::Year],
+                |date| {
+                    tr(match date {
+                        Date::Month => "mm/dd/yyyy",
+                        Date::Day => "dd/mm/yyyy",
+                        Date::Year => "yyyy/mm/dd",
+                    })
+                    .into()
+                },
+            );
+        };
+        let units_and_time = |ui: &mut Ui, layout: &mut Slides| {
+            ui.label(tr("Temperature"));
+            preset_choices(ui, &mut layout.fahrenheit, &[false, true], |v| {
+                if v { "°F".into() } else { "°C".into() }
+            });
             ui.label(tr("Time"));
-            ui.selectable_value(&mut self.layout.full_day, false, tr("12h"));
-            ui.selectable_value(&mut self.layout.full_day, true, tr("24h"));
-        });
+            preset_choices(ui, &mut layout.full_day, &[false, true], |v| {
+                if v { "24h".into() } else { "12h".into() }
+            });
+        };
+        if ui.available_width() >= 600. {
+            ui.columns(2, |cols| {
+                interval_and_date(&mut cols[0], &mut self.layout);
+                units_and_time(&mut cols[1], &mut self.layout);
+            });
+        } else {
+            interval_and_date(ui, &mut self.layout);
+            units_and_time(ui, &mut self.layout);
+        }
         if self.layout != previous {
             self.sample = None;
             self.error.clear();

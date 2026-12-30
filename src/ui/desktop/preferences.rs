@@ -91,6 +91,8 @@ const CMD: &str = if cfg!(target_os = "macos") {
 struct Preferences {
     // Compatible additions survive round trips through this version.
     schema_version: u32,
+    #[serde(skip_serializing_if = "crate::catalog::levels::outputs::automatic::Settings::empty")]
+    automatic_audio: crate::catalog::levels::outputs::automatic::Settings,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_api: Option<crate::local_api::Config>,
     #[serde(flatten)]
@@ -195,6 +197,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            automatic_audio: Default::default(),
             local_api: None,
             extensions: Default::default(),
             language: None,
@@ -1567,17 +1570,33 @@ impl App {
         right: fn(&mut Self, &mut Ui),
     ) {
         self.settings_page(ui, 1180., |app, ui| {
-            if ui.available_width() >= 940. {
-                ui.spacing_mut().item_spacing.x = 12.;
-                ui.columns(2, |columns| {
-                    left(app, &mut columns[0]);
-                    right(app, &mut columns[1]);
-                });
-            } else {
-                left(app, ui);
-                right(app, ui);
-            }
+            let split = ui.available_width() >= 940.;
+            shared_card_columns(ui, 2, split, |ui, column| {
+                if column == 0 {
+                    left(app, ui);
+                } else {
+                    right(app, ui);
+                }
+            });
         });
+    }
+
+    pub(in crate::ui) fn automatic_audio_settings(
+        &self,
+    ) -> &crate::catalog::levels::outputs::automatic::Settings {
+        &self.desk.prefs.data.automatic_audio
+    }
+
+    pub(in crate::ui) fn save_automatic_audio(
+        &mut self,
+        settings: crate::catalog::levels::outputs::automatic::Settings,
+    ) -> bool {
+        if !settings.valid() || self.devices.current.is_some() {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.automatic_audio = settings;
+        self.store_preserving_status(next)
     }
 
     pub(in crate::ui) fn preferences(&mut self, ui: &mut Ui) {
@@ -1585,7 +1604,15 @@ impl App {
     }
 
     pub(in crate::ui) fn device_preferences(&mut self, ui: &mut Ui) {
-        self.settings_columns(ui, Self::device_application_settings, Self::firmware_card);
+        self.settings_columns(
+            ui,
+            Self::device_application_settings,
+            Self::device_firmware_settings,
+        );
+    }
+
+    fn device_firmware_settings(&mut self, ui: &mut Ui) {
+        self.firmware_card(ui);
     }
 
     pub(in crate::ui) fn about_preferences(&mut self, ui: &mut Ui) {
@@ -1604,11 +1631,23 @@ impl App {
     }
 
     pub(in crate::ui) fn audio_preferences(&mut self, ui: &mut Ui) {
-        self.settings_columns(
-            ui,
-            Self::audio_source_settings,
-            Self::audio_processing_settings,
-        );
+        self.settings_page(ui, 1180., |app, ui| {
+            let split = ui.available_width() >= 940.;
+            shared_card_columns(ui, 2, split, |ui, column| {
+                if column == 0 {
+                    app.automatic_audio_card(ui);
+                    #[cfg(windows)]
+                    app.audio_app_settings(ui);
+                    #[cfg(windows)]
+                    app.audio_input_channels(ui);
+                    #[cfg(target_os = "linux")]
+                    app.audio_app_settings(ui);
+                } else {
+                    app.audio_source_settings(ui);
+                    app.audio_processing_settings(ui);
+                }
+            });
+        });
     }
 
     pub(in crate::ui) fn sound_settings(&self) -> crate::ui::audio_route::Preferences {
@@ -1736,7 +1775,9 @@ impl App {
             );
         });
         #[cfg(windows)]
-        self.display_settings(left);
+        {
+            self.display_settings(left);
+        }
     }
 
     fn update_settings(&mut self, ui: &mut Ui) {
@@ -2815,7 +2856,7 @@ impl App {
         let Some(&mode) = self.hardware.owners.get(&pid) else {
             return false;
         };
-        ui.add_space(18.);
+        ui.add_space(CARD_GAP);
         card_frame(ui, inset, |ui| {
             heading(ui, tr("Windows Dynamic Lighting"));
             if mode == Owner::App {
@@ -4085,6 +4126,49 @@ mod tests {
             assert_eq!(matched, focused);
         }
     }
+    #[test]
+    fn automatic_audio_preferences_are_opt_in_and_round_trip() {
+        use crate::catalog::levels::outputs::automatic::Entry;
+        let mut prefs = Preferences::decode(Some(b"{}")).unwrap();
+        assert!(!prefs.automatic_audio.playback.active());
+        assert!(!prefs.automatic_audio.capture.active());
+        assert!(!prefs.automatic_audio.gaming_playback.active());
+        assert!(!prefs.automatic_audio.gaming_capture.active());
+        assert!(!prefs.automatic_audio.gaming_enabled());
+        assert!(!prefs.automatic_audio.keep_after_gaming);
+        assert!(
+            !serde_json::to_string(&prefs)
+                .unwrap()
+                .contains("automatic_audio")
+        );
+        prefs.automatic_audio.playback.enabled = true;
+        prefs.automatic_audio.playback.order.push(Entry {
+            key: [7; 32],
+            label: "Example headphones".into(),
+            pid: None,
+            hs80: false,
+        });
+        prefs.automatic_audio.gaming_playback = prefs.automatic_audio.playback.clone();
+        // Existing preferences have no master field and preserve their opt-in.
+        assert!(prefs.automatic_audio.gaming_enabled());
+        prefs.automatic_audio.gaming_enabled = Some(false);
+        prefs.automatic_audio.keep_after_gaming = true;
+        let encoded = serde_json::to_vec(&prefs).unwrap();
+        let decoded = Preferences::decode(Some(&encoded)).unwrap();
+        assert_eq!(decoded.automatic_audio, prefs.automatic_audio);
+        assert!(decoded.automatic_audio.playback.active());
+        assert!(!decoded.automatic_audio.capture.active());
+        assert!(!decoded.automatic_audio.gaming_enabled());
+        assert!(decoded.automatic_audio.gaming_playback.active());
+        assert!(
+            decoded
+                .automatic_audio
+                .gaming_rules()
+                .iter()
+                .all(|rules| !rules.active())
+        );
+    }
+
     #[test]
     fn color_swatches_round_trip_and_older_files_load_empty() {
         let default = Preferences::default();

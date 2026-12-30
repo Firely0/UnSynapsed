@@ -297,12 +297,9 @@ impl Editor {
             return None;
         }
         if self.kind.count() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Slot"));
-                for i in 0..self.kind.count() {
-                    ui.selectable_value(&mut self.index, i, (i + 1).to_string());
-                }
-            });
+            ui.label(tr("Slot"));
+            let slots: Vec<_> = (0..self.kind.count()).collect();
+            preset_choices(ui, &mut self.index, &slots, |i| (i + 1).to_string());
         }
         let slot = self.slot();
         let mut job = None;

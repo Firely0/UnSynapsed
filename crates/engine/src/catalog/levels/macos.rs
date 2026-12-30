@@ -294,13 +294,29 @@ fn current_endpoint(flow: Flow) -> Result<String> {
         .context("No default audio device")
 }
 pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
+    endpoints_with_receivers(flow, false).map(|(endpoints, _)| endpoints)
+}
+
+pub(super) fn automatic_endpoints(flow: Flow) -> Result<outputs::UnverifiedEndpoints> {
+    endpoints_with_receivers(flow, true)
+}
+
+fn endpoints_with_receivers(
+    flow: Flow,
+    check_receivers: bool,
+) -> Result<outputs::UnverifiedEndpoints> {
+    let mut receivers = std::collections::BTreeSet::new();
     let list = devices()?
         .into_iter()
         .filter_map(|id| {
             let uid = endpoint_id(id, flow)?;
             let pid = if number(id, &address(b"tran", None)) == Some(u32::from_be_bytes(*b"usb ")) {
                 text(id, b"muid").and_then(|s| {
-                    s.to_ascii_uppercase()
+                    let model = s.to_ascii_uppercase();
+                    if check_receivers && model.ends_with(":1B1C:0A97") {
+                        receivers.insert(uid.clone());
+                    }
+                    model
                         .rsplit_once(":1532:")
                         .and_then(|(_, n)| u16::from_str_radix(n, 16).ok())
                 })
@@ -310,7 +326,7 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             Some((uid, text(id, b"lnam").unwrap_or_default(), pid))
         })
         .collect();
-    Ok((current_endpoint(flow)?, list))
+    Ok(((current_endpoint(flow)?, list), receivers))
 }
 pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
     // A stopped session must still be able to restore its previous output.

@@ -353,8 +353,10 @@ pub(in crate::ui::product_page::settings) fn external(
             // The cooling pad shares one display unit with the history chart.
             state.fahrenheit = unit;
         } else {
-            ui.selectable_value(&mut state.fahrenheit, false, "°C");
-            ui.selectable_value(&mut state.fahrenheit, true, "°F");
+            let mut selected = usize::from(state.fahrenheit);
+            let (r, _) = ui.allocate_exact_size(vec2(120., 36.), Sense::hover());
+            segments(ui, r, "temperature-units", &["°C", "°F"], &mut selected);
+            state.fahrenheit = selected == 1;
         }
         if small(ui, tr("Reset curve")).clicked() {
             points = vent::factory(pid, p.source, p.index_for(pid))

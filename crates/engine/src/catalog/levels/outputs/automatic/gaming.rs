@@ -1,0 +1,329 @@
+//! A temporary gaming override of the normal audio priority policy.
+//! Never restore an unknown or externally changed default.
+use super::*;
+
+pub struct ModeRules<'a> {
+    pub normal: &'a Rules,
+    pub gaming: &'a Rules,
+    pub keep: bool,
+    pub active: Option<bool>,
+}
+
+#[derive(Default)]
+pub struct ModePolicy {
+    normal: Policy,
+    gaming: Policy,
+    run: Option<Session>,
+    writing: Option<Write>,
+}
+#[derive(Clone, Copy)]
+enum Write {
+    Normal,
+    Gaming,
+    Restore,
+}
+struct Session {
+    previous: Option<Entry>,
+    owned: Option<Key>,
+    manual: bool,
+    restore: Option<Selection>,
+}
+
+impl ModePolicy {
+    pub fn in_session(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub fn previous_pid(&self) -> Option<u16> {
+        self.run.as_ref()?.previous.as_ref()?.pid
+    }
+
+    pub fn paused(&self, gaming: bool) -> bool {
+        if gaming {
+            self.gaming.paused()
+        } else {
+            self.normal.paused()
+        }
+    }
+
+    pub fn rearm(&mut self, gaming: bool) {
+        if gaming {
+            self.gaming = Policy::default();
+        } else {
+            self.normal = Policy::default();
+        }
+    }
+
+    pub fn interrupted(&mut self) {
+        self.normal.interrupted();
+        self.gaming.interrupted();
+        if let Some(run) = &mut self.run {
+            run.restore = None;
+        }
+    }
+
+    fn finish(&mut self, hold: bool) {
+        self.run = None;
+        self.gaming = Policy::default();
+        self.normal = Policy {
+            hold_next: hold,
+            ..Policy::default()
+        };
+    }
+
+    pub fn confirmed(&mut self, active: Key) {
+        match self.writing.take() {
+            Some(Write::Gaming) => {
+                self.gaming.confirmed(active);
+                if let Some(run) = &mut self.run {
+                    run.owned = Some(active);
+                }
+            }
+            Some(Write::Restore) => self.finish(true),
+            Some(Write::Normal) => self.normal.confirmed(active),
+            None => {}
+        }
+    }
+
+    pub fn failed(&mut self) {
+        match self.writing.take() {
+            Some(Write::Gaming) => {
+                self.gaming.failed();
+                // An ambiguous write must never authorize a later restore.
+                if let Some(run) = &mut self.run {
+                    run.manual = true;
+                }
+            }
+            Some(Write::Restore) => self.finish(true),
+            Some(Write::Normal) => self.normal.failed(),
+            None => {}
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        rules: &ModeRules<'_>,
+        list: &List,
+        presence: impl Fn(u16) -> Option<bool>,
+        headsets: &Headsets,
+    ) -> Option<Selection> {
+        if self.writing.is_some() {
+            return None;
+        }
+        if !rules.gaming.active() {
+            if self.run.is_some() {
+                self.finish(true);
+            }
+        } else {
+            match rules.active {
+                None => {
+                    self.interrupted();
+                    return None;
+                }
+                Some(true) => {
+                    let run =
+                        self.run.get_or_insert_with(|| Session {
+                            previous: list.available.iter().find(|e| e.key == list.active).map(
+                                |e| {
+                                    let mut entry = Entry::from(e);
+                                    entry.hs80 = headsets.contains_key(&entry.key);
+                                    entry
+                                },
+                            ),
+                            owned: None,
+                            manual: false,
+                            restore: None,
+                        });
+                    run.restore = None;
+                    if let Some(owned) = run.owned
+                        && owned != list.active
+                        && list.available.iter().any(|e| e.key == owned)
+                    {
+                        // A ready endpoint lost its default without our write.
+                        // Even if priorities later change, do not restore over it.
+                        run.manual = true;
+                    }
+                    let next = self
+                        .gaming
+                        .observe(rules.gaming, list, &presence, headsets)?;
+                    self.writing = Some(Write::Gaming);
+                    return Some(next);
+                }
+                Some(false) => {
+                    if let Some(run) = &mut self.run {
+                        if rules.keep || run.manual || run.owned != Some(list.active) {
+                            self.finish(true);
+                            return None;
+                        }
+                        let Some(previous) = &run.previous else {
+                            self.finish(true);
+                            return None;
+                        };
+                        if previous.key == list.active {
+                            self.finish(true);
+                            return None;
+                        }
+                        match availability(previous, list, &presence, headsets) {
+                            Availability::Unknown => {
+                                run.restore = None;
+                                return None;
+                            }
+                            Availability::Offline => {
+                                self.finish(false);
+                                return None;
+                            }
+                            Availability::Ready => {}
+                        }
+                        let next = Selection {
+                            active: list.active,
+                            target: previous.key,
+                            pid: previous.pid,
+                        };
+                        if run.restore != Some(next) {
+                            run.restore = Some(next);
+                            return None;
+                        }
+                        self.writing = Some(Write::Restore);
+                        return Some(next);
+                    }
+                }
+            }
+        }
+        let next = self
+            .normal
+            .observe(rules.normal, list, presence, headsets)?;
+        self.writing = Some(Write::Normal);
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(active: u8) -> List {
+        List {
+            active: [active; 32],
+            available: (1..=3)
+                .map(|n| Output {
+                    key: [n; 32],
+                    label: format!("Device {n}"),
+                    pid: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn rules(n: usize) -> Rules {
+        Rules {
+            enabled: true,
+            order: vec![Entry::from(&list(1).available[n - 1])],
+        }
+    }
+
+    #[test]
+    fn gaming_audio_restores_only_owned_default() {
+        let normal = rules(1);
+        let gaming = rules(2);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: false,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let h = Headsets::new();
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(1), |_| None, &h).unwrap().target,
+            [2; 32]
+        );
+        p.confirmed([2; 32]);
+        mode.active = None;
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+            [1; 32]
+        );
+        p.confirmed([1; 32]);
+        assert!(!p.in_session());
+    }
+
+    #[test]
+    fn gaming_audio_keep_and_manual_override_survive_exit() {
+        let normal = rules(1);
+        let gaming = rules(2);
+        for keep in [true, false] {
+            let mut mode = ModeRules {
+                normal: &normal,
+                gaming: &gaming,
+                keep,
+                active: Some(true),
+            };
+            let mut p = ModePolicy::default();
+            let h = Headsets::new();
+            assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+            assert!(p.observe(&mode, &list(1), |_| None, &h).is_some());
+            p.confirmed([2; 32]);
+            let current = if keep { 2 } else { 3 };
+            assert!(p.observe(&mode, &list(current), |_| None, &h).is_none());
+            mode.active = Some(false);
+            for _ in 0..4 {
+                assert!(p.observe(&mode, &list(current), |_| None, &h).is_none());
+            }
+            assert!(!p.in_session());
+        }
+    }
+
+    #[test]
+    fn gaming_audio_waits_for_verified_previous_headset() {
+        let normal = rules(1);
+        let gaming = rules(2);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: false,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let mut h = Headsets::from([([1; 32], Availability::Ready)]);
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_some());
+        p.confirmed([2; 32]);
+        mode.active = Some(false);
+        h.insert([1; 32], Availability::Unknown);
+        for _ in 0..3 {
+            assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+            assert!(p.in_session());
+        }
+        h.insert([1; 32], Availability::Ready);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+            [1; 32]
+        );
+    }
+
+    #[test]
+    fn gaming_audio_does_not_restore_after_failed_write() {
+        let normal = rules(1);
+        let gaming = rules(2);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: false,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let h = Headsets::new();
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_some());
+        p.failed();
+        mode.active = Some(false);
+        for _ in 0..4 {
+            assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        }
+    }
+}

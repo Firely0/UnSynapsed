@@ -89,7 +89,10 @@ pub(super) fn settings(
         });
     }
     for toggle in &fields {
-        if toggle.kind == "range" && toggle.label.ends_with(" Level") {
+        if toggle.kind == "range"
+            && let Some(name) = toggle.label.strip_suffix(" Level")
+            && fields.iter().any(|f| f.kind == "toggle" && f.label == name)
+        {
             continue;
         }
         let name = toggle.label.as_str();
@@ -102,37 +105,29 @@ pub(super) fn settings(
                 return;
             }
             let mut on = enabled(form, g.name, name);
-            if master_switch(
+            let label = format!("{name} Level");
+            let level = g.fields.iter().copied().find(|f| f.label == label);
+            let mut value = level.map(|f| {
+                read(form, g.name, &label, if name == GATE { 2 } else { 55 }).clamp(f.min, f.max)
+            });
+            let (switched, adjusted) = effect_control(
                 ui,
                 header
                     .filter(|(label, _)| *label == name)
                     .map(|(_, slot)| slot),
-                &mut on,
                 tr(name),
-            )
-            .changed()
-            {
+                &mut on,
+                level.zip(value.as_mut()),
+            );
+            if switched {
                 if name == GATE && matches!(form.get(&k), Some(Preference::Choice(_))) {
                     let old = read(form, g.name, LEVEL, 2);
                     form.set(key(MIC, g.name, LEVEL), Preference::Number(old));
                 }
                 form.set(k.clone(), Preference::Toggle(on));
             }
-            let label = format!("{name} Level");
-            if let Some(f) = g.fields.iter().find(|f| f.label == label) {
-                let mut value = read(form, g.name, &label, if name == GATE { 2 } else { 55 })
-                    .clamp(f.min, f.max);
-                if amount(
-                    ui,
-                    "mic-level",
-                    &mut value,
-                    f.min..=f.max,
-                    f.step,
-                    &unit(f),
-                    on,
-                ) {
-                    form.set(key(MIC, g.name, &label), Preference::Number(value));
-                }
+            if adjusted && let Some(value) = value {
+                form.set(key(MIC, g.name, &label), Preference::Number(value));
             }
         });
     }

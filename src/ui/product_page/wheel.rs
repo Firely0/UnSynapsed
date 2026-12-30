@@ -426,12 +426,11 @@ fn haptics(ui: &mut Ui, w: &mut Wheel, dir: &mut usize) {
         heading(ui, tr("Active Scroll Wheel Haptics"));
         let custom = w.active == CUSTOM;
         if custom {
-            ui.horizontal_wrapped(|ui| {
-                if check_option(ui, &mut w.linked, tr("Link curves")).changed() && w.linked {
-                    w.curves[1 - *dir] = w.curves[*dir].reflected();
-                }
-                ui.selectable_value(dir, 0, tr("Scroll up"));
-                ui.selectable_value(dir, 1, tr("Scroll down"));
+            if check_option(ui, &mut w.linked, tr("Link curves")).changed() && w.linked {
+                w.curves[1 - *dir] = w.curves[*dir].reflected();
+            }
+            preset_choices(ui, dir, &[0, 1], |i| {
+                tr(if i == 0 { "Scroll up" } else { "Scroll down" }).into()
             });
         } else {
             ui.horizontal_wrapped(|ui| {

@@ -222,11 +222,18 @@ pub(super) fn toggle_both() -> Result<bool> {
     })
 }
 
-pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
+pub(super) fn endpoints_with_receivers(
+    flow: Flow,
+    check_receivers: bool,
+) -> Result<outputs::UnverifiedEndpoints> {
     let rows = graph()?;
     let current = default(&rows, flow)?;
+    let mut receivers = std::collections::BTreeSet::new();
     let all = nodes(&rows, flow)
         .map(|n| {
+            if check_receivers && n.card.is_some_and(hs80_card) {
+                receivers.insert(n.name.to_owned());
+            }
             (
                 n.name.to_owned(),
                 n.label.to_owned(),
@@ -234,7 +241,7 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             )
         })
         .collect();
-    Ok((current.name.to_owned(), all))
+    Ok(((current.name.to_owned(), all), receivers))
 }
 
 pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {

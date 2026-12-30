@@ -127,6 +127,145 @@ pub(in crate::ui) fn power_description(label: &str) -> &'static str {
     }
 }
 
+/// The existing software-lighting rows are shared by catalog, dedicated,
+/// Wi-Fi and dual-power editors. Each caller owns its settings and writes.
+pub(in crate::ui) fn switch_off_rows(
+    ui: &mut Ui,
+    sleep: Option<(&str, &mut bool, bool)>,
+    display: Option<&mut bool>,
+    idle: Option<(&mut bool, bool)>,
+    timeout: impl FnOnce(&mut Ui, bool),
+) {
+    if let Some((label, on, beta)) = sleep {
+        ui.horizontal_wrapped(|ui| {
+            check_option(ui, on, tr(label)).on_hover_text(tr(power_description(label)));
+            if beta {
+                show_rule_beta(ui);
+            }
+        });
+    }
+    if let Some(on) = display {
+        check_option(ui, on, tr("When display is turned off"));
+    }
+    let enabled = if let Some((on, beta)) = idle {
+        if beta {
+            ui.horizontal_wrapped(|ui| {
+                check_option(ui, on, tr("When idle for (minutes)"));
+                show_rule_beta(ui);
+            });
+        } else {
+            check_option(ui, on, tr("When idle for (minutes)"));
+        }
+        *on
+    } else {
+        false
+    };
+    timeout(ui, enabled);
+}
+
+/// Adapt legacy stored lighting options without handing them to catalog writes.
+pub(in crate::ui) fn profile_switch_off_card(
+    ui: &mut Ui,
+    p: &mut crate::model::LightOptions,
+    sleep_label: Option<&str>,
+) {
+    shared_catalog_card(
+        ui,
+        None,
+        tr("Configure lighting rules for display power and inactivity."),
+        |ui| {
+            software_heading(ui, tr("Switch Off Lighting"));
+            let was_idle = p.idle;
+            let mut minutes = p.minutes.max(1);
+            let mut edited = false;
+            switch_off_rows(
+                ui,
+                sleep_label.map(|label| (label, &mut p.sleep_off, true)),
+                Some(&mut p.display),
+                Some((&mut p.idle, false)),
+                |ui, enabled| {
+                    edited = amount(ui, "idle", &mut minutes, 1..=15, 1, " min", enabled);
+                },
+            );
+            // Opening an existing profile must not repair its stored timeout.
+            // Initialize a missing timeout only when the rule is enabled by the user.
+            if edited || (!was_idle && p.idle && p.minutes == 0) {
+                p.minutes = minutes;
+            }
+            caption(ui, tr("Lighting rules run while UnSynapsed is open."));
+        },
+    );
+}
+
+fn off_fields(ui: &mut Ui, p: &Product, g: &Group, form: &mut Form, power: Option<&str>) {
+    let toggle = |label: &str| {
+        g.fields
+            .iter()
+            .any(|f| f.label == label && f.kind == "toggle")
+    };
+    let sleep_key = pref(OFF, "Sleep or Shutdown");
+    let display_key = pref(OFF, "Display Off");
+    let idle_key = pref(OFF, "Idle");
+    let on = |key: &str| matches!(form.get(key), Some(Preference::Toggle(true)));
+    let before = [on(&sleep_key), on(&display_key), on(&idle_key)];
+    let [mut sleep, mut display, mut idle] = before;
+    switch_off_rows(
+        ui,
+        power.map(|label| (label, &mut sleep, true)),
+        toggle("Display Off").then_some(&mut display),
+        toggle("Idle").then_some((&mut idle, scenes::adaptive::idle_fallback(p.pid))),
+        |ui, enabled| {
+            for field in g.fields.iter().filter(|f| f.label == "Idle Timeout") {
+                let k = pref(OFF, &field.label);
+                ui.push_id(&k, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if let Some(v) = edit(ui, field, form.get(&k), true) {
+                            form.set(k.clone(), v);
+                        }
+                    });
+                });
+            }
+        },
+    );
+    for ((key, old), new) in [sleep_key, display_key, idle_key]
+        .into_iter()
+        .zip(before)
+        .zip([sleep, display, idle])
+    {
+        if old != new {
+            form.set(key, Preference::Toggle(new));
+        }
+    }
+}
+
+/// Reuse the standard checkbox rows even when a panel is only a saved
+/// model preference (no supported runtime lighting rule). Keep any other
+/// fields, including an independent timeout, in the existing form editor.
+pub(super) fn local_off_fields(ui: &mut Ui, p: &Product, g: &Group, form: &mut Form) {
+    let has_idle = g
+        .fields
+        .iter()
+        .any(|f| f.label == "Idle" && f.kind == "toggle");
+    let shared = |f: &Field| {
+        (matches!(f.label.as_str(), "Display Off" | "Idle") && f.kind == "toggle")
+            || (has_idle && f.label == "Idle Timeout")
+    };
+    let common = Group {
+        name: g.name,
+        hardware: None,
+        fields: g.fields.iter().copied().filter(|f| shared(f)).collect(),
+        model_fields: vec![],
+    };
+    let rest = Group {
+        name: g.name,
+        hardware: None,
+        fields: g.fields.iter().copied().filter(|f| !shared(f)).collect(),
+        model_fields: vec![],
+    };
+    off_fields(ui, p, &common, form, None);
+    form.fields(ui, "Lighting", &rest, None, Some(p.pid));
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn power_label(caps: unsynapsed_base::power_events::Capabilities) -> Option<&'static str> {
     match (caps.sleep, caps.shutdown) {
@@ -251,22 +390,17 @@ impl App {
             self.power_event_label(p.pid)
         };
         self.local_gesture(ui, p, form, |ui, form| {
-            if let Some(label) = power {
-                // Keep the original preference key on every platform.
-                let k = pref(OFF, "Sleep or Shutdown");
-                let mut on = matches!(form.get(&k), Some(Preference::Toggle(true)));
-                ui.push_id(&k, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let response = check_option(ui, &mut on, tr(label));
-                        if response.changed() {
-                            form.set(k.clone(), Preference::Toggle(on));
-                        }
-                        response.on_hover_text(tr(power_description(label)));
-                        show_rule_beta(ui);
-                    });
-                });
+            if !dim {
+                off_fields(ui, p, g, form, power);
             }
             for field in &g.fields {
+                if !dim
+                    && (field.label == "Idle Timeout"
+                        || (matches!(field.label.as_str(), "Display Off" | "Idle")
+                            && field.kind == "toggle"))
+                {
+                    continue;
+                }
                 let k = pref(g.name, &field.label);
                 let enabled = match field.label.as_str() {
                     "Idle Timeout" => {
@@ -287,33 +421,10 @@ impl App {
                         let changed = match (g.name, field.label.as_str(), field.kind.as_str()) {
                             (DIM, "Enabled", "toggle") => {
                                 let mut on = matches!(value, Some(Preference::Toggle(true)));
-                                let changed = header_row(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 7.;
-                                    let changed = leading_header_switch(ui, &mut on, tr("SMART DIMMING")).changed();
-                                    crate::ui::style::FeatureDisclosure::software_dimming(p.model).show(ui);
-                                    changed
-                                }).inner;
+                                let changed = dimming_header(
+                                    ui, &mut on, Some(FeatureDisclosure::software_dimming(p.model)), true,
+                                );
                                 caption(ui, tr("Auto-dim mouse lighting during use in wireless mode to conserve battery."));
-                                changed.then_some(Preference::Toggle(on))
-                            }
-                            (OFF, "Display Off" | "Idle", "toggle") => {
-                                let mut on = matches!(value, Some(Preference::Toggle(true)));
-                                let label = if field.label == "Idle" {
-                                    tr("When idle for (minutes)")
-                                } else {
-                                    tr("When display is turned off")
-                                };
-                                let changed = if field.label == "Idle"
-                                    && scenes::adaptive::idle_fallback(p.pid)
-                                {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let changed = check_option(ui, &mut on, label).changed();
-                                        show_rule_beta(ui);
-                                        changed
-                                    }).inner
-                                } else {
-                                    check_option(ui, &mut on, label).changed()
-                                };
                                 changed.then_some(Preference::Toggle(on))
                             }
                             (DIM, "Dimming", _) => {
@@ -322,10 +433,9 @@ impl App {
                                     Some(Preference::Choice(v)) if v == "50%" => 2,
                                     _ => 1,
                                 };
-                                option_strip(ui, &["0%", "25%", "50%"], selected)
+                                dimming_amount(ui, selected)
                                     .map(|i| Preference::Choice(["0%", "25%", "50%"][i].into()))
                             }
-                            (OFF, "Idle Timeout", _) => edit(ui, field, value, true),
                             _ => edit(ui, field, value, false),
                         };
                         if let Some(v) = changed {
@@ -400,6 +510,118 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_switch_off_rows_keep_supported_options_in_order() {
+        let ctx = Context::default();
+        for (power, display_supported, idle_supported) in [
+            (Some("Sleep or Shutdown"), true, true),
+            (Some("Sleep"), false, true),
+            (None, true, true),
+            (None, true, false),
+        ] {
+            let (mut sleep, mut display, mut idle) = (true, false, false);
+            let mut timeout_enabled = true;
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                switch_off_rows(
+                    ui,
+                    power.map(|label| (label, &mut sleep, true)),
+                    display_supported.then_some(&mut display),
+                    idle_supported.then_some((&mut idle, false)),
+                    |_, enabled| timeout_enabled = enabled,
+                );
+            });
+            let row = |label: &str| {
+                frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr(label) => Some(t.pos.y),
+                    _ => None,
+                })
+            };
+            let display_row = row("When display is turned off");
+            let idle_row = row("When idle for (minutes)");
+            assert_eq!(display_row.is_some(), display_supported);
+            assert_eq!(idle_row.is_some(), idle_supported);
+            if let Some(label) = power {
+                let sleep_row = row(label).expect("supported power rule");
+                if let Some(next) = display_row.or(idle_row) {
+                    assert!(sleep_row < next);
+                }
+            } else {
+                assert!(row("Sleep or Shutdown").is_none());
+            }
+            if let (Some(a), Some(b)) = (display_row, idle_row) {
+                assert!(a < b);
+            }
+            assert!(!timeout_enabled);
+            assert_eq!((sleep, display, idle), (true, false, false));
+        }
+    }
+
+    #[test]
+    fn shared_profile_switch_off_card_preserves_existing_options_on_draw() {
+        let ctx = Context::default();
+        for sleep_label in [None, Some("Sleep"), Some("Sleep or Shutdown")] {
+            for (display, idle, minutes) in [
+                (false, false, 0),
+                (true, true, 7),
+                (true, true, 0),
+                (false, true, 20),
+            ] {
+                let mut options = crate::model::LightOptions {
+                    display,
+                    idle,
+                    minutes,
+                    sleep_off: true,
+                    dim: true,
+                    percent: 2,
+                };
+                let before = options.clone();
+                crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(520.);
+                    profile_switch_off_card(ui, &mut options, sleep_label);
+                });
+                assert_eq!(options, before);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_catalog_off_fields_do_not_save_missing_defaults_on_draw() {
+        let ctx = Context::default();
+        let app = App::workspace(&ctx);
+        let p = &PRODUCTS[&0xf52];
+        let cards = groups(&app, p, "Lighting");
+        let g = cards.iter().find(|g| g.name == OFF).unwrap();
+        let mut form = Form::default();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(520.);
+            off_fields(ui, p, g, &mut form, Some("Sleep"));
+        });
+        assert!(form.draft.is_empty());
+        assert!(form.saved.is_empty());
+    }
+
+    #[test]
+    fn legacy_local_switch_off_reuses_rows_without_adding_runtime_preferences() {
+        let ctx = Context::default();
+        let app = App::workspace(&ctx);
+        for pid in [0x0221, 0x0c00] {
+            let p = &PRODUCTS[&pid];
+            let cards = groups(&app, p, "Lighting");
+            let g = cards.iter().find(|g| g.name == OFF).unwrap();
+            assert!(!panel(pid, g));
+            let mut form = Form::default();
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                local_off_fields(ui, p, g, &mut form);
+            });
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == tr("When display is turned off"))));
+            assert!(form.draft.is_empty());
+            assert!(form.saved.is_empty());
+        }
+    }
+
     #[test]
     fn power_labels_follow_listener_capabilities() {
         use unsynapsed_base::power_events::Capabilities;

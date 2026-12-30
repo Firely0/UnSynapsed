@@ -797,7 +797,13 @@ impl App {
                 ui.label(notice(error));
             }
         });
-        compact_card(ui, |ui| controls::meter(ui, state));
+        if let Some(url) = guide {
+            self.open_website(url);
+        }
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn audio_app_settings(&mut self, ui: &mut Ui) {
+        let state = &mut self.audio_route;
         #[cfg(windows)]
         compact_card(ui, |ui| state.apps.show(ui));
         #[cfg(target_os = "linux")]
@@ -809,9 +815,10 @@ impl App {
         {
             compact_card(ui, |ui| controls::streams(ui, session));
         }
-        if let Some(url) = guide {
-            self.open_website(url);
-        }
+    }
+    #[cfg(windows)]
+    pub(super) fn audio_input_channels(&mut self, ui: &mut Ui) {
+        compact_card(ui, |ui| controls::meter(ui, &self.audio_route));
     }
     pub(super) fn audio_processing_settings(&mut self, ui: &mut Ui) {
         let busy =
@@ -820,13 +827,18 @@ impl App {
         let original = state.settings;
         let can_test =
             !busy && !state.active() && state.choices.is_some() && state.output.is_some();
-        if let Some(channel) = controls::sound(
+        let requested = controls::sound(
             ui,
             &mut state.settings,
             &mut state.speaker,
             &state.levels,
             can_test,
-        ) && let Some(output) = state.output
+        );
+        #[cfg(not(windows))]
+        compact_card(ui, |ui| controls::meter(ui, state));
+        controls::enhancement(ui, &mut state.settings);
+        if let Some(channel) = requested
+            && let Some(output) = state.output
         {
             state.begin(Playback::test_channel(output, state.settings, channel));
         }
