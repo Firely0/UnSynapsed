@@ -144,8 +144,6 @@ impl LiveEffects {
             slot == request.slot,
             "The profile changed. Choose the scene again."
         );
-        let connection =
-            crate::catalog::scenes::lighting_arrival(route(l.pid).pid).map(|unit| (l.pid, unit));
         let mut prepared = BTreeMap::new();
         for (target, program) in request.targets {
             // Explicit Studio tuning needs timed colors. The normal preset
@@ -156,10 +154,14 @@ impl LiveEffects {
                 }
                 other => other,
             };
+            let owner = Scene::player(l, target)?;
+            if let Some(current) = owner.dock {
+                self.check_dock(&current)?;
+            }
             let previous = self.previews.get(&target);
             let slot_key = if let Some((_, prior)) = previous {
                 prior.check_slot(l, slot, true)?;
-                prior.slot_key.clone().or_else(|| startup.clone())
+                prior.key().cloned().or_else(|| startup.clone())
             } else {
                 startup.clone()
             };
@@ -245,7 +247,7 @@ impl LiveEffects {
             prepared.insert(
                 target,
                 Scene {
-                    connection,
+                    owner: Some(owner),
                     slot,
                     slot_key,
                     start: request.start,

@@ -5,6 +5,7 @@ use crate::{catalog::tests::fake, link::Transport};
 use std::{cell::RefCell, rc::Rc};
 
 mod blackwidow;
+mod power;
 mod wrist;
 
 pub(super) struct State {
@@ -23,6 +24,7 @@ pub(super) struct State {
     reject_default_name: bool,
     lose_ack: bool,
     pub(super) fail_lighting: Option<(u8, u8)>,
+    pub(super) replace_profile: Option<(u8, u8)>,
     pub(super) writes: Vec<Vec<u8>>,
 }
 struct Device {
@@ -36,6 +38,18 @@ impl Transport for Device {
     }
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         self.request = *b;
+        if b[6] == 15 {
+            let mut state = self.state.borrow_mut();
+            if let Some((op, left)) = &mut state.replace_profile
+                && b[7] == *op
+                && *left > 0
+            {
+                *left -= 1;
+                if *left == 0 {
+                    state.identity += 1;
+                }
+            }
+        }
         if b[6] == 15
             && let Some((op, remaining)) = &mut self.state.borrow_mut().fail_lighting
             && b[7] == *op
@@ -151,6 +165,7 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         reject_default_name: false,
         lose_ack: false,
         fail_lighting: None,
+        replace_profile: None,
         writes: Vec::new(),
     }));
     let io = Box::new(Device {

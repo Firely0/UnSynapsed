@@ -4,7 +4,6 @@ use super::*;
 use crate::{
     catalog::{scenes, units::Unit},
     chroma::{Kind, Paint},
-    pairing::{Inventory, Status},
 };
 use std::collections::BTreeSet;
 
@@ -64,7 +63,7 @@ impl Layer {
                 self.scene.check_game_colors(link)?;
             }
         }
-        self.scene.restore(link)
+        self.scene.restore_checked(link, self.dock)
     }
 }
 
@@ -164,7 +163,7 @@ impl LiveEffects {
         let mut slot_key = self
             .previews
             .get(&target)
-            .and_then(|(_, s)| s.slot_key.clone());
+            .and_then(|(_, s)| s.key().cloned());
         if dock.is_some()
             && let Some(key) = source.key
         {
@@ -189,10 +188,11 @@ impl LiveEffects {
                 self.handoff_slot(link)? == slot,
                 "Refresh the lighting profile"
             );
-            if dock.is_some() {
+            if dock.is_some() || slot != 1 {
                 let current = link.mouse_key(slot)?;
                 ensure!(
-                    slot_key.as_ref().is_none_or(|key| *key == current),
+                    current.identifies_bank()
+                        && slot_key.as_ref().is_none_or(|key| *key == current),
                     "The profile changed. Choose the scene again."
                 );
                 slot_key = Some(current);
@@ -208,7 +208,7 @@ impl LiveEffects {
                 dock,
                 asleep,
                 scene: Scene {
-                    connection: None,
+                    owner: None,
                     program: None,
                     screen: None,
                     slot,
@@ -276,6 +276,7 @@ impl LiveEffects {
         // A cached sensor verification cannot prove that a child is awake.
         ensure!(link.pid == DOCK, "Lighting connection changed");
         let current = Inventory::read_for_scan(link)?;
+        self.check_dock(&current)?;
         for layer in self.games.values() {
             ensure!(
                 layer.dock.is_some_and(|prior| prior.same_pairing(&current)),

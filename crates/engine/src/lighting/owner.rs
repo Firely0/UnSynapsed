@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(super) struct Owner {
+pub(crate) struct Owner {
     route: u16,
     arrival: Option<Unit>,
     pub dock: Option<Inventory>,

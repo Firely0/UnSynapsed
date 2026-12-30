@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod lighting_power;
 #[cfg(test)]
+mod lighting_restore;
+#[cfg(test)]
 use crate::{bindings::*, device::Area};
 use crate::{
     link::{Link, Transport},

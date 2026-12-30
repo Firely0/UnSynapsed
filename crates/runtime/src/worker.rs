@@ -1449,6 +1449,7 @@ impl Worker {
                     let power = (blocked, generation);
                     if power != last_desktop_power {
                         last_desktop_power = power;
+                        state.live.invalidate();
                         state.extra.pause_snap_tap(blocked, &send);
                         // A pre-suspend read cannot authorize a post-resume lease.
                         let mut watch = watched_gaming.lock().unwrap_or_else(|e| e.into_inner());
@@ -2595,6 +2596,11 @@ fn dedicated_lighting(
         }
         return;
     };
+    // A short suspend can fit inside the player's sensor cache.
+    // Require a fresh receiver and bank check on the next frame.
+    if event.is_some() {
+        live.invalidate();
+    }
     let before_dim = |l: &mut Link, target| {
         live.interrupt_ambient(None, Some(target));
         match live.stop_game(l, target) {

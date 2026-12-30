@@ -674,13 +674,13 @@ impl Stream {
         if staged.is_none() && zones.values().all(|z| z.last.color == CUSTOM) {
             return Ok(());
         }
-        key.check(l, true)?;
         for zone in zones.values() {
             ensure!(
                 zone.region.read(l)? == zone.last,
                 "Lighting changed before entering Studio"
             );
         }
+        key.check(l, true)?;
         // Effect 8 selects streaming on all regions. Account for a lost
         // acknowledgement or a partial transition one region at a time.
         if let Some(image) = staged {
@@ -717,7 +717,7 @@ impl Stream {
         if staged.is_some() {
             ack?;
         }
-        Ok(())
+        key.check(l, true)
     }
     /// Stop and join before a local control write, game takeover or rollback.
     /// A failed sender does not prevent guarded restoration of the old mode.

@@ -286,7 +286,6 @@ impl Level {
         l: &mut Link,
         profile: &Profile,
         next: u8,
-        restoring: bool,
     ) -> Result<Option<LiveChannel>> {
         let raw = Self::read(l, self.control)?;
         self.confirm(raw)?;
@@ -297,18 +296,14 @@ impl Level {
             self.relinquished = true;
             bail!("Unverified live brightness channel");
         };
-        if restoring {
-            if &Profile::current(l)? != profile {
-                self.relinquished = true;
-                bail!("Lighting profile changed");
-            }
-        } else {
-            profile.check(l, false)?;
+        if &Profile::current(l)? != profile {
+            self.relinquished = true;
+            bail!("Lighting profile changed");
         }
         Ok(Some(channel))
     }
     fn update(&mut self, l: &mut Link, profile: &Profile, next: u8) -> Result<()> {
-        if let Some(channel) = self.prepare(l, profile, next, false)? {
+        if let Some(channel) = self.prepare(l, profile, next)? {
             self.send(l, profile, channel, next)?;
         }
         Ok(())
@@ -781,7 +776,7 @@ impl Rule {
         let mut error = None;
         for mut level in std::mem::take(&mut self.changed) {
             let normal = level.normal;
-            match level.prepare(&mut self.link, &self.profile, normal, true) {
+            match level.prepare(&mut self.link, &self.profile, normal) {
                 Ok(None) => {}
                 Ok(Some(channel)) => {
                     if let Err(e) = level.send(&mut self.link, &self.profile, channel, normal) {
@@ -2435,6 +2430,29 @@ mod tests {
             );
             rules.desktop_power_event(&mut scenes, false, false, false)?;
             assert_eq!(levels(rules.active.get_mut(&0xf2c).unwrap())?, [127; 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_dim_and_wake_reject_a_new_profile_during_the_level_read() -> Result<()> {
+        let pid = 0x026c;
+        for wake in [false, true] {
+            let (mut link, state) = super::super::mode_tests::device(pid, &[3]);
+            state.borrow_mut().regions = vec![5, 1, 3, 6, 22];
+            let slot = Profile::current(&mut link)?.0.map(|(slot, _)| slot);
+            let mut rule = display_rule(link, slot)?;
+            let mut scenes = Bank::default();
+            if wake {
+                rule.apply(&mut scenes, 0)?;
+            }
+            let before = state.borrow().writes.len();
+            state.borrow_mut().replace_profile = Some((0x84, 1));
+            let result = rule.apply(&mut scenes, if wake { 100 } else { 0 });
+            let state = state.borrow();
+            assert_eq!(state.identity, 8);
+            assert_eq!(state.writes.len(), before, "{wake} {result:?}");
+            assert!(result.is_err());
         }
         Ok(())
     }

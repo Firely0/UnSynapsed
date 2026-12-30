@@ -9,7 +9,7 @@ use crate::{
     model::*,
 };
 use anyhow::{Context, Result, ensure};
-use owner::Owner;
+pub(crate) use owner::Owner;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},

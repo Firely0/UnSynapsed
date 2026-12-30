@@ -432,7 +432,6 @@ fn reset_static_on(l: &mut Link, routes: &radio::Routes) -> Result<()> {
         }
     } else {
         for (&id, r) in &panel.zones {
-            key.check(l, true)?;
             r.verify_legacy(l)?;
             let old = r.read(l)?.color;
             ensure!(
@@ -442,6 +441,7 @@ fn reset_static_on(l: &mut Link, routes: &radio::Routes) -> Result<()> {
             if matches!(old, Value::Effect(1, _)) {
                 continue;
             }
+            key.check(l, true)?;
             let ack = r.color().write_at(l, 0, old, static_color);
             if r.read(l)?.color != static_color {
                 ack?;
@@ -959,7 +959,6 @@ impl Zone {
     // the firmware changes its level between the preflight and readback.
     fn restore_color(&mut self, l: &mut Link, key: &Profile) -> Result<()> {
         let r = self.region;
-        key.check(l, false)?;
         r.verify_legacy(l)?;
         let current = r.read(l)?;
         ensure!(
@@ -968,6 +967,7 @@ impl Zone {
             r.id
         );
         self.follow_level(current);
+        key.check(l, true)?;
         let ack = r.color().write_at(l, 0, current.color, self.saved.color);
         let actual = r.read(l)?;
         if actual.color != self.saved.color {
@@ -976,7 +976,7 @@ impl Zone {
         }
         self.follow_level(actual);
         self.last.color = actual.color;
-        Ok(())
+        key.check(l, true)
     }
 
     fn put(&mut self, l: &mut Link, key: &Profile, target: Frame) -> Result<()> {
@@ -997,6 +997,10 @@ impl Zone {
             "Zone {} changed in another controller",
             r.id
         );
+        // A new profile may still show Custom in the same slot. Renew
+        // the full receipt for a level transition or native recovery,
+        // while ordinary animation keeps its lightweight guard.
+        let transition = target.level != self.last.level || target == self.saved;
         for (control, next) in [(r.color(), target.color), (r.level(), target.level)] {
             let mut expected = self.last;
             let part = if control == r.color() {
@@ -1008,8 +1012,8 @@ impl Zone {
                 continue;
             }
             let before = std::mem::replace(part, next);
-            key.check(l, false)?;
             r.verify_legacy(l)?;
+            key.check(l, transition)?;
             let ack = control.write_at(l, 0, before, next);
             // A lost acknowledgement can still be a confirmed write.
             // Only a complete echo authorizes a later restore.
@@ -1021,6 +1025,9 @@ impl Zone {
                     bail!("Zone {} did not confirm the live effect", r.id)
                 }
             }
+        }
+        if transition && current != self.last {
+            key.check(l, true)?;
         }
         Ok(())
     }
