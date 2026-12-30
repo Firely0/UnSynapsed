@@ -953,6 +953,8 @@ mod tests {
                     matches!(pid, 0x570 | 0x5a2 | 0xf66)
                         || (v2::lighting(pid) && matches!(frame[2], 0x82 | 0x84))
                         || (pid == v2::PRO && frame[2] == 2)
+                        || (pid == 0x548 && frame[2] != 4)
+                        || (pid == 0x54a && matches!(frame[2], 0x82 | 2))
                 );
             }
             let bank = u8::from(pid == 0x548);
@@ -976,7 +978,7 @@ mod tests {
             }
             for bad in [
                 [11, 8, 4, 0, 195],
-                [11, 8, 0x84, 1, 0],
+                [11, 8, 0x84, u8::from(pid != 0x54a), 0],
                 [2, 8, 2, 0, 4],
                 [2, 8, 7, bank, 8],
                 [2, 8, 7, 1 - bank, 1],

@@ -64,7 +64,7 @@ objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Media_KernelStreaming"] }
 windows-core.workspace = true
 windows-future.workspace = true
 windows-sys.workspace = true

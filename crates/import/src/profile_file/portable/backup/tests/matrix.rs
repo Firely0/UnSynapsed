@@ -358,9 +358,12 @@ fn every_equalizer_keeps_modified_active_and_inactive_curves() -> Result<()> {
             let Some(mut eq) = Editor::open(tab, panel, |_| None) else {
                 continue;
             };
-            assert!(eq.set_curve(eq.bands.iter().map(|b| b.max).collect()));
-            eq.choose((eq.index() + 1) % eq.group().curves.len());
-            assert!(eq.set_curve(eq.bands.iter().map(|b| b.min).collect()));
+            for mode in 0..eq.spec.modes.len() {
+                eq.set_mode(mode);
+                assert!(eq.set_curve(eq.bands.iter().map(|b| b.max).collect()));
+                eq.choose((eq.index() + 1) % eq.group().curves.len());
+                assert!(eq.set_curve(eq.bands.iter().map(|b| b.min).collect()));
+            }
             lib.products
                 .entry(product.model)
                 .or_default()

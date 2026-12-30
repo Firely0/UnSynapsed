@@ -43,8 +43,8 @@ impl Monitor {
         }
         self.tone[10].set(self.rate, 2500., f32::from(p.clarity) * 0.06, 0.86);
         self.tone[11].set(self.rate, 120., -f32::from(p.denoise) * 0.09, 0.75);
-        self.threshold = if p.gate > 0 {
-            10_f32.powf((-60. + f32::from(p.gate) * 0.4) / 20.)
+        self.threshold = if let Some(gate) = p.gate {
+            10_f32.powf((-60. + f32::from(gate) * 0.4) / 20.)
         } else {
             0.
         };
@@ -98,7 +98,43 @@ mod tests {
     fn gate_denoise_clarity_normalization_and_eq_change_the_preview() {
         let raw = Plan::default();
         assert!((response(raw, 1000., 0.2) - 0.2).abs() < 0.001);
-        assert!(response(Plan { gate: 75, ..raw }, 1000., 0.002) < 0.0001);
+        assert!(
+            response(
+                Plan {
+                    gate: Some(75),
+                    ..raw
+                },
+                1000.,
+                0.002
+            ) < 0.0001
+        );
+        let floor = response(
+            Plan {
+                gate: Some(0),
+                ..raw
+            },
+            1000.,
+            0.0005,
+        );
+        assert!(floor < 0.25 * response(raw, 1000., 0.0005));
+        assert!(
+            response(
+                Plan {
+                    gate: Some(100),
+                    ..raw
+                },
+                1000.,
+                0.02
+            ) < 0.1
+                * response(
+                    Plan {
+                        gate: Some(50),
+                        ..raw
+                    },
+                    1000.,
+                    0.02
+                )
+        );
         assert!(
             response(
                 Plan {

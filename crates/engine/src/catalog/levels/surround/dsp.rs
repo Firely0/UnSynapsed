@@ -365,9 +365,11 @@ impl Sink {
                 }
             });
         let mic = mix.mic.map(|p| Box::new(voice::Monitor::new(rate, p)));
-        let headphones = mix
-            .headphones
-            .map(|p| Box::new(headphones::Renderer::new(rate, p)));
+        let headphones = mix.headphones.map(|p| {
+            let mut renderer = Box::new(headphones::Renderer::new(rate, p));
+            renderer.preserve_stereo = mix.blade.is_some();
+            renderer
+        });
         Self {
             ambience: shared.meters.as_ref().map(|_| ambience::Field::new(rate)),
             mode,
@@ -403,6 +405,7 @@ impl Sink {
             return;
         }
         if !model.valid()
+            || model.blade != self.mix.blade
             || model.mic.is_some() != self.mic.is_some()
             || model.headphones.is_some() != self.headphones.is_some()
         {

@@ -14,6 +14,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+pub mod blade;
 pub mod broadcast;
 mod dsp;
 trait Render: Send + 'static {
@@ -53,6 +54,7 @@ pub fn supported(pid: u16) -> bool {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub pid: u16,
+    pub blade: Option<blade::Port>,
     pub front: Option<Key>,
     pub rear: Option<Key>,
     /// None mirrors the front playback endpoint. A third, independent source
@@ -99,6 +101,7 @@ pub struct Mix {
     pub eq: [[i8; 3]; 2],
     pub headphones: Option<spatial::Plan>,
     pub mic: Option<voice::Plan>,
+    pub blade: Option<blade::Port>,
 }
 impl Default for Mix {
     fn default() -> Self {
@@ -112,12 +115,17 @@ impl Default for Mix {
             eq: [[0; 3]; 2],
             headphones: None,
             mic: None,
+            blade: None,
         }
     }
 }
 impl Mix {
     pub fn valid(&self) -> bool {
-        self.headphones.is_none_or(|p| p.valid())
+        self.blade.is_none_or(|port| {
+            self.headphones.is_some_and(|p| {
+                !p.enabled && (port == blade::Port::Headphones || p.eq[..3] == [0; 3])
+            })
+        }) && self.headphones.is_none_or(|p| p.valid())
             && self
                 .mic
                 .is_none_or(|p| self.headphones.is_none() && p.valid())
@@ -141,30 +149,37 @@ struct Endpoints {
     source: Option<Source>,
 }
 impl Route {
-    pub fn render_product(&self, pid: Option<u16>) -> bool {
-        if crate::catalog::PRODUCTS
-            .get(&self.pid)
-            .is_some_and(|p| p.family == "Laptop")
-        {
-            pid.is_none()
+    pub fn render_output(&self, output: &outputs::Output) -> bool {
+        if blade::supported(self.pid) {
+            output.pid.is_none()
+                && self
+                    .blade
+                    .is_some_and(|port| output.blade == Some((self.pid, port)))
         } else {
-            pid == Some(self.pid)
+            self.blade.is_none() && output.pid == Some(self.pid)
         }
+    }
+    pub fn monitor_source(&self, output: &outputs::Output) -> bool {
+        (self.blade.is_none() || output.blade.is_none())
+            && output.pid != Some(self.pid)
+            && self.rear != Some(output.key)
     }
     pub fn ready(self, list: &List) -> bool {
         if self.front.is_none() {
             return (spatial::supported(self.pid)
+                || blade::supported(self.pid)
                 || crate::catalog::game_audio::Output.available(self.pid))
+                && (self.blade.is_none() || self.source.is_some())
                 && self.rear.is_some()
                 && self.rear != self.source
                 && list
                     .available
                     .iter()
-                    .any(|o| self.render_product(o.pid) && self.rear == Some(o.key))
+                    .any(|o| self.render_output(o) && self.rear == Some(o.key))
                 && self.source.is_none_or(|id| {
                     list.available
                         .iter()
-                        .any(|o| o.pid != Some(self.pid) && o.key == id)
+                        .any(|o| self.monitor_source(o) && o.key == id)
                 });
         }
         let (Some(front), Some(rear)) = (self.front, self.rear) else {
@@ -190,7 +205,10 @@ impl Route {
             })
     }
     fn resolve(self, devices: &outputs::Endpoints, mode: Mode) -> Result<Endpoints> {
-        let list = outputs::describe(devices)?;
+        let mut list = outputs::describe(devices)?;
+        if self.blade.is_some() {
+            blade::annotate(&mut list);
+        }
         let name = |id| {
             devices
                 .1
@@ -230,6 +248,8 @@ impl Route {
 
 #[derive(Clone)]
 struct Shared {
+    #[cfg(any(windows, target_os = "linux"))]
+    blade: Option<blade::Guard>,
     meters: Option<Arc<system::Meters>>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -241,6 +261,8 @@ struct Shared {
 impl Shared {
     fn new(mix: Mix) -> Self {
         Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            blade: None,
             meters: None,
             stop: Default::default(),
             failed: Default::default(),
@@ -369,7 +391,8 @@ impl Session {
                     && matches!(mode, Mode::Live | Mode::Test | Mode::Align))
                 || ((spatial::supported(route.pid)
                     || mode == Mode::Live
-                        && crate::catalog::game_audio::Output.available(route.pid))
+                        && (blade::supported(route.pid)
+                            || crate::catalog::game_audio::Output.available(route.pid)))
                     && route.front.is_none()
                     && mix.headphones.is_some()
                     && match mode {
@@ -380,6 +403,8 @@ impl Session {
                         _ => false,
                     }))
                 && mix.valid()
+                && route.blade == mix.blade
+                && blade::supported(route.pid) == mix.blade.is_some()
                 && !mix.mute,
             "Check the speaker volumes and the selected outputs."
         );
@@ -389,6 +414,14 @@ impl Session {
         );
         Self::spawn(route, profile, mix, mode, move |bus| {
             let devices = route.resolve(&backend::endpoints(super::Flow::Playback)?, mode)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            let bus = Shared {
+                blade: route.blade.map(|port| blade::Guard {
+                    key: outputs::key(&devices.rear),
+                    port,
+                }),
+                ..bus
+            };
             if bus.stopped() {
                 return Ok(());
             }
@@ -429,9 +462,14 @@ impl Session {
         self.shared.playing.load(Ordering::Relaxed).checked_sub(1)
     }
     pub fn opened(&self) -> bool {
-        self.shared.opened.load(Ordering::Acquire)
+        self.shared.opened.load(Ordering::Acquire) && !self.shared.stopped()
     }
     pub fn update(&self, mix: Mix) {
+        if self.route.blade != mix.blade {
+            // Changing profile output requires a new explicit selection.
+            self.stop();
+            return;
+        }
         if mix.valid()
             && (self.mode != Mode::Live || self.route.source.is_some() || mix.delay >= 0)
             && (self.mode == Mode::Mic) == mix.mic.is_some()

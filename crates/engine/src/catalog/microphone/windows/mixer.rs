@@ -1,10 +1,12 @@
 //! Capture and render endpoints on the selected physical USB adapter. This
 //! path also permits OS-provided gain, never advertises it as device memory.
+mod blade;
 use super::*;
 use crate::catalog::{
     levels::{Change, Channel, Edit, Flow, MicAction},
     usb_windows,
 };
+pub(in crate::catalog) use blade::blade_ports;
 use windows_sys::Win32::Media::Audio::eRender;
 
 const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {

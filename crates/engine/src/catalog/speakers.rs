@@ -4,6 +4,7 @@
 use super::{Control, Link, Value};
 use anyhow::{Result, bail, ensure};
 
+pub mod leviathan;
 pub mod nommo;
 pub mod presets;
 pub mod v2;
@@ -25,6 +26,9 @@ fn subwoofer_bank(pid: u16) -> u8 {
 }
 
 pub(super) fn allowed(pid: u16, b: &[u8; 90]) -> bool {
+    if leviathan::supported(pid) && leviathan::allowed(pid, b) {
+        return true;
+    }
     if b[6] != 8 || b[10..88].iter().any(|n| *n != 0) && b[7] != 4 {
         return false;
     }

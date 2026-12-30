@@ -6,7 +6,7 @@ use crate::catalog::{
     levels::{
         outputs::List,
         surround::{
-            HEADPHONES, Mix, Mode, Route, Session,
+            HEADPHONES, Mix, Mode, Route, Session, blade,
             spatial::{self, CALIBRATION, POINTS, Plan},
         },
     },
@@ -61,6 +61,12 @@ fn toggle_key(group: &str, label: &str) -> String {
 const FOCUS: &str = "Center Focus";
 const SOUND: &str = "Sound";
 
+pub(super) fn local_eq(p: &Product) -> bool {
+    !p.controls.contains(&Control::PlaybackEq)
+        && (blade::supported(p.pid)
+            || (matches!(p.pid, 0x532 | 0x5a3) && game_audio::Output.available(p.model)))
+}
+
 pub(super) fn monitored(p: &Product, title: &str) -> bool {
     matches!(title, FOCUS | "Sound Normalization" | "Voice Clarity")
         && game_audio::Output.available(p.model)
@@ -114,6 +120,7 @@ fn strength(form: &Form, p: &Product, label: &str) -> u8 {
     num(form, &key(ENHANCE, group, &name), 55).clamp(10, 100) as u8
 }
 fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
+    let mut port = None;
     let mut plan = Plan {
         enabled: yes(form, &spatial::field(SPATIAL), true),
         angles: std::array::from_fn(|i| angle(form, i)),
@@ -144,6 +151,13 @@ fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
                 eq.select("", name);
             }
         }
+        if blade::supported(p.pid) {
+            port = Some(if eq.group().name == "Headphones" {
+                blade::Port::Headphones
+            } else {
+                blade::Port::Speakers
+            });
+        }
         // Some internal speakers begin at 250 Hz. Match by frequency,
         // otherwise every band on the seven-band models is three octaves low.
         const LABELS: [&str; 10] = [
@@ -161,6 +175,7 @@ fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
     Mix {
         rear: 100,
         headphones: Some(plan),
+        blade: port,
         ..Mix::default()
     }
 }
@@ -330,10 +345,7 @@ fn panel(
 fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
     let target = *r;
     let software = !spatial::supported(r.pid);
-    let mut targets = list
-        .available
-        .iter()
-        .filter(|o| target.render_product(o.pid));
+    let mut targets = list.available.iter().filter(|o| target.render_output(o));
     r.rear = r.rear.or_else(|| {
         targets
             .next()
@@ -383,17 +395,26 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
             }
             for o in &list.available {
                 if if n == 0 {
-                    target.render_product(o.pid)
+                    target.render_output(o)
                 } else {
-                    o.pid != Some(target.pid) && target.rear != Some(o.key)
+                    target.monitor_source(o)
                 } {
                     ui.selectable_value(slot, Some(o.key), &o.label);
                 }
             }
         });
     }
-    if !list.available.iter().any(|o| target.render_product(o.pid)) {
-        caption(ui, tr("Connect this device to select a playback output."));
+    if !list.available.iter().any(|o| target.render_output(o)) {
+        caption(
+            ui,
+            if target.blade.is_some() {
+                tr(
+                    "This Blade’s audio port could not be verified. Check the output and refresh devices.",
+                )
+            } else {
+                tr("Connect this device to select a playback output.")
+            },
+        );
     }
 }
 impl App {
@@ -442,23 +463,42 @@ impl App {
             AudioProfile::Preset(_) => software,
             _ => true,
         });
-        let active = self.surround.as_ref().is_some_and(|s| {
-            s.route.pid == p.pid && s.mode == Mode::Live && s.route.front.is_none()
-        });
+        let active = self
+            .surround
+            .as_ref()
+            .filter(|s| s.route.pid == p.pid && s.mode == Mode::Live && s.route.front.is_none());
+        if local_eq(p) {
+            if let Some(AudioProfile::Preset(name)) = self.game_tone(p.model) {
+                caption(ui, format!("{} · {}", tr("Linked Games"), tr(name)));
+            }
+            if active.is_none() && !self.hardware.connected.contains(&p.pid) {
+                caption(ui, tr("Disconnected"));
+            }
+        }
         let active_effect = [FOCUS, "Voice Clarity", "Sound Normalization"]
             .into_iter()
             .any(|g| monitored(p, g) && yes(form, &key(SOUND, g, "Enabled"), false));
         if software || rendered || active_effect {
             caption(
                 ui,
-                if active {
-                    tr("Processing the selected playback source.")
+                if let Some(session) = active {
+                    if session.opened() {
+                        tr("Processing the selected playback source.")
+                    } else {
+                        tr("Connecting…")
+                    }
                 } else {
                     tr("Start local monitoring to hear software presets and effects.")
                 },
             );
         }
-        if active {
+        if let Some(session) = active {
+            if let Some(Ok(list)) = self.output_list()
+                && let (Some(src), Some(out)) = (session.route.source, session.route.rear)
+            {
+                let name = |key| list.label_or(key, tr("Unavailable"));
+                caption(ui, format!("{} → {}", name(src), name(out)));
+            }
             if command(ui, tr("Stop local monitoring")).clicked()
                 && let Some(s) = &self.surround
             {
@@ -474,12 +514,18 @@ impl App {
                 }
                 caption(
                     ui,
-                    tr("Monitor a separate playback output. The source stays audible. The latest linked program sets the mix for this output. Audio stays in memory."),
+                    if blade::supported(p.pid) {
+                        tr("Monitor a separate source through this Blade’s speakers or headphone jack. The source stays audible. Switching ports stops playback.")
+                    } else {
+                        tr("Monitor a separate playback output. The source stays audible. The latest linked program sets the mix for this output. Audio stays in memory.")
+                    },
                 );
                 let profile = self.library.products.get(&p.model).map_or("Default", |v| v.selected.as_str()).to_owned();
-                let id = egui::Id::new(("spatial-demo", p.pid, &profile));
+                let mix=self.tuned(p, form, Mode::Live);
+                let id = egui::Id::new(("spatial-demo", p.pid, &profile, mix.blade));
                 let mut route = ui.data(|d| d.get_temp::<Route>(id)).unwrap_or(Route {
                     pid: p.pid,
+                    blade: mix.blade,
                     ..Default::default()
                 });
                 if self.output_list().is_none() {
@@ -505,7 +551,7 @@ impl App {
                         self.refresh_speakers();
                     }
                     if primary(ui, tr("Start local monitoring"), ready) {
-                        match Session::start(route, profile, self.tuned(p, form, Mode::Live), Mode::Live) {
+                        match Session::start(route, profile, mix, Mode::Live) {
                             Ok(s) => self.surround = Some(s),
                             Err(e) => self.info(format!("{e:#}")),
                         }
@@ -686,6 +732,129 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_base_leviathans_get_a_local_eq_and_their_own_monitor() {
+        use crate::{
+            catalog::{PRODUCTS, levels::outputs::Output},
+            equalizer::Editor,
+        };
+        for pid in [0x532, 0x5a3, 0x548, 0x54a] {
+            let p = &PRODUCTS[&pid];
+            let local = matches!(pid, 0x532 | 0x5a3);
+            assert_eq!(local_eq(p), local);
+            let (section, panel) = game_audio::equalizer(p.model).unwrap();
+            let mut eq = Editor::open(section, panel, |_| None).unwrap();
+            assert!(eq.set_curve(vec![2; 10]));
+            let form = Form {
+                saved: eq.preferences(),
+                ..Default::default()
+            };
+            let mix = profile_mix(p, &form, None);
+            assert_eq!(mix.headphones.unwrap().eq, [if local { 2 } else { 0 }; 10]);
+            if !local {
+                continue;
+            }
+            let route = Route {
+                pid,
+                rear: Some([1; 32]),
+                source: Some([2; 32]),
+                ..Default::default()
+            };
+            let mut list = List {
+                active: [1; 32],
+                available: vec![
+                    Output {
+                        key: [1; 32],
+                        pid: Some(pid),
+                        label: "Speaker".into(),
+                        blade: None,
+                    },
+                    Output {
+                        key: [2; 32],
+                        pid: None,
+                        label: "Source".into(),
+                        blade: None,
+                    },
+                ],
+            };
+            assert!(route.ready(&list));
+            assert!(
+                !Route {
+                    source: route.rear,
+                    ..route
+                }
+                .ready(&list)
+            );
+            list.available[1].pid = Some(pid);
+            assert!(!route.ready(&list));
+            list.available[1].pid = None;
+            for wrong in [Some(0x548), None] {
+                list.available[0].pid = wrong;
+                assert!(!route.ready(&list));
+            }
+        }
+        for pid in [0x54c, 0x53e] {
+            assert!(!local_eq(&PRODUCTS[&pid]));
+        }
+    }
+
+    #[test]
+    fn blade_dual_output_import_and_saved_monitor_keep_all_bands() {
+        use crate::{
+            catalog::PRODUCTS, equalizer::Editor, model::Library, synapse::profiles::fixtures,
+        };
+        use serde_json::json;
+        for pid in [0x2b6, 0x2b7, 0x2b8, 0x2c5, 0x2c6, 0x2c7, 0x2e0, 0x2e1] {
+            let p = &PRODUCTS[&pid];
+            let path = format!("/fixture/devices/{pid}/");
+            let curve = [4, -3, 2, 5, -4, 3, -2, 1, -1, 0];
+            let data = json!({
+                "guid":"id", "name":"Both outputs",
+                "audioEqualizer":{"selectedMode":"headphones","presets":{
+                    "selectedPreset":{"headphones":"custom","standard":"music"},
+                    "headphones":[{"name":"custom","current":curve}],
+                    "standard":[{"name":"music","current":[0,0,0,-2,-1,0,1,2,3,4]}]
+                }}
+            });
+            let docs = [
+                json!({"path":format!("{path}profiles/"),"common":{"itemsMap":{"id":true}}}),
+                fixtures::doc(&format!("{path}profiles/id"), data),
+                fixtures::doc(
+                    &format!("{path}deviceMetadatas/1"),
+                    json!({"activeProfileGuid":"id"}),
+                ),
+            ];
+            let (library, report) = fixtures::convert(&Library::default(), &docs, &[]).unwrap();
+            assert!(!report.contains("skipped"), "{pid:04X} {report}");
+            let mut form = Form {
+                saved: library.products[&pid].preferences["Both outputs"].clone(),
+                ..Default::default()
+            };
+            let (section, panel) = game_audio::equalizer(pid).unwrap();
+            for (current, next, expected) in [
+                (1, 0, curve),
+                (0, 1, [0, 0, 0, -2, -1, 0, 1, 2, 3, 4]),
+                (1, 0, curve),
+            ] {
+                let mut eq = Editor::open(section, panel, |k| form.get(k)).unwrap();
+                assert_eq!(eq.mode(), current);
+                let mix = profile_mix(p, &form, None);
+                assert!(mix.valid());
+                assert_eq!(
+                    mix.blade,
+                    Some(if current == 1 {
+                        blade::Port::Headphones
+                    } else {
+                        blade::Port::Speakers
+                    })
+                );
+                assert_eq!(mix.headphones.unwrap().eq, expected);
+                eq.set_mode(next);
+                form.saved.extend(eq.preferences());
+            }
+        }
+    }
+
     #[test]
     fn linked_programs_use_their_own_curve_at_the_right_frequencies() {
         let form = Form::default();

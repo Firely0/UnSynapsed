@@ -406,7 +406,7 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
         .block_on(async {
             let streams =
                 audio_request(TIMEOUT, Streams::open(&client, devices, &bus, mode)).await?;
-            run(streams, bus, mode).await
+            run(&client, streams, bus, mode).await
         })
 }
 
@@ -467,7 +467,7 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
                 Streams::broadcast(&client, wires, &live),
             )
             .await?;
-            run(streams, live.bus, Mode::Live).await
+            run(&client, streams, live.bus, Mode::Live).await
         })
 }
 
@@ -483,7 +483,20 @@ fn wait_ready(ready: &Ready, count: usize, bus: &Shared) -> Result<()> {
     Ok(())
 }
 
-async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
+pub(super) fn blade_ports() -> Result<Vec<(Key, blade::Port)>> {
+    let client = connect()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(scan_ports(&client))
+}
+
+async fn scan_ports(client: &Client) -> Result<Vec<(Key, blade::Port)>> {
+    let sinks = audio_request(TIMEOUT, client.list_sinks()).await?;
+    Ok(routed::blade_ports(&sinks))
+}
+
+async fn run(client: &Client, streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
     wait_ready(&streams.ready, streams.outputs.len(), &bus)?;
     if mode == Mode::Test && bus.meters.is_some() {
         let mut checked = Instant::now();
@@ -503,10 +516,20 @@ async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
     if bus.stopped() {
         return Ok(());
     }
+    if let Some(guard) = bus.blade {
+        guard.check(&scan_ports(client).await?)?;
+    }
     bus.opened.store(true, Ordering::Release);
     let start = Instant::now();
     let mut checked = start;
+    let mut port_check = start;
     while !bus.stopped() && bus.duration(mode).is_none_or(|end| start.elapsed() < end) {
+        if let Some(guard) = bus.blade
+            && port_check.elapsed() >= Duration::from_millis(250)
+        {
+            guard.check(&scan_ports(client).await?)?;
+            port_check = Instant::now();
+        }
         if checked.elapsed() >= Duration::from_secs(1) {
             audio_request(TIMEOUT, streams.check()).await?;
             checked = Instant::now();

@@ -18,6 +18,16 @@ use unsynapsed_engine::studio::quick;
 
 const MAX_AUDIO_GAIN: i32 = unsynapsed_engine::studio::MAX_AUDIO_GAIN as i32;
 
+#[test]
+fn voice_gate_scale_stays_with_the_wide_override_only() {
+    let key = preference_key("Mic", "Microphone", crate::panels::GATE_SCALE);
+    for pid in [0x0520, 0x0554] {
+        assert!(allowed(pid, &key, &Preference::Number(100)));
+        assert!(!allowed(pid, &key, &Preference::Number(5)));
+    }
+    assert!(!allowed(0x0521, &key, &Preference::Number(100)));
+}
+
 // Shared preferences belong to a model, even when only a receiver or a
 // cable connection offers the corresponding editor.
 fn routes(model: u16) -> impl Iterator<Item = &'static catalog::Product> {
@@ -158,6 +168,11 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
     let Some(panel) = panel else {
         return false;
     };
+    if label == crate::panels::GATE_SCALE {
+        return tab == "Mic"
+            && panel.fields.iter().any(crate::panels::Field::wide_gate)
+            && matches!(value, Preference::Number(100));
+    }
     if let Some(f) = panel.fields.iter().find(|f| f.label == label) {
         match (f.kind.as_str(), value) {
             ("choice", Preference::Choice(s)) if f.options.contains(s) => return true,

@@ -29,7 +29,7 @@ impl Bank {
             Self::Custom => "Custom",
         }
     }
-    fn index(self) -> u8 {
+    pub(super) fn index(self) -> u8 {
         match self {
             Self::Default => 0,
             Self::Game => 1,

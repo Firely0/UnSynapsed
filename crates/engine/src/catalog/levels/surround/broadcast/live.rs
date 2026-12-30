@@ -213,6 +213,22 @@ impl Session {
     pub fn started(&self) -> bool {
         self.live.bus.opened.load(Ordering::Acquire) && !self.live.bus.stopped()
     }
+    /// Report the current desktop mic signal path, including live fader
+    /// changes and the playback-only monitor level. Never infer it from a
+    /// saved profile, which may still be waiting for approval.
+    pub fn mic_destinations(&self) -> [Option<Key>; BUSES] {
+        use console::fx::MIC;
+        if self.pid == console::PID
+            && self.started()
+            && matches!(self.routes.feeds[MIC], Some(Feed::Input(_)))
+            && !self.live.bleep.load(Ordering::Acquire)
+            && let Ok(levels) = self.live.levels.lock()
+        {
+            std::array::from_fn(|i| self.routes.outputs[i].filter(|_| levels.gains[i][MIC] > 0.))
+        } else {
+            [None; BUSES]
+        }
+    }
     pub fn peaks(&self) -> [u8; N + BUSES] {
         std::array::from_fn(|i| self.live.peaks[i].swap(0, Ordering::Relaxed))
     }
@@ -350,4 +366,45 @@ impl Render for Mixdown {
         }
         self.live.meter(N + self.bus, peak);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mic_destinations_follow_actual_routes_and_live_levels_only() {
+    use console::fx::MIC;
+    let mut c = console::Console::default();
+    c.sources[MIC] = Some(Feed::Input([5; 32]));
+    c.destinations = std::array::from_fn(|i| Some([i as u8 + 1; 32]));
+    for bus in &mut c.routing {
+        bus[MIC] = true;
+    }
+    let mut s = Session {
+        pid: console::PID,
+        routes: c.patch(),
+        live: Live::new(&c),
+        handle: None,
+    };
+    let none = [None; BUSES];
+    assert_eq!(s.mic_destinations(), none);
+    s.live.bus.opened.store(true, Ordering::Release);
+    assert_eq!(s.mic_destinations(), c.destinations);
+    c.monitor.enabled = false;
+    c.muted[1][MIC] = true;
+    c.outputs[2].value = 0;
+    s.adjust_console(&c).unwrap();
+    assert_eq!(s.mic_destinations(), [None, None, None, Some([4; 32])]);
+    s.bleep(true);
+    assert_eq!(s.mic_destinations(), none);
+    s.bleep(false);
+    c.inputs[MIC].enabled = false;
+    s.adjust_console(&c).unwrap();
+    assert_eq!(s.mic_destinations(), none);
+    c.inputs[MIC].enabled = true;
+    s.adjust_console(&c).unwrap();
+    let feed = s.routes.feeds[MIC].take();
+    assert_eq!(s.mic_destinations(), none);
+    s.routes.feeds[MIC] = feed;
+    assert_eq!(s.mic_destinations()[3], c.destinations[3]);
+    s.stop();
+    assert_eq!(s.mic_destinations(), none);
 }

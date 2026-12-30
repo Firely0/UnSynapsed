@@ -212,3 +212,46 @@ fn preview_levels_remain_low_after_eq_and_normalization() {
         assert!(peak > 0.001);
     }
 }
+
+#[test]
+fn blade_stereo_is_flat_at_zero_and_applies_a_single_boost_at_one_khz() {
+    let response = |db| {
+        let tap = Tap::new(RATE);
+        tap.feed(6000 * 2, 2, |i| {
+            if i % 2 == 0 {
+                (TAU * 1000. * (i / 2) as f32 / RATE as f32).sin() * 0.1
+            } else {
+                0.
+            }
+        });
+        let mut eq = [0; 10];
+        eq[5] = db;
+        let mix = Mix {
+            rear: 100,
+            blade: Some(blade::Port::Speakers),
+            headphones: Some(Plan {
+                enabled: false,
+                eq,
+                ..Plan::default()
+            }),
+            ..Mix::default()
+        };
+        assert!(mix.valid());
+        let bus = Shared::new(mix);
+        bus.opened.store(true, Ordering::Release);
+        let mut sink = Sink::new(bus, Mode::Live, RATE, true, Some(tap));
+        let mut power = 0_f32;
+        sink.render(4800 * 2, 2, |i, v| {
+            if i % 2 == 1 {
+                assert_eq!(v, 0.);
+            } else if i >= 2400 * 2 {
+                power += v * v;
+            }
+        });
+        (power * 2. / 2400.).sqrt()
+    };
+    let flat = response(0);
+    assert!((flat - 0.1).abs() < 0.002, "{flat}");
+    let db = 20. * (response(6) / flat).log10();
+    assert!((db - 6.).abs() < 0.2, "{db}");
+}

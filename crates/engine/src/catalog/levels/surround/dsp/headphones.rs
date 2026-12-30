@@ -50,6 +50,7 @@ impl Tone {
     }
 }
 pub(super) struct Renderer {
+    pub(super) preserve_stereo: bool,
     responses: Responses,
     speakers: [Filter; 11],
     eq: Equalizer,
@@ -72,6 +73,7 @@ impl Renderer {
     pub fn new(rate: u32, p: Plan) -> Self {
         let responses = Responses::new(rate);
         let mut r = Self {
+            preserve_stereo: false,
             speakers: std::array::from_fn(|_| Filter::new(&responses)),
             responses,
             eq: Equalizer::new(rate, p),
@@ -188,9 +190,12 @@ impl Renderer {
         }
         if self.blend < 1. {
             let k = std::f32::consts::FRAC_1_SQRT_2;
+            // A stereo Blade EQ at 0 dB preserves the front channels.
+            // Surround contributions still use the downmix headroom.
+            let front = if self.preserve_stereo { 1. } else { 0.6 };
             let dry = [
-                low + (x[6] + (x[0] + x[4] + x[5] + x[9] + x[10]) * k) * 0.6,
-                low + (x[1] + (x[0] + x[2] + x[3] + x[7] + x[8]) * k) * 0.6,
+                low + x[6] * front + (x[0] + x[4] + x[5] + x[9] + x[10]) * k * 0.6,
+                low + x[1] * front + (x[0] + x[2] + x[3] + x[7] + x[8]) * k * 0.6,
             ];
             y = std::array::from_fn(|i| dry[i] + (y[i] - dry[i]) * self.blend);
         }

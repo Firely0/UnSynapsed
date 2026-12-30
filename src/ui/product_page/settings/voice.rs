@@ -55,6 +55,27 @@ fn read(form: &Form, group: &str, label: &str, default: i32) -> i32 {
     }
     default
 }
+
+fn gate_level(form: &Form, group: &str, field: &panels::Field) -> i32 {
+    if !field.wide_gate() {
+        return read(form, group, LEVEL, 2).clamp(1, 5);
+    }
+    let raw = read(form, group, LEVEL, 50);
+    if (1..=5).contains(&raw)
+        && form.get(&key(MIC, group, panels::GATE_SCALE)) != Some(&Preference::Number(100))
+    {
+        raw * 20
+    } else {
+        raw.clamp(0, 100)
+    }
+}
+
+fn set_level(form: &mut Form, group: &str, field: &panels::Field, value: i32) {
+    if field.wide_gate() {
+        form.set(key(MIC, group, panels::GATE_SCALE), Preference::Number(100));
+    }
+    form.set(key(MIC, group, &field.label), Preference::Number(value));
+}
 fn enabled(form: &Form, group: &str, label: &str) -> bool {
     form.get(&key(MIC, group, label))
         .and_then(|p| {
@@ -102,6 +123,8 @@ pub(super) fn settings(
                 return;
             }
             let mut on = enabled(form, g.name, name);
+            let label = format!("{name} Level");
+            let level = g.fields.iter().find(|f| f.label == label);
             if master_switch(
                 ui,
                 header
@@ -112,16 +135,20 @@ pub(super) fn settings(
             )
             .changed()
             {
-                if name == GATE && matches!(form.get(&k), Some(Preference::Choice(_))) {
-                    let old = read(form, g.name, LEVEL, 2);
-                    form.set(key(MIC, g.name, LEVEL), Preference::Number(old));
+                if name == GATE
+                    && matches!(form.get(&k), Some(Preference::Choice(_)))
+                    && let Some(field) = level
+                {
+                    set_level(form, g.name, field, gate_level(form, g.name, field));
                 }
                 form.set(k.clone(), Preference::Toggle(on));
             }
-            let label = format!("{name} Level");
-            if let Some(f) = g.fields.iter().find(|f| f.label == label) {
-                let mut value = read(form, g.name, &label, if name == GATE { 2 } else { 55 })
-                    .clamp(f.min, f.max);
+            if let Some(f) = level {
+                let mut value = if name == GATE {
+                    gate_level(form, g.name, f)
+                } else {
+                    read(form, g.name, &label, 55).clamp(f.min, f.max)
+                };
                 if amount(
                     ui,
                     "mic-level",
@@ -131,7 +158,7 @@ pub(super) fn settings(
                     &unit(f),
                     on,
                 ) {
-                    form.set(key(MIC, g.name, &label), Preference::Number(value));
+                    set_level(form, g.name, f, value);
                 }
             }
         });
@@ -166,7 +193,10 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
             }
             match name {
                 GATE if enabled(form, &g.title, GATE) => {
-                    plan.gate = read(form, &g.title, LEVEL, 2).clamp(1, 5) as u8 * 20;
+                    if let Some(field) = g.fields.iter().find(|f| f.label == LEVEL) {
+                        let scale = if field.wide_gate() { 1 } else { 20 };
+                        plan.gate = Some(gate_level(form, &g.title, field) as u8 * scale);
+                    }
                 }
                 "Volume Normalization" => plan.normalize = strength(&g.title, name),
                 "Vocal Clarity" => plan.clarity = strength(&g.title, name),
@@ -360,6 +390,107 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_import_keeps_units_off_state_and_low_raw_values_in_the_monitor() {
+        use crate::{model::Library, synapse::profiles::fixtures};
+        use serde_json::json;
+        let import = |pid, on, value| {
+            let root = format!("/fixture/devices/{pid}/");
+            let docs = [
+                json!({"path":format!("{root}profiles/"),"common":{"itemsMap":{"a":true}}}),
+                fixtures::doc(
+                    &format!("{root}profiles/a"),
+                    json!({
+                        "guid":"a", "name":"Gate", "micSensitivity":{"isEnabled":on,"value":value}
+                    }),
+                ),
+                fixtures::doc(
+                    &format!("{root}deviceMetadatas/1"),
+                    json!({"activeProfileGuid":"a"}),
+                ),
+            ];
+            let (library, report) = fixtures::convert(&Library::default(), &docs, &[]).unwrap();
+            let saved = library.products[&pid].preferences["Gate"].clone();
+            (
+                Form {
+                    saved,
+                    ..Default::default()
+                },
+                report,
+            )
+        };
+        let level = key(MIC, "Microphone", LEVEL);
+        let enabled = key(MIC, "Microphone", GATE);
+        for pid in [0x0520, 0x0554] {
+            let p = &PRODUCTS[&pid];
+            assert!(has_preview(p));
+            for on in [true, false] {
+                for raw in [0, 1, 5, 50, 100] {
+                    let (form, report) = import(pid, on, raw);
+                    assert!(!report.contains("skipped 1 settings"), "{report}");
+                    assert_eq!(form.get(&level), Some(&Preference::Number(raw)));
+                    assert_eq!(form.get(&enabled), Some(&Preference::Toggle(on)));
+                    assert!(p.profile_values(&form.saved).next().is_none());
+                    assert_eq!(mix(p, &form).mic.unwrap().gate, on.then_some(raw as u8));
+                }
+            }
+            for raw in [-1, 101] {
+                let (form, report) = import(pid, true, raw);
+                assert!(report.contains("skipped 1 settings"), "{report}");
+                assert!(form.get(&level).is_none());
+            }
+        }
+        // The other ten factory profiles contain a disabled 50 but
+        // their five-step microphone editors have no product override.
+        for pid in [
+            0x051a, 0x051c, 0x051e, 0x0521, 0x0527, 0x0528, 0x0529, 0x052d, 0x0533, 0x0549,
+        ] {
+            let p = &PRODUCTS[&pid];
+            let (off, report) = import(pid, false, 50);
+            assert!(report.contains("skipped 1 settings"), "{pid:04X} {report}");
+            assert_eq!(off.get(&enabled), Some(&Preference::Toggle(false)));
+            assert!(off.get(&level).is_none());
+            assert_eq!(mix(p, &off).mic.unwrap().gate, None);
+            for raw in 1..=5 {
+                let (form, _) = import(pid, true, raw);
+                assert_eq!(
+                    mix(p, &form).mic.unwrap().gate,
+                    Some(raw as u8 * 20),
+                    "{pid:04X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_five_step_profiles_keep_strength_until_a_raw_edit() {
+        for pid in [0x0520, 0x0554] {
+            let p = &PRODUCTS[&pid];
+            let mut form = Form::default();
+            let group = "Microphone";
+            let field = panels::for_tab(pid, MIC)
+                .iter()
+                .flat_map(|p| &p.fields)
+                .find(|f| f.wide_gate())
+                .unwrap();
+            form.saved
+                .insert(key(MIC, group, GATE), Preference::Toggle(true));
+            for previous in 1..=5 {
+                form.saved
+                    .insert(key(MIC, group, LEVEL), Preference::Number(previous));
+                assert_eq!(gate_level(&form, group, field), previous * 20);
+                assert_eq!(mix(p, &form).mic.unwrap().gate, Some(previous as u8 * 20));
+            }
+            set_level(&mut form, group, field, 5);
+            assert_eq!(mix(p, &form).mic.unwrap().gate, Some(5));
+            form.saved.extend(std::mem::take(&mut form.draft));
+            let json = serde_json::to_string(&form.saved).unwrap();
+            form.saved = serde_json::from_str(&json).unwrap();
+            assert_eq!(mix(p, &form).mic.unwrap().gate, Some(5));
+        }
+    }
+
     #[test]
     fn kraken_mic_preview_applies_enhancements_without_duplication_of_hardware_eq() {
         for pid in [0x567, 0x568] {
@@ -394,7 +525,7 @@ mod tests {
                     clarity: 42,
                     normalize: 77,
                     denoise: 65,
-                    gate: 80,
+                    gate: Some(80),
                     ..Plan::default()
                 }
             );
@@ -402,7 +533,7 @@ mod tests {
             form.set(setting(GATE), Preference::Toggle(false));
             let changed = Plan {
                 clarity: 100,
-                gate: 0,
+                gate: None,
                 ..plan
             };
             assert_eq!(mix(p, &form).mic, Some(changed));
@@ -449,9 +580,12 @@ mod tests {
         f.saved
             .insert(key(MIC, title, GATE), Preference::Choice("High".into()));
         let plan = mix(p, &f).mic.unwrap();
-        assert_eq!((plan.clarity, plan.normalize, plan.gate), (64, 0, 100));
+        assert_eq!(
+            (plan.clarity, plan.normalize, plan.gate),
+            (64, 0, Some(100))
+        );
         f.draft
             .insert(key(MIC, title, LEVEL), Preference::Number(3));
-        assert_eq!(mix(p, &f).mic.unwrap().gate, 60);
+        assert_eq!(mix(p, &f).mic.unwrap().gate, Some(60));
     }
 }

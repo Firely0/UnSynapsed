@@ -144,6 +144,7 @@ pub(in crate::ui) fn control_value(value: Value) -> String {
         | Value::Preset(_)
         | Value::ReceiverLeds(_)
         | Value::NommoEq(_)
+        | Value::SoundbarEq(_)
         | Value::HeadphoneEq(_)
         | Value::BandEq(_)
         | Value::MicEq(_)

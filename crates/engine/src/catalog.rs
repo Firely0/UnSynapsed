@@ -230,6 +230,7 @@ pub enum Value {
     },
     SpeakerEq(speakers::Curve),
     NommoEq(speakers::v2::Equalizer),
+    SoundbarEq(speakers::leviathan::Equalizer),
     AudioEnhancement(speakers::nommo::Equalizer),
     HeadphoneEq(valkyrie::Bank),
     BandEq(bands::Bank),
@@ -425,6 +426,7 @@ impl Value {
             Self::Trigger(value) => value.describe(),
             Self::SpeakerEq(c) => c.describe(),
             Self::NommoEq(eq) => eq.describe(),
+            Self::SoundbarEq(eq) => eq.describe(),
             Self::AudioEnhancement(c) => c.describe(),
             Self::HeadphoneEq(c) => c.describe(),
             Self::BandEq(c) => c.display(),
@@ -1291,7 +1293,10 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if pid == speakers::nommo::PID {
             controls.extend([Control::BassBoost, Control::AudioEnhancement]);
         }
-        if bands::v4::supports(pid) || speakers::v2::supported(pid) {
+        if bands::v4::supports(pid)
+            || speakers::v2::supported(pid)
+            || speakers::leviathan::supported(pid)
+        {
             controls.push(Control::PlaybackEq);
         }
         controls.extend(valkyrie::controls(pid));
@@ -1573,7 +1578,10 @@ impl Control {
             return "Customize";
         }
         if self == Self::PlaybackEq
-            && (matches!(pid, 0x574 | 0x5ab | 0x5ad | 0x5b9) || speakers::v2::supported(pid))
+            && (matches!(
+                pid,
+                speakers::leviathan::PRO | 0x574 | 0x5ab | 0x5ad | 0x5b9
+            ) || speakers::v2::supported(pid))
         {
             return "EQ";
         }
@@ -1869,6 +1877,9 @@ impl Control {
             Self::PlaybackEq if speakers::v2::supported(l.pid) => {
                 Value::NommoEq(speakers::v2::read(l)?)
             }
+            Self::PlaybackEq if speakers::leviathan::supported(l.pid) => {
+                Value::SoundbarEq(speakers::leviathan::read(l)?)
+            }
             Self::PlaybackEq => Value::SpeakerEq(speakers::curve(l)?),
             Self::Valkyrie(s) => s.read(l)?,
             Self::Cancellation => noise::read(l)?,
@@ -2138,6 +2149,12 @@ impl Control {
                 bail!("Expected an onboard playback edit")
             };
             return bands::order::change(l, b, cmd, evidence);
+        }
+        if self == Self::PlaybackEq && speakers::leviathan::supported(l.pid) {
+            let (Value::SoundbarEq(a), Value::SoundbarEq(b)) = (old, new) else {
+                bail!("Expected speaker equalizer")
+            };
+            return speakers::leviathan::change(l, a, b, evidence);
         }
         if self == Self::PlaybackEq && speakers::v2::supported(l.pid) {
             let (Value::NommoEq(a), Value::NommoEq(b)) = (old, new) else {
@@ -4928,6 +4945,12 @@ mod tests {
             || matches!(pid, 0x548 | 0x54a | 0x55a | 0x55c | 0x55e | 0x5ab | 0x5ad)
         {
             let mut sim = headset();
+            if speakers::leviathan::supported(pid) {
+                let x = pid == speakers::leviathan::X;
+                let mut bands = vec![if x { 5 } else { 50 }; 11];
+                bands[0] = u8::from(x);
+                sim.values.insert((8, 4, 0, 0), bands);
+            }
             if speakers::v2::supported(pid) {
                 let mut bands = vec![12; 11];
                 bands[0] = 0;
@@ -6732,7 +6755,7 @@ mod tests {
             c.change(&mut l, old, Value::Subwoofer(7))?;
             assert_eq!(
                 Control::PlaybackEq.read(&mut l).is_ok(),
-                matches!(pid, 0x55a | 0x55c)
+                matches!(pid, 0x548 | 0x55a | 0x55c)
             );
         }
         Ok(())
@@ -7437,6 +7460,7 @@ mod tests {
                     | Value::Processor(_)
                     | Value::SpeakerEq(_)
                     | Value::NommoEq(_)
+                    | Value::SoundbarEq(_)
                     | Value::AudioEnhancement(_)
                     | Value::Subwoofer(_)
                     | Value::Headset(..) => {

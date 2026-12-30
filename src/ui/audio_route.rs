@@ -888,6 +888,7 @@ mod tests {
             key: [i; 32],
             label: "Audio".into(),
             pid: None,
+            blade: None,
         };
         Choices {
             outputs: List {

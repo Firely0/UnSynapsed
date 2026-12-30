@@ -11,13 +11,19 @@ pub struct Plan {
     pub denoise: u8,
     pub clarity: u8,
     pub normalize: u8,
-    pub gate: u8,
+    /// None bypasses the gate. Zero is the lowest enabled threshold.
+    pub gate: Option<u8>,
 }
 impl Plan {
     pub(super) fn valid(&self) -> bool {
-        [self.denoise, self.clarity, self.normalize, self.gate]
-            .iter()
-            .all(|v| *v <= 100)
+        [
+            self.denoise,
+            self.clarity,
+            self.normalize,
+            self.gate.unwrap_or_default(),
+        ]
+        .iter()
+        .all(|v| *v <= 100)
             && self
                 .eq
                 .iter()

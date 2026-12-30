@@ -34,6 +34,7 @@ fn route() -> (Route, outputs::Endpoints) {
     (
         Route {
             pid: 1392,
+            blade: None,
             front: Some(outputs::key("a")),
             rear: Some(outputs::key("b")),
             source: None,
@@ -271,4 +272,38 @@ fn mirror_and_mute_change_during_playback() {
     assert!(block(&mut s, 1000).iter().all(|v| (*v - 0.4).abs() < 0.002));
     shared.mix.lock().unwrap().mute = true;
     assert!(block(&mut s, 100).iter().all(|v| *v == 0.));
+}
+
+#[test]
+fn changing_blade_output_does_not_apply_a_headphone_curve_to_speakers() {
+    use blade::Port;
+    let speaker = Mix {
+        blade: Some(Port::Speakers),
+        headphones: Some(spatial::Plan {
+            enabled: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut phones = speaker;
+    phones.headphones.as_mut().unwrap().eq[0] = 6;
+    assert!(!phones.valid());
+    phones.blade = Some(Port::Headphones);
+    assert!(phones.valid());
+    let session = Session {
+        route: Route {
+            pid: 0x2e1,
+            blade: speaker.blade,
+            source: Some([1; 32]),
+            rear: Some([2; 32]),
+            ..Default::default()
+        },
+        mode: Mode::Live,
+        profile: "Default".into(),
+        handle: None,
+        shared: Shared::new(speaker),
+    };
+    session.update(phones);
+    assert!(session.shared.stopped());
+    assert_eq!(*session.shared.mix.lock().unwrap(), speaker);
 }

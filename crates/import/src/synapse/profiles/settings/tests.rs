@@ -831,6 +831,49 @@ fn imported_speaker_default_is_not_mislabeled_as_game() {
 }
 
 #[test]
+fn blade_curves_keep_distinct_output_grids_for_shuffled_frequency_records() {
+    use crate::equalizer::Editor;
+    let mut records: Vec<_> = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        .into_iter()
+        .enumerate()
+        .map(|(i, frequency)| json!({"frequency":frequency,"decibel":i as i32-5}))
+        .collect();
+    records.reverse();
+    for pid in [694, 695, 696, 709, 710, 711, 736, 737] {
+        let product = &PRODUCTS[&pid];
+        let read = |standard: &[serde_json::Value], headphones: &[serde_json::Value]| {
+            Settings::read(
+                product,
+                &json!({"audioEqualizer":{"selectedMode":"standard","presets":{
+                    "selectedPreset":{"standard":"music","headphones":"custom"},
+                    "standard":[{"name":"music","current":standard}],
+                    "headphones":[{"name":"custom","current":headphones}]
+                }}}),
+            )
+        };
+        let panel = panels::for_tab(pid, "Sound")
+            .iter()
+            .find(|p| p.equalizer.is_some())
+            .unwrap();
+        for speakers in [&records[..7], &records[..]] {
+            let saved = read(speakers, &records);
+            assert_eq!(saved.skipped, 0);
+            let mut eq = Editor::open("Sound", panel, |k| saved.local.get(k)).unwrap();
+            assert_eq!(eq.gains(), [-2, -1, 0, 1, 2, 3, 4]);
+            eq.set_mode(1);
+            assert_eq!(eq.gains(), [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4]);
+        }
+        assert_eq!(read(&records, &records[..7]).skipped, 1);
+        for hz in [63, 32] {
+            let mut wrong = records.clone();
+            wrong[9]["frequency"] = json!(hz);
+            assert_eq!(read(&wrong, &records).skipped, 1);
+            assert_eq!(read(&records, &wrong).skipped, 1);
+        }
+    }
+}
+
+#[test]
 fn blade_speaker_presets_align_by_frequency() {
     let data = json!({"audioEqualizer":{"selectedMode":"standard","presets":{
         "selectedPreset":{"standard":"music"},

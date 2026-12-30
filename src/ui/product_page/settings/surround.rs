@@ -45,6 +45,7 @@ fn mix(form: &Form, pid: u16) -> Mix {
     Mix {
         headphones: None,
         mic: None,
+        blade: None,
         master: n(VOLUME, "Master", 0, 100) as u8,
         front: n(VOLUME, "Front Speakers", 0, 100) as u8,
         rear: n(VOLUME, "Rear Speakers", 0, 100) as u8,

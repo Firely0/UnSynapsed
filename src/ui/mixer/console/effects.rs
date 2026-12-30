@@ -72,19 +72,31 @@ impl App {
             if active && command(ui, tr("Stop mixer")).clicked() {
                 state.close_desk();
             }
-            let note = tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately.");
-            caption(ui, note);
+            if !active {
+                caption(ui, tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately."));
+            }
         });
         ui.add_space(8.);
         ui.add_enabled_ui(!state.desk.waiting(), |ui| {
             if tab == "Mic" {
+                let mut routes = Vec::new();
+                if let Some(session) = &state.session
+                    && let Some(Ok(devices)) = &state.devices
+                {
+                    for (bus, key) in BUSES.into_iter().zip(session.mic_destinations()) {
+                        if let Some(key) = key {
+                            let name = devices.outputs.label_or(key, tr("Unavailable"));
+                            routes.push(format!("{} · {} → {}", tr("Mixer live"), tr(bus), name));
+                        }
+                    }
+                }
                 if ui.available_width() >= 975. {
                     ui.columns(2, |cols| {
-                        form.mic(&mut cols[0], self, current, &mut c);
+                        form.mic(&mut cols[0], self, current, &mut c, &routes);
                         form.speech(&mut cols[1], self, &mut c.effects);
                     });
                 } else {
-                    form.mic(ui, self, current, &mut c);
+                    form.mic(ui, self, current, &mut c, &routes);
                     form.speech(ui, self, &mut c.effects);
                 }
             } else if ui.available_width() >= 975. {
@@ -139,6 +151,7 @@ impl Adjust {
         app: &mut App,
         status: Option<crate::catalog::mixer::surface::Snapshot>,
         c: &mut Console,
+        routes: &[String],
     ) {
         card(ui, |ui| {
             heading(ui, tr("Mic Setup"));
@@ -181,6 +194,28 @@ impl Adjust {
         });
         card(ui, |ui| {
             heading(ui, tr("Mic Equalizer"));
+            if !app.hardware.connected.contains(&PID) {
+                caption(ui, tr("Connect the Audio Mixer to start mixing."));
+            } else if routes.is_empty() {
+                caption(
+                    ui,
+                    tr(
+                        "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.",
+                    ),
+                );
+            } else {
+                for route in routes {
+                    caption(ui, route);
+                }
+            }
+            if command(ui, tr("Mixer")).clicked()
+                && let Some(index) = crate::catalog::PRODUCTS[&PID]
+                    .tabs()
+                    .iter()
+                    .position(|t| *t == "Mixer")
+            {
+                app.open_section(index);
+            }
             let eq = &mut c.effects.eq;
             ui.horizontal_wrapped(|ui| {
                 for (name, curve) in EQ {

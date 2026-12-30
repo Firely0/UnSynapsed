@@ -230,8 +230,21 @@ pub(in crate::catalog::levels::surround) fn system(
                 return Ok(());
             }
         }
+        #[cfg(windows)]
+        let mut port_check = Instant::now();
+        #[cfg(windows)]
+        if let Some(guard) = bus.blade {
+            guard.check(&backend::blade_ports()?)?;
+        }
         bus.opened.store(true, Ordering::Release);
         while !bus.stopped() {
+            #[cfg(windows)]
+            if let Some(guard) = bus.blade
+                && port_check.elapsed() >= Duration::from_millis(250)
+            {
+                guard.check(&backend::blade_ports()?)?;
+                port_check = Instant::now();
+            }
             if check.elapsed() >= Duration::from_secs(2) {
                 ensure!(rendered.swap(false, Ordering::AcqRel), STOPPED);
                 listener.check()?;

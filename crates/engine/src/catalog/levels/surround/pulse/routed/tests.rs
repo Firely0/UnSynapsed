@@ -455,3 +455,33 @@ fn an_existing_pulse_default_is_restored_only_while_both_modules_match() {
         assert_eq!(*fake.writes.borrow(), expected, "{case}");
     }
 }
+
+#[test]
+fn blade_port_requires_a_physical_pci_sink_and_follows_the_active_analog_port() {
+    use p::port_info::{PortAvailable, PortType};
+    let mut s = mock(8, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+    let pci = |card| card == 3;
+    s.ports[0].port_type = PortType::Speaker;
+    s.ports[0].name = c"analog-output-speaker".into();
+    assert_eq!(blade_port(&s, pci), Some(blade::Port::Speakers));
+    assert!(blade_port(&s, |_| false).is_none());
+    let mut hp = s.ports[0].clone();
+    hp.port_type = PortType::Headphones;
+    hp.name = c"analog-output-headphones".into();
+    s.ports.push(hp);
+    assert!(blade_port(&s, pci).is_none());
+    s.active_port = 1;
+    assert_eq!(blade_port(&s, pci), Some(blade::Port::Headphones));
+    s.ports[1].available = PortAvailable::Unknown;
+    assert!(blade_port(&s, pci).is_none());
+    s.ports[1].available = PortAvailable::No;
+    assert!(blade_port(&s, pci).is_none());
+    s.active_port = 2;
+    assert!(blade_port(&s, pci).is_none());
+    s.active_port = 0;
+    s.ports[0].port_type = PortType::Hdmi;
+    assert!(blade_port(&s, pci).is_none());
+    s.ports[0].port_type = PortType::Speaker;
+    s.props.set_bytes(c"node.virtual", b"true\0");
+    assert!(blade_port(&s, pci).is_none());
+}

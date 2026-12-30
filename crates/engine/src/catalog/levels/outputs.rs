@@ -36,7 +36,7 @@ impl Pair {
     }
 }
 
-pub(super) fn key(id: &str) -> Key {
+pub(in crate::catalog) fn key(id: &str) -> Key {
     let hash = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
     hash.as_ref().try_into().expect("SHA256 result length")
 }
@@ -70,6 +70,7 @@ pub struct Output {
     pub key: Key,
     pub pid: Option<u16>,
     pub label: String,
+    pub blade: Option<(u16, super::surround::blade::Port)>,
 }
 pub struct List {
     pub available: Vec<Output>,
@@ -179,6 +180,7 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
             key: k,
             label,
             pid: *pid,
+            blade: None,
         });
     }
     ensure!(
@@ -195,11 +197,13 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
 }
 
 pub fn run(action: Option<Action>) -> Result<List> {
-    execute(
+    let mut list = execute(
         action,
         || backend::endpoints(Flow::Playback),
         |from, to| backend::switch_endpoint(Flow::Playback, from, to),
-    )
+    )?;
+    super::surround::blade::annotate(&mut list);
+    Ok(list)
 }
 
 fn execute(
