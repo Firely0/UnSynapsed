@@ -57,8 +57,14 @@ impl Profile<'_> {
         let (current, order) = self
             .map
             .context("Add another map under Keymap to use local switching.")?;
+        let id = action.target(current, order)?;
+        // The trigger stays assigned at the boundary. Neither edge may
+        // turn a temporary map into a permanent selection.
+        if current == id && Action::STEPS.contains(&action) {
+            return Ok(Output::EndOfBank);
+        }
         Ok(Output::Navigate {
-            id: action.target(current, order)?,
+            id,
             hold: matches!(action, Action::Hold(_)),
         })
     }

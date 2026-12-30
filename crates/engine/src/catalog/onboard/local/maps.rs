@@ -334,16 +334,20 @@ pub(super) struct Navigation {
 impl Navigation {
     pub(super) fn step(&mut self, bank: &Bank, action: Action) -> Result<bool> {
         ensure!(Action::STEPS.contains(&action), "Unknown local keymap.");
-        let current = if self.permanent == 0 {
-            bank.start
-        } else {
-            self.current()
-        };
+        if self.permanent == 0 {
+            self.permanent = bank.start;
+        }
+        let current = self.current();
         let target = action.target(current, &bank.order)?;
         bank.select(target)?;
+        // Next on the last map and Previous on the first are no-ops.
+        // Keep temporary selections so the original releases unwind.
+        if current == target {
+            return Ok(false);
+        }
         self.held.clear();
         self.permanent = target;
-        Ok(current != target)
+        Ok(true)
     }
     pub fn current(&self) -> u8 {
         self.held.last().map_or(self.permanent, |&(_, id)| id)
@@ -391,7 +395,11 @@ impl Navigation {
                 let Program::Bank(bank) = program else {
                     anyhow::bail!("Choose a local keymap bank first.")
                 };
-                if down {
+                if !down {
+                    self.held.retain(|&(i, _)| i != source);
+                } else if Action::STEPS.contains(action) {
+                    self.step(bank, *action)?;
+                } else {
                     let id = action.target(self.current(), &bank.order)?;
                     if matches!(action, Action::Hold(_)) {
                         self.held.push((source, id));
@@ -399,8 +407,6 @@ impl Navigation {
                         self.held.clear();
                         self.permanent = id;
                     }
-                } else {
-                    self.held.retain(|&(i, _)| i != source);
                 }
             }
             _ => {}

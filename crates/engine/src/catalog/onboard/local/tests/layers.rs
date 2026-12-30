@@ -559,6 +559,106 @@ fn v2_pro_stick_clutch_applies_before_the_other_axis_and_releases_the_pinned_key
 }
 
 #[test]
+fn an_end_stop_from_a_shortcut_or_keypad_preserves_the_clutch_and_indicator() -> Result<()> {
+    use crate::{
+        bindings::keymaps::Action::*,
+        catalog::units::Unit,
+        product::keymaps::{self, Member},
+    };
+    for pid in [0x022b, 0x0244, 0x02eb] {
+        for (first, end, step) in [(1, 8, Next), (8, 1, Previous)] {
+            let mut lib = Library::default();
+            let set = lib.products.entry(pid).or_default();
+            for (id, name, input, action) in [
+                (first, "Default", "KEY_RIGHT_ARROW", Hold(end)),
+                (end, "Temporary", "KEY_UP_ARROW", step),
+            ] {
+                set.entries.entry(name.into()).or_default()[0].insert(
+                    input.into(),
+                    Assignment {
+                        binding: action.binding(),
+                        name: None,
+                    },
+                );
+                keymaps::attach(
+                    set,
+                    name,
+                    Some(Member {
+                        id,
+                        bank: "Maps".into(),
+                    }),
+                )?;
+            }
+            let (rules, warnings, _) = playback_rules(&PRODUCTS[&pid], &lib, false);
+            assert!(warnings.is_empty(), "{pid:04x} {warnings:?}");
+            let unit = Unit::new(pid, b"keypad", 8);
+            let mut session = wheel_session(rules);
+            session.model = pid;
+            session.name = "Default".into();
+            session.eight = false;
+            session.assignments = lib.products[&pid].entries["Default"].clone();
+            session.bank = Some(Box::new(lib.products[&pid].clone()));
+            session.state = Arc::new(Control {
+                steps: Some(maps::Steps::new(unit)),
+                ..Default::default()
+            });
+            let watch = session.watch_map(crate::wake::Wake::default());
+            let ctl = &session.state;
+            ctl.armed
+                .store((1 << session.rules.len()) - 1, Ordering::Release);
+            ctl.steps.as_ref().unwrap().activate();
+            ctl.playing.store(true, Ordering::Release);
+            let observe = |id| {
+                assert_eq!(session.keymap(), Some(id));
+                if let Some(w) = &watch {
+                    assert_eq!(w.map(), Some(id));
+                }
+            };
+            for shortcut in [true, false] {
+                let out = Log::default();
+                let mut player = Player::new(&out, session.rules.len());
+                let mut gates = Vec::new();
+                gates.resize_with(session.rules.len(), Gate::default);
+                let mut sample = |player: &mut Player<_>, up: bool, right: bool| {
+                    dispatch(
+                        &session.rules,
+                        &mut gates,
+                        ctl,
+                        Some(player),
+                        Signal::Stick,
+                        Sample::Dirs([
+                            up.then_some("KEY_UP_ARROW"),
+                            right.then_some("KEY_RIGHT_ARROW"),
+                        ]),
+                    )
+                };
+                observe(first);
+                sample(&mut player, false, true)?;
+                observe(end);
+                if shortcut {
+                    assert!(session.step_keymap(&lib, unit, Instant::now(), step));
+                    ctl.advance_keymap(&session.rules, &mut player)?;
+                } else {
+                    sample(&mut player, true, true)?;
+                }
+                observe(end);
+                sample(&mut player, !shortcut, false)?;
+                observe(first);
+                sample(&mut player, false, false)?;
+                observe(first);
+                drop(player);
+                assert!(out.0.borrow().is_empty());
+            }
+            session.stop()?;
+            if let Some(w) = &watch {
+                assert_eq!(w.map(), None);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Result<()> {
     use crate::{
         bindings::keymaps::Action::*,

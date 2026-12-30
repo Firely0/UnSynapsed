@@ -20,6 +20,7 @@ enum Output {
     Shift,
     Program(usize),
     Navigate { id: u8, hold: bool },
+    EndOfBank,
 }
 type Rows = BTreeMap<u8, [Option<Output>; 2]>;
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -388,7 +389,10 @@ impl Config {
                 // assignment inherits it. Pointer codes are not HID usages.
                 let pass = pad_switch(key)
                     && shift
-                    && matches!(standard, Some(Output::Program(_) | Output::Navigate { .. }))
+                    && matches!(
+                        standard,
+                        Some(Output::Program(_) | Output::Navigate { .. } | Output::EndOfBank)
+                    )
                     && a.name.is_none()
                     && a.binding.mods == 0
                     && match a.binding.kind {
@@ -668,6 +672,7 @@ impl Routing {
                 Some((Change::Consume, None))
             }
             Some(Output::Program(index)) => Some((Change::Consume, Some(index))),
+            Some(Output::EndOfBank) => Some((Change::Consume, None)),
             Some(Output::Navigate { id, hold }) => {
                 let owner = self.owner(usage);
                 self.maps

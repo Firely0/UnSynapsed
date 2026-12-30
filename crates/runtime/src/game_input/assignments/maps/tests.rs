@@ -138,6 +138,49 @@ fn shifted_native_key_overrides_a_map_hold_even_as_the_only_shifted_action() -> 
 }
 
 #[test]
+fn a_step_at_either_end_of_a_held_map_keeps_nested_releases() -> Result<()> {
+    for pid in [0x111, 0x113, 0x201, 0x207, 0x208] {
+        let mut set = pad()?;
+        for (from, source, target) in [
+            ("Default", "KEY_Q", Action::Hold(4)),
+            ("Work", "KEY_W", Action::Hold(8)),
+            ("Other", "KEY_E", Action::Next),
+            ("Work", "KEY_A", Action::Hold(1)),
+            ("Default", "KEY_S", Action::Previous),
+            ("Default", "KEY_E", Action::Select(1)),
+        ] {
+            assign(&mut set, from, source, target.binding());
+        }
+        let cfg = Config::reviewed(&PRODUCTS[&pid], Some(&set), &[])?;
+        assert!(cfg.skipped().is_empty(), "{pid:04x} {:?}", cfg.skipped());
+        let mut r = Routing::configured(&cfg);
+        for (key, down, id) in [
+            (Q, true, 4),
+            (W, true, 8),
+            (E, true, 8),
+            (E, true, 8),
+            (W, false, 4),
+            (E, false, 4),
+            (A, true, 1),
+            (S, true, 1),
+            (S, false, 1),
+            (A, false, 4),
+            // Deliberately selecting a temporarily held map still commits it.
+            (A, true, 1),
+            (E, true, 1),
+            (E, false, 1),
+            (A, false, 1),
+            (Q, false, 1),
+        ] {
+            assert_eq!(r.change(key, down), Some(Change::Consume));
+            assert_eq!(r.maps[&pid].current(), id, "{pid:04x} {key} {down}");
+        }
+        assert!(r.held.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn permanent_choice_supersedes_holds_and_steps_follow_surviving_numbers() -> Result<()> {
     let p = &PRODUCTS[&0x207];
     let mut set = pad()?;
