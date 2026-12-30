@@ -5,7 +5,7 @@ use crate::{
     brightness::Turns,
     wifi::{
         self,
-        room::{Control, Instance},
+        room::{Control, Instance, ShortcutPermit},
     },
 };
 use std::time::Instant;
@@ -20,6 +20,7 @@ const SESSION: &str = "Select Wi-Fi lights for this shortcut until override ends
 struct Grant {
     link: Link,
     lights: BTreeSet<Instance>,
+    permit: ShortcutPermit,
     since: Instant,
     skipped: Vec<(String, &'static str)>,
 }
@@ -40,6 +41,7 @@ impl Grants {
                 Grant {
                     link,
                     lights: edit.lights,
+                    permit: ShortcutPermit::default(),
                     since: Instant::now(),
                     skipped: vec![],
                 },
@@ -188,10 +190,11 @@ impl App {
                     skipped.push((label, "No compatible layers in this timeline."));
                     continue;
                 };
-                if self
-                    .wifi
-                    .controlled_light(id)
-                    .is_some_and(|c| c.shortcut_play(ticket, s))
+                if let Some(grant) = self.shortcuts.room.0.get(&key)
+                    && self
+                        .wifi
+                        .controlled_light(id)
+                        .is_some_and(|c| c.shortcut_play(ticket, s, &grant.permit))
                 {
                     start = s.start(start);
                     self.msg = trf!("Playing “{0}”", name);
@@ -240,19 +243,24 @@ impl Levels {
 
     pub(super) fn flush(mut self, app: &mut App, start: Instant) {
         for (id, level) in self.turns {
-            let still_granted = level.keys.iter().all(|key| {
-                app.shortcuts
-                    .room
-                    .0
-                    .get(key)
-                    .is_some_and(|grant| grant.since <= start && grant.lights.contains(&id))
-            });
-            let sent = still_granted
-                && !app.hardware.lighting_disabled
-                && app
-                    .wifi
-                    .controlled_light(id)
-                    .is_some_and(|c| c.shortcut_brightness(level.ticket, level.turns));
+            let permits = level
+                .keys
+                .iter()
+                .map(|key| {
+                    app.shortcuts
+                        .room
+                        .0
+                        .get(key)
+                        .filter(|grant| grant.since <= start && grant.lights.contains(&id))
+                        .map(|grant| &grant.permit)
+                })
+                .collect::<Option<Vec<_>>>();
+            let sent = !app.hardware.lighting_disabled
+                && permits.is_some_and(|p| {
+                    app.wifi
+                        .controlled_light(id)
+                        .is_some_and(|c| c.shortcut_brightness(level.ticket, level.turns, &p))
+                });
             if !sent {
                 for key in level.keys {
                     self.skipped

@@ -25,7 +25,7 @@ pub use super::scenes::compatible;
 use frames::Canvas;
 use lease::{Consent, Lease};
 use playback::Player;
-pub use shortcuts::{Instance, Shortcut};
+pub use shortcuts::{Instance, Shortcut, ShortcutPermit};
 use unsynapsed_base::wake::Wake;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

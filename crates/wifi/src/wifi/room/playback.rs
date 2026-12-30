@@ -183,7 +183,9 @@ impl Player {
                 self.start(out, show, length)?
             }
             Action::Shortcut(job) => {
-                let (change, length) = job.preflight(out)?;
+                let Some((change, length)) = job.preflight(out)? else {
+                    return Ok(shortcuts::CHANGED);
+                };
                 match change {
                     shortcuts::Change::Play(show) => {
                         ensure!(show.shortcut(), "The lighting target changed.");

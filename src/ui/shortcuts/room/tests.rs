@@ -141,6 +141,26 @@ fn approvals_do_not_follow_reconnections_edits_or_restored_links() {
 }
 
 #[test]
+fn replacing_an_approval_does_not_revive_a_press_in_the_worker_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::workspace(&Context::default());
+    app.test_desktop(&dir);
+    app.save_test_timeline("Blue", sample());
+    let (one, queue) = attach(&mut app, 2, "Window");
+    let l = link(104, Destination::Room(studio::Choose::Down));
+    assert!(app.save_global_links(vec![l.clone()]));
+    allow(&mut app, &l, &[one]);
+    app.choose_scene(l.chord, studio::Choose::Down, Instant::now());
+    let Some(Action::Shortcut(job)) = queue.try_recv().unwrap() else {
+        panic!("Missing queued shortcut")
+    };
+    assert!(job.queued_show().is_some());
+    allow(&mut app, &l, &[one]);
+    assert!(job.queued_show().is_none());
+    assert!(app.wifi.controlled_light(one).is_some());
+}
+
+#[test]
 fn turns_cannot_leak_between_keys_or_cross_a_stream_change() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::workspace(&Context::default());
