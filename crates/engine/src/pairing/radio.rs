@@ -2,6 +2,7 @@
 //! device. Snapshot all receivers once on the hardware worker. Keep the
 //! original receiver handle and verify its slot again before every write.
 use super::*;
+use crate::catalog::units::{self, Scope, Unit};
 use crate::link::Transport;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,13 +23,41 @@ pub fn discover_with_dock(usb: &[u16]) -> (Routes, Option<Inventory>) {
 /// Preserve the distinction between an observed sleep and an absent,
 /// unreadable or ambiguous child. Reuse the same reads used for routing.
 pub fn discover_slots(usb: &[u16]) -> (Routes, BTreeMap<u16, Inventory>) {
+    discover_slots_at(usb, &BTreeMap::new())
+}
+
+/// Keep each receiver on the USB arrival captured at the start of this
+/// scan, even if another device of the same model appears during discovery.
+pub fn discover_slots_at(
+    usb: &[u16],
+    arrivals: &BTreeMap<u16, Unit>,
+) -> (Routes, BTreeMap<u16, Inventory>) {
+    inspect_receivers(usb, arrivals, |pid| {
+        let mut link = open_controls(pid).ok()?;
+        Inventory::read_for_scan(&mut link).ok()
+    })
+}
+
+fn inspect_receivers(
+    usb: &[u16],
+    arrivals: &BTreeMap<u16, Unit>,
+    mut inspect: impl FnMut(u16) -> Option<Inventory>,
+) -> (Routes, BTreeMap<u16, Inventory>) {
     let lists = receivers()
         .map(|r| r.0)
         .chain(turret::receivers())
         .filter(|pid| usb.contains(pid))
         .filter_map(|pid| {
-            let mut link = open_controls(pid).ok()?;
-            Some((pid, Inventory::read_for_scan(&mut link).ok()?))
+            let slots = match arrivals.get(&pid) {
+                Some(&unit)
+                    if !unit.bluetooth && unit.pid == pid && units::accepts(pid, || Some(unit)) =>
+                {
+                    Scope::Device(unit).run(|| inspect(pid))
+                }
+                Some(_) => None,
+                None => inspect(pid),
+            };
+            Some((pid, slots?))
         })
         .collect::<BTreeMap<_, _>>();
     (resolve(usb, lists.values().copied()), lists)
@@ -332,6 +361,36 @@ impl Transport for Radio {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn a_receiver_scan_cannot_borrow_a_replacement_or_another_workspace() {
+        let usb = [DOCK, 0x271, 0x904];
+        let arrivals = usb
+            .map(|pid| (pid, Unit::new(pid, b"first", 1)))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let mut checked = BTreeSet::new();
+        Scope::primary().run(|| {
+            inspect_receivers(&usb, &arrivals, |pid| {
+                checked.insert(pid);
+                assert_eq!(units::selected(), Some(arrivals[&pid]));
+                assert!(units::accepts(pid, || Some(arrivals[&pid])));
+                assert!(!units::accepts(pid, || Some(Unit::new(pid, b"first", 2))));
+                assert!(!units::accepts(pid, || Some(Unit::new(pid, b"twin", 1))));
+                None
+            });
+            assert_eq!(units::selected(), None);
+        });
+        assert_eq!(checked, usb.into_iter().collect());
+        Scope::Device(Unit::new(DOCK, b"first", 2)).run(|| {
+            inspect_receivers(&usb, &arrivals, |_| panic!("wrong workspace"));
+        });
+        for wrong in [Unit::paired(DOCK, b"radio"), arrivals[&0x271]] {
+            inspect_receivers(&[DOCK], &BTreeMap::from([(DOCK, wrong)]), |_| {
+                panic!("wrong receiver")
+            });
+        }
+    }
     fn pair(receiver: u16, mouse: u16, keys: u16) -> Inventory {
         let [a, b] = mouse.to_be_bytes();
         let [c, d] = keys.to_be_bytes();

@@ -2572,6 +2572,14 @@ impl Session {
             .get(self.radios.get(&pid).unwrap_or(&pid))
             .copied()
     }
+    fn input_battery_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        let product = crate::catalog::PRODUCTS.get(&pid)?;
+        if product.bluetooth_address() || !matches!(product.family, "Mouse" | "Keyboard" | "Keypad")
+        {
+            return None;
+        }
+        self.arrival(pid)
+    }
     fn tick_controller_pulse(&mut self, pairing: bool) -> Option<Reply> {
         let tag = self.controller_pulse.tag()?;
         let unit = tag.unit();
@@ -2955,7 +2963,8 @@ impl Session {
         self.live.invalidate();
         self.last_scan = Some(Instant::now());
         self.usb.clone_from(&usb);
-        let (radios, receiver_slots) = crate::pairing::radio::discover_slots(&usb);
+        let (radios, receiver_slots) =
+            crate::pairing::radio::discover_slots_at(&usb, &self.arrivals);
         let shared_dock = receiver_slots.get(&DOCK).map_or_else(
             || {
                 // A failed read on the same dock does not release a radio slot.
@@ -3085,17 +3094,23 @@ impl Session {
             {
                 receiver_quality.insert(pid, q);
             }
-            if let Ok(power) = self.extra.battery(pid, &radios) {
+            // Fresh USB reads must belong to this inventory, including
+            // when a child borrows the receiver's physical connection.
+            if let Ok(power) = on_unit(self.input_battery_arrival(pid), || {
+                self.extra.battery(pid, &radios)
+            }) {
                 battery.insert(pid, power);
             }
         }
         let mut paired_routes = std::collections::BTreeSet::new();
         for r in ROUTES.iter().filter(|r| devices.contains(&r.pid)) {
+            let unit = self.arrival(r.pid);
             let mut temporary;
             let link = match &mut self.link {
                 Some(l) if l.pid == r.id => l,
                 _ => {
-                    let Ok(l) = crate::pairing::radio::dedicated(r.id, &radios) else {
+                    let Ok(l) = on_unit(unit, || crate::pairing::radio::dedicated(r.id, &radios))
+                    else {
                         continue;
                     };
                     temporary = l;
@@ -3119,9 +3134,12 @@ impl Session {
             .dock_levels(&self.arrivals, &self.units, &radios, &battery);
         let mut plates = std::collections::BTreeMap::new();
         for &pid in &devices {
+            let unit = self.arrival(pid);
             let current = match pid {
-                0x67 | 0x8f | 0x90 | 0xa7 | 0xa8 => crate::pairing::radio::controls(pid, &radios)
-                    .and_then(|mut l| crate::wheel::plate(&mut l)),
+                0x67 | 0x8f | 0x90 | 0xa7 | 0xa8 => on_unit(unit, || {
+                    crate::pairing::radio::controls(pid, &radios)
+                        .and_then(|mut l| crate::wheel::plate(&mut l))
+                }),
                 _ => {
                     let Some(r) = ROUTES.iter().find(|r| {
                         r.pid == pid
@@ -3132,8 +3150,10 @@ impl Session {
                     };
                     match &mut self.link {
                         Some(l) if l.pid == r.id => crate::wheel::plate(l),
-                        _ => crate::pairing::radio::dedicated(r.id, &radios)
-                            .and_then(|mut l| crate::wheel::plate(&mut l)),
+                        _ => on_unit(unit, || {
+                            crate::pairing::radio::dedicated(r.id, &radios)
+                                .and_then(|mut l| crate::wheel::plate(&mut l))
+                        }),
                     }
                 }
             };
@@ -4709,6 +4729,46 @@ impl Session {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    #[test]
+    fn fresh_input_samples_use_the_scanned_mouse_or_receiver_arrival() {
+        use crate::catalog::units::{self, Scope, Unit};
+        for (pid, master) in [
+            (0xb9, 0xb9),
+            (0x90, 0x271),
+            (0x2c9, DOCK),
+            (0x75, 0x904),
+            (0xa23, 0xa21),
+        ] {
+            let mut state = Session::default();
+            if pid != master {
+                assert!(crate::pairing::carries(master, pid));
+                state.radios.insert(pid, master);
+            }
+            assert!(state.input_battery_arrival(pid).is_none());
+            let unit = Unit::new(master, b"attached", 1);
+            state.arrivals.insert(master, unit);
+            Scope::primary().run(|| {
+                on_unit(state.input_battery_arrival(pid), || {
+                    assert_eq!(units::selected(), Some(unit));
+                    assert!(!units::accepts(master, || Some(Unit::new(
+                        master,
+                        b"attached",
+                        2
+                    ))));
+                    assert!(!units::accepts(master, || Some(Unit::new(
+                        master, b"other", 1
+                    ))));
+                });
+                assert_eq!(units::selected(), None);
+            });
+        }
+        for unit in [Unit::paired(0xba, b"BLE"), Unit::new(0x570, b"audio", 1)] {
+            let mut state = Session::default();
+            state.arrivals.insert(unit.pid, unit);
+            assert!(state.input_battery_arrival(unit.pid).is_none());
+        }
+    }
+
     #[test]
     fn inspection_cannot_open_a_replacement_between_inventory_scans() {
         use crate::catalog::units::{self, Scope, Unit};
