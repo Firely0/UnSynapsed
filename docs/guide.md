@@ -359,7 +359,13 @@ On Windows, start with **Customize > [Check Windows support](#windows-input-supp
 
 For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. To switch to a different keymap instead, use **Switch Keymap** on Standard.
 
-**Use the mouse’s own Hypershift button on the keypad too** · Leave the mouse button assigned to **Hypershift**. If you previously assigned a function key or **Inter-Device** to that button, switch it back first.
+**Naga Hex V2 and Naga Chroma** · The numbered side pad has its own local layer. You can hold one side button to change what the others do. If you save only a second action, the ordinary press keeps the original number or punctuation. The pad still needs exclusive input access.
+
+**Tartarus V2 Pro** · The local layer covers the thumbstick. In 4-way mode you can hold one axis to shift the other. In 8-way mode each diagonal has its own action, so use **App Shortcuts > Hold Hypershift** or link a mouse to hold the layer.
+
+**Special keys** · Where the device reports independent presses and releases, you can hold one local special key to change the others on the same device. If the usual action changes DPI or runs a system shortcut, save a supported **Standard** action first. A button that only reports a tap or a wheel turn cannot hold a layer. A single eligible key can follow a shortcut or a linked mouse.
+
+**Use the mouse’s own Hypershift button on another device** · Leave the mouse button assigned to **Hypershift**. If you previously assigned a function key or **Inter-Device** to that button, switch it back first.
 
 1. Save a **Hypershift** assignment locally on the keypad. Open the keypad’s **Customize > Local playback > Mouse Hypershift**.
 2. Choose **Check** for the mouse and connection you’re using. Wait for the press prompt, then press and release the mouse’s Hypershift button within 20 seconds. If you held the button while the check was opening, let go first.

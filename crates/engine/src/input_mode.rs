@@ -467,7 +467,7 @@ impl Driver {
                     "Unknown input control"
                 );
                 ensure!(
-                    !special || routes.clone().any(|r| r == Route::Special),
+                    !special || routes.clone().any(|r| matches!(r, Route::Special(_))),
                     "No supported special key"
                 );
                 ensure!(

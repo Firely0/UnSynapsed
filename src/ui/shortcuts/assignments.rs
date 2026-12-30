@@ -1466,7 +1466,7 @@ impl App {
                 caption(
                     ui,
                     tr(
-                        "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
+                        "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
                     ),
                 );
             }

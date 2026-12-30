@@ -50,29 +50,47 @@ pub(super) fn missing_modifier(rules: &[Rule], checked: u32) -> bool {
     needed & !selected != 0
 }
 
-fn standard(trigger: Trigger) -> Option<Program> {
+pub(super) fn standard(model: u16, trigger: Trigger) -> Option<Program> {
     Some(match trigger {
         Trigger::Keypad(keypad::CLICK) => Program::Direct(Key::Mouse(3)),
         Trigger::Keypad(keypad::UP) => Program::Direct(Key::Mouse(9)),
         Trigger::Keypad(keypad::DOWN) => Program::Direct(Key::Mouse(10)),
-        Trigger::Keypad(n) => Program::Chord(vec![keypad::KEYS.get(n as usize)?.1]),
+        Trigger::Keypad(n) => Program::Chord(vec![keypad::switches(model).get(n as usize)?.1]),
         Trigger::Stick(name) => Program::Chord(vec![stick::navigation(name)?]),
+        Trigger::Special(code) => {
+            // Start only from an unambiguous factory key or media action.
+            // DPI, system shortcuts and vendor-only defaults require the
+            // user to save and approve a Standard action first.
+            use crate::bindings::ActionKind::*;
+            let (_, id) = inputs::special_keys(model).find(|&(key, _)| key == code)?;
+            let binding = crate::product::defaults::binding(model, id, false)?;
+            if binding.mods != 0 || !matches!(binding.kind, Disabled | Shortcut | Media | Mouse) {
+                return None;
+            }
+            Program::compile(
+                &Assignment {
+                    binding,
+                    name: None,
+                },
+                &[],
+            )
+            .ok()?
+        }
         _ => return None,
     })
 }
 
 /// An alternate binding on an otherwise untouched key needs its factory
 /// action for ordinary presses. Never replace a modifier with its own layer.
-pub(super) fn add_shift(rules: &mut Vec<Rule>, alt: Rule) {
+pub(super) fn add_shift(model: u16, rules: &mut Vec<Rule>, alt: Rule) -> Result<()> {
     let row = if let Some(row) = rules.iter_mut().find(|r| r.trigger == alt.trigger) {
         if row.program == Program::Modifier {
-            return;
+            return Ok(());
         }
         row
     } else {
-        let Some(program) = standard(alt.trigger) else {
-            return;
-        };
+        let program =
+            standard(model, alt.trigger).context("Save a supported Standard assignment first")?;
         rules.push(Rule {
             input: alt.input,
             caption: Caption::Default(None),
@@ -85,6 +103,7 @@ pub(super) fn add_shift(rules: &mut Vec<Rule>, alt: Rule) {
     let caption = std::mem::replace(&mut row.caption, Caption::Default(None));
     row.program = Program::Layers(Box::new([base, alt.program]));
     row.caption = Caption::Layers(Box::new([caption, alt.caption]));
+    Ok(())
 }
 
 pub(super) fn build(
@@ -141,7 +160,8 @@ pub(super) fn build(
                 lines.push((id, r.caption.clone()));
                 commands.push(r.program.clone());
             } else {
-                commands.push(standard(trigger).context("Missing default keypad output.")?);
+                commands
+                    .push(standard(p.model, trigger).context("Missing default keypad output.")?);
             }
         }
         rules.push(Rule {

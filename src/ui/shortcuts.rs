@@ -100,7 +100,7 @@ pub(super) struct Link {
 fn keypad_target(pid: u16) -> bool {
     PRODUCTS
         .get(&pid)
-        .is_some_and(|p| crate::product::keymaps::supported(p.model))
+        .is_some_and(|p| crate::catalog::onboard::inputs::layer_target(p.model))
         && crate::catalog::onboard::local::supported(pid)
 }
 
@@ -1714,7 +1714,7 @@ impl App {
                     caption(
                         ui,
                         tr(
-                            "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
+                            "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
                         ),
                     );
                     d.key.mods == 0
@@ -2170,14 +2170,14 @@ mod tests {
             usage: 104,
             mods: 0,
         };
-        for pid in [0x22b, 0x244, 0x50, 0x53, 0xe7] {
+        for pid in [0x22b, 0x244, 0x50, 0x53, 0x2eb, 0xe7] {
             let action = Destination::Hypershift { pid };
             let mut link = Link {
                 chord: key,
                 enabled: true,
                 action: action.clone(),
             };
-            let supported = matches!(pid, 0x22b | 0x244);
+            let supported = matches!(pid, 0x22b | 0x244 | 0x50 | 0x53 | 0x2eb);
             assert_eq!(Link::valid(std::slice::from_ref(&link)), supported);
             link.chord.mods = 1;
             assert!(!Link::valid(&[link]));

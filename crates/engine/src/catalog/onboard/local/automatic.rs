@@ -153,9 +153,28 @@ impl Automatic {
     pub fn requested_with(&self, set: &Profiles, linked: bool) -> bool {
         self.active(&self.buttons, set) || (linked && self.has_shift(set))
     }
+    pub fn awaits_standard(&self, p: &Product, lib: &Library, ids: &[&str]) -> bool {
+        let Some(set) = lib.products.get(&p.model) else {
+            return false;
+        };
+        let name = self.target(set);
+        if !set.entries.contains_key(name) {
+            return false;
+        }
+        // These private keys do not depend on the thumbstick direction mode.
+        let approved =
+            |shift| rules_for_layer(p, set, name, &lib.macros, false, Some(self), shift).0;
+        let standard = approved(false);
+        approved(true).iter().any(|r| {
+            matches!(r.trigger, Trigger::Special(code)
+                if ids.iter().any(|id| reports::code(p.model,id) == Some(code)))
+                && !standard.iter().any(|s| s.trigger == r.trigger)
+                && maps::standard(p.model, r.trigger).is_none()
+        })
+    }
     pub fn awaits_modifier(&self, p: &Product, lib: &Library, eight: bool) -> bool {
         !self.linked()
-            && keymaps::supported(p.model)
+            && inputs::layer_target(p.model)
             && lib.products.get(&p.model).is_some_and(|set| {
                 let name = self.target(set);
                 let active =
@@ -314,6 +333,15 @@ impl Control {
                 }
                 selected &= !bit;
             }
+        }
+        // Removing a modifier or its last target changes the meaning of
+        // other keys. Do not arm half of a layer after a failed preflight.
+        if rules.iter().enumerate().any(|(i, r)| {
+            self.automatic & (1 << i) != 0
+                && selected & (1 << i) == 0
+                && matches!(r.program, Program::Modifier | Program::Layers(_))
+        }) {
+            anyhow::bail!("{}", summary(&inactive));
         }
         ensure!(selected != 0, "{}", summary(&inactive));
         ensure!(

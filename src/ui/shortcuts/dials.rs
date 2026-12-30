@@ -593,7 +593,7 @@ mod tests {
             assert_eq!(route.windows_filter(p.pid), action != MicAction::Toggle);
             if action == MicAction::Toggle {
                 assert_eq!(input.id, "DKM_KBMK_04");
-                assert_eq!(route, inputs::Route::Special);
+                assert!(matches!(route, inputs::Route::Special(_)));
             }
         }
         let click = app.wheel_preview(p, wheel, Mode::Switch)?;

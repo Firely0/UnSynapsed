@@ -1091,7 +1091,7 @@ fn all_special_inputs_are_explicit_and_never_matrix_addresses() {
                     }
                     2
                 }
-                Special => 3,
+                Special(_) => 3,
                 Stick(_) => 4,
                 Pod(_) | Cooling(_) | Keypad(_) | StickGroup => {
                     panic!("A software-only device was listed as an onboard device")
@@ -1124,9 +1124,11 @@ fn media_buttons_use_physical_keys_only_when_firmware_supports_them() {
             );
             if pid == 0x0228 {
                 assert_eq!(buttons::stored_address(p, b), None);
-                assert_eq!(inputs::route(p, b), Some(inputs::Route::Special));
+                assert_eq!(inputs::route(p, b), Some(inputs::Route::Special(code)));
                 assert_eq!(reports::code(p.model, name), Some(code));
-                assert!(!b.layer_editable(p, true));
+                // The three playback keys have a local second layer.
+                // The volume wheel click is reserved on this model.
+                assert_eq!(b.layer_editable(p, true), name != "DKM_KBMK_04");
             } else {
                 assert_eq!(buttons::stored_address(p, b), Some(key));
                 assert_eq!(inputs::route(p, b), None);

@@ -481,7 +481,7 @@ fn all_special_key_routes_share_one_temporary_switch_and_borrow_existing_mode() 
             && p.layout()
                 .buttons
                 .iter()
-                .any(|b| inputs::route(p, b) == Some(Route::Special))
+                .any(|b| matches!(inputs::route(p, b), Some(Route::Special(_))))
     }) {
         models.insert(p.model);
         connections += 1;

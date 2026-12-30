@@ -746,13 +746,14 @@ fn special_indicator_requires_the_current_armed_control_and_a_running_player() {
             Ok(())
         }));
         s.state.armed.store(1, Ordering::Release);
-        assert!(!s.playing_special(&lib, ids[0]));
+        assert!(!s.playing_special(&lib, ids[0], false));
         s.state.playing.store(true, Ordering::Release);
-        assert!(s.playing_special(&lib, ids[0]));
-        assert!(!s.playing_special(&lib, ids[1]));
+        assert!(s.playing_special(&lib, ids[0], false));
+        assert!(!s.playing_special(&lib, ids[0], true));
+        assert!(!s.playing_special(&lib, ids[1], false));
         s.state.armed.store(2, Ordering::Release);
-        assert!(s.playing_special(&lib, ids[1]));
-        assert!(!s.playing_special(&lib, ids[0]));
+        assert!(s.playing_special(&lib, ids[1], false));
+        assert!(!s.playing_special(&lib, ids[0], false));
         let before = lib.clone();
         lib.products
             .get_mut(&model)
@@ -761,9 +762,9 @@ fn special_indicator_requires_the_current_armed_control_and_a_running_player() {
             .get_mut(&s.name)
             .unwrap()[0]
             .remove(ids[1]);
-        assert!(!s.playing_special(&lib, ids[1]));
+        assert!(!s.playing_special(&lib, ids[1], false));
         s.stop().unwrap();
-        assert!(!s.playing_special(&before, ids[1]));
+        assert!(!s.playing_special(&before, ids[1], false));
     }
 }
 
@@ -981,7 +982,7 @@ fn manual_special_key_and_stick_tests_require_a_complete_vendor_cycle() -> Resul
             let mut packet = [0u8; 22];
             packet[0] = 4;
             let (eight, mode, signal, press, release) = match inputs::route(p, b) {
-                Some(Route::Special) => {
+                Some(Route::Special(_)) => {
                     keys += 1;
                     packet[1] = reports::code(p.model, &b.id).unwrap();
                     (
@@ -1087,7 +1088,10 @@ fn keyboard_wheel_preflight_is_independent_of_approved_keys_across_the_catalog()
             p.layout()
                 .buttons
                 .iter()
-                .filter(|b| b.assignment_allowed(p) && inputs::route(p, b) == Some(Route::Special))
+                .filter(|b| {
+                    b.assignment_allowed(p)
+                        && matches!(inputs::route(p, b), Some(Route::Special(_)))
+                })
                 .map(|b| b.id.as_str()),
         );
         for &id in &ids {

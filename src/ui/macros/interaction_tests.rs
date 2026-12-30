@@ -1342,9 +1342,20 @@ fn reserved_keys_open_a_local_unlink_review_instead_of_an_unavailable_assign_but
     h.app.library.macros.push(h.app.seq.clone());
     h.app.open_sequence(h.app.seq.clone(), true);
     h.app.editor.view = 1;
-    let set = h.app.library.products.entry(0x203).or_default();
+    // Unlike the BlackWidow macro column, the second layer on this
+    // keyboard's volume wheel click does not accept a local macro.
+    let p = &crate::catalog::PRODUCTS[&0x228];
+    let wheel = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.id == "DKM_KBMK_04")
+        .unwrap();
+    assert!(wheel.accepts_macro(p, false));
+    assert!(!wheel.accepts_macro(p, true));
+    let set = h.app.library.products.entry(p.model).or_default();
     set.entries.get_mut("Default").unwrap()[1].insert(
-        "DKM_M_01".into(),
+        wheel.id.clone(),
         crate::product::Assignment {
             name: Some(h.app.seq.name.clone()),
             binding: Binding {

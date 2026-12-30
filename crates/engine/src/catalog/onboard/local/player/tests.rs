@@ -173,7 +173,11 @@ fn desktop_button6_and_a_playing_macro_release_independently() -> Result<()> {
 
 #[test]
 fn disabling_is_silent_and_needs_no_virtual_output() -> Result<()> {
-    let program = compile(Route::Special, &assignment(ActionKind::Disabled, 0), &[])?;
+    let program = compile(
+        Route::Special(0x20),
+        &assignment(ActionKind::Disabled, 0),
+        &[],
+    )?;
     let rules = [Rule {
         input: "",
         caption: Caption::Default(None),
@@ -343,7 +347,7 @@ fn only_holdable_controls_can_run_turbo_or_held_macros() -> Result<()> {
         let mut a = assignment(kind, if kind == ActionKind::TurboKey { 4 } else { 1 });
         a.binding.count = 10;
         assert!(compile(Route::Volume(false), &a, std::slice::from_ref(&seq)).is_err());
-        let program = compile(Route::Special, &a, std::slice::from_ref(&seq))?;
+        let program = compile(Route::Special(0x20), &a, std::slice::from_ref(&seq))?;
         if kind == ActionKind::MacroHeld {
             continue;
         }
@@ -386,7 +390,7 @@ fn direct_mouse_scroll_media_and_double_click_use_the_same_output_codes_as_macro
     }
     for &(code, _) in crate::bindings::MEDIA {
         let a = assignment(ActionKind::Media, code);
-        let program = compile(Route::Special, &a, &[]);
+        let program = compile(Route::Special(0x20), &a, &[]);
         if output::supports_media(code) {
             assert_eq!(program?, Program::Direct(Media(code)));
         } else {
@@ -532,7 +536,7 @@ fn held_chord_repairs_only_explicit_single_chords_and_keeps_release_order() -> R
     desktop::revision("test", std::slice::from_ref(&held))?;
     let once = assignment(ActionKind::MacroRepeat, 0);
     assert!(compile(Route::Volume(true), &once, std::slice::from_ref(&held)).is_err());
-    compile(Route::Special, &once, std::slice::from_ref(&held))?;
+    compile(Route::Special(0x20), &once, std::slice::from_ref(&held))?;
     assert!(desktop::held_chord(&held).is_none());
     let recorded = sequence(vec![Down(225), Buttons(3), Up(225), Buttons(0)]);
     assert_eq!(

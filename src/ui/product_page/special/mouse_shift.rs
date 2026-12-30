@@ -79,7 +79,15 @@ fn check_problem(ui: &mut Ui, problem: Problem) {
 
 impl App {
     pub(in crate::ui::product_page) fn keypad_shift_hint(&self, p: &Product) -> &'static str {
-        if crate::product::keymaps::supported(p.model)
+        if (p.model == 0x2eb && self.local_stick_mode(p))
+            || !p.layout().buttons.iter().any(|b| {
+                crate::catalog::onboard::inputs::route(p, b)
+                    .is_some_and(|r| r.local_modifier(p.model))
+            })
+        {
+            return "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.";
+        }
+        if crate::catalog::onboard::inputs::layer_target(p.model)
             && !self.hardware.radios.contains_key(&p.pid)
             && self.hardware.arrivals.contains_key(&p.pid)
             && (self
@@ -88,7 +96,7 @@ impl App {
                 .is_some_and(|a| a.mouse_shift.is_some())
                 || !self.shift_sources().is_empty())
         {
-            "Hold Hypershift on the keypad or a linked mouse. Manage links under Local playback."
+            "Hold Hypershift on this device or a linked mouse. Manage links under Local playback."
         } else {
             "Hold a Standard key mapped to Hypershift to use this layer."
         }
@@ -112,7 +120,7 @@ impl App {
 
     fn shift_target(&self, pid: u16) -> Option<(&local::Automatic, &str)> {
         let p = PRODUCTS.get(&pid)?;
-        if !crate::product::keymaps::supported(p.model)
+        if !crate::catalog::onboard::inputs::layer_target(p.model)
             || self.hardware.radios.contains_key(&pid)
             || !self.hardware.connected.contains(&pid)
         {
@@ -338,7 +346,7 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "Check whether this keypad can follow the mouse’s Hypershift button without remapping it.",
+                    "Check whether this device can follow the mouse’s Hypershift button without remapping it.",
                 ),
             );
             for mouse in candidates {

@@ -1355,9 +1355,15 @@ impl App {
     }
     // Special buttons have a saved local action even when their source is
     // unavailable or paused. Another armed control is no proof of playback.
-    fn inactive_special(&self, p: &Product, key: &Input, profile: Option<&str>) -> bool {
-        matches!(p.family, "Mouse" | "Keyboard")
-            && inputs::route(p, key) == Some(inputs::Route::Special)
+    fn inactive_special(
+        &self,
+        p: &Product,
+        key: &Input,
+        shift: bool,
+        profile: Option<&str>,
+    ) -> bool {
+        matches!(p.family, "Mouse" | "Keyboard" | "Laptop")
+            && matches!(inputs::route(p, key), Some(inputs::Route::Special(_)))
             && (self.stopped
                 || !self.hardware.connected.contains(&p.pid)
                 || self.catalog_preview(p.pid)
@@ -1370,7 +1376,7 @@ impl App {
                 || self
                     .playback
                     .get(&p.pid)
-                    .is_none_or(|s| !s.playing_special(&self.library, &key.id)))
+                    .is_none_or(|s| !s.playing_special(&self.library, &key.id, shift)))
     }
     pub(super) fn action_at(
         &self,
@@ -1498,7 +1504,8 @@ impl App {
                     && !self.is_shift_button(p, b)
             }) {
                 let (output, custom, category) = self.input_details(p, key);
-                let inactive = custom && self.inactive_special(p, key, None);
+                let inactive =
+                    custom && self.inactive_special(p, key, self.product.layer == 1, None);
                 rows.push(assignment::Row {
                     key: i,
                     view: label.clone(),
@@ -1546,8 +1553,7 @@ impl App {
         let Some(input) = p.layout().buttons.get(i) else {
             return;
         };
-        // Only Tartarus has a second local layer. Keep all other local
-        // pickers on Standard and honor the unsaved assignment guard above.
+        // Leave single-layer local controls on Standard.
         let shift = self.product.layer == 1
             && inputs::route(p, input).is_none_or(|r| !r.local() || r.local_layers(p.model));
         if !Self::opens_input(p, self.function_row(p, None), input, shift)
@@ -1793,7 +1799,7 @@ impl App {
                 continue;
             }
             let (value, changed, _) = self.action_at(p, key, shift, profile);
-            let inactive = changed && self.inactive_special(p, key, profile);
+            let inactive = changed && self.inactive_special(p, key, shift, profile);
             let highlight = changed && !inactive;
             let physical = hand::physical(left_handed, &p.layout().buttons, key);
             let group = diagram.and_then(|d| d.groups.get(&physical.id));
@@ -2384,7 +2390,7 @@ impl App {
                 return kind == LocalKeymap && local && crate::product::keymaps::supported(p.model)
                     || !pulse
                         && kind == HyperShift
-                        && (host || route.is_some_and(|r| r.local_layers(p.model)))
+                        && (host || route.is_some_and(|r| r.local_modifier(p.model)))
                     || matches!(
                         kind,
                         Shortcut | Mouse | Media | DoubleClick | MacroRepeat | Disabled

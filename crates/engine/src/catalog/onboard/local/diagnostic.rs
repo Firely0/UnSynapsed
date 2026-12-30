@@ -8,10 +8,9 @@ fn special_keys(pid: u16) -> bool {
         return false;
     };
     inputs::mode_tx(pid).is_some()
-        && p.layout()
-            .buttons
-            .iter()
-            .any(|b| b.assignment_allowed(p) && inputs::route(p, b) == Some(Route::Special))
+        && p.layout().buttons.iter().any(|b| {
+            b.assignment_allowed(p) && matches!(inputs::route(p, b), Some(Route::Special(_)))
+        })
 }
 
 pub fn special_input_diagnostic(pid: u16) -> Option<String> {

@@ -113,6 +113,10 @@ pub(super) fn special_width(pid: u16, desc: &[u8]) -> Option<usize> {
 }
 
 impl MouseKeys {
+    pub(super) fn simultaneous(&self) -> bool {
+        self.0 >= 2
+    }
+
     pub(super) fn layout(pid: u16, desc: &[u8]) -> Option<Self> {
         if !legacy_mouse(pid) {
             return None;
@@ -240,6 +244,7 @@ mod tests {
                 let mut desc = KEYS;
                 desc[18] = n;
                 let layout = MouseKeys::layout(pid, &desc).unwrap();
+                assert_eq!(layout.simultaneous(), n > 1);
                 let mut report = vec![0; n as usize + 1];
                 report[0] = 4;
                 report[1] = 0x21;

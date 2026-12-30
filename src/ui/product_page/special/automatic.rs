@@ -124,6 +124,7 @@ impl App {
             .products
             .get(&p.model)
             .is_some_and(|s| plan.requested_with(s, linked));
+        let needs_standard = shift && !preview && plan.awaits_standard(p, &self.library, ids);
         let dormant =
             !preview && !linked && plan.awaits_modifier(p, &self.library, self.local_stick_mode(p));
         if !self.stop_playback(p.pid) || !self.save_local_approval(p.pid, plan) {
@@ -135,6 +136,8 @@ impl App {
         );
         self.hardware.message = if preview {
             "Preview saved. This edit is inactive."
+        } else if needs_standard {
+            "Save a supported Standard assignment first"
         } else if dormant {
             self.keypad_shift_hint(p)
         } else if !approved {

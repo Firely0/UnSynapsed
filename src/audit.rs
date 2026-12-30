@@ -87,7 +87,7 @@ fn connection(p: &Product) -> Value {
             let control = match catalog::onboard::inputs::route(p, b)? {
                 Route::Stick(false) => "stick-4",
                 Route::Stick(true) => "stick-8",
-                Route::Special => "special",
+                Route::Special(_) => "special",
                 Route::Cooling(_) => "cooling-button",
                 Route::Pod(_) => "pod-gesture",
                 r @ Route::Keypad(_) if r.pulse() => "keypad-wheel",

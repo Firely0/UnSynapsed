@@ -27,22 +27,53 @@ fn index(rules: &[Rule], trigger: Trigger) -> usize {
 }
 
 #[test]
-fn only_holdable_tartarus_controls_offer_the_modifier() {
+fn only_independently_holdable_controls_offer_the_modifier() {
     let mut models = std::collections::BTreeSet::new();
+    let mut private = std::collections::BTreeSet::new();
+    let mut holds = std::collections::BTreeSet::new();
     for p in PRODUCTS.values() {
         for b in &p.layout().buttons {
             let Some(route) = inputs::route(p, b) else {
                 continue;
             };
-            let supported = matches!(p.model, 0x22b | 0x244)
-                && matches!(route, Route::Keypad(_) | Route::Stick(_));
-            assert_eq!(route.local_layers(p.model), supported);
+            let special = matches!(route, Route::Special(_))
+                && b.editable(p)
+                && crate::product::defaults::menu(p.model, &b.id)
+                    .is_some_and(|m| !m.locked && m.has("RAZER_HYPERSHIFT"));
+            let supported = special
+                || matches!(
+                    (p.model, route),
+                    (0x50 | 0x53 | 0x22b | 0x244, Route::Keypad(_))
+                        | (0x22b | 0x244 | 0x2eb, Route::Stick(_))
+                );
+            assert_eq!(
+                route.local_layers(p.model),
+                supported,
+                "{:04x} {}",
+                p.pid,
+                b.id
+            );
+            if special {
+                private.insert((p.model, &b.id));
+                if route.local_modifier(p.model) {
+                    holds.insert((p.model, &b.id));
+                }
+            }
             if supported {
                 models.insert(p.model);
             }
             assert_eq!(
                 validate_layer(p, route, false, &modifier(), &[]).is_ok(),
-                supported && !route.pulse()
+                supported
+                    && !route.pulse()
+                    && (p.model != 0x2eb || route != Route::Stick(true))
+                    && !matches!(
+                        p.model,
+                        0x287 | 0x2a5 | 0x2c5 | 0x2cc | 0x2cd | 0x2d4 | 0x2f0
+                    ),
+                "{:04x} {}",
+                p.pid,
+                b.id
             );
             assert!(validate_layer(p, route, true, &modifier(), &[]).is_err());
             assert_eq!(
@@ -51,7 +82,197 @@ fn only_holdable_tartarus_controls_offer_the_modifier() {
             );
         }
     }
-    assert_eq!(models, [0x22b, 0x244].into());
+    assert_eq!(models.len(), 28);
+    assert_eq!((private.len(), holds.len()), (93, 86));
+    for p in PRODUCTS.values() {
+        assert_eq!(inputs::layer_target(p.model), models.contains(&p.model));
+    }
+}
+
+#[test]
+fn private_snapshots_select_the_right_layer_and_stop_on_a_native_media_duplicate() -> Result<()> {
+    let pid = 0x228;
+    let p = &PRODUCTS[&pid];
+    let mut lib = Library::default();
+    layer(&mut lib, pid, false).insert("DKM_KBMK_01".into(), modifier());
+    layer(&mut lib, pid, true).insert("DKM_KBMK_02".into(), key(6));
+    let mut auto = Automatic::default();
+    auto.record(p, &lib, false, &["DKM_KBMK_01"])?;
+    assert!(selected_rules(p, &lib, false, Some(&auto)).0.is_empty());
+    auto.record_layer(p, &lib, false, &["DKM_KBMK_02"], true)?;
+    let (rules, errors, _) = selected_rules(p, &lib, false, Some(&auto));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rules.len(), 2);
+    let target = &rules[index(&rules, Trigger::Special(0x55))].program;
+    assert_eq!(target.standard(), &Program::Direct(player::Key::Media(205)));
+    let ctl = Control::automatic(3);
+    ctl.select_auto(0, None);
+    ctl.isolated.store(true, Ordering::Release);
+    ctl.activate_auto();
+    let out = Log::default();
+    let mut player = Player::new(&out, rules.len());
+    let mut gates = [Gate::default(), Gate::default()];
+    for keys in [&[0x55, 0x54][..], &[0x55], &[]] {
+        dispatch(
+            &rules,
+            &mut gates,
+            &ctl,
+            Some(&mut player),
+            Signal::Special,
+            Sample::Keys(keys),
+        )?;
+    }
+    assert_eq!(*out.0.borrow(), [(6, true), (6, false)]);
+    assert!(
+        dispatch(
+            &rules,
+            &mut gates,
+            &ctl,
+            Some(&mut player),
+            Signal::Consumer,
+            Sample::Media(5)
+        )
+        .is_err()
+    );
+    assert!(
+        Control::automatic(3)
+            .open_inputs(
+                pid,
+                &rules,
+                |_| Ok(None),
+                |_| Ok(()),
+                |_, code| (code == 0x54).then_some("Missing modifier")
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_and_device_only_defaults_require_a_reviewed_standard_assignment() -> Result<()> {
+    for (pid, modifier_id, id) in [(0x5c, "DKM_M_01", "DKM_M_02"), (0x2c6, "DKM_D2", "DKM_03")] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        layer(&mut lib, pid, false).insert(modifier_id.into(), modifier());
+        layer(&mut lib, pid, false).insert(id.into(), key(7));
+        layer(&mut lib, pid, true).insert(id.into(), key(8));
+        let mut plan = Automatic::default();
+        plan.record(p, &lib, false, &[modifier_id])?;
+        plan.record_layer(p, &lib, false, &[id], true)?;
+        assert!(plan.awaits_standard(p, &lib, &[id]));
+        let (rules, issues, _) = selected_rules(p, &lib, false, Some(&plan));
+        assert!(rules.is_empty());
+        assert!(issues[0].contains("Standard assignment"));
+        plan.record(p, &lib, false, &[id])?;
+        assert!(!plan.awaits_standard(p, &lib, &[id]));
+        let (rules, issues, _) = selected_rules(p, &lib, false, Some(&plan));
+        assert!(issues.is_empty());
+        let program =
+            &rules[index(&rules, Trigger::Special(reports::code(pid, id).unwrap()))].program;
+        assert_eq!(program.standard(), &Program::Chord(vec![7]));
+        assert_eq!(program.layer(true), &Program::Chord(vec![8]));
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_mouse_layers_restore_number_keys_instead_of_tartarus_keys() -> Result<()> {
+    for pid in [0x50, 0x53] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        layer(&mut lib, pid, false).insert("KEY_1".into(), modifier());
+        for &(name, ..) in &keypad::switches(pid)[1..] {
+            layer(&mut lib, pid, true).insert(name.into(), key(4));
+        }
+        let (rules, errors, _) = playback_rules(p, &lib, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rules.len(), keypad::switches(pid).len());
+        for (n, &(_, usage, _)) in keypad::switches(pid).iter().enumerate().skip(1) {
+            let program = &rules[index(&rules, Trigger::Keypad(n as u8))].program;
+            assert_eq!(program.standard(), &Program::Chord(vec![usage]));
+            assert_eq!(program.layer(true), &Program::Chord(vec![4]));
+        }
+        let mut gates = Vec::<Gate>::new();
+        gates.resize_with(rules.len(), Default::default);
+        let ctl = Control::automatic((1 << rules.len()) - 1);
+        ctl.select_auto(0, None);
+        ctl.isolated.store(true, Ordering::Release);
+        ctl.activate_auto();
+        let out = Log::default();
+        let mut player = Player::new(&out, rules.len());
+        for (n, down) in [(0, true), (5, true), (0, false), (5, false), (5, true)] {
+            dispatch(
+                &rules,
+                &mut gates,
+                &ctl,
+                Some(&mut player),
+                Signal::Keypad,
+                Sample::Button(n, down),
+            )?;
+        }
+        player.release_all()?;
+        assert_eq!(
+            *out.0.borrow(),
+            [(4, true), (4, false), (35, true), (35, false)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn both_stick_axes_can_arrive_together_and_diagonals_follow_only_external_holds() -> Result<()> {
+    let pid = 0x2eb;
+    let p = &PRODUCTS[&pid];
+    assert!(supported(pid));
+    let mut lib = Library::default();
+    layer(&mut lib, pid, false).insert("KEY_UP_ARROW".into(), modifier());
+    layer(&mut lib, pid, true).insert("KEY_LEFT_ARROW".into(), key(6));
+    let (rules, errors, _) = playback_rules(p, &lib, false);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rules.len(), 4);
+    let mut gates = Vec::<Gate>::new();
+    gates.resize_with(rules.len(), Default::default);
+    let ctl = Control::automatic(15);
+    ctl.select_auto(0, None);
+    ctl.isolated.store(true, Ordering::Release);
+    ctl.activate_auto();
+    let out = Log::default();
+    let mut player = Player::new(&out, rules.len());
+    for raw in [
+        &[11, 0xfb, 0x80, 0, 0xfc, 0x7f, 0xff][..],
+        &[11, 0xfb, 0x80, 0],
+        &[11, 0, 0, 0],
+    ] {
+        dispatch(
+            &rules,
+            &mut gates,
+            &ctl,
+            Some(&mut player),
+            Signal::Stick,
+            Sample::Dirs(stick::decode_all(raw, false).unwrap()),
+        )?;
+    }
+    assert_eq!(*out.0.borrow(), [(6, true), (6, false)]);
+    layer(&mut lib, pid, true).insert("KEY_UP_LEFT_ARROW".into(), key(7));
+    let mut plan = Automatic::default();
+    plan.record_layer(p, &lib, true, &["KEY_UP_LEFT_ARROW"], true)?;
+    assert!(plan.awaits_modifier(p, &lib, true));
+    assert!(selected_rules(p, &lib, true, Some(&plan)).0.is_empty());
+    let linked = plan.with_links(
+        [Chord {
+            usage: 104,
+            mods: 0,
+        }]
+        .into(),
+        None,
+    );
+    let (rules, errors, _) = selected_rules(p, &lib, true, Some(&linked));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(rules.len(), 8);
+    let dir = &rules[index(&rules, Trigger::Stick("KEY_UP_LEFT_ARROW"))].program;
+    assert_eq!(dir.standard(), &Program::Chord(vec![0x4a]));
+    assert_eq!(dir.layer(true), &Program::Chord(vec![7]));
+    Ok(())
 }
 
 #[test]
@@ -364,7 +585,7 @@ fn keypad_layer_changes_do_not_interrupt_other_switches() -> Result<()> {
 
 #[test]
 fn inter_device_holds_only_enable_approved_keys_and_release_the_pressed_layer() -> Result<()> {
-    for pid in [0x022b, 0x0244] {
+    for pid in [0x022b, 0x0244, 0x50, 0x53] {
         let p = &PRODUCTS[&pid];
         let mut lib = Library::default();
         layer(&mut lib, pid, false).insert("KEY_2".into(), key(7));

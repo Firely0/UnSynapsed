@@ -209,6 +209,7 @@ fn check_assignment(
         ensure!(
             !shift
                 && a.name.is_none()
+                && keymaps::supported(p.model)
                 && route.is_some_and(|r| {
                     r.local_layers(p.model) && !(r.pulse() && matches!(action, Action::Hold(_)))
                 }),

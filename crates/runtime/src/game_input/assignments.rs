@@ -118,7 +118,12 @@ impl Config {
         // session still belongs to the actual connection, including in a pair.
         let pid = sources.and_then(|s| s.live).map_or(p.pid, |(pid, _)| pid);
         table.profiles.push((pid, set.selected.clone()));
-        let keypad = crate::product::keymaps::supported(p.model);
+        let keypad = crate::catalog::onboard::keypad::supported(p.model);
+        let pad_switch = |key| {
+            keypad
+                && (!crate::catalog::onboard::keypad::side(p.model)
+                    || !pointer::Button::source(key))
+        };
         let mut modifiers = Vec::new();
         for b in &p.layout().buttons {
             // A numbered plate switch may already emit another key or
@@ -211,18 +216,20 @@ impl Config {
                     }
                 }
             }
+            // The two legacy mouse pads share the number-key backend.
+            // Keep ordinary pointer buttons on their original route.
             for (i, layer) in layers.iter().enumerate() {
                 let shift = i == 1;
                 let Some(a) = layer.get(&b.id) else { continue };
                 let standard = table.routing.get(&key).and_then(|r| r[0]);
                 if !row.editable(p, b, shift)
-                    || (keypad && shift && standard == Some(Output::Shift))
+                    || (pad_switch(key) && shift && standard == Some(Output::Shift))
                 {
                     continue;
                 }
                 // An explicit native key on the secondary layer overrides a
                 // remapped Standard key. An absent assignment inherits it.
-                let pass = keypad
+                let pass = pad_switch(key)
                     && shift
                     && matches!(standard, Some(Output::Program(_)))
                     && a.name.is_none()
@@ -269,6 +276,9 @@ impl Config {
             // modifier key) for the whole foreground application.
             if !table.routing.values().any(|r| r[1].is_some()) {
                 for (key, label) in modifiers.into_iter().rev() {
+                    if !pad_switch(key) {
+                        continue;
+                    }
                     table.routing.remove(&key);
                     table.labels.remove(label);
                     table.skipped.push(format!(
@@ -277,7 +287,10 @@ impl Config {
                     ));
                 }
             }
-            for outputs in table.routing.values().filter(|r| r[1].is_some()) {
+            for (&key, outputs) in &table.routing {
+                if !pad_switch(key) || outputs[1].is_none() {
+                    continue;
+                }
                 for out in outputs.iter().flatten() {
                     if let Output::Program(i) = out {
                         table.layered_actions.push(*i);
@@ -696,6 +709,38 @@ mod tests {
                     .iter()
                     .any(|reason| reason.ends_with("No linked action uses Hypershift"))
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mouse_pad_without_a_supported_shift_target_leaves_the_number_key_alone() -> Result<()> {
+        for pid in [0x50, 0x53] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_1".into(), assigned(ActionKind::HyperShift, 1));
+            layers[1].insert("KEY_2".into(), assigned(ActionKind::ProfileSlot, 1));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(!config.uses(30) && !config.uses(31));
+            assert!(config.empty() && config.assigned().is_empty());
+            assert!(
+                config
+                    .skipped()
+                    .iter()
+                    .any(|reason| reason.ends_with("No linked action uses Hypershift"))
+            );
+
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_2".into(), assigned(ActionKind::Shortcut, 7));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(!config.uses(30) && config.uses(31));
+            assert_eq!(config.assignments.routing[&31][1], None);
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[1].insert("KEY_2".into(), assigned(ActionKind::Shortcut, 31));
+            let active = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(active.uses(30) && active.uses(31));
+            assert_eq!(active.assignments.routing[&31][1], Some(Output::Original));
         }
         Ok(())
     }

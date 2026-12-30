@@ -718,7 +718,7 @@ impl App {
     }
 
     fn local_assignment_picker(&mut self, ui: &mut Ui, p: &Product, eight: bool) {
-        let shift = self.product.layer == 1 && crate::product::keymaps::supported(p.model);
+        let shift = self.product.layer == 1 && inputs::layer_target(p.model);
         let entries = self
             .library
             .products
@@ -734,6 +734,7 @@ impl App {
                         continue;
                     };
                     if !b.assignment_allowed(p)
+                        || (shift && !route.local_layers(p.model))
                         || self.shift_key_at(p, b, shift, None)
                         || matches!(route, Route::Stick(mode) if mode != eight)
                     {
@@ -742,9 +743,9 @@ impl App {
                     let custom = entries.is_some_and(|map| map.contains_key(&b.id))
                         || !shift && super::analog::saved(&self.library, p, b).is_some();
                     let mut label = hand::caption(p, b);
-                    if custom && route == Route::Special {
-                        let (output, _, _) = self.action_at(p, b, false, None);
-                        let status = if self.inactive_special(p, b, None) {
+                    if custom && matches!(route, Route::Special(_)) {
+                        let (output, _, _) = self.action_at(p, b, shift, None);
+                        let status = if self.inactive_special(p, b, shift, None) {
                             trf!("Saved, inactive · {0}", output)
                         } else {
                             output
@@ -956,7 +957,28 @@ fn special_picker_keeps_saved_actions_visible_and_respects_a_dirty_drawer() {
             frame(vec![Event::PointerMoved(pos), event(true)]);
             frame(vec![event(false)]);
         };
+        // The local picker follows the active layer. An edit on one
+        // layer must never replace the saved assignment on the other.
+        let alt = crate::hotkeys::Chord {
+            usage: 110,
+            mods: 1,
+        }
+        .binding();
+        let set = app.library.products.get_mut(&p.model).unwrap();
+        set.entries.get_mut(&set.selected).unwrap()[1].insert(
+            "DKM_M_02".into(),
+            Assignment {
+                binding: alt.clone(),
+                name: None,
+            },
+        );
         app.product.layer = 1;
+        click(&mut app, "Assign a control");
+        click(&mut app, "F19");
+        assert_eq!(app.product.layer, 1);
+        assert_eq!(app.product.draft.binding, alt);
+        app.close_binding();
+        app.product.layer = 0;
         click(&mut app, "Assign a control");
         click(&mut app, "F20");
         assert_eq!(app.product.layer, 0);

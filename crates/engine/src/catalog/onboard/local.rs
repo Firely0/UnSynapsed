@@ -143,14 +143,16 @@ fn compile_layer(
     use crate::bindings::ActionKind;
     if a.binding.kind == ActionKind::HyperShift {
         ensure!(
-            !shift && route.local_layers(model) && !route.pulse() && a.name.is_none(),
-            "Choose a keypad button for this switch."
+            !shift && route.local_modifier(model) && a.name.is_none(),
+            "Choose an action supported by local playback"
         );
         a.binding.encode()?;
         return Ok(Program::Modifier);
     }
     ensure!(
-        !shift || route.local_layers(model) && a.binding.kind != ActionKind::LocalKeymap,
+        (!shift || route.local_layers(model))
+            && (a.binding.kind != ActionKind::LocalKeymap
+                || !shift && crate::product::keymaps::supported(model)),
         "Choose an action supported by local playback"
     );
     compile(route, a, macros)
@@ -214,8 +216,7 @@ fn trigger(
             up: b.input == "ScrollUp",
             increment,
         },
-        Route::Special => {
-            let code = reports::code(p.model, &b.id).expect("verified code");
+        Route::Special(code) => {
             if crate::catalog::switchblade::supported(p.pid) {
                 Trigger::Dynamic(code)
             } else {
@@ -243,12 +244,28 @@ fn rules_for(
     // The modifier may be local or linked. Each shifted key still needs
     // its own approval, independent of the source of the modifier.
     if rules.iter().any(|r| r.program == Program::Modifier)
-        || auto.is_some_and(Automatic::linked) && crate::product::keymaps::supported(p.model)
+        || auto.is_some_and(Automatic::linked) && inputs::layer_target(p.model)
     {
         let (secondary, errors) = rules_for_layer(p, set, name, macros, eight, auto, true);
         issues.extend(errors);
         for alt in secondary {
-            maps::add_shift(&mut rules, alt);
+            let label = alt.input;
+            if let Err(e) = maps::add_shift(p.model, &mut rules, alt) {
+                issues.push(format!("{label} · {e}"));
+            }
+        }
+        // A key may have no target left after clearance, a profile change
+        // or an imported action losing approval. Leave its native action alone.
+        if !rules
+            .iter()
+            .any(|r| matches!(r.program, Program::Layers(_)))
+        {
+            rules.retain(|r| {
+                !matches!(
+                    (r.trigger, &r.program),
+                    (Trigger::Special(_), Program::Modifier)
+                )
+            });
         }
     }
     (rules, issues)
@@ -557,7 +574,7 @@ impl Session {
         let mut control = Control::automatic(automatic);
         if let Some(plan) = auto
             && plan.linked()
-            && crate::product::keymaps::supported(p.model)
+            && inputs::layer_target(p.model)
         {
             control.links = Some(ShiftLinks::new(plan));
         }
@@ -633,8 +650,7 @@ impl Session {
                 && (!crate::product::keymaps::supported(self.model)
                     || self.bank.as_deref() == crate::product::keymaps::member(p, name).map(|_| p))
                 && p.entries[name][0] == self.assignments[0]
-                && (!crate::product::keymaps::supported(self.model)
-                    || p.entries[name][1] == self.assignments[1])
+                && (!inputs::layer_target(self.model) || p.entries[name][1] == self.assignments[1])
                 && p.preferences.get(name).and_then(Mappings::get) == self.switches.as_ref()
                 && inputs::stick_preference_for(&PRODUCTS[&self.model], p, name)
                     .is_none_or(|mode| mode == self.eight)
@@ -664,7 +680,7 @@ impl Session {
     }
     /// A listener can test or replace only a subset of the saved controls.
     /// Match the device's report code, never its translated button label.
-    pub fn playing_special(&self, lib: &Library, id: &str) -> bool {
+    pub fn playing_special(&self, lib: &Library, id: &str, shift: bool) -> bool {
         let Some(code) = reports::code(self.model, id) else {
             return false;
         };
@@ -672,11 +688,16 @@ impl Session {
         self.playing()
             && !self.state.cancel.load(Ordering::Acquire)
             && self.worker.as_ref().is_some_and(|w| !w.is_finished())
-            && self
-                .rules
-                .iter()
-                .enumerate()
-                .any(|(i, rule)| armed & (1 << i) != 0 && rule.trigger == Trigger::Special(code))
+            && self.rules.iter().enumerate().any(|(i, rule)| {
+                armed & (1 << i) != 0
+                    && rule.trigger == Trigger::Special(code)
+                    && match &rule.caption {
+                        Caption::Layers(layers) => {
+                            !matches!(layers[usize::from(shift)], Caption::Default(_))
+                        }
+                        _ => !shift,
+                    }
+            })
             && self.current(lib)
     }
     pub fn wheels(&self) -> u32 {
@@ -1082,6 +1103,11 @@ fn listen(
             for (i, rule) in rules.iter().enumerate() {
                 if replace & (1 << i) != 0 {
                     device.require_vendor(rule.trigger)?;
+                    if matches!(rule.trigger, Trigger::Special(_))
+                        && rule.program == Program::Modifier
+                    {
+                        device.require_simultaneous_keys()?;
+                    }
                 }
             }
             prepared = Some(player::prepare(rules, replace)?);

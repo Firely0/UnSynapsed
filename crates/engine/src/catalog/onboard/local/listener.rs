@@ -258,6 +258,20 @@ impl Listener {
         }
     }
 
+    pub(super) fn require_simultaneous_keys(&self) -> Result<()> {
+        // Ordinary DKM arrays have at least 15 entries. The two legacy
+        // mouse protocols also allow a single entry, which cannot report
+        // a modifier and its target in the same snapshot.
+        ensure!(
+            self.sources
+                .iter()
+                .filter_map(|s| s.mouse_keys.as_ref())
+                .all(reports::MouseKeys::simultaneous),
+            "This connection cannot report two special keys held together. Use a shortcut to hold Hypershift."
+        );
+        Ok(())
+    }
+
     pub(super) fn require_vendor(&self, trigger: Trigger) -> Result<()> {
         let available = self.available();
         match trigger {
