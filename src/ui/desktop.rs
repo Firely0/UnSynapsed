@@ -1098,6 +1098,36 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
+    pub(in crate::ui) fn usb_access_command(ui: &mut Ui, name: Option<String>, setup: String) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(name) = name {
+                ui.label(name);
+            }
+            let copied = ui.make_persistent_id("copied");
+            let now = ui.input(|i| i.time);
+            if command(ui, tr("Copy setup command")).clicked() {
+                ui.ctx().copy_text(setup.clone());
+                ui.data_mut(|d| d.insert_temp(copied, now + 3.));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(3));
+            }
+            if ui
+                .data(|d| d.get_temp::<f64>(copied))
+                .is_some_and(|end| end > now)
+            {
+                ui.colored_label(GREEN, tr("Copied"));
+            }
+        });
+        ui.collapsing(tr("Review command"), |ui| {
+            ui.add(
+                Label::new(RichText::new(setup).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     fn linux_permission_row(
         ui: &mut Ui,
         pid: u16,
@@ -1105,53 +1135,25 @@ impl App {
         extra: Option<crate::catalog::units::access::Permission>,
     ) {
         use crate::catalog::units::access;
-        fn show_command(ui: &mut Ui, name: Option<String>, setup: String) {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(name) = name {
-                    ui.label(name);
-                }
-                let copied = ui.make_persistent_id("copied");
-                let now = ui.input(|i| i.time);
-                if command(ui, tr("Copy setup command")).clicked() {
-                    ui.ctx().copy_text(setup.clone());
-                    ui.data_mut(|d| d.insert_temp(copied, now + 3.));
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs(3));
-                }
-                if ui
-                    .data(|d| d.get_temp::<f64>(copied))
-                    .is_some_and(|end| end > now)
-                {
-                    ui.colored_label(GREEN, tr("Copied"));
-                }
-            });
-            ui.collapsing(tr("Review command"), |ui| {
-                ui.add(
-                    Label::new(RichText::new(setup).monospace())
-                        .wrap()
-                        .selectable(true),
-                );
-            });
-        }
         ui.push_id(pid, |ui| {
             let label = format!("{} · 1532:{pid:04X}", PRODUCTS[&pid].name);
             if let Some(access::Permission::WholeUsb(rule)) = extra {
                 ui.label(label);
                 caption(ui, tr("Linux provides no control interface for this keyboard. This rule gives apps in your desktop session access to the entire USB device, including key input."));
-                show_command(ui, None, rule);
+                Self::usb_access_command(ui, None, rule);
             } else {
-                show_command(ui, Some(label), setup);
+                Self::usb_access_command(ui, Some(label), setup);
                 if let Some(access::Permission::DpiButtons(rule)) = extra {
                     ui.collapsing(tr("DPI button access"), |ui| {
                         caption(ui, tr("Only needed for local playback. This also lets apps in your desktop session read keystrokes from this mouse model."));
-                        ui.push_id("dpi", |ui| show_command(ui, None, rule));
+                        ui.push_id("dpi", |ui| Self::usb_access_command(ui, None, rule));
                     });
                 }
             }
             if let Some(pairing) = access::pairing_commands(pid) {
                 ui.collapsing(tr("Pairing permissions"), |ui| {
                     caption(ui, tr("Only needed to pair a device. This also lets apps in your desktop session read keystrokes and mouse input from this receiver."));
-                    ui.push_id("pairing", |ui| show_command(ui, None, pairing));
+                    ui.push_id("pairing", |ui| Self::usb_access_command(ui, None, pairing));
                 });
             }
         });

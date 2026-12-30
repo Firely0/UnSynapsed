@@ -345,10 +345,16 @@ For a second layer in the same keymap, select **Standard**. Assign a key you can
 **Use the mouse’s own Hypershift button on the keypad too** · Leave the mouse button assigned to **Hypershift**. If you previously assigned a function key or **Inter-Device** to that button, switch it back first.
 
 1. Save a **Hypershift** assignment locally on the keypad. Open the keypad’s **Customize > Local playback > Mouse Hypershift**.
-2. Choose **Check** for the mouse and connection you’re using. Press and release its Hypershift button within 20 seconds. This only checks for the mouse’s button signal.
+2. Choose **Check** for the mouse and connection you’re using. Wait for the press prompt, then press and release the mouse’s Hypershift button within 20 seconds. If you held the button while the check was opening, let go first.
 3. Choose **Link Hypershift** once the app detects both events. Keep UnSynapsed running. The link stays on this computer across restarts. Repeat for another keypad, or choose **Unlink Hypershift** to stop following the mouse.
 
-The check is available on select Naga and Basilisk connections. A dock must identify a single awake mouse with no other paired device. Some firmware switches layers internally without reporting the hold. If the check times out, the app leaves the link and mouse unchanged. If you change connections, including moving to a different USB port on some systems, unlink the old mouse and check again. If a release is lost, the keypad stops following the hold after two minutes. Release and press again to resume.
+The check is available on select Naga and Basilisk connections. A shared receiver must identify a single awake mouse with no other paired device. The result stays on the page while the same devices and profile are active. A failed check leaves the link and mouse unchanged. If the interface opens but no special button reports arrive, check that holding the button actually shifts another assignment on the mouse. Some firmware switches layers internally without reporting the hold to the computer.
+
+On Linux the button interface can need separate permission even when mouse settings work. If **Check** reports access denied and shows **Linux device permissions**, expand it and review the optional command. It grants apps in the active desktop session access to that model’s button interface, which can also carry keystrokes. Only use it on a trusted computer. Run the command, reconnect the USB device and check again.
+
+Unlinking a mouse leaves the Linux permission in place. It also applies to matching receivers and devices paired to them later. To revoke it, remove the matching `70-unsynapsed-xxxx-hypershift.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect. Leave the normal control rule in place.
+
+If you change connections, including moving to a different USB port on some systems, unlink the old mouse and check again. If a release is lost, the keypad stops following the hold after two minutes. Release and press again to resume.
 
 **Use a shortcut instead** · To shift only the keypad, assign **Inter-Device > your keypad · Hold Hypershift** to a mouse button or set an unmodified function key under **App Shortcuts**. Any device sending that key can trigger it. On Wayland, approve the shortcut when prompted. Both methods require local playback on the keypad.
 

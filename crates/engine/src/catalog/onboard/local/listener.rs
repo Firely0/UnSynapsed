@@ -133,6 +133,14 @@ fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>
 /// multiplex other report IDs, which are ignored without decoding them.
 pub(super) struct MouseInput(Device);
 impl MouseInput {
+    #[cfg(target_os = "linux")]
+    pub(super) fn open(
+        pid: u16,
+    ) -> std::result::Result<(Self, Option<super::mouse_shift::Problem>), super::mouse_shift::Problem>
+    {
+        super::mouse_shift::linux::open(pid).map(|(d, hint)| (Self(d), hint))
+    }
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn open(pid: u16) -> Result<Self> {
         let accept = |d: &[u8]| {
             if reports::accepts_snapshot(d, 4, |n| n == 15) {

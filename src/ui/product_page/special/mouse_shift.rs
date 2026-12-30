@@ -3,7 +3,7 @@
 //! the link. The same live observer can serve more than one keypad.
 use super::*;
 use crate::catalog::{
-    onboard::local::mouse_shift::{Hold, Source, Status, Watch},
+    onboard::local::mouse_shift::{Check as Progress, Hold, Problem, Source, Status, Watch},
     units::Unit,
 };
 use std::{
@@ -11,12 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHECK_TIME: Duration = Duration::from_secs(20);
 struct Check {
     target: Unit,
     profile: String,
     mouse: Source,
     started: Instant,
+    progress: Progress,
 }
 #[derive(Default)]
 pub(in crate::ui) struct MouseShifts {
@@ -37,7 +37,43 @@ fn source_name(pid: u16, usb: u16) -> String {
         };
         format!("{mouse} · {connection} {usb:04X}")
     } else {
-        format!("{mouse} · {}", endpoint.name)
+        format!("{mouse} · {} {usb:04X}", endpoint.name)
+    }
+}
+
+fn check_problem(ui: &mut Ui, problem: Problem) {
+    caption(
+        ui,
+        tr(match problem {
+            Problem::Open => {
+                "No compatible input reports available. Check the connection, device mode and input permissions."
+            }
+            Problem::Lost => {
+                "Cannot read the mouse buttons. Check USB access and reconnect the mouse."
+            }
+            Problem::Silent => {
+                "The mouse button interface opened, but no special button reports arrived."
+            }
+            Problem::OtherButton => "Button reports arrived, but none confirmed Hypershift.",
+            Problem::NoRelease => {
+                "Hypershift was pressed, but no release was detected. Release the button and retry."
+            }
+            #[cfg(target_os = "linux")]
+            Problem::Denied(_) => {
+                "Linux denied access to this mouse’s button reports. Check USB input permissions."
+            }
+            #[cfg(target_os = "linux")]
+            Problem::Driver => {
+                "OpenRazer may be converting the mouse button reports to keystrokes."
+            }
+        }),
+    );
+    #[cfg(target_os = "linux")]
+    if let Problem::Denied(Some(rule)) = problem {
+        ui.collapsing(tr("Linux device permissions"), |ui| {
+            caption(ui, tr("This optional rule lets apps in your desktop session read keystrokes and mouse input from this USB interface. Only use it on a trusted computer. Reconnect the device after running the command."));
+            App::usb_access_command(ui, None, rule.command());
+        });
     }
 }
 
@@ -130,7 +166,7 @@ impl App {
         }
         let sources = self.shift_sources();
         let mut needed = BTreeSet::new();
-        if let Some(test) = &self.mouse_shifts.check {
+        if let Some(mut test) = self.mouse_shifts.check.take() {
             let pid = test.target.pid;
             let active = self.page == Screen::Product
                 && self.product.opened(pid)
@@ -141,18 +177,23 @@ impl App {
                     .get(&pid)
                     .is_none_or(local::Session::automatic)
                 && self.hardware.arrivals.get(&pid) == Some(&test.target)
-                && self
-                    .shift_target(pid)
-                    .is_some_and(|(a, name)| !a.paused && name == test.profile)
+                && self.shift_target(pid).is_some_and(|(a, name)| {
+                    !a.paused && a.mouse_shift.is_none() && name == test.profile
+                })
                 && sources.contains(&test.mouse);
-            if !active || test.started.elapsed() >= CHECK_TIME {
-                self.mouse_shifts.check = None;
-                if active {
-                    self.info("No complete mouse Hypershift press and release was confirmed. The link is unchanged.");
+            if active {
+                if !test.progress.finished()
+                    && let Some(w) = self.mouse_shifts.watching.get(&test.mouse)
+                {
+                    test.progress = w.check(test.started);
                 }
-            } else {
-                needed.insert(test.mouse);
-                ctx.request_repaint_after(Duration::from_millis(65));
+                // Keep the result on this arrival and profile, not the input
+                // handle. An existing link on another keypad may still need it.
+                if !test.progress.finished() {
+                    needed.insert(test.mouse);
+                    ctx.request_repaint_after(Duration::from_millis(65));
+                }
+                self.mouse_shifts.check = Some(test);
             }
         }
         for (&pid, plan) in self.local_approvals() {
@@ -233,42 +274,62 @@ impl App {
             ui.label(format!("{label} · {}", tr(status)));
             if let Some((&source, watch)) = row
                 && watch.status() == Status::Unavailable
-                && command(ui, tr("Retry")).clicked()
             {
-                self.mouse_shifts.watching.remove(&source);
+                if let Progress::Failed(reason) = watch.check(Instant::now()) {
+                    check_problem(ui, reason);
+                }
+                if command(ui, tr("Retry")).clicked() {
+                    self.mouse_shifts.watching.remove(&source);
+                }
             }
             if command(ui, tr("Unlink Hypershift")).clicked() {
                 plan.mouse_shift = None;
                 self.save_mouse_link(pid, plan);
             }
-        } else if let Some(test) = self
-            .mouse_shifts
-            .check
-            .as_ref()
-            .filter(|t| t.target.pid == pid)
-        {
+        } else if let Some(test) = self.mouse_shifts.check.as_ref().filter(|t| {
+            t.target.pid == pid
+                && self.hardware.arrivals.get(&pid) == Some(&t.target)
+                && t.profile == profile
+                && candidates.contains(&t.mouse)
+        }) {
             ui.label(source_name(test.mouse.mouse(), test.mouse.usb()));
-            let watch = self.mouse_shifts.watching.get(&test.mouse);
-            let verified = watch.and_then(|w| w.verified(test.started));
-            if let Some(link) = verified {
-                if primary(
-                    ui,
-                    tr("Link Hypershift"),
-                    !self.product.preview && self.pending.is_none(),
-                ) {
-                    plan.mouse_shift = Some(link);
-                    self.save_mouse_link(pid, plan);
+            match test.progress {
+                Progress::Verified(link) => {
+                    if primary(
+                        ui,
+                        tr("Link Hypershift"),
+                        !self.product.preview && self.pending.is_none(),
+                    ) {
+                        plan.mouse_shift = Some(link);
+                        self.save_mouse_link(pid, plan);
+                    }
                 }
-            } else if watch.is_some_and(|w| w.status() == Status::Unavailable) {
-                caption(
-                    ui,
-                    tr("Cannot read the mouse buttons. Check USB access and reconnect the mouse."),
-                );
-            } else {
-                caption(
+                Progress::Opening => caption(ui, tr("Opening the mouse button interface…")),
+                Progress::Ready => caption(
                     ui,
                     tr("Press and release the mouse’s own Hypershift button within 20 seconds."),
-                );
+                ),
+                Progress::ReleaseFirst => {
+                    caption(ui, tr("Release the mouse button and try again."))
+                }
+                Progress::Held => caption(ui, tr("Hypershift held")),
+                Progress::Failed(problem) => {
+                    check_problem(ui, problem);
+                    if command(ui, tr("Retry")).clicked()
+                        && let Some(test) = self.mouse_shifts.check.as_mut()
+                    {
+                        test.started = Instant::now();
+                        test.progress = Progress::Opening;
+                        if self
+                            .mouse_shifts
+                            .watching
+                            .get(&test.mouse)
+                            .is_some_and(|w| w.status() == Status::Unavailable)
+                        {
+                            self.mouse_shifts.watching.remove(&test.mouse);
+                        }
+                    }
+                }
             }
             if command(ui, tr("Cancel")).clicked() {
                 self.mouse_shifts.check = None;
@@ -293,6 +354,7 @@ impl App {
                         profile,
                         mouse,
                         started: Instant::now(),
+                        progress: Progress::Opening,
                     });
                     break;
                 }
@@ -377,13 +439,36 @@ mod tests {
                 profile: "Default".into(),
                 mouse: app.shift_sources()[0],
                 started: Instant::now(),
+                progress: Progress::Opening,
             });
+            let shown = labels(&ctx, &mut app, pid);
+            assert!(shown.contains(tr("Opening the mouse button interface…")));
+            assert!(!shown.contains(tr(
+                "Press and release the mouse’s own Hypershift button within 20 seconds."
+            )));
+            app.mouse_shifts.check.as_mut().unwrap().progress = Progress::Ready;
             let shown = labels(&ctx, &mut app, pid);
             assert!(shown.contains(tr(
                 "Press and release the mouse’s own Hypershift button within 20 seconds."
             )));
             assert!(!shown.contains(tr("Link Hypershift")));
             assert!(app.mouse_hold(pid).is_none());
+            for issue in [
+                Problem::Open,
+                Problem::Silent,
+                Problem::OtherButton,
+                Problem::NoRelease,
+                Problem::Lost,
+                #[cfg(target_os = "linux")]
+                Problem::Denied(None),
+                #[cfg(target_os = "linux")]
+                Problem::Driver,
+            ] {
+                app.mouse_shifts.check.as_mut().unwrap().progress = Progress::Failed(issue);
+                let failed = labels(&ctx, &mut app, pid);
+                assert!(failed.contains(tr("Retry")));
+                assert!(!failed.contains(tr("Link Hypershift")));
+            }
             app.mouse_shifts.check = None;
         }
         Language::English.activate();
@@ -394,8 +479,13 @@ mod tests {
             target,
             profile: "Default".into(),
             mouse: app.shift_sources()[0],
-            started: Instant::now(),
+            started: Instant::now() - Duration::from_secs(65),
+            progress: Progress::Failed(Problem::Silent),
         });
+        app.poll_mouse_shifts(&ctx);
+        assert!(app.mouse_shifts.check.is_some());
+        assert!(app.mouse_shifts.watching.is_empty());
+        assert!(labels(&ctx, &mut app, pid).contains("no special button reports"));
         app.hardware
             .arrivals
             .insert(mouse, Unit::new(mouse, b"receiver", 3));

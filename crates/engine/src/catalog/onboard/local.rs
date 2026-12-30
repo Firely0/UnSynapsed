@@ -23,6 +23,8 @@ use std::{collections::BTreeSet, sync::Mutex};
 mod diagnostic;
 #[cfg(target_os = "linux")]
 pub(crate) mod dpi;
+#[cfg(target_os = "linux")]
+mod linux_input;
 mod listener;
 pub use diagnostic::special_input_diagnostic;
 mod maps;

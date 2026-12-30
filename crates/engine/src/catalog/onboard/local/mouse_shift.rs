@@ -2,6 +2,8 @@
 //! One observer can feed several local keypads. It has no output, input-mode,
 //! keyboard hook or feature-report access. Never infer a hold from a binding.
 use super::{PRODUCTS, listener::MouseInput};
+#[cfg(target_os = "linux")]
+pub(super) mod linux;
 use crate::catalog::units::{Scope, Unit};
 use crate::pairing::Inventory;
 use std::{
@@ -18,6 +20,7 @@ use std::{
 // can store Hypershift without announcing it to the host.
 const KEY: u8 = 89;
 const MAX_HOLD: Duration = Duration::from_secs(120);
+const CHECK_TIME: Duration = Duration::from_secs(20);
 
 /// A successful press/release check belongs to one model and connection.
 /// Permissions live in local playback preferences, never an imported profile.
@@ -41,13 +44,24 @@ pub struct Source {
     unit: Unit,
     mouse: u16,
 }
+fn supported_mouse(pid: u16) -> bool {
+    matches!(
+        pid,
+        0x00b9 | 0x00d3 | 0x00d4 | 0x00e2 | 0x00e3 | 0x00e7 | 0x00e8 | 0x00ea | 0x00eb
+    ) && PRODUCTS.get(&pid).is_some_and(|p| p.family == "Mouse")
+}
+
+fn shared_receiver(pid: u16) -> bool {
+    matches!(pid, 0x00a4 | 0x00b3 | 0x00cf | 0x00f1)
+}
+
 impl Source {
     pub fn identify(unit: Unit, slots: Option<&Inventory>) -> Option<Self> {
         if unit.bluetooth {
             return None;
         }
         let mouse = match unit.pid {
-            0x00a4 | 0x00b3 | 0x00cf | 0x00f1 => {
+            pid if shared_receiver(pid) => {
                 let list = slots.filter(|i| i.receiver == unit.pid && i.known())?;
                 let id = list.devices().next()?.pid;
                 // A second occupant can make this same report a keyboard's.
@@ -58,11 +72,7 @@ impl Source {
             }
             pid => pid,
         };
-        if !matches!(
-            mouse,
-            0x00b9 | 0x00d3 | 0x00d4 | 0x00e2 | 0x00e3 | 0x00e7 | 0x00e8 | 0x00ea | 0x00eb
-        ) || PRODUCTS.get(&mouse)?.family != "Mouse"
-        {
+        if !supported_mouse(mouse) {
             return None;
         }
         Some(Self { unit, mouse })
@@ -96,13 +106,73 @@ pub enum Status {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    Open,
+    Lost,
+    Silent,
+    OtherButton,
+    NoRelease,
+    #[cfg(target_os = "linux")]
+    Denied(Option<crate::catalog::units::access::MouseButtons>),
+    #[cfg(target_os = "linux")]
+    Driver,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Check {
+    #[default]
+    Opening,
+    Ready,
+    ReleaseFirst,
+    Held,
+    Verified(Link),
+    Failed(Problem),
+}
+impl Check {
+    pub fn finished(self) -> bool {
+        matches!(self, Self::Verified(_) | Self::Failed(_))
+    }
+}
+
+// Observe only the existence of a private report or the two edges of
+// Hypershift. A completed pair stays valid until the UI consumes it, even
+// when another press arrives between that release and the next repaint.
+struct Window {
+    request: Instant,
+    end: Instant,
+    evidence: Evidence,
+}
+#[derive(Clone, Copy)]
+enum Evidence {
+    None,
+    Other,
+    Down,
+    Pair,
+}
+impl Window {
+    fn observe(&mut self, now: Instant, down: bool, fresh: bool) {
+        if now < self.end {
+            self.evidence = match self.evidence {
+                Evidence::Pair => Evidence::Pair,
+                Evidence::Down if !down => Evidence::Pair,
+                Evidence::Down => Evidence::Down,
+                _ if fresh => Evidence::Down,
+                _ => Evidence::Other,
+            };
+        }
+    }
+}
+
 #[derive(Default)]
 struct SignalState {
     status: Status,
     pressed: Option<Instant>,
     // A press predating the observer or an expired hold must end first.
     ignore: bool,
-    checked: Option<Instant>,
+    window: Option<Window>,
+    failure: Option<Problem>,
+    silent_hint: Option<Problem>,
 }
 impl SignalState {
     fn status(&self, now: Instant) -> Status {
@@ -117,11 +187,41 @@ impl SignalState {
     }
     fn ready(&mut self) {
         self.ignore = self.pressed.take().is_some();
-        self.checked = None;
+        self.window = None;
         self.status = Status::Waiting;
     }
-    fn verified(&self, since: Instant) -> bool {
-        self.status == Status::Released && self.checked.is_some_and(|at| at >= since)
+    // Start only when the UI can show the press prompt. An existing
+    // listener can still be following this mouse for a different keypad.
+    fn check(&mut self, source: Source, request: Instant, now: Instant) -> Check {
+        if let Some(issue) = self.failure {
+            return Check::Failed(issue);
+        }
+        if self.status == Status::Opening {
+            return if now < request + CHECK_TIME {
+                Check::Opening
+            } else {
+                Check::Failed(Problem::Open)
+            };
+        }
+        if self.window.as_ref().is_none_or(|w| w.request != request) {
+            self.window = Some(Window {
+                request,
+                end: now + CHECK_TIME,
+                evidence: Evidence::None,
+            });
+        }
+        let window = self.window.as_ref().unwrap();
+        match window.evidence {
+            Evidence::Pair => Check::Verified(source.link()),
+            Evidence::Down if now >= window.end => Check::Failed(Problem::NoRelease),
+            Evidence::Other if now >= window.end => Check::Failed(Problem::OtherButton),
+            Evidence::None if now >= window.end => {
+                Check::Failed(self.silent_hint.unwrap_or(Problem::Silent))
+            }
+            Evidence::Down => Check::Held,
+            _ if self.ignore || self.pressed.is_some() => Check::ReleaseFirst,
+            _ => Check::Ready,
+        }
     }
     fn snapshot(&mut self, keys: &[u8], now: Instant) -> anyhow::Result<()> {
         // A Razer mouse uses a 15-byte array. Other lengths are distinct
@@ -130,21 +230,22 @@ impl SignalState {
             keys.len() == 15 && keys.iter().filter(|&&x| x == KEY).count() <= 1,
             "Unexpected special-key report"
         );
-        if keys.contains(&KEY) {
+        let down = keys.contains(&KEY);
+        if let Some(w) = &mut self.window {
+            w.observe(now, down, down && !self.ignore && self.pressed.is_none());
+        }
+        if down {
             if !self.ignore {
                 self.pressed.get_or_insert(now);
                 self.status = Status::Held;
             }
         } else {
             self.ignore = false;
-            if let Some(at) = self
+            self.status = if self
                 .pressed
                 .take()
-                .filter(|at| now.saturating_duration_since(*at) < MAX_HOLD)
+                .is_some_and(|at| now.saturating_duration_since(at) < MAX_HOLD)
             {
-                self.checked = Some(at);
-            }
-            self.status = if self.checked.is_some() {
                 Status::Released
             } else {
                 Status::Waiting
@@ -194,10 +295,13 @@ impl Watch {
             thread::Builder::new()
                 .name("mouse hypershift".into())
                 .spawn(move || {
-                    let _ = observe(source, &state, &cancel);
+                    let failure = observe(source, &state, &cancel)
+                        .err()
+                        .unwrap_or(Problem::Lost);
                     if let Ok(mut s) = state.lock() {
                         *s = SignalState {
                             status: Status::Unavailable,
+                            failure: Some(failure),
                             ..Default::default()
                         };
                     }
@@ -219,10 +323,14 @@ impl Watch {
             .lock()
             .map_or(Status::Unavailable, |s| s.status(Instant::now()))
     }
-    /// Only a complete press and release can enroll a new connection.
-    pub fn verified(&self, since: Instant) -> Option<Link> {
-        let s = self.signal.lock().ok()?;
-        s.verified(since).then(|| self.source.link())
+    pub fn check(&self, since: Instant) -> Check {
+        let Ok(mut s) = self.signal.lock() else {
+            return Check::Failed(Problem::Lost);
+        };
+        if s.failure.is_none() && self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+            return Check::Failed(Problem::Open);
+        }
+        s.check(self.source, since, Instant::now())
     }
     pub fn hold(&self, approved: Link) -> Option<Hold> {
         (self.source.matches(approved)
@@ -246,20 +354,31 @@ impl Drop for Watch {
     }
 }
 
-fn observe(source: Source, state: &Mutex<SignalState>, cancel: &AtomicBool) -> anyhow::Result<()> {
-    let io = Scope::Device(source.unit).run(|| MouseInput::open(source.unit.pid))?;
+fn observe(source: Source, state: &Mutex<SignalState>, cancel: &AtomicBool) -> Result<(), Problem> {
+    #[cfg(target_os = "linux")]
+    let (io, hint) = Scope::Device(source.unit).run(|| MouseInput::open(source.unit.pid))?;
+    #[cfg(not(target_os = "linux"))]
+    let io = Scope::Device(source.unit)
+        .run(|| MouseInput::open(source.unit.pid))
+        .map_err(|_| Problem::Open)?;
     // An already-held button must come up before the first fresh press.
-    let mut initial = SignalState::default();
-    io.flush(|keys| initial.snapshot(keys, Instant::now()))?;
-    initial.ready();
-    let lock = || {
-        state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Lost the device input interface"))
+    let mut initial = SignalState {
+        #[cfg(target_os = "linux")]
+        silent_hint: hint,
+        ..Default::default()
     };
-    *lock()? = initial;
+    io.flush(|keys| initial.snapshot(keys, Instant::now()))
+        .map_err(|_| Problem::Lost)?;
+    initial.ready();
+    *state.lock().map_err(|_| Problem::Lost)? = initial;
     while !cancel.load(Ordering::Acquire) {
-        io.wait(|keys| lock()?.snapshot(keys, Instant::now()))?;
+        io.wait(|keys| {
+            state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Lost the device input interface"))?
+                .snapshot(keys, Instant::now())
+        })
+        .map_err(|_| Problem::Lost)?;
     }
     Ok(())
 }
@@ -298,25 +417,90 @@ mod tests {
     }
 
     #[test]
+    fn check_starts_after_drain_and_only_accepts_a_fresh_pair_in_the_window() -> Result<()> {
+        let mouse = mouse(0xe7);
+        let mut s = SignalState::default();
+        let start = Instant::now();
+        let ready = start + Duration::from_secs(6);
+        assert_eq!(s.check(mouse, start, ready), Check::Opening);
+        s.snapshot(&sample(KEY), start)?;
+        s.ready();
+        assert_eq!(s.check(mouse, start, ready), Check::ReleaseFirst);
+        s.snapshot(&sample(0), ready)?;
+        assert_eq!(s.check(mouse, start, ready), Check::Ready);
+        let end = ready + CHECK_TIME;
+        s.snapshot(&sample(KEY), end - Duration::from_millis(50))?;
+        assert_eq!(
+            s.check(mouse, start, end - Duration::from_millis(30)),
+            Check::Held
+        );
+        s.snapshot(&sample(0), end - Duration::from_millis(20))?;
+        s.snapshot(&sample(KEY), end + Duration::from_millis(10))?;
+        // A second press cannot erase the first pair before the next repaint.
+        let next = end + Duration::from_millis(25);
+        assert_eq!(s.check(mouse, start, next), Check::Verified(mouse.link()));
+        assert_eq!(s.check(mouse, next, next), Check::ReleaseFirst);
+        s.snapshot(&sample(0), next)?;
+        let deadline = next + CHECK_TIME;
+        s.snapshot(&sample(KEY), deadline - Duration::from_millis(1))?;
+        s.snapshot(&sample(0), deadline)?;
+        assert_eq!(
+            s.check(mouse, next, deadline),
+            Check::Failed(Problem::NoRelease)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_distinguishes_silence_another_report_and_a_failed_listener() -> Result<()> {
+        let mouse = mouse(0xe8);
+        let start = Instant::now();
+        let end = start + CHECK_TIME;
+        let mut s = SignalState::default();
+        assert_eq!(s.check(mouse, start, end), Check::Failed(Problem::Open));
+        s.snapshot(&sample(0), start)?;
+        s.ready();
+        assert_eq!(s.check(mouse, start, start), Check::Ready);
+        for key in [KEY, 0, 0x51] {
+            s.snapshot(&sample(key), end)?;
+            assert_eq!(s.check(mouse, start, end), Check::Failed(Problem::Silent));
+        }
+        assert_eq!(s.check(mouse, end, end), Check::Ready);
+        for key in [0x51, 57, 0xd2, 0] {
+            s.snapshot(&sample(key), end)?;
+        }
+        assert_eq!(
+            s.check(mouse, end, end + CHECK_TIME),
+            Check::Failed(Problem::OtherButton)
+        );
+        s.failure = Some(Problem::Lost);
+        assert_eq!(s.check(mouse, start, end), Check::Failed(Problem::Lost));
+        Ok(())
+    }
+
+    #[test]
     fn require_a_fresh_native_press_and_release_not_profile_or_ai_events() -> Result<()> {
         let mut s = SignalState::default();
         let t = Instant::now();
         s.snapshot(&sample(KEY), t)?;
         s.ready();
+        let m = mouse(0xe7);
+        assert_eq!(s.check(m, t, t), Check::ReleaseFirst);
         for key in [KEY, 0, 0x50, 0, 0xd2, 0, 57, 0] {
             s.snapshot(&sample(key), t)?;
-            assert!(!s.verified(t));
+            assert!(!s.check(m, t, t).finished());
             assert_eq!(s.status(t), Status::Waiting);
         }
         let mut both = sample(0xd2);
         both[1] = KEY;
         s.snapshot(&both, t)?;
         assert_eq!(s.status(t), Status::Held);
-        assert!(!s.verified(t));
+        assert!(!s.check(m, t, t).finished());
         s.snapshot(&sample(KEY), t)?;
         s.snapshot(&sample(0), t)?;
-        assert!(s.verified(t));
-        assert!(!s.verified(t + Duration::from_secs(1)));
+        assert_eq!(s.check(m, t, t), Check::Verified(m.link()));
+        let later = t + Duration::from_secs(1);
+        assert_eq!(s.check(m, later, later), Check::Ready);
         assert!(s.snapshot(&[0; 21], t).is_err());
         assert!(s.snapshot(&[KEY; 15], t).is_err());
         Ok(())
@@ -327,11 +511,16 @@ mod tests {
         let mut s = SignalState::default();
         let t = Instant::now();
         s.ready();
+        let m = mouse(0xe7);
+        assert_eq!(s.check(m, t, t), Check::Ready);
         s.snapshot(&sample(KEY), t)?;
         s.snapshot(&sample(KEY), t + MAX_HOLD)?;
         assert_eq!(s.status(t + MAX_HOLD), Status::Expired);
         s.snapshot(&sample(0), t + MAX_HOLD)?;
-        assert!(!s.verified(t));
+        assert_eq!(
+            s.check(m, t, t + MAX_HOLD),
+            Check::Failed(Problem::NoRelease)
+        );
         s.snapshot(&sample(KEY), t + MAX_HOLD)?;
         assert_eq!(s.status(t + MAX_HOLD), Status::Held);
         Ok(())
