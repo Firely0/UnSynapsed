@@ -182,20 +182,18 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
             3 => 10000,
             _ => 6000,
         },
-        Kind::Breathing | Kind::Spectrum => match number(
-            if kind == Kind::Breathing {
-                "Breathing Speed"
+        Kind::Breathing | Kind::Spectrum => {
+            let (key, normal) = if kind == Kind::Breathing {
+                ("Breathing Speed", 4000)
             } else {
-                "Spectrum Speed"
-            },
-            0,
-        ) {
-            1 => 2000,
-            2 => 4000,
-            3 => 8000,
-            _ if kind == Kind::Spectrum => 12000,
-            _ => 4000,
-        },
+                ("Spectrum Speed", 12000)
+            };
+            Playback {
+                speed: u8::try_from(number(key, 0)).unwrap_or_default(),
+                ..Default::default()
+            }
+            .period(normal)
+        }
         _ => 4000,
     });
     if effect == "Wheel" {
@@ -450,6 +448,17 @@ mod tests {
         for (ms, expected) in [(1000, [255, 0, 0]), (2000, [0; 3]), (3000, [0, 0, 255])] {
             assert_eq!(t.pixel(ms, 5, map, &map.cells[0], 0.)?, expected);
         }
+        prefs.insert(
+            "Quick Effect".into(),
+            Preference::Choice("Spectrum Cycling".into()),
+        );
+        for (speed, period) in [(0, 12000), (1, 6000), (2, 12000), (3, 24000)] {
+            prefs.insert("Spectrum Speed".into(), Preference::Number(speed));
+            let Program::Layers(t) = make(&prefs)? else {
+                unreachable!()
+            };
+            assert_eq!(t.layers[0].motion.period, Some(period));
+        }
         prefs.insert("Quick Effect".into(), Preference::Choice("Fire".into()));
         prefs.insert(ARGB_FPS_KEY.into(), Preference::Number(20));
         for (speed, period) in [(1, 2000), (2, 4000), (3, 8000)] {
@@ -512,6 +521,9 @@ mod tests {
             ("Wave", "Wave Rate", 40, 4000, 45),
             ("Wave", "Wave Rate", 25, 2500, 50),
             ("Wave", "Wave Rate", 15, 1500, 60),
+            ("Spectrum Cycling", "Spectrum Speed", 1, 6000, 30),
+            ("Spectrum Cycling", "Spectrum Speed", 2, 12000, 30),
+            ("Spectrum Cycling", "Spectrum Speed", 3, 24000, 30),
             ("Starlight", "Duration", 1, 3000, 60),
             ("Starlight", "Duration", 2, 6000, 45),
             ("Starlight", "Duration", 3, 10000, 30),

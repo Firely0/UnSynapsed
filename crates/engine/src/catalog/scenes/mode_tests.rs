@@ -892,6 +892,95 @@ fn ambient_backlight(pid: u16, [rows, cols]: [u8; 2]) -> Result<(Player, Rc<RefC
 }
 
 #[test]
+fn only_direct_quick_matrices_share_the_shorter_quiet_period() -> Result<()> {
+    use crate::studio::{Playback, ambient::Rate};
+    let mut bank = Bank::default();
+    assert!(!bank.fast_matrix());
+    for (pid, dims, eligible) in [
+        (0x028d, [9, 24], true),
+        (0x026c, [6, 22], true),
+        (0x02d7, [6, 22], false), // an extra latch command
+    ] {
+        let (mut link, state) = device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3, dims[0], dims[1]];
+        let routes = radio::Routes::new();
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let program = Program::Preset(Light {
+            effect: 6,
+            playback: Playback {
+                fps: if pid == 0x026c { 15 } else { 30 },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let target = Output::Product(PRODUCTS[&pid].model);
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 1,
+            targets: [(target, program.clone())].into(),
+            panels: [(pid, panel.clone())].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        let (Some(stream), Program::Layers(t)) = (&mut player.stream, &player.program) else {
+            unreachable!()
+        };
+        let ms = Duration::from_millis;
+        assert_eq!(stream.sample_ms(&player.link, t, ms(100), true), 100);
+        assert_eq!(
+            stream.sample_ms(&player.link, t, ms(200), true) < 200,
+            eligible,
+            "{pid:04X}"
+        );
+        // A second member in the bank or a dedicated device outside the
+        // bank needs the original shared phase, even after a solo fade.
+        assert_eq!(stream.sample_ms(&player.link, t, ms(300), false), 300);
+        stream.synced = true;
+        for elapsed in [400, 500] {
+            assert_eq!(
+                stream.sample_ms(&player.link, t, ms(elapsed), true),
+                elapsed as u32
+            );
+        }
+        bank.0.insert(target, player);
+        assert_eq!(bank.fast_matrix(), eligible, "{pid:04X}");
+        assert_eq!(
+            bank.frame_interval(),
+            Rate::new(if pid == 0x028d { 30 } else { 15 }).interval()
+        );
+    }
+    bank.0.remove(&Output::Product(PRODUCTS[&0x02d7].model));
+    assert!(bank.fast_matrix());
+    let (ambient, _) = ambient_keyboard()?;
+    bank.0
+        .insert(Output::Product(PRODUCTS[&ambient.link.pid].model), ambient);
+    assert!(!bank.fast_matrix());
+    for (pid, rows, cols, key, eligible) in [
+        (0x022b, 4, 6, 0x41, true),   // direct keypad
+        (0x025d, 6, 22, 0x62, false), // staged keyboard
+        (0x025e, 6, 22, 0x62, false),
+    ] {
+        let (mut player, _) = keyboard_player(pid, rows, cols, key)?;
+        let Program::Layers(t) = &mut player.program else {
+            unreachable!()
+        };
+        t.layers[0].kind = Kind::Breathing;
+        t.layers[0].preset_rate = Some(Rate::new(30));
+        assert_eq!(player.direct_quick(), eligible, "{pid:04X}");
+        if eligible {
+            player.link.pid = 0x0290;
+            assert!(
+                !player.direct_quick(),
+                "a receiver may not inherit direct pacing"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn studio_preset_timing_uses_only_verified_leds_and_keeps_native_spectrum() -> Result<()> {
     use crate::studio::{Playback, ambient::Rate};
     for (pid, rows, cols) in [(0x28d, 9, 24), (0x26c, 6, 22)] {
@@ -948,12 +1037,11 @@ fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_ro
     state.borrow_mut().regions = vec![5, 1, 3, 9, 24];
     let (panel, _, _) = Panel::capture(&mut link, &radio::Routes::new())?;
     let image = |sensitivity, peak| -> Result<Vec<u8>> {
+        let mut playback = crate::studio::Playback::default();
+        playback.set_audio_gain(sensitivity);
         let program = Program::Preset(Light {
             effect: 10,
-            playback: crate::studio::Playback {
-                sensitivity,
-                ..Default::default()
-            },
+            playback,
             ..Default::default()
         });
         let live = panel.resolve(&program).unwrap();
@@ -977,6 +1065,9 @@ fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_ro
     let lit = |data: &[u8]| data.chunks_exact(3).filter(|c| *c != [0; 3]).count();
     assert!(lit(&image(200, 0.08)?) > lit(&image(50, 0.08)?));
     assert_eq!(image(200, 0.75)?, image(100, 1.)?);
+    assert_eq!(image(800, 0.)?, vec![0; 8 * stride]);
+    assert!(lit(&image(800, 0.125)?) > lit(&image(200, 0.125)?));
+    assert_eq!(image(800, 0.125)?, image(100, 1.)?);
     assert!(state.borrow().writes.is_empty());
     Ok(())
 }

@@ -390,6 +390,10 @@ pub(super) struct Stream {
     pub(super) reactive: Option<reactive::Input>,
     last: Vec<u8>,
     refresh: Option<Instant>,
+    fade_at: Option<Duration>,
+    // A single matrix in this bank can still share a timeline with a
+    // dedicated mouse or dock driven by the other lighting controller.
+    pub(super) synced: bool,
     #[cfg(windows)]
     fast: Option<port::Animation>,
 }
@@ -409,6 +413,53 @@ impl Levels {
     }
 }
 impl Stream {
+    // Only plain volatile rows already have their own per-transfer dwell.
+    // A receiver, latch command, staged image or separate output port has
+    // different transport costs and keeps the normal worker pause.
+    pub(super) fn direct_quick(&self, l: &Link, timeline: &Timeline) -> bool {
+        let [layer] = timeline.layers.as_slice() else {
+            return false;
+        };
+        layer.enabled()
+            && layer.screen().is_none()
+            && (layer.preset_rate.is_some() || layer.quick.is_some())
+            && self.ports.is_none()
+            && self.coverage == Coverage::Full
+            && PRODUCTS
+                .get(&l.pid)
+                .is_some_and(|p| p.variant == "Main" && !p.bluetooth)
+            && l.io.paired_receiver().is_none()
+            && legacy_matrix::find(l.pid).is_none()
+            && legacy_matrix::staged(l.pid).is_none()
+            && !direct_blackwidow_tkl(l)
+    }
+
+    pub(super) fn sample_ms(
+        &mut self,
+        link: &Link,
+        t: &Timeline,
+        elapsed: Duration,
+        solo: bool,
+    ) -> u32 {
+        // The once-a-second full profile and layout check can take several
+        // frames. Spread small phase corrections across the next samples of
+        // generated fades only. Audio, games and authored timelines use real time.
+        let at = if solo
+            && !self.synced
+            && self.direct_quick(link, t)
+            && matches!(t.layers[0].kind, Kind::Breathing | Kind::Spectrum)
+            && t.frame_interval() < crate::live_effects::FRAME
+        {
+            let at = fade_time(self.fade_at, elapsed, t.frame_interval());
+            self.fade_at = Some(at);
+            at
+        } else {
+            self.fade_at = None;
+            elapsed
+        };
+        (at.as_millis() % u128::from(t.length)) as u32
+    }
+
     // Linked software quick effects use a single verified matrix. Keep
     // its output and input handles when only animation parameters change.
     pub(super) fn matches_frame_panel(&self, panel: &Panel) -> bool {
@@ -469,6 +520,8 @@ impl Stream {
             ids: panel.zones.keys().copied().collect(),
             last: Vec::new(),
             refresh: None,
+            fade_at: None,
+            synced: false,
             #[cfg(windows)]
             fast: None,
         })
@@ -826,11 +879,46 @@ impl Stream {
     }
 }
 
+fn fade_time(previous: Option<Duration>, elapsed: Duration, interval: Duration) -> Duration {
+    let Some(previous) = previous else {
+        return elapsed;
+    };
+    let late = elapsed.saturating_sub(previous + interval);
+    // Follow the original clock, never accumulate more than two frames of
+    // lag, and resync immediately on a restart or a long stall.
+    if late > Duration::from_millis(250) {
+        elapsed
+    } else {
+        elapsed - (late * 3 / 4).min(interval * 2)
+    }
+}
+
 #[cfg(test)]
 mod legacy;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generated_fades_ease_a_slow_check_and_return_to_the_same_clock() {
+        let ms = Duration::from_millis;
+        let frame = ms(34);
+        assert_eq!(fade_time(None, ms(100), frame), ms(100));
+        let mut at = fade_time(Some(ms(100)), ms(134), frame);
+        assert_eq!(at, ms(134));
+        at = fade_time(Some(at), ms(236), frame);
+        assert_eq!(at, ms(185));
+        for i in 1..=24 {
+            let elapsed = ms(236 + i * 34);
+            let next = fade_time(Some(at), elapsed, frame);
+            assert!((at + frame..=elapsed).contains(&next));
+            assert!(elapsed - next <= frame * 2);
+            at = next;
+        }
+        assert!(ms(1052) - at < ms(1));
+        assert_eq!(fade_time(Some(at), ms(1), frame), ms(1));
+        assert_eq!(fade_time(Some(at), ms(5500), frame), ms(5500));
+    }
+
     #[test]
     fn blackwidow_v4_tkl_shows_each_changed_frame_and_yields_to_another_controller() -> Result<()> {
         const CUSTOM_MODE: [u8; 8] = [15, 2, 0, 0, 8, 0, 0, 0];

@@ -25,7 +25,7 @@ use crate::{
     foreground, input_mode,
     lighting::PowerEvent,
     link::{DeviceStatus, Link},
-    live_effects::{FRAME, next_frame},
+    live_effects::{FRAME, next_frame, panel_quiet},
     model::*,
     wake::Wake,
 };
@@ -684,6 +684,29 @@ fn publish_hybrid_pending(state: &catalog_state::Devices, shared: &HybridAutomat
     true
 }
 
+// A short Windows channel timeout can sleep for another whole timer tick.
+// Use the ordinary interruptible wait for the long part, then sleep in
+// small slices until the direct matrix deadline. No spinning or changes to
+// the system timer. Even on deadline a queued command still wins.
+#[cfg(any(windows, test))]
+fn wait_for_matrix<T>(
+    commands: &std::sync::mpsc::Receiver<T>,
+    deadline: Instant,
+) -> std::result::Result<T, RecvTimeoutError> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    let coarse = wait.saturating_sub(Duration::from_millis(16));
+    let mut result = commands.recv_timeout(coarse);
+    while matches!(result, Err(RecvTimeoutError::Timeout)) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(4)));
+        result = commands.recv_timeout(Duration::ZERO);
+    }
+    result
+}
+
 #[cfg(windows)]
 struct DeferredHybrid {
     request: Box<Request>,
@@ -1211,8 +1234,16 @@ impl Worker {
                 };
                 let wait = wake_at.saturating_duration_since(Instant::now());
                 #[cfg(windows)]
-                let received =
-                    DeferredHybrid::receive(&mut deferred, &request, wait, last_desktop_power);
+                let received = if wake_at == colors
+                    && !wait.is_zero()
+                    && deferred.is_none()
+                    && pairing.is_none()
+                    && state.panels.fast_matrix()
+                {
+                    wait_for_matrix(&request, wake_at)
+                } else {
+                    DeferredHybrid::receive(&mut deferred, &request, wait, last_desktop_power)
+                };
                 #[cfg(not(windows))]
                 let received = request.recv_timeout(wait);
                 // Recheck on both queued requests and timer wakes, before
@@ -2023,14 +2054,15 @@ impl Worker {
                         let mut batch = crate::catalog::scenes::AmbientBatch::default();
                         if now >= colors || !state.panels.animated() {
                             let start = Instant::now();
-                            if let Some(Err(e)) =
-                                state.managed_lighting(|s| s.panels.tick_in(&mut batch))
-                            {
+                            let fast = state.panels.fast_matrix();
+                            let result = state.managed_lighting(|s| s.panels.tick_in(&mut batch));
+                            let interval = state.panels.frame_interval();
+                            let quiet =
+                                panel_quiet(interval, fast && matches!(result, Some(Ok(()))));
+                            if let Some(Err(e)) = result {
                                 state.games.interrupted(&state.live, &state.panels);
                                 send(Reply::Error(format!("{e:#}")));
                             }
-                            let interval = state.panels.frame_interval();
-                            let quiet = Duration::from_millis(80).min(interval * 4 / 5);
                             colors_floor = next_frame(start, Instant::now(), interval, quiet);
                         }
                         if now >= frame || !state.live.animated() {
@@ -5486,6 +5518,40 @@ mod delivery_tests {
             assert!(matches!(event.reply, Reply::Acknowledged));
         }
     }
+    #[test]
+    fn direct_matrix_wait_handles_commands_shutdown_and_past_deadlines() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let due = Instant::now();
+        tx.send(1).unwrap();
+        assert_eq!(wait_for_matrix(&rx, due), Ok(1));
+        assert_eq!(wait_for_matrix(&rx, due), Err(RecvTimeoutError::Timeout));
+        tx.send(2).unwrap();
+        let next = due + Duration::from_secs(1);
+        assert_eq!(wait_for_matrix(&rx, next), Ok(2));
+        drop(tx);
+        assert_eq!(
+            wait_for_matrix(&rx, next),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn direct_rows_count_transfer_time_once_and_never_catch_up_in_a_burst() {
+        let interval = crate::studio::ambient::Rate::new(30).interval();
+        let quiet = panel_quiet(interval, true);
+        let start = Instant::now();
+        let loaded = start + Duration::from_millis(25);
+        assert_eq!(next_frame(start, loaded, interval, quiet), start + interval);
+        let checked = start + Duration::from_millis(95);
+        assert_eq!(
+            next_frame(start, checked, interval, quiet),
+            checked + interval / 5
+        );
+        assert_eq!(panel_quiet(interval, false), interval * 4 / 5);
+        assert_eq!(panel_quiet(FRAME, true), Duration::from_millis(80));
+        assert_eq!(panel_quiet(FRAME * 5, false), Duration::from_millis(80));
+    }
+
     #[test]
     fn animation_cadence_preserves_the_idle_budget_even_after_overruns() {
         let start = Instant::now();

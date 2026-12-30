@@ -21,6 +21,14 @@ pub fn next_frame(start: Instant, end: Instant, frame: Duration, quiet: Duration
     (start + frame).max(end + quiet)
 }
 
+pub fn panel_quiet(interval: Duration, fast_matrix: bool) -> Duration {
+    if fast_matrix && interval < FRAME {
+        interval / 5
+    } else {
+        Duration::from_millis(80).min(interval * 4 / 5)
+    }
+}
+
 /// Wake on the earliest sample after USB is quiet. The two lighting
 /// controllers can share a read only if every player in each controller
 /// has the same explicit owner and deadline.

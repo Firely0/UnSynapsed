@@ -1073,6 +1073,12 @@ fn linked_frame_quick(pid: u16, target: Output, program: &Program) -> bool {
 }
 
 impl Player {
+    fn direct_quick(&self) -> bool {
+        self.game.is_none()
+            && matches!((&self.stream, &self.program),
+            (Some(s), Program::Layers(t)) if s.direct_quick(&self.link, t))
+    }
+
     fn check_arrival(&self) -> Result<()> {
         ensure!(
             same_arrival(self.link.pid, self.arrival),
@@ -1183,6 +1189,9 @@ impl Player {
             );
         }
         self.program = program;
+        if let Some(stream) = &mut self.stream {
+            stream.synced = group.targets.len() > 1;
+        }
         self.token = group.token;
         self.verified = Instant::now() - Duration::from_secs(1);
         Ok(())
@@ -1276,12 +1285,15 @@ impl Player {
         }
         // The speaker and headset targets have dedicated frame protocols.
         // Never let the generic zone player own those regions.
-        let stream = if nommo.is_some() || kraken.is_some() {
+        let mut stream = if nommo.is_some() || kraken.is_some() {
             fresh.zones.clear();
             None
         } else {
             matrix::Stream::create(&fresh, &program)?
         };
+        if let Some(stream) = &mut stream {
+            stream.synced = group.targets.len() > 1;
+        }
         if fresh.zones.iter().any(|(&id, r)| {
             original.get(&id).is_some_and(|f| {
                 !super::presets::supported(r.mask, f.color)
@@ -1353,9 +1365,12 @@ impl Player {
         self.frame_in(&mut ambient::Batch::default())
     }
     fn frame_in(&mut self, batch: &mut ambient::Batch) -> Result<()> {
-        with_device_target(self.link.pid, || self.frame_managed(batch))
+        self.frame_at(batch, false)
     }
-    fn frame_managed(&mut self, batch: &mut ambient::Batch) -> Result<()> {
+    fn frame_at(&mut self, batch: &mut ambient::Batch, solo: bool) -> Result<()> {
+        with_device_target(self.link.pid, || self.frame_managed(batch, solo))
+    }
+    fn frame_managed(&mut self, batch: &mut ambient::Batch, solo: bool) -> Result<()> {
         require_management()?;
         self.check_arrival()?;
         let full = self.verified.elapsed() >= Duration::from_secs(1);
@@ -1408,7 +1423,7 @@ impl Player {
             )?;
             return s.show(&mut self.link, &rgb, full);
         }
-        let elapsed = self.start.elapsed().as_millis();
+        let elapsed = self.start.elapsed();
         if let (Some(stream), Program::Layers(t)) = (&mut self.stream, &self.program) {
             #[cfg(windows)]
             if self.link.pid == strips::USB
@@ -1428,7 +1443,8 @@ impl Player {
                     full,
                 );
             }
-            let mut data = stream.render(t, (elapsed % u128::from(t.length)) as u32, peak)?;
+            let ms = stream.sample_ms(&self.link, t, elapsed, solo);
+            let mut data = stream.render(t, ms, peak)?;
             ambient::adjust(t, &mut data);
             let raw = ((u16::from(t.level) * 255 + 50) / 100) as u8;
             let level = matrix::Levels {
@@ -1444,6 +1460,7 @@ impl Player {
                 full,
             );
         }
+        let elapsed = elapsed.as_millis();
         for (i, (&id, zone)) in self.zones.iter_mut().enumerate() {
             let mut frame = match &self.program {
                 Program::Catalog(profile) => profile.frame(id, zone.saved)?,
@@ -1908,6 +1925,18 @@ impl Bank {
         FrameDeadline::interval(cooler.into_iter().chain(players))
     }
 
+    /// Only a bank of direct, rate-controlled Quick Effects can count USB
+    /// time towards its frame budget. Keep a fifth of a frame free even on
+    /// overrun, without adding another nearly full frame to every transfer.
+    /// This does not change row spacing or any profile or ownership checks.
+    pub fn fast_matrix(&self) -> bool {
+        self.1.is_none()
+            && !self.0.is_empty()
+            && self.0.values().all(|p| {
+                p.direct_quick() && p.program.frame_interval() < crate::live_effects::FRAME
+            })
+    }
+
     /// A native read starts after verification. Waking a full interval
     /// after the previous tick's *start* can be just too early and lose a
     /// whole frame. Never shorten USB quiet time or delay another effect.
@@ -2143,6 +2172,7 @@ impl Bank {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
+        let solo = self.1.is_none() && self.0.len() == 1;
         let mut error = None;
         let mut restore_failure = None;
         if let Some(l) = self.1.as_mut()
@@ -2152,7 +2182,7 @@ impl Bank {
             restore_failure = l.stop().err();
             self.1 = None;
         }
-        for (_, p) in self.0.extract_if(.., |t, p| match p.frame_in(batch) {
+        for (_, p) in self.0.extract_if(.., |t, p| match p.frame_at(batch, solo) {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
                 if error.is_none() {
