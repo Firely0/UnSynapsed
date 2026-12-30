@@ -58,7 +58,7 @@ fn fixture(dir: &tempfile::TempDir) -> App {
                 game.profile_lighting.insert(target, "Work".into());
             }
             "Direct" | "Named" => {
-                game.devices.insert(NAGA_V2, Slot::named(1, "Bank"));
+                game.devices.insert(NAGA_V2, Slot::named(1, "Default"));
                 if title == "Direct" {
                     game.direct_slots.insert(NAGA_V2);
                 }

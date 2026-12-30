@@ -1,5 +1,6 @@
 //! Browse the same associations counted by the profile menu. A direct slot,
 //! audio preset or scene can be a sibling, but it has no local profile name.
+use super::slots::bank_name;
 use super::*;
 use crate::{
     catalog::{
@@ -72,19 +73,6 @@ pub(in crate::ui) struct Browse {
     query: String,
     view: gallery::View,
     order: gallery::Order,
-}
-
-fn bank_name<'a>(game: &Game, library: &'a Library, model: u16) -> Option<&'a str> {
-    if game.direct_slots.contains(&model) {
-        return None;
-    }
-    let id = game.devices.get(&model)?.id;
-    if model == WIRED {
-        library.onboard.get(&id)
-    } else {
-        library.products.get(&model)?.onboard.get(&id)
-    }
-    .map(String::as_str)
 }
 
 pub(in crate::ui) fn profile_linked(

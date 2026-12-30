@@ -89,7 +89,7 @@ pub mod valkyrie;
 pub mod vent;
 pub mod vibration;
 #[cfg(windows)]
-mod winrt;
+pub(crate) mod winrt;
 pub use power::{sleep_seconds, threshold_percent, threshold_raw};
 mod stages;
 

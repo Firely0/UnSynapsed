@@ -109,6 +109,7 @@ fn installation(store: &'static str, label: Option<&str>, path: PathBuf) -> Opti
     let executable = crate::games::linux::application(&path).ok()?;
     Some(Install {
         store,
+        identity: super::Identity::Program,
         title: label
             .and_then(title)
             .or_else(|| title(path.file_stem()?.to_str()?))?,

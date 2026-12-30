@@ -3,6 +3,47 @@
 use super::*;
 use crate::catalog::{onboard, units::Unit};
 
+/// Count a saved association only while the local copy still represents
+/// the bank that was chosen. A new UUID on the same number and label must
+/// not inherit it. Direct links deliberately have no local owner.
+pub(super) fn bank_name<'a>(game: &Game, library: &'a Library, model: u16) -> Option<&'a str> {
+    if game.direct_slots.contains(&model) {
+        return None;
+    }
+    let key = game.devices.get(&model)?;
+    if !(1..=onboard::MODELS.get(&model)?.slots).contains(&key.id) {
+        return None;
+    }
+    let group = if model == WIRED {
+        profiles::Group::Dedicated(Target::Mouse)
+    } else {
+        profiles::Group::Catalog(model)
+    };
+    let (name, saved) = switching::saved_slot(library, group, key.id)?;
+    if model == WIRED {
+        if !library
+            .profiles
+            .iter()
+            .any(|p| p.target == Target::Mouse && p.name == name)
+        {
+            return None;
+        }
+    } else if !library.products.get(&model)?.entries.contains_key(name) {
+        return None;
+    }
+    // Catalog Bluetooth choices use the fixed slot number. A USB link
+    // carrying a UUID can never match that placeholder. The dedicated
+    // mouse retains its USB key on both transports.
+    let bluetooth = || {
+        model != WIRED
+            && key == &Slot::named(key.id, &format!("Profile {}", key.id))
+            && PRODUCTS
+                .values()
+                .any(|p| p.model == model && onboard::bluetooth(p.pid))
+    };
+    (key == &saved || bluetooth()).then_some(name)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Reader {
     model: u16,
@@ -120,19 +161,64 @@ impl App {
     }
 
     pub(in crate::ui) fn direct_game_slot(&self, s: &Selection) -> bool {
-        let Origin::Game(key) = &s.origin else {
-            return false;
+        matches!(s.origin, Origin::Game(_)) && s.name.is_empty() && self.queued_game_slot_current(s)
+    }
+
+    pub(super) fn game_slot(
+        &self,
+        rule: &Game,
+        model: u16,
+        choices: &[Selection],
+        readers: &BTreeMap<u16, Reader>,
+    ) -> Option<Selection> {
+        let key = rule.devices.get(&model)?;
+        let selection = if rule.direct_slots.contains(&model) {
+            let mut s = readers.get(&model).filter(|r| r.accepts(key))?.choice(key);
+            if model == WIRED {
+                s.from = self.current_mouse_slot();
+            }
+            s
+        } else {
+            let name = bank_name(rule, &self.library, model)?;
+            choices
+                .iter()
+                .find(|s| s.model == model && s.name == name && s.slot == *key)?
+                .clone()
         };
-        s.name.is_empty()
-            && self.game_links().get(key).is_some_and(|game| {
-                !game.removed
-                    && game.direct_slots.contains(&s.model)
-                    && game.devices.get(&s.model) == Some(&s.slot)
+        // A known replacement in the active bank also invalidates a direct
+        // choice. The worker still verifies the complete directory on use.
+        let active = if model == WIRED {
+            self.current_mouse_slot()
+        } else {
+            self.switching.identities.get(&selection.pid).cloned()
+        };
+        if let Some(actual) = active
+            && actual.id == key.id
+            && !key.matches(&actual)
+        {
+            return None;
+        }
+        Some(selection)
+    }
+
+    // A long-running operation can delay a queued switch while the game
+    // stays open. Recheck both the game rule and the saved identity.
+    pub(in crate::ui) fn queued_game_slot_current(&self, s: &Selection) -> bool {
+        let Origin::Game(id) = &s.origin else {
+            return true;
+        };
+        if self.games.overridden_slot(s.model, id) {
+            return false;
+        }
+        self.game_links()
+            .get(id)
+            .filter(|g| !g.removed && g.direct_slots.contains(&s.model) == s.name.is_empty())
+            .and_then(|game| {
+                self.game_slot(game, s.model, &self.game_choices(), &self.slot_readers())
             })
-            && self
-                .slot_readers()
-                .get(&s.model)
-                .is_some_and(|reader| reader.pid == s.pid && reader.accepts(&s.slot))
+            .is_some_and(|current| {
+                current.pid == s.pid && current.name == s.name && current.slot == s.slot
+            })
     }
 
     pub(super) fn next_game_slots(&mut self) -> Vec<Selection> {
@@ -153,22 +239,8 @@ impl App {
             let Some(rule) = games.get(game).filter(|g| !g.removed) else {
                 continue;
             };
-            for (&model, key) in &rule.devices {
-                let pick = if rule.direct_slots.contains(&model) {
-                    readers.get(&model).filter(|r| r.accepts(key)).map(|r| {
-                        let mut s = r.choice(key);
-                        if model == WIRED {
-                            s.from = self.current_mouse_slot();
-                        }
-                        s
-                    })
-                } else {
-                    choices
-                        .iter()
-                        .find(|s| s.model == model && key.matches(&s.slot))
-                        .cloned()
-                };
-                if let Some(item) = pick {
+            for &model in rule.devices.keys() {
+                if let Some(item) = self.game_slot(rule, model, &choices, &readers) {
                     wanted.insert(model, (game.clone(), item));
                 }
             }
@@ -278,7 +350,7 @@ impl Directory {
                 |(key, direct)| {
                     entries
                         .iter()
-                        .find(|s| s.name.is_empty() == *direct && key.matches(&s.slot))
+                        .find(|s| s.name.is_empty() == *direct && key == &s.slot)
                         .map_or_else(|| trf!("Slot {0} · Unavailable", key.id), label)
                 },
             );

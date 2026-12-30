@@ -39,6 +39,8 @@ pub struct Game {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<installed::PackageApp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<[u8; 32]>,
     pub removed: bool,
     pub devices: BTreeMap<u16, Slot>,
@@ -70,6 +72,7 @@ impl Game {
                 !self.removed
                     && !old.removed
                     && self.program == old.program
+                    && self.package == old.package
                     && self.keyboard == old.keyboard
                     && self.additional_keyboards == old.additional_keyboards
                     && self.mouse == old.mouse
@@ -162,6 +165,16 @@ impl Game {
         let path = Path::new(input);
         let resolved = if input.contains(['\\', '/']) {
             let file = crate::launcher::resolve(path)?;
+            #[cfg(target_os = "macos")]
+            let file = if file
+                .extension()
+                .is_some_and(|v| v.eq_ignore_ascii_case("app"))
+            {
+                installed::bundle::binary(&file)
+                    .context("Choose the main executable in Contents/MacOS")?
+            } else {
+                file
+            };
             #[cfg(target_os = "linux")]
             let file = linux::application(&file)?;
             #[cfg(not(target_os = "linux"))]
@@ -178,7 +191,11 @@ impl Game {
                 .context("Choose an application with a readable file name.")?,
         )
         .context("Enter an executable name.")?;
+        if self.program != resolved || self.package.is_some() {
+            self.local_approval = None;
+        }
         self.program = resolved;
+        self.package = None;
         Ok(name)
     }
     pub fn valid(&self, name: &str) -> bool {
@@ -202,6 +219,11 @@ impl Game {
             })
             && self.profile_lighting.iter().all(|(target, profile)| {
                 !self.scenes.contains_key(target) && valid_profile(profile)
+            })
+            && self.package.as_ref().is_none_or(|app| {
+                self.program
+                    .as_deref()
+                    .is_some_and(|file| app.identifies(file))
             })
             && match &self.program {
                 Some(p) => {

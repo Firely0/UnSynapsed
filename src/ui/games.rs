@@ -42,6 +42,7 @@ struct Draft {
     cover: covers::Draft,
     forget: bool,
     search: scan::Search,
+    package_pick: Option<(std::path::PathBuf, crate::games::installed::PackageApp)>,
     slots: slots::Directory,
 }
 struct Held {
@@ -218,6 +219,11 @@ impl State {
             }
         }
     }
+    fn overridden_slot(&self, model: u16, game: &str) -> bool {
+        self.overridden
+            .get(&model)
+            .is_some_and(|v| v.contains(game))
+    }
     fn transitions(
         &mut self,
         wanted: BTreeMap<u16, (String, Selection)>,
@@ -237,11 +243,7 @@ impl State {
             .collect::<BTreeSet<_>>()
         {
             if let Some((game, target)) = wanted.get(&model) {
-                if self
-                    .overridden
-                    .get(&model)
-                    .is_some_and(|g| g.contains(game))
-                {
+                if self.overridden_slot(model, game) {
                     // Older games may still be running behind a newer one.
                     // Do not let them undo a physical or manual switch.
                     if let Some(h) = self.held.remove(&model)
@@ -334,14 +336,28 @@ impl App {
         } else {
             return false;
         };
-        self.games.active.iter().any(|key| {
-            self.game_links().get(key).is_some_and(|g| {
-                !g.removed
-                    && (g.devices.contains_key(&model)
-                        || g.local_inputs().any(|keys| keys.model == model)
-                            && self.linked_claims(key, g, pid))
-            })
-        })
+        let slots = std::cell::OnceCell::new();
+        for key in &self.games.active {
+            let Some(game) = self.game_links().get(key).filter(|g| !g.removed) else {
+                continue;
+            };
+            if game.local_inputs().any(|keys| keys.model == model)
+                && self.linked_claims(key, game, pid)
+            {
+                return true;
+            }
+            if game.devices.contains_key(&model) && !self.games.overridden_slot(model, key) {
+                let (choices, readers) =
+                    slots.get_or_init(|| (self.game_choices(), self.slot_readers()));
+                if self
+                    .game_slot(game, model, choices, readers)
+                    .is_some_and(|s| s.pid == pid)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
     pub(super) fn stored_choices(&self) -> Vec<Selection> {
         // Commands bind to an explicit slot. The profile editor instead
@@ -568,6 +584,8 @@ impl App {
                         if small(ui, if d.search.open() { tr("Hide games") } else { tr("Scan for games") })
                             .on_hover_text(if cfg!(target_os = "linux") {
                                 tr("Read local Steam, Lutris and Faugus Launcher installations")
+                            } else if cfg!(windows) {
+                                tr("Read local Steam, Epic Games and Windows app installations")
                             } else {
                                 tr("Read local Steam and Epic Games installations")
                             })
@@ -694,10 +712,9 @@ impl App {
                 let mut item = d.rule.clone();
                 item.title = item.title.trim().to_owned();
                 item.removed = false;
-                let same = d
-                    .original
-                    .as_ref()
-                    .filter(|original| d.name == item.executable(original));
+                let same = d.original.as_ref().filter(|original| {
+                    d.name == item.executable(original) && d.picked_package().is_none()
+                });
                 let name = if let Some(name) = same {
                     name.clone()
                 } else {
@@ -712,6 +729,11 @@ impl App {
                         }
                     }
                 };
+                if !d.bind_package(&mut item) {
+                    d.error =
+                        "This installation changed. Scan again or choose a program file.".into();
+                    return;
+                }
                 if item.local_inputs().next().is_some() && item.program.is_none() {
                     d.error =
                         "Choose the program file before linking a local input profile.".into();

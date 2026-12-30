@@ -166,6 +166,11 @@ impl Config {
             Some(plan) => serde_json::to_vec(&("linked-buttons-v1", reviewed, plan))?,
             None => serde_json::to_vec(&reviewed)?,
         };
+        let bytes = if let Some(package) = &game.package {
+            serde_json::to_vec(&("linked-windows-package-v1", package, bytes))?
+        } else {
+            bytes
+        };
         let bytes = if let Some(pid) = self.gaming_only {
             serde_json::to_vec(&("linked-snap-tap-gaming-v1", pid, self.local_gaming, bytes))?
         } else {

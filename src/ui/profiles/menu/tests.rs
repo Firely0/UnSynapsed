@@ -445,6 +445,10 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     };
     assert_eq!(mouse.count_links(&library, &games), 1);
     let mut library = library;
+    library.profiles.push(Profile {
+        name: "Work".into(),
+        ..Default::default()
+    });
     library.onboard.insert(2, "Work".into());
     let other = games.get_mut("a").unwrap();
     other.devices.insert(WIRED, Slot::named(2, "Work"));

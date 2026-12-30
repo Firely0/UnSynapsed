@@ -24,14 +24,10 @@ impl<'a> Rows<'a> {
         match part {
             // Local input links carry their own review state.
             Part::Input(..) => true,
-            Part::Slot(model, key) if game.direct_slots.contains(model) => self
-                .readers
-                .get(model)
-                .is_some_and(|reader| reader.accepts(key)),
-            Part::Slot(model, key) => self
-                .slots
-                .iter()
-                .any(|s| s.model == *model && key.matches(&s.slot)),
+            Part::Slot(model, _) => self
+                .app
+                .game_slot(game, *model, &self.slots, &self.readers)
+                .is_some(),
             Part::Lighting(target, name) => self.app.lighting_profile(*target, name).is_some(),
             Part::Scene(target, name) => self
                 .scenes

@@ -844,7 +844,7 @@ impl App {
             return;
         }
         if let Some(s) = self.switching.queue.front()
-            && !self.games.still_requested(s)
+            && (!self.games.still_requested(s) || !self.queued_game_slot_current(s))
         {
             self.switching.queue.pop_front();
             return;

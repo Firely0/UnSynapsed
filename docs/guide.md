@@ -648,7 +648,17 @@ Use a different set of buttons in each program, even if your device has no free 
 
 Open **Linked Games** in a device’s profile menu to see the games that use that profile. Each game counts once, even if it uses both assignments and lighting. A named onboard slot also counts. Removed games appear separately with their links paused. A direct slot, a Studio scene or an audio preset on its own has no link to a named profile.
 
+Replacing a stored slot can give it a new identity, even with the same name and number. Once that change is known, the old link stops switching profiles and no longer prevents UnSynapsed from remembering a physical selection. Open **All games** and edit the game to choose the replacement. A manual switch also takes priority over games already open.
+
 Use **Link Games** to add the profile to a new or existing program, then review and save. The list shows each program’s other devices, sound presets and timing too. **Remove link** removes just that entry. Changing a local input mapping requires a new review. **All games** clears the profile filter.
+
+**Scan for games** keeps separate choices for programs installed in the same folder. Filter by title, folder, executable or Steam app ID. Hover over a result to see its path. A Steam entry opens its installation folder so you can choose the file that stays open while playing. Selecting a result does not save or enable a link.
+
+On Windows the scan checks Steam, Epic Games and locally installed apps registered to your Windows user. For a [packaged app](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/package-identity-overview), hover over its entry to see the app ID, package version and path. A shared launcher or an uncertain target opens a folder for review. If a folder cannot be opened, select **Running programs** while the game is running and choose its own executable.
+
+After a Store update, edit the existing link and scan again. A matching app ID in another package version appears first with **Different version**. Choose the new game file, save the edit, then review and enable any local mappings again. Only the exact program path activates a packaged link. A title, launcher or matching app ID cannot move it automatically.
+
+On macOS, choosing an application bundle uses its declared [main executable](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleexecutable) under `Contents/MacOS`. This keeps a helper in the same folder from becoming the target. If the declaration is missing, ambiguous or points outside the bundle, choose the executable itself. For a launcher that starts a different application, choose the running game instead.
 
 On Linux, **Scan for games** checks Steam, Lutris and Faugus Launcher, including native and Flatpak installations. For Wine or Proton, select the game’s `.exe`. Matching requires a single identifiable game executable.
 

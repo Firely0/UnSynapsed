@@ -1598,6 +1598,18 @@ mod linked_inputs {
         let first = via(b"left", 1, awake)?;
         let replugged = via(b"left", 2, awake)?;
         let approval = first.approval(&game)?;
+        let mut packaged = game.clone();
+        let full_name = "Fixture.Collection_1.2.3.4_x64__8abcdefgh1234";
+        packaged.program = Some(std::env::temp_dir().join(full_name).join("app.exe"));
+        let plain = first.approval(&packaged)?;
+        packaged.package = Some(crate::games::installed::PackageApp {
+            aumid: "Fixture.Collection_8abcdefgh1234!Game".into(),
+            full_name: full_name.into(),
+        });
+        let reviewed = first.approval(&packaged)?;
+        assert_ne!(plain, reviewed);
+        packaged.package.as_mut().unwrap().aumid.push('B');
+        assert_ne!(reviewed, first.approval(&packaged)?);
         assert_ne!(first, replugged);
         assert_eq!(approval, replugged.approval(&game)?);
         assert_ne!(approval, plan.approval(&game)?);

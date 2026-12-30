@@ -234,6 +234,8 @@ fn fresh_library_can_link_a_device_bank_across_restarts_and_restore_after_alt_ta
             let launch = actions.pop().unwrap();
             assert_eq!(launch.slot, key(3));
             assert!(app.direct_game_slot(&launch));
+            assert!(app.game_owns_profile(pid));
+            assert!(app.queued_game_slot_current(&launch));
             assert!(app.next_game_slots().is_empty());
             app.begin_switch(launch.clone());
             let Some((_, Job::Switch(change), unit)) = script.next_request() else {
@@ -310,10 +312,133 @@ fn an_old_link_does_not_gain_independent_switching_when_its_local_profile_is_mis
         assert!(app.save_game_links([("test.exe".to_owned(), game)].into()));
         app.games.active = vec!["test.exe".into()];
         assert!(app.next_game_slots().is_empty());
+        assert!(!app.game_owns_profile(DONGLE));
         let mut slot = reader.choice(&key(2));
         slot.origin = Origin::Game("test.exe".into());
         assert!(!app.direct_game_slot(&slot));
     });
+}
+
+#[test]
+fn replacing_a_named_slot_releases_ownership_and_preserves_the_link_for_repair() {
+    for pid in [WIRED, DONGLE, DOCK, 0x00a7, 0x0290] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let mut app = App::workspace(&Context::default());
+            app.test_desktop(&dir);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let model = connect(&mut app, pid).model;
+            let old = key(2);
+            let new = Slot {
+                identity: Some([47; 16]),
+                ..old.clone()
+            };
+            if model == WIRED {
+                app.library.profiles.push(Profile {
+                    name: "Desk".into(),
+                    ..Default::default()
+                });
+                app.library.onboard.insert(2, "Desk".into());
+                app.library.stored_slots.insert(2, old.clone());
+            } else {
+                let set = app.library.products.entry(model).or_default();
+                set.entries.insert("Desk".into(), Default::default());
+                set.onboard.insert(2, "Desk".into());
+                set.stored_slots.insert(2, old.clone());
+            }
+            let game = Game {
+                devices: [(model, old.clone())].into(),
+                ..Game::new_link()
+            };
+            assert!(app.save_game_links([("play.exe".into(), game.clone())].into()));
+            app.games.active = vec!["play.exe".into()];
+            assert!(profile_linked(&game, &app.library, model, "Desk"));
+            assert!(app.game_owns_profile(pid));
+            let selection = app.next_game_slots().remove(0);
+            assert_eq!(selection.slot, old);
+            assert!(app.queued_game_slot_current(&selection));
+            app.games.manual(model);
+            assert!(!app.game_owns_profile(pid));
+            assert!(!app.queued_game_slot_current(&selection));
+            app.games.active.clear();
+            assert!(app.next_game_slots().is_empty());
+            app.games.active.push("play.exe".into());
+            assert!(app.game_owns_profile(pid));
+            if model == WIRED {
+                app.library.stored_slots.insert(2, new.clone());
+            } else {
+                app.library
+                    .products
+                    .get_mut(&model)
+                    .unwrap()
+                    .stored_slots
+                    .insert(2, new.clone());
+            }
+            assert!(!profile_linked(&game, &app.library, model, "Desk"));
+            assert!(!app.game_owns_profile(pid));
+            assert!(!app.queued_game_slot_current(&selection));
+            assert!(app.next_game_slots().is_empty());
+            assert_eq!(app.game_links()["play.exe"].devices[&model], old);
+            if model == WIRED {
+                app.snap.slot = 2;
+                app.snap.named_slot = Some(new);
+                app.remember_physical(pid);
+                assert_eq!(app.active_profiles().len(), 1);
+            }
+            assert!(script.next_request().is_none());
+        });
+    }
+}
+
+#[test]
+fn a_direct_link_ignores_the_library_but_releases_a_known_hardware_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        connect(&mut app, WIRED);
+        let game = Game {
+            devices: [(WIRED, key(2))].into(),
+            direct_slots: [WIRED].into(),
+            ..Game::new_link()
+        };
+        assert!(app.save_game_links([("play.exe".into(), game)].into()));
+        app.games.active = vec!["play.exe".into()];
+        let selection = app.next_game_slots().remove(0);
+        assert!(app.game_owns_profile(WIRED));
+        app.snap.slot = 2;
+        app.snap.named_slot = Some(Slot {
+            identity: Some([99; 16]),
+            ..key(2)
+        });
+        assert!(!app.game_owns_profile(WIRED));
+        assert!(!app.direct_game_slot(&selection));
+        assert!(!app.queued_game_slot_current(&selection));
+        assert!(app.next_game_slots().is_empty());
+    });
+}
+
+#[test]
+fn a_catalog_bluetooth_pick_stays_number_only_without_degrading_a_usb_key() {
+    let p = &PRODUCTS[&0x00a9]; // Naga V2 Pro
+    assert!(onboard::bluetooth(p.pid));
+    let mut app = App::workspace(&Context::default());
+    app.hardware.connected = vec![p.pid];
+    let set = app.library.products.entry(p.model).or_default();
+    set.onboard.insert(2, "Default".into());
+    set.stored_slots.insert(2, key(2));
+    let number = Slot::named(2, "Profile 2");
+    let choices = app.game_choices();
+    let mut game = Game {
+        devices: [(p.model, number.clone())].into(),
+        ..Game::new_link()
+    };
+    assert_eq!(bank_name(&game, &app.library, p.model), Some("Default"));
+    let pick = |game: &Game| app.game_slot(game, p.model, &choices, &BTreeMap::new());
+    assert_eq!(pick(&game).unwrap().slot, number);
+    game.devices.insert(p.model, key(2));
+    assert!(pick(&game).is_none());
 }
 
 #[test]
