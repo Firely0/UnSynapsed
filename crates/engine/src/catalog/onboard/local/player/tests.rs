@@ -284,6 +284,55 @@ fn local_loops_can_call_another_macro_and_preserve_a_held_button() -> Result<()>
 }
 
 #[test]
+fn local_turbo_uses_deadlines_without_catching_up_after_a_stall() -> Result<()> {
+    let start = Instant::now();
+    for rate in [7, 20, 30] {
+        let program = Program::Turbo(vec![Mouse(9)], rate);
+        let sink = Trace::default();
+        let mut p = Player::new(&sink, 1);
+        p.event(0, &program, true)?;
+        for ms in (0..1000).step_by(3) {
+            p.tick(0, &program, start + Duration::from_millis(ms))?;
+        }
+        assert_eq!(
+            sink.0.borrow().as_slice(),
+            vec![(Mouse(9), true); usize::from(rate)]
+        );
+        let later = start + Duration::from_secs(10);
+        for ms in 0..10 {
+            p.tick(0, &program, later + Duration::from_millis(ms))?;
+        }
+        assert_eq!(sink.0.borrow().len(), usize::from(rate) + 1);
+        p.event(0, &program, false)?;
+        p.tick(0, &program, later + Duration::from_secs(1))?;
+        assert_eq!(sink.0.borrow().len(), usize::from(rate) + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn turbo_cancellation_balances_the_chord_and_restarts_immediately() -> Result<()> {
+    let keys = Program::Turbo(vec![Keyboard(224), Keyboard(4)], 7);
+    let sink = Trace::default();
+    let mut p = Player::new(&sink, 1);
+    let now = Instant::now();
+    for t in [0, 10] {
+        p.event(0, &keys, true)?;
+        p.tick(0, &keys, now + Duration::from_millis(t))?;
+        p.event(0, &keys, false)?;
+    }
+    p.tick(0, &keys, now + Duration::from_secs(1))?;
+    let chord = [
+        (Keyboard(224), true),
+        (Keyboard(4), true),
+        (Keyboard(4), false),
+        (Keyboard(224), false),
+    ];
+    assert_eq!(*sink.0.borrow(), chord.repeat(2));
+    Ok(())
+}
+
+#[test]
 fn only_holdable_controls_can_run_turbo_or_held_macros() -> Result<()> {
     let seq = sequence(vec![Step::Down(4), Step::Up(4)]);
     for kind in [

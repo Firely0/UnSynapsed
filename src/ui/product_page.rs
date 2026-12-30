@@ -2334,6 +2334,12 @@ impl App {
         }
     }
 
+    fn pulse_input(p: &Product, input: &Input, route: Option<inputs::Route>) -> bool {
+        route.is_some_and(inputs::Route::pulse)
+            || crate::game_keys::assignments::momentary(p, input)
+            || matches!(input.input.as_str(), "ScrollUp" | "ScrollDown")
+    }
+
     fn assignment_kinds(
         p: &Product,
         input: &Input,
@@ -2345,8 +2351,7 @@ impl App {
         let host = route.is_none() && crate::game_keys::assignments::available(p, input);
         let stored = |feature: &str| spec.is_none_or(|s| s.feature(feature));
         let local = route.is_some();
-        let pulse = route.is_some_and(inputs::Route::pulse)
-            || crate::game_keys::assignments::momentary(p, input);
+        let pulse = Self::pulse_input(p, input, route);
         [
             Shortcut,
             Mouse,
@@ -2369,6 +2374,9 @@ impl App {
         ]
         .into_iter()
         .filter(|&kind| {
+            if kind.is_turbo() && pulse {
+                return false;
+            }
             if host && !defaults::menu(p.model, &input.id).is_some_and(|menu| menu.offers(kind)) {
                 return false;
             }
@@ -2381,7 +2389,7 @@ impl App {
                         kind,
                         Shortcut | Mouse | Media | DoubleClick | MacroRepeat | Disabled
                     )
-                    || (!pulse && kind.is_turbo());
+                    || kind.is_turbo();
             }
             if !defaults::menu(p.model, &input.id).is_some_and(|menu| {
                 menu.offers(kind)
@@ -2406,7 +2414,10 @@ impl App {
                 HyperShift => stored("hyperShiftGroup"),
                 MacroRepeat => input.offers_macro(p),
                 Mouse | TurboMouse | DoubleClick => stored("mouseGroup"),
-                Shortcut | TurboKey => stored("keyboardGroup"),
+                Shortcut | TurboKey => {
+                    stored("keyboardGroup")
+                        && !buttons::exceeds_payload(p, input, &Binding::new(kind))
+                }
                 Media => stored("multimediaGroup"),
                 Disabled => stored("disableGroup"),
                 _ => false,
@@ -2522,11 +2533,7 @@ impl App {
         self.product
             .editing
             .and_then(|i| p.layout().buttons.get(i))
-            .is_some_and(|b| {
-                !matches!(b.input.as_str(), "ScrollUp" | "ScrollDown")
-                    && !inputs::route(p, b).is_some_and(inputs::Route::pulse)
-                    && !crate::game_keys::assignments::momentary(p, b)
-            })
+            .is_some_and(|b| !Self::pulse_input(p, b, inputs::route(p, b)))
     }
     pub(super) fn catalog_key_allowed(&self) -> bool {
         let Some(p) = self.product.pid.and_then(|pid| PRODUCTS.get(&pid)) else {
@@ -2682,7 +2689,13 @@ impl App {
                 if software.current_clutch || software.current_fly {
                     self.reset_assignment_link();
                 }
-                self.product.draft = self.combine_mouse(ui, shown, old, original);
+                self.product.draft = self.combine_mouse(
+                    ui,
+                    shown,
+                    old,
+                    original,
+                    !Self::pulse_input(p, input, route),
+                );
             }
         }
     }
@@ -2714,8 +2727,7 @@ impl App {
         use ActionKind::*;
         let mut request = None;
         let local = route.is_some() || crate::game_keys::assignments::available(p, input);
-        let pulse = route.is_some_and(inputs::Route::pulse)
-            || crate::game_keys::assignments::momentary(p, input);
+        let pulse = Self::pulse_input(p, input, route);
         let action = &mut draft.binding;
         let spec = crate::catalog::onboard::MODELS.get(&p.model);
         let stages = defaults::stage_options(p);
@@ -2843,7 +2855,7 @@ impl App {
                     playback_options_for(
                         ui,
                         action,
-                        !pulse && !matches!(input.input.as_str(), "ScrollUp" | "ScrollDown"),
+                        !pulse,
                         local || (draft.name.is_some() && kinds.contains(&Shortcut)),
                     );
                     if action.kind == MacroQueue && local {
@@ -2906,17 +2918,16 @@ impl App {
             Media => choice(ui, "media", MEDIA, &mut action.value),
             _ => {}
         }
-        if matches!(action.kind, Shortcut | TurboKey) && kinds.contains(&TurboKey) {
+        if action.kind == TurboKey || action.kind == Shortcut && kinds.contains(&TurboKey) {
             assignment::toggle_turbo(ui, action, Shortcut, TurboKey);
         }
-        if action.kind.is_turbo() {
-            ui.add(
-                DragValue::new(&mut action.count)
-                    .range(1..=if local { 30 } else { 50 })
-                    .clamp_existing_to_range(false)
-                    .suffix(format!(" / {}", tr("sec"))),
-            );
+        if !local
+            && matches!(action.kind, Shortcut | TurboKey)
+            && buttons::exceeds_payload(p, input, &Binding::new(TurboKey))
+        {
+            caption(ui, assignment::turbo_key_limit());
         }
+        assignment::repeat_controls(ui, action, local, pulse);
         request.map_or(BindingPick::Ordinary, BindingPick::Mouse)
     }
 
@@ -3022,6 +3033,19 @@ impl App {
             .then(|| shortcuts::dials::Wheel::detect(p, input))
             .flatten();
         let mut kinds = Self::assignment_kinds(p, input, route);
+        let protected = crate::game_keys::assignments::protected(p, input);
+        // A protected host source can still be remapped by the keyboard.
+        // Keep any such editor, and always allow removing an old local edit.
+        let reserved = protected
+            && crate::game_keys::assignments::board(p)
+            && target.is_none()
+            && buttons::stored_address(p, input).is_none()
+            && !dynamic
+            && !ports.iter().any(Option::is_some)
+            && wheel.is_none();
+        if reserved {
+            kinds.clear();
+        }
         if layer == 1 && route.is_some() {
             kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
         }
@@ -3054,8 +3078,8 @@ impl App {
             wheel: wheel.map(|w| w.roller),
             dynamic,
             ports,
-            restore: route.is_none() && row.factory(p, input, layer == 1).is_some(),
-            menu: defaults::menu(p.model, &input.id),
+            restore: !reserved && route.is_none() && row.factory(p, input, layer == 1).is_some(),
+            menu: defaults::menu(p.model, &input.id).filter(|_| !reserved),
         };
         self.desk.changes.begin(
             drawer.id,
@@ -3064,6 +3088,19 @@ impl App {
         );
         let close = drawer.show(ctx, self, |app, ui, footer, next| {
             use assignment::{Pick, Tab};
+            if protected {
+                caption(ui,trf!("{0} is reserved during local playback. Choose another key for a desktop shortcut.",crate::i18n::input_caption(&input.label)));
+                if reserved {
+                    if current {
+                        ui.label(assignment_text(&app.product.draft,p));
+                        if app.load_error.is_none() && ui.link(tr("Clear local assignment")).clicked() {
+                            save = Some(false);
+                        }
+                    }
+                    cancel = command(footer,tr("Close")).clicked();
+                    return;
+                }
+            }
             if next.is_some() {
                 app.product.grouped = None;
             }
@@ -3169,7 +3206,8 @@ impl App {
             } else if action.kind.is_macro() {
                 sequence.is_some() && !input.requires_macro_shortcut(p)
             } else {
-                action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
+                !(action.kind.is_turbo() && Self::pulse_input(p, input, route))
+                    && action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
             let playback = sequence.map(|s| s.playable_on(p.pid, &app.library.macros)).transpose();
             let needs_trigger = input.requires_macro_shortcut(p);
@@ -3185,6 +3223,7 @@ impl App {
             let needs_button = app.shortcuts.wait_for_scroll_button(action,
                 p.family == "Mouse" && (live.is_none() || app.hardware.arrival(p.pid).is_none()));
             let blocked = app.load_error.as_deref()
+                .or_else(|| (!local_input && buttons::exceeds_payload(p, input, action)).then(assignment::turbo_key_limit))
                 .or_else(|| app.shortcuts.blocker())
                 .or_else(|| busy.then_some(tr("Waiting for the device. Try again when the current operation finishes.")))
                 .or_else(|| (!turn_valid).then_some(tr("Finish setting up the game for this turn.")))
@@ -3327,7 +3366,7 @@ impl App {
                     },
                 );
                 if !native && !app.hardware.radios.contains_key(&p.pid) {
-                    special::windows_filter_hint(ui, route, p.pid);
+                    app.hardware.windows_filter_hint(ui, route, p.pid);
                     #[cfg(windows)]
                     if route.windows_filter(p.pid) {
                         app.windows_support_button(ui, p.pid);
@@ -3851,6 +3890,68 @@ mod tests {
     }
 
     #[test]
+    fn wheel_steps_have_no_turbo_but_tilt_and_middle_buttons_stay_holdable() {
+        use ActionKind::*;
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.family == "Mouse" || p.family == "Keyboard")
+        {
+            for b in p
+                .layout()
+                .buttons
+                .iter()
+                .filter(|b| matches!(b.input.as_str(), "ScrollUp" | "ScrollDown"))
+            {
+                let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+                assert!(
+                    !kinds.iter().any(|k| k.is_turbo()),
+                    "{:04X} {}",
+                    p.pid,
+                    b.id
+                );
+            }
+        }
+        for (pid, value) in [(0x008f, 9), (0x00a7, 104), (0x00e7, 104)] {
+            let p = &PRODUCTS[&pid];
+            for id in ["ScrollButton", "RepeatScrollLeft", "RepeatScrollRight"] {
+                let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+                let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+                assert!(
+                    kinds.contains(&TurboMouse) && kinds.contains(&TurboKey),
+                    "{pid:04X} {id}"
+                );
+            }
+            let tilt = defaults::binding(pid, "RepeatScrollLeft", false).unwrap();
+            assert_eq!((tilt.kind, tilt.value, tilt.count), (TurboMouse, value, 50));
+        }
+    }
+
+    #[test]
+    fn turbo_choices_fit_the_selected_keyboard_report_on_both_layers() {
+        use ActionKind::*;
+        for pid in [0x0266, 0x0282, 0x02a6] {
+            let p = &PRODUCTS[&pid];
+            let b = p.layout().buttons.iter().find(|b| b.id == "KEY_A").unwrap();
+            let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+            for kind in [Shortcut, Mouse, TurboMouse, TurboKey] {
+                let fits = pid == 0x02a6 || kind != TurboKey;
+                assert_eq!(kinds.contains(&kind), fits, "{pid:04X} {kind:?}");
+                let mut draft = Assignment::default();
+                App::select_output(&mut draft, p, kind);
+                for i in 0..=1 {
+                    if !b.layer_editable(p, i == 1) {
+                        continue;
+                    }
+                    let mut layers = crate::product::Layers::default();
+                    layers[i].insert(b.id.clone(), draft.clone());
+                    let result = buttons::validate_stored(pid, &layers);
+                    assert_eq!(result.is_ok(), fits, "{pid:04X} {i} {kind:?} {result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn software_clutch_uses_capabilities_not_connection_state() {
         for (pid, id) in [(0x67, "DKM_M_01"), (0x91, "DKM_SB_03")] {
             let p = &PRODUCTS[&pid];
@@ -4003,6 +4104,58 @@ mod tests {
         Language::English.activate();
     }
 
+    #[test]
+    fn quote_and_iso_backslash_open_ordinary_drawers_without_unlocking_system_inputs() {
+        use crate::game_keys::assignments;
+        let mut covered = std::collections::BTreeSet::new();
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.model == p.pid && assignments::board(p))
+        {
+            for b in p
+                .layout()
+                .buttons
+                .iter()
+                .filter(|b| b.layer_editable(p, false))
+            {
+                if assignments::protected(p, b) {
+                    assert!(!assignments::available(p, b), "{:04X} {}", p.pid, b.id);
+                }
+                if matches!(b.id.as_str(), "KEY_QUOTE" | "KEY_NON_US_BACKSLASH") {
+                    covered.insert(p.model);
+                    let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+                    for k in [
+                        ActionKind::MacroRepeat,
+                        ActionKind::Shortcut,
+                        ActionKind::Mouse,
+                        ActionKind::Media,
+                        ActionKind::Disabled,
+                    ] {
+                        assert!(kinds.contains(&k), "{:04X} {} {k:?}", p.pid, b.id);
+                    }
+                }
+            }
+        }
+        for pid in [0x203, 0x24f, 0x24a, 0x24b, 0x256, 0x26a, 0x28c] {
+            assert!(covered.contains(&pid));
+        }
+        for u in [
+            41, 57, 70, 71, 72, 83, 101, 224, 225, 226, 227, 228, 229, 230, 231,
+        ] {
+            assert!(!assignments::ordinary_key(u));
+        }
+        for pid in [0x203, 0x269] {
+            let p = &PRODUCTS[&pid];
+            let key = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|key| key.id == "KEY_CAPS_LOCK")
+                .unwrap();
+            assert!(assignments::protected(p, key));
+            assert_eq!(buttons::stored_address(p, key).is_some(), pid == 0x269);
+        }
+    }
     #[test]
     fn basilisk_mobile_third_side_button_accepts_an_extended_key_without_modifiers() {
         for pid in [0xd3, 0xd4] {

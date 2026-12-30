@@ -293,7 +293,10 @@ pub enum Reply {
     #[cfg(windows)]
     LightingOwner(u16, Result<crate::catalog::dynamic_lighting::Owner, String>),
     #[cfg(windows)]
-    InputSupport(u16, String),
+    InputSupport(
+        u16,
+        Result<crate::catalog::onboard::local::WindowsSupport, String>,
+    ),
     Panel(u16, Result<scenes::Panel, String>),
     SceneTokens(BTreeMap<Output, u64>),
     LightingRules {
@@ -2220,7 +2223,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
         #[cfg(windows)]
-        Job::InputSupport(pid) => Reply::InputSupport(pid, reason),
+        Job::InputSupport(pid) => Reply::InputSupport(pid, Err(reason)),
         Job::Panel(pid) => Reply::Panel(pid, Err(reason)),
         Job::LightingRule(r) => Reply::LightingRule(r.pid, Err(reason)),
         Job::InspectDock(..) => Reply::Dock(Err(reason)),
@@ -3270,7 +3273,7 @@ impl Session {
             Job::InputSupport(pid) => {
                 return Ok(Reply::InputSupport(
                     pid,
-                    crate::catalog::onboard::local::windows_support(pid),
+                    Ok(crate::catalog::onboard::local::windows_support(pid)),
                 ));
             }
             Job::Inspect(pid) => {

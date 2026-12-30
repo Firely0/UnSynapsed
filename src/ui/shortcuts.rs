@@ -784,26 +784,14 @@ impl App {
             }
         }
         for s in self.sensors() {
-            use Adjustment::*;
-            for action in [
-                Next,
-                Previous,
-                CycleUp,
-                CycleDown,
-                Increase,
-                Decrease,
-                Clutch([800; 2]),
-                OnTheFly,
-            ] {
-                if s.accepts(action) {
-                    items.push((
-                        Sensitivity {
-                            model: s.model,
-                            action,
-                        },
-                        sensitivity::label(s.model, action),
-                    ));
-                }
+            for action in sensitivity::choices(s, true, true) {
+                items.push((
+                    Sensitivity {
+                        model: s.model,
+                        action,
+                    },
+                    sensitivity::label(s.model, action),
+                ));
             }
         }
         for pid in self

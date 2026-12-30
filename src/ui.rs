@@ -1084,6 +1084,7 @@ impl App {
                         && self.hardware.selected == Some(pid)
                         && self.hardware.connected.contains(&pid)
                     {
+                        let report = self.hardware.record_input_check(pid, report);
                         self.info(self.windows_input_report(pid, report));
                     }
                 }
@@ -2012,7 +2013,7 @@ impl App {
                 }
                 _ => {}
             }
-            app.action_options(ui, model.max_dpi);
+            app.action_options(ui, model.max_dpi, &types);
             app.assignment_buttons(ui, footer, key);
         }) && !self.defer_assignment(assignment::Leave::Close)
         {
@@ -2021,7 +2022,7 @@ impl App {
         }
     }
 
-    fn action_options(&mut self, ui: &mut Ui, max_dpi: u16) {
+    fn action_options(&mut self, ui: &mut Ui, max_dpi: u16, types: &[ActionKind]) {
         use ActionKind::*;
         let key = u16::from(self.selected) + 256 * u16::from(self.shift);
         if let Some(original) = crate::product::defaults::mouse(key) {
@@ -2086,7 +2087,7 @@ impl App {
                     local_mouse = assignment::mouse_output(
                         ui,
                         a,
-                        assignment::MOUSE,
+                        types,
                         assignment::mouse_kind(key, Shortcut),
                     );
                 }
@@ -2114,7 +2115,7 @@ impl App {
                     playback_options_for(
                         ui,
                         a,
-                        !matches!(key as u8, 9 | 10),
+                        !assignment::wheel_step(key),
                         self.local_macro.is_some() && assignment::mouse_kind(key, Shortcut),
                     );
                     if a.kind == MacroQueue && old.kind != MacroQueue {
@@ -2139,14 +2140,6 @@ impl App {
                 Perfect180 | Controller | NativeDefault | Disabled | SavedSetting | HyperShift
                 | LocalKeymap => {}
             }
-            if a.kind.is_turbo() {
-                ui.add(
-                    DragValue::new(&mut a.count)
-                        .range(1..=50)
-                        .clamp_existing_to_range(false)
-                        .suffix(format!(" {}", tr("/ sec"))),
-                );
-            }
         });
         if let Some(request) = local_mouse
             && let Some(binding) = self.propose(request.action(WIRED))
@@ -2160,9 +2153,11 @@ impl App {
                 crate::bindings::playback::Playback::Queue,
             );
         }
-        if matches!(self.action.kind, Shortcut | TurboKey) {
+        if self.action.kind == TurboKey || self.action.kind == Shortcut && types.contains(&TurboKey)
+        {
             assignment::toggle_turbo(ui, &mut self.action, Shortcut, TurboKey);
         }
+        assignment::repeat_controls(ui, &mut self.action, false, assignment::wheel_step(key));
         if self.action.kind.is_macro()
             && ui
                 .link(RichText::new(tr("Configure Macros")).underline().color(INK))
@@ -2186,6 +2181,7 @@ impl App {
             let target = self.button_target(key);
             let valid = target != assignment::MouseTarget::Stale
                 && !self.shortcuts.unfinished()
+                    && !(assignment::wheel_step(key) && self.action.kind.is_turbo())
                 && self.action.kind != ActionKind::MacroQueue
                 && key != 1
                 && (local || (self.action.encode().is_ok() && (!is_macro || self.snap.names.contains_key(&self.action.value))));

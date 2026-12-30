@@ -51,14 +51,16 @@ pub fn linkable_profile(p: &Product, pointer: bool, set: &Profiles, name: &str) 
 pub fn momentary(p: &Product, b: &Input) -> bool {
     mouse(p) && pointer::Button::from_input(b).is_some_and(|k| pointer::Button::pulse(k as u8))
 }
+/// HID positions, independent of the printed characters. ISO backslash
+/// (100) is distinct from backslash (49) and Application (101).
+pub fn ordinary_key(key: u8) -> bool {
+    matches!(key,4..=40|42..=56|58..=69|73..=82|84..=100|104..=115)
+}
 fn keyboard_source(base: &crate::bindings::Binding) -> Option<u8> {
     let key = u8::try_from(base.value).ok()?;
     // Leave Escape, system keys, locks and modifier switches alone.
-    (base.kind == ActionKind::Shortcut
-        && base.mods == 0
-        && matches!(key,4..=40|42..=56|58..=69|73..=82|84..=99|104..=115)
-        && supports_key(key))
-    .then_some(key)
+    (base.kind == ActionKind::Shortcut && base.mods == 0 && ordinary_key(key) && supports_key(key))
+        .then_some(key)
 }
 pub fn legacy_macro_key(model: u16, id: &str) -> Option<u8> {
     // In the legacy macro-key mode only, M1–M5 send F13–F17. Their factory
@@ -93,6 +95,31 @@ pub fn usage(p: &Product, b: &Input) -> Option<u8> {
 }
 pub fn available(p: &Product, b: &Input) -> bool {
     supported(p) && usage(p, b).is_some()
+}
+
+/// Only affects the desktop input source. The device may still have a
+/// firmware route for the very same switch.
+pub fn protected(p: &Product, b: &Input) -> bool {
+    if !matches!(p.family, "Laptop" | "Keyboard") || onboard::inputs::route(p, b).is_some() {
+        return false;
+    }
+    match defaults::binding(p.model, &b.id, false) {
+        Some(binding) => {
+            binding.kind == ActionKind::Shortcut
+                && binding.mods == 0
+                && matches!(binding.value, 41|57|70..=72|83|101|224..=231)
+        }
+        None => matches!(
+            b.id.as_str(),
+            "KEY_FN"
+                | "Esc"
+                | "KEY_LEFT_CONTROL"
+                | "KEY_RIGHT_CONTROL"
+                | "PAUSE"
+                | "KEY_PAUSEE"
+                | "PRT_SC"
+        ),
+    }
 }
 
 /// The dedicated editor stores physical addresses, including the plate

@@ -8,7 +8,14 @@ mod navigator;
 pub(super) use list::{List, Row};
 pub(super) use navigator::{Extra, Navigator, Pick, Tab};
 
+pub(super) fn wheel_step(key: u16) -> bool {
+    matches!(key as u8, 9 | 10)
+}
+
 pub(super) fn mouse_kind(key: u16, kind: ActionKind) -> bool {
+    if kind.is_turbo() && wheel_step(key) {
+        return false;
+    }
     let Some(menu) = crate::product::defaults::mouse_menu(key) else {
         return kind == ActionKind::SavedSetting;
     };
@@ -211,6 +218,13 @@ pub(super) fn scroll_label(right: bool) -> String {
     )
 }
 
+const REPEAT_SCROLL: &[(u16, &str)] = &[
+    (9, "Repeat Scroll Up"),
+    (10, "Repeat Scroll Down"),
+    (104, "Repeat Scroll Left"),
+    (105, "Repeat Scroll Right"),
+];
+
 /// Return a request for the reviewed desktop action without encoding a
 /// speculative mouse function in the hardware binding.
 pub(super) fn mouse_output(
@@ -222,7 +236,14 @@ pub(super) fn mouse_output(
     use ActionKind::*;
     let mut request = None;
     let basic = matches!(b.kind, Mouse | TurboMouse);
-    let name = if basic {
+    let repeat = kinds.contains(&TurboMouse);
+    let preset = repeat
+        && b.kind == TurboMouse
+        && b.count == Binding::REPEAT_RATE
+        && REPEAT_SCROLL.iter().any(|&(v, _)| v == b.value);
+    let name = if preset {
+        label(REPEAT_SCROLL, b.value)
+    } else if basic {
         label(MICE, b.value)
     } else {
         b.kind.label()
@@ -233,11 +254,27 @@ pub(super) fn mouse_output(
         .truncate()
         .show_ui(ui, |ui| {
             for &(v, t) in MICE {
-                if ui.selectable_label(basic && b.value == v, tr(t)).clicked() {
-                    if !basic {
+                if ui
+                    .selectable_label(basic && !preset && b.value == v, tr(t))
+                    .clicked()
+                {
+                    if !basic || preset {
                         *b = Binding::new(Mouse);
                     }
                     b.value = v;
+                }
+            }
+            if repeat {
+                for &(value, name) in REPEAT_SCROLL {
+                    if ui
+                        .selectable_label(preset && b.value == value, tr(name))
+                        .clicked()
+                    {
+                        *b = Binding {
+                            value,
+                            ..Binding::new(TurboMouse)
+                        };
+                    }
                 }
             }
             if can_trigger {
@@ -271,16 +308,58 @@ pub(super) fn mouse_output(
                 }
             }
         });
-    if matches!(b.kind, Mouse | TurboMouse) && kinds.contains(&TurboMouse) {
+    if b.kind == TurboMouse || b.kind == Mouse && repeat {
         toggle_turbo(ui, b, Mouse, TurboMouse);
     }
     request
 }
+pub(super) fn turbo_key_limit() -> &'static str {
+    tr("A Turbo key won't fit in this onboard slot. Choose a shortcut or a Turbo mouse action.")
+}
+
 pub(super) fn toggle_turbo(ui: &mut Ui, b: &mut Binding, plain: ActionKind, repeat: ActionKind) {
     let mut turbo = b.kind == repeat;
     if ui.checkbox(&mut turbo, tr("Enable Turbo")).changed() {
         b.kind = if turbo { repeat } else { plain };
-        b.count = b.count.max(1);
+        b.count = if turbo { Binding::REPEAT_RATE } else { 1 };
+    }
+}
+
+pub(super) fn repeat_controls(ui: &mut Ui, b: &mut Binding, local: bool, pulse: bool) {
+    if pulse
+        && matches!(
+            b.kind,
+            ActionKind::Shortcut
+                | ActionKind::Mouse
+                | ActionKind::TurboMouse
+                | ActionKind::TurboKey
+        )
+    {
+        caption(
+            ui,
+            tr("Turbo needs a button you can hold. A wheel step only triggers once."),
+        );
+        return;
+    }
+    if !b.kind.is_turbo() {
+        return;
+    }
+    ui.add(
+        DragValue::new(&mut b.count)
+            .range(1..=if local { 30 } else { 50 })
+            .clamp_existing_to_range(false)
+            .suffix(format!(" {}", tr("/ sec"))),
+    );
+    let ms = b.repeat_period_ms();
+    if !local && ms * u16::from(b.count) != 1000 && b.count > 0 {
+        caption(
+            ui,
+            trf!(
+                "Stored as {0} ms per repeat (about {1}/s).",
+                ms,
+                format!("{:.2}", 1000. / f64::from(ms))
+            ),
+        );
     }
 }
 // An isolated picker reuses the physical diagrams in the Macro module.
@@ -302,6 +381,16 @@ mod tests {
         assert!(mouse_kind(14, ActionKind::Profile));
         assert!(!mouse_kind(9, ActionKind::Profile));
         assert!(!mouse_kind(266, ActionKind::HyperShift));
+        for kind in [ActionKind::TurboKey, ActionKind::TurboMouse] {
+            for layer in [0, 256] {
+                for key in [9, 10] {
+                    assert!(!mouse_kind(key + layer, kind));
+                }
+                for key in [3, 52, 53] {
+                    assert!(mouse_kind(key + layer, kind));
+                }
+            }
+        }
         assert!(mouse_kind(106, ActionKind::WheelMode));
     }
 }

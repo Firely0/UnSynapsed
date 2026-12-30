@@ -308,6 +308,18 @@ A keymap is a set of assignments inside a keypad profile. Import keeps the activ
 
 When **Read keymaps** appears next to the active slot, use it to list existing maps. **Switch keymap** changes the active map in standalone mode. A confirmed profile save links the local profile to that slot and map. Switching back selects the linked local profile. A map without a link leaves your editor selection unchanged. Review the map number and assignments before saving. Importing alone never creates or switches maps on the device.
 
+### Sensitivity shortcuts
+
+For a mouse with desktop-only controls, choose **Sensitivity** on a supported button to assign a DPI change, stage switch or clutch. Connect one mouse of that model and keep UnSynapsed running. A clutch restores the previous DPI when released and requires a button you can hold. For on-the-fly sensitivity on these mice, assign a function key in **App Shortcuts** and hold it while scrolling.
+
+### Turbo and wheel steps
+
+Choose **Repeat Scroll** in a direction to start at seven repeats per second, or enable **Turbo** on a key or mouse action. A wheel notch triggers once. Use a button you can hold for repeated scrolling. Existing tilt settings keep their device-specific speeds.
+
+Onboard profiles store whole milliseconds between repeats. The editor shows the interval and approximate rate when rounding matters. Local Turbo runs up to 30 times per second. When combining a shortcut with repeated scrolling, the shortcut releases after 30 ms and the first scroll follows 30 ms later.
+
+Some analog keyboards need part of each onboard assignment for actuation thresholds. The import preview identifies any Turbo key that will not fit. Its local copy stays editable. Change that key to a shortcut or a Turbo mouse action before storing the profile.
+
 ### Local playback
 
 For a control marked **Local playback**, choose an action on the **Standard** layer and select **Save locally**. Release the button and center any thumbstick first. UnSynapsed checks the device and starts replacing that input. Keep the app running, including in the tray.
@@ -417,6 +429,8 @@ Synapse can stay closed. Import and back up anything you want to keep before uni
 On Windows, select the device and open **Customize**. Choose **Check Windows support** in the **Local playback** row above the device diagram. You can run it before saving an assignment or while playback is active. If the button is disabled, connect the device by USB or its original receiver and wait for any pending operation to finish.
 
 The check reads driver information without opening the controls or changing the device. A keypad can report separate results for **Keypad and thumbstick** and **Wheel**. To test a saved replacement, expand **Local playback** below the diagram. If automatic playback is on, choose **Stop playback** first. Choose **Test inputs**, select the controls and choose **Test replacement**.
+
+The assignment editor shows the last Windows check for that control. **Local playback** keeps the results for the current connection alongside the actual playback status. A filter can be present even if playback failed. Recheck after reconnecting.
 
 Keyboard wheels, Tartarus V2 and Pro controls, and the side numbers on Naga Hex V2 and Naga Chroma need a filter to suppress their original Windows actions. **UnSynapsed Controls** is a development driver. There is no signed driver download. The app does not install drivers.
 

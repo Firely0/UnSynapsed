@@ -153,6 +153,10 @@ impl Config {
                 });
             let Some(key) = sources.unwrap_or_default().source(p, b, assigned)? else {
                 if assigned {
+                    if crate::game_keys::assignments::protected(p, b) {
+                        table.skipped.push(format!("{} is reserved during local playback. Choose another key for a desktop shortcut.", b.label));
+                        continue;
+                    }
                     if p.family == "Keyboard"
                         && defaults::binding(p.model, &b.id, false)
                             .is_some_and(|base| base.kind == ActionKind::Shortcut && base.mods != 0)
@@ -785,6 +789,39 @@ mod tests {
         assert_eq!(r.route(4, false), press(0));
         assert!(r.held.is_empty());
         assert_eq!(r.shifts, 0)
+    }
+    #[test]
+    fn quote_and_iso_positions_survive_profile_and_layer_changes() -> Result<()> {
+        for (pid, input, usage) in [
+            (0x203, "KEY_QUOTE", 52),
+            (0x24f, "KEY_QUOTE", 52),
+            (0x24a, "KEY_QUOTE", 52),
+            (0x24b, "KEY_QUOTE", 52),
+            (0x256, "KEY_QUOTE", 52),
+            (0x26a, "KEY_QUOTE", 52),
+            (0x28c, "KEY_NON_US_BACKSLASH", 100),
+        ] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_A".into(), assigned(ActionKind::HyperShift, 0));
+            layers[0].insert(input.into(), assigned(ActionKind::Shortcut, 5));
+            layers[1].insert(input.into(), assigned(ActionKind::Shortcut, 6));
+            let loaded: Profiles = serde_json::from_slice(&serde_json::to_vec(&set)?)?;
+            for cfg in [
+                Config::reviewed(p, Some(&loaded), &[])?,
+                Config::linked(p, &loaded, &[], Sources::default())?,
+            ] {
+                assert!(cfg.uses(usage), "{pid:04X} {:?}", cfg.skipped());
+                assert!(!cfg.uses(49));
+                let outputs = cfg.assignments.routing[&usage];
+                assert!(
+                    matches!(outputs,[Some(Output::Program(a)),Some(Output::Program(b))] if a!=b)
+                );
+                assert!(cfg.skipped().is_empty(), "{pid:04X} {:?}", cfg.skipped());
+            }
+        }
+        Ok(())
     }
     #[test]
     fn local_profiles_cover_standard_inputs_regardless_of_onboard_memory() -> Result<()> {

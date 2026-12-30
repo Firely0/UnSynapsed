@@ -63,7 +63,7 @@ fn turbo(mut binding: Binding, group: &Value) -> Result<Binding> {
         binding.count = match turbo.get("keysPerSecond") {
             Some(Value::String(rate)) => rate.parse::<u8>().context("Invalid turbo rate")?,
             Some(rate) => num(rate)?,
-            None if binding.kind == ActionKind::TurboMouse => 7,
+            None if binding.kind == ActionKind::TurboMouse => Binding::REPEAT_RATE,
             None => bail!("Missing turbo rate"),
         };
     }
@@ -173,7 +173,7 @@ fn action(row: &Value) -> Result<Assignment> {
                     key @ ("RepeatScrollUp" | "RepeatScrollDown" | "RepeatScrollLeft"
                     | "RepeatScrollRight"),
                 ) => Binding {
-                    count: 7,
+                    count: Binding::REPEAT_RATE,
                     ..simple(
                         ActionKind::TurboMouse,
                         match key {

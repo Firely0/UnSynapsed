@@ -187,7 +187,7 @@ fn single_key(steps: &[Step], method: Playback, links: &[Link]) -> Option<Bindin
     };
     if method != Playback::Once
         || key != up
-        || !matches!(key, 4..=40 | 42..=56 | 58..=69 | 73..=82 | 84..=99 | 104..=115)
+        || !crate::game_keys::assignments::ordinary_key(key)
         || links.iter().any(|l| l.chord.usage == key)
     {
         return None;
@@ -1204,6 +1204,32 @@ impl App {
                         .maps
                         .show(ui, profile, previous.as_ref());
                 }
+                Extra::Sensitivity => {
+                    caption(ui, tr("Choose an action. UnSynapsed must be running."));
+                    // Resolve the same device as App Shortcuts. Never substitute a
+                    // second mouse for an absent or ambiguous sensor. Wheel motion
+                    // needs a verified live button, unavailable on these inputs.
+                    if let Some(sensor) = self.shortcut_sensor(model) {
+                        for action in sensitivity::choices(sensor, self.trigger_can_hold(), false) {
+                            if ui.button(notice(action.label())).clicked() {
+                                chosen = Some(Destination::Sensitivity { model, action });
+                            }
+                        }
+                        if sensor.accepts(Adjustment::OnTheFly) {
+                            caption(
+                                ui,
+                                tr(
+                                    "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.",
+                                ),
+                            );
+                        }
+                    } else {
+                        caption(
+                            ui,
+                            tr("Connect one mouse of this model to choose a sensitivity action."),
+                        );
+                    }
+                }
                 Extra::Devices | Extra::Lighting => {
                     caption(ui, tr("Choose an action. UnSynapsed must be running."));
                     let mut found = false;
@@ -1219,8 +1245,14 @@ impl App {
                                 // from a held mouse button. Explicit global
                                 // shortcuts remain available below.
                                 _ => {
-                                    (!matches!(action, Destination::Hypershift { .. })
-                                        || self.trigger_can_hold())
+                                    (!matches!(
+                                        action,
+                                        Destination::Hypershift { .. }
+                                            | Destination::Sensitivity {
+                                                action: Adjustment::Clutch(_),
+                                                ..
+                                            }
+                                    ) || self.trigger_can_hold())
                                         && !matches!(action, Destination::Macro { .. })
                                         && action.wheel_model().is_none()
                                 }

@@ -71,6 +71,11 @@ impl Route {
         })
     }
 
+    fn fits(self, action: &[u8; 7]) -> bool {
+        // The two thresholds precede the function and length in a 10-byte report.
+        self.op != ANALOG || action[1] <= 3
+    }
+
     fn check(self, link: &Link, tx: u8) -> Result<()> {
         ensure!(
             link.pid == self.pid && tx == self.tx,
@@ -356,6 +361,17 @@ pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
     }
 }
 
+/// Width only. A local switch does not consume a stored action. The full
+/// planner still validates addresses, layers, macro IDs and action contents.
+pub fn exceeds_payload(p: &Product, b: &Input, binding: &super::Binding) -> bool {
+    let Some(&s) = spec(p.pid) else { return false };
+    Route::new(p, s).is_ok_and(|route| {
+        binding.encode().is_ok_and(|a| !route.fits(&a))
+            && crate::catalog::onboard::inputs::route(p, b).is_none()
+            && super::stored_address(p, b).is_some()
+    })
+}
+
 type Changes = BTreeMap<u8, [Option<Assignment>; 2]>;
 fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
     let p = PRODUCTS.get(&pid).context("Unknown device")?;
@@ -422,7 +438,7 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
             }
             let action = binding.encode()?;
             ensure!(
-                route.op != ANALOG || action[1] <= 3,
+                route.fits(&action),
                 "{} exceeds the analog assignment payload",
                 b.label
             );

@@ -58,17 +58,21 @@ impl Capture {
                 },
                 pan,
             )?;
-            if selected {
-                send(sign)?;
-            } else if self.plan.media && sign != 0 {
-                media_events(
-                    if self.plan.convert(sign) > 0 {
-                        0xe9
+            if selected || self.plan.media {
+                for step in super::detents(delta.into()) {
+                    if selected {
+                        send(step)?;
                     } else {
-                        0xea
-                    },
-                    &[true, false],
-                )?;
+                        media_events(
+                            if self.plan.convert(step) > 0 {
+                                0xe9
+                            } else {
+                                0xea
+                            },
+                            &[true, false],
+                        )?;
+                    }
+                }
             }
         }
         Ok(())

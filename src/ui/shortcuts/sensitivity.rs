@@ -24,6 +24,26 @@ fn held_key(key: Chord) -> bool {
 pub(super) fn label(model: u16, action: Adjustment) -> String {
     format!("{} · {}", games::device_name(model), notice(action.label()))
 }
+
+pub(super) fn choices(sensor: Sensor, held: bool, wheel: bool) -> impl Iterator<Item = Adjustment> {
+    use Adjustment::*;
+    [
+        Next,
+        Previous,
+        CycleUp,
+        CycleDown,
+        Increase,
+        Decrease,
+        Clutch([800; 2]),
+        OnTheFly,
+    ]
+    .into_iter()
+    .filter(move |&action| match action {
+        OnTheFly => held && wheel && sensor.accepts(action),
+        Clutch(_) => held && sensor.accepts(action),
+        _ => sensor.accepts(action),
+    })
+}
 pub(super) fn valid(model: u16, action: Adjustment, key: Chord) -> bool {
     if action == Adjustment::OnTheFly && !(104..=115).contains(&key.usage) {
         return false;
@@ -529,6 +549,36 @@ mod tests {
         let mut updated = scope.clone();
         updated.unit = Unit::new(pid, b"mouse", 2);
         assert!(bind(updated, action) > queued);
+    }
+
+    #[test]
+    fn desktop_sensitivity_uses_each_mouse_once_and_clutches_only_on_held_sources() {
+        use Adjustment::*;
+        let mut app = App::workspace(&Context::default());
+        for pid in [
+            0x0046, 0x0050, 0x0053, 0x005c, 0x0063, 0x006a, 0x006b, 0x006e, 0x0071, 0x0074,
+        ] {
+            app.hardware.connected = vec![pid, pid];
+            assert!(app.shortcut_sensor(pid).is_none());
+            app.hardware.connected.pop();
+            let sensor = app.shortcut_sensor(pid).unwrap();
+            let held = choices(sensor, true, false).collect::<Vec<_>>();
+            let pulse = choices(sensor, false, false).collect::<Vec<_>>();
+            for action in [Next, Previous, CycleUp, CycleDown, Increase, Decrease] {
+                assert_eq!(held.contains(&action), sensor.accepts(action));
+                assert_eq!(pulse.contains(&action), sensor.accepts(action));
+            }
+            let clutch = Clutch([800; 2]);
+            assert_eq!(held.contains(&clutch), sensor.accepts(clutch));
+            assert!(!pulse.contains(&clutch));
+            assert!(!held.contains(&OnTheFly));
+            assert_eq!(
+                choices(sensor, true, true).any(|a| a == OnTheFly),
+                sensor.accepts(OnTheFly)
+            );
+            app.hardware.connected.clear();
+            assert!(app.shortcut_sensor(pid).is_none());
+        }
     }
 
     #[test]

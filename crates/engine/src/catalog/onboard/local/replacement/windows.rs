@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 mod endpoint;
 pub(in crate::catalog::onboard::local) use endpoint::missing_wheel_filter;
-pub use endpoint::windows_support;
+pub use endpoint::{WindowsSupport, windows_support};
 mod switches;
 pub(super) use switches::Pad;
 mod io;

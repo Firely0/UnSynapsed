@@ -49,9 +49,9 @@ use player::{Player, Program};
 use replacement::Plan;
 #[cfg(windows)]
 pub(crate) use replacement::check_desktop;
-#[cfg(windows)]
-pub use replacement::windows_support;
 use replacement::{Capture, Selection};
+#[cfg(windows)]
+pub use replacement::{WindowsSupport, windows_support};
 
 /// Only the Windows desktop check raises this interruption. A driver or
 /// output failure with similar diagnostic text must never grant a retry.

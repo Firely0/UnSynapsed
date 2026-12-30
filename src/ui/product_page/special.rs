@@ -7,17 +7,6 @@ use crate::catalog::onboard::{Request, cooling, joystick, local, pod};
 use inputs::Route;
 pub(in crate::ui) use mouse_shift::MouseShifts;
 
-pub(super) fn windows_filter_hint(ui: &mut Ui, route: Route, pid: u16) {
-    if cfg!(windows) && route.windows_filter(pid) {
-        caption(
-            ui,
-            tr(
-                "Replacing the original action needs a device filter. See Local playback → Check Windows support.",
-            ),
-        );
-    }
-}
-
 fn playback_caption(p: &Product, input: &str, caption: &local::Caption) -> String {
     use local::Caption;
     match caption {
@@ -47,6 +36,26 @@ fn playback_label(p: &Product, rule: &local::Rule) -> String {
     playback_caption(p, &input_caption(rule.input), &rule.caption)
 }
 
+impl crate::ui::hardware::Browser {
+    pub(super) fn windows_filter_hint(&self, ui: &mut Ui, route: Route, pid: u16) {
+        if cfg!(windows) && route.windows_filter(pid) {
+            #[cfg(windows)]
+            if let Some(status) = self
+                .input_check(pid)
+                .and_then(|check| check.for_input(route))
+            {
+                caption(ui, trf!("Last Windows check · {0}", notice(status)));
+                return;
+            }
+            caption(
+                ui,
+                tr(
+                    "Replacing the original action needs a device filter. See Local playback → Check Windows support.",
+                ),
+            );
+        }
+    }
+}
 impl App {
     #[cfg(windows)]
     fn input_support_unavailable(&self, pid: u16) -> Option<&'static str> {
@@ -130,7 +139,7 @@ impl App {
             } else {
                 ui.label(tr(route.description()));
             }
-            windows_filter_hint(ui, route, p.pid);
+            self.hardware.windows_filter_hint(ui, route, p.pid);
             if route == Route::StickGroup {
                 direction_choice(ui, &mut eight);
                 for (i, key) in p.layout().buttons.iter().enumerate() {
@@ -367,6 +376,13 @@ impl App {
             return;
         }
         self.mouse_shift_panel(ui, p);
+        #[cfg(windows)]
+        if let Some(check) = self.hardware.input_check(p.pid) {
+            caption(
+                ui,
+                trf!("Last Windows check · {0}", notice(check.summary())),
+            );
+        }
         let session = self.playback.get(&p.pid);
         if session.is_none_or(|s| s.automatic())
             && !self.foreground_inputs(p.pid)
@@ -1044,6 +1060,52 @@ fn wasd_selects_paired_axes_without_replacing_other_layers_or_diagonals() {
         assert!(warnings.is_empty());
         assert_eq!(defaults, 0);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_input_results_follow_the_arrival_and_control_and_never_authorize_playback() {
+    use crate::catalog::units::Unit;
+    use local::WindowsSupport;
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::workspace(&ctx);
+    let pid = 0x022b;
+    let h = &mut app.hardware;
+    let unit = Unit::new(pid, b"Tartarus", 1);
+    h.connected.push(pid);
+    h.arrivals.insert(pid, unit);
+    h.record_input_check(
+        pid,
+        Ok(WindowsSupport::Separate {
+            keypad: Ok("Razer filter detected. Synapse can stay closed."),
+            wheel: Err("No compatible filter".into()),
+        }),
+    );
+    let result = h.input_check(pid).unwrap();
+    let p = &PRODUCTS[&pid];
+    let wheel = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.id == "ScrollUp")
+        .and_then(|b| inputs::route(p, b))
+        .unwrap();
+    assert_eq!(result.for_input(wheel), Some("No compatible filter"));
+    assert!(
+        result
+            .for_input(Route::Stick(true))
+            .unwrap()
+            .starts_with("Razer")
+    );
+    h.arrivals.insert(pid, Unit::new(pid, b"Tartarus", 2));
+    assert!(h.input_check(pid).is_none());
+    h.discovered(Err("inventory unavailable".into()));
+    h.connected.push(pid);
+    h.arrivals.insert(pid, unit);
+    assert!(h.input_check(pid).is_none());
+    assert!(app.playback.is_empty());
+    assert!(app.local_approvals().is_empty());
 }
 
 #[cfg(windows)]

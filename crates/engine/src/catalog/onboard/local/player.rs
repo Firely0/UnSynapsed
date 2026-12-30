@@ -701,7 +701,15 @@ impl<S: Sink> Player<S> {
             if v.running && v.due.is_none_or(|t| now >= t) {
                 let down = v.index == 0;
                 v.index = usize::from(down);
-                v.due = Some(now + Duration::from_micros(500_000 / u64::from(*rate)));
+                // Anchor to the intended half-cycle. Skip missed time after
+                // a long pause instead of emitting a burst to catch up.
+                let half = Duration::from_nanos(500_000_000 / u64::from(*rate));
+                v.due = Some(
+                    v.due
+                        .map(|t| t + half)
+                        .filter(|&t| t > now)
+                        .unwrap_or(now + half),
+                );
                 for index in 0..keys.len() {
                     self.change(
                         i,

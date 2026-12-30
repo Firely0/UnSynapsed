@@ -38,7 +38,7 @@ pub fn original(p: &Product, b: &Input) -> Result<u8> {
     ensure!(
         binding.kind == ActionKind::Shortcut
             && binding.mods == 0
-            && matches!(usage,4..=40|42..=56|58..=69|73..=82|84..=99|104..=115),
+            && super::assignments::ordinary_key(usage),
         "Use an ordinary keyboard key for live depth actions"
     );
     Ok(usage)

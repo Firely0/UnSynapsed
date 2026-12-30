@@ -28,13 +28,20 @@ struct Route {
     turns: Vec<i8>,
 }
 impl Route {
+    fn discard_pending(&mut self) {
+        self.fractional = 0;
+        self.turns.clear();
+    }
     fn route(&mut self, plan: Plan, high_res: bool, e: Event) -> Result<bool> {
         ensure!(
             self.forwarded.len() + self.turns.len() < 512,
             "Missing Linux input frame boundary"
         );
         match (e.type_, e.code) {
-            (0, 3) => anyhow::bail!("Linux dropped a wheel event. Test the wheel again."),
+            (0, 3) => {
+                self.discard_pending();
+                anyhow::bail!("Linux dropped a wheel event. Test the wheel again.");
+            }
             (0, 0) => {
                 self.scan = None;
                 if !self.forwarded.is_empty() {
@@ -48,22 +55,28 @@ impl Route {
             }
             (REL, WHEEL | WHEEL_HI) if !plan.media => {
                 let sign = e.value.signum() as i8;
-                if self.fractional.signum() != e.value.signum() {
+                let primary = (e.code == WHEEL_HI) == high_res;
+                if primary && sign != 0 && self.fractional.signum() != e.value.signum() {
                     self.fractional = 0;
                 }
                 if plan.takes(sign) {
+                    self.scan = None;
                     // Both codes can describe the same movement. Consume both,
                     // but count only the higher-resolution series when present.
-                    if (e.code == WHEEL_HI) == high_res {
-                        if high_res {
-                            self.fractional = self.fractional.saturating_add(e.value);
-                            if self.fractional.unsigned_abs() >= 120 {
-                                self.fractional %= 120;
-                                self.turns.push(sign);
-                            }
+                    if primary {
+                        let count = if high_res {
+                            let total = self.fractional.saturating_add(e.value);
+                            self.fractional = total % 120;
+                            total / 120
                         } else {
-                            self.turns.push(sign);
-                        }
+                            e.value
+                        };
+                        let turns = super::detents(count);
+                        ensure!(
+                            self.forwarded.len() + self.turns.len() + turns.len() < 512,
+                            "Missing Linux input frame boundary"
+                        );
+                        self.turns.extend(turns);
                     }
                     return Ok(false);
                 }
@@ -97,6 +110,9 @@ pub(in crate::catalog::onboard::local) struct Capture {
     router: Route,
 }
 impl Capture {
+    pub(super) fn discard_pending(&mut self) {
+        self.router.discard_pending();
+    }
     pub(in crate::catalog::onboard::local) fn open(
         pid: u16,
         plan: Plan,
@@ -183,6 +199,68 @@ mod tests {
         event.code = code;
         event.value = value;
         event
+    }
+    #[test]
+    fn batched_wheel_events_keep_fractions_and_do_not_double_count_or_eat_pan() -> Result<()> {
+        for reversed in [false, true] {
+            for sign in [-1, 1] {
+                let plan = Plan {
+                    directions: 3,
+                    reversed,
+                    ..UP
+                };
+                for (high, events) in [
+                    (false, vec![(WHEEL, 2)]),
+                    (true, vec![(WHEEL_HI, 240)]),
+                    (true, vec![(WHEEL_HI, 60), (WHEEL, 2), (WHEEL_HI, 180)]),
+                    (true, vec![(WHEEL_HI, 270), (WHEEL, 2)]),
+                ] {
+                    let mut r = Route::default();
+                    for &(c, v) in &events {
+                        r.route(plan, high, event(REL, c, sign * v))?;
+                    }
+                    for code in [6, 12] {
+                        r.route(plan, high, event(REL, code, sign * 2))?;
+                    }
+                    assert!(r.route(plan, high, event(0, 0, 0))?);
+                    assert_eq!(r.turns, [sign as i8; 2]);
+                    assert_eq!(
+                        r.forwarded
+                            .iter()
+                            .map(|e| (e.code, e.value))
+                            .collect::<Vec<_>>(),
+                        [(6, sign * 2), (12, sign * 2), (0, 0)]
+                    );
+                    if events[0].1 == 270 {
+                        r.route(plan, high, event(REL, WHEEL_HI, 90 * sign))?;
+                        assert_eq!(r.turns, [sign as i8; 3]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn partial_wheel_steps_cannot_cross_a_reversal_or_test_boundary() -> Result<()> {
+        let mut r = Route::default();
+        let plan = Plan {
+            directions: 3,
+            ..UP
+        };
+        for v in [90, -60, -30] {
+            r.route(plan, true, event(REL, WHEEL_HI, v))?;
+        }
+        assert!(r.turns.is_empty());
+        r.route(plan, true, event(REL, WHEEL_HI, -180))?;
+        assert_eq!(r.turns, [-1, -1]);
+        r.discard_pending();
+        r.route(plan, true, event(REL, WHEEL_HI, -100))?;
+        assert!(r.turns.is_empty());
+        r.route(plan, true, event(REL, WHEEL_HI, i32::MIN))?;
+        assert_eq!(r.turns.len(), 32);
+        assert!(r.route(plan, true, event(0, 3, 0)).is_err());
+        assert!(r.turns.is_empty() && r.fractional == 0);
+        Ok(())
     }
     #[test]
     fn one_detent_consumes_both_resolutions_and_keeps_the_other_direction() -> Result<()> {

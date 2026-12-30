@@ -103,12 +103,54 @@ impl Original {
     }
 }
 
+/// Both portable files and Synapse databases can contain a valid action
+/// that is too wide for an older analog slot. Keep it editable locally.
+struct OversizedKey {
+    device: &'static crate::catalog::Product,
+    profile: String,
+    shift: bool,
+    key: &'static crate::product::Input,
+}
+
+fn oversized_keys(before: &Library, after: &Library) -> Vec<OversizedKey> {
+    let mut issues = Vec::new();
+    for (&model, set) in &after.products {
+        let Some(p) = crate::catalog::PRODUCTS.get(&model) else {
+            continue;
+        };
+        for (profile, layers) in &set.entries {
+            let old = before
+                .products
+                .get(&model)
+                .and_then(|s| s.entries.get(profile));
+            for (i, layer) in layers.iter().enumerate() {
+                for (id, a) in layer {
+                    if a.binding.kind == ActionKind::TurboKey
+                        && old.and_then(|layers| layers[i].get(id)) != Some(a)
+                        && let Some(key) = p.layout().buttons.iter().find(|b| b.id == *id)
+                        && crate::catalog::buttons::exceeds_payload(p, key, &a.binding)
+                    {
+                        issues.push(OversizedKey {
+                            device: p,
+                            profile: profile.clone(),
+                            shift: i == 1,
+                            key,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    issues
+}
+
 pub(in crate::ui) struct Change {
     pub model: &'static Model,
     pub before: Library,
     pub after: Library,
     pub report: String,
     pub macros_only: bool,
+    oversized: Vec<OversizedKey>,
     selection: selection::Selection,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
@@ -164,6 +206,7 @@ impl Change {
         );
         let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
+            oversized: oversized_keys(&before, &after),
             model,
             before,
             after,
@@ -248,6 +291,7 @@ impl Change {
             .retain(|row| self.choices.0.contains_key(&row.incoming));
         self.rows.extend(available);
         self.report = report;
+        self.oversized = oversized_keys(&self.before, &after);
         self.after = after;
         self.applied = self.choices.clone();
         Ok(())
@@ -360,6 +404,25 @@ impl Change {
                 "Update the preview to check the final names and assignments before saving.",
             ));
         } else {
+            if !self.oversized.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, assignment::turbo_key_limit());
+                for issue in &self.oversized {
+                    let layer = if issue.shift {
+                        "Hypershift"
+                    } else {
+                        tr("Standard")
+                    };
+                    caption(
+                        ui,
+                        format!(
+                            "{} · {} · {layer} · {}",
+                            issue.device.name,
+                            issue.profile,
+                            input_location(issue.device, issue.key)
+                        ),
+                    );
+                }
+            }
             let details = self.selection.details(&self.report);
             if !details.is_empty() {
                 ui.add(Label::new(notice(details)).wrap());
@@ -469,6 +532,49 @@ mod tests {
             name: name.into(),
             steps,
         }
+    }
+
+    #[test]
+    fn portable_review_identifies_only_new_oversized_keys_and_keeps_the_action() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut source = Library::default();
+        let mut layers = crate::product::Layers::default();
+        for (layer, kind) in layers
+            .iter_mut()
+            .zip([ActionKind::TurboMouse, ActionKind::TurboKey])
+        {
+            layer.insert(
+                "KEY_A".into(),
+                Assignment {
+                    name: None,
+                    binding: Binding::new(kind),
+                },
+            );
+        }
+        let pid = 0x0266;
+        source
+            .products
+            .entry(pid)
+            .or_default()
+            .entries
+            .insert("Scene".into(), layers.clone());
+        let path = File::library(&source, pid)?.export(dir.path())?;
+        let change = Change::read(
+            Library::default(),
+            route(WIRED).model,
+            Data::Profiles(Box::new(File::open(&path, None)?)),
+            None,
+        )?;
+        assert_eq!(change.oversized.len(), 1);
+        let issue = &change.oversized[0];
+        assert_eq!(
+            (issue.profile.as_str(), issue.key.id.as_str(), issue.shift),
+            ("Scene", "KEY_A", true)
+        );
+        assert_eq!(change.after.products[&pid].entries["Scene"], layers);
+        assert!(change.can_save());
+        assert!(oversized_keys(&change.after, &change.after).is_empty());
+        Ok(())
     }
 
     #[test]

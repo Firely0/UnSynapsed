@@ -372,6 +372,7 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         | "{0} already has a game action. Choose one assignment or disable its local trigger."
         | "{0} has no native keyboard input here"
         | "{0} is already assigned to a different key"
+        | "{0} is reserved during local playback. Choose another key for a desktop shortcut."
         | "{0} is already used by a keyboard rule"
         | "{0} is already used by another game key"
         | "{0} is assigned to {1}. Reassign that key first."

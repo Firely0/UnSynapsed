@@ -43,6 +43,14 @@ pub(super) struct Browser {
     pub raptor: Option<crate::catalog::display::Target>,
     #[cfg(windows)]
     pub owners: crate::catalog::dynamic_lighting::Owners,
+    #[cfg(windows)]
+    input_checks: std::collections::BTreeMap<
+        u16,
+        (
+            crate::catalog::units::Unit,
+            crate::catalog::onboard::local::WindowsSupport,
+        ),
+    >,
     pub(super) mixer: super::levels::State,
     pub(super) defaults: super::levels::defaults::Defaults,
     pub(super) mic_source: super::levels::MicSource,
@@ -224,6 +232,39 @@ impl Browser {
                 && (r.paired().is_none() || self.paired_routes.contains(&r.id))
         })
     }
+    #[cfg(windows)]
+    pub(super) fn record_input_check(
+        &mut self,
+        pid: u16,
+        result: Result<crate::catalog::onboard::local::WindowsSupport, String>,
+    ) -> String {
+        self.input_checks.remove(&pid);
+        let check = match result {
+            Ok(check) => check,
+            Err(e) => return e,
+        };
+        let report = check.summary();
+        if let Some(unit) = self.arrival(pid)
+            && self.connected.contains(&pid)
+            && !self.radios.contains_key(&pid)
+        {
+            self.input_checks.insert(pid, (unit, check));
+        }
+        report
+    }
+
+    #[cfg(windows)]
+    pub(super) fn input_check(
+        &self,
+        pid: u16,
+    ) -> Option<&crate::catalog::onboard::local::WindowsSupport> {
+        let (unit, check) = self.input_checks.get(&pid)?;
+        (self.connected.contains(&pid)
+            && !self.radios.contains_key(&pid)
+            && self.arrival(pid) == Some(*unit))
+        .then_some(check)
+    }
+
     pub(super) fn arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
         self.arrivals
             .get(self.radios.get(&pid).unwrap_or(&pid))
@@ -419,6 +460,12 @@ impl Browser {
                 }
                 self.before_failure = None;
                 self.units = data.units;
+                #[cfg(windows)]
+                self.input_checks.retain(|pid, (unit, _)| {
+                    self.connected.contains(pid)
+                        && !data.radios.contains_key(pid)
+                        && data.arrivals.get(pid) == Some(unit)
+                });
                 self.arrivals = data.arrivals;
                 self.radios = data.radios;
                 self.receiver_slots = data.receiver_slots;
@@ -472,6 +519,9 @@ impl Browser {
         }
     }
     pub fn discovered(&mut self, result: Result<Vec<u16>, String>) {
+        #[cfg(windows)]
+        self.input_checks
+            .retain(|pid, _| result.as_ref().is_ok_and(|ids| ids.contains(pid)));
         if result.is_err() {
             self.arriving = None;
         }
