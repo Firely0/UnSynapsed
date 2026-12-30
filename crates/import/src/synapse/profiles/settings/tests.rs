@@ -745,13 +745,68 @@ fn camera_import_uses_the_selected_image_dataset_and_preserves_white_balance() {
 }
 
 #[test]
+fn mixer_phantom_power_mic_mode_and_gain_are_never_profile_edits() {
+    let p = &PRODUCTS[&0x053e];
+    let mut data = Profiles::default();
+    for enabled in [true, false] {
+        let settings = Settings::read(
+            p,
+            &json!({
+                "micSetup": {
+                    "useMode": "BASIC",
+                    "xlr": {"isEnabled":enabled, "value":95, "min":0, "max":100},
+                    "mic": {"isEnabled":enabled, "value":80}
+                },
+                "status48v": enabled,
+                "phantomPower": enabled,
+                "micGain": 96
+            }),
+        );
+        assert!(settings.local.is_empty());
+        assert!(settings.connections.values().all(|m| m.is_empty()));
+        assert_eq!(settings.merge(&mut data, "Studio", Layers::default()).2, 0);
+    }
+}
+
+#[test]
+fn seiren_rates_import_as_explicit_choices_without_reopening_inputs() {
+    use crate::catalog::levels::rates::{TITLE, choice};
+    let key = crate::product::preference_key("Mic", "Microphone", TITLE);
+    for pid in [0x542, 0x543, 0x56a, 0x56f, 0x58e, 0x5a6] {
+        let p = &PRODUCTS[&pid];
+        assert!(can_import(p));
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let settings = Settings::read(p, &json!({"samplingRate":rate}));
+            let expected = match rate {
+                44_100 => !matches!(pid, 0x58e | 0x5a6),
+                48_000 => true,
+                96_000 => pid != 0x543,
+                _ => false,
+            };
+            assert_eq!(
+                settings.local.get(&key).cloned(),
+                expected.then(|| Preference::Choice(choice(pid, rate))),
+                "{pid:X} / {rate}"
+            );
+            assert!(
+                settings
+                    .connections
+                    .values()
+                    .all(|c| !c.contains_key(TITLE))
+            );
+        }
+    }
+}
+
+#[test]
 fn monitoring_import_survives_profile_selection_and_does_not_override_edits() {
     let p = &PRODUCTS[&0xd03];
     let path = format!("/account/devices/{}/profiles/", p.model);
     let data = json!({
         "guid":"id","name":"Capture",
-        "masterVolume":{"value":67},"pcVolume":{"value":25},
-        "hdmiVolume":{"value":50},"micVolume":{"value":43}
+        "masterVolume":{"value":67, "isEnabled":false},"pcVolume":{"value":25, "isEnabled":true},
+        "hdmiVolume":{"value":50},"micVolume":{"value":43,"isEnabled":0},
+        "pcMicVolume":{"value":20,"isEnabled":false}
     });
     let docs = vec![
         json!({"path":path,"common":{"itemsMap":{"id":true}}}),
@@ -763,6 +818,9 @@ fn monitoring_import_survives_profile_selection_and_does_not_override_edits() {
     for (name, n) in [("Master Volume", 67), ("PC", 25), ("HDMI", 50), ("Mic", 43)] {
         assert_eq!(settings[name], Setting::Monitor(n));
     }
+    assert_eq!(settings.len(), 6);
+    assert_eq!(settings["Mute master output"], Setting::Toggle(true));
+    assert_eq!(settings["Mute PC monitor"], Setting::Toggle(false));
     profiles
         .settings
         .get_mut("Capture")

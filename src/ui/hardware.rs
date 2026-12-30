@@ -76,6 +76,7 @@ pub(super) struct Browser {
     pub indicators: Option<crate::catalog::system::indicators::Status>,
     pub indicator_audio: Option<crate::catalog::units::Unit>,
     pub screen: Option<Result<Box<crate::catalog::system::screen::View>, String>>,
+    pub display_links: Option<crate::catalog::display::Connections>,
     pub oled_profile: Option<(u16, String)>,
     pub displays: Vec<u16>,
     pub oled_progress: Option<crate::catalog::oled::Progress>,
@@ -546,6 +547,7 @@ impl Browser {
         self.receiver_slots.clear();
         self.message.clear();
         self.screen = None;
+        self.display_links = None;
         self.readings.clear();
         self.mixer = Default::default();
         self.rates = Default::default();
@@ -584,6 +586,15 @@ impl Browser {
             self.discovered_selection = Some(next);
         }
     }
+    pub(super) fn display_connections(&mut self, links: crate::catalog::display::Connections) {
+        if self.selected == Some(links.pid)
+            && self.connected.contains(&links.pid)
+            && crate::catalog::display::supported(links.pid)
+        {
+            self.display_links = Some(links);
+        }
+    }
+
     pub fn received(&mut self, pid: u16, result: Result<Readings, String>) {
         if self.reading == Some(pid) {
             self.reading = None;
@@ -606,6 +617,9 @@ impl Browser {
             return;
         }
         self.message.clear();
+        if result.is_err() {
+            self.display_links = None;
+        }
         self.refresh_preview = true;
         let drafts = std::mem::take(&mut self.readings);
         self.readings = result
@@ -728,6 +742,7 @@ impl Browser {
             self.queued = None;
             self.message.clear();
             self.screen = None;
+            self.display_links = None;
             self.readings.clear();
             self.mixer = Default::default();
             self.rates = Default::default();

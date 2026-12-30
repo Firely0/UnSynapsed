@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn product_tabs_are_addressable() {
         assert_eq!(PANELS.len(), 335);
-        assert_eq!(PANELS.values().map(BTreeMap::len).sum::<usize>(), 1119);
+        assert_eq!(PANELS.values().map(BTreeMap::len).sum::<usize>(), 1120);
         assert!(for_tab(0, "Lighting").is_empty());
         assert!(for_tab(680, "Customize").is_empty());
         assert!(for_tab(614, "Unknown").is_empty());

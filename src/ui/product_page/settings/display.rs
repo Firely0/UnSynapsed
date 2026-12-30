@@ -1,6 +1,41 @@
 use super::*;
 use screens::{Action, Request, View, hz};
 
+// The RZR video path and USB lighting stand can appear independently.
+// These labels describe the last inspection. They are never edit targets.
+pub(super) fn connections(ui: &mut Ui, links: &crate::catalog::display::Connections) {
+    let status = |connected| {
+        if connected {
+            tr("Connected")
+        } else {
+            tr("Unavailable")
+        }
+    };
+    compact_card(ui, |ui| {
+        caption(
+            ui,
+            format!(
+                "{} · {}",
+                tr("OS display"),
+                links.display.as_deref().unwrap_or(tr("Unavailable"))
+            ),
+        );
+        caption(
+            ui,
+            format!(
+                "{} · {}   |   DDC/CI · {}",
+                tr("Video connection"),
+                links.input.unwrap_or(tr("Unavailable")),
+                status(links.picture)
+            ),
+        );
+        caption(
+            ui,
+            format!("{} · {}", tr("USB lighting stand"), status(links.stand)),
+        );
+    });
+}
+
 fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
     let screen = &v.panel;
     let mut action = None;
@@ -280,4 +315,69 @@ impl App {
             }
         }
     }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn raptor_picture_and_stand_labels_survive_independent_failures_and_reset_on_reselection() {
+    use crate::catalog::display::{Connections, FAST, STANDARD};
+    let ctx = Context::default();
+    let mut app = Box::new(App::workspace(&ctx));
+    app.hardware.connected = vec![FAST, STANDARD];
+    app.hardware.select(FAST);
+    for (panel, picture, stand) in [
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let links = Connections {
+            pid: FAST,
+            display: panel.then(|| "DISPLAY4".into()),
+            input: panel.then_some("HDMI"),
+            picture,
+            stand,
+        };
+        app.hardware.display_connections(links.clone());
+        let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(300.);
+            connections(ui, app.hardware.display_links.as_ref().unwrap());
+        });
+        let has = |part: &str| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains(part)))
+        };
+        let label = |connected| {
+            if connected {
+                tr("Connected")
+            } else {
+                tr("Unavailable")
+            }
+        };
+        assert_eq!(has("DISPLAY4"), panel);
+        assert_eq!(has("HDMI"), panel);
+        assert!(has(&format!("DDC/CI · {}", label(picture))));
+        assert!(has(&format!(
+            "{} · {}",
+            tr("USB lighting stand"),
+            label(stand)
+        )));
+        assert!(app.pending.is_none());
+        app.hardware.select(STANDARD);
+        app.hardware.display_connections(links);
+        assert!(app.hardware.display_links.is_none());
+        app.hardware.select(FAST);
+    }
+    app.hardware.display_connections(Connections {
+        pid: FAST,
+        display: None,
+        input: None,
+        picture: false,
+        stand: true,
+    });
+    app.hardware
+        .received(FAST, Err("Controller disconnected".into()));
+    assert!(app.hardware.display_links.is_none());
 }

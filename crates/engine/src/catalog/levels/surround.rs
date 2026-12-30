@@ -35,6 +35,7 @@ pub(in crate::catalog) use pulse::connect as local_pulse;
 use pulse::play;
 #[cfg(target_os = "linux")]
 pub use pulse::{AppStream, StreamKey, StreamRoutes};
+pub mod recording;
 pub mod spatial;
 pub mod spectrum;
 pub mod system;
@@ -140,6 +141,9 @@ impl Mix {
             mic: Some(voice::Plan::default()),
             ..Default::default()
         }
+    }
+    fn valid_for(self, pid: u16) -> bool {
+        self.valid() && self.mic.is_none_or(|p| p.accepts(pid))
     }
     fn dry_sidetone(self) -> bool {
         (1..=100).contains(&self.rear) && self == Self::sidetone(self.rear)
@@ -496,7 +500,7 @@ impl Session {
                                 && channel.is_none_or(|n| n < if height { 11 } else { 7 }),
                         _ => false,
                     }))
-                && mix.valid()
+                && mix.valid_for(route.pid)
                 && (mode == Mode::Live || mix.speaker_curve == [0; 10])
                 && route.blade == mix.blade
                 && blade::supported(route.pid) == mix.blade.is_some()
@@ -531,7 +535,11 @@ impl Session {
         run: impl FnOnce(Shared) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let mut shared = Shared::new(mix);
-        if mode == Mode::Sidetone {
+        // The V2 monitoring jack might be connected to speakers. Apply
+        // the sidetone guard only for listening, never to the app input.
+        if mode == Mode::Sidetone
+            || (mode == Mode::Mic && route.rear.is_some() && voice::seiren_v2(route.pid))
+        {
             shared.sidetone = Some(Arc::new(Sidetone {
                 #[cfg(any(windows, target_os = "macos"))]
                 route,
@@ -576,7 +584,7 @@ impl Session {
             self.stop();
             return;
         }
-        if mix.valid()
+        if mix.valid_for(self.route.pid)
             && (self.mode == Mode::Live || mix.speaker_curve == [0; 10])
             && (self.mode != Mode::Live || self.route.source.is_some() || mix.delay >= 0)
             && self.mode.captures_mic() == mix.mic.is_some()

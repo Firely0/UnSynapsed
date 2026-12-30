@@ -250,7 +250,7 @@
   "1412":{"tabs":["Sound","Enhancement","Mic","Power","Demo","Help"],"buttons":[]},
   "1415":{"tabs":["Sound","Enhancement","Mic","Lighting","Power","Demo","Help"],"buttons":[{"id":"KEY_SWITCH_AUDIO_EQ","input":"KEY_SWITCH_AUDIO_EQ","label":"Switch Audio EQ","side":"right","enabled":true,"view":"Top view"}]},
   "1420":{"tabs":["Sound","Mic","Help"],"buttons":[]},
-  "1422":{"tabs":["EQ","Effects","Stream Mixer","Lighting","Help"],"buttons":[]},
+  "1422":{"tabs":["Mic","EQ","Effects","Stream Mixer","Lighting","Help"],"buttons":[]},
   "1427":{"tabs":["Sound","Calibration","Enhancement","Mic","Power","Demo","Help"],"buttons":[{"id":"KEY_SWITCH_AUDIO_EQ","input":"KEY_SWITCH_AUDIO_EQ","label":"Multi-function button","side":"right","enabled":true,"view":"Top view"}]},
   "1439":{"tabs":["Sound","Mic","Haptics","Lighting","Help"],"buttons":[]},
   "1442":{"tabs":["Sound","Surround","Power","Demo","Help"],"buttons":[]},

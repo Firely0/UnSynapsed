@@ -17,9 +17,10 @@ pub enum Field {
     Mute,
     Headphones,
     Mic,
+    HighPass,
 }
 impl Field {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Dial,
         Self::Tap,
         Self::Gain,
@@ -29,6 +30,7 @@ impl Field {
         Self::Mute,
         Self::Headphones,
         Self::Mic,
+        Self::HighPass,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -37,6 +39,7 @@ impl Field {
             Self::Gain => "Advanced Gain Settings",
             Self::Radio => "Radio Voice EQ",
             Self::Gate => "Noise Gate",
+            Self::HighPass => "High Pass Filter",
             Self::Peak => "Peaking Indicator",
             Self::Mute => "Mute Effect",
             Self::Headphones => "Headphone Volume Adjustment Indicator",
@@ -45,7 +48,7 @@ impl Field {
     }
     pub fn group(self) -> &'static str {
         match self {
-            Self::Gain | Self::Radio | Self::Gate => "Microphone",
+            Self::Gain | Self::Radio | Self::Gate | Self::HighPass => "Microphone",
             _ => self.label(),
         }
     }
@@ -61,7 +64,7 @@ impl Field {
                 Self::Dial => field == "Function",
                 // Multi-Function is a mode. The extra rows describe gestures.
                 Self::Tap => matches!(field, "Function" | "Multi-Function"),
-                Self::Gain | Self::Radio | Self::Gate => field == self.label(),
+                Self::Gain | Self::Radio | Self::Gate | Self::HighPass => field == self.label(),
                 _ => field == "Enabled",
             }
     }
@@ -88,7 +91,7 @@ impl Field {
         }
     }
     pub fn initial(self) -> Value {
-        self.value(u8::from(self != Self::Gain))
+        self.value(u8::from(!matches!(self, Self::Gain | Self::HighPass)))
     }
     fn register(self) -> Register {
         match self {
@@ -99,6 +102,7 @@ impl Field {
             Self::Mic => Register::Indicator(1),
             Self::Mute => Register::Indicator(3),
             Self::Gate => Register::Input(2),
+            Self::HighPass => Register::HighPass,
             Self::Tap => Register::Tap,
             Self::Gain => unreachable!("two audio modules"),
         }
@@ -173,6 +177,7 @@ enum Register {
     Tap,
     Radio,
     Peak,
+    HighPass,
     Indicator(u8),
     Input(u8),
 }
@@ -181,6 +186,10 @@ impl Register {
         match self {
             Self::Radio => (8, 2, 2),
             Self::Peak => (8, 0x14, 2),
+            // 056F loads rzDevice25AudioCamy. Its inherited getMicrophoneHPF
+            // and setMicrophoneHPF take a profile and state (6259.a7744a10).
+            // Do not copy the single-boolean V2 service call onto this route.
+            Self::HighPass => (8, 0x15, 2),
             Self::Input(_) => (8, 0x16, 3),
             Self::Dial => (8, 0x18, 2),
             Self::Indicator(_) => (15, 0x12, 3),
@@ -199,7 +208,7 @@ impl Register {
         };
         match (self, data.as_slice()) {
             (Self::Radio, [PROFILE, b @ (0 | 5)]) => Ok(*b == 5),
-            (Self::Peak, [PROFILE, b @ 0..=1]) => Ok(*b == 1),
+            (Self::Peak | Self::HighPass, [PROFILE, b @ 0..=1]) => Ok(*b == 1),
             (Self::Dial, [PROFILE, b @ 0..=1]) => Ok(*b == 0),
             (Self::Indicator(m) | Self::Input(m), [PROFILE, j, b @ 0..=1]) if m == *j => {
                 Ok(*b == 1)
@@ -216,7 +225,7 @@ impl Register {
             Self::Dial => [PROFILE, u8::from(!on), 0, 0],
             Self::Tap => [PROFILE, if on { 1 } else { 2 }, 0, 1],
             Self::Radio => [PROFILE, if on { 5 } else { 0 }, 0, 0],
-            Self::Peak => [PROFILE, u8::from(on), 0, 0],
+            Self::Peak | Self::HighPass => [PROFILE, u8::from(on), 0, 0],
             Self::Input(n) | Self::Indicator(n) => [PROFILE, n, u8::from(on), 0],
         };
         let sent = l.request(TX, class, id, len, &data[..usize::from(len)]);
@@ -237,9 +246,9 @@ pub(super) fn allowed(pid: u16, p: &[u8; 90]) -> bool {
         && p[12..88].iter().all(|&b| b == 0)
         && matches!(
             p[5..12],
-            [2, 8, 0x82 | 0x94 | 0x98, PROFILE, 0, 0, 0]
+            [2, 8, 0x82 | 0x94 | 0x95 | 0x98, PROFILE, 0, 0, 0]
                 | [2, 8, 2, PROFILE, 0 | 5, 0, 0]
-                | [2, 8, 0x14 | 0x18, PROFILE, 0..=1, 0, 0]
+                | [2, 8, 0x14 | 0x15 | 0x18, PROFILE, 0..=1, 0, 0]
                 | [3, 8, 0x96, PROFILE, 0..=2, 0, 0]
                 | [3, 8, 0x16, PROFILE, 0..=2, 0..=1, 0]
                 | [3, 15, 0x92, PROFILE, 0 | 1 | 3, 0, 0]
@@ -343,9 +352,50 @@ pub(super) mod tests {
                 vec![2, 8, 20, 1, 1],
                 vec![3, 15, 18, 1, 3, 1],
                 vec![3, 15, 18, 1, 0, 1],
-                vec![3, 15, 18, 1, 1, 1]
+                vec![3, 15, 18, 1, 1, 1],
+                vec![2, 8, 21, 1, 1]
             ]
         );
+        Ok(())
+    }
+    #[test]
+    fn high_pass_requires_a_profile_read_and_never_runs_on_reconnect() -> Result<()> {
+        let field = Field::HighPass;
+        assert!(!super::super::restore::eligible(
+            PID,
+            Control::Seiren(field)
+        ));
+        let (mut l, history) = mic(false, true);
+        assert!(
+            field
+                .change(&mut l, field.value(0), field.value(1))
+                .is_err()
+        );
+        assert!(history.borrow().is_empty());
+
+        let (mut l, history) = mic(false, false);
+        field.change(&mut l, field.value(0), field.value(1))?;
+        field.change(&mut l, field.value(1), field.value(0))?;
+        assert_eq!(
+            &*history.borrow(),
+            &[vec![2, 8, 21, 1, 1], vec![2, 8, 21, 1, 0]]
+        );
+        for (cmd, n, ok) in [
+            (149, 0, true),
+            (149, 1, false),
+            (21, 0, true),
+            (21, 1, true),
+            (21, 2, false),
+        ] {
+            let mut p = [0; 90];
+            p[5..10].copy_from_slice(&[2, 8, cmd, 1, n]);
+            assert_eq!(allowed(PID, &p), ok);
+            for other in [0x542, 0x543, 0x56a, 0x58e, 0x5a6] {
+                assert!(!allowed(other, &p));
+            }
+            p[8] = 0;
+            assert!(!allowed(PID, &p));
+        }
         Ok(())
     }
     #[test]

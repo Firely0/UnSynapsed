@@ -13,6 +13,11 @@ use crate::catalog::{
     valkyrie::SIDE,
 };
 const MIC: &str = "Mic";
+const LIMITER: &str = "Analog Gain Limiter";
+const HIGH_PASS: &str = "High Pass Filter";
+const BYPASS: &str = "Bypass local filters";
+pub(super) const LOCAL_LIMITER: &str = "Local peak limiter";
+pub(super) const LOCAL_HIGH_PASS: &str = "Local high-pass filter (80 Hz)";
 const GATE: &str = "Voice Gate";
 const LEVEL: &str = "Voice Gate Level";
 
@@ -24,14 +29,16 @@ pub(super) fn enhancements(g: &Group) -> bool {
         && (matches!(
             g.name,
             "Enhancements" | "Mic Enhancement" | "Mic Enhancements"
-        ) || g
-            .fields
-            .iter()
-            .any(|f| f.label == GATE || f.label == "Mic AI Noise Cancellation"))
+        ) || g.fields.iter().any(|f| {
+            f.label == GATE || f.label == "Mic AI Noise Cancellation" || f.label == BYPASS
+        }))
 }
 // Use the same capability check as the panel. A saved setting for a
 // hardware switch must not add a second, invisible filter to the mic.
 pub(super) fn local_effect(p: &Product, group: &str, label: &str) -> bool {
+    if group == "Microphone" && voice::seiren_v2(p.pid) {
+        return label == LIMITER || (p.pid == 0x542 && label == HIGH_PASS);
+    }
     matches!(
         label,
         GATE | "Mic AI Noise Cancellation"
@@ -100,6 +107,15 @@ pub(super) fn settings(
     g: &Group,
     header: Option<(&str, CardHeaderSwitch)>,
 ) {
+    let seiren = g.fields.iter().any(|f| f.label == BYPASS);
+    if seiren {
+        caption(
+            ui,
+            tr(
+                "These filters affect Mic Preview and the app mic only. Direct USB capture and Stream Mixer bypass them.",
+            ),
+        );
+    }
     let mut fields = g.fields.clone();
     if g.name == "Microphone" {
         // Main volume belongs immediately below the master. Voice effects keep
@@ -132,7 +148,11 @@ pub(super) fn settings(
                     .filter(|(label, _)| *label == name)
                     .map(|(_, slot)| slot),
                 &mut on,
-                tr(name),
+                tr(match name {
+                    LIMITER if seiren => LOCAL_LIMITER,
+                    HIGH_PASS if seiren => LOCAL_HIGH_PASS,
+                    _ => name,
+                }),
             )
             .changed()
             {
@@ -177,6 +197,7 @@ pub(super) fn settings(
 }
 pub(super) fn mix(p: &Product, form: &Form) -> Mix {
     let mut plan = Plan::default();
+    let bypass = voice::seiren_v2(p.pid) && enabled(form, "Microphone", BYPASS);
     let strength = |title: &str, name: &str| {
         if enabled(form, title, name) {
             read(form, title, &format!("{name} Level"), 55).clamp(10, 100) as u8
@@ -191,6 +212,8 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
                 continue;
             }
             match name {
+                LIMITER => plan.limiter = !bypass && enabled(form, &g.title, name),
+                HIGH_PASS => plan.high_pass = !bypass && enabled(form, &g.title, name),
                 GATE if enabled(form, &g.title, GATE) => {
                     if let Some(field) = g.fields.iter().find(|f| f.label == LEVEL) {
                         let scale = if field.wide_gate() { 1 } else { 20 };
@@ -231,7 +254,8 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
         }
     }
     Mix {
-        rear: 40,
+        // Seiren preview has an independent 15% safety cap in the renderer.
+        rear: if voice::seiren_v2(p.pid) { 100 } else { 40 },
         mic: Some(plan),
         ..Mix::default()
     }
@@ -356,7 +380,7 @@ impl App {
                     now
                 });
                 preview_meter(ui, p, meter, s.opened());
-                if local
+                if (local || voice::seiren_v2(pid))
                     && s.opened()
                     && let Some(input) = mic
                     && let Some(out) = s.route.rear
@@ -396,7 +420,14 @@ impl App {
             return;
         }
         let Some(input) = mic.cloned() else {
-            caption(ui, tr("Select a connected headset microphone to listen."));
+            caption(
+                ui,
+                if voice::seiren_v2(pid) {
+                    tr("Connect a USB microphone with an active input.")
+                } else {
+                    tr("Select a connected headset microphone to listen.")
+                },
+            );
             return;
         };
         if input.muted == Some(true) {
@@ -430,7 +461,14 @@ impl App {
                             });
                     }
                 } else {
-                    caption(ui, tr("Connect the headset output to listen."));
+                    caption(
+                        ui,
+                        if voice::seiren_v2(pid) {
+                            tr("Choose headphones")
+                        } else {
+                            tr("Connect the headset output to listen.")
+                        },
+                    );
                 }
             }
             Some(Err(e)) => caption(ui, notice(e)),
@@ -444,9 +482,15 @@ impl App {
             if !local {
                 caption(
                     ui,
-                    tr(
-                        "Hear this mic in your headset for up to 60 seconds. Leaving Mic stops the preview.",
-                    ),
+                    if voice::seiren_v2(pid) {
+                        tr(
+                            "Use headphones on the microphone jack. Preview stops after 60 seconds or on sustained loud input.",
+                        )
+                    } else {
+                        tr(
+                            "Hear this mic in your headset for up to 60 seconds. Leaving Mic stops the preview.",
+                        )
+                    },
                 );
             } else {
                 caption(ui, format!("{} · {}", tr("Microphone"), input.label));

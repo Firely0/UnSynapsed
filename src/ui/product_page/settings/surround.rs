@@ -171,9 +171,13 @@ impl App {
         !self.app_audio.is_empty()
     }
     pub(in crate::ui) fn routing_audio(&self) -> bool {
-        self.surround.is_some() || self.processing_apps() || self.audio_route.active()
+        self.surround.is_some()
+            || self.processing_apps()
+            || self.audio_route.active()
+            || self.product.mic_check.is_some()
     }
     pub(in crate::ui) fn poll_surround(&mut self, ctx: &egui::Context) {
+        self.poll_mic_check(ctx);
         let Some(s) = &mut self.surround else { return };
         let owner = crate::catalog::PRODUCTS
             .get(&s.route.pid)

@@ -5,8 +5,7 @@ use super::{Band, Frame, Mode, Pair, TAU, spatial::Plan};
 mod dynamics;
 mod hrtf;
 mod reference;
-pub(super) use dynamics::Equalizer;
-use dynamics::Limiter;
+pub(super) use dynamics::{Equalizer, Limiter};
 use hrtf::{Filter, Responses};
 
 #[derive(Clone, Copy)]

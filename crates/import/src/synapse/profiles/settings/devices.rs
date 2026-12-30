@@ -20,8 +20,10 @@ pub(crate) fn supported(p: &Product) -> bool {
             "Mouse" | "Keyboard" | "Laptop" | "Keypad" | "Speaker" | "Earbuds" | "Camera"
             | "Audio earphones" | "Game capture card" | "Mixer" => true,
             _ => {
-                matches!(main.model, 1347 | 3878 | 3949 | crate::catalog::hanbo::PID)
-                    || !crate::catalog::vent::ports(main.model).is_empty()
+                matches!(
+                    main.model,
+                    1346 | 1347 | 1386 | 3878 | 3949 | crate::catalog::hanbo::PID
+                ) || !crate::catalog::vent::ports(main.model).is_empty()
             }
         }
 }
@@ -169,17 +171,23 @@ impl Settings {
             "Camera" => self.camera(d),
             "Gamepad" | "Arcade controller" => self.controller(d),
             "Mixer" => self.mixer(d),
-            "Game capture card" => self.copy_fields(
-                d,
-                "Setting",
-                "Audio Monitoring",
-                &[
-                    ("Master Volume", "/masterVolume/value"),
-                    ("PC", "/pcVolume/value"),
-                    ("HDMI", "/hdmiVolume/value"),
-                    ("Mic", "/micVolume/value"),
-                ],
-            ),
+            "Game capture card" if product.pid == 0xd03 => {
+                use crate::catalog::sound::{Channel, Setting as Audio};
+                for (name, level, channel) in [
+                    ("masterVolume", Audio::Master, Channel::Master),
+                    ("pcVolume", Audio::Pc, Channel::Pc),
+                    ("hdmiVolume", Audio::Hdmi, Channel::Hdmi),
+                    ("micVolume", Audio::Mic, Channel::Mic),
+                ] {
+                    if let Some(value) = d[name].get("value") {
+                        self.property(level.tab(), level.group(), level.label(), value);
+                    }
+                    if let Some(on) = d[name]["isEnabled"].as_bool() {
+                        let mute = Audio::Mute(channel);
+                        self.property(mute.tab(), mute.group(), mute.label(), &Value::Bool(!on));
+                    }
+                }
+            }
             "Chair" => self.seat_haptics(d),
             "Microphone" => {
                 self.copy_fields(

@@ -1,6 +1,7 @@
 //! Razer Audio Mixer, with explicit desktop devices for all four mixes.
 //! Loading a profile restores the grid but never opens a recording device.
 use super::*;
+use crate::catalog::units::Unit;
 use crate::{
     catalog::levels::surround::broadcast::{
         Level,
@@ -16,9 +17,10 @@ pub(in crate::ui) use surface::{MAPPING, default_action};
 #[derive(Default)]
 pub(super) struct Desk {
     surface: Option<surface::Surface>,
+    status: Option<surface::Status>,
     editing: Option<(String, Console)>,
     active: Option<(String, Console)>,
-    review: Option<(String, Console)>,
+    review: Option<(String, Console, Option<Unit>)>,
     db: bool,
     applied: Option<Console>,
 }
@@ -95,9 +97,17 @@ impl App {
         let mut dragging = false;
         let mut rebind = None;
         let connected = self.hardware.connected.contains(&PID);
+        let unit = self
+            .hardware
+            .arrival(PID)
+            .filter(|u| !u.bluetooth && u.pid == PID);
         let active = state.session.is_some() || state.desk.waiting();
         let same = state.session.as_ref().is_none_or(|s| s.pid == PID);
-        let ready = connected && !active && !self.routing_audio() && state.scan.is_none();
+        let ready = connected
+            && !active
+            && !self.routing_audio()
+            && state.scan.is_none()
+            && (!saved.surface || unit.is_some());
 
         ui.add_space(14.);
         card(ui, |ui| {
@@ -127,7 +137,7 @@ impl App {
                 ) {
                     let devices = state.devices.as_ref().unwrap().as_ref().unwrap();
                     match saved.check(devices) {
-                        Ok(()) => state.desk.review = Some((name.clone(), saved)),
+                        Ok(()) => state.desk.review = Some((name.clone(), saved, unit)),
                         Err(e) => self.info(e.to_string()),
                     }
                 }
@@ -145,7 +155,7 @@ impl App {
             });
             if !same {
                 caption(ui, tr("Another device has an active mixer."));
-            } else if !connected {
+            } else if !connected || (saved.surface && unit.is_none()) {
                 caption(ui, tr("Connect the Audio Mixer to start mixing."));
             } else if self.routing_audio() {
                 caption(ui, tr("Stop the other audio session first."));
@@ -201,9 +211,9 @@ impl App {
                 rebind = state.routes.console(ui, live, devices, &c);
             }
             if let Some(Ok(devices)) = &state.devices
-                && let Some((profile, p)) = &state.desk.review
+                && let Some((profile, p, arrival)) = &state.desk.review
             {
-                if *profile != name || *p != saved || !ready {
+                if *profile != name || *p != saved || *arrival != unit || !ready {
                     state.desk.review = None;
                 } else if let Some(accept) = review_routes(
                     ui,
@@ -216,7 +226,10 @@ impl App {
                     if accept {
                         match saved.check(devices).and_then(|()| {
                             if saved.surface {
-                                state.desk.surface = Some(surface::Surface::open(saved)?);
+                                let unit = unit.ok_or_else(|| {
+                                    anyhow::anyhow!("Select the connected Audio Mixer.")
+                                })?;
+                                state.desk.surface = Some(surface::Surface::open(saved, unit)?);
                                 Ok(None)
                             } else {
                                 Session::start_console(&saved).map(Some)
@@ -451,7 +464,7 @@ mod tests {
         state.desk.active = Some(current.clone());
         state.desk.applied = Some(current.1);
         state.desk.editing = Some(current.clone());
-        state.desk.review = Some(current.clone());
+        state.desk.review = Some((current.0.clone(), current.1, None));
         assert_eq!(state.current_desk(&lib), current);
         assert_eq!(state.desk.applied, Some(current.1));
         lib.products.entry(PID).or_default().selected = "Another profile".into();

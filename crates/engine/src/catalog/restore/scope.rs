@@ -149,7 +149,9 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         ),
         Seiren(f) => !matches!(
             f,
-            catalog::seiren::Field::Gain | catalog::seiren::Field::Tap
+            catalog::seiren::Field::Gain
+                | catalog::seiren::Field::Tap
+                | catalog::seiren::Field::HighPass
         ),
         Processor(f) => !matches!(
             f,

@@ -392,6 +392,7 @@ impl Sink {
                 }
             });
         let mic = mix.mic.map(|p| Box::new(voice::Monitor::new(rate, p)));
+        let guarded = shared.sidetone.is_some() && mode.captures_mic();
         let headphones = mix.headphones.map(|p| {
             let mut renderer = Box::new(headphones::Renderer::new(rate, p));
             renderer.preserve_stereo = mix.blade.is_some();
@@ -413,7 +414,7 @@ impl Sink {
                     Input::headphones(tap, rate)
                 } else {
                     let mut input = Input::new(tap);
-                    input.sidetone = mode == Mode::Sidetone;
+                    input.sidetone = guarded;
                     input
                 }
             }),
@@ -428,7 +429,7 @@ impl Sink {
             }),
             headphones,
             mic,
-            feedback: (mode == Mode::Sidetone).then(|| voice::Feedback::new(rate)),
+            feedback: guarded.then(|| voice::Feedback::new(rate)),
         }
     }
     fn update(&mut self) {

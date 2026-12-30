@@ -22,6 +22,7 @@ pub(crate) use platform::{active_monitor, selected_stand};
 #[cfg(windows)]
 pub(crate) use platform::{active_paths, monitor_pid, target_name};
 mod session;
+pub use session::Connections;
 pub(super) use session::{Session, open};
 
 #[cfg(any(windows, target_os = "linux"))]

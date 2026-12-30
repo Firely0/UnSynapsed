@@ -33,7 +33,8 @@ pub mod mouse_shift;
 pub mod record_switch;
 mod travel;
 pub use listener::{
-    MagneticInput, SpeakerInput, StandEvent, StandInput, SurfaceEvent, SurfaceInput, TravelInput,
+    MagneticInput, SpeakerInput, StandEvent, StandInput, SurfaceEvent, SurfaceInput, TapGesture,
+    TapInput, TravelInput,
 };
 mod player;
 pub use player::desktop;

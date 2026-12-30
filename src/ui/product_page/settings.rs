@@ -28,6 +28,7 @@ mod port_effects;
 mod power_sources;
 mod rates;
 pub(super) mod report;
+pub(super) mod setup;
 pub(in crate::ui) use layout::{Hit, matches_extra};
 mod speakers;
 mod surround;
@@ -2061,7 +2062,13 @@ impl App {
                     || self.hardware.readings.is_empty() || unread.is_some());
                 let review = section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty();
                 if !preview && self.hardware.selected == Some(p.pid) && self.hardware.connected.contains(&p.pid) {
+                    if !self.product.preview && let Some(links) = self.hardware.display_links.as_ref().filter(|links| links.pid == p.pid) {
+                        display::connections(ui, links);
+                    }
                     self.app_audio_card(ui, p, section, &form);
+                    if section=="Mic" {
+                        self.mic_check_card(ui,p);
+                    }
                     if p.pid == crate::catalog::hanbo::PID && section == "Performance" && !self.product.preview {
                         card(ui, |ui| {
                             self.system_temperatures(ui, p.pid);

@@ -38,6 +38,7 @@ unsafe extern "C" {
         len: u32,
         data: Ref,
     ) -> i32;
+    fn AudioObjectHasProperty(id: u32, address: *const Address) -> u8;
     fn AudioObjectIsPropertySettable(id: u32, address: *const Address, yes: *mut u8) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -617,6 +618,16 @@ pub(super) fn sampling(pid: u16, edit: Option<&rates::Edit>) -> Result<rates::Fo
         edit.before == current && current.supported.contains(&edit.next),
         "Microphone changed"
     );
+    // DeviceIsRunningSomewhere covers playback as well. The nominal
+    // device rate is shared. Never take hog mode from an exclusive user.
+    let hog = address(b"oink", None);
+    // SAFETY: id and property address were obtained on this same worker.
+    let hog_supported = unsafe { AudioObjectHasProperty(id, &hog) != 0 };
+    ensure!(
+        number(id, &address(b"gone", None)) == Some(0)
+            && (!hog_supported || number(id, &hog) == Some(u32::MAX)),
+        "Stop applications using this microphone before changing the sampling rate."
+    );
     let rate = f64::from(edit.next);
     // SAFETY: kAudioDevicePropertyNominalSampleRate is a global Float64.
     ensure!(
@@ -636,6 +647,7 @@ pub(super) fn sampling(pid: u16, edit: Option<&rates::Edit>) -> Result<rates::Fo
         std::thread::sleep(std::time::Duration::from_millis(65));
         if let Ok((now, s)) = microphone_rate(pid)
             && id == now
+            && current.id == s.id
             && s.hz == edit.next
         {
             return Ok(s);

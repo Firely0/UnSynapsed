@@ -326,6 +326,7 @@ pub enum Reply {
     Cooling(crate::catalog::system::cooling::session::Active),
     Fans(crate::catalog::vent::session::Active),
     PadShortcut(u64, Result<pad::Ready, String>),
+    DisplayConnections(crate::catalog::display::Connections),
     ScreenStatus(
         u16,
         Result<Box<crate::catalog::system::screen::View>, String>,

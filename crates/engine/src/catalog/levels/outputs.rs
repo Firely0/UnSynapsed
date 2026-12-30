@@ -86,6 +86,11 @@ impl List {
             .find(|o| o.key == k)
             .map_or(fallback, |o| &o.label)
     }
+    /// Preview the same choice a press would make in this snapshot.
+    /// The worker always resolves a fresh list before switching.
+    pub fn target_label(&self, action: Action) -> Option<&str> {
+        Some(&self.available.get(self.target(action).ok()?)?.label)
+    }
     fn target(&self, action: Action) -> Result<usize> {
         let outputs = &self.available;
         ensure!(outputs.len() > 1, "Connect another playback device.");
@@ -303,6 +308,28 @@ mod tests {
         assert!(describe(&source).is_err());
         Ok(())
     }
+    #[test]
+    fn source_click_preview_and_press_skip_disconnected_outputs_in_live_order() -> Result<()> {
+        use std::cell::RefCell;
+        let mut before = speakers();
+        let action = Action::CycleDown;
+        let shown = describe(&before)?;
+        assert_eq!(shown.target_label(action), Some("Headset"));
+        before.1.remove(1);
+        let devices = RefCell::new(before);
+        let scan = || Ok(devices.borrow().clone());
+        let after = execute(Some(action), scan, |from, to| {
+            assert_eq!((from, to), ("A", "C"));
+            devices.borrow_mut().0 = to.into();
+            Ok(())
+        })?;
+        assert_eq!(after.target_label(action), Some("Screen"));
+        devices.borrow_mut().1.remove(0);
+        assert!(describe(&scan()?)?.target_label(action).is_none());
+        assert!(execute(Some(action), scan, |_, _| panic!("no other output")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn playback_lists_are_read_only_and_commands_verify_the_result() -> Result<()> {
         use std::cell::RefCell;

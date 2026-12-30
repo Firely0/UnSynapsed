@@ -83,7 +83,7 @@ impl Equalizer {
     }
 }
 
-pub(super) struct Limiter {
+pub(in crate::catalog::levels::surround::dsp) struct Limiter {
     gain: f32,
     hold: u32,
     hold_frames: u32,

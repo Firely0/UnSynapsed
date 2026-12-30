@@ -3,6 +3,7 @@
 //! Never request the default input.
 mod apps;
 mod auth;
+pub(super) mod check_mic;
 mod layout;
 mod routed;
 use super::{

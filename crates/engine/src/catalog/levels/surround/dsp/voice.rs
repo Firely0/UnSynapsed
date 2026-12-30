@@ -1,7 +1,10 @@
 //! Low-latency preview. No audio leaves the input/output stream pair.
 //! Smooth the gate and compressor gains rather than hard-switching samples.
 use super::super::voice::Plan;
-use super::{Pair, clean, headphones::Tone};
+use super::{
+    Band, Pair, clean,
+    headphones::{Limiter, Tone},
+};
 
 /// Trip after ten consecutive loud 20 ms windows. A brief consonant or
 /// device click should not stop monitoring. No endpoint queries here.
@@ -37,10 +40,49 @@ impl Feedback {
     }
 }
 
+// Local 80 Hz Butterworth, independent of any filter before the ADC.
+// Ramp between dry and filtered audio to avoid a click when comparing.
+struct HighPass {
+    band: Band,
+    wet: f32,
+    step: f32,
+}
+impl HighPass {
+    fn new(rate: f32) -> Self {
+        let (s, c) = (std::f32::consts::TAU * 80. / rate).sin_cos();
+        let alpha = s * std::f32::consts::FRAC_1_SQRT_2;
+        let a0 = 1. + alpha;
+        let b = (1. + c) / (2. * a0);
+        Self {
+            band: Band {
+                b: [b, -2. * b, b],
+                a: [-2. * c / a0, (1. - alpha) / a0],
+                ..Default::default()
+            },
+            wet: 0.,
+            step: 200. / rate,
+        }
+    }
+    fn apply(&mut self, frame: Pair, enabled: bool) -> Pair {
+        if self.wet == 0. && !enabled {
+            return frame;
+        }
+        self.wet = (self.wet + if enabled { self.step } else { -self.step }).clamp(0., 1.);
+        if self.wet == 0. {
+            self.band.z = [[0.; 2]; 2];
+            return frame;
+        }
+        let filtered = self.band.apply(frame);
+        std::array::from_fn(|i| frame[i] + (filtered[i] - frame[i]) * self.wet)
+    }
+}
+
 pub(super) struct Monitor {
     rate: f32,
     plan: Plan,
     tone: [Tone; 12],
+    high_pass: HighPass,
+    limiter: Limiter,
     level: f32,
     gain: f32,
     decay: f32,
@@ -57,6 +99,8 @@ impl Monitor {
             rate,
             plan: Plan::default(),
             tone: std::array::from_fn(|_| Tone::new()),
+            high_pass: HighPass::new(rate),
+            limiter: Limiter::new(rate as u32),
             level: 0.,
             gain: 0.,
             decay: coeff(0.12),
@@ -83,9 +127,13 @@ impl Monitor {
             0.
         };
         self.noise = f32::from(p.denoise) / 100.;
+        if self.plan.limiter && !p.limiter {
+            self.limiter = Limiter::new(self.rate as u32);
+        }
         self.plan = p;
     }
     pub(super) fn process(&mut self, mut frame: Pair) -> Pair {
+        frame = self.high_pass.apply(frame, self.plan.high_pass);
         for t in &mut self.tone {
             frame = t.apply(frame);
         }
@@ -109,6 +157,9 @@ impl Monitor {
             } else {
                 self.release
             };
+        if self.plan.limiter {
+            frame = self.limiter.apply(frame, 0.8);
+        }
         frame.map(|v| clean(v * self.gain))
     }
 }
@@ -127,6 +178,36 @@ mod tests {
             }
         }
         peak
+    }
+    #[test]
+    fn seiren_digital_filters_preserve_voice_and_can_be_bypassed() {
+        let dry = Plan::default();
+        let filters = Plan {
+            high_pass: true,
+            limiter: true,
+            ..dry
+        };
+        assert!(response(filters, 20., 0.2) < 0.015);
+        assert!((response(filters, 80., 0.2) - 0.1414).abs() < 0.004);
+        assert!((response(filters, 1000., 0.2) - 0.2).abs() < 0.001);
+        for rate in [44_100, 48_000, 96_000] {
+            let mut mic = Monitor::new(rate, filters);
+            for n in 0..rate / 2 {
+                let s = (std::f32::consts::TAU * 450. * n as f32 / rate as f32).sin();
+                let [l, r] = mic.process([s, -s * 0.5]);
+                assert!(l.abs() <= 0.8 && l == -2. * r);
+            }
+            mic.update(dry);
+            for _ in 0..rate / 100 {
+                mic.process([0.99; 2]);
+            }
+            assert!((mic.process([0.99; 2])[0] - 0.99).abs() < 0.001);
+            mic.update(Plan {
+                limiter: true,
+                ..dry
+            });
+            assert!((mic.process([0.99; 2])[0] - 0.8).abs() < 0.001);
+        }
     }
     #[test]
     fn gate_denoise_clarity_normalization_and_eq_change_the_preview() {

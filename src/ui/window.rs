@@ -92,6 +92,7 @@ impl App {
         }
         self.freyja.stop();
         self.mixer.close_desk();
+        self.mixer.stop_taps();
         if let Some(s) = &self.mixer.session {
             s.stop();
         }
@@ -193,6 +194,7 @@ impl App {
         }
         if exit {
             self.stop_app_mic();
+            self.mixer.stop_taps();
             // Tray Exit can wait for a worker reply before request_exit.
             self.product.stop_previews();
             self.exit_after_io = true;

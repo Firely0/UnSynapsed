@@ -947,13 +947,16 @@ impl Devices {
         Reply::Polling(pid, self.status(pid), message)
     }
     pub fn inspected(&mut self, pid: u16, explicit: bool, send: &impl Fn(Reply)) {
-        let editor = if explicit {
+        let editor = if explicit || crate::catalog::display::supported(pid) {
             self.get(pid)
         } else if let Some(session) = self.linked.get_mut(&pid) {
             session
         } else {
             return;
         };
+        if let Some(links) = editor.display_connections(pid) {
+            send(Reply::DisplayConnections(links));
+        }
         let observed = editor.observed();
         let key = if explicit && let Some((device, slot)) = observed {
             let key = editor.observed_control_key();

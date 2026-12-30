@@ -6,7 +6,7 @@ pub fn rates(pid: u16) -> &'static [u32] {
     match pid {
         1346 | 1386 | 1391 => &[44100, 48000, 96000],
         1347 => &[44100, 48000],
-        1446 => &[48000, 96000],
+        1422 | 1446 => &[48000, 96000],
         _ => &[],
     }
 }
@@ -14,7 +14,7 @@ pub fn label(n: u32) -> String {
     format!("{} kHz", n as f64 / 1000.)
 }
 pub fn choice(pid: u16, n: u32) -> String {
-    if pid == 1446 {
+    if matches!(pid, 1422 | 1446) {
         (n / 1000).to_string()
     } else {
         label(n)
@@ -93,7 +93,12 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 5);
+        assert_eq!(n, 6);
+        for pid in [0x58e, 0x5a6] {
+            assert!(PRODUCTS[&pid].tabs().contains(&"Mic"));
+            assert_eq!(rates(pid), [48_000, 96_000]);
+            assert_eq!(choice(pid, 96_000), "96");
+        }
     }
     #[test]
     fn changing_a_rate_requires_the_same_format_and_endpoint_and_explicit_readback() -> Result<()> {
@@ -141,6 +146,18 @@ mod tests {
         }
         assert_eq!(writes, 1);
         assert!(op.execute(|_| Ok(initial.clone())).is_err());
+        let mut attempts = 0;
+        assert!(
+            op.execute(|change| {
+                if change.is_some() {
+                    attempts += 1;
+                    anyhow::bail!("busy");
+                }
+                Ok(initial.clone())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
         Ok(())
     }
 }

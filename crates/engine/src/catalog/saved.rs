@@ -370,7 +370,9 @@ pub fn accepts(pid: u16, key: &str, saved: Value) -> bool {
                 }
                 Control::Sound(Audio::Cosplay) => Value::Effect(3, [0; 3]),
                 Control::Sound(Audio::Light) | Control::Zone { .. } => Value::Brightness(0),
-                Control::Sound(Audio::Power | Audio::Sidetone | Audio::DoNotDisturb)
+                Control::Sound(
+                    Audio::Power | Audio::Sidetone | Audio::DoNotDisturb | Audio::Mute(_),
+                )
                 | Control::MicMute
                 | Control::MicrophoneMute => Value::Toggle(false),
                 Control::Sound(Audio::SideLevel) => Value::MonitorLevel(0),

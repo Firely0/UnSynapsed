@@ -631,6 +631,8 @@ fn magnetic_switch_status_ignores_unrelated_keys_and_shared_reports() {
 
 mod stand;
 pub use stand::{StandEvent, StandInput};
+mod taps;
+pub use taps::{TapGesture, TapInput};
 
 /// Notification collection on speakers with a dedicated PC output switch.
 /// Do not interpret Consumer Control, volume, mute, or keyboard reports.

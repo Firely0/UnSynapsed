@@ -21,6 +21,7 @@ pub(super) use apple::{
 };
 #[cfg(windows)]
 type Listener = Stream;
+pub(super) mod check_mic;
 mod system;
 pub(super) use system::system;
 

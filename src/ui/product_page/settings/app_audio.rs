@@ -14,7 +14,10 @@ use eframe::egui;
 pub(in crate::ui) mod picker;
 
 fn offered(p: &Product, tab: &str) -> Option<Flow> {
-    if p.bluetooth || !matches!(p.family, "Audio" | "Earbuds" | "Audio earphones") {
+    if p.bluetooth
+        || !(matches!(p.family, "Audio" | "Earbuds" | "Audio earphones")
+            || (tab == "Mic" && input::seiren_v2(p.pid)))
+    {
         return None;
     }
     match tab {
@@ -101,6 +104,15 @@ fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<(Route, 
 
 fn active_effects(mix: Mix) -> Vec<&'static str> {
     let gates = if let Some(p) = mix.mic {
+        if p.limiter || p.high_pass {
+            return [
+                (p.high_pass, voice::LOCAL_HIGH_PASS),
+                (p.limiter, voice::LOCAL_LIMITER),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+        }
         [
             (p.eq != [0; 10], "Mic Equalizer"),
             (p.denoise > 0, "Mic Noise Cancellation"),
@@ -325,7 +337,7 @@ impl App {
                         Some((input::input_route(p.pid, channel), channel.label.clone()))
                     }
                     Some(_) => {
-                        caption(ui, tr("Unmute your headset microphone first."));
+                        caption(ui, tr("Unmute the microphone first."));
                         None
                     }
                     None => {
@@ -459,6 +471,65 @@ mod tests {
             ["Spatial Audio", "Voice Clarity"]
         );
         assert!(active_effects(Mix::sidetone(30)).is_empty());
+    }
+
+    #[test]
+    fn seiren_preferences_feed_only_explicit_preview_and_app_sessions() {
+        use crate::{model::Library, synapse::profiles::fixtures};
+        use serde_json::json;
+        let app = App::workspace(&Context::default());
+        for pid in [0x542, 0x543] {
+            let p = &PRODUCTS[&pid];
+            assert_eq!(offered(p, "Mic"), Some(Flow::Capture));
+            assert!(offered(p, "Sound").is_none());
+            let root = format!("/fixture/devices/{pid}/profiles/");
+            let docs = [
+                json!({"path":root,"common":{"itemsMap":{"a":true}}}),
+                fixtures::doc(
+                    &format!("{root}a"),
+                    json!({
+                        "guid":"a","name":"Talk","isAnalogGainLimiterEnabled":true,
+                        "isHighPassFilterEnabled":true,
+                    }),
+                ),
+            ];
+            let (library, _) = fixtures::convert(&Library::default(), &docs, &[]).unwrap();
+            let mut form = Form {
+                saved: library.products[&pid].preferences["Talk"].clone(),
+                ..Default::default()
+            };
+            assert!(p.profile_values(&form.saved).next().is_none());
+            let local = voice::mix(p, &form);
+            assert_eq!(
+                local.mic,
+                Some(input::Plan {
+                    limiter: true,
+                    high_pass: pid == 0x542,
+                    ..Default::default()
+                })
+            );
+            assert_eq!(app.app_mix(p, &form, Mode::Mic).mic, local.mic);
+            assert!(active_effects(local).contains(&voice::LOCAL_LIMITER));
+            assert_eq!(
+                active_effects(local).contains(&voice::LOCAL_HIGH_PASS),
+                pid == 0x542
+            );
+            form.set(
+                key("Mic", "Microphone", "Bypass local filters"),
+                Preference::Toggle(true),
+            );
+            assert_eq!(voice::mix(p, &form).mic, Some(input::Plan::default()));
+            assert!(active_effects(app.app_mix(p, &form, Mode::Mic)).is_empty());
+            form.set(
+                key("Mic", "Microphone", "Bypass local filters"),
+                Preference::Toggle(false),
+            );
+            assert_eq!(voice::mix(p, &form), local);
+        }
+        assert!(app.app_audio.is_empty() && app.surround.is_none());
+        for pid in [0x56a, 0x56f, 0x58e, 0x5a6] {
+            assert_eq!(offered(&PRODUCTS[&pid], "Mic"), None);
+        }
     }
 
     #[test]

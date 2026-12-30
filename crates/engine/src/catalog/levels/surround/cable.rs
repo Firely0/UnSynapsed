@@ -155,7 +155,7 @@ impl Guard {
             route.front.is_none()
                 && route.blade.is_none()
                 && mix.blade.is_none()
-                && mix.valid()
+                && mix.valid_for(route.pid)
                 && !mix.mute
                 && mix.delay == 0
                 && cable.available(flow),

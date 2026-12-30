@@ -34,6 +34,19 @@ pub(super) struct Endpoint {
     edid: Vec<u8>,
 }
 impl Endpoint {
+    #[cfg(test)]
+    pub(super) fn sample(product: u16) -> Self {
+        Self {
+            product,
+            path: "/private/card1-DP-1".into(),
+            adapter: None,
+            edid: vec![],
+        }
+    }
+    pub(super) fn output(&self) -> Option<String> {
+        super::session::display_name(self.path.file_name()?.to_str()?)
+    }
+
     pub(super) fn serial(&self) -> Option<PanelId> {
         panel_id(&self.edid)
     }

@@ -187,6 +187,7 @@ pub(super) struct Page {
     surfaces: surfaces::Editor,
     calibration: pad_calibration::Editor,
     input_test: gamepad_input::Test,
+    mic_check: Option<Box<settings::setup::Check>>,
     shortcuts: settings::instructions::Selection,
     report: Option<Box<settings::report::Viewer>>,
     pod_confirm: Option<crate::catalog::ble::pod::Destination>,
@@ -421,6 +422,7 @@ impl Page {
         }
     }
     pub(super) fn stop_previews(&mut self) {
+        self.mic_check = None;
         self.input_test = Default::default();
         self.calibration.stop();
         #[cfg(any(windows, target_os = "linux"))]
@@ -463,6 +465,7 @@ impl Page {
         self.profile_selected();
     }
     fn profile_selected(&mut self) {
+        self.mic_check = None;
         self.emote = Default::default();
         self.switchblade = Default::default();
         self.oled = Default::default();
@@ -484,6 +487,7 @@ impl Page {
     fn switch(&mut self, i: usize) {
         self.reveal_setting = None;
         if self.section != i {
+            self.mic_check = None;
             self.oled.leave();
             self.input_test = Default::default();
             self.shortcuts = None;

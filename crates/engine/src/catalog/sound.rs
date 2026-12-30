@@ -5,6 +5,8 @@
 pub mod cosplay;
 mod monitor;
 mod mxic_input;
+mod ripsaw;
+pub use ripsaw::Channel;
 pub mod wired;
 use super::{Change, Control, Product, Readings, Value, bands};
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +27,7 @@ pub enum Setting {
     Mic,
     Pc,
     Hdmi,
+    Mute(Channel),
     DoNotDisturb,
 }
 
@@ -44,6 +47,10 @@ impl Setting {
             Self::Mic => "Mic",
             Self::Pc => "PC",
             Self::Hdmi => "HDMI",
+            Self::Mute(Channel::Master) => "Mute master output",
+            Self::Mute(Channel::Pc) => "Mute PC monitor",
+            Self::Mute(Channel::Hdmi) => "Mute HDMI monitor",
+            Self::Mute(Channel::Mic) => "Mute mic monitor",
             Self::DoNotDisturb => "Do Not Disturb",
         }
     }
@@ -80,15 +87,6 @@ impl Setting {
                 Self::Cosplay => label == "Effect",
                 _ => label == self.label(),
             }
-    }
-    fn monitor(self) -> Result<(usize, u8)> {
-        Ok(match self {
-            Self::Master => (7, 12),
-            Self::Mic => (6, 13),
-            Self::Hdmi => (8, 14),
-            Self::Pc => (9, 15),
-            _ => bail!("Not a monitor channel"),
-        })
     }
 }
 
@@ -146,7 +144,7 @@ impl Device {
             0x584 => (Self::Mxic(2), Some(3), &[Sidetone, SideLevel, Idle]),
             // Kate has no fixed claimInterface in the manifest. Require a
             // single USB HID interface and a valid volume response.
-            RIPSAW_HD => (Self::Ripsaw, None, &[Master, Pc, Hdmi, Mic]),
+            RIPSAW_HD => (Self::Ripsaw, None, ripsaw::FIELDS),
             _ => bail!("Unknown sound control route"),
         })
     }
@@ -760,12 +758,17 @@ fn capture_version(io: &mut dyn Reports) -> Result<[u8; 4]> {
 }
 
 fn ripsaw(io: &mut dyn Reports, cmd: u8, level: u8) -> Result<[u8; 17]> {
+    ripsaw_report(io, cmd, [level, 0, 0, 0, 0])
+}
+fn ripsaw_report(io: &mut dyn Reports, cmd: u8, payload: [u8; 5]) -> Result<[u8; 17]> {
     let mut data = [0; 17];
     data[0] = 90;
     data[1] = cmd;
-    data[7] = level;
+    data[7..=11].copy_from_slice(&payload);
     io.feature(&mut data, false)?;
-    thread::sleep(Duration::from_millis(25));
+    if !crate::TEST_SUPPORT {
+        thread::sleep(Duration::from_millis(25));
+    }
     data.fill(0);
     data[0] = 90;
     io.feature(&mut data, true)?;
@@ -853,12 +856,7 @@ impl Session {
             }
             Device::Mxic(id) if setting == Setting::Sidetone => Value::Toggle(mxic(io, id, None)?),
             Device::Mxic(_) => bail!("Unexpected receiver control"),
-            Device::Ripsaw => {
-                let (offset, _) = setting.monitor()?;
-                let b = ripsaw(io, 11, 0)?;
-                ensure!(b[6..=9].iter().all(|&v| v <= 100), "Invalid monitor volume");
-                Value::Monitor(b[offset])
-            }
+            Device::Ripsaw => ripsaw::read(io)?.field(setting)?,
         })
     }
     pub(super) fn select_game_eq(
@@ -903,6 +901,9 @@ impl Session {
                 && self.baseline.contains(&(setting, c.previous)),
             "Read sound controls again"
         );
+        if self.device == Device::Ripsaw {
+            return ripsaw::apply(self.io.as_mut(), &self.baseline, setting, c.next);
+        }
         if monitor::handles(self.pid, setting) {
             return monitor::apply(self.pid, self.io.as_mut(), &self.baseline, setting, c.next);
         }
@@ -991,9 +992,6 @@ impl Session {
             (Device::Mxic(id), Setting::Sidetone, Value::Toggle(on)) => {
                 mxic(io, id, Some(on))?;
             }
-            (Device::Ripsaw, ch, Value::Monitor(level)) if level <= 100 => {
-                ripsaw(io, ch.monitor()?.1, level)?;
-            }
             _ => bail!("Invalid sound control or value"),
         }
         ensure!(
@@ -1026,11 +1024,23 @@ pub(super) fn open_selected(
     };
     let mut rows = vec![];
     let mut monitor = None;
+    let mut ripsaw = None;
     for &s in fields {
         if !selected(Control::Sound(s)) {
             continue;
         }
-        let result = if monitor::handles(p.pid, s) {
+        let result = if device == Device::Ripsaw {
+            let state = ripsaw.get_or_insert_with(|| {
+                let state = ripsaw::read(session.io.as_mut()).map_err(|e| format!("{e:#}"))?;
+                state
+                    .record(&mut session.baseline)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok::<_, String>(state)
+            });
+            state
+                .clone()
+                .and_then(|v| v.field(s).map_err(|e| format!("{e:#}")))
+        } else if monitor::handles(p.pid, s) {
             // Both Kraken controls share a packet. Pin its sibling even
             // when restoring a single selected field after a reconnect.
             let state = monitor.get_or_insert_with(|| {

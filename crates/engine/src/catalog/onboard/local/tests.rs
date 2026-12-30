@@ -1512,6 +1512,56 @@ fn all_legacy_pad_controls_fit_including_eight_directions() -> Result<()> {
 }
 
 #[test]
+fn only_explicit_pod_source_mappings_emit_a_chord_and_click_counts_stay_independent() {
+    let p = &PRODUCTS[&pod::PID];
+    let mut lib = Library::default();
+    assert!(playback_rules(p, &lib, false).0.is_empty());
+    for (id, gesture, key) in [
+        ("ControlPodSourceClick", pod::Gesture::Source, 104),
+        (
+            "ControlPodSourceDoubleClick",
+            pod::Gesture::SourceDouble,
+            105,
+        ),
+    ] {
+        let set = lib.products.entry(p.model).or_default();
+        set.entries.get_mut(&set.selected).unwrap()[0].insert(
+            id.into(),
+            Assignment {
+                binding: Binding {
+                    value: key,
+                    ..Default::default()
+                },
+                name: None,
+            },
+        );
+        let (rules, warnings, defaults) = playback_rules(p, &lib, false);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (i, r) = rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.trigger == Trigger::Pod(gesture))
+            .unwrap();
+        assert_eq!(defaults & (1 << i), 0);
+        assert_eq!(r.program, Program::Chord(vec![key as u8]));
+        if gesture == pod::Gesture::Source {
+            assert!(
+                !rules
+                    .iter()
+                    .any(|r| r.trigger == Trigger::Pod(pod::Gesture::SourceDouble))
+            );
+        } else {
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.trigger == Trigger::Pod(pod::Gesture::Source)
+                        && r.program == Program::Chord(vec![104]))
+            );
+        }
+    }
+}
+
+#[test]
 fn pod_gestures_preserve_the_other_media_defaults_and_block_double_actions() -> Result<()> {
     let p = &PRODUCTS[&pod::PID];
     let mut lib = Library::default();
@@ -1521,6 +1571,10 @@ fn pod_gestures_preserve_the_other_media_defaults_and_block_double_actions() -> 
     let (mut rules, errors, defaults) = playback_rules(p, &lib, false);
     assert!(errors.is_empty());
     assert_eq!(rules.len(), 5);
+    assert!(rules.iter().all(|r| !matches!(
+        r.trigger,
+        Trigger::Pod(pod::Gesture::Source | pod::Gesture::SourceDouble)
+    )));
     assert_eq!(defaults, 0b11110);
     assert_eq!(rules[0].trigger, Trigger::Pod(pod::Gesture::Clockwise));
     rules[0].program = Program::Chord(vec![4]);

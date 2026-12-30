@@ -319,6 +319,44 @@ fn changing_blade_output_does_not_apply_a_headphone_curve_to_speakers() {
     assert_eq!(*session.shared.mix.lock().unwrap(), speaker);
 }
 
+#[test]
+fn seiren_app_mic_uses_the_processed_signal_without_monitor_attenuation() {
+    for preview in [false, true] {
+        let route = Route {
+            pid: 0x542,
+            source: Some([1; 32]),
+            rear: preview.then_some([2; 32]),
+            ..Default::default()
+        };
+        let mix = Mix {
+            mic: Some(voice::Plan {
+                high_pass: true,
+                limiter: true,
+                ..Default::default()
+            }),
+            rear: 100,
+            ..Default::default()
+        };
+        let mut s = Session::spawn(route, "Test".into(), mix, Mode::Mic, move |bus| {
+            let tap = Tap::new(48_000);
+            let mut sink = Sink::new(bus.clone(), Mode::Mic, 48_000, true, Some(tap.clone()));
+            bus.opened.store(true, Ordering::Release);
+            assert_eq!(bus.sidetone.is_some(), preview);
+            let mut peak = 0_f32;
+            for _ in 0..40 {
+                tap.feed(480, 1, |n| (std::f32::consts::TAU * n as f32 / 48.).sin());
+                peak = block(&mut sink, 480).into_iter().fold(peak, f32::max);
+            }
+            let limit = if preview { 0.12 } else { 0.8 };
+            assert!(peak <= limit + 0.0001 && peak > limit - 0.01, "peak {peak}");
+            assert_eq!(bus.stopped(), preview);
+            Ok(())
+        })
+        .unwrap();
+        s.handle.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
 fn sidetone_sink(level: u8, rate: u32) -> (Session, Tap, Sink) {
     let route = Route {
         pid: 0x56d,

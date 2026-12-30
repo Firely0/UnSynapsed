@@ -5,17 +5,94 @@ use crate::catalog::mixer::surface::{Reader, Snapshot};
 use anyhow::{Result, ensure};
 use std::time::Instant;
 
+/// A single input report. Do not pass this through Assignments or start
+/// the mixer. A missing response must never look like ‘48 V off’.
+pub(super) struct Status {
+    unit: Unit,
+    since: Instant,
+    reader: Option<Reader>,
+    last: Option<Snapshot>,
+}
+
+impl Desk {
+    pub(super) fn mic_status(&mut self, ui: &mut Ui, app: &App) -> Option<Snapshot> {
+        let Some(unit) = app.hardware.arrival(PID).filter(|u| {
+            u.pid == PID
+                && !u.bluetooth
+                && !app.product.preview
+                && app.hardware.connected.contains(&PID)
+        }) else {
+            self.status = None;
+            return None;
+        };
+        if let Some(active) = &self.surface {
+            self.status = None;
+            return active.previous.filter(|_| active.unit == unit);
+        }
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.unit != unit || s.since.elapsed() >= Duration::from_secs(10))
+        {
+            self.status = None;
+        }
+        let pending = self.status.as_ref().is_some_and(|s| s.reader.is_some());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!pending, Button::new(tr("Read mic and 48 V status")))
+                .clicked()
+            {
+                self.status = Some(Status {
+                    unit,
+                    since: Instant::now(),
+                    reader: Reader::status(unit).ok(),
+                    last: None,
+                });
+            }
+            caption(ui, tr("Read only"));
+        });
+        let status = self.status.as_mut()?;
+        if let Some(reader) = &status.reader {
+            match reader.next() {
+                Ok(None) if status.since.elapsed() < Duration::from_secs(3) => {
+                    caption(ui, tr("Reading…"));
+                    ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    return None;
+                }
+                Ok(Some(snapshot)) if status.since.elapsed() < Duration::from_secs(3) => {
+                    status.last = Some(snapshot);
+                }
+                _ => {}
+            }
+            status.reader = None;
+        }
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs(10).saturating_sub(status.since.elapsed()));
+        if status.last.is_some() {
+            caption(ui, tr("Last reading · refresh after changing equipment."));
+        } else {
+            caption(
+                ui,
+                tr("Could not read Audio Mixer status. Check USB and HID permissions."),
+            );
+        }
+        status.last
+    }
+}
+
 pub(super) struct Surface {
     reader: Reader,
+    unit: Unit,
     initial: Instant,
     pub previous: Option<Snapshot>,
     pub live: Console,
     save: Option<Instant>,
 }
 impl Surface {
-    pub fn open(c: Console) -> Result<Self> {
+    pub fn open(c: Console, unit: Unit) -> Result<Self> {
         Ok(Self {
-            reader: Reader::start()?,
+            reader: Reader::start(unit)?,
+            unit,
             initial: Instant::now(),
             previous: None,
             live: c,
@@ -170,6 +247,7 @@ impl State {
     fn follow_surface(&mut self, app: &mut App, leaving: bool, ctx: &Context) -> Result<()> {
         let desk = &mut self.desk;
         if leaving {
+            desk.status = None;
             desk.review = None;
             desk.editing = None;
         }
@@ -179,6 +257,10 @@ impl State {
         let waiting = desk.waiting();
         if (waiting && leaving)
             || !app.hardware.connected.contains(&PID)
+            || desk
+                .surface
+                .as_ref()
+                .is_some_and(|surface| app.hardware.arrival(PID) != Some(surface.unit))
             || selected(&app.library) != (name.clone(), *saved)
             || (!waiting && self.session.is_none())
         {
@@ -240,6 +322,7 @@ impl State {
         self.desk.applied = None;
         self.desk.editing = None;
         self.desk.surface = None;
+        self.desk.status = None;
         self.desk.review = None;
     }
     pub(in crate::ui::mixer) fn watch_console(
@@ -323,6 +406,54 @@ mod tests {
             mic_jack: true,
             line_in: true,
         }
+    }
+    #[test]
+    fn status_by_itself_never_adjusts_audio_or_hides_an_unknown_reading() {
+        let mut console = Console::default();
+        let original = console;
+        let a = Assignments::new(None);
+        let mut changed = starting();
+        changed.phantom = true;
+        changed.mic_jack = false;
+        a.apply(&mut console, Some(starting()), changed);
+        assert_eq!(console, original);
+
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let unit = Unit::new(PID, b"mixer", 1);
+        let mut desk = Desk::default();
+        app.hardware.connected = vec![PID];
+        app.hardware.arrivals.insert(PID, unit);
+        let read = |app: &App, desk: &mut Desk| {
+            let mut displayed = None;
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                displayed = desk.mic_status(ui, app);
+            });
+            displayed
+        };
+        assert_eq!(read(&app, &mut desk), None);
+        assert!(desk.status.is_none());
+        let status = || Status {
+            unit,
+            since: Instant::now(),
+            reader: None,
+            last: Some(changed),
+        };
+        desk.status = Some(status());
+        assert_eq!(read(&app, &mut desk), Some(changed));
+        desk.status.as_mut().unwrap().last = None;
+        assert_eq!(read(&app, &mut desk), None);
+        desk.status = Some(status());
+        desk.status.as_mut().unwrap().since -= Duration::from_secs(10);
+        assert_eq!(read(&app, &mut desk), None);
+        assert!(desk.status.is_none());
+        desk.status = Some(status());
+        app.hardware
+            .arrivals
+            .insert(PID, Unit::new(PID, b"mixer", 2));
+        assert_eq!(read(&app, &mut desk), None);
+        assert!(desk.status.is_none() && desk.surface.is_none() && desk.active.is_none());
+        assert!(app.mixer.session.is_none() && app.library.products.is_empty());
     }
     #[test]
     fn initial_position_and_held_keys_never_change_profile() {

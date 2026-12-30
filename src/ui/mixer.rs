@@ -9,6 +9,7 @@ pub(super) mod console;
 mod presets;
 mod routes;
 mod strips;
+mod taps;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -20,6 +21,7 @@ pub(super) struct State {
     peaks: [u8; N + 4],
     desk: console::Desk,
     routes: routes::Bindings,
+    taps: Option<taps::Watch>,
     pid: Option<u16>,
     page: Option<(Option<u16>, usize, usize)>,
 }
@@ -30,6 +32,9 @@ enum Dialog {
     Reset,
 }
 impl State {
+    pub(super) fn stop_taps(&mut self) {
+        self.taps = None;
+    }
     fn meters(&mut self, peaks: [u8; N + 4]) {
         for (last, next) in self.peaks.iter_mut().zip(peaks) {
             *last = last.saturating_sub(7).max(next);
@@ -38,6 +43,7 @@ impl State {
     fn visit(&mut self, pid: u16, key: (Option<u16>, usize, usize)) {
         self.page = Some(key);
         if self.pid != Some(pid) {
+            self.taps = None;
             self.routes = Default::default();
             self.dialog = None;
             self.draft = None;
@@ -75,6 +81,7 @@ impl State {
             s.stop();
         }
         if self.pid == Some(pid) {
+            self.taps = None;
             self.routes.cancel();
             self.devices = None;
             self.scan = None;
@@ -104,6 +111,7 @@ impl App {
         let mut state = std::mem::take(&mut self.mixer);
         state.routes.expire();
         state.watch_console(self, leaving, ctx);
+        state.check_tap_scope(self, ctx, leaving);
         self.mixer = state;
         if leaving {
             self.mixer.routes = Default::default();
@@ -143,6 +151,7 @@ impl App {
                 "Stream Mixer"
             };
             state.session = None;
+            state.taps = None;
             state.routes.cancel();
             if result.is_err() {
                 // The next page visit refreshes labels and missing assignments.
@@ -313,6 +322,13 @@ impl App {
                 }
             });
         });
+        if rebind {
+            state.taps = None;
+        } else if same && connected && !self.product.preview {
+            state.tap_card(self, ui, pid, &mut bank, dragging || finishing);
+        } else {
+            state.taps = None;
+        }
         if rebind {
             if let (Some(session), Some(Ok(devices))) = (&mut state.session, &state.devices)
                 && session.started()

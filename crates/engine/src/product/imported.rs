@@ -292,7 +292,7 @@ impl Product {
                             let value = choice(s.group(), "Function")?;
                             s.options().iter().position(|&v| v == value)? as u8
                         }
-                        Field::Radio | Field::Gate | Field::Gain => {
+                        Field::Radio | Field::Gate | Field::Gain | Field::HighPass => {
                             match get(s.group(), s.label())? {
                                 Preference::Toggle(false) => 0,
                                 Preference::Toggle(true) if s != Field::Gain => 1,
@@ -323,6 +323,10 @@ impl Product {
                         let level = number(s.group(), s.label())?;
                         (level <= 100).then_some(Value::Monitor(level))?
                     }
+                    sound::Setting::Mute(_) => match get(s.group(), s.label())? {
+                        Preference::Toggle(muted) => Value::Toggle(*muted),
+                        _ => return None,
+                    },
                     sound::Setting::Power => {
                         Value::Toggle(toggle("Power Saving").or_else(|| toggle(s.group()))?)
                     }

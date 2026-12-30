@@ -202,18 +202,7 @@ fn ripsaw_firmware_requires_a_complete_version_response_in_character_codes() {
     );
 }
 
-#[test]
-fn ripsaw_writes_only_the_selected_channel() {
-    let mut io = Script::default();
-    io.expect(&[90, 11], 17);
-    io.respond(&[90, 11, 0, 0, 0, 0, 10, 20, 30, 40], 17);
-    io.expect(&[90, 14, 0, 0, 0, 0, 0, 75], 17);
-    io.respond(&[90, 14], 17);
-    io.expect(&[90, 11], 17);
-    io.respond(&[90, 11, 0, 0, 0, 0, 10, 20, 75, 40], 17);
-    io.run(0xd03, Setting::Hdmi, Value::Monitor(30), Value::Monitor(75))
-        .unwrap()
-}
+mod capture;
 
 #[test]
 fn headset_status_is_independent_of_the_usb_receiver() {

@@ -13,8 +13,23 @@ pub struct Plan {
     pub normalize: u8,
     /// None bypasses the gate. Zero is the lowest enabled threshold.
     pub gate: Option<u8>,
+    /// Digital protection on the selected local route. The Seiren V2
+    /// service's analog controls are not exposed as USB feature reports.
+    pub limiter: bool,
+    pub high_pass: bool,
 }
 impl Plan {
+    pub(super) fn accepts(self, pid: u16) -> bool {
+        if seiren_v2(pid) {
+            return self
+                == Self {
+                    limiter: self.limiter,
+                    high_pass: self.high_pass && pid == 0x542,
+                    ..Self::default()
+                };
+        }
+        !self.limiter && !self.high_pass
+    }
     pub(super) fn valid(&self) -> bool {
         [
             self.denoise,
@@ -31,15 +46,19 @@ impl Plan {
                 .all(|(v, h)| (-12..=12).contains(v) && (*v == 0 || (20..=20000).contains(&h)))
     }
 }
+pub fn seiren_v2(pid: u16) -> bool {
+    matches!(pid, 0x542 | 0x543)
+}
 pub fn supported(pid: u16) -> bool {
-    PRODUCTS.get(&pid).is_some_and(|p| {
-        p.variant != "Other"
-            && matches!(p.family, "Audio" | "Earbuds" | "Audio earphones")
-            && !matches!(p.model, 1459 | 1465 | 2644 | 4130)
-            && (binding(p, Flow::Capture)
-                .is_some_and(|b| b.tab == "Mic" && b.group == "Microphone")
-                || crate::catalog::microphone::known(pid))
-    })
+    seiren_v2(pid)
+        || PRODUCTS.get(&pid).is_some_and(|p| {
+            p.variant != "Other"
+                && matches!(p.family, "Audio" | "Earbuds" | "Audio earphones")
+                && !matches!(p.model, 1459 | 1465 | 2644 | 4130)
+                && (binding(p, Flow::Capture)
+                    .is_some_and(|b| b.tab == "Mic" && b.group == "Microphone")
+                    || crate::catalog::microphone::known(pid))
+        })
 }
 /// These combined sidetone events use a host service. Never substitute
 /// dormant reports on the same device, or monitor over a native control.
@@ -116,7 +135,7 @@ pub(super) fn resolve(r: Route) -> Result<Input> {
     let ch = choose(r, backend::list(r.pid, Flow::Capture)?)?;
     input(&ch.id)
 }
-fn input(channel: &str) -> Result<Input> {
+pub(super) fn input(channel: &str) -> Result<Input> {
     #[cfg(windows)]
     let name = channel.rsplit_once('|').map(|(_, id)| id);
     #[cfg(target_os = "macos")]
@@ -173,6 +192,32 @@ mod tests {
         assert!(input("pipewire:usb:2:3:4:alsa_input.usb-Razer.monitor:mono").is_err());
         assert!(input("usb:2:3:virtual.input:mono").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn seiren_filters_require_the_matching_v2_and_never_enable_sidetone() {
+        let limiter = Plan {
+            limiter: true,
+            ..Plan::default()
+        };
+        let high_pass = Plan {
+            high_pass: true,
+            ..limiter
+        };
+        for pid in PRODUCTS.keys().copied() {
+            assert_eq!(limiter.accepts(pid), matches!(pid, 0x542 | 0x543));
+            assert_eq!(high_pass.accepts(pid), pid == 0x542);
+            if seiren_v2(pid) {
+                assert!(supported(pid) && !local_sidetone(pid));
+                assert!(
+                    !Plan {
+                        denoise: 1,
+                        ..limiter
+                    }
+                    .accepts(pid)
+                );
+            }
+        }
     }
 
     #[test]

@@ -65,7 +65,6 @@ impl App {
             .filter(|(n, _)| *n == name)
             .map_or(original, |(_, v)| v);
         let mut form = Adjust::default();
-        let current = state.desk.surface.as_ref().and_then(|s| s.previous);
         let active = state.session.as_ref().is_some_and(|s| s.pid == PID);
         ui.add_space(14.);
         ui.horizontal_wrapped(|ui| {
@@ -92,11 +91,11 @@ impl App {
                 }
                 if ui.available_width() >= 975. {
                     ui.columns(2, |cols| {
-                        form.mic(&mut cols[0], self, current, &mut c, &routes);
+                        form.mic(&mut cols[0], self, &mut state.desk, &mut c, &routes);
                         form.speech(&mut cols[1], self, &mut c.effects);
                     });
                 } else {
-                    form.mic(ui, self, current, &mut c, &routes);
+                    form.mic(ui, self, &mut state.desk, &mut c, &routes);
                     form.speech(ui, self, &mut c.effects);
                 }
             } else if ui.available_width() >= 975. {
@@ -149,13 +148,13 @@ impl Adjust {
         &mut self,
         ui: &mut Ui,
         app: &mut App,
-        status: Option<crate::catalog::mixer::surface::Snapshot>,
+        desk: &mut Desk,
         c: &mut Console,
         routes: &[String],
     ) {
         card(ui, |ui| {
             heading(ui, tr("Mic Setup"));
-            if let Some(s) = status {
+            if let Some(s) = desk.mic_status(ui, app) {
                 ui.label(if s.mic_jack {
                     tr("Mic In connected")
                 } else {
@@ -179,7 +178,13 @@ impl Adjust {
             {
                 app.info(e.to_string());
             }
-            self.slider(ui, tr("Mic level"), &mut c.inputs[0].value, 0..=100, "%");
+            self.slider(
+                ui,
+                tr("Mic level · local mix"),
+                &mut c.inputs[0].value,
+                0..=100,
+                "%",
+            );
         });
         card(ui, |ui| {
             heading(ui, tr("Mic Monitor"));

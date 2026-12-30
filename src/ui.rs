@@ -1142,6 +1142,7 @@ impl App {
                         self.receive_pad_shortcut(generation, result);
                     }
                 }
+                Reply::DisplayConnections(links) => self.hardware.display_connections(links),
                 Reply::ScreenStatus(pid, value) => {
                     if self.hardware.selected == Some(pid) {
                         self.hardware.screen = Some(value);

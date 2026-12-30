@@ -21,7 +21,7 @@ impl Session {
             _ => bail!("Choose a connected headset input or output."),
         };
         ensure!(
-            route.front.is_none() && mix.valid() && !mix.mute && mix.delay == 0,
+            route.front.is_none() && mix.valid_for(route.pid) && !mix.mute && mix.delay == 0,
             "Check the selected audio device and levels."
         );
         Self::spawn(route, profile, mix, mode, move |bus| {
