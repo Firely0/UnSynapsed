@@ -80,7 +80,7 @@ impl Editor {
         }
         false
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(super) fn show(&mut self, ui: &mut Ui, source: Option<Key>) {
         heading(ui, tr("App audio"));
         caption(
             ui,
@@ -122,6 +122,9 @@ impl Editor {
                 ui.separator();
                 ui.add(Label::new(RichText::new(&row.label).strong()).wrap());
                 caption(ui, list.devices.label(row.output));
+                if source == Some(row.output) {
+                    caption(ui, tr("Playback source"));
+                }
                 if let Some(action) = controls::levels(ui, row.volume, row.muted) {
                     change = Some((
                         row.clone(),
@@ -165,6 +168,13 @@ impl Editor {
                     })
                     .response
                     .on_hover_text(name(choice));
+                // Stage only. Keep the usual Save / Cancel and backend
+                // revalidation even when the setup guide supplied the key.
+                if let Some(target) = source_choice(&list.devices, source, row.output, choice)
+                    && command(ui, tr("Use playback source")).clicked()
+                {
+                    choice = target;
+                }
                 if choice != before {
                     self.staged = (choice != current).then_some((row.key(), choice));
                 }
@@ -184,6 +194,19 @@ impl Editor {
             self.submit(change);
         }
     }
+}
+
+fn source_choice(
+    list: &List,
+    source: Option<Key>,
+    output: Key,
+    choice: Destination,
+) -> Option<Destination> {
+    let key = source?;
+    (key != output
+        && choice != Destination::Output(key)
+        && list.available.iter().filter(|d| d.key == key).count() == 1)
+        .then_some(Destination::Output(key))
 }
 
 #[cfg(test)]
@@ -207,6 +230,36 @@ impl State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn setup_only_offers_a_unique_source_on_a_different_endpoint() {
+        use crate::catalog::levels::outputs::Output;
+        let entry = |key| Output {
+            key,
+            label: "Device".into(),
+            pid: None,
+            blade: None,
+        };
+        let key = [3; 32];
+        let mut list = List {
+            available: vec![entry([2; 32])],
+            active: [2; 32],
+        };
+        let choice = Destination::Default;
+        assert_eq!(source_choice(&list, Some(key), list.active, choice), None);
+        list.available.push(entry(key));
+        assert_eq!(
+            source_choice(&list, Some(key), list.active, choice),
+            Some(Destination::Output(key))
+        );
+        assert_eq!(source_choice(&list, None, list.active, choice), None);
+        assert_eq!(source_choice(&list, Some(key), key, choice), None);
+        assert_eq!(
+            source_choice(&list, Some(key), list.active, Destination::Output(key)),
+            None
+        );
+        list.available.push(entry(key));
+        assert_eq!(source_choice(&list, Some(key), list.active, choice), None);
+    }
     #[test]
     fn a_failed_refresh_is_not_a_failed_output_write() {
         let ctx = Context::default();

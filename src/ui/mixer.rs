@@ -7,6 +7,7 @@ use crate::catalog::levels::surround::broadcast::{
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub(super) mod console;
 mod presets;
+mod routes;
 mod strips;
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ pub(super) struct State {
     dialog: Option<Dialog>,
     peaks: [u8; N + 4],
     desk: console::Desk,
+    routes: routes::Bindings,
     pid: Option<u16>,
     page: Option<(Option<u16>, usize, usize)>,
 }
@@ -36,6 +38,7 @@ impl State {
     fn visit(&mut self, pid: u16, key: (Option<u16>, usize, usize)) {
         self.page = Some(key);
         if self.pid != Some(pid) {
+            self.routes = Default::default();
             self.dialog = None;
             self.draft = None;
             self.pid = Some(pid);
@@ -47,6 +50,8 @@ impl State {
         }
     }
     fn refresh(&mut self) {
+        self.routes.cancel();
+        self.desk.cancel_review();
         self.dialog = None;
         let (tx, rx) = mpsc::sync_channel(1);
         self.scan = Some(rx);
@@ -70,6 +75,7 @@ impl State {
             s.stop();
         }
         if self.pid == Some(pid) {
+            self.routes.cancel();
             self.devices = None;
             self.scan = None;
             self.dialog = None;
@@ -96,9 +102,11 @@ impl App {
             })
             .is_some();
         let mut state = std::mem::take(&mut self.mixer);
+        state.routes.expire();
         state.watch_console(self, leaving, ctx);
         self.mixer = state;
         if leaving {
+            self.mixer.routes = Default::default();
             self.mixer.dialog = None;
             if let Some(b) = self.mixer.draft.take()
                 && !self.save_mixers(&b)
@@ -135,6 +143,12 @@ impl App {
                 "Stream Mixer"
             };
             state.session = None;
+            state.routes.cancel();
+            if result.is_err() {
+                // The next page visit refreshes labels and missing assignments.
+                // Never open an audio route to discover a replacement.
+                state.devices = None;
+            }
             state.close_desk();
             state.peaks.fill(0);
             match result {
@@ -159,6 +173,7 @@ impl App {
         }
         bank.current = id;
         if self.save_mixers(&bank) {
+            self.mixer.routes.cancel();
             self.mixer.dialog = None;
             let p = &bank.presets[&id];
             let title = presets::preset_name(id, &p.name);
@@ -184,9 +199,16 @@ impl App {
         let active = state.session.is_some();
         let same = state.session.as_ref().is_none_or(|s| s.pid == pid);
         let mut dragging = false;
+        let mut rebind = false;
         ui.add_space(14.);
         ui.add_enabled_ui(same, |ui| {
-            card(ui, |ui| state.presets(self, ui, &mut bank));
+            ui.add_enabled_ui(!state.routes.editing(),|ui| {
+                let before = bank.current;
+                card(ui, |ui| state.presets(self, ui, &mut bank));
+                if bank.current != before {
+                    state.routes.cancel();
+                }
+            });
             card(ui, |ui| {
                 let p = bank.presets.get_mut(&bank.current).unwrap();
                 ui.horizontal_wrapped(|ui| {
@@ -211,7 +233,7 @@ impl App {
                     }
                     if ui
                         .add_enabled(
-                            !active && state.scan.is_none(),
+                            state.scan.is_none(),
                             Button::new(tr("Refresh devices")),
                         )
                         .clicked()
@@ -271,7 +293,14 @@ impl App {
                             }
                         }
                     }
-                    ui.add_enabled_ui(!matches!(state.dialog, Some(Dialog::Start)), |ui| {
+                    if same && state.scan.is_none() && state.dialog.is_none() {
+                        let live = state.session.as_ref().filter(|_| connected && !self.routing_audio());
+                        if let Some(next) = state.routes.stream(ui,pid,live,devices,p) {
+                            *p = next;
+                            rebind = true;
+                        }
+                    }
+                    ui.add_enabled_ui(!matches!(state.dialog, Some(Dialog::Start)) && !rebind, |ui| {
                         dragging = strips::show(
                             ui,
                             pid,
@@ -284,7 +313,18 @@ impl App {
                 }
             });
         });
-        if bank == *self.mixer_presets() {
+        if rebind {
+            if let (Some(session), Some(Ok(devices))) = (&mut state.session, &state.devices)
+                && session.started()
+                && self.save_mixers(&bank)
+            {
+                if let Err(e) = session.rebind(&bank.presets[&bank.current], devices) {
+                    session.stop();
+                    self.info(format!("Mixer stopped. {e:#}"));
+                }
+                state.peaks.fill(0);
+            }
+        } else if bank == *self.mixer_presets() {
             // A drag can end back at its original value.
             if finishing && same && state.session.is_some() {
                 state.change(&bank.presets[&bank.current]);

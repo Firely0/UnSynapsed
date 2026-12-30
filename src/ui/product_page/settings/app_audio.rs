@@ -168,15 +168,11 @@ fn active_route(ui: &mut Ui, session: &mut crate::ui::levels::AppSession, flow: 
         level
     });
     ui.add(egui::ProgressBar::new(meter).fill(GREEN).desired_height(6.));
-    if session.clients.poll(ui) {
-        return;
-    }
-    if command(ui, tr("Check app routing")).clicked() {
+    if session.clients.requested(ui) {
         #[cfg(any(windows, target_os = "macos"))]
         let Some(cable) = session.cable.clone() else {
             return;
         };
-        session.checked = Some(std::time::Instant::now());
         session.clients.start(move || {
             clients::snapshot(
                 flow,
@@ -184,18 +180,6 @@ fn active_route(ui: &mut Ui, session: &mut crate::ui::levels::AppSession, flow: 
                 &cable,
             )
         });
-        ui.ctx().request_repaint();
-    }
-    match &session.clients.result {
-        Some(Ok(names)) if !names.is_empty() => {
-            caption(ui, trf!("Apps seen on this route · {0}", names.join(", ")));
-        }
-        Some(Ok(_)) => caption(
-            ui,
-            tr("No active app confirmed. Check the device in your app."),
-        ),
-        Some(Err(_)) => caption(ui, tr("Could not check app routing on this system.")),
-        None => {}
     }
 }
 
@@ -220,12 +204,7 @@ impl App {
         }
         let mut errors = vec![];
         self.app_audio.retain(|flow, s| {
-            if s.checked
-                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(8))
-            {
-                s.checked = None;
-                s.clients = Default::default();
-            }
+            s.clients.expire();
             let pid = s.route.pid;
             let profile = PRODUCTS
                 .get(&pid)
@@ -440,8 +419,8 @@ mod tests {
         {
             s.cable = Some(crate::catalog::levels::surround::cable::Cable::simulated());
         }
-        s.checked = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
-        s.clients.result = Some(Ok(vec!["Test Voice".into()]));
+        s.clients.checked = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
+        s.clients.scan.result = Some(Ok(vec!["Test Voice".into()]));
         app.app_audio.insert(flow, s);
         let frame = crate::ui::offscreen_frame(&context, Default::default(), |ui| {
             ui.set_width(360.);
@@ -450,7 +429,7 @@ mod tests {
         assert!(!frame.shapes.is_empty());
         assert!(app.app_audio[&flow].opened());
         app.poll_app_audio(&context);
-        assert!(app.app_audio[&flow].clients.result.is_none());
+        assert!(app.app_audio[&flow].clients.scan.result.is_none());
         assert!(!app.app_audio[&flow].opened());
         app.hardware.connected = vec![pid];
         app.poll_app_audio(&context);

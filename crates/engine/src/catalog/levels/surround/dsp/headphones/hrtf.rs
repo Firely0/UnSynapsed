@@ -120,6 +120,10 @@ impl Filter {
             });
         }
     }
+    /// Selected FIR coefficients, without a live stream or crossfade.
+    pub(super) fn coefficients(&self) -> &[Pair] {
+        &self.kernel
+    }
     pub fn clear(&mut self) {
         if self.left != 0 {
             self.history.fill(0.);

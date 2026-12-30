@@ -30,12 +30,9 @@ pub(super) fn show(
                 });
             });
         });
-        let tip = if live {
-            tr("Stop the mixer to change audio devices.")
-        } else {
-            tr("Choose a separate playback device for each source. Route apps to those devices in system sound settings.")
-        };
-        caption(ui, tip);
+        if !live {
+            caption(ui,tr("Choose a separate playback device for each source. Route apps to those devices in system sound settings."));
+        }
     });
     ui.add_space(8.);
     let mut panel = Panel {
@@ -161,7 +158,14 @@ impl Panel<'_> {
         strip(ui, |ui| {
             ui.strong(tr(CHANNELS[index]));
             ui.add_enabled_ui(!self.live, |ui| {
-                source(ui, self.devices, self.pid, index, &mut c.source);
+                source(
+                    ui,
+                    self.devices,
+                    self.pid,
+                    index,
+                    &mut c.source,
+                    WIDTH - 10.,
+                );
             });
             meter(ui, self.peaks[index]);
             self.dragging |= pair(ui, tr(CHANNELS[index]), c);
@@ -256,14 +260,22 @@ fn strip(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
             });
         });
 }
-fn source(ui: &mut Ui, devices: &Devices, pid: u16, index: usize, choice: &mut Option<Feed>) {
+pub(super) fn source(
+    ui: &mut Ui,
+    devices: &Devices,
+    pid: u16,
+    index: usize,
+    choice: &mut Option<Feed>,
+    width: f32,
+) {
+    use crate::catalog::levels::surround::broadcast::console::{Console, PID};
     let label = choice.map_or(tr("Choose source"), |s| {
         devices.source(s).label_or(s.key(), tr("Unavailable"))
     });
     ComboBox::from_id_salt("source")
         .selected_text(label)
         .truncate()
-        .width(WIDTH - 10.)
+        .width(width)
         .show_ui(ui, |ui| {
             ui.selectable_value(choice, None, tr("No input"));
             for (title, list, map) in [
@@ -278,13 +290,24 @@ fn source(ui: &mut Ui, devices: &Devices, pid: u16, index: usize, choice: &mut O
                     Feed::Input as fn(outputs::Key) -> Feed,
                 ),
             ] {
-                if !map([0; 32]).allowed(index) {
+                let candidate = map([0; 32]);
+                let allowed = if pid == PID {
+                    Console::allows(index, candidate)
+                } else {
+                    candidate.allowed(index)
+                };
+                if !allowed {
                     continue;
                 }
                 overline(ui, title);
                 let mut found = false;
                 for d in &list.available {
-                    if index != MIC || accepts_mic(pid, d.pid) {
+                    let permitted = if pid == PID {
+                        index != 0 || d.pid == Some(PID)
+                    } else {
+                        index != MIC || accepts_mic(pid, d.pid)
+                    };
+                    if permitted {
                         ui.selectable_value(choice, Some(map(d.key)), &d.label);
                         found = true;
                     }

@@ -387,7 +387,7 @@ pub(in super::super) fn start(
         return Ok(());
     }
     if let Some(meters) = &bus.meters {
-        meters.set_channels(input.map.num_channels());
+        meters.set_map(layout::Layout::present(&input.map).context(MONITOR)?);
     }
     let mut guard = DefaultGuard::new(&server, &sink);
     let result = guard.take(previous, &headphones, &bus).and_then(|()| {

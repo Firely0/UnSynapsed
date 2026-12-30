@@ -214,6 +214,11 @@ impl Preset {
         ensure!(supported(pid), "Select a device with Stream Mixer.");
         for (i, feed) in self.feeds() {
             ensure!(
+                !devices.returns_to(feed, &self.outputs),
+                "{} would feed audio back into itself. Choose a different source.",
+                CHANNELS[i]
+            );
+            ensure!(
                 devices
                     .source(feed)
                     .available
@@ -307,18 +312,75 @@ impl Bank {
 pub struct Devices {
     pub inputs: List,
     pub outputs: List,
+    // A desktop cable can have different input and output IDs. Prevent
+    // feeding it back even if the corresponding channel is currently muted.
+    returns: BTreeSet<(Key, Key)>,
 }
 impl Devices {
+    #[cfg(feature = "test-support")]
+    pub fn simulated(inputs: List, outputs: List) -> Self {
+        Self {
+            inputs,
+            outputs,
+            returns: Default::default(),
+        }
+    }
     pub fn source(&self, k: Feed) -> &List {
         match k {
             Feed::Input(_) => &self.inputs,
             Feed::Output(_) => &self.outputs,
         }
     }
+    fn returns_to(&self, feed: Feed, destinations: &[Option<Key>]) -> bool {
+        let Feed::Input(input) = feed else {
+            return false;
+        };
+        destinations
+            .iter()
+            .flatten()
+            .any(|out| self.returns.contains(&(input, *out)))
+    }
+
     pub fn scan() -> Result<Self> {
+        Self::from_raw(
+            &backend::endpoints(Flow::Capture).unwrap_or_default(),
+            &backend::endpoints(Flow::Playback)?,
+        )
+    }
+    fn from_raw(capture: &outputs::Endpoints, render: &outputs::Endpoints) -> Result<Self> {
+        let inputs = capture_list(capture)?;
+        let outputs = outputs::describe(render)?;
+        // Pulse monitor sources are filtered from the recording list.
+        #[cfg(target_os = "linux")]
+        let returns = BTreeSet::new();
+        #[cfg(target_os = "macos")]
+        let returns = ["BlackHole2ch_UID", "BlackHole16ch_UID"]
+            .into_iter()
+            .map(|name| (outputs::key(name), outputs::key(name)))
+            .collect();
+        #[cfg(windows)]
+        let returns = if inputs.available.is_empty() || crate::TEST_SUPPORT {
+            BTreeSet::new()
+        } else {
+            cable_returns(&backend::mixer_cables()?)
+        };
         Ok(Self {
-            inputs: capture_list(&backend::endpoints(Flow::Capture).unwrap_or_default())?,
-            outputs: outputs::describe(&backend::endpoints(Flow::Playback)?)?,
+            inputs,
+            outputs,
+            returns,
         })
     }
+}
+#[cfg(windows)]
+fn cable_returns(ports: &[super::cable::Port]) -> BTreeSet<(Key, Key)> {
+    let mut returns = BTreeSet::new();
+    for input in ports.iter().filter(|p| p.flow == Flow::Capture) {
+        for output in ports
+            .iter()
+            .filter(|p| p.flow == Flow::Playback && p.adapter == input.adapter)
+        {
+            returns.insert((outputs::key(&input.id), outputs::key(&output.id)));
+        }
+    }
+    returns
 }

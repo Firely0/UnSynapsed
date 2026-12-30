@@ -90,14 +90,19 @@ fn preview_bus(solo: Option<usize>) -> Shared {
 
 #[test]
 fn preview_waits_for_the_last_complete_buffer_at_the_actual_output_rate() {
-    for (rate, solo) in [
-        (32_000, Some(0)),
-        (44_100, Some(3)),
-        (48_000, None),
-        (96_000, Some(5)),
-        (192_000, Some(7)),
+    for (rate, solo, heights) in [
+        (32_000, Some(0), false),
+        (44_100, Some(3), false),
+        (48_000, None, false),
+        (48_000, None, true),
+        (48_000, Some(11), true),
+        (96_000, Some(5), false),
+        (192_000, Some(7), false),
     ] {
-        let bus = preview_bus(solo);
+        let mut bus = preview_bus(solo);
+        Arc::get_mut(bus.meters.as_mut().unwrap())
+            .unwrap()
+            .test_heights = heights;
         let mut sink = Sink::new(bus.clone(), Mode::Test, rate, true, None);
         let frames = rate as usize / 10;
         // Outputs can receive several silent buffers before the first
@@ -107,7 +112,13 @@ fn preview_waits_for_the_last_complete_buffer_at_the_actual_output_rate() {
         }
         let start = Instant::now();
         let mut preview = Preview::begin(&bus, start).unwrap();
-        let steps = if solo.is_some() { 10 } else { 80 };
+        let steps = if solo.is_some() {
+            10
+        } else if heights {
+            120
+        } else {
+            80
+        };
         for step in 1..=steps {
             let data = block(&mut sink, frames);
             if step % 10 == 3 {

@@ -14,13 +14,16 @@ use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
     },
     time::{Duration, Instant},
 };
 
-/// Speaker positions in a 7.1 SURROUND mix, before headphone processing.
-pub const CHANNELS: [&str; 8] = ["FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR"];
+/// Canonical PCM ordering, before headphone processing. The last four
+/// lanes require declared top-front and top-back pairs in a 7.1.4 source.
+pub const CHANNELS: [&str; 12] = [
+    "FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR", "TFL", "TFR", "TBL", "TBR",
+];
 
 /// Keep an uncertain restore distinguishable from an ordinary open error,
 /// even when the worker completes outside the audio settings page.
@@ -51,9 +54,9 @@ impl std::fmt::Display for RestoreError {
 }
 impl std::error::Error for RestoreError {}
 
-/// Indices in CHANNELS for the spatial plan's horizontal speaker ring,
-/// clockwise from the center. LFE is nondirectional.
-pub const SPEAKER_CHANNELS: [usize; 7] = [2, 1, 7, 5, 4, 6, 0];
+/// Indices in CHANNELS for each directional speaker in spatial::POINTS.
+/// Clockwise from the center, then the upper ring. LFE is nondirectional.
+pub const SPEAKER_CHANNELS: [usize; 11] = [2, 1, 7, 5, 4, 6, 0, 9, 11, 10, 8];
 
 /// Only the PipeWire bridge can create an output tied to our session.
 /// Its command-line helper is optional for existing playback monitors.
@@ -71,7 +74,7 @@ pub enum TemporaryOutput {
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loopback {
-    pub lanes: [u8; 8],
+    pub lanes: [u8; 12],
     /// With no speaker names, the user must configure the first eight lanes.
     pub manual: bool,
 }
@@ -132,7 +135,10 @@ pub fn choices() -> Result<Choices> {
     // The WASAPI mix parser requires FL and FR in the first two lanes.
     // Reuse that check instead of accepting every enumerated endpoint.
     #[cfg(windows)]
-    let redirect_targets = sources.iter().map(|&(key, _)| key).collect();
+    let redirect_targets = sources
+        .iter()
+        .filter_map(|&(key, n)| (n <= 8).then_some(key))
+        .collect();
     #[cfg(target_os = "macos")]
     let mut loopback = None;
     #[cfg(target_os = "macos")]
@@ -324,6 +330,7 @@ impl Settings {
 #[derive(Default)]
 pub(super) struct Meters {
     pub(super) solo: Option<usize>,
+    pub(super) test_heights: bool,
     /// Completed preview buffers, expressed at the selected output's rate.
     pub(super) preview_ms: std::sync::atomic::AtomicU32,
     #[cfg(target_os = "macos")]
@@ -332,18 +339,27 @@ pub(super) struct Meters {
     pub(super) unmapped_channels: AtomicBool,
     #[cfg(target_os = "linux")]
     pub(super) streams: super::StreamRoutes,
+    #[cfg(target_os = "linux")]
+    pub(super) temporary_source: OnceLock<Key>,
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) rendering: AtomicBool,
     channels: AtomicU8,
-    peaks: [AtomicU8; 8],
+    source_mask: AtomicU16,
+    peaks: [AtomicU8; 12],
     pub(super) expand: AtomicBool,
 }
 impl Meters {
-    pub(super) fn set_channels(&self, n: u8) {
-        self.channels.store(n, Ordering::Release)
+    pub(super) fn set_map(&self, present: [bool; 12]) {
+        let mut mask = 0u16;
+        for (i, assigned) in present.iter().enumerate() {
+            mask |= u16::from(*assigned) << i;
+        }
+        self.source_mask.store(mask, Ordering::Release);
+        self.channels
+            .store(mask.count_ones() as u8, Ordering::Release);
     }
     // Called once per audio buffer, never on each sample.
-    pub(super) fn publish(&self, block: [f32; 8]) {
+    pub(super) fn publish(&self, block: [f32; 12]) {
         for (slot, sample) in self.peaks.iter().zip(block) {
             // A value of 1 on the meter includes peaks down to -60 dBFS.
             if sample >= 0.001 {
@@ -351,7 +367,7 @@ impl Meters {
             }
         }
     }
-    fn take(&self) -> [u8; 8] {
+    fn take(&self) -> [u8; 12] {
         self.peaks.each_ref().map(|v| v.swap(0, Ordering::Relaxed))
     }
 }
@@ -366,25 +382,34 @@ impl Playback {
     /// Play a low-level identification pulse for each position through
     /// the selected output. Never open a capture or change any defaults.
     pub fn test(output: Key, settings: Settings) -> Result<Self> {
-        Self::audition(output, settings, None)
+        Self::audition(output, settings, None, false)
+    }
+    pub fn test_heights(output: Key, settings: Settings) -> Result<Self> {
+        Self::audition(output, settings, None, true)
     }
     pub fn test_channel(output: Key, settings: Settings, index: usize) -> Result<Self> {
         ensure!(
             index < CHANNELS.len(),
             "Check the speaker volumes and the selected outputs."
         );
-        Self::audition(output, settings, Some(index))
+        Self::audition(output, settings, Some(index), index >= 8)
     }
     pub fn solo(&self) -> Option<usize> {
         self.meters.solo
     }
-    fn audition(output: Key, settings: Settings, solo: Option<usize>) -> Result<Self> {
+    fn audition(
+        output: Key,
+        settings: Settings,
+        solo: Option<usize>,
+        test_heights: bool,
+    ) -> Result<Self> {
         ensure!(
             settings.valid(),
             "Check the speaker volumes and the selected outputs."
         );
         let meters = Arc::new(Meters {
             solo,
+            test_heights,
             ..Meters::default()
         });
         let monitor = meters.clone();
@@ -524,7 +549,7 @@ impl Playback {
             }
             #[cfg(target_os = "linux")]
             if source.is_none() {
-                monitor.set_channels(8);
+                monitor.set_map(std::array::from_fn(|i| i < 8));
             }
             bus.meters = Some(monitor);
             play(source, output, bus)
@@ -551,7 +576,28 @@ impl Playback {
     pub fn channels(&self) -> u8 {
         self.meters.channels.load(Ordering::Acquire)
     }
-    pub fn peaks(&self) -> [u8; 8] {
+    /// The caller must get explicit permission before inspecting app names.
+    pub fn client_check(&self) -> Option<super::clients::Query> {
+        if self.testing() {
+            return None;
+        }
+        let source = self.session.route.source;
+        #[cfg(target_os = "linux")]
+        let source = source.or_else(|| self.meters.temporary_source.get().copied());
+        super::clients::Query::playback(&self.session.shared, source?)
+    }
+    pub fn source_map(&self) -> Vec<&'static str> {
+        let mask = self.meters.source_mask.load(Ordering::Acquire);
+        CHANNELS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &label)| (mask & (1 << i) != 0).then_some(label))
+            .collect()
+    }
+    pub fn heights(&self) -> bool {
+        self.meters.test_heights || self.channels() == 12
+    }
+    pub fn peaks(&self) -> [u8; 12] {
         self.meters.take()
     }
     pub fn stop(&self) {
@@ -714,7 +760,7 @@ mod tests {
             choice.direct_stereo = true;
             assert!(choice.valid(&outputs::describe(&devices).unwrap()));
             choice.loopback = Some(Loopback {
-                lanes: [1, 2, 3, 4, 5, 6, 7, 8],
+                lanes: [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0],
                 manual: true,
             });
             assert!(choice.resolve(&devices).is_err());
@@ -732,9 +778,11 @@ mod tests {
     #[test]
     fn meters_have_distinct_channels_and_consume_each_peak_once() {
         let m = Meters::default();
-        m.publish([0.5, 0.25, 0., 0.0009, 0.008, 0.04, 0.01, 0.03]);
-        m.publish([0., 0.5, 1., 0., 0., 0., 0., 0.]);
-        assert_eq!(m.take(), [50, 50, 100, 0, 1, 4, 1, 3]);
-        assert_eq!(m.take(), [0; 8]);
+        m.publish([
+            0.5, 0.25, 0., 0.0009, 0.008, 0.04, 0.01, 0.03, 0.5, 0., 0.25, 0.,
+        ]);
+        m.publish([0., 0.5, 1., 0., 0., 0., 0., 0., 0., 0.5, 0., 1.]);
+        assert_eq!(m.take(), [50, 50, 100, 0, 1, 4, 1, 3, 50, 50, 25, 100]);
+        assert_eq!(m.take(), [0; 12]);
     }
 }

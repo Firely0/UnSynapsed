@@ -3558,7 +3558,7 @@ mod tests {
             assert_eq!(text_rects(&frame, label).len(), 1, "{label}");
         }
         // Every input has a meter. Directional speakers also have a handle.
-        for label in crate::catalog::levels::surround::system::CHANNELS {
+        for &label in &crate::catalog::levels::surround::system::CHANNELS[..8] {
             let expected = if label == "LFE" { 1 } else { 2 };
             assert_eq!(text_rects(&frame, label).len(), expected, "{label}");
         }

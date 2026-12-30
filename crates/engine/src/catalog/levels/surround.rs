@@ -106,6 +106,8 @@ pub struct Mix {
     pub delay: i16,
     pub duplicate: bool,
     pub eq: [[i8; 3]; 2],
+    /// Additional stereo title EQ on the dual-speaker route only.
+    pub speaker_curve: [i8; 10],
     pub headphones: Option<spatial::Plan>,
     pub mic: Option<voice::Plan>,
     pub blade: Option<blade::Port>,
@@ -120,6 +122,7 @@ impl Default for Mix {
             delay: 0,
             duplicate: false,
             eq: [[0; 3]; 2],
+            speaker_curve: [0; 10],
             headphones: None,
             mic: None,
             blade: None,
@@ -153,6 +156,10 @@ impl Mix {
             && self.rear <= 100
             && (-100..=100).contains(&self.delay)
             && self.eq.iter().flatten().all(|g| (-6..=6).contains(g))
+            && (self.speaker_curve == [0; 10]
+                || (self.headphones.is_none()
+                    && self.mic.is_none()
+                    && self.speaker_curve.iter().all(|g| (-12..=12).contains(g))))
     }
 }
 #[derive(Debug, PartialEq)]
@@ -187,7 +194,8 @@ impl Route {
         if self.front.is_none() {
             return (spatial::supported(self.pid)
                 || blade::supported(self.pid)
-                || crate::catalog::game_audio::Output.available(self.pid))
+                || (!supported(self.pid)
+                    && crate::catalog::game_audio::Output.available(self.pid)))
                 && (self.blade.is_none() || self.source.is_some())
                 && self.rear.is_some()
                 && self.rear != self.source
@@ -307,11 +315,17 @@ impl Shared {
         if self.cable.is_some() && mode == Mode::Mic {
             return None;
         }
-        if mode == Mode::Test && self.meters.as_ref().is_some_and(|m| m.solo.is_some()) {
-            Some(Duration::from_secs(1))
-        } else {
-            mode.duration()
+        if mode == Mode::Test
+            && let Some(meters) = &self.meters
+        {
+            if meters.solo.is_some() {
+                return Some(Duration::from_secs(1));
+            }
+            if meters.test_heights {
+                return Some(Duration::from_secs(12));
+            }
         }
+        mode.duration()
     }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)
@@ -469,7 +483,8 @@ impl Session {
                 || ((spatial::supported(route.pid)
                     || mode == Mode::Live
                         && (blade::supported(route.pid)
-                            || crate::catalog::game_audio::Output.available(route.pid)))
+                            || (!supported(route.pid)
+                                && crate::catalog::game_audio::Output.available(route.pid))))
                     && route.front.is_none()
                     && mix.headphones.is_some()
                     && match mode {
@@ -480,6 +495,7 @@ impl Session {
                         _ => false,
                     }))
                 && mix.valid()
+                && (mode == Mode::Live || mix.speaker_curve == [0; 10])
                 && route.blade == mix.blade
                 && blade::supported(route.pid) == mix.blade.is_some()
                 && !mix.mute,
@@ -559,6 +575,7 @@ impl Session {
             return;
         }
         if mix.valid()
+            && (self.mode == Mode::Live || mix.speaker_curve == [0; 10])
             && (self.mode != Mode::Live || self.route.source.is_some() || mix.delay >= 0)
             && self.mode.captures_mic() == mix.mic.is_some()
             && (self.route.front.is_none() == (mix.headphones.is_some() || mix.mic.is_some()))

@@ -180,6 +180,16 @@ fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
     }
 }
 
+fn title_mix(p: &Product, base: Mix, curves: &game_audio::Curves, style: game_audio::Style) -> Mix {
+    let Some(pair) = base.title_pair(
+        spatial::supported(p.pid),
+        [curves.immersive, curves.competitive],
+    ) else {
+        return base;
+    };
+    pair[usize::from(style == game_audio::Style::Competitive)]
+}
+
 fn enhance(
     ui: &mut Ui,
     g: &Group,
@@ -419,10 +429,7 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
 }
 impl App {
     pub(in crate::ui) fn follow_game_monitor(&self) {
-        let session = self
-            .surround
-            .as_ref()
-            .filter(|s| s.mode == Mode::Live && s.route.front.is_none());
+        let session = self.surround.as_ref().filter(|s| s.mode == Mode::Live);
         let session = self
             .app_audio
             .get(&crate::catalog::levels::Flow::Playback)
@@ -441,16 +448,48 @@ impl App {
             .and_then(|v| v.preferences.get(&v.selected))
             .cloned()
             .unwrap_or_default();
-        self.headphone_adjustments(p, &saved);
+        if session.route.front.is_some() {
+            let form = Form {
+                saved,
+                ..Default::default()
+            };
+            session.update(self.speaker_mix(&form, p.pid, session.mode));
+        } else {
+            self.headphone_adjustments(p, &saved);
+        }
     }
     pub(super) fn tuned(&self, p: &Product, form: &Form, mode: Mode) -> Mix {
         let active = (mode == Mode::Live)
             .then(|| self.game_tone(p.model))
             .flatten();
-        profile_mix(p, form, active)
+        let base = profile_mix(p, form, active);
+        if matches!(active, Some(AudioProfile::Title(_)))
+            && let Some((curves, style)) = self.game_curves(p.model)
+        {
+            return title_mix(p, base, curves, style);
+        }
+        base
     }
     pub(super) fn game_audio_controls(&mut self, ui: &mut Ui, p: &Product, form: &Form) {
+        if let Some(mode) = self.game_tone(p.model) {
+            if let Some((curves, _)) = self.game_curves(p.model) {
+                caption(ui, format!("{} · {}", tr(mode.label()), curves.name));
+            } else if matches!(mode, AudioProfile::Immersive | AudioProfile::Competitive) {
+                caption(ui, format!("{} · {}", tr("Generic"), tr(mode.label())));
+            }
+        }
         if self.processing_apps() {
+            if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Playback)
+                && s.route.pid == p.pid
+                && s.opened()
+            {
+                #[cfg(target_os = "linux")]
+                let source = "UnSynapsed Audio";
+                #[cfg(any(windows, target_os = "macos"))]
+                let source = s.cable.as_ref().map_or(tr("App audio"), |c| c.output());
+                caption(ui, format!("{source} → {}", s.device));
+                return;
+            }
             caption(
                 ui,
                 tr("Stop app processing before starting a separate monitor."),
@@ -856,6 +895,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn title_switches_change_only_live_mix_and_never_start_monitoring() {
+        use game_audio::{Curves, Profiles, Style};
+        let mut app = App::workspace(&Context::default());
+        let p = &crate::catalog::PRODUCTS[&0x532];
+        let form = Form::default();
+        let baseline = app.tuned(p, &form, Mode::Live);
+        let mut profiles = Profiles::default();
+        profiles.set(game_audio::Output, Some(AudioProfile::Current));
+        let curves = Curves {
+            name: "Game".into(),
+            immersive: [3; 10],
+            competitive: [-2; 10],
+        };
+        for (style, eq) in [(Style::Competitive, -2), (Style::Immersive, 3)] {
+            assert!(profiles.select_curves(curves.clone(), style));
+            app.simulate_title_audio(p.model, profiles.clone());
+            app.follow_game_monitor();
+            assert!(app.surround.is_none() && !app.processing_apps());
+            assert_eq!(
+                app.tuned(p, &form, Mode::Live).headphones.unwrap().eq,
+                [eq; 10]
+            );
+            assert_eq!(app.tuned(p, &form, Mode::Test), baseline);
+        }
+        profiles.set(game_audio::Output, Some(AudioProfile::Current));
+        app.simulate_title_audio(p.model, profiles);
+        assert_eq!(app.tuned(p, &form, Mode::Live), baseline);
+    }
+    #[test]
+    fn title_curves_reach_every_local_playback_path_and_keep_device_guards() {
+        use game_audio::{Curves, Style};
+        let form = Form::default();
+        let curves = Curves {
+            name: "My title".into(),
+            immersive: [3; 10],
+            competitive: [-3; 10],
+        };
+        let mut count = 0;
+        for p in crate::catalog::PRODUCTS
+            .values()
+            .filter(|p| p.pid == p.model && game_audio::Output.available(p.model))
+        {
+            if crate::catalog::levels::surround::supported(p.pid) {
+                // Dual-speaker links use the separate Surround monitor.
+                continue;
+            }
+            count += 1;
+            let base = profile_mix(p, &form, None);
+            let a = title_mix(p, base, &curves, Style::Immersive);
+            let b = title_mix(p, base, &curves, Style::Competitive);
+            assert!(
+                a.valid() && b.valid() && a.master < b.master && b.master <= base.master,
+                "{:04X}",
+                p.pid
+            );
+            assert_eq!(a.blade, base.blade);
+            assert_eq!(b.blade, base.blade);
+            for (mix, expected, competitive) in [(a, 3, false), (b, -3, true)] {
+                let plan = mix.headphones.unwrap();
+                assert_eq!(plan.enabled, spatial::supported(p.pid));
+                assert_eq!(plan.competitive, competitive && plan.enabled);
+                assert_eq!(plan.eq[3..], [expected; 7]);
+                assert_eq!(
+                    plan.eq[..3],
+                    if mix.blade == Some(blade::Port::Speakers) {
+                        [0; 3]
+                    } else {
+                        [expected; 3]
+                    }
+                );
+            }
+        }
+        assert_eq!(count, 36);
+    }
     #[test]
     fn linked_programs_use_their_own_curve_at_the_right_frequencies() {
         let form = Form::default();

@@ -132,12 +132,12 @@ fn device_headphones_use_the_wasapi_mask_without_changing_other_monitors() {
 }
 
 #[test]
-fn device_headphone_mix_matches_discrete_dialogue_lfe_back_and_side_impulses() {
+fn device_headphone_mix_matches_discrete_dialogue_lfe_back_side_and_height_impulses() {
     fn render(tap: Tap) -> Vec<f32> {
         let bus = headphone_bus();
         bus.opened.store(true, Ordering::Release);
         let mut sink = Sink::new(bus, Mode::Live, 48000, true, Some(tap));
-        let mut output = vec![0.; 2048];
+        let mut output = vec![0.; 3072];
         sink.render(output.len(), 2, |i, v| output[i] = v);
         output
     }
@@ -149,20 +149,21 @@ fn device_headphone_mix_matches_discrete_dialogue_lfe_back_and_side_impulses() {
         (0x60f, &[0, 1, 2, 3, 6, 7]),
         (0x637, &[0, 1, 2, 4, 5, 6, 7]),
         (0x63f, &[0, 1, 2, 3, 4, 5, 6, 7]),
+        (0x2d63f, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
     ] {
         let format = surround(slots.len() as u16, mask).unwrap();
         let mut bytes = vec![0; format.byte_len(2400).unwrap()];
-        let mut expected = vec![0.; 2400 * 8];
+        let mut expected = vec![0.; 2400 * 12];
         for (channel, &slot) in slots.iter().enumerate() {
             let frame = 64 + slot * 96;
             let i = (frame * slots.len() + channel) * 4;
             bytes[i..i + 4].copy_from_slice(&0.5f32.to_le_bytes());
-            expected[frame * 8 + slot] = 0.5;
+            expected[frame * 12 + slot] = 0.5;
         }
         let source = Tap::new(format.rate);
         format.feed(&source, 2400, Some(&bytes), || true).unwrap();
         let reference = Tap::new(format.rate);
-        reference.feed(expected.len(), 8, |i| expected[i]);
+        reference.feed(expected.len(), 12, |i| expected[i]);
         let output = render(reference);
         assert!(output.iter().any(|v| v.abs() > 0.01));
         assert_eq!(render(source), output, "{mask:#x}");
@@ -171,7 +172,11 @@ fn device_headphone_mix_matches_discrete_dialogue_lfe_back_and_side_impulses() {
 
 #[test]
 fn mask_order_keeps_back_and_side_speakers_distinct() {
-    let indices = |n, mask| surround(n, mask).unwrap().layout.indices;
+    let indices = |n, mask| {
+        let slots = surround(n, mask).unwrap().layout.indices;
+        assert_eq!(slots[8..], [None; 4]);
+        std::array::from_fn::<_, 8, _>(|i| slots[i])
+    };
     assert_eq!(indices(2, 0), indices(2, 3));
     assert_eq!(
         indices(4, 0x33),
@@ -226,6 +231,10 @@ fn no_guessing_multichannel_positions_or_reading_truncated_extensions() {
         (8, 0xff),
         (8, 0x6000_003f),
         (9, 0x73f),
+        (10, 0x563f),
+        (11, 0xd63f),
+        (12, 0x2e63f),
+        (12, 0x63f),
     ] {
         assert!(surround(n, mask).is_err());
     }

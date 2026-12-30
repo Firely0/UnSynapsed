@@ -4,7 +4,9 @@ use super::{Band, Frame, Mode, Pair, TAU, spatial::Plan};
 
 mod dynamics;
 mod hrtf;
-use dynamics::{Equalizer, Limiter};
+mod reference;
+pub(super) use dynamics::Equalizer;
+use dynamics::Limiter;
 use hrtf::{Filter, Responses};
 
 #[derive(Clone, Copy)]
@@ -56,7 +58,7 @@ pub(super) struct Renderer {
     eq: Equalizer,
     limiter: Limiter,
     blend: f32,
-    gains: [f32; 8],
+    gains: [f32; 12],
     distance: f32,
     competitive: f32,
     normalize: f32,
@@ -79,7 +81,7 @@ impl Renderer {
             eq: Equalizer::new(rate, p),
             limiter: Limiter::new(rate),
             blend: f32::from(p.enabled),
-            gains: p.levels.map(|v| f32::from(v) * 0.01),
+            gains: p.gains().map(|v| f32::from(v) * 0.01),
             distance: f32::from(p.distance) * 0.01,
             competitive: f32::from(p.competitive),
             normalize: f32::from(p.normalize) * 0.01,
@@ -152,15 +154,13 @@ impl Renderer {
                 .surround
                 .iter_mut()
                 .zip(&mut self.gains)
-                .zip(self.plan.levels)
+                .zip(self.plan.gains())
             {
                 let goal = f32::from(percent) * 0.01;
                 *gain += (goal - *gain).clamp(-self.step, self.step);
                 *sample *= *gain;
             }
-            x[..7].copy_from_slice(
-                &super::super::system::SPEAKER_CHANNELS.map(|i| input.surround[i]),
-            );
+            x = super::super::system::SPEAKER_CHANNELS.map(|i| input.surround[i]);
         }
         let low = if !test { input.surround[3] * 0.32 } else { 0. };
         // Keep subwoofer content centred in both paths. Take 5 ms to switch

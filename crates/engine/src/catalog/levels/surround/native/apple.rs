@@ -322,8 +322,8 @@ fn source(id: &str, purpose: Purpose) -> Result<Source> {
             );
         }
         ensure!(
-            (2..=8).contains(&n),
-            "Choose a stereo or multichannel output with up to eight channels."
+            matches!(n, 2..=8 | 12),
+            "Choose stereo, 5.1, 7.1 or mapped 7.1.4 PCM as the source format."
         );
         // Device taps capture one selected stream. A multi-stream device's
         // overall preferred layout may include unrelated output streams.
@@ -820,7 +820,7 @@ pub(super) fn listen(
     })));
     listener.check()?;
     if let Some(m) = &shared.meters {
-        m.set_channels(map.channels());
+        m.set_map(map.present());
     }
     Ok((listener, outputs))
 }

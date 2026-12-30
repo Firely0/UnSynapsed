@@ -124,6 +124,7 @@ impl StreamRoutes {
 mod gain;
 mod mixer;
 use gain::Gain;
+pub(in crate::catalog::levels::surround) use mixer::playback_clients;
 #[cfg(test)]
 mod tests;
 

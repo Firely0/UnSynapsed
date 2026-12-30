@@ -429,16 +429,31 @@ fn cable_driver(path: &str, has_id: impl FnOnce() -> bool) -> bool {
 
 pub(in crate::catalog) fn cable_ports() -> Result<Vec<crate::catalog::levels::surround::cable::Port>>
 {
+    virtual_ports(true)
+}
+
+/// Mixer feedback checks only compare the paired IDs. They never authorize
+/// app routes, and need no default role on systems without call devices.
+pub(in crate::catalog) fn mixer_cables()
+-> Result<Vec<crate::catalog::levels::surround::cable::Port>> {
+    virtual_ports(false)
+}
+
+fn virtual_ports(roles: bool) -> Result<Vec<crate::catalog::levels::surround::cable::Port>> {
     use crate::catalog::{devnode::Node, levels::surround::cable::Port};
     use windows_sys::Win32::{
         Devices::Properties::{DEVPKEY_Device_HardwareIds, DEVPROP_TYPE_STRING_LIST},
         Media::Audio::{eCommunications, eConsole, eMultimedia},
     };
     let (_apartment, devices) = enumerator()?;
-    let defaults = [eConsole, eMultimedia, eCommunications]
-        .into_iter()
-        .map(|role| endpoint_default(Flow::Playback, &devices, role))
-        .collect::<Result<Vec<_>>>()?;
+    let defaults = if roles {
+        [eConsole, eMultimedia, eCommunications]
+            .into_iter()
+            .map(|role| endpoint_default(Flow::Playback, &devices, role))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let mut ports = vec![];
     for flow in [Flow::Capture, Flow::Playback] {
         visit_active(&devices, flow, |dev| {
@@ -459,7 +474,8 @@ pub(in crate::catalog) fn cable_ports() -> Result<Vec<crate::catalog::levels::su
                 let id = identity(dev)?;
                 ports.push(Port {
                     adapter: path,
-                    default_output: flow == Flow::Playback && defaults.contains(&id),
+                    // An unchecked set of roles must never allow app mic activation.
+                    default_output: flow == Flow::Playback && (!roles || defaults.contains(&id)),
                     id,
                     label: title(dev).unwrap_or_default(),
                     flow,

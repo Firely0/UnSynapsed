@@ -81,7 +81,7 @@ impl Converter {
         let mut out = Frame::default();
         for ((x, &begin), &end) in self.history[self.oldest..].iter().zip(a).zip(b) {
             let w = begin + (end - begin) * fraction;
-            for i in 0..8 {
+            for i in 0..out.surround.len() {
                 out.surround[i] += w * x.surround[i];
             }
             for i in 0..2 {
@@ -122,7 +122,7 @@ mod tests {
                 for frame in frames {
                     energy += frame.surround[0].powi(2);
                     assert!((frame.surround[1] - 0.25).abs() < 0.00001);
-                    assert_eq!(frame.surround[2..], [0.; 6]);
+                    assert_eq!(frame.surround[2..], [0.; 10]);
                     n += 1;
                 }
             }
@@ -176,7 +176,7 @@ mod tests {
             input.read(&mut block, rate);
             tap.feed(source as usize / 4, 1, |_| 0.);
             input.read(&mut block, rate);
-            assert!(block.iter().all(|f| f.surround == [0.; 8]));
+            assert!(block.iter().all(|f| f.surround == [0.; 12]));
         }
     }
 }

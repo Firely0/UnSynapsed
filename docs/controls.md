@@ -176,6 +176,18 @@ For older USB headsets and microphones, see [USB audio connections](usb-audio.md
 - **Surround** can use a second playback endpoint. Choose the front output, check channel assignment with **Test speakers** and **Test alignment**, then start playback. Stop the mixer before testing other audio routes.
 - **Demo** lets you hear a local spatial mix with an individual speaker or the full layout. Open **Calibration** to reposition a supported speaker. This local renderer uses [MIT KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin. It does not install THX or a virtual audio driver.
 
+### Title EQ for linked games
+
+On devices with **Sound > Game Profiles**, link a game or program first. Open **Title EQ**, select the link and enter a name. Edit the **Immersive** and **Competitive** curves independently. Each starts flat. **Save and use** stores both curves for that title and product and selects the displayed mode. Change the selection under **Audio Output** to compare the two curves, return to a preset or use your normal settings. Removing the output link removes its curve pair.
+
+Start **Local audio processing** or the [app playback route](#app-audio-and-voice-calls) yourself. Check the source, output and linked curve shown on the card. The latest active link with an audio choice controls this monitored copy. Opening a game cannot start monitoring. A local title curve replaces the local EQ in that mix and leaves the product’s own EQ alone.
+
+On **Clio**, **Clio X** and **Soma Pro**, use **Surround > Speaker Mode > Game Profiles**. Choose **Surround** and **Start surround**. With an independent source, both processed speaker pairs use the title EQ and retain their separate three-band adjustments, levels and delay. When the front speakers supply the source, only the rear pair gets the curve. Alignment clicks and speaker tests keep their normal settings.
+
+The two **Title EQ** entries use the same stereo reference. UnSynapsed estimates energy across the EQ bands and, where available, the headphone renderer, then reduces the louder setting. The comparison uses equal energy per octave at 48 kHz. Your track, normalization and hardware can change the result. Speaker routes apply stereo EQ. Blade speaker adjustments start at 250 Hz. The three lower bands apply to headphones. The regular **Immersive** and **Competitive** entries use generic local tuning. No licensed title packs are included.
+
+Use **Export** under **Import / Export · JSON** to fill the text box, then **Copy**. To reuse the pair, paste the text into another link’s box and choose **Import**. Review the draft before saving or choose **Discard**. The `UnSynapsed.TitleEQ/1` format carries a name and two lists of ten whole-number gains, from −12 to +12 dB in the order displayed. It omits device names, app paths, routes and playback permissions.
+
 ### App audio and voice calls
 
 On supported USB and receiver connections, choose **Mic processing for apps** to share your processed microphone with voice apps or **Audio processing for apps** to hear playback effects. Stop the preview or mixer first. Saving or importing a profile never starts a route.
@@ -225,7 +237,11 @@ The **Audio Mixer** has a separate routing grid. Choose from Mic, Chat, Music, G
 
 Use **Follow physical faders and buttons** to follow changes from the desk. The first report establishes the starting positions. Local microphone and line-in processing applies to the running mix. It leaves the source available to other apps with their own settings.
 
-Use **Stop mixer** before changing endpoints. If a route is rejected, check for a missing source, an output used as its own input or another active audio session. A saved preset does not start capture.
+Open **Live routes** while mixing to see each active input, its unmuted buses and their destinations. **Check app routing** requests a snapshot of the apps playing to that channel. The list clears after eight seconds. On Linux the mixer check reads the local PulseAudio or PipeWire Pulse service through `pactl`. Hidden sessions and indirect connections may be absent.
+
+To change a device during a session, choose **Refresh devices**, then **Change audio devices**. Select the replacements and choose **Review routing**. Review every input, including muted microphones, before you choose **Start audio**. The old streams close before the new ones open, so expect a short interruption. The mixer keeps the levels, mutes, links, monitor setting and routing grid. Cancel before confirming to keep the current devices.
+
+If a device disconnects, refresh and check each **Unavailable** channel or output. The page can show the previous device name while you stay on it. Identical names never authorize a replacement. Starting again requires your approval. Check for a playback output feeding itself, a return through a virtual cable or another active audio session. Chat cannot feed Voice Chat. A saved preset does not start capture.
 
 ## Cooling, cameras and monitors
 

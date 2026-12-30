@@ -47,14 +47,57 @@ impl<T: Send + 'static> Scan<T> {
     }
 }
 
+/// One requested metadata snapshot. Drop results and outstanding requests
+/// when the route stops or the page is hidden long enough to go stale.
+#[derive(Default)]
+pub(super) struct RouteCheck {
+    pub scan: Scan<Vec<String>>,
+    pub checked: Option<Instant>,
+}
+impl RouteCheck {
+    pub fn expire(&mut self) {
+        if self
+            .checked
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
+        {
+            *self = Self::default();
+        }
+    }
+    pub fn start(&mut self, read: impl FnOnce() -> anyhow::Result<Vec<String>> + Send + 'static) {
+        self.checked = Some(Instant::now());
+        self.scan.start(read);
+    }
+    pub fn requested(&mut self, ui: &mut Ui) -> bool {
+        self.expire();
+        if self.scan.poll(ui) {
+            return false;
+        }
+        if command(ui, tr("Check app routing")).clicked() {
+            ui.ctx().request_repaint();
+            return true;
+        }
+        match &self.scan.result {
+            Some(Ok(names)) if !names.is_empty() => {
+                caption(ui, trf!("Apps seen on this route · {0}", names.join(", ")));
+            }
+            Some(Ok(_)) => caption(
+                ui,
+                tr("No active app confirmed. Check the device in your app."),
+            ),
+            Some(Err(_)) => caption(ui, tr("Could not check app routing on this system.")),
+            None => {}
+        }
+        false
+    }
+}
+
 // Consent is scoped to one live session. It can never be restored,
 // shared with a preview or inherited after reconnecting.
 pub(super) struct AppSession {
     inner: crate::catalog::levels::surround::Session,
     pub keep_mic: bool,
     pub device: String,
-    pub clients: Scan<Vec<String>>,
-    pub checked: Option<Instant>,
+    pub clients: RouteCheck,
     #[cfg(any(windows, target_os = "macos"))]
     pub cable: Option<crate::catalog::levels::surround::cable::Cable>,
 }
@@ -65,7 +108,6 @@ impl From<crate::catalog::levels::surround::Session> for AppSession {
             keep_mic: false,
             device: String::new(),
             clients: Default::default(),
-            checked: None,
             #[cfg(any(windows, target_os = "macos"))]
             cable: None,
         }

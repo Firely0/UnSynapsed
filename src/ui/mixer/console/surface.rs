@@ -228,6 +228,9 @@ impl State {
         Ok(())
     }
     pub(in crate::ui) fn close_desk(&mut self) {
+        if self.pid == Some(PID) {
+            self.routes.cancel();
+        }
         if let Some(s) = &self.session
             && s.pid == PID
         {

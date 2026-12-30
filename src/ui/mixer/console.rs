@@ -22,6 +22,11 @@ pub(super) struct Desk {
     db: bool,
     applied: Option<Console>,
 }
+impl Desk {
+    pub(super) fn cancel_review(&mut self) {
+        self.review = None;
+    }
+}
 fn from_profile(settings: Option<&Preferences>) -> Console {
     let mut c = Console::default();
     let Some(fields) = settings else { return c };
@@ -88,6 +93,7 @@ impl App {
             .filter(|(prev, _)| *prev == name)
             .map_or(original, |(_, c)| c);
         let mut dragging = false;
+        let mut rebind = None;
         let connected = self.hardware.connected.contains(&PID);
         let active = state.session.is_some() || state.desk.waiting();
         let same = state.session.as_ref().is_none_or(|s| s.pid == PID);
@@ -175,12 +181,24 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    !active && state.scan.is_none(),
+                    same && !state.desk.waiting() && state.scan.is_none(),
                     Button::new(tr("Refresh devices")),
                 )
                 .clicked()
             {
                 state.refresh();
+            }
+            if let Some(Ok(devices)) = &state.devices
+                && state.scan.is_none()
+                && same
+                && !state.desk.waiting()
+                && state.desk.review.is_none()
+            {
+                let live = state
+                    .session
+                    .as_ref()
+                    .filter(|_| connected && !self.routing_audio());
+                rebind = state.routes.console(ui, live, devices, &c);
             }
             if let Some(Ok(devices)) = &state.devices
                 && let Some((profile, p)) = &state.desk.review
@@ -230,7 +248,7 @@ impl App {
                 dragging: false,
             };
             ui.add_enabled_ui(
-                same && !state.desk.waiting() && state.desk.review.is_none(),
+                same && !state.desk.waiting() && state.desk.review.is_none() && rebind.is_none(),
                 |ui| {
                     if ui.available_width() >= 995. {
                         ui.columns(2, |cols| {
@@ -245,7 +263,30 @@ impl App {
             );
             dragging = view.dragging;
         }
-        state.finish(self, name, original, c, dragging);
+        if let Some(next) = rebind {
+            if let (Some(session), Some(Ok(devices))) = (&mut state.session, &state.devices)
+                && session.started()
+                && self.save_console(&name, next)
+            {
+                match session.rebind_console(&next, devices) {
+                    Ok(()) => {
+                        state.desk.active = Some((name, next));
+                        state.desk.applied = Some(next);
+                        state.desk.editing = None;
+                        if let Some(surface) = &mut state.desk.surface {
+                            surface.saved(next);
+                        }
+                        state.peaks.fill(0);
+                    }
+                    Err(e) => {
+                        state.close_desk();
+                        self.info(format!("Mixer stopped. {e:#}"));
+                    }
+                }
+            }
+        } else {
+            state.finish(self, name, original, c, dragging);
+        }
         self.mixer = state;
     }
 }
@@ -311,43 +352,15 @@ impl View<'_> {
                 ui.push_id(("input", i), |ui| {
                     ui.add_space(6.);
                     ui.label(tr(label));
-                    let choice = &mut c.sources[i];
-                    let label = choice.map_or(tr("Choose source"), |f| {
-                        self.devices.source(f).label_or(f.key(), tr("Unavailable"))
-                    });
                     ui.add_enabled_ui(!self.active, |ui| {
-                        ComboBox::from_id_salt("source")
-                            .selected_text(label)
-                            .truncate()
-                            .width(ui.available_width())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(choice, None, tr("No input"));
-                                let mut found = false;
-                                for (name, map) in [
-                                    (tr("Playback devices"), Feed::Output as fn(_) -> _),
-                                    (tr("Recording devices"), Feed::Input as fn(_) -> _),
-                                ] {
-                                    let f = map([0; 32]);
-                                    if Console::allows(i, f) {
-                                        overline(ui, name);
-                                        for device in &self.devices.source(f).available {
-                                            if i != 0 || device.pid == Some(PID) {
-                                                ui.selectable_value(
-                                                    choice,
-                                                    Some(map(device.key)),
-                                                    &device.label,
-                                                );
-                                                found = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if !found {
-                                    caption(ui, tr("No matching devices"));
-                                }
-                            })
-                            .response
-                            .on_hover_text(label);
+                        strips::source(
+                            ui,
+                            self.devices,
+                            PID,
+                            i,
+                            &mut c.sources[i],
+                            ui.available_width(),
+                        );
                     });
                     self.level(ui, &mut c.inputs[i], i);
                     if i + 1 < INPUTS.len() {

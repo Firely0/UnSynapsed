@@ -1,11 +1,12 @@
 //! Recheck the selected endpoint IDs immediately before opening them.
-//! Live edits change only gain and mute states. To change sources, stop
-//! the session and explicitly start it again.
+//! Ordinary live edits only affect mix levels and effects. A reviewed
+//! endpoint change must release the old streams before reopening any.
 use super::super::{
     Mix, Render, Shared, Source,
     dsp::{self, Frame, Input, Tap},
 };
 use super::*;
+mod rebind;
 use anyhow::Context;
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -107,13 +108,7 @@ impl Wiring {
             outputs::Endpoints::default()
         };
         let render = backend::endpoints(Flow::Playback)?;
-        preset.verify(
-            pid,
-            &Devices {
-                inputs: capture_list(&capture)?,
-                outputs: outputs::describe(&render)?,
-            },
-        )?;
+        preset.verify(pid, &Devices::from_raw(&capture, &render)?)?;
         let find = |raw: &outputs::Endpoints, k: Key| {
             raw.1
                 .iter()
@@ -192,16 +187,7 @@ impl Session {
         let live = Live::new(&routes);
         let shared = live.clone();
         let handle = thread::Builder::new().name("stream-mixer".into()).spawn(
-            crate::catalog::units::scoped(move || {
-                let devices = Wiring::open(pid, &routes)?;
-                if shared.bus.stopped() {
-                    return Ok(());
-                }
-                #[cfg(target_os = "linux")]
-                return super::super::pulse::broadcast(devices, shared);
-                #[cfg(any(windows, target_os = "macos"))]
-                return super::super::native::broadcast(devices, shared);
-            }),
+            crate::catalog::units::scoped(move || Self::play(pid, &routes, shared)),
         )?;
         Ok(Self {
             pid,
@@ -209,6 +195,19 @@ impl Session {
             live,
             handle: Some(handle),
         })
+    }
+    fn play(pid: u16, routes: &impl Routing, shared: Live) -> Result<()> {
+        if shared.bus.stopped() {
+            return Ok(());
+        }
+        let devices = Wiring::open(pid, routes)?;
+        if shared.bus.stopped() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        return super::super::pulse::broadcast(devices, shared);
+        #[cfg(any(windows, target_os = "macos"))]
+        return super::super::native::broadcast(devices, shared);
     }
     pub fn started(&self) -> bool {
         self.live.bus.opened.load(Ordering::Acquire) && !self.live.bus.stopped()
@@ -218,16 +217,40 @@ impl Session {
     /// saved profile, which may still be waiting for approval.
     pub fn mic_destinations(&self) -> [Option<Key>; BUSES] {
         use console::fx::MIC;
-        if self.pid == console::PID
-            && self.started()
-            && matches!(self.routes.feeds[MIC], Some(Feed::Input(_)))
-            && !self.live.bleep.load(Ordering::Acquire)
-            && let Ok(levels) = self.live.levels.lock()
-        {
-            std::array::from_fn(|i| self.routes.outputs[i].filter(|_| levels.gains[i][MIC] > 0.))
+        if self.pid == console::PID && matches!(self.routes.feeds[MIC], Some(Feed::Input(_))) {
+            self.destinations(MIC)
         } else {
             [None; BUSES]
         }
+    }
+
+    pub fn feed(&self, index: usize) -> Option<Feed> {
+        self.routes
+            .feeds
+            .get(index)
+            .copied()
+            .flatten()
+            .filter(|_| self.started())
+    }
+
+    pub fn destinations(&self, index: usize) -> [Option<Key>; BUSES] {
+        if self.feed(index).is_some()
+            && !(self.pid == console::PID
+                && index == console::fx::MIC
+                && self.live.bleep.load(Ordering::Acquire))
+            && let Ok(levels) = self.live.levels.lock()
+        {
+            std::array::from_fn(|i| self.routes.outputs[i].filter(|_| levels.gains[i][index] > 0.))
+        } else {
+            [None; BUSES]
+        }
+    }
+
+    pub fn client_check(&self, index: usize) -> Option<super::super::clients::Query> {
+        let Feed::Output(key) = self.feed(index)? else {
+            return None;
+        };
+        super::super::clients::Query::playback(&self.live.bus, key)
     }
     pub fn peaks(&self) -> [u8; N + BUSES] {
         std::array::from_fn(|i| self.live.peaks[i].swap(0, Ordering::Relaxed))

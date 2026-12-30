@@ -16,6 +16,7 @@ use pulseaudio::{
         stream::{BufferAttr, StreamFlags},
     },
 };
+pub(super) use routed::streams::playback_clients;
 pub use routed::streams::{AppStream, StreamKey, StreamRoutes};
 use std::ffi::CString;
 const RATE: u32 = 48000;

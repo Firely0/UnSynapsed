@@ -22,6 +22,7 @@ fn routes_must_be_explicit_distinct_and_current() {
     assert!(p.validate_routes().is_err());
     p.channels[0].visible = false;
     let mut devices = Devices {
+        returns: Default::default(),
         inputs: outputs::describe(&("mic".into(), vec![("mic".into(), "Mic".into(), Some(1422))]))
             .unwrap(),
         outputs: outputs::describe(&(
@@ -111,6 +112,7 @@ fn split_mix_mutes_monitor_and_stop_apply_on_the_next_audio_block() {
 #[test]
 fn mixer_hosts_use_the_right_microphone_and_can_monitor_without_one() -> Result<()> {
     let mut devices = Devices {
+        returns: Default::default(),
         inputs: capture_list(&outputs::Endpoints::default())?,
         outputs: outputs::describe(&(
             "out".into(),
@@ -150,6 +152,7 @@ fn mixer_hosts_use_the_right_microphone_and_can_monitor_without_one() -> Result<
 fn console_checks_capture_identity_and_separates_four_buses() -> Result<()> {
     use console::{Console, PID};
     let devices = Devices {
+        returns: Default::default(),
         inputs: outputs::describe(&(
             "xlr".into(),
             vec![
@@ -207,4 +210,69 @@ fn console_checks_capture_identity_and_separates_four_buses() -> Result<()> {
     live.set_levels(&p);
     buses[2].render(128, 2, |_, v| assert_eq!(v, 0.));
     Ok(())
+}
+
+#[test]
+fn virtual_cable_return_is_blocked_on_every_bus_even_while_muted() {
+    let input = outputs::key("to-app");
+    let output = outputs::key("from-app");
+    let devices = Devices {
+        inputs: outputs::describe(&(
+            "to-app".into(),
+            vec![("to-app".into(), "Cable".into(), None)],
+        ))
+        .unwrap(),
+        outputs: outputs::describe(&(
+            "from-app".into(),
+            vec![
+                ("from-app".into(), "Cable".into(), None),
+                ("desk".into(), "Cable".into(), None),
+            ],
+        ))
+        .unwrap(),
+        returns: [(input, output)].into(),
+    };
+    let mut p = Preset::default();
+    p.channels[MIC].source = Some(Feed::Input(input));
+    for bus in 0..2 {
+        p.outputs = [None; 2];
+        p.outputs[bus] = Some(output);
+        p.master[bus].enabled = false;
+        assert!(p.check(0xd06, &devices).is_err());
+        p.outputs[bus] = Some(outputs::key("desk"));
+        p.check(0xd06, &devices).unwrap();
+    }
+    let mut c = console::Console::default();
+    c.sources[5] = Some(Feed::Input(input));
+    for bus in 0..console::BUSES.len() {
+        c.destinations = [None; 4];
+        c.destinations[bus] = Some(output);
+        c.routing[bus][5] = true;
+        c.muted[bus][5] = true;
+        assert!(c.check(&devices).is_err());
+        c.destinations[bus] = Some(outputs::key("desk"));
+        c.check(&devices).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn paired_cables_are_compared_by_adapter_and_direction_only() {
+    use super::super::cable::Port;
+    let port = |flow, id: &str, adapter: &str| Port {
+        adapter: adapter.into(),
+        id: id.into(),
+        label: "Cable".into(),
+        flow,
+        default_output: false,
+    };
+    let ports = [
+        port(Flow::Playback, "one", "A"),
+        port(Flow::Capture, "two", "A"),
+        port(Flow::Playback, "three", "B"),
+    ];
+    assert_eq!(
+        cable_returns(&ports),
+        [(outputs::key("two"), outputs::key("one"))].into()
+    );
 }

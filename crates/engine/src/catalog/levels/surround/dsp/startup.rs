@@ -59,23 +59,31 @@ fn short_sounds_drain_before_a_different_source_resumes_after_silence() {
 
 #[test]
 fn the_final_impulse_survives_the_headphone_filter_delay() {
-    for (source, rate) in RATES {
-        let tap = Tap::new(source);
-        let mut input = Input::headphones(tap.clone(), rate);
-        let count = source as usize / 100;
-        tap.feed(count * 8, 8, |i| f32::from(i == count * 8 - 1));
-        let mut output = vec![Frame::default(); rate as usize / 8];
-        // One read straddles the entire prebuffer, pulse and filter tail.
-        input.read(&mut output, rate);
-        let (at, peak) = output
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.surround[7].abs().total_cmp(&b.surround[7].abs()))
-            .unwrap();
-        assert!(peak.surround[7] > 0.08, "{source} → {rate}");
-        assert!((rate as usize * 89 / 1000..rate as usize * 92 / 1000).contains(&at));
-        assert!(output.iter().all(|f| f.surround[..7] == [0.; 7]));
-        assert!(input.window.is_none());
+    for width in [8, 12] {
+        let last = width - 1;
+        for (source, rate) in RATES {
+            let tap = Tap::new(source);
+            let mut input = Input::headphones(tap.clone(), rate);
+            let count = source as usize / 100;
+            tap.feed(count * width, width, |i| f32::from(i == count * width - 1));
+            let mut output = vec![Frame::default(); rate as usize / 8];
+            // One read straddles the entire prebuffer, pulse and filter tail.
+            input.read(&mut output, rate);
+            let (at, peak) = output
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.surround[last].abs().total_cmp(&b.surround[last].abs()))
+                .unwrap();
+            assert!(peak.surround[last] > 0.08, "{source} → {rate}");
+            assert!((rate as usize * 89 / 1000..rate as usize * 92 / 1000).contains(&at));
+            assert!(output.iter().all(|f| {
+                f.surround[..last]
+                    .iter()
+                    .chain(&f.surround[width..])
+                    .all(|&sample| sample == 0.)
+            }));
+            assert!(input.window.is_none());
+        }
     }
 }
 

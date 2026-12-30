@@ -499,6 +499,9 @@ pub(super) fn start(output: String, bus: Shared, take_default: Option<outputs::K
     if !OutputWatch::confirm(&ready, &bus)? {
         return Ok(());
     }
+    if let Some(meters) = &bus.meters {
+        let _ = meters.temporary_source.set(outputs::key(&name));
+    }
     let mut guard = DefaultGuard::new(&server, &sink);
     let result = guard.take(previous, &output, &bus).and_then(|()| {
         streams::while_playing(&server, &sink, &bus, || {
