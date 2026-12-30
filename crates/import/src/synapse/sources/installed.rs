@@ -239,17 +239,30 @@ fn file(root: &Path, name: &str) -> Option<PathBuf> {
     vendors::regular(&path).then_some(path)
 }
 
-pub(in crate::synapse) fn app_engine(root: &Path, mac: bool) -> Option<PathBuf> {
+// The named database and the dashboard cache are siblings below one
+// AppEngine profile. Either may exist without the other.
+fn profile_data(root: &Path, mac: bool) -> Option<(PathBuf, &'static Path)> {
     if !root.is_absolute() || !directory(root) {
         return None;
     }
-    let relative = if mac {
+    let relative = Path::new(if mac {
         super::super::MAC_STORE_PATH
     } else {
         super::super::STORE_PATH
-    };
-    let db = folder(root, relative)?;
+    });
+    let profile = relative.parent()?.parent()?;
+    Some((folder(root, profile)?, relative.strip_prefix(profile).ok()?))
+}
+
+pub(in crate::synapse) fn app_engine(root: &Path, mac: bool) -> Option<PathBuf> {
+    let (profile, origin) = profile_data(root, mac)?;
+    let db = folder(&profile, origin)?;
     super::database_folder(&db).then_some(db)
+}
+
+pub(in crate::synapse) fn app_cache(root: &Path, mac: bool) -> Option<PathBuf> {
+    let (profile, _) = profile_data(root, mac)?;
+    folder(&profile, "Service Worker/CacheStorage")
 }
 
 pub fn installed() -> Vec<Library> {

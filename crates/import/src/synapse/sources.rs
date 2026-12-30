@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) use installed::app_engine;
+pub(super) use installed::{app_cache, app_engine};
 pub use installed::{installed, installed_with_warnings};
 
 pub const EXTENSIONS: &[&str] = &[

@@ -46,17 +46,15 @@ pub fn app_engine_label(path: &Path) -> &'static str {
     }
 }
 
+fn installed_location(locate: fn(&Path, bool) -> Option<PathBuf>) -> Option<PathBuf> {
+    let mac = cfg!(target_os = "macos");
+    let root = std::env::var_os(if mac { "HOME" } else { "LOCALAPPDATA" })?;
+    locate(Path::new(&root), mac)
+}
+
 pub fn default_store() -> Result<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return std::env::var_os("HOME")
-            .and_then(|home| sources::app_engine(Path::new(&home), true))
-            .context("Choose a macro file or a copied Synapse database directory");
-    }
-    Ok(PathBuf::from(
-        std::env::var_os("LOCALAPPDATA")
-            .context("Choose a macro file or a copied Synapse database directory")?,
-    )
-    .join(STORE_PATH))
+    installed_location(sources::app_engine)
+        .context("Choose a macro file or a copied Synapse database directory")
 }
 #[cfg(test)]
 pub fn read(paths: &[PathBuf]) -> Result<Vec<Sequence>> {

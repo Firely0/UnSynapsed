@@ -9,7 +9,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 mod actions;
 mod effects;
 mod fields;
@@ -337,6 +341,7 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
 // One staged library and one GUID cache per import, even across models.
 struct Batch<'a> {
     out: Library,
+    profile_scopes: BTreeSet<Arc<str>>,
     intake: records::Intake,
     links: links::Index,
     session: reuse::Session,
@@ -370,6 +375,8 @@ impl Batch<'_> {
         if let Some(installed) = &mut self.installed {
             installed.filter(editor, &mut records, macros);
         }
+        self.profile_scopes
+            .extend(records.iter().map(|r| r.scope.clone()));
         Ok(records)
     }
 
@@ -378,6 +385,7 @@ impl Batch<'_> {
     fn place_new_macros(
         &mut self,
         lib: &Library,
+        all_named: bool,
         read: impl FnOnce(&mut Vec<String>) -> Result<Vec<Value>>,
     ) {
         let new = &self.out.macros[lib.macros.len()..];
@@ -397,7 +405,22 @@ impl Batch<'_> {
         if ids.is_empty() {
             return;
         }
-        match read(&mut self.warnings).and_then(|rows| super::folders::collect(&rows, &ids)) {
+        match read(&mut self.warnings).and_then(|mut rows| {
+            if !all_named {
+                // The first preview has no account choices yet. Only copy
+                // metadata from the selected profile roots or the shared
+                // legacy tree, even when another account uses the same GUID.
+                rows.retain(|row| {
+                    row["path"]
+                        .as_str()
+                        .and_then(|p| p.rsplit_once("/macro/editorProfiles"))
+                        .is_some_and(|(root, _)| {
+                            root.is_empty() || self.profile_scopes.contains(root)
+                        })
+                });
+            }
+            super::folders::collect(&rows, &ids)
+        }) {
             Ok(folders) => self.out.folders.import(&folders, new, None),
             Err(e) => self
                 .warnings
@@ -408,6 +431,7 @@ impl Batch<'_> {
     fn new(lib: &Library, choices: &reuse::Choices) -> Self {
         Self {
             out: lib.clone(),
+            profile_scopes: BTreeSet::new(),
             intake: records::Intake::default(),
             links: links::Index::new(lib),
             session: reuse::Session::new(choices, lib.macros.len()),
@@ -475,7 +499,7 @@ fn stage_buttons(
         p.name,
         batch.warnings.join("\n")
     );
-    batch.place_new_macros(lib, folders);
+    batch.place_new_macros(lib, false, folders);
     let new_macros = batch.out.macros.len() - lib.macros.len();
     let notes = records::summary(&batch.warnings);
     Ok((

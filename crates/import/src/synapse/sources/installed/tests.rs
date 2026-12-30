@@ -82,6 +82,60 @@ fn windows_discovery_separates_accounts_versions_and_installed_apps() -> Result<
 }
 
 #[test]
+fn dashboard_cache_and_database_are_checked_independently_for_both_origins() -> Result<()> {
+    for mac in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = root.join(if mac {
+            crate::synapse::MAC_STORE_PATH
+        } else {
+            crate::synapse::STORE_PATH
+        });
+        let cache = db
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Service Worker/CacheStorage");
+        fs::create_dir_all(&cache)?;
+        assert_eq!(app_cache(root, mac), Some(cache));
+        assert!(app_cache(root, !mac).is_none());
+        assert!(app_engine(root, mac).is_none());
+        fs::create_dir_all(&db)?;
+        assert!(app_engine(root, mac).is_none());
+        make(&db, &["CURRENT"])?;
+        assert_eq!(app_engine(root, mac), Some(db));
+        assert!(app_engine(root, !mac).is_none());
+        assert!(app_engine(Path::new("relative"), mac).is_none());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn both_app_engine_origins_skip_redirected_default_profiles() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    for mac in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = root.join(if mac {
+            crate::synapse::MAC_STORE_PATH
+        } else {
+            crate::synapse::STORE_PATH
+        });
+        let profile = db.parent().unwrap().parent().unwrap();
+        let other = root.join("elsewhere");
+        fs::create_dir_all(profile.parent().unwrap())?;
+        fs::create_dir_all(other.join("Service Worker/CacheStorage"))?;
+        make(&other.join(db.strip_prefix(profile)?), &["CURRENT"])?;
+        symlink(&other, profile)?;
+        assert!(app_engine(root, mac).is_none());
+        assert!(app_cache(root, mac).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn mac_and_windows_app_engine_discovery_use_different_exact_origins() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

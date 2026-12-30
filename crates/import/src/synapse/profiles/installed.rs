@@ -189,6 +189,66 @@ mod tests {
     }
 
     #[test]
+    fn profile_only_import_never_attaches_folder_metadata_from_an_unlisted_account() -> Result<()> {
+        let docs = records("chosen", MODEL, "other", "child");
+        let folders = vec![
+            doc(
+                "/unlisted/macro/editorProfiles/id",
+                json!({"type":"folder","name":"Private folder","childs":[
+                    {"type":"file","guid":"other","date":2345}
+                ]}),
+            ),
+            doc(
+                "/macro/editorProfiles/id",
+                json!({"type":"folder","name":"Shared","childs":[
+                    {"type":"file","guid":"child","date":1234}
+                ]}),
+            ),
+        ];
+        let check = |lib: &Library| {
+            assert_eq!(lib.macros.len(), 2);
+            assert_eq!(lib.folders.entries["Leaf"], ["Shared"]);
+            assert_eq!(lib.folders.created["Leaf"], 1234);
+            assert!(!lib.folders.entries.contains_key("Parent"));
+            assert!(!lib.folders.created.contains_key("Parent"));
+        };
+        for product in [None, Some(MODEL)] {
+            let mut source = fixtures::installed(docs.clone(), macros(), folders.clone());
+            for _ in 0..2 {
+                let (lib, report) = source.preview(
+                    None,
+                    &Library::default(),
+                    product,
+                    true,
+                    false,
+                    &Default::default(),
+                )?;
+                assert_eq!(source.installed.accounts(), 1);
+                assert!(!report.contains("Private folder"));
+                check(&lib);
+            }
+        }
+        let load = |named| {
+            welcome::stage(&Library::default(), true, named, |store, _| match store {
+                "nodes" => Ok(docs.clone()),
+                "macros" => Ok(macros()),
+                "editorProfiles" => Ok(folders.clone()),
+                _ => unreachable!(),
+            })
+        };
+        let (lib, _) = load(false)?;
+        check(&lib);
+        let (all, _) = load(true)?;
+        assert!(
+            all.folders
+                .entries
+                .values()
+                .any(|path| path.as_slice() == ["Private folder"])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn account_review_keeps_same_named_profiles_active_ids_and_folders_in_scope() -> Result<()> {
         let mut docs = Vec::new();
         let mut folders = Vec::new();

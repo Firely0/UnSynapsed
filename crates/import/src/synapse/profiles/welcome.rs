@@ -154,7 +154,7 @@ pub(super) fn stage_selected(
         }
     }
     batch.session.verify()?;
-    batch.place_new_macros(lib, |warnings| read("editorProfiles", warnings));
+    batch.place_new_macros(lib, macros, |warnings| read("editorProfiles", warnings));
     let notes = records::summary(&batch.warnings);
     ensure!(
         named + batch.accepted > 0

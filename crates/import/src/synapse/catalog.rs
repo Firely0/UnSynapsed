@@ -18,12 +18,8 @@ pub fn check(path: Option<&str>) -> Result<String> {
         );
         fs::read(path)?
     } else {
-        let store = super::default_store()?;
-        let folder = store
-            .parent()
-            .and_then(Path::parent)
-            .context("Missing Razer device cache")?
-            .join("Service Worker/CacheStorage");
+        let folder = super::installed_location(super::sources::app_cache)
+            .context("Missing Razer device cache")?;
         cached(&folder)?
     };
     compare(&serde_json::from_slice::<Vec<Value>>(
