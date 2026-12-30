@@ -174,7 +174,7 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
         (0x051c, 0),
         (0x056b, 0),
         (0x0554, 0),
-        (0x05ad, 0),
+        (0x05ab, 0),
         (0x0f36, 0),
     ] {
         let target = Output::Product(model);

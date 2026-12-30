@@ -26,6 +26,7 @@ struct Device {
     mode: [u8; 2],
     level: u8,
     owner: u8,
+    power: Vec<u8>,
     writes: Vec<Vec<u8>>,
     lost: usize,
     ignore: usize,
@@ -37,14 +38,16 @@ struct Device {
 struct Mock(Rc<RefCell<Device>>);
 impl Mock {
     fn new(pid: u16) -> Self {
-        let id = if pid == 0x059f { 0 } else { 4 };
+        let id = if matches!(pid, 0x059f | MAKO_X) { 0 } else { 4 };
+        let cols = if pid == MAKO_X { 10 } else { 1 };
         Self(Rc::new(RefCell::new(Device {
             pid,
-            region: vec![id, 20, 3, 1, 1],
+            region: vec![id, 20, 3, 1, cols],
             effects: vec![id, 0, 1, 2, 3, 8],
             selector: NATIVE[3..].to_vec(),
             level: 187,
             owner: 1,
+            power: vec![1, 2],
             ..Device::default()
         })))
     }
@@ -71,14 +74,15 @@ impl Mock {
     fn group(&self) -> Result<Group> {
         let panel = self.probe()?;
         assert_eq!(panel.lighting_map(), Some((0, true)));
-        assert_eq!(panel.ambient_lights(), Some(1));
+        let mako = self.pid() == MAKO_X;
+        assert_eq!(panel.ambient_lights(), Some(if mako { 10 } else { 1 }));
         let pid = self.pid();
         let target = Output::Product(pid);
         let mut layer = Layer::new(Kind::Static, 4000);
         layer.target = Some(target);
         layer.pixels = Some(Selection {
             layout: 0,
-            cells: [0].into(),
+            cells: [if mako { 0x401 } else { 0 }].into(),
         });
         layer.stops.insert(0, [255, 20, 0]);
         let program = Program::Layers(Timeline {
@@ -130,7 +134,7 @@ impl Transport for Endpoint {
                         assert_eq!(h.mode, [DRIVER, 0]);
                         h.selector = cmd[3..].to_vec();
                     }
-                    [8, 15, 3, 0, 0, 0, 0, 0, _, _, _] => {
+                    [8, 15, 3, 0, 0, 0, 0, 0, _, _, _] | [35, 15, 3, 0, 0, 0, 0, 9, ..] => {
                         assert_eq!(h.mode, [DRIVER, 0]);
                         assert_eq!(h.selector, CUSTOM[3..]);
                         return Ok(());
@@ -150,7 +154,8 @@ impl Transport for Endpoint {
             [80, 15, 0x81, id, ..] if *id == h.region[0] => h.effects.clone(),
             [80, 15, 0x82, 0, 0, ..] => h.selector.clone(),
             [2, 0, 0x84, 0, 0] => h.mode.to_vec(),
-            [1, 15, 0x90, 0] if h.pid != 0x05b9 => vec![h.owner],
+            [1, 15, 0x90, 0] if matches!(h.pid, 0x059f | 0x05b6) => vec![h.owner],
+            [0, 7, 0x9a] if h.pid == MAKO_X => h.power.clone(),
             [3, 15, 0x84, 1, 0, 0] => vec![1, 0, h.level],
             _ if p[7] < 128 => vec![],
             _ => panic!("Unexpected headset query {cmd:?}"),
@@ -167,6 +172,67 @@ impl Transport for Endpoint {
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.1.take().context("Unexpected headset reply")
     }
+}
+
+#[test]
+fn mako_x_orders_the_ring_by_wire_address_and_releases_after_power_loss() -> Result<()> {
+    let h = Mock::new(MAKO_X);
+    assert_eq!(h.probe()?.labels().collect::<Vec<_>>(), [(0, "Speaker")]);
+    let map = crate::studio::layout::find(MAKO_X, 0).unwrap();
+    for (index, id) in [0x502, 0x503, 0x404, 0x205, 0x104, 3, 2, 0x101, 0x200, 0x401]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            map.visible().find(|c| c.id == id).unwrap().leds,
+            [index as u16]
+        );
+    }
+    let g = h.group()?;
+    let mut bank = Bank::default();
+    h.start(&mut bank, &g)?;
+    let mut expected = vec![35, 15, 3, 0, 0, 0, 0, 9];
+    expected.extend([0; 27]);
+    expected.extend([128, 10, 0]);
+    assert_eq!(h.take(), [MODE.to_vec(), CUSTOM.to_vec(), expected]);
+    h.0.borrow_mut().power = vec![2, 3];
+    assert!(read(&mut h.link()).is_err());
+    bank.stop(None, None, None)?;
+    assert_eq!(h.take(), [NATIVE.to_vec(), NORMAL.to_vec()]);
+    assert_eq!(h.0.borrow().level, 187);
+    assert!(candidate(MAKO_X) && game_candidate(MAKO_X) && ambient_candidate(MAKO_X));
+    assert!(!reset_candidate(MAKO_X) && !adaptive::candidate(MAKO_X));
+    assert!(!candidate(0x05ab));
+    Ok(())
+}
+
+#[test]
+fn mako_x_needs_a_matching_rgb_map_a_pc_and_normal_power() {
+    let h = Mock::new(MAKO_X);
+    for pc in 0..=3 {
+        for pd in 0..=10 {
+            h.0.borrow_mut().power = vec![pc, pd];
+            assert_eq!(
+                h.probe().is_ok(),
+                matches!(pc, 1 | 2) && matches!(pd, 1 | 2)
+            );
+        }
+    }
+    for bad in [vec![], vec![1], vec![2, 1, 0]] {
+        h.0.borrow_mut().power = bad;
+        assert!(h.probe().is_err());
+    }
+    h.0.borrow_mut().power = vec![2, 1];
+    for bad in [
+        [0, 20, 3, 1, 12],
+        [0, 20, 3, 1, 1],
+        [4, 20, 3, 1, 10],
+        [0, 20, 1, 1, 10],
+    ] {
+        h.0.borrow_mut().region = bad.to_vec();
+        assert!(h.probe().is_err());
+    }
+    assert!(h.take().is_empty());
 }
 
 #[test]

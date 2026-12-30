@@ -960,6 +960,8 @@ For **Studio** or **Ambient**, turn on the wheel and logo and choose a visible e
 
 **Kraken V4 X Sensa HD Haptics** (059F), **Kraken Kitty V3** (05B6) and **Hammerhead V3 Chroma** (05B9) can be checked for one USB lighting zone. Turn on lighting and select the built-in **Spectrum Cycling** effect first. Give UnSynapsed lighting control on Windows where available. Studio, Ambient and headset games require the device to report one RGB light, live frames and that exact effect. The check can fail on some firmware. The app checks mode and effect when it starts and stops. Individual colors have no readback. It leaves hardware brightness, saved effects and Cosplay Mode alone. If playback is interrupted, stop other lighting apps and reselect the built-in effect.
 
+For **Mako X** (05AD), connect the speaker to the PC over USB and use its external power adapter. Turn on lighting and select the built-in **Spectrum Cycling** effect. Studio checks for a ring of ten lights and normal power before starting. You can use the ring in Studio, Ambient and Chroma Link games if the checks pass. UnSynapsed can verify the effect when it stops. It cannot read individual colors. The **Mako** (05AB) drawing is available for offline preview only.
+
 On Kitsune, use PC mode, turn on the light strip and select the built-in **Spectrum Cycling** effect first. On Windows, give UnSynapsed lighting control. Studio can then check the 32 lights for software effects, Ambient and Chroma Link games. The app leaves the controller’s brightness alone and checks that Spectrum Cycling returns at its original speed when playback stops. Individual pixel colors cannot be read back. If playback is interrupted, check the strip and reselect the built-in effect if needed. Extended static presets and console mode are excluded.
 
 Use one RGB controller per device. To leave a device to OpenRGB, [turn off lighting management](#desktop-preferences) for its connection.
@@ -1034,11 +1036,11 @@ Review checks each named device against the editor's current inventory. A discon
 
 **Offline preview only** lets you edit and save a compatible Synapse 3 or 4 layout locally. Examples include the Mamba TE, Naga Hex V2, Naga Chroma, Firefly Hard Edition, BlackWidow Chroma family, Blade Stealth 13 Base, Blade 16 and Blade 18. The editor also has drawings for selected Nari and Kraken headsets, Mako speakers and the Head Cushion Chroma. A drawing can show one shared backlight or several selectable lights. The lighting controls on a device page have separate requirements.
 
-Check the [edition and layout exceptions](catalog-audit.md#studio-import-and-offline-layouts) if a device is skipped. The editor leaves an unknown layout out of the import instead of expanding its selection to the whole device.
+For selected older models, [send one picture from Studio](#send-one-picture-from-studio) on the device page. Check the [edition and layout exceptions](catalog-audit.md#studio-import-and-offline-layouts) if a device is skipped. The editor leaves an unknown layout out of the import instead of expanding its selection to the whole device.
 
 On upgrade, an older linked timeline keeps the lights it could already play. If that timeline also contained an offline DeathAdder Elite, Kitsune or USB headset layer, look for a numbered copy with the new light. Review it before updating the link.
 
-Timelines with only offline previews stay in Studio. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
+Timelines with only offline previews stay out of automatic playback. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
 
 Before switching back to 0.4.0, export a lighting backup in the current version. Version 0.4.0 preserves scenes with offline LED selections in desktop settings, but can only show the supported layers of linked scenes. Its exports omit the hidden content. When you reopen this version, unchanged scenes return in full. If you edited the supported layers or reused a name in 0.4.0, your changes stay in place and the complete original returns as a numbered copy without links.
 
@@ -1049,6 +1051,17 @@ Use **Play preview** to check timing, direction and transparent colors before pl
 Some animations triggered by a key press in Synapse run on the timeline clock instead. Studio loops after at most 300 seconds. Wheel keeps the direction of the first region across the layer. Use **Set center** on a device’s LED canvas to adjust the center. Synapse 3 Tidal layers and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
 
 Keep the file under 16 MiB. For Synapse 3, each XML profile can be up to 4 MiB, with up to 16 MiB of XML in total. Export smaller packs if you have more than 256 files or resulting timelines.
+
+### Send one picture from Studio
+
+For BlackWidow Chroma (`0203`), TE (`0209`), Overwatch (`0211`), X (`0216`) and V2 (`0221`), Mamba TE (`0046`), Naga Hex V2 (`0050`), Naga Chroma (`0053`), Firefly Hard Edition (`0C00`) and Blade Stealth 13 Base (`0239`), you can try a single frame. This experimental feature cannot restore the previous effect. Make a note of your old lighting first and close other RGB controllers.
+
+1. Open **Lighting** on the connected device. Expand **Still picture from Studio** and choose **Open Studio**.
+2. Choose the correct model and keyboard layout. Select lights on the drawing, even if you want **All**. Save the timeline. Use effects that can be drawn without battery readings, live input, screen capture or audio.
+3. Return to the device and read its controls. Leave each brightness above zero. Under **Still picture from Studio**, choose the timeline and move **Position** to the frame you want.
+4. Choose **Review**. Check the whole device in the picture. Unlit cells will be black. **Confirm** sends just that picture. Previewing or saving a timeline sends nothing.
+
+Check the result on the device. A failed transfer can leave a partial picture. After a fresh read, apply a **Quick Effect** to replace it. The picture has no automatic playback, reconnect or game control. See [layout exceptions and verification](catalog-audit.md#reviewed-studio-pictures).
 
 ### Edit a Studio effect
 

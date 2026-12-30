@@ -23,6 +23,7 @@ mod indicators;
 pub(super) mod instructions;
 mod layout;
 mod lighting;
+pub(in crate::ui) use lighting::draw_still;
 mod performance;
 mod port_effects;
 mod power_sources;
@@ -2064,6 +2065,9 @@ impl App {
             });
         let studio_action =
             section == "Lighting" && crate::catalog::scenes::candidate(p.pid) && !studio_in_card;
+        let still_action = section == "Lighting"
+            && crate::catalog::quick_lighting::matrix::still::supported(p.pid)
+            && self.hardware.allows_lighting(p.pid);
         let quick_lighting = (crate::catalog::scenes::candidate(p.pid)
             || crate::catalog::quick_lighting::matrix::supported(p.pid))
             && section == "Lighting"
@@ -2249,7 +2253,7 @@ impl App {
                     || tutorial
                 );
                 let has_actions = compact_keyboard || draft_actions || has_device_actions
-                    || studio_action || ambient.is_some() || lighting_controls || shortcuts;
+                    || studio_action || still_action || ambient.is_some() || lighting_controls || shortcuts;
                 if has_actions || general_controls || !self.hardware.message.is_empty() {
                     let mut controls = |ui: &mut Ui| {
                         if has_actions {
@@ -2350,6 +2354,9 @@ impl App {
                         if lighting_controls {
                             self.quick_lighting_apply(ui, p.pid, &mut form, lighting_profile);
                         }
+                        if still_action {
+                            self.still_lighting(ui, p.pid);
+                        }
                         if shortcuts { self.shortcut_links(ui, p, section); }
                         if compact_keyboard {
                             ui.separator();
@@ -2433,6 +2440,9 @@ pub(in crate::ui) fn experimental(
         rows.push(("Advanced Shortcut Control", Badge::hybrid_gaming()));
     }
     if app.hardware.allows_lighting(pid) {
+        if crate::catalog::quick_lighting::matrix::still::supported(pid) {
+            rows.push(("Still picture from Studio", Badge::UNOFFICIAL_NATIVE_BETA));
+        }
         for g in groups(app, p, "Lighting") {
             if g.name == "Smart Dimming" {
                 if adaptive::panel(pid, &g) {

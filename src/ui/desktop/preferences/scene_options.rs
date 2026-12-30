@@ -39,7 +39,7 @@ fn new_player(l: &crate::studio::Layer) -> bool {
     matches!(
         l.target,
         Some(crate::studio::Output::Product(
-            0x005c | 0x059f | 0x05b6 | 0x05b9 | 0x1013
+            0x005c | 0x059f | 0x05ad | 0x05b6 | 0x05b9 | 0x1013
         ))
     )
 }
@@ -80,7 +80,10 @@ fn legacy_view(t: &Timeline) -> Timeline {
         empty.name.clone_from(&layer.name);
         empty.opacity = 0;
         empty.mask.insert(
-            if matches!(layer.target, Some(crate::studio::Output::Product(0x059f))) {
+            if matches!(
+                layer.target,
+                Some(crate::studio::Output::Product(0x059f | 0x05ad))
+            ) {
                 1
             } else {
                 0
@@ -315,6 +318,7 @@ mod tests {
             (0x0f09, &[5, 26, 27, 28, 29]),
             (0x005c, &[1, 4]),
             (0x059f, &[0, 4]),
+            (0x05ad, &[0]),
             (0x05b6, &[4]),
             (0x05b9, &[4]),
         ] {

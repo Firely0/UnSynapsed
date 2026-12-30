@@ -1,6 +1,7 @@
-//! Single-color USB audio players. The lighting engine enters driver mode
-//! with 00/04 03 00, selects effect 8 on profile zero and sends one RGB
-//! triple to all regions. Studio geometry for 1439, 1462 and 1465 is 1×1.
+//! Direct USB audio players. The lighting engine enters driver mode with
+//! 00/04 03 00, selects effect 8 on profile zero and sends one RGB row
+//! to all regions. The three headsets have a single pixel. Mako X has
+//! ten, in the order given by DevicePos in lighting manifest 1453.
 //! Require the exact matching discovery and selector reads before writing.
 //! In particular, never use profile one or the separate Cosplay bank to
 //! restore an effect. Frame reports receive no acknowledgement.
@@ -10,15 +11,26 @@ const TX: u8 = 31;
 const DRIVER: u8 = 3;
 const SPECTRUM: Value = Value::Effect(3, [0; 3]);
 const STREAM: u16 = 1 << 8;
+pub(super) const MAKO_X: u16 = 0x05ad;
 
 pub(in crate::catalog) fn supported(pid: u16) -> bool {
-    matches!(pid, 0x059f | 0x05b6 | 0x05b9)
+    // 05AB also uses rzDeviceJolie but declares twelve addresses for a
+    // ten-pixel sender. Do not truncate it or infer the extra two pixels.
+    matches!(pid, 0x059f | MAKO_X | 0x05b6 | 0x05b9)
+}
+
+pub(super) fn width(pid: u16) -> u8 {
+    if pid == MAKO_X { 10 } else { 1 }
 }
 
 fn address(pid: u16, id: u8) -> bool {
     // Kitty V3 and Hammerhead V3 Chroma have a single logo region.
     // The Kraken V4 X Sensa map carries no individual region IDs.
-    id == 4 || (pid == 0x059f && id == 0)
+    if pid == MAKO_X {
+        id == 0
+    } else {
+        id == 4 || (pid == 0x059f && id == 0)
+    }
 }
 
 // Both transports accept the same canonical requests. Their report IDs,
@@ -26,18 +38,26 @@ fn address(pid: u16, id: u8) -> bool {
 pub(in crate::catalog) fn allowed(pid: u16, p: &[u8; 90]) -> bool {
     if !supported(pid)
         || p[..5] != [0, TX, 0, 0, 0]
-        || p[16..88].iter().any(|&b| b != 0)
         || p[89] != 0
         || !crate::link::valid_checksum(p)
     {
+        return false;
+    }
+    if p[6..8] == [15, 3] {
+        let cols = width(pid);
+        let len = 5 + cols * 3;
+        return p[5..13] == [len, 15, 3, 0, 0, 0, 0, cols - 1]
+            && p[8 + usize::from(len)..88].iter().all(|&b| b == 0);
+    }
+    if p[16..88].iter().any(|&b| b != 0) {
         return false;
     }
     match p[5..16] {
         [2, 0, 0x84, 0, 0, 0, 0, 0, 0, 0, 0]
         | [2, 0, 4, 0 | DRIVER, 0, 0, 0, 0, 0, 0, 0]
         | [80, 15, 0x80 | 0x82, 0, 0, 0, 0, 0, 0, 0, 0]
-        | [6, 15, 2, 0, 0, 3 | 8, 0, 0, 0, 0, 0]
-        | [8, 15, 3, 0, 0, 0, 0, 0, _, _, _] => true,
+        | [6, 15, 2, 0, 0, 3 | 8, 0, 0, 0, 0, 0] => true,
+        [0, 7, 0x9a, 0, 0, 0, 0, 0, 0, 0, 0] => pid == MAKO_X,
         [80, 15, 0x81, id, 0, 0, 0, 0, 0, 0, 0] => address(pid, id),
         _ => false,
     }
@@ -46,7 +66,7 @@ pub(in crate::catalog) fn allowed(pid: u16, p: &[u8; 90]) -> bool {
 fn direct(l: &Link) -> Result<()> {
     ensure!(
         supported(l.pid) && l.io.paired_receiver().is_none(),
-        "Unexpected headset lighting target"
+        "Unexpected lighting interface"
     );
     Ok(())
 }
@@ -54,10 +74,13 @@ fn direct(l: &Link) -> Result<()> {
 pub(super) fn region(l: &mut Link) -> Result<Region> {
     direct(l)?;
     let list = l.request(TX, 15, 0x80, 80, &[])?;
-    let &[id, _, 3, 1, 1] = crate::catalog::region_records(&list)? else {
+    let &[id, _, 3, 1, cols] = crate::catalog::region_records(&list)? else {
         bail!("No compatible lighting zones")
     };
-    ensure!(address(l.pid, id), "Lighting layout changed");
+    ensure!(
+        address(l.pid, id) && cols == width(l.pid),
+        "Lighting layout changed"
+    );
     let effects = l.request(TX, 15, 0x81, 80, &[id])?;
     let mask = crate::catalog::effect_mask(&effects, id)?;
     ensure!(
@@ -82,7 +105,7 @@ fn owner(l: &mut Link) -> Result<()> {
 fn mode(l: &mut Link) -> Result<u8> {
     match l.request(TX, 0, 0x84, 2, &[])?[..] {
         [v @ (0 | DRIVER), 0] => Ok(v),
-        _ => bail!("Unexpected headset lighting reply"),
+        _ => bail!("Unexpected lighting response"),
     }
 }
 
@@ -97,6 +120,15 @@ fn selector(l: &mut Link) -> Result<Value> {
 
 fn read(l: &mut Link) -> Result<Frame> {
     direct(l)?;
+    if l.pid == MAKO_X {
+        // rzPowerCommand40.GetPowerConnectionStatus (07/9A) returns
+        // [PC, PD]. Jolie marks every PD supply except 45/30 W as low.
+        // Check before sending a row, never gate guarded release on PD.
+        ensure!(
+            matches!(l.request(TX, 7, 0x9a, 0, &[])?[..], [1 | 2, 1 | 2]),
+            "Check the power adapter"
+        );
+    }
     let level = l.request(TX, 15, 0x84, 3, &[1, 0])?;
     let [1, 0, level @ 1..=255] = level[..] else {
         bail!("Turn on color lighting before starting a Studio effect.")
@@ -106,7 +138,7 @@ fn read(l: &mut Link) -> Result<Frame> {
     owner(l)?;
     ensure!(
         (m, color) == (0, SPECTRUM) || (m, color) == (DRIVER, matrix::CUSTOM),
-        "Stop the other headset lighting controller first"
+        "Stop the other lighting controller before using Studio"
     );
     Ok(Frame {
         level: Value::Brightness(level),
@@ -127,7 +159,7 @@ pub(super) fn capture(
             || prior.and_then(|p| p.get(&r.id)).is_some_and(|z| {
                 z.region == r && z.last == current && z.saved.color == SPECTRUM
             }),
-        "Stop the other headset lighting controller first"
+        "Stop the other lighting controller before using Studio"
     );
     let zones = BTreeMap::from([(r.id, r)]);
     let panel = Panel {
@@ -187,12 +219,12 @@ fn release(l: &mut Link, r: Region, phase: Phase) -> Result<()> {
     } else {
         ensure!(
             state == (DRIVER, SPECTRUM) && phase != Phase::Playing,
-            "Headset or lighting changed. The current effect was left alone."
+            "Lighting control changed while stopping effects. Refresh and try again."
         );
     }
     ensure!(
         mode(l)? == DRIVER && selector(l)? == SPECTRUM,
-        "Headset or lighting changed. The current effect was left alone."
+        "Lighting control changed while stopping effects. Refresh and try again."
     );
     change_mode(l, 0)?;
     ensure!(
@@ -208,7 +240,7 @@ fn activate(l: &mut Link, r: Region) -> Result<()> {
         change_mode(l, DRIVER)?;
         ensure!(
             selector(l)? == SPECTRUM,
-            "Headset lighting changed. Read again"
+            "Lighting changed before entering Studio"
         );
         phase = Phase::TakingEffect;
         select(l, 8)?;
@@ -226,14 +258,14 @@ fn activate(l: &mut Link, r: Region) -> Result<()> {
 
 pub(super) fn present(l: &mut Link, zones: &mut BTreeMap<u8, Zone>, image: &[u8]) -> Result<()> {
     ensure!(
-        zones.len() == 1 && image.len() == 3,
+        zones.len() == 1 && image.len() == usize::from(width(l.pid)) * 3,
         "Lighting layout changed"
     );
     let z = zones.values_mut().next().unwrap();
     let current = read(l)?;
     ensure!(
         z.saved.color == SPECTRUM && z.last.color == current.color,
-        "Stop the other headset lighting controller first"
+        "Stop the other lighting controller before using Studio"
     );
     z.follow_level(current);
     if current.color != matrix::CUSTOM {

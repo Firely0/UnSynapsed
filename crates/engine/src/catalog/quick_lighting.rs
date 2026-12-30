@@ -119,6 +119,7 @@ pub(super) fn global_wave_set(
 enum WriteOnly {
     Static(static_frame::Frame),
     Standard(matrix::Command),
+    Picture(Box<matrix::still::Still>),
 }
 
 // Synapse marks these mice isNonChromaDevice. They still implement
@@ -640,6 +641,20 @@ impl Plan {
             stored.approved = true;
         }
     }
+    /// Only the explicit approval of this particular confirmation counts.
+    pub fn approve_review(&mut self) {
+        self.approve_storage();
+        if let Some(WriteOnly::Picture(picture)) = &mut self.write_only {
+            picture.approved = true;
+        }
+    }
+
+    pub fn picture(&self) -> Option<&matrix::still::Still> {
+        match self.write_only.as_ref()? {
+            WriteOnly::Picture(picture) => Some(picture),
+            _ => None,
+        }
+    }
     fn guard(&self, l: &mut Link, baseline: Option<u8>) -> Result<()> {
         if let Some(stored) = &self.stored {
             let slot = &stored.request.slot;
@@ -716,6 +731,7 @@ impl Plan {
                 == Some(match action {
                     WriteOnly::Static(frame) => Value::Effect(1, frame.color),
                     WriteOnly::Standard(command) => command.effect,
+                    WriteOnly::Picture(_) => return false,
                 });
         }
         !self.edits.is_empty()
@@ -762,6 +778,7 @@ impl Plan {
             msg.push_str(&match action {
                 WriteOnly::Static(frame) => frame.confirmation(),
                 WriteOnly::Standard(command) => command.confirmation(),
+                WriteOnly::Picture(picture) => picture.confirmation(),
             });
         }
         for c in self.edits.iter().filter(|c| c.previous != c.next) {
@@ -910,6 +927,10 @@ impl Session {
             plan.stored.as_ref().is_none_or(|s| s.approved),
             "Review and confirm the onboard color before saving"
         );
+        ensure!(
+            plan.picture().is_none_or(|p| p.approved),
+            "Review this Studio picture first."
+        );
         let (mut l, allowed) = self.0.take().context("Read controls first")?;
         let slot = self.2.take();
         ensure!(
@@ -917,7 +938,10 @@ impl Session {
                 && (scenes::candidate(l.pid)
                     || monochrome(l.pid)
                     || (matrix::supported(l.pid)
-                        && matches!(plan.write_only, Some(WriteOnly::Standard(_))))),
+                        && matches!(
+                            plan.write_only,
+                            Some(WriteOnly::Standard(_) | WriteOnly::Picture(_))
+                        ))),
             "Wrong lighting connection"
         );
         plan.guard(&mut l, slot)?;
@@ -933,10 +957,13 @@ impl Session {
         }
         if let Some(action) = &plan.write_only {
             if plan.edits.is_empty() {
-                *evidence = None;
+                if plan.picture().is_none() {
+                    *evidence = None;
+                }
                 return match action {
                     WriteOnly::Static(frame) => frame.apply(&mut l, &allowed),
                     WriteOnly::Standard(command) => command.apply(&mut l, &allowed),
+                    WriteOnly::Picture(picture) => picture.apply(&mut l, &allowed, evidence),
                 };
             }
             let WriteOnly::Static(frame) = action else {

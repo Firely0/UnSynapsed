@@ -710,6 +710,8 @@ impl Panel {
                 r.id,
                 if self.pid == hanbo::PID {
                     cooler::label(r.id)
+                } else if self.pid == wired::MAKO_X {
+                    "Speaker"
                 } else if self.pid == kraken::HUB || wired::supported(self.pid) {
                     "Headset"
                 } else if nommo::supported(self.pid) {

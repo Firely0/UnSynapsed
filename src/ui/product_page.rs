@@ -207,6 +207,8 @@ pub(super) struct Page {
     pub(super) switches: actuation::Switches,
     pairs: actuation::pairs::Capture,
     saved_lighting: SavedLighting,
+    // A sampled Studio picture is a one-off, unlinked hardware gesture.
+    still_choice: Option<(String, u32)>,
     profile_name: String,
     keymap_name: String,
     pub(super) preview: bool,

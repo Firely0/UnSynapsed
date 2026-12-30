@@ -61,7 +61,7 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
     match (model, id) {
         (elite_lighting::PID, _) => pid == model && id == 0 && edition == 0,
         (0x05b6, _) => pid == model && id == 0 && matches!(edition, 0 | 128 | 129),
-        (0x059f | 0x05b9, _) => pid == model && id == 0 && edition == 0,
+        (0x059f | wired::MAKO_X | 0x05b9, _) => pid == model && id == 0 && edition == 0,
         (0x1013, 0) => pid == model && matches!(edition, 0 | 128..=133),
         (0x1013, _) => false,
         // The two Japanese layouts assign a single wire address to
@@ -131,7 +131,7 @@ fn verify(
 ) -> Result<Coverage, FrameIssue> {
     if wired::supported(l.pid) {
         let zone = wired::region(l).map_err(|_| FrameIssue::Unverified)?;
-        if (layout.rows, layout.cols) != (1, 1)
+        if (layout.rows, layout.cols) != (1, wired::width(l.pid))
             || zones.len() != 1
             || zones.get(&zone.id) != Some(&zone)
         {

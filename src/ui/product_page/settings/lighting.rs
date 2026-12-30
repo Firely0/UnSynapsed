@@ -10,6 +10,9 @@ use crate::catalog::{
 use crate::studio::Output;
 use crate::ui::preset::Editor;
 
+mod still;
+pub(in crate::ui) use still::draw_still;
+
 fn battery_effect(pid: u16, choice: Option<&Preference>) -> bool {
     dock::supported(pid)
         && matches!(choice, Some(Preference::Choice(name)) if name == "Battery Level")
@@ -1252,7 +1255,7 @@ mod tests {
     #[test]
     fn frame_setup_preserves_the_brightness_card_and_localizes_the_effect() {
         use crate::i18n::Language;
-        for pid in [0x1013, 0x059f, 0x05b6, 0x05b9] {
+        for pid in [0x1013, 0x059f, 0x05ad, 0x05b6, 0x05b9] {
             for card in crate::panels::for_tab(pid, "Lighting") {
                 let g = Group {
                     name: &card.title,

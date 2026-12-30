@@ -93,6 +93,24 @@ def inventory(devices):
     return catalog, frames, previews
 
 
+def still_inventory(devices):
+    # One-shot pictures never declare streaming capability. Keep the
+    # actual wiring separate from the address-free Studio preview.
+    stills = {}
+    for labels, height, width, order in rows(devices / "led-stills.tsv"):
+        h, w = int(height), int(width)
+        require(h > 0 and w > 0 and h * w == len(order.split()), "invalid still dimensions")
+        pixels = {(divmod(int(cell, 16), 256), divmod(index, w))
+                  for index, cell in enumerate(order.split()) if cell != "-"}
+        require(pixels and len({pos for pos, _ in pixels}) == len(pixels), "ambiguous still cells")
+        for label in labels.split(","):
+            pid, layout, edition = label.split(".")
+            key = int(pid, 16), int(layout), int(edition)
+            require(key not in stills, "duplicate still layout")
+            stills[key] = ((h, w), pixels)
+    return stills
+
+
 def dashboard(root):
     models = {}
     owners = defaultdict(set)
@@ -237,7 +255,7 @@ def settings_only_headset(pid, edition, doc):
         config.get("claimInterface"), config.get("rzDeviceName")) == expected[pid]
 
 
-def lighting(root, model, pid, edition, frames, previews, findings):
+def lighting(root, model, pid, edition, frames, previews, stills, findings):
     name = f"DeviceManifest_{pid}_{edition}.json"
     label = f"{model:04X}/{pid:04X}.{edition}"
     doc = load(root, f"products/{model}/mw/lighting-manifests/{name}")
@@ -284,6 +302,21 @@ def lighting(root, model, pid, edition, frames, previews, findings):
         # Compare the layout actually requested by the file even if its
         # embedded Layout points to a different region.
         wire = frames.get((model, int(layout_key)))
+        if still := stills.pop((pid, int(layout_key), edition), None):
+            require(model == pid and wire is None and (model, int(layout_key)) in previews,
+                    "still requires its own preview-only model")
+            driver = doc.get("rzDeviceConfig")
+            if pid in (0x0046, 0x0C00):
+                expected = ("rzDevice25Legacy", 0)
+            elif pid in (0x0050, 0x0053):
+                expected = ("rzDevice25LegacyNoBrightness", 0)
+            else:
+                expected = ("rzDevice25LedMatrix", 2)
+            if (not isinstance(driver, dict)
+                    or (driver.get("rzDeviceName"), driver.get("claimInterface")) != expected
+                    or doc.get("sendLightingFrameToStorage") is not False):
+                findings.add(f"{label} {key} recheck the Studio still command")
+            wire = still
         if wire and wire[0] != size:
             findings.add(f"{label} {key} check frame dimensions against active LEDs")
         light_positions(layout, size, wire, f"{label} {key}", findings)
@@ -299,6 +332,7 @@ def lighting(root, model, pid, edition, frames, previews, findings):
 def scan(root, devices=DEVICES):
     root = root.resolve(strict=True)
     catalog, frames, previews = inventory(devices)
+    stills = still_inventory(devices)
     models, owners = dashboard(root)
     findings, guides, records = set(), defaultdict(set), {}
     for pid, parents in owners.items():
@@ -318,9 +352,11 @@ def scan(root, devices=DEVICES):
             records[label].update(details)
         for pid in sorted(ids):
             for ed in editions:
-                layout = lighting(root, model, pid, ed, frames, previews, findings)
+                layout = lighting(root, model, pid, ed, frames, previews, stills, findings)
                 if layout is not None:
                     records[f"{label}/{pid:04X}.{ed}"] = layout
+    for pid, layout, edition in stills:
+        findings.add(f"{pid:04X}.{edition} missing Studio still layout {layout}")
     for models_with_guide in guides.values():
         if len(models_with_guide) > 1:
             names = ", ".join(f"{x:04X}" for x in sorted(models_with_guide))

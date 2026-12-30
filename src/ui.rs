@@ -421,7 +421,7 @@ impl App {
             request.approve();
         }
         if let Job::QuickLighting(plan) = &mut job {
-            plan.approve_storage();
+            plan.approve_review();
         }
         if !matches!(job, Job::Tracking(..)) || self.save_profile_tracking() {
             self.send(job);
@@ -3082,6 +3082,11 @@ impl App {
                             caption(ui, tr("Stop switching on the original profile to restore the desktop rate before disconnecting or changing slots."));
                             caption(ui, tr("An error, disconnect or slot change can leave the last rate active."));
                         } else {
+                            if let Job::QuickLighting(plan) = job
+                                && let Some(still) = plan.picture()
+                            {
+                                product_page::settings::draw_still(ui, still);
+                            }
                             ui.label(message);
                         }
                         if let Some(enabled) = &mut use_one_line {

@@ -5,6 +5,8 @@
 use super::{Control, Link, PRODUCTS, Value, presets};
 use anyhow::{Context, Result, bail, ensure};
 
+pub mod still;
+
 const fn led(tx: u8, zone: u8) -> Control {
     Control::Brightness {
         tx,

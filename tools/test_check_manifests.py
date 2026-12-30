@@ -17,6 +17,7 @@ class ManifestCheck(unittest.TestCase):
             "0010\t0010\tMain\n0011\t0011\tMain\n0020\t0020\tShared\n", encoding="utf-8"
         )
         (self.root / "leds.tsv").write_text("0010.1\tframe\t6\t22\n", encoding="utf-8")
+        (self.root / "led-stills.tsv").write_text("", encoding="utf-8")
         self.dump("dashboard/AvailableDevices.json", [
             {"productId": 16, "dongleId": [32]}, {"productId": 17, "dongleId": 32},
         ])
@@ -60,6 +61,25 @@ class ManifestCheck(unittest.TestCase):
         new, review, _ = self.check()
         self.assertEqual(list(changes(old, new)), ["~ 0010/0010.128 ledConfig_128_1"])
         self.assertTrue(any("frame dimensions" in line for line in review))
+
+    def test_still_uses_exact_edition_wire_order_and_non_persistent_route(self):
+        (self.root / "leds.tsv").write_text(
+            "0010.1\tpreview\t0\t0\t0:100\t0:5:0:0:0:- 1:5:0:0:0:-\n", encoding="utf-8")
+        (self.root / "led-stills.tsv").write_text(
+            "0010.1.128\t1\t2\t1 0\n", encoding="utf-8")
+        self.layout.update(DeviceMaxRow=1, DeviceMaxCol=2, MatrixMaxRow=1, MatrixMaxCol=2,
+                           LedMatrix=[{"MatrixPos": [0, i], "DevicePos": [0, 1 - i]} for i in range(2)])
+        self.doc.update(sendLightingFrameToStorage=False,
+                        rzDeviceConfig={"claimInterface": 2, "rzDeviceName": "rzDevice25LedMatrix"})
+        self.assertIn("0010.128 missing Studio still layout 1", self.check()[1])
+        self.dump(self.product, self.doc)
+        self.assertFalse(any("still" in item or "address" in item for item in self.check()[1]))
+        self.doc["sendLightingFrameToStorage"] = True
+        self.layout["LedMatrix"][1]["DevicePos"] = [0, 1]
+        self.dump(self.product, self.doc)
+        review = self.check()[1]
+        self.assertTrue(any("recheck the Studio still command" in item for item in review))
+        self.assertTrue(any("visual-to-device addresses" in item for item in review))
 
     def test_nested_layout_can_disagree_with_an_otherwise_valid_file(self):
         self.layout.update(PID=17, Layout=2)
