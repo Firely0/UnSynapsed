@@ -601,10 +601,19 @@ impl App {
         }
         self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
         if hit(ui, rect(o, 83., 45., 30., 30.), "refresh")
-            .on_hover_text(match self.page {
-                Screen::Macro => tr("Refresh the macro library"),
-                Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-                _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
+            .on_hover_ui(|ui| {
+                ui.label(match self.page {
+                    Screen::Macro => tr("Refresh the macro library"),
+                    Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
+                    _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
+                });
+                if self.page == Screen::Dashboard && self.devices.current.is_none() {
+                    ui.weak(format!(
+                        "{} > {}",
+                        tr("Devices & Modules"),
+                        tr("Scan paired Bluetooth")
+                    ));
+                }
             })
             .clicked()
         {
@@ -2424,6 +2433,17 @@ mod tests {
             )
         };
         let home = frame(&mut app, vec![]);
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+        let hover = vec![Event::PointerMoved(pos2(98., 60.))];
+        frame(&mut app, hover.clone());
+        frame(&mut app, hover.clone());
+        let tip = frame(&mut app, hover);
+        assert!(tip.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.text() == "Devices & Modules > Scan paired Bluetooth"
+        )));
+        assert!(app.pending.is_none());
+        frame(&mut app, vec![Event::PointerGone]);
         for label in [
             "GAMER ROOM",
             "WI-FI LIGHTS",
