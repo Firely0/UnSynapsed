@@ -10,6 +10,7 @@ pub struct Destination<'a> {
     pub scenes: &'a BTreeMap<String, Light>,
     pub studio: &'a BTreeMap<String, Timeline>,
     pub macro_links: BTreeSet<String>,
+    /// The PID identifies the profile editor, just as in Kind::Profile.
     pub profile_linked: &'a dyn Fn(u16, &str) -> bool,
     pub scene_linked: &'a dyn Fn(&str) -> bool,
 }
@@ -62,7 +63,7 @@ impl Links {
                     .flatten()
                     .flat_map(|layer| layer.values().filter_map(|a| a.name.clone())),
             );
-            let group = links.profiles.entry(id).or_default();
+            let group = links.profiles.entry(catalog_pid(id)).or_default();
             group.extend(
                 set.onboard
                     .values()
@@ -93,11 +94,11 @@ impl Links {
                     Action::Profile {
                         model, name, scene, ..
                     } => {
-                        links
-                            .profiles
-                            .entry(*model)
-                            .or_default()
-                            .insert(name.clone());
+                        // A stored slot action includes no transport. Keep
+                        // both names reserved if the model has two editors.
+                        for pid in [*model, catalog_pid(*model)] {
+                            links.profiles.entry(pid).or_default().insert(name.clone());
+                        }
                         if let Some(s) = scene {
                             links.scenes.insert(s.name.clone());
                         }
@@ -267,6 +268,7 @@ impl Restore {
         let mut banks = Vec::new();
         for (id, incoming) in self.library.products {
             checkpoint(&cancelled)?;
+            let pid = catalog_pid(id);
             let mut group = Portable {
                 model: id,
                 version: 1,
@@ -281,7 +283,7 @@ impl Restore {
             }
             group.resolve_banks_with(
                 prior,
-                |from, to| pending.same(id, from, to),
+                |from, to| pending.same(pid, from, to),
                 |from, to| banks.push((id, from.into(), to.into())),
             )?;
             let set = library.products.entry(id).or_insert_with(|| Profiles {
@@ -298,11 +300,11 @@ impl Restore {
                     name.clone_into(&mut c.name);
                     if set.entries.contains_key(name)
                         && c.matches(set)
-                        && pending.same(id, original, name)
+                        && pending.same(pid, original, name)
                     {
                         Candidate::Same
                     } else if set.entries.keys().any(|n| n.eq_ignore_ascii_case(name))
-                        || claimed(id, name)
+                        || claimed(pid, name)
                         || (id == NAGA_V2
                             && library.profiles.iter().any(|p| {
                                 p.target == Target::V2 && p.name.eq_ignore_ascii_case(name)

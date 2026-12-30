@@ -55,15 +55,7 @@ pub(super) fn portable_steps(seq: &Sequence) -> bool {
 // owning separate local profiles. Use the sole non-dedicated route in that
 // case. Never guess between multiple alternate connections.
 pub(super) fn product(model: u16) -> Option<&'static catalog::Product> {
-    let main = PRODUCTS.get(&model).filter(|p| p.model == model)?;
-    if !main.dedicated() {
-        return Some(main);
-    }
-    let mut routes = PRODUCTS
-        .values()
-        .filter(|p| p.model == model && !p.dedicated());
-    let route = routes.next()?;
-    routes.next().is_none().then_some(route)
+    catalog::Product::catalog_editor(model)
 }
 
 pub(super) fn supported(model: u16, item: &Item) -> bool {

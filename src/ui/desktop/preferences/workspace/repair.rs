@@ -24,11 +24,10 @@ fn names(library: &Library) -> BTreeSet<(u16, String)> {
         .profiles
         .iter()
         .map(|p| (Group::Dedicated(p.target).model(), p.name.clone()))
-        .chain(
-            library.products.iter().flat_map(|(&model, set)| {
-                set.entries.keys().map(move |name| (model, name.clone()))
-            }),
-        )
+        .chain(library.products.iter().flat_map(|(&model, set)| {
+            let pid = Group::Catalog(model).editor_pid();
+            set.entries.keys().map(move |name| (pid, name.clone()))
+        }))
         .collect()
 }
 
@@ -40,6 +39,9 @@ impl Affected {
             .collect::<BTreeSet<_>>();
         let mut slots = BTreeSet::new();
         for (model, name) in &names {
+            if profile_group(*model).link_id().is_none() {
+                continue;
+            }
             let banks = if *model == WIRED {
                 &before.onboard
             } else if let Some(set) = before.products.get(model) {
@@ -58,14 +60,12 @@ impl Affected {
 
     fn detach(&self, before: &Contents) -> Preferences {
         let mut next = before.desktop.clone();
-        for (model, name) in &self.names {
-            let group = match *model {
-                WIRED => Group::Dedicated(Target::Mouse),
-                DOCK => Group::Dedicated(Target::Dock),
-                model => Group::Catalog(model),
-            };
-            next.global
-                .retain(|link| !link.targets_local_profile(*model, name));
+        for (pid, name) in &self.names {
+            let group = profile_group(*pid);
+            if let Some(editor) = group.link_id() {
+                next.global
+                    .retain(|link| !link.targets_local_profile(editor, name));
+            }
             next.follow_profile(before, group, name, None);
         }
         for game in next.games.values_mut() {
@@ -124,7 +124,7 @@ impl WorkspaceRepair {
                     ui.add(
                         Label::new(format!(
                             "{} · {name}",
-                            crate::ui::games::device_name(*model)
+                            crate::ui::profiles::editor_name(*model)
                         ))
                         .wrap(),
                     );

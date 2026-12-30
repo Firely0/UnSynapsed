@@ -3257,7 +3257,8 @@ impl App {
                 app.product.draft = original;
             }
             let choice = app.assignment_actions(
-                ui, local_input, p.model, &app.product.draft.binding.clone(), software_clutch,
+                ui, local_input, profiles::Group::Catalog(p.model).editor_pid(),
+                &app.product.draft.binding.clone(), software_clutch,
             );
             if let Some(b) = choice {
                 app.product.draft.binding = b;
@@ -4401,7 +4402,13 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        draft = app.assignment_actions(ui, false, p.model, &current, false);
+                        draft = app.assignment_actions(
+                            ui,
+                            false,
+                            profiles::Group::Catalog(p.model).editor_pid(),
+                            &current,
+                            false,
+                        );
                     },
                 );
                 (frame, draft)

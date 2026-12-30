@@ -420,6 +420,41 @@ fn a_direct_link_ignores_the_library_but_releases_a_known_hardware_replacement()
 }
 
 #[test]
+fn local_input_blocks_a_legacy_slot_on_the_same_device_even_through_an_alias() {
+    use crate::games::LocalKeys;
+    let app = App::workspace(&Context::default());
+    for (pid, model) in [
+        (WIRED, WIRED),
+        (switching::NAGA_BLE, WIRED),
+        (0x00a7, 0x00a7),
+    ] {
+        let mut rule = Game {
+            devices: [(model, key(2))].into(),
+            mouse: Some(LocalKeys {
+                model: pid,
+                profile: "Local".into(),
+            }),
+            program: Some(std::env::temp_dir().join("game.exe")),
+            ..Game::new_link()
+        };
+        assert!(rule.valid("game.exe"));
+        assert!(rule.uses_local_device(model));
+        let reader = Reader {
+            model,
+            pid: model,
+            unit: Unit::new(model, b"key", 1),
+        };
+        let readers = [(model, reader)].into();
+        rule.direct_slots.insert(model);
+        assert!(!rule.valid("game.exe"));
+        assert!(app.game_slot(&rule, model, &[], &readers).is_none());
+        rule.mouse.as_mut().unwrap().model = if model == WIRED { 0x00a7 } else { WIRED };
+        assert!(rule.valid("game.exe"));
+        assert!(app.game_slot(&rule, model, &[], &readers).is_some());
+    }
+}
+
+#[test]
 fn a_catalog_bluetooth_pick_stays_number_only_without_degrading_a_usb_key() {
     let p = &PRODUCTS[&0x00a9]; // Naga V2 Pro
     assert!(onboard::bluetooth(p.pid));
@@ -437,6 +472,12 @@ fn a_catalog_bluetooth_pick_stays_number_only_without_degrading_a_usb_key() {
     assert_eq!(bank_name(&game, &app.library, p.model), Some("Default"));
     let pick = |game: &Game| app.game_slot(game, p.model, &choices, &BTreeMap::new());
     assert_eq!(pick(&game).unwrap().slot, number);
+    game.mouse = Some(crate::games::LocalKeys {
+        model: p.model,
+        profile: "Separate".into(),
+    });
+    assert!(pick(&game).is_none());
+    game.mouse = None;
     game.devices.insert(p.model, key(2));
     assert!(pick(&game).is_none());
 }

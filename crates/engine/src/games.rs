@@ -19,8 +19,17 @@ pub mod wayland;
 /// Only an explicit review of an exact program and input plan grants playback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalKeys {
+    /// The profile editor's stable ID. Usually the model itself, except for
+    /// devices with both a dedicated and a separate catalog profile editor.
     pub model: u16,
     pub profile: String,
+}
+impl LocalKeys {
+    /// Check slot conflicts against the whole product, keeping profiles and
+    /// their approval tied to the exact editor above.
+    pub fn device_model(&self) -> u16 {
+        crate::catalog::Product::catalog_model(self.model).unwrap_or(self.model)
+    }
 }
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -157,6 +166,9 @@ impl Game {
     pub fn local_inputs(&self) -> impl Iterator<Item = &LocalKeys> {
         self.keyboard_inputs().chain(&self.mouse)
     }
+    pub fn uses_local_device(&self, model: u16) -> bool {
+        self.local_inputs().any(|k| k.device_model() == model)
+    }
     fn has_outputs(&self) -> bool {
         !self.devices.is_empty()
             || !self.scenes.is_empty()
@@ -222,12 +234,14 @@ impl Game {
                 self.devices
                     .get(model)
                     .is_some_and(|s| valid_profile(&s.label))
-                    && !self.local_inputs().any(|k| k.model == *model)
+                    && !self.uses_local_device(*model)
             })
             && (!self.local_dpi || self.mouse.is_some())
             && (self.keyboard.is_some() || self.additional_keyboards.is_empty())
             && self.local_inputs().all(|k| {
-                self.program.is_some() && valid_profile(&k.profile) && models.insert(k.model)
+                self.program.is_some()
+                    && valid_profile(&k.profile)
+                    && models.insert(k.device_model())
             })
             && self.profile_lighting.iter().all(|(target, profile)| {
                 !self.scenes.contains_key(target) && valid_profile(profile)

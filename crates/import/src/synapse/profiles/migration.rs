@@ -39,7 +39,9 @@ pub struct DeviceProfile {
     pub features: Vec<String>,
     pub omitted: Vec<String>,
     pub skipped: usize,
-    model: u16,
+    // Feature files use the exact source PID. References use the editor
+    // that owns its profiles, shared among aliases but distinct on BLE.
+    editor: u16,
     id: String,
     data: Value,
 }

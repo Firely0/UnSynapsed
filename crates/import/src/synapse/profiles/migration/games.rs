@@ -40,13 +40,10 @@ fn association(row: Node<'_, '_>, unit: bool) -> Result<(u16, String)> {
     } else {
         number(key, "unsignedInt")?
     };
-    let model = PRODUCTS
-        .get(&pid)
-        .filter(|p| can_import(p))
-        .context(INVALID)?
-        .model;
+    ensure!(PRODUCTS.get(&pid).is_some_and(can_import), INVALID);
+    let editor = crate::profile_file::editor_pid(pid).context(INVALID)?;
     let profile = section(section(row, "Value")?, "Profile")?;
-    Ok((model, id(profile, "ProfileId")?.into()))
+    Ok((editor, id(profile, "ProfileId")?.into()))
 }
 
 fn agree(slot: &mut Option<String>, value: &str) {
@@ -111,10 +108,10 @@ impl Index {
                 for row in list.children().filter(Node::is_element) {
                     self.records += 1;
                     ensure!(self.records <= 16_384, LIMIT);
-                    if let Ok((model, guid)) = association(row, unit) {
+                    if let Ok((editor, guid)) = association(row, unit) {
                         links
                             .profiles
-                            .entry(model)
+                            .entry(editor)
                             .and_modify(|old| agree(old, &guid))
                             .or_insert(Some(guid));
                     } else {
@@ -133,7 +130,7 @@ impl Index {
     ) -> Vec<Title> {
         let mut rows = BTreeMap::new();
         for (index, p) in items.iter().enumerate() {
-            rows.entry((p.model, p.id.as_str()))
+            rows.entry((p.editor, p.id.as_str()))
                 .and_modify(|r| *r = None)
                 .or_insert(Some(index));
         }
@@ -146,9 +143,9 @@ impl Index {
                     scenes: Vec::new(),
                     skipped: links.skipped,
                 };
-                for (model, guid) in links.profiles {
+                for (editor, guid) in links.profiles {
                     if let Some(index) =
-                        guid.and_then(|id| rows.get(&(model, &id)).copied().flatten())
+                        guid.and_then(|id| rows.get(&(editor, &id)).copied().flatten())
                     {
                         title.profiles.push(index);
                     } else {

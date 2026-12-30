@@ -43,38 +43,34 @@ pub(in crate::ui::desktop::preferences) fn restore_folder(
 }
 
 impl Preferences {
-    fn profile_linked(&self, model: u16, name: &str) -> bool {
-        let same = |pid: u16| PRODUCTS.get(&pid).is_some_and(|p| p.model == model);
-        let output = crate::studio::Output::model(model);
-        let dedicated = match model {
-            WIRED => Some(Target::Mouse),
-            DOCK => Some(Target::Dock),
-            _ => None,
-        };
-        self.global
+    fn profile_linked(&self, pid: u16, name: &str) -> bool {
+        let group = profile_group(pid);
+        if self
+            .active_profiles
             .iter()
-            .any(|link| link.targets_local_profile(model, name))
+            .any(|(unit, choice)| choice.references_profile(unit, group, name))
             || self
                 .local_playback
                 .iter()
-                .any(|(&pid, approval)| same(pid) && approval.references(name))
+                .any(|(&pid, approval)| group.owns_connection(pid) && approval.references(name))
             || self
                 .media_rows
                 .iter()
-                .any(|(&pid, names)| same(pid) && names.contains(name))
-            || self
-                .device_restore
-                .values()
-                .any(|device| same(device.pid) && device.profiles.contains_key(name))
-            || self
-                .active_profiles
-                .values()
-                .any(|choice| choice.references(model, name))
-            || dedicated.is_some_and(|target| {
-                self.mouse_settings
-                    .iter()
-                    .any(|saved| saved.references(target, name))
+                .any(|(&pid, names)| group.owns_connection(pid) && names.contains(name))
+            || self.device_restore.values().any(|device| {
+                group.owns_connection(device.pid) && device.profiles.contains_key(name)
             })
+        {
+            return true;
+        }
+        let Some(model) = group.link_id() else {
+            return false;
+        };
+        let output = crate::studio::Output::model(model);
+        self.global
+            .iter()
+            .any(|link| link.targets_local_profile(model, name))
+            || matches!(group, Group::Dedicated(target) if self.mouse_settings.iter().any(|saved| saved.references(target, name)))
             || self
                 .startup_lighting
                 .get(&output)

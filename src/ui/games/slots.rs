@@ -172,6 +172,11 @@ impl App {
         readers: &BTreeMap<u16, Reader>,
     ) -> Option<Selection> {
         let key = rule.devices.get(&model)?;
+        // Old settings may combine a named slot and local input on the same device.
+        // Keep both references editable, but never switch the slot under the input.
+        if rule.uses_local_device(model) {
+            return None;
+        }
         let selection = if rule.direct_slots.contains(&model) {
             let mut s = readers.get(&model).filter(|r| r.accepts(key))?.choice(key);
             if model == WIRED {

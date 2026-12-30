@@ -100,9 +100,9 @@ pub(super) struct State {
 impl State {
     // Only the local alias follows a rename. The worker's original name
     // identifies the live bank until the next confirmed activation.
-    pub(super) fn rename_local(&mut self, model: u16, old: &str, name: &str) {
+    pub(super) fn rename_local(&mut self, group: profiles::Group, old: &str, name: &str) {
         for (&pid, local) in &mut self.local {
-            if local == old && PRODUCTS.get(&pid).is_some_and(|p| p.model == model) {
+            if local == old && group.owns_connection(pid) {
                 name.clone_into(local);
             }
         }

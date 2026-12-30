@@ -82,7 +82,17 @@ impl<'a> Rows<'a> {
                             _ if game.while_focused => format!("{label} · {}", tr("While focused")),
                             _ => format!("{label} · {}", tr("While running")),
                         });
-                        if !self.available(game, &part) {
+                        if let Part::Slot(model, _) = &part
+                            && game.uses_local_device(*model)
+                        {
+                            ui.colored_label(
+                                SOFT,
+                                trf!(
+                                    "Choose either a local profile or an onboard slot for {0}.",
+                                    device_name(*model)
+                                ),
+                            );
+                        } else if !self.available(game, &part) {
                             ui.colored_label(SOFT, tr("Unavailable"));
                         }
                         if self.current && !game.removed && small(ui, tr("Remove link")).clicked() {

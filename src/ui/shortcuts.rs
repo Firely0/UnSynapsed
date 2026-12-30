@@ -621,12 +621,16 @@ impl App {
         playback::Session::supports_button6() && self.shortcut_model_online(model)
     }
     fn shortcut_model_online(&self, model: u16) -> bool {
-        (model == WIRED && self.online)
-            || self.hardware.connected.iter().any(|pid| {
+        if model == WIRED {
+            return self.online;
+        }
+        crate::catalog::Product::catalog_model(model).is_some_and(|id| {
+            self.hardware.connected.iter().any(|pid| {
                 PRODUCTS
                     .get(pid)
-                    .is_some_and(|p| p.model == model && !p.dedicated())
+                    .is_some_and(|p| p.model == id && !p.dedicated() && p.variant != "Shared")
             })
+        })
     }
     // A registered key can go to the global listener instead of the field
     // or recorder. Keep portal grants, but discard their events.

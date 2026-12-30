@@ -247,16 +247,30 @@ pub(super) fn interrupted(error: &anyhow::Error) -> bool {
     error.is::<repair::Interrupted>()
 }
 
+// Use the editor PID in journal references and portable restore callbacks.
+// Model IDs alone would merge the two Naga V3 owners of a common name.
+fn profile_group(pid: u16) -> Group {
+    match pid {
+        WIRED => Group::Dedicated(Target::Mouse),
+        DOCK => Group::Dedicated(Target::Dock),
+        crate::ui::switching::NAGA_BLE => Group::Catalog(WIRED),
+        model => Group::Catalog(model),
+    }
+}
+
 impl Preferences {
     fn follow_profile(&mut self, before: &Contents, group: Group, old: &str, new: Option<&str>) {
         let model = group.model();
-        let same = |pid: &u16| PRODUCTS.get(pid).is_some_and(|p| p.model == model);
+        self.active_profiles
+            .retain(|unit, choice| choice.follow(unit, group, old, new));
         if let Group::Dedicated(target) = group {
             self.mouse_settings
                 .retain_mut(|s| s.follow(target, old, new));
+        } else {
+            reconnect::follow_settings(&mut self.device_restore, model, old, new);
         }
         self.local_playback.retain(|pid, plan| {
-            if same(pid) {
+            if group.owns_connection(*pid) {
                 if plan.selection().is_none()
                     && let Some(set) = before.library.products.get(&model)
                 {
@@ -267,7 +281,7 @@ impl Preferences {
             !plan.empty()
         });
         self.media_rows.retain(|pid, entries| {
-            if same(pid)
+            if group.owns_connection(*pid)
                 && entries.remove(old)
                 && let Some(name) = new
             {
@@ -275,9 +289,9 @@ impl Preferences {
             }
             !entries.is_empty()
         });
-        self.active_profiles
-            .retain(|_, choice| choice.follow(model, old, new));
-        reconnect::follow_settings(&mut self.device_restore, model, old, new);
+        let Some(model) = group.link_id() else {
+            return;
+        };
         let target = crate::studio::Output::model(model);
         self.startup_lighting
             .retain(|output, approval| *output != target || approval.follow(old, new));
@@ -403,7 +417,9 @@ impl WorkspaceSave {
                 new,
                 active,
             } => {
-                app.follow_restore_sessions(group.model(), &old, new.as_deref());
+                if let Group::Catalog(model) = group {
+                    app.follow_restore_sessions(model, &old, new.as_deref());
+                }
                 if let Some(name) = new {
                     app.profile_renamed(group, &old, &name);
                 } else {
@@ -434,8 +450,8 @@ impl App {
         });
         let mut desktop = before.desktop.clone();
         desktop.follow_profile(&before, group, old, new);
-        if group != Group::Dedicated(Target::V2) {
-            library.follow_switches(group.model(), old, new);
+        if let Some(editor) = group.link_id() {
+            library.follow_switches(editor, old, new);
         }
         let switches =
             switches::Review::stage(&before.library, &mut library, &mut desktop, group, old, new);

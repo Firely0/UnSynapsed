@@ -10,6 +10,62 @@ use crate::{
 use unsynapsed_engine::simulation::with_library_root;
 
 #[test]
+fn bluetooth_and_dedicated_profiles_link_to_independent_editors() -> Result<()> {
+    use crate::{product::Assignment, ui::switching::NAGA_BLE};
+
+    let dir = tempfile::tempdir()?;
+    let unit = Unit::paired(NAGA_BLE, b"paired-mouse");
+    with_library_root(dir.path(), || {
+        let (mut app, worker) = editor(&Context::default(), &dir, unit);
+        let set = app.library.products.entry(WIRED).or_default();
+        let name = set.selected.clone();
+        let disabled = || Assignment {
+            binding: Binding::new(ActionKind::Disabled),
+            name: None,
+        };
+        let layer = &mut set.entries.get_mut(&name).unwrap()[0];
+        layer.insert("ScrollButton".into(), disabled());
+        layer.insert("side-3-KEY_1".into(), disabled());
+        app.library.profiles = vec![Profile {
+            name: name.clone(),
+            ..Profile::default()
+        }];
+        let key = |model| LocalKeys {
+            model,
+            profile: name.clone(),
+        };
+        let links = app.linkable_keys(true);
+        assert_eq!(links, [key(WIRED), key(NAGA_BLE)]);
+        assert_ne!(device_name(WIRED), device_name(NAGA_BLE));
+        let mut game = Game {
+            program: Some(dir.path().join("test.exe")),
+            mouse: Some(key(NAGA_BLE)),
+            ..Game::new_link()
+        };
+        let (pid, config) = app.linked_plan(&game)?;
+        assert_eq!(pid, NAGA_BLE);
+        assert_eq!(config.assigned().len(), 1, "{:?}", config.skipped());
+        assert!(config.live_buttons.is_none());
+        assert!(config.live_dpi.is_none());
+        assert!(
+            config
+                .skipped()
+                .iter()
+                .any(|line| line.contains("temporary mapping"))
+        );
+        let approval = config.approval(&game)?;
+        game.mouse = Some(key(WIRED));
+        assert_ne!(approval, config.approval(&game)?);
+        assert!(app.linked_plan(&game).is_err());
+        game.mouse = Some(key(NAGA_BLE));
+        app.hardware.connected = vec![WIRED];
+        assert!(app.linked_plan(&game).is_err());
+        assert!(worker.next_request().is_none());
+        Ok(())
+    })
+}
+
+#[test]
 fn focus_reviews_all_three_inputs_and_rechecks_each_physical_source() -> Result<()> {
     use crate::product::Assignment;
     let ctx = Context::default();

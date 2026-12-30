@@ -48,11 +48,33 @@ pub(super) fn stamp(data: &impl Serialize) -> Option<[u8; 32]> {
 }
 
 impl Choice {
-    pub(super) fn references(&self, model: u16, name: &str) -> bool {
+    fn references(&self, model: u16, name: &str) -> bool {
         self.model == model && self.name == name
     }
-    pub(super) fn follow(&mut self, model: u16, old: &str, new: Option<&str>) -> bool {
-        if !self.references(model, old) {
+    pub(super) fn references_profile(
+        &self,
+        unit: &str,
+        group: profiles::Group,
+        name: &str,
+    ) -> bool {
+        if !self.references(group.model(), name) {
+            return false;
+        }
+        // Mouse resume keys can use a cable, receiver or paired dock.
+        // Only the Bluetooth PID refers to the separate catalog editor.
+        let bluetooth = unit
+            .rsplit_once('-')
+            .is_some_and(|(_, pid)| u16::from_str_radix(pid, 16) == Ok(switching::NAGA_BLE));
+        self.model != WIRED || bluetooth == (group == profiles::Group::Catalog(WIRED))
+    }
+    pub(super) fn follow(
+        &mut self,
+        unit: &str,
+        group: profiles::Group,
+        old: &str,
+        new: Option<&str>,
+    ) -> bool {
+        if !self.references_profile(unit, group, old) {
             return true;
         }
         let Some(name) = new else { return false };
@@ -128,13 +150,20 @@ impl State {
 }
 
 impl App {
-    pub(super) fn follow_active_profile(&mut self, model: u16, old: &str, new: Option<&str>) {
+    pub(super) fn follow_active_profile(
+        &mut self,
+        group: profiles::Group,
+        old: &str,
+        new: Option<&str>,
+    ) {
         if self
             .active_profiles()
-            .values()
-            .any(|c| c.model == model && c.name == old)
+            .iter()
+            .any(|(unit, c)| c.references_profile(unit, group, old))
         {
-            self.save_active_profiles(|book| book.retain(|_, c| c.follow(model, old, new)));
+            self.save_active_profiles(|book| {
+                book.retain(|unit, c| c.follow(unit, group, old, new))
+            });
         }
     }
     fn remember_choice(&mut self, pid: u16, choice: Option<Choice>) {

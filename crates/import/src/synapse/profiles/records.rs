@@ -74,6 +74,26 @@ fn active_ids(docs: &[Value], device: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn has_rows(docs: &[Value], folder: &str) -> bool {
+    docs.iter()
+        .any(|doc| doc["path"].as_str().is_some_and(|s| s.contains(folder)))
+}
+
+/// Prefer a distinct editor's own index, even if empty or damaged. Older
+/// stores expose only a model index. In that case the user can still open
+/// it from the Bluetooth editor, but automatic import never duplicates it.
+pub(super) fn source(docs: &[Value], editor: u16) -> u16 {
+    let Some(model) = Product::catalog_model(editor).filter(|&id| id != editor) else {
+        return editor;
+    };
+    let suffix = format!("/devices/{editor}/profiles/");
+    if has_rows(docs, &suffix) {
+        editor
+    } else {
+        model
+    }
+}
+
 pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<Record> {
     let mut records = Vec::new();
     let suffix = format!("/devices/{pid}/profiles/");
@@ -81,6 +101,9 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
         .iter()
         .filter(|d| d["path"].as_str().is_some_and(|s| s.ends_with(&suffix)))
         .collect::<Vec<_>>();
+    if folders.is_empty() && has_rows(docs, &suffix) {
+        warnings.push(format!("Skipped {pid:04X} · missing profile index"));
+    }
     // Stable rename-on-conflict order, even for two roots with the same
     // profile GUIDs and names. A GUID is scoped to its account and model.
     folders.sort_by_key(|d| d["path"].as_str());

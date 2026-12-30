@@ -332,7 +332,7 @@ impl App {
             }
             Group::Catalog(model) => self.product.renamed_profile(model, old, name),
         }
-        self.switching.rename_local(group.model(), old, name);
+        self.switching.rename_local(group, old, name);
         self.msg = format!("Saved “{name}” on this computer.");
     }
 }

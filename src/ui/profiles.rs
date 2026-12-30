@@ -12,7 +12,32 @@ pub(super) enum Group {
     Catalog(u16),
 }
 
+pub(super) use games::device_name as editor_name;
+
 impl Group {
+    pub(super) fn editor_pid(self) -> u16 {
+        match self {
+            Self::Catalog(model) => crate::profile_file::backup::catalog_pid(model),
+            Self::Dedicated(_) => self.model(),
+        }
+    }
+
+    // Stored links name the editor, independently from the model key in the
+    // profile collection. Older dedicated V2 profiles have no active editor.
+    pub(super) fn link_id(self) -> Option<u16> {
+        match self {
+            Self::Dedicated(Target::V2) => None,
+            Self::Dedicated(_) => Some(self.model()),
+            Self::Catalog(model) => crate::catalog::Product::catalog_editor(model).map(|p| p.pid),
+        }
+    }
+
+    pub(super) fn owns_connection(self, pid: u16) -> bool {
+        PRODUCTS.get(&pid).is_some_and(|p| {
+            p.model == self.model() && p.dedicated() == matches!(self, Self::Dedicated(_))
+        })
+    }
+
     fn remove(self, library: &mut Library, name: &str) -> bool {
         match self {
             Self::Catalog(model) => library.remove_product_profile(model, name),
@@ -778,7 +803,8 @@ impl App {
                                 self.artwork
                                     .device_symbol(ui, p.family, bounds.center(), 26.);
                             }
-                            product_heading(ui, p.name);
+                            let owner = Group::Catalog(model);
+                            product_heading(ui, &editor_name(owner.editor_pid()));
                         });
                     } else {
                         heading(ui, &trf!("Device {0}", format_args!("{model:04X}")));
@@ -876,14 +902,14 @@ impl App {
 
     // A replacement with the same name has never been activated. Keep
     // other devices' active selections, including same-named profiles.
-    fn forget_local_activation(&mut self, model: u16, name: &str) {
-        self.switching.local.retain(|pid, selected| {
-            selected != name || PRODUCTS.get(pid).is_none_or(|p| p.model != model)
-        });
+    fn forget_local_activation(&mut self, group: Group, name: &str) {
+        self.switching
+            .local
+            .retain(|pid, selected| selected != name || !group.owns_connection(*pid));
     }
 
     pub(super) fn profile_removed(&mut self, group: Group, name: &str, active: bool) {
-        self.forget_local_activation(group.model(), name);
+        self.forget_local_activation(group, name);
         if let Group::Dedicated(target) = group
             && active
         {
@@ -910,8 +936,8 @@ impl App {
             return;
         };
         let device = match group {
-            Group::Dedicated(target) => self.profile_device_name(*target),
-            Group::Catalog(model) => PRODUCTS.get(model).map_or(tr("this device"), |p| p.name),
+            Group::Dedicated(target) => self.profile_device_name(*target).to_owned(),
+            Group::Catalog(_) => editor_name(group.editor_pid()),
         };
         let legacy = *group == Group::Catalog(NAGA_V2)
             && self

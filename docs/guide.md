@@ -507,6 +507,8 @@ If a save fails, read the button again before retrying. A timeout can leave a fu
 
 #### Other buttons and controls
 
+**Pro Type Ergo** · With **Multimedia Keys** first, press **Fn** and the key to send F1–F12. With **Function Keys** first, press it alone. Linked Games uses the F-key assignments in the selected row when the computer receives those keys. No second Hypershift key is needed. Media controls stay with the keyboard. Check the mapping review for which keyboards will be affected.
+
 **Pro Type Ultra** · Try **Fn + Esc** first. On supported firmware this switches the physical row. Match **Customize > Function Key Primary** to the row you want to edit. For a keyboard still sending F-keys, Windows and Linux offer **Multimedia Keys > Enable multimedia shortcuts** over USB or the awake keyboard’s original receiver. Unmodified F1–F10 on all keyboards then control mute, volume down, volume up, mail, refresh, previous track, play/pause, next track, calculator and the file manager while UnSynapsed runs. The desktop decides how to handle each command. Fn and both brightness keys stay with the keyboard. Keep this option off if the physical row already sends media commands. Enable only one software row at a time.
 
 **Blade function row** · In **Customize > Function Key Primary**, recent Blades can switch the row in hardware. On older models with a software row, choosing **Multimedia Keys** on a connected laptop registers unmodified F1–F11 across keyboards on Windows or Linux while UnSynapsed runs. Use **Enable multimedia shortcuts** for an existing or imported selection. Use **Pause multimedia shortcuts** to stop or choose **Function Keys** to return to normal. Only the local choice authorizes shortcuts.
@@ -815,6 +817,8 @@ If your compositor lacks those portals, open **App Shortcuts > Wayland without d
 
 Open **Export** in the profile menu to share local profiles for one model. Choose up to 512 profiles per `.unsynapsed` file, including any required profiles. You can pick a smaller group from a larger library. The file includes the selected macro assignments and their dependencies. It excludes onboard slot ownership and desktop permissions.
 
+For the Naga V3 Pro, choose **Bluetooth Low Energy** to share profiles from the Bluetooth editor. USB and receiver connections share a separate set of profiles, even when the names match. Import the file through the same editor that exported it. Pending profile switches stay in the source workspace. If an otherwise identical local draft has a pending switch, the import gets a separate name so you can review the original draft independently.
+
 Use this file to move profiles between installations of UnSynapsed. Synapse 4 packages are import-only. Keep the original `.synapse4` file for use in Synapse. UnSynapsed verifies its own file before saving. Renaming it cannot recreate vendor settings that were unavailable during import.
 
 Review the assignment totals for the standard and Hypershift layers on either side of a transfer. Expand **Macros** for names, folders and step counts, including nested macros. Delays count the stored rows before playback repeats. Anyone with the file can read recorded keys, text, launch targets and commands. Clear a macro to leave out its assignments. Another selected macro can still require it.
@@ -839,6 +843,8 @@ If **Perfect 180** uses a game file, the exact path stays private unless you sel
 
 Saved suggestions appear under **Linked Games > Synapse 3 links awaiting review**. They stay off and do not start monitoring a program. Choose **Review**, select the actions you want, then save the link. [Approve local input](#linked-games) separately. **Dismiss** forgets the suggestion without removing a saved game or profile.
 
+For the Naga V3 Pro, a Bluetooth game suggestion points to the Bluetooth editor even if a USB or receiver profile has the same name and ID. If the import renames the Bluetooth draft, the suggestion follows its new name.
+
 Some models, XML versions and assignments have no supported conversion. UnSynapsed skips ambiguous links and macros that require launch commands. Check [Studio lighting](#import-studio-lighting) for effects that need adjustment. The source is read-only. Migration never writes a profile to hardware.
 
 ## Moving device profiles from Synapse 4
@@ -853,6 +859,8 @@ Open **Synapse import details** in the preview to check each selected profile. F
 - **Unsupported or unchanged** means the group supplied no distinct value. A copied default or an unrecognized field can both produce this result.
 
 The review shows the original field names so you can compare them with the source. Large imports can reach the review limit. The preview counts fields or profiles it could not inspect. Keep the originals until you have checked the drafts.
+
+On the Naga V3 Pro, Bluetooth profiles have their own editor. USB and receiver profiles share a separate editor. When the database has a Bluetooth profile list, the Bluetooth editor reads that list. Older databases may have only a shared list. Open it from the Bluetooth editor to make Bluetooth drafts. A switch can suggest a profile only when the account, editor and profile ID all match.
 
 **Pending profile switches** lists buttons that refer to a profile ID. Check the source device, profile, plate or key, and layer. The suggested name follows the destination's ID through renaming during import. A missing, unselected or ambiguous destination stays unresolved. Choose another local profile or check **Skip** for individual buttons. Changing the import selection can reset these choices, so check them again before saving.
 

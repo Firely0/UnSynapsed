@@ -49,12 +49,12 @@ fn item(pid: u16, bytes: &[u8]) -> Result<DeviceProfile> {
     let name = label(root, "Name")?;
     let guid = id(root, "ProfileId")?;
     let product = PRODUCTS.get(&pid);
-    let model = product.map_or(pid, |p| p.model);
+    let editor = crate::profile_file::editor_pid(pid).unwrap_or(pid);
     Ok(DeviceProfile {
         pid,
         name: name.into(),
         id: guid.into(),
-        model,
+        editor,
         supported: product.is_some_and(can_import),
         selected: false,
         features: Vec::new(),
@@ -88,7 +88,7 @@ impl Index {
                 }
             }
         }
-        let mut models = BTreeMap::<Key, usize>::new();
+        let mut editors = BTreeMap::<Key, usize>::new();
         ensure!(
             !identities.contains(&None)
                 || !files.entries.values().any(|(kind, _)| matches!(
@@ -115,7 +115,7 @@ impl Index {
                 LIMIT
             );
             let index = out.profiles.len();
-            if let Some(other) = models.insert(key(row.model, &row.id), index) {
+            if let Some(other) = editors.insert(key(row.editor, &row.id), index) {
                 row.supported = false;
                 out.profiles[other].supported = false;
             }

@@ -62,14 +62,14 @@ fn targets(lib: &Library) -> impl Iterator<Item = Local> + '_ {
         });
     mouse.chain(lib.products.iter().flat_map(|(&model, set)| {
         set.entries.keys().filter_map(move |name| {
-            let p = PRODUCTS.get(&model)?;
+            let p = crate::catalog::Product::catalog_editor(model)?;
             [true, false]
                 .into_iter()
                 .any(|pointer| {
                     crate::game_keys::assignments::linkable_profile(p, pointer, set, name)
                 })
                 .then(|| Local {
-                    model,
+                    model: p.pid,
                     name: name.clone(),
                 })
         })
@@ -261,8 +261,9 @@ impl App {
             };
             (name, Source::Mouse(key))
         } else {
-            let p = self.library.products.get(&model)?;
-            (p.selected.as_str(), self.product.switch_input(model)?)
+            let owner = crate::catalog::Product::catalog_model(model)?;
+            let p = self.library.products.get(&owner)?;
+            (p.selected.as_str(), self.product.switch_input(owner)?)
         };
         self.library.pending_switches.iter().find(|hint| {
             hint.source.model == model

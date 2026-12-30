@@ -18,6 +18,101 @@ fn destination<'a>(
 }
 
 #[test]
+fn dormant_names_are_reserved_only_in_the_referenced_naga_editor() -> Result<()> {
+    let mut library = Library::default();
+    library.profiles.push(Profile {
+        name: "Work".into(),
+        ..Default::default()
+    });
+    library.products.insert(
+        WIRED,
+        Profiles {
+            selected: "Work".into(),
+            entries: [("Work".into(), Default::default())].into(),
+            ..Default::default()
+        },
+    );
+    let archive = prepare(library, BTreeMap::new(), BTreeMap::new())?;
+    let prior = Library::default();
+    let scenes = BTreeMap::new();
+    let studio = BTreeMap::new();
+    for owner in [WIRED, 0x00e9] {
+        let incoming = archive::decode(&archive.bytes)?.stage(&Names::default())?;
+        let mut d = destination(&prior, &scenes, &studio);
+        let reserved = |pid, name: &str| pid == owner && name == "Work";
+        d.profile_linked = &reserved;
+        let out = incoming.merge(d, || false)?.library;
+        let expected = |pid| if pid == owner { "Work (2)" } else { "Work" };
+        assert_eq!(out.profiles[0].name, expected(WIRED));
+        assert_eq!(out.products[&WIRED].selected, expected(0x00e9));
+    }
+    Ok(())
+}
+
+#[test]
+fn backup_omits_private_switches_and_respects_bluetooth_drafts_on_merge() -> Result<()> {
+    use crate::model::switches::{Button, Hint, Local, Reference};
+    const BLE: u16 = 0x00e9;
+    let mut local = Library::default();
+    local.profiles.push(Profile {
+        name: "Desk".into(),
+        ..Default::default()
+    });
+    local.products.insert(
+        WIRED,
+        Profiles {
+            selected: "Desk".into(),
+            entries: [("Desk".into(), Default::default())].into(),
+            ..Default::default()
+        },
+    );
+    local.pending_switches.push(Hint {
+        source: Local {
+            model: BLE,
+            name: "Desk".into(),
+        },
+        source_id: Some("private-guid".into()),
+        button: Button::Catalog {
+            input: "ScrollButton".into(),
+            shift: false,
+        },
+        target: Reference {
+            model: WIRED,
+            id: "target".into(),
+            lighting: None,
+        },
+        suggestion: Some(Local {
+            model: WIRED,
+            name: "Desk".into(),
+        }),
+    });
+    let archive = prepare(local.clone(), Default::default(), Default::default())?;
+    let apply = |old: &Library| {
+        let incoming = archive::decode(&archive.bytes)?.stage(&Names::default())?;
+        assert!(incoming.library.pending_switches.is_empty());
+        incoming.merge(destination(old, &BTreeMap::new(), &BTreeMap::new()), || {
+            false
+        })
+    };
+    let copy = apply(&local)?;
+    assert_eq!(copy.library.pending_switches, local.pending_switches);
+    assert_eq!(copy.library.profiles, local.profiles);
+    assert!(
+        copy.library.products[&WIRED]
+            .entries
+            .contains_key("Desk (2)")
+    );
+    assert!(
+        copy.report
+            .rows
+            .iter()
+            .any(|r| r.kind == Kind::Profile(BLE) && r.status == Status::AddAs("Desk (2)".into()))
+    );
+    assert_eq!(apply(&copy.library)?.library, copy.library);
+    Ok(())
+}
+
+#[test]
 fn local_migration_keeps_switches_separate_and_resolves_both_renames() -> Result<()> {
     use crate::model::switches::{Button, Hint, Local, Reference};
     let archive = example()?;

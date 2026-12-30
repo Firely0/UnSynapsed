@@ -256,7 +256,7 @@ fn renames_keep_the_verified_button_owner_until_a_different_activation() {
         group
             .change(&mut app.library, Action::Rename, from, to)
             .unwrap();
-        app.switching.rename_local(p.model, from, to);
+        app.switching.rename_local(group, from, to);
         assert!(app.live_catalog_profile(p.pid));
         assert_eq!(app.live_button_owner(p.pid), Some("Default"));
     }
@@ -276,7 +276,7 @@ fn local_reset_preserves_the_next_explicit_release_until_disconnect_or_slot_chan
     for all in [false, true] {
         let mut app = activated_mouse();
         reset::reset(&mut app.library, Group::Catalog(p.model), "Default", all).unwrap();
-        app.forget_local_activation(p.model, "Default");
+        app.forget_local_activation(Group::Catalog(p.model), "Default");
         app.preview_catalog_profile(p, "Default");
         assert!(app.catalog_preview(p.pid));
         assert!(app.live_button_owner(p.pid).is_none());
@@ -303,7 +303,7 @@ fn offline_reset_and_selection_do_not_queue_a_release_for_a_new_connection() {
     app.hardware.connected.clear();
     app.switching.disconnect(p.pid);
     reset::reset(&mut app.library, Group::Catalog(p.model), "Default", true).unwrap();
-    app.forget_local_activation(p.model, "Default");
+    app.forget_local_activation(Group::Catalog(p.model), "Default");
     app.select_catalog_profile(p, "Default");
     app.hardware.connected.push(p.pid);
     assert!(app.manual_plan(p, "Default").unwrap().is_none());
@@ -457,5 +457,17 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     // A direct device link keeps working if the local copy is removed.
     assert_eq!(mouse.count_links(&library, &games), 1);
     games.get_mut("a").unwrap().direct_slots.clear();
+    assert_eq!(mouse.count_links(&library, &games), 2);
+    let ble = Owner {
+        group: Group::Catalog(WIRED),
+        pid: crate::ui::switching::NAGA_BLE,
+        ..mouse.clone()
+    };
+    assert_eq!(ble.count_links(&library, &games), 0);
+    games.entry("bluetooth".into()).or_default().mouse = Some(LocalKeys {
+        model: ble.pid,
+        profile: "Work".into(),
+    });
+    assert_eq!(ble.count_links(&library, &games), 1);
     assert_eq!(mouse.count_links(&library, &games), 2);
 }

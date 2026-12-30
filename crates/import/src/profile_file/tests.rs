@@ -6,6 +6,138 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+#[test]
+fn naga_sharing_selects_one_editor_and_never_includes_the_other_ones_macros() -> Result<()> {
+    let ble = 0x00e9;
+    let mut source = sample();
+    let catalog = source.products.entry(WIRED).or_default();
+    catalog
+        .entries
+        .insert("Tournament".into(), Default::default());
+    catalog.settings.insert(
+        "Tournament".into(),
+        [(
+            ble,
+            [("ble-sleep".into(), crate::catalog::Value::Sleep(300))].into(),
+        )]
+        .into(),
+    );
+    let dir = tempfile::tempdir()?;
+    let mut file = File::library(&source, ble)?;
+    assert_eq!(file.editor(), ble);
+    assert_eq!(file.options.model, WIRED);
+    for row in &mut file.options.rows {
+        row.select(row.name == "Tournament");
+        assert!(row.assignments.is_empty());
+    }
+    let path = file.export(dir.path())?;
+    let mut data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(data["profiles"][0]["Controls"]["name"], "Tournament");
+    assert_eq!(data["macros"], json!([]));
+    for pid in [WIRED, DONGLE] {
+        assert!(File::open(&path, Some(pid)).is_err());
+    }
+    let file = File::open(&path, Some(ble))?;
+    let (copy, report) = file.merge(&Library::default(), route(WIRED).model)?;
+    assert!(report.contains("Tournament"));
+    assert!(copy.profiles.is_empty() && copy.macros.is_empty());
+    assert!(copy.products[&WIRED].entries.contains_key("Tournament"));
+    assert!(!copy.products.contains_key(&ble));
+    assert_eq!(
+        copy.products[&WIRED].settings["Tournament"],
+        source.products[&WIRED].settings["Tournament"]
+    );
+
+    let path = File::library(&source, DONGLE)?.export(dir.path())?;
+    assert_eq!(File::open(&path, Some(WIRED))?.editor(), WIRED);
+    assert!(File::open(&path, Some(ble)).is_err());
+    let dedicated: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(!dedicated["macros"].as_array().unwrap().is_empty());
+    data["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(dedicated["profiles"][1].clone());
+    fs::write(&path, serde_json::to_vec(&data)?)?;
+    assert!(File::open(&path, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn plain_profile_copies_stay_separate_from_pending_switches_in_the_same_editor() -> Result<()> {
+    use crate::model::switches::{Button, Hint, Local, Reference};
+    const BLE: u16 = 0x00e9;
+    let mut lib = Library::default();
+    lib.profiles.push(Profile {
+        name: "Desk".into(),
+        ..Default::default()
+    });
+    lib.products.insert(
+        WIRED,
+        Profiles {
+            selected: "Desk".into(),
+            entries: [("Desk".into(), Default::default())].into(),
+            ..Default::default()
+        },
+    );
+    for owner in [WIRED, BLE] {
+        lib.pending_switches = vec![Hint {
+            source: Local {
+                model: owner,
+                name: "Desk".into(),
+            },
+            source_id: Some("private-guid".into()),
+            button: if owner == BLE {
+                Button::Catalog {
+                    input: "ScrollButton".into(),
+                    shift: false,
+                }
+            } else {
+                Button::Mouse(3)
+            },
+            target: Reference {
+                model: owner,
+                id: "target".into(),
+                lighting: None,
+            },
+            suggestion: None,
+        }];
+        for editor in [WIRED, BLE] {
+            let dir = tempfile::tempdir()?;
+            let export = File::library(&lib, editor)?;
+            assert_eq!(
+                export
+                    .options
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("Pending profile switches")),
+                editor == owner
+            );
+            let path = export.export(dir.path())?;
+            assert!(!fs::read_to_string(&path)?.contains("private-guid"));
+            let import = |old| File::open(&path, Some(editor))?.merge(old, route(WIRED).model);
+            let (after, _) = import(&lib)?;
+            assert_eq!(after.pending_switches, lib.pending_switches);
+            assert_eq!(import(&after)?.0, after);
+            if editor != owner {
+                assert_eq!(after, lib);
+                continue;
+            }
+            let added = Local {
+                model: editor,
+                name: "Desk (2)".into(),
+            };
+            assert!(added.exists(&after));
+            assert!(after.pending_switches[0].vacant(&after));
+            if editor == BLE {
+                assert_eq!(after.profiles, lib.profiles);
+            } else {
+                assert_eq!(after.products, lib.products);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn sample() -> Library {
     let mut p = Profile {
         name: "Tournament".into(),

@@ -35,7 +35,18 @@ pub fn linkable(p: &Product, pointer: bool) -> bool {
         p.family == "Mouse"
     } else {
         matches!(p.family, "Keyboard" | "Laptop" | "Keypad")
-    }) && p.layout().buttons.iter().any(|b| usage(p, b).is_some())
+    }) && p.layout().buttons.iter().any(|b| linkable_input(p, b))
+}
+
+pub(crate) fn linkable_input(p: &Product, b: &Input) -> bool {
+    // A numbered side plate uses temporary physical assignments. A keyboard
+    // digit emitted on Bluetooth is not an independently addressable button.
+    if crate::catalog::buttons::live::Plan::covers(p, b) {
+        return crate::catalog::buttons::physical(p, &b.input, &b.view).is_some()
+            && onboard::inputs::route(p, b).is_none()
+            && b.layer_editable(p, false);
+    }
+    usage(p, b).is_some()
 }
 /// A game can use a reviewed pair without a map of programmable keys.
 /// Do not make a blank profile, mouse or native pair table into a host filter.

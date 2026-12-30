@@ -91,12 +91,12 @@ impl Controls {
         c.clear_approvals();
         c
     }
-    fn insert(mut self, set: &mut Profiles) -> Result<String> {
+    fn insert(mut self, set: &mut Profiles, pending: &BTreeSet<&str>) -> Result<String> {
         self.clear_approvals();
         let original = self.name.clone();
         let mut n = 2;
-        while set.entries.contains_key(&self.name) {
-            if self.matches(set) {
+        while pending.contains(self.name.as_str()) || set.entries.contains_key(&self.name) {
+            if !pending.contains(self.name.as_str()) && self.matches(set) {
                 return Ok(self.name);
             }
             self.name = keymaps::numbered(&original, n);
@@ -149,7 +149,11 @@ impl Item {
         }
     }
     fn check(&self, model: u16) -> Result<()> {
-        self.check_on(model, PRODUCTS.get(&model), Controls::check_assignment)
+        self.check_on(
+            model,
+            PRODUCTS.get(&backup::catalog_pid(model)),
+            Controls::check_assignment,
+        )
     }
     fn check_on(
         &self,
@@ -214,7 +218,9 @@ impl Item {
                 }
                 for &pid in c.settings.keys().chain(c.stages.keys()) {
                     ensure!(
-                        PRODUCTS.get(&pid).is_some_and(|d| d.model == model),
+                        PRODUCTS
+                            .get(&pid)
+                            .is_some_and(|d| !d.dedicated() && d.model == model),
                         "Settings belong to a different model"
                     );
                 }
@@ -380,28 +386,33 @@ impl Item {
         }
         Ok(())
     }
-    fn merge(self, lib: &mut Library, model: u16) -> Result<String> {
+    fn merge(self, lib: &mut Library, model: u16, pending: &BTreeSet<&str>) -> Result<String> {
         match self {
             Self::Device(mut p) => {
                 p.disambiguate_import();
                 let base = p.name.clone();
                 let mut n = 2;
-                while let Some(old) = lib
-                    .profiles
-                    .iter()
-                    .find(|x| x.target == p.target && x.name == p.name)
-                {
-                    if old == p.as_ref() {
-                        return Ok(p.name);
+                loop {
+                    if !pending.contains(p.name.as_str()) {
+                        let Some(old) = lib
+                            .profiles
+                            .iter()
+                            .find(|x| x.target == p.target && x.name == p.name)
+                        else {
+                            break;
+                        };
+                        if old == p.as_ref() {
+                            return Ok(p.name);
+                        }
                     }
-                    p.name = format!("{base} ({n})");
+                    p.name = keymaps::numbered(&base, n);
                     n += 1;
                 }
                 let name = p.name.clone();
                 lib.profiles.push(*p);
                 Ok(name)
             }
-            Self::Controls(c) => c.insert(lib.products.entry(model).or_default()),
+            Self::Controls(c) => c.insert(lib.products.entry(model).or_default(), pending),
         }
     }
 }
@@ -425,11 +436,26 @@ pub(super) struct Portable {
     folders: Folders,
 }
 impl Portable {
+    // The original format already distinguishes Device and Controls.
+    // Keep storing the canonical model, even when the editors differ.
+    pub(super) fn editor(&self) -> u16 {
+        match self.profiles.first() {
+            Some(Item::Controls(_)) => backup::catalog_pid(self.model),
+            _ => self.model,
+        }
+    }
     fn choices(&self, options: &mut Options) -> Result<()> {
         ensure!(self.version == 1, "Unsupported profile file version");
         // The picker may view a larger library. Enforce the transfer limit
         // on the actual selection and on the full contents of incoming files.
         ensure!(!self.profiles.is_empty(), "Choose one to 512 profiles");
+        let controls = matches!(self.profiles[0], Item::Controls(_));
+        ensure!(
+            self.profiles
+                .iter()
+                .all(|p| matches!(p, Item::Controls(_)) == controls),
+            "Unknown profile model"
+        );
         options.model = self.model;
         for p in &self.profiles {
             let mut row = Choice::new(p.name());
@@ -457,8 +483,12 @@ impl Portable {
         }
         Ok(())
     }
-    pub(super) fn library(lib: &Library, model: u16, options: &mut Options) -> Result<Self> {
-        let profiles = if let Some(t) = target(model) {
+    pub(super) fn library(lib: &Library, editor: u16, options: &mut Options) -> Result<Self> {
+        let model = PRODUCTS
+            .get(&editor)
+            .context("Unknown device in profile file")?
+            .model;
+        let profiles = if let Some(t) = target(editor) {
             lib.profiles
                 .iter()
                 .filter(|p| p.target == t)
@@ -493,7 +523,7 @@ impl Portable {
         if lib
             .pending_switches
             .iter()
-            .any(|hint| hint.source.model == model)
+            .any(|hint| hint.source.model == editor)
         {
             options
                 .warnings
@@ -618,9 +648,23 @@ impl Portable {
             original.push(item.name().to_owned());
             item.relink(&names)?;
         }
-        self.resolve_banks(lib, &mut messages)?;
+        // A shared file never carries pending profile switches. An otherwise
+        // identical profile awaiting a decision is a different draft. Protect
+        // only its own editor, including when resolving a whole keypad bank.
+        let editor = self.editor();
+        let pending = lib
+            .pending_switches
+            .iter()
+            .filter(|h| h.source.model == editor)
+            .map(|h| h.source.name.as_str())
+            .collect::<BTreeSet<_>>();
+        self.resolve_banks_with(
+            lib,
+            |_, name| !pending.contains(name),
+            |base, bank| messages.push(format!("Keymaps · {base} → {bank}")),
+        )?;
         for (item, before) in self.profiles.into_iter().zip(original) {
-            let name = item.merge(&mut out, self.model)?;
+            let name = item.merge(&mut out, self.model, &pending)?;
             if name != before {
                 messages.push(format!("Profile · {before} → {name}"));
             }
@@ -632,7 +676,7 @@ impl Portable {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis();
-        let out = dir.join(format!("profiles-{:04X}-{now}.unsynapsed", self.model));
+        let out = dir.join(format!("profiles-{:04X}-{now}.unsynapsed", self.editor()));
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         unsynapsed_base::storage::write_pretty_json(&mut temp, &self)?;
         temp.as_file().sync_all()?;
@@ -693,8 +737,15 @@ fn stand_transfer_preserves_drafts_without_activating_a_local_rule_book() -> Res
         .preferences
         .insert(BINDING.into(), reference.clone());
     exported.name = "Transferred".into();
-    assert_eq!(exported.clone().insert(&mut local)?, "Transferred");
-    assert_eq!(exported.clone().insert(&mut local)?, "Transferred");
+    let pending = BTreeSet::new();
+    assert_eq!(
+        exported.clone().insert(&mut local, &pending)?,
+        "Transferred"
+    );
+    assert_eq!(
+        exported.clone().insert(&mut local, &pending)?,
+        "Transferred"
+    );
     assert!(!local.preferences["Transferred"].contains_key(BINDING));
     assert_eq!(local.preferences["Default"][BINDING], reference);
     exported.name = "Restored".into();

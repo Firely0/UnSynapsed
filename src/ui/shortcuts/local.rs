@@ -99,8 +99,10 @@ impl App {
                 && !self.updates.modal(),
             "Finish the current device change before running this macro."
         );
+        let output = crate::catalog::Product::catalog_model(local.model)
+            .map_or_else(|| Output::model(local.model), Output::Product);
         ensure!(
-            devices.accepts(self, Output::model(local.model)),
+            devices.accepts(self, output),
             "The selected device changed. Refresh the device list."
         );
         target

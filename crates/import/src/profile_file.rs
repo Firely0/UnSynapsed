@@ -139,7 +139,24 @@ pub fn accepts(path: &Path) -> bool {
             ext.eq_ignore_ascii_case("synapse4") || ext.eq_ignore_ascii_case("unsynapsed")
         })
 }
+/// Receiver aliases use their model's editor. The dedicated Naga and
+/// its catalog Bluetooth editor share a model but exchange distinct data.
+pub fn editor_pid(pid: u16) -> Option<u16> {
+    let p = PRODUCTS.get(&pid)?;
+    if p.dedicated() {
+        Some(p.model)
+    } else {
+        crate::catalog::Product::catalog_editor(p.model).map(|editor| editor.pid)
+    }
+}
+
 impl File {
+    pub fn editor(&self) -> u16 {
+        match &self.data {
+            Data::Vendor(package) => package.editor(),
+            Data::Local(data) => data.editor(),
+        }
+    }
     pub fn open(path: &Path, expected: Option<u16>) -> Result<Self> {
         ensure!(
             accepts(path),
@@ -164,21 +181,24 @@ impl File {
         } else {
             Data::Local(Portable::open(bytes, &mut options)?)
         };
+        let file = Self { data, options };
+        let editor = file.editor();
         let p = PRODUCTS
-            .get(&options.model)
+            .get(&editor)
             .context("Unknown device in profile file")?;
         if let Some(pid) = expected {
             ensure!(
-                PRODUCTS.get(&pid).is_some_and(|d| d.model == p.model),
+                editor_pid(pid) == Some(editor),
                 "These profiles belong to {}. Import the file in Settings → Profiles instead.",
-                p.name
+                format_args!("{} · {:04X}", p.name, p.pid)
             );
         }
-        Ok(Self { data, options })
+        Ok(file)
     }
-    pub fn library(lib: &Library, model: u16) -> Result<Self> {
+    pub fn library(lib: &Library, pid: u16) -> Result<Self> {
         let mut options = Options::default();
-        let data = Portable::library(lib, model, &mut options)?;
+        let editor = editor_pid(pid).context("Unknown device in profile file")?;
+        let data = Portable::library(lib, editor, &mut options)?;
         Ok(Self {
             data: Data::Local(data),
             options,

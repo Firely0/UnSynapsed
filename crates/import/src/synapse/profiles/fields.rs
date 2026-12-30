@@ -199,7 +199,10 @@ impl FieldReview {
         skipped: usize,
     ) -> Option<&mut ProfileReview> {
         let work = self.work;
-        let row = self.start(p.model, &view.name)?;
+        let row = self.start(
+            crate::profile_file::backup::catalog_pid(p.model),
+            &view.name,
+        )?;
         row.assignments = imported;
         row.skipped = skipped;
         let data = &view.record.data;

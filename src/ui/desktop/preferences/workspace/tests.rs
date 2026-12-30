@@ -499,6 +499,163 @@ fn dormant_local_shortcuts_reserve_restore_names_and_repair_detaches_only_affect
 }
 
 #[test]
+fn naga_catalog_and_dedicated_profiles_with_the_same_name_keep_distinct_links() -> Result<()> {
+    use crate::{
+        bindings::switch::Local,
+        ui::{profiles::names::Action::Rename, switching::NAGA_BLE},
+    };
+    let catalog = Group::Catalog(WIRED);
+    let dedicated = Group::Dedicated(Target::Mouse);
+    assert_eq!(profile_group(NAGA_BLE), catalog);
+    assert_eq!(profile_group(WIRED), dedicated);
+    for group in [catalog, dedicated] {
+        let dir = tempfile::tempdir()?;
+        let paths = files(&dir);
+        let mut before = Contents {
+            library: Library::default(),
+            desktop: Preferences::default(),
+        };
+        before.library.profiles.push(Profile {
+            name: "Work".into(),
+            ..Default::default()
+        });
+        before
+            .library
+            .products
+            .entry(WIRED)
+            .or_default()
+            .entries
+            .insert("Work".into(), Default::default());
+        let local = Local {
+            model: WIRED,
+            name: "Work".into(),
+            program: [1; 32],
+            approval: [2; 32],
+            scene: None,
+        };
+        before.desktop.global = serde_json::from_value(serde_json::json!([
+            {"chord":{"usage":65,"mods":0},"enabled":false,"action":{"Local":local}}
+        ]))?;
+        let game = before.desktop.games.entry("demo.exe".into()).or_default();
+        game.mouse = Some(crate::games::LocalKeys {
+            model: WIRED,
+            profile: "Work".into(),
+        });
+        game.program = Some(dir.path().join("demo.exe"));
+        before.with_destination(|d| {
+            assert!((d.profile_linked)(WIRED, "Work"));
+            assert!(!(d.profile_linked)(NAGA_BLE, "Work"));
+            Ok(())
+        })?;
+        let bluetooth = Local {
+            model: NAGA_BLE,
+            ..local
+        };
+        before
+            .desktop
+            .global
+            .push(serde_json::from_value(serde_json::json!({
+                "chord":{"usage":66,"mods":0},"enabled":false,"action":{"Local":bluetooth}
+            }))?);
+        let game = before.desktop.games.entry("second.exe".into()).or_default();
+        game.mouse = Some(crate::games::LocalKeys {
+            model: NAGA_BLE,
+            profile: "Work".into(),
+        });
+        game.program = Some(dir.path().join("second.exe"));
+        before.with_destination(|d| {
+            assert!((d.profile_linked)(NAGA_BLE, "Work"));
+            Ok(())
+        })?;
+        let key = |pid| format!("unit-{pid:04x}");
+        for pid in [WIRED, DONGLE, DOCK, NAGA_BLE] {
+            before.desktop.active_profiles.insert(
+                key(pid),
+                serde_json::from_value(serde_json::json!({
+                    "model":WIRED, "name":"Work", "source":{"Stored":Slot::named(2, "Stored")}
+                }))?,
+            );
+        }
+        seed(&paths, &before);
+        let mut app = App::workspace(&Context::default());
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        app.library = before.library.clone();
+        app.test_desktop(&dir);
+        app.switching.local = [(WIRED, "Work".into()), (NAGA_BLE, "Work".into())].into();
+        app.save_profile_name(group, Rename, "Work", "Office", None)?;
+        app.confirm_workspace_review(true)?;
+        app.complete_workspace_save()?;
+        let saved = Preferences::read(&paths.desktop)?;
+        let expected = |pid| {
+            if (pid == NAGA_BLE) == (group == catalog) {
+                "Office"
+            } else {
+                "Work"
+            }
+        };
+        assert_eq!(
+            saved.games["demo.exe"].mouse.as_ref().unwrap().profile,
+            expected(WIRED)
+        );
+        assert_eq!(
+            saved.games["second.exe"].mouse.as_ref().unwrap().profile,
+            expected(NAGA_BLE)
+        );
+        let unaffected = if group == catalog { WIRED } else { NAGA_BLE };
+        assert_eq!(saved.global.len(), 1);
+        assert!(saved.global[0].targets_local_profile(unaffected, "Work"));
+        for pid in [WIRED, DONGLE, DOCK, NAGA_BLE] {
+            assert_eq!(
+                serde_json::to_value(&saved.active_profiles)?[key(pid)]["name"],
+                expected(pid)
+            );
+        }
+        for pid in [WIRED, NAGA_BLE] {
+            assert_eq!(app.switching.local[&pid], expected(pid));
+        }
+
+        // Even if the other editor kept the old name, an interrupted rename
+        // must detach only the original owner's references.
+        let interrupted = tempfile::tempdir()?;
+        let paths = files(&interrupted);
+        seed(&paths, &before);
+        let after = Contents {
+            library: app.library,
+            desktop: saved,
+        };
+        assert!(
+            paths
+                .replace(paths.verify(&before)?, &before, &after, |step| {
+                    ensure!(step != Boundary::Library, "interrupted");
+                    Ok(())
+                })
+                .is_err()
+        );
+        let mut other = before.desktop.clone();
+        other.hide_notices = !other.hide_notices;
+        fs::write(&paths.desktop, serde_json::to_vec_pretty(&other)?)?;
+        WorkspaceRepair::read(&paths.desktop)?.commit()?;
+        let repaired = Preferences::read(&paths.desktop)?;
+        assert_eq!(repaired.global.len(), 1);
+        assert!(repaired.global[0].targets_local_profile(unaffected, "Work"));
+        assert_eq!(repaired.games["demo.exe"].mouse.is_some(), group == catalog);
+        assert_eq!(
+            repaired.games["second.exe"].mouse.is_some(),
+            group == dedicated
+        );
+        for pid in [WIRED, DONGLE, DOCK, NAGA_BLE] {
+            assert_eq!(
+                repaired.active_profiles.contains_key(&key(pid)),
+                expected(pid) == "Work"
+            );
+        }
+        assert!(script.next_request().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn repair_keeps_unrelated_edits_and_checks_every_file_again_after_review() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let files = files(&dir);

@@ -16,6 +16,29 @@ pub struct AssignmentSupport {
 }
 
 impl Product {
+    /// Profile collections use the model as their storage key. References to
+    /// one of those collections need an editor ID as well. In particular, a
+    /// Bluetooth model can share a name and model number with a dedicated USB
+    /// editor while storing an entirely different set of local profiles.
+    pub fn catalog_editor(model: u16) -> Option<&'static Self> {
+        let main = PRODUCTS.get(&model).filter(|p| p.model == model)?;
+        if !main.dedicated() {
+            return Some(main);
+        }
+        let mut alternatives = PRODUCTS
+            .values()
+            .filter(|p| p.model == model && !p.dedicated());
+        let editor = alternatives.next()?;
+        alternatives.next().is_none().then_some(editor)
+    }
+
+    /// Inverse lookup for a stored link. A receiver, unrelated variant or
+    /// dedicated editor cannot silently take the place of a catalog editor.
+    pub fn catalog_model(editor: u16) -> Option<u16> {
+        let model = PRODUCTS.get(&editor)?.model;
+        (Self::catalog_editor(model)?.pid == editor).then_some(model)
+    }
+
     /// Generic assignment editor only. Dedicated editors have their own controls.
     /// Cache each connection on first use, never a connected unit or its settings.
     pub fn assignment_support(&self) -> AssignmentSupport {
@@ -73,7 +96,7 @@ impl AssignmentSupport {
                 || buttons::stored_address(p, b).is_some()
                 || dial.is_some_and(|m| m.inputs.contains(&b.id.as_str()))
                 || (route.is_none() && buttons::physical(p, &b.input, &b.view).is_some());
-            let linked = can_link && assignments::usage(p, b).is_some();
+            let linked = can_link && assignments::linkable_input(p, b);
             let local = (playback && route.is_some_and(|r| r.local()))
                 || (linked && assignments::supported(p))
                 || depth::editable(p, b)
@@ -101,6 +124,51 @@ impl AssignmentSupport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_profile_ids_round_trip_without_taking_a_dedicated_editor() {
+        for p in PRODUCTS.values() {
+            let group = Product::catalog_editor(p.model);
+            if p.dedicated() {
+                assert_eq!(Product::catalog_model(p.pid), None);
+            } else if p.variant != "Shared" {
+                let editor = group.unwrap();
+                assert!(!editor.dedicated());
+                assert_eq!(Product::catalog_model(editor.pid), Some(p.model));
+                if p.pid != editor.pid {
+                    assert_eq!(Product::catalog_model(p.pid), None);
+                }
+            }
+        }
+        assert_eq!(Product::catalog_model(0x00e9), Some(crate::model::WIRED));
+        assert_eq!(Product::catalog_model(0x00e8), None);
+        assert_eq!(Product::catalog_model(0x00a9), None);
+        assert_eq!(Product::catalog_model(0x00a7), Some(0x00a7));
+    }
+
+    #[test]
+    fn numbered_mouse_buttons_only_offer_links_on_addressable_connections() {
+        for pid in [0x00a9, 0x00e9] {
+            let p = &PRODUCTS[&pid];
+            let number = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| b.id == "side-3-KEY_1")
+                .unwrap();
+            assert!(!assignments::linkable_input(p, number));
+            let a = p.assignment_support();
+            assert!(a.linked > 0 && a.offline >= 12, "{pid:04X} {a:?}");
+        }
+        let wired = &PRODUCTS[&0x00a7];
+        let number = wired
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| b.id == "side-3-KEY_1")
+            .unwrap();
+        assert!(assignments::linkable_input(wired, number));
+    }
 
     #[test]
     fn an_alternate_layout_cannot_supply_physical_writes() {

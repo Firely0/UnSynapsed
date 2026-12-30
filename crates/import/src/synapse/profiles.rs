@@ -182,7 +182,10 @@ pub fn import(dir: &Path, lib: &Library) -> Result<(Library, String)> {
 /// Only offer profile migration for a registered editor or a captured
 /// settings schema. An empty Synapse profile stub is not a device editor.
 pub fn can_import(p: &Product) -> bool {
-    !p.dedicated() && !p.controller_mode_only() && (p.can_assign() || settings::supported(p))
+    !p.dedicated()
+        && !p.controller_mode_only()
+        && Product::catalog_editor(p.model).is_some()
+        && (p.can_assign() || settings::supported(p))
 }
 
 /// Import assignments and recognized settings into the local library. Transport
@@ -206,7 +209,8 @@ fn selected_buttons(
     ensure!(can_import(p), "No supported profile fields for this device");
     let mut warnings = Vec::new();
     let docs = read("nodes", &mut warnings)?;
-    let target = format!("/devices/{}/profiles/", p.model);
+    let editor = crate::profile_file::backup::catalog_pid(p.model);
+    let target = format!("/devices/{}/profiles/", records::source(&docs, editor));
     let needs_macros = p.model != stand::MODEL
         && review.as_ref().is_none_or(|(list, _)| list.needs_macros())
         && docs.iter().any(|doc| {
@@ -349,11 +353,11 @@ impl Batch<'_> {
         std::mem::take(&mut self.links).finish(&mut self.out, &mut self.warnings)
     }
 
-    fn records(&mut self, pid: u16, docs: &[Value], macros: &[Value]) -> Vec<records::Record> {
-        let mut records = records::read(docs, pid, &mut self.warnings);
-        self.links.register(pid, &records);
+    fn records(&mut self, editor: u16, docs: &[Value], macros: &[Value]) -> Vec<records::Record> {
+        let mut records = records::read(docs, records::source(docs, editor), &mut self.warnings);
+        self.links.register(editor, &records);
         if let Some(installed) = &mut self.installed {
-            installed.filter(pid, &mut records, macros);
+            installed.filter(editor, &mut records, macros);
         }
         records
     }
@@ -479,7 +483,8 @@ fn merge_buttons(
     macros: &[Value],
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
-    let records = batch.records(p.model, docs, macros);
+    let editor = crate::profile_file::backup::catalog_pid(p.model);
+    let records = batch.records(editor, docs, macros);
     merge_catalog(p, &records, macros, batch)
 }
 
@@ -530,10 +535,15 @@ fn merge_catalog(
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
     let first_import = !batch.out.products.contains_key(&p.model);
+    // Keep the shared storage key out of switch and suggestion identities.
+    let editor = Product::catalog_editor(p.model)
+        .context("No supported profile fields for this device")?
+        .pid;
     let mut totals = CatalogSummary::default();
     let mut warnings = Vec::new();
     for record in records {
-        let mut ready = prepare_record(p, record, macros, batch, &mut totals, &mut warnings)?;
+        let mut ready =
+            prepare_record(p, editor, record, macros, batch, &mut totals, &mut warnings)?;
         if ready.is_empty() {
             continue;
         }
@@ -544,7 +554,7 @@ fn merge_catalog(
             &mut totals,
             &mut warnings,
             batch.fields.as_deref_mut(),
-            |name, draft| batch.links.compatible(p.model, name, draft),
+            |name, draft| batch.links.compatible(editor, name, draft),
         )?;
         for keymaps::Prepared {
             view,
@@ -561,12 +571,12 @@ fn merge_catalog(
                 (existing, false, 0, 0)
             } else {
                 settings.merge_with(profiles, name, layers, |candidate| {
-                    batch.links.compatible(p.model, candidate, &switches)
+                    batch.links.compatible(editor, candidate, &switches)
                 })
             };
             batch
                 .links
-                .accept(view.record, p.model, &candidate, view.primary, switches);
+                .accept(view.record, editor, &candidate, view.primary, switches);
             if let (Some(i), Some(fields)) = (review, batch.fields.as_deref_mut()) {
                 fields.profiles[i].destination = Some(candidate.clone());
             }
@@ -592,6 +602,7 @@ fn merge_catalog(
 
 fn prepare_record<'a>(
     p: &Product,
+    editor: u16,
     record: &'a records::Record,
     macros: &[Value],
     batch: &mut Batch,
@@ -792,7 +803,7 @@ fn prepare_record<'a>(
                     && let Some(action_row) = action_row
                     && !layers[layer].contains_key(key)
                 {
-                    if let Some(reference) = links::reference(p.model, action_row) {
+                    if let Some(reference) = links::reference(editor, action_row) {
                         switches
                             .buttons
                             .insert(links::Draft::catalog(key, layer), reference);

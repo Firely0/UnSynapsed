@@ -254,6 +254,189 @@ fn account(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn a_bluetooth_draft_cannot_suggest_the_same_named_usb_profile() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    // The unsupported USB source has the same ID, but a different editor.
+    put(root, "Devices/231/Profiles/record.xml", PROFILE)?;
+    put(root, "Devices/233/Profiles/record.xml", PROFILE)?;
+    put(
+        root,
+        "Devices/233/Features/one/Mappings.xml",
+        "<Mappings><MappingList>
+        <Mapping><IsDefault>false</IsDefault><InputType>MouseInput</InputType>
+        <MouseInput>ScrollButton</MouseInput><MappingGroup>Disable</MappingGroup></Mapping>
+        <Mapping><IsDefault>false</IsDefault><InputType>MouseInput</InputType>
+        <MouseInput>ScrollButton</MouseInput><IsHyperShift>true</IsHyperShift>
+        <MappingGroup>Profile</MappingGroup><ProfileGroup><ProfileId>one</ProfileId></ProfileGroup></Mapping>
+        </MappingList></Mappings>",
+    )?;
+    put(
+        root,
+        "LinkedGames/entry.xml",
+        "<LinkedGames><GameEntryGUID>entry</GameEntryGUID>
+        <LinkedDeviceProfile><Item><Key><unsignedInt>233</unsignedInt></Key>
+        <Value><Profile><ProfileId>one</ProfileId></Profile></Value></Item></LinkedDeviceProfile>
+        </LinkedGames>",
+    )?;
+    let mut lib = Library::default();
+    lib.profiles.push(Profile {
+        name: "Desk".into(),
+        target: Target::Mouse,
+        ..Default::default()
+    });
+    // A waiting USB switch with the same name cannot force a duplicate
+    // Bluetooth profile each time the user repeats the import.
+    lib.pending_switches.push(switches::Hint {
+        source: switches::Local {
+            model: WIRED,
+            name: "Desk".into(),
+        },
+        source_id: None,
+        button: switches::Button::Mouse(3),
+        target: switches::Reference {
+            model: WIRED,
+            id: "one".into(),
+            lighting: None,
+        },
+        suggestion: None,
+    });
+    let read = || -> Result<Source> {
+        let mut source = Source::read(root, || false)?;
+        assert_eq!(source.profiles.len(), 2);
+        let ble = source.profiles.iter_mut().find(|p| p.pid == 233).unwrap();
+        assert!(ble.supported);
+        ble.selected = true;
+        Ok(source)
+    };
+    let staged = stage(read()?, &lib)?;
+    assert_eq!(staged.merged.library.profiles, lib.profiles);
+    let hints = &staged.merged.library.pending_switches;
+    assert_eq!(hints.len(), 2);
+    assert_eq!(hints[0], lib.pending_switches[0]);
+    assert_eq!(hints[1].source.model, 0x00e9);
+    assert_eq!(hints[1].target.model, 0x00e9);
+    assert_eq!(hints[1].suggestion.as_ref(), Some(&hints[1].source));
+    assert!(hints[1].vacant(&staged.merged.library));
+    assert_eq!(
+        stage(read()?, &staged.merged.library)?.merged.library,
+        staged.merged.library
+    );
+    assert_eq!(
+        staged.merged.library.products[&WIRED].entries["Desk"][0].len(),
+        1
+    );
+    assert_eq!(staged.fields.profiles[0].model, 0x00e9);
+    assert_eq!(
+        staged.fields.profiles[0].destination.as_deref(),
+        Some("Desk")
+    );
+    assert_eq!(
+        staged.games[0].profiles,
+        std::slice::from_ref(&hints[1].source)
+    );
+    assert_eq!(staged.games[0].skipped, 0);
+    assert!(
+        staged
+            .warnings
+            .iter()
+            .any(|note| note.contains("Review the imported profile switch"))
+    );
+
+    // Preserve both editor identities through a later target collision,
+    // including the dormant name "Desk (2)" in this destination.
+    let mut edited = staged.merged.library;
+    edited.pending_switches[1].target.id = "changed".into();
+    let again = stage(read()?, &edited)?;
+    let added = &again.merged.library.pending_switches[2];
+    assert_eq!(added.source.model, 0x00e9);
+    assert_eq!(added.source.name, "Desk (3)");
+    assert_eq!(added.suggestion.as_ref(), Some(&added.source));
+    assert_eq!(again.games[0].profiles, std::slice::from_ref(&added.source));
+    assert_eq!(
+        again.fields.profiles[0].destination.as_deref(),
+        Some("Desk (3)")
+    );
+    assert_eq!(
+        again.merged.library.pending_switches[..2],
+        edited.pending_switches
+    );
+    assert_eq!(
+        stage(read()?, &again.merged.library)?.merged.library,
+        again.merged.library
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_switches_and_programs_need_the_selected_editor_and_profile_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let shortcut = "<Mappings><MappingList>
+        <Mapping><IsDefault>false</IsDefault><InputType>KeyInput</InputType>
+        <KeyInput><HID_Page>7</HID_Page><HID_Id>4</HID_Id></KeyInput>
+        <MappingGroup>Interdevice</MappingGroup><InterDeviceGroup>
+        <InterDeviceType>SwitchProfile</InterDeviceType><PID>233</PID>
+        <ProfileGroup><ProfileId>one</ProfileId></ProfileGroup></InterDeviceGroup></Mapping>
+        </MappingList></Mappings>";
+    let button = "<Mappings><MappingList>
+        <Mapping><IsDefault>false</IsDefault><InputType>MouseInput</InputType>
+        <MouseInput>ScrollButton</MouseInput><MappingGroup>Disable</MappingGroup></Mapping>
+        </MappingList></Mappings>";
+    let game = "<LinkedGames><GameEntryGUID>app</GameEntryGUID>
+        <LinkedDeviceProfileWithSN><Item><Key><Device><Product_ID>233</Product_ID>
+        <SerialNumber>private</SerialNumber></Device></Key>
+        <Value><Profile><ProfileId>one</ProfileId></Profile></Value></Item></LinkedDeviceProfileWithSN>
+        <LinkedDeviceProfile><Item><Key><unsignedInt>231</unsignedInt></Key>
+        <Value><Profile><ProfileId>one</ProfileId></Profile></Value></Item></LinkedDeviceProfile>
+        </LinkedGames>";
+    let mut entries = vec![
+        ("Devices/600/Profiles/keys.xml", PROFILE),
+        ("Devices/600/Features/one/actions.xml", shortcut),
+        ("Devices/233/Profiles/mouse.xml", PROFILE),
+        ("Devices/233/Features/one/actions.xml", button),
+        ("LinkedGames/app.xml", game),
+    ];
+    let run = |entries: &[(&str, &str)], select_ble| -> Result<Staged> {
+        let archive = zip(dir.path(), entries)?;
+        let mut source = Source::read(&archive, || false)?;
+        for p in &mut source.profiles {
+            p.selected = p.supported && (select_ble || p.pid != 233);
+        }
+        stage(source, &Library::default())
+    };
+    let included = run(&entries, true)?;
+    let hint = &included.merged.library.pending_switches[0];
+    assert_eq!(hint.source.model, KEYBOARD);
+    assert_eq!(hint.target.model, 233);
+    let expected = switches::Local {
+        model: 233,
+        name: "Desk".into(),
+    };
+    assert_eq!(hint.suggestion.as_ref(), Some(&expected));
+    assert_eq!(included.games[0].profiles, [expected]);
+    assert_eq!(included.games[0].skipped, 1);
+    assert!(!serde_json::to_string(hint)?.contains("private"));
+
+    let excluded = run(&entries, false)?;
+    entries.push(("Devices/233/Profiles/duplicate.xml", PROFILE));
+    let duplicated = run(&entries, true)?;
+    for rejected in [excluded, duplicated] {
+        let h = &rejected.merged.library.pending_switches[0];
+        assert!(h.suggestion.is_none());
+        assert_eq!(h.target.model, 233);
+        assert!(rejected.games[0].profiles.is_empty());
+        assert_eq!(rejected.games[0].skipped, 2);
+        assert!(
+            rejected
+                .warnings
+                .iter()
+                .any(|w| w.contains("Missing or ambiguous"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn one_account_stages_only_the_basename_with_resolved_local_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("account");

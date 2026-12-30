@@ -316,7 +316,13 @@ impl State {
 pub(super) fn device_name(model: u16) -> String {
     PRODUCTS.get(&model).map_or_else(
         || trf!("Device {0}", format_args!("{model:04X}")),
-        |p| p.name.to_string(),
+        |p| {
+            if p.variant == "BLE" {
+                format!("{} · {}", p.name, tr("Bluetooth Low Energy"))
+            } else {
+                p.name.to_string()
+            }
+        },
     )
 }
 impl App {
@@ -344,9 +350,7 @@ impl App {
             let Some(game) = self.game_links().get(key).filter(|g| !g.removed) else {
                 continue;
             };
-            if game.local_inputs().any(|keys| keys.model == model)
-                && self.linked_claims(key, game, pid)
-            {
+            if game.uses_local_device(model) && self.linked_claims(key, game, pid) {
                 return true;
             }
             if game.devices.contains_key(&model) && !self.games.overridden_slot(model, key) {
@@ -754,7 +758,7 @@ impl App {
                 }
                 if let Some(key) = item
                     .local_inputs()
-                    .find(|key| item.devices.contains_key(&key.model))
+                    .find(|key| item.devices.contains_key(&key.device_model()))
                 {
                     d.error = format!(
                         "Choose either a local profile or an onboard slot for {}.",

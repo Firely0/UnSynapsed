@@ -153,7 +153,9 @@ impl Owner {
         self.count_links(&app.library, app.game_links())
     }
     fn count_links(&self, library: &Library, games: &crate::games::Games) -> usize {
-        let m = self.group.model();
+        let Some(m) = self.group.link_id() else {
+            return 0;
+        };
         games
             .values()
             .filter(|g| !g.removed && crate::ui::games::profile_linked(g, library, m, &self.name))
@@ -194,7 +196,7 @@ impl App {
         Some(Owner {
             group,
             pid,
-            source: Source::capture(self, group.model(), endpoint),
+            source: Source::capture(self, group.editor_pid(), endpoint),
             slot_id,
             slot,
             name: name.into(),
@@ -256,7 +258,9 @@ impl App {
             button(ui, Item::Add, tr("Add"), true);
             button(ui, Item::Import, tr("Import"), true);
             ui.separator();
-            let title = if count == 0 {
+            let title = if group.link_id().is_none() {
+                tr("Linked Games").into()
+            } else if count == 0 {
                 tr("Link Games").into()
             } else {
                 trf!("Linked Games ({0})", count)
@@ -352,8 +356,16 @@ impl App {
                 Group::Dedicated(_) => self.import_profiles(),
             },
             Item::Export => self.export_profile_file(pid, &owner.name),
+            Item::Games if group.link_id().is_some() => {
+                self.open_profile_games(group.editor_pid(), owner.source, owner.name);
+            }
             Item::Games => {
-                self.open_profile_games(group.model(), owner.source, owner.name);
+                // The Bluetooth editor cannot add links for a dedicated
+                // Naga profile just because the two names are equal.
+                self.go(Screen::LinkedDevices);
+                if self.page == Screen::LinkedDevices {
+                    self.leave_profile_games();
+                }
             }
             Item::Rename => {
                 self.profile_menu.rename = Some(Rename {

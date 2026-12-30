@@ -157,27 +157,6 @@ impl Portable {
 
     /// Never add members to a local bank by name alone. An exact prior
     /// import can be reused, otherwise allocate one new bank for all members.
-    pub(super) fn resolve_banks(
-        &mut self,
-        lib: &Library,
-        messages: &mut Vec<String>,
-    ) -> Result<()> {
-        // Shared files carry no pending local profile switches. A bank
-        // awaiting a decision is a different bank even if its keys match.
-        let pending = lib
-            .pending_switches
-            .iter()
-            .filter(|h| h.source.model == self.model)
-            .map(|h| h.source.name.as_str())
-            .collect::<BTreeSet<_>>();
-        self.resolve_banks_with(
-            lib,
-            |_, name| !pending.contains(name),
-            |base, bank| {
-                messages.push(format!("Keymaps · {base} → {bank}"));
-            },
-        )
-    }
     pub(super) fn resolve_banks_with(
         &mut self,
         lib: &Library,

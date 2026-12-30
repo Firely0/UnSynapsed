@@ -92,9 +92,8 @@ impl App {
         let mut next = self.library.clone();
         reset(&mut next, owner.group, name, all)?;
         self.commit_library(next)?;
-        self.edit_local_approvals(model, |a| a.follow(name, None));
-        self.follow_active_profile(model, name, None);
-        self.forget_local_activation(model, name);
+        self.follow_active_profile(owner.group, name, None);
+        self.forget_local_activation(owner.group, name);
         match owner.group {
             Group::Dedicated(target) => {
                 if all {
@@ -110,6 +109,7 @@ impl App {
                 }
             }
             Group::Catalog(_) => {
+                self.edit_local_approvals(model, |a| a.follow(name, None));
                 if all {
                     self.follow_restore_settings(model, name, None);
                     self.product.forget_profile(model, name, true);

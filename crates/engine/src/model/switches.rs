@@ -30,9 +30,8 @@ impl Local {
                     }
                     && p.name == self.name
             }),
-            model => lib
-                .products
-                .get(&model)
+            editor => crate::catalog::Product::catalog_model(editor)
+                .and_then(|model| lib.products.get(&model))
                 .is_some_and(|p| p.entries.contains_key(&self.name)),
         }
     }
@@ -122,7 +121,9 @@ impl Hint {
                         }
             }
             Button::Catalog { input, shift } => {
-                let Some(p) = lib.products.get(&self.source.model) else {
+                let Some(p) = crate::catalog::Product::catalog_model(self.source.model)
+                    .and_then(|model| lib.products.get(&model))
+                else {
                     return false;
                 };
                 if p.entries

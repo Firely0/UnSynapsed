@@ -263,7 +263,7 @@ fn catalog_models(docs: &[Value], warnings: &mut Vec<String>) -> (BTreeSet<u16>,
             continue;
         }
         match PRODUCTS.get(&pid) {
-            Some(p) if p.model == pid && can_import(p) => {
+            Some(p) if Product::catalog_model(pid).is_some() && can_import(p) => {
                 models.insert(pid);
             }
             Some(p) if p.model != pid => warnings.push(format!(

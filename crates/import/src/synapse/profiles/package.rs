@@ -60,6 +60,9 @@ impl Envelope {
 
 #[derive(Clone)]
 pub struct Package {
+    // A transport-specific catalog editor can share the same model key
+    // used by the dedicated editor. The source determines which one.
+    editor: u16,
     profiles: Vec<Value>,
     macros: Vec<Value>,
 }
@@ -270,17 +273,22 @@ pub(in crate::synapse) fn apply_choices(macros: &mut [Value], options: &Options)
 }
 
 impl Package {
+    pub(crate) fn editor(&self) -> u16 {
+        self.editor
+    }
+
     pub fn open(data: &[u8], options: &mut Options) -> Result<Self> {
         let doc: Document = serde_json::from_slice(data)?;
-        let product = PRODUCTS
-            .get(&doc.product_id)
+        let pid = crate::profile_file::editor_pid(doc.product_id)
             .context("This file targets an unknown device")?;
-        let pid = product.model;
+        let product = PRODUCTS
+            .get(&pid)
+            .context("This file targets an unknown device")?;
         ensure!(
-            matches!(pid, WIRED | DOCK) || PRODUCTS.get(&pid).is_some_and(can_import),
+            matches!(pid, WIRED | DOCK) || can_import(product),
             "This model has no readable profile fields"
         );
-        options.model = pid;
+        options.model = product.model;
         ensure!(
             !doc.profiles.is_empty() && doc.profiles.len() <= 512,
             "Invalid number of profiles"
@@ -323,7 +331,11 @@ impl Package {
             options.warnings.join("\n")
         );
         suggest_display(options);
-        Ok(Self { profiles, macros })
+        Ok(Self {
+            editor: pid,
+            profiles,
+            macros,
+        })
     }
     pub fn merge(
         self,
@@ -345,7 +357,7 @@ impl Package {
             if !choice.enabled {
                 continue;
             }
-            apply_assignments(&mut data, options.model, choice);
+            apply_assignments(&mut data, self.editor, choice);
             records.push(records::Record {
                 scope: Default::default(),
                 data,
@@ -356,7 +368,7 @@ impl Package {
         apply_choices(&mut self.macros, options)?;
         let mut batch = Batch::new(lib, choices);
         batch.fields = review;
-        let pid = options.model;
+        let pid = self.editor;
         batch.links.register(pid, &records);
         if matches!(pid, WIRED | DOCK) {
             let target = if pid == WIRED {

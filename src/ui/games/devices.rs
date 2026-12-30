@@ -172,13 +172,12 @@ impl Part {
         !game.removed
             && match self {
                 Self::Input(key, mouse) => {
-                    !game.devices.contains_key(&key.model)
-                        && !game.local_inputs().any(|k| k.model == key.model)
+                    !game.devices.contains_key(&key.device_model())
+                        && !game.uses_local_device(key.device_model())
                         && (!mouse || game.mouse.is_none())
                 }
                 Self::Slot(model, _) => {
-                    !game.devices.contains_key(model)
-                        && !game.local_inputs().any(|k| k.model == *model)
+                    !game.devices.contains_key(model) && !game.uses_local_device(*model)
                 }
                 Self::Lighting(target, _) => {
                     !game.profile_lighting.contains_key(target) && !game.scenes.contains_key(target)

@@ -1,10 +1,10 @@
 //! Read and review are separate from committing to the local library.
 use super::*;
 use crate::catalog::PRODUCTS;
-use crate::profile_file::File;
+use crate::profile_file::{File, backup::catalog_pid, editor_pid};
 use crate::ui::{
     file_browser::{Browser, Kind},
-    games::device_name,
+    profiles::editor_name,
 };
 use std::collections::BTreeMap;
 mod contents;
@@ -228,13 +228,8 @@ impl Picker {
             tr("Import profiles")
         };
         heading(ui, title);
-        if let Some(model) = self
-            .file
-            .as_ref()
-            .map(|f| f.options.model)
-            .or(self.expected)
-        {
-            ui.add(Label::new(device_name(model)).wrap());
+        if let Some(model) = self.file.as_ref().map(File::editor).or(self.expected) {
+            ui.add(Label::new(editor_name(model)).wrap());
         }
         let mut ok = false;
         let limit = (ui.ctx().content_rect().height() - 194.).clamp(122., 540.);
@@ -349,20 +344,20 @@ const STALE_PROFILE: &str = "This profile is missing or its name is ambiguous. R
 // Resolve only an existing local entry. In particular, a device page can show
 // “Default” before this model has ever saved a profile.
 fn saved_profile(lib: &Library, pid: u16, name: &str) -> Option<u16> {
-    let model = PRODUCTS.get(&pid)?.model;
+    let editor = editor_pid(pid)?;
     if name.trim().is_empty() {
         return None;
     }
-    let target = match model {
+    let target = match editor {
         WIRED => Target::Mouse,
         DOCK => Target::Dock,
         _ => {
             return lib
                 .products
-                .get(&model)?
+                .get(&PRODUCTS.get(&editor)?.model)?
                 .entries
                 .contains_key(name)
-                .then_some(model);
+                .then_some(editor);
         }
     };
     if Profile::reserved_name(name) {
@@ -373,7 +368,7 @@ fn saved_profile(lib: &Library, pid: u16, name: &str) -> Option<u16> {
         .iter()
         .filter(|p| p.target == target && p.name == name);
     matches.next()?;
-    matches.next().is_none().then_some(model)
+    matches.next().is_none().then_some(editor)
 }
 
 fn saved_models(lib: &Library) -> Vec<(String, u16)> {
@@ -381,13 +376,19 @@ fn saved_models(lib: &Library) -> Vec<(String, u16)> {
         .products
         .iter()
         .filter(|(_, p)| !p.entries.is_empty())
-        .map(|(m, _)| *m)
+        .filter_map(|(&model, _)| {
+            let pid = catalog_pid(model);
+            PRODUCTS
+                .get(&pid)
+                .filter(|p| !p.dedicated() && p.model == model)
+                .map(|_| pid)
+        })
         .chain(lib.profiles.iter().filter_map(|p| match p.target {
             Target::Mouse => Some(WIRED),
             Target::Dock => Some(DOCK),
             Target::V2 => None,
         }))
-        .map(|m| (device_name(m), m))
+        .map(|m| (editor_name(m), m))
         .collect::<Vec<_>>();
     devices.sort();
     devices.dedup();
@@ -407,9 +408,9 @@ impl App {
     pub(in crate::ui) fn import_profile_file(&mut self, pid: u16) {
         if self.load_error.is_none()
             && !self.import_modal()
-            && let Some(p) = PRODUCTS.get(&pid)
+            && let Some(editor) = editor_pid(pid)
         {
-            self.imports.dialog = Some(Picker::import(Some(p.model)));
+            self.imports.dialog = Some(Picker::import(Some(editor)));
             self.desk.more = false;
         }
     }
@@ -445,10 +446,10 @@ impl App {
     pub(in crate::ui) fn profile_file_buttons(&mut self, ui: &mut Ui, pid: Option<u16>) -> bool {
         let model = match pid {
             Some(pid) => {
-                let Some(p) = PRODUCTS.get(&pid) else {
+                let Some(editor) = editor_pid(pid) else {
                     return false;
                 };
-                Some(p.model)
+                Some(editor)
             }
             None => None,
         };
@@ -773,6 +774,38 @@ mod tests {
     }
 
     #[test]
+    fn exporting_a_bluetooth_profile_never_falls_back_to_the_dedicated_mouse() -> Result<()> {
+        use crate::ui::switching::NAGA_BLE;
+        let mut app = App::workspace(&Context::default());
+        app.library.profiles.push(Profile {
+            name: "Work".into(),
+            ..Default::default()
+        });
+        assert!(!app.can_export_profile(NAGA_BLE, "Work"));
+        app.library
+            .products
+            .entry(WIRED)
+            .or_default()
+            .entries
+            .insert("Work".into(), Default::default());
+        let editors = saved_models(&app.library);
+        assert!(editors.contains(&(editor_name(WIRED), WIRED)));
+        assert!(editors.contains(&(editor_name(NAGA_BLE), NAGA_BLE)));
+        assert_ne!(editor_name(WIRED), editor_name(NAGA_BLE));
+        assert!(app.can_export_profile(NAGA_BLE, "Work"));
+        app.export_profile_file(NAGA_BLE, "Work");
+        let selected = picker(app.imports.dialog.take().unwrap())?;
+        assert_eq!(selected.file.as_ref().unwrap().editor(), NAGA_BLE);
+        app.library.products.remove(&WIRED);
+        assert!(matches!(
+            selected.next(Action::CheckFile, &app.library, route(WIRED).model),
+            Dialog::Message(_)
+        ));
+        assert!(app.can_export_profile(DONGLE, "Work"));
+        Ok(())
+    }
+
+    #[test]
     fn profile_file_actions_stay_within_the_model_and_recheck_names() -> Result<()> {
         let mut app = App::workspace(&Context::default());
         let alias = 0x00a8;
@@ -786,7 +819,9 @@ mod tests {
             app.import_profile_file(device.pid);
             assert!(matches!(
                 app.imports.dialog.take(),
-                Some(Dialog::Profiles(p)) if p.expected == Some(device.model)
+                Some(Dialog::Profiles(p)) if p.expected == Some(if device.pid == crate::ui::switching::NAGA_BLE {
+                    device.pid
+                } else { device.model })
             ));
         }
         assert!(!app.can_export_profile(0xffff, "Default"));

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     bindings::{Step, switch::Action},
-    ui::{games::device_name, switching::saved_slot},
+    ui::{profiles::editor_name, switching::saved_slot},
 };
 use std::collections::BTreeSet;
 
@@ -30,10 +30,10 @@ impl Review {
     ) -> Option<Box<Self>> {
         // Resolve only names whose slot survived the rename with exactly
         // the same key. A missing or replaced slot needs manual selection.
-        let model = group.model();
-        let local_model = group != Group::Dedicated(Target::V2);
+        let model = group.editor_pid();
+        let local_model = group.link_id();
         let mut removed_keys = BTreeSet::new();
-        if local_model {
+        if let Some(model) = local_model {
             desktop.global.retain(|link| {
                 if let Some(key) = link.local_switch_trigger(model, old) {
                     removed_keys.insert(key);
@@ -80,9 +80,8 @@ impl Review {
         for m in &mut after.macros {
             for step in &mut m.steps {
                 let Step::Switch(action) = step else { continue };
-                if local_model
-                    && let Action::Local(saved) = action.as_ref()
-                    && saved.model == model
+                if let Action::Local(saved) = action.as_ref()
+                    && Some(saved.model) == local_model
                     && saved.name == old
                 {
                     **action = saved.unapproved(new);
@@ -131,10 +130,11 @@ impl Review {
             callers.remove(name);
         }
         callers.retain(|n| !local.contains(n));
+        let editor = editor_name(group.editor_pid());
         Some(Box::new(Self {
             title: match new {
-                Some(new) => format!("{} · {old} → {new}", device_name(model)),
-                None => format!("{} · {old}", device_name(model)),
+                Some(new) => format!("{editor} · {old} → {new}"),
+                None => format!("{editor} · {old}"),
             },
             removing: new.is_none(),
             local,

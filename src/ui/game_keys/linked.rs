@@ -110,25 +110,22 @@ impl App {
             );
         }
         for (&model, set) in &self.library.products {
-            if model == WIRED {
+            let Some(editor) = crate::catalog::Product::catalog_editor(model) else {
                 continue;
-            }
+            };
             // A receiver or Bluetooth connection can have a different pair
             // backend than USB. The final plan still rejects ambiguous units.
-            let Some(p) = self
+            let p = self
                 .hardware
                 .connected
                 .iter()
                 .filter_map(|pid| PRODUCTS.get(pid))
-                .find(|p| p.model == model)
-                .or_else(|| PRODUCTS.get(&model))
-            else {
-                continue;
-            };
+                .find(|p| p.model == model && !p.dedicated() && p.variant != "Shared")
+                .unwrap_or(editor);
             for profile in set.entries.keys() {
                 if assignments::linkable_profile(p, mouse, set, profile) {
                     result.push(LocalKeys {
-                        model,
+                        model: editor.pid,
                         profile: profile.clone(),
                     });
                 }
@@ -243,12 +240,14 @@ impl App {
                 )?,
             )
         } else {
+            let model = crate::catalog::Product::catalog_model(key.model)
+                .context("Choose another profile")?;
             let mut ready = self
                 .hardware
                 .connected
                 .iter()
                 .filter_map(|pid| PRODUCTS.get(pid))
-                .filter(|p| p.model == key.model);
+                .filter(|p| p.model == model && !p.dedicated() && p.variant != "Shared");
             let p = ready.next().context(if mouse {
                 "Connect the mouse first"
             } else {
@@ -258,7 +257,7 @@ impl App {
             let set = self
                 .library
                 .products
-                .get(&key.model)
+                .get(&model)
                 .context("Choose another profile")?;
             ensure!(
                 assignments::linkable_profile(p, mouse, set, &key.profile),
@@ -359,7 +358,7 @@ impl App {
             .chain(game.mouse.iter().map(|k| (k, true)))
         {
             ensure!(
-                models.insert(key.model),
+                models.insert(key.device_model()),
                 "Choose one input profile per device."
             );
             let (pid, next) = self

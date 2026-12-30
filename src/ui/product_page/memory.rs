@@ -308,7 +308,8 @@ impl App {
             Ok(Response::Exported(inv, snapshot, warnings)) => {
                 if visible && self.product.memory.open && inv.pid == pid {
                     self.product.memory.open = false;
-                    self.export_snapshot(*snapshot, PRODUCTS[&pid].model, warnings);
+                    let editor = crate::profile_file::backup::catalog_pid(PRODUCTS[&pid].model);
+                    self.export_snapshot(*snapshot, editor, warnings);
                 }
                 return;
             }

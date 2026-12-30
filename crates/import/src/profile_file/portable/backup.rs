@@ -78,9 +78,15 @@ pub enum Kind {
     Scene,
 }
 
+/// Canonical catalog editor. A dedicated product may have a separate
+/// catalog connection for its Bluetooth drafts.
+pub fn catalog_pid(model: u16) -> u16 {
+    policy::product(model).map_or(model, |p| p.pid)
+}
+
 impl Kind {
     pub(crate) fn catalog(model: u16) -> Self {
-        Self::Profile(policy::product(model).map_or(model, |p| p.pid))
+        Self::Profile(catalog_pid(model))
     }
 
     fn profile(model: u16, item: &Item) -> Self {

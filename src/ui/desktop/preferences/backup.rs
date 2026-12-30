@@ -478,10 +478,7 @@ pub(super) fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
     }
     for row in report.rows.iter().skip(*page * PAGE).take(PAGE) {
         let kind = match row.kind {
-            Kind::Profile(pid) if PRODUCTS.get(&pid).is_some_and(|p| p.variant == "BLE") => {
-                format!("{} · {}", device_name(pid), tr("Bluetooth Low Energy"))
-            }
-            Kind::Profile(model) => device_name(model),
+            Kind::Profile(pid) => crate::ui::profiles::editor_name(pid),
             Kind::Macro => tr("Macro").to_owned(),
             Kind::Scene => tr("Lighting").to_owned(),
         };

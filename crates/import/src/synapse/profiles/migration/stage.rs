@@ -35,7 +35,7 @@ fn suggestion(
     };
     for &i in &game.profiles {
         if let Some(mut p) = profiles.get(i).cloned().flatten()
-            && let Some(name) = names.get(&(Kind::catalog(p.model), p.name.clone()))
+            && let Some(name) = names.get(&(Kind::Profile(p.model), p.name.clone()))
         {
             p.name.clone_from(name);
             result.profiles.push(p);
@@ -125,11 +125,11 @@ impl Source {
             // Names can repeat even between two valid records. Preserve
             // both IDs before comparing either with existing local names.
             let mut data = row.data.clone();
-            data["name"] = unique(labels.entry(row.model).or_default(), &row.name, 512)?.into();
+            data["name"] = unique(labels.entry(row.editor).or_default(), &row.name, 512)?.into();
             if PRODUCTS[&row.pid].family == "Mouse" {
                 protect_primary(&data, &batch.names, &mut roots);
             }
-            keys.push(Some((row.model, row.id.clone())));
+            keys.push(Some((row.editor, row.id.clone())));
             groups.entry(row.pid).or_default().push(records::Record {
                 scope: Default::default(),
                 data: records::validated(data)?,
@@ -140,7 +140,8 @@ impl Source {
             checkpoint(&cancel)?;
             let p = &PRODUCTS[&pid];
             ensure!(can_import(p), doc::INVALID);
-            batch.links.register(p.model, &records);
+            let editor = Product::catalog_editor(p.model).context(doc::INVALID)?;
+            batch.links.register(editor.pid, &records);
             // The catalog normally starts a new editor with a Default
             // profile. Keep a private placeholder instead, so "Default"
             // from the source cannot be confused with an empty template.
@@ -166,7 +167,7 @@ impl Source {
         });
         let profiles = keys
             .into_iter()
-            .map(|key| key.and_then(|(model, id)| batch.links.staged(model, &id)))
+            .map(|key| key.and_then(|(editor, id)| batch.links.staged(editor, &id)))
             .collect::<Vec<_>>();
         batch.links_done()?;
         macros::retain(&mut batch.out, roots, &self.folders)?;
@@ -199,7 +200,7 @@ impl Source {
         for row in &mut fields.profiles {
             if let Some(source) = &row.destination {
                 row.destination = names
-                    .get(&(Kind::catalog(row.model), source.clone()))
+                    .get(&(Kind::Profile(row.model), source.clone()))
                     .cloned();
             }
         }

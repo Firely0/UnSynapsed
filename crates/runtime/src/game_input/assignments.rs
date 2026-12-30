@@ -172,6 +172,10 @@ impl Config {
             return Ok(config);
         };
         let row = FunctionRow::for_profile(p, Some((set, &set.selected)), None);
+        let physical_row = p
+            .controls
+            .iter()
+            .any(|c| matches!(c, crate::catalog::Control::FunctionRow { .. }));
         let layers = set.entries.get(&set.selected).context("Select a profile")?;
         if let Some(s) = sources
             && !software_only
@@ -264,31 +268,20 @@ impl Config {
                 }
                 continue;
             }
-            if row.multimedia
-                && let Some(label) = row.media(p, b, false)
-            {
-                // On older boards the media bank is a software mapping.
-                if !p
-                    .controls
-                    .iter()
-                    .any(|c| matches!(c, crate::catalog::Control::FunctionRow { .. }))
-                {
-                    let result = defaults::binding(p.model, &b.id, true)
-                        .map(|binding| Assignment {
-                            binding,
-                            name: None,
-                        })
-                        .filter(|a| {
-                            matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::Media)
-                        })
-                        .is_some_and(|a| {
-                            table.add(key, false, &b.label, &a, macros, false).is_ok()
-                        });
-                    if !result {
-                        table
-                            .skipped
-                            .push(format!("{} · {label} needs a system function", b.label))
-                    }
+            let media = row.media(p, b, false);
+            // On older boards the media bank is a software mapping.
+            if !physical_row && let Some(label) = media {
+                let result = defaults::binding(p.model, &b.id, true)
+                    .map(|binding| Assignment {
+                        binding,
+                        name: None,
+                    })
+                    .filter(|a| matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::Media))
+                    .is_some_and(|a| table.add(key, false, &b.label, &a, macros, false).is_ok());
+                if !result {
+                    table
+                        .skipped
+                        .push(format!("{} · {label} needs a system function", b.label))
                 }
             }
             // The two legacy mouse pads share the number-key backend.
@@ -320,7 +313,11 @@ impl Config {
                 } else {
                     b.label.clone()
                 };
-                if let Err(e) = table.add(key, shift, &label, a, macros, pass) {
+                // Firmware processes Fn before the host receives F1–F12. Use the selected
+                // bank without requiring a second modifier. Never promote a Hypershift key.
+                let firmware_fn =
+                    physical_row && media.is_some() && a.binding.kind != ActionKind::HyperShift;
+                if let Err(e) = table.add(key, shift && !firmware_fn, &label, a, macros, pass) {
                     table.skipped.push(format!("{} · {e}", b.label));
                 } else if a.binding.kind == ActionKind::HyperShift {
                     modifiers.push((key, table.labels.len() - 1));
@@ -1472,6 +1469,52 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn a_hardware_fn_switch_dispatches_only_the_selected_f_key_bank() -> Result<()> {
+        for pid in [0x02c2, 0x02c4] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let name = set.selected.clone();
+            let keys = set.entries.get_mut(&name).unwrap();
+            for n in 1..=12 {
+                let id = format!("KEY_F{n}");
+                keys[0].insert(id.clone(), assigned(ActionKind::Shortcut, 5));
+                keys[1].insert(id, assigned(ActionKind::Shortcut, 6));
+            }
+            for function in [false, true] {
+                if function {
+                    set.settings
+                        .entry(name.clone())
+                        .or_default()
+                        .entry(pid)
+                        .or_default()
+                        .insert(
+                            "Function Key Primary".into(),
+                            crate::catalog::Value::Toggle(true),
+                        );
+                }
+                let config = Config::linked(p, &set, &[], Sources::default())?;
+                assert_eq!(config.assigned().len(), 12);
+                assert!(config.skipped().is_empty());
+                assert_eq!(config.presses(5), function);
+                assert_eq!(config.presses(6), !function);
+                for key in 58..=69 {
+                    assert!(matches!(
+                        config.assignments.routing[&key],
+                        [Some(Output::Program(_)), None]
+                    ));
+                }
+            }
+            set.settings.clear();
+            set.entries.get_mut(&name).unwrap()[1]
+                .insert("KEY_F1".into(), assigned(ActionKind::HyperShift, 0));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(!config.uses(58));
+            assert_eq!(config.skipped().len(), 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn legacy_function_row_keeps_native_and_custom_banks_separate() -> Result<()> {
         let p = &PRODUCTS[&0x233];

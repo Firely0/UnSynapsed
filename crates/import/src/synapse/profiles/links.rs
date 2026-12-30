@@ -39,11 +39,9 @@ pub(super) fn reference(model: u16, row: &Value) -> Option<Reference> {
             if pid == 0 {
                 return None;
             }
-            let model = if pid == DONGLE {
-                WIRED
-            } else {
-                crate::catalog::PRODUCTS.get(&pid).map_or(pid, |p| p.model)
-            };
+            // A matching GUID in a different editor cannot supply this
+            // target. Keep unknown PIDs available for manual review only.
+            let model = crate::profile_file::editor_pid(pid).unwrap_or(pid);
             (model, &inter["profileNavigationGroup"])
         }
         _ => return None,

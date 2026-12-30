@@ -227,7 +227,7 @@ impl Report {
             .pending_switches
             .iter()
             .filter(|h| {
-                h.source.model == owner.group.model()
+                owner.group.link_id() == Some(h.source.model)
                     && h.source.name == owner.name
                     && h.vacant(&app.library)
             })
