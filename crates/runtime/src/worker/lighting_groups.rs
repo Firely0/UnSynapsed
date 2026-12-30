@@ -1005,7 +1005,7 @@ impl Session {
         use anyhow::ensure;
         let mut report = Report::default();
         let turns = &request.turns;
-        if let Some((pid, expected)) = request.targets.dedicated {
+        if let Some((pid, expected, unit)) = request.targets.dedicated {
             let Some(connection) = ROUTES.iter().find(|r| r.id == pid) else {
                 report.errors.push("Unknown lighting connection".to_owned());
                 return report;
@@ -1018,10 +1018,8 @@ impl Session {
                     continue;
                 }
                 let result = (|| {
-                    #[cfg(windows)]
-                    self.require_app_lighting(connection.pid)?;
+                    self.dedicated_lighting_source(pid, Some(unit))?;
                     let l = self.link.as_mut().context("Mouse disconnected")?;
-                    ensure!(l.pid == pid, "Active mouse changed");
                     let slot = self.live.brightness_slot(l, expected)?;
                     self.games.stop_target(target);
                     self.live.stop_game(l, target)?;
@@ -1317,7 +1315,7 @@ mod tests {
             turns.push(backlight::Action::Toggle);
             let report = session.global_brightness(Request {
                 targets: Targets {
-                    dedicated: Some((pid, slot)),
+                    dedicated: Some((pid, slot, arrivals[&DOCK])),
                     ..Default::default()
                 },
                 turns,
@@ -1664,6 +1662,45 @@ mod tests {
         }
     }
     #[test]
+    fn dedicated_brightness_checks_both_windows_owners_and_receiver_arrival() -> Result<()> {
+        let (mut session, group) = ambient_pair()?;
+        let unit = session.arrivals[&DOCK];
+        let req = || {
+            let mut turns = Turns::default();
+            turns.push(backlight::Action::Toggle);
+            Request {
+                targets: Targets {
+                    dedicated: Some((group.pid, group.slot, unit)),
+                    ..Default::default()
+                },
+                turns,
+            }
+        };
+        let levels = |session: &mut Session| {
+            let link = session.link.as_mut().unwrap();
+            [1, DOCK_ZONE].map(|id| link.read_light_raw(id, 0).unwrap())
+        };
+        let original = levels(&mut session);
+        #[cfg(windows)]
+        for owner in [DONGLE, DOCK] {
+            for state in [Owner::Windows, Owner::Unverified] {
+                session.owners.insert(owner, state);
+                let report = session.global_brightness(req());
+                assert!(report.applied.is_empty(), "{owner:04x} {state:?}");
+                assert_eq!(levels(&mut session), original);
+            }
+            session.owners.insert(owner, Owner::App);
+        }
+        session.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 2));
+        assert!(session.global_brightness(req()).applied.is_empty());
+        assert_eq!(levels(&mut session), original);
+        session.arrivals.insert(DOCK, unit);
+        assert_eq!(session.global_brightness(req()).applied.len(), 2);
+        assert_ne!(levels(&mut session), original);
+        Ok(())
+    }
+
+    #[test]
     fn global_dial_checks_the_link_and_slot_and_leaves_stored_profiles_alone() -> Result<()> {
         let mut l = crate::simulation::mock(false);
         let pid = l.pid;
@@ -1683,8 +1720,11 @@ mod tests {
                 .collect::<Result<Vec<_>>>()
         };
         let original = levels(&mut l)?;
+        let unit = Unit::new(route(pid).pid, b"source", 1);
         let mut session = Session {
             link: Some(l),
+            usb: vec![unit.pid],
+            arrivals: [(unit.pid, unit)].into(),
             ..Default::default()
         };
         let req = |n| {
@@ -1692,7 +1732,7 @@ mod tests {
             assert!(turns.push(backlight::Action::Toggle));
             Request {
                 targets: Targets {
-                    dedicated: Some((pid, n)),
+                    dedicated: Some((pid, n, unit)),
                     ..Default::default()
                 },
                 turns,

@@ -18,7 +18,14 @@ enum Change {
     LevelOnReturn,
 }
 
-fn after_wake(studio: bool, change: Change, render: bool) -> Result<(bool, usize)> {
+#[derive(PartialEq)]
+enum Next {
+    Stop,
+    Frame,
+    Brightness,
+}
+
+fn after_wake(studio: bool, change: Change, next: Next) -> Result<(bool, usize)> {
     let wake = Rc::new(Cell::new(false));
     let resumed = wake.clone();
     let restoring = Rc::new(Cell::new(false));
@@ -164,7 +171,28 @@ fn after_wake(studio: bool, change: Change, render: bool) -> Result<(bool, usize
         matches!(change, Change::NamedBank | Change::RadioSlot)
     );
     restoring.set(true);
-    let result = if render {
+    if next == Next::Brightness {
+        // A dial request can arrive ahead of the first post-wake frame.
+        live.invalidate();
+        let mut turns = crate::brightness::Turns::default();
+        turns.push(crate::catalog::backlight::Action::Toggle);
+        let result = live.brightness_slot(&mut link, 2).and_then(|slot| {
+            let scope = crate::brightness::Scope {
+                pid: DOCK,
+                slot: Some(slot),
+                turns: &turns,
+            };
+            live.brightness(
+                &mut link,
+                Target::Mouse,
+                None,
+                scope,
+                &mut Default::default(),
+            )
+        });
+        return Ok((matches!(result, Ok(Some(0))), writes.get()));
+    }
+    let result = if next == Next::Frame {
         live.invalidate();
         live.tick(&mut link, None, &lighting).map(|_| ())
     } else {
@@ -177,23 +205,44 @@ fn after_wake(studio: bool, change: Change, render: bool) -> Result<(bool, usize
 #[test]
 fn a_post_wake_restore_checks_the_original_occupant_on_both_player_paths() -> Result<()> {
     for studio in [true, false] {
-        let (ok, writes) = after_wake(studio, Change::None, false)?;
+        let (ok, writes) = after_wake(studio, Change::None, Next::Stop)?;
         assert!(ok && writes > 0);
         for change in [Change::NamedBank, Change::RadioSlot, Change::DuringRestore] {
             assert_eq!(
-                after_wake(studio, change, false)?,
+                after_wake(studio, change, Next::Stop)?,
                 (false, 0),
                 "studio={studio} change={change:?}"
             );
             if change != Change::DuringRestore {
-                assert_eq!(after_wake(studio, change, true)?, (false, 0));
+                assert_eq!(after_wake(studio, change, Next::Frame)?, (false, 0));
             }
         }
         for change in [Change::ColorOnReturn, Change::LevelOnReturn] {
             // Only the effect SET was authorized. The later change belongs
             // to another controller, including its raw level.
-            assert_eq!(after_wake(studio, change, false)?, (false, 1));
+            assert_eq!(after_wake(studio, change, Next::Stop)?, (false, 1));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn brightness_before_the_next_frame_still_requires_the_same_receiver_and_bank() -> Result<()> {
+    for studio in [true, false] {
+        assert_eq!(
+            after_wake(studio, Change::None, Next::Brightness)?,
+            (true, 1)
+        );
+    }
+    let mut changes = vec![];
+    for studio in [true, false] {
+        for change in [Change::NamedBank, Change::RadioSlot, Change::DuringRestore] {
+            let observed = after_wake(studio, change, Next::Brightness)?;
+            if observed != (false, 0) {
+                changes.push((studio, change, observed));
+            }
+        }
+    }
+    assert!(changes.is_empty(), "{changes:?}");
     Ok(())
 }

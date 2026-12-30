@@ -239,7 +239,7 @@ impl Program {
 /// never add a newly connected device to an already accepted gesture.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Targets {
-    pub dedicated: Option<(u16, u8)>,
+    pub dedicated: Option<(u16, u8, crate::catalog::units::Unit)>,
     pub products: BTreeMap<u16, (crate::catalog::units::Unit, Option<u8>)>,
 }
 impl Targets {

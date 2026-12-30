@@ -143,7 +143,7 @@ struct Scene {
 
 impl Zone {
     fn put(&mut self, l: &mut Link, id: u8, next: Light, raw: u8) -> Result<bool> {
-        self.put_checked(l, id, next, raw, |_, _| Ok(()))
+        self.put_checked(l, id, next, raw, |_| Ok(()))
     }
 
     fn put_checked(
@@ -152,7 +152,7 @@ impl Zone {
         id: u8,
         next: Light,
         raw: u8,
-        verify: impl Fn(&mut Link, bool) -> Result<()>,
+        verify: impl Fn(&mut Link) -> Result<()>,
     ) -> Result<bool> {
         let change_color = !next.matches_effect(&self.last);
         let change_level = raw != self.last_raw;
@@ -171,7 +171,7 @@ impl Zone {
                 disabled: old.disabled,
                 ..next
             };
-            verify(l, false)?;
+            verify(l)?;
             if let Err(e) = cmd::EFFECT.write_on(l, tx(id), data.len() as u8, &data) {
                 // The controller may have applied the request before losing
                 // the reply. Only adopt it if both live registers agree.
@@ -185,7 +185,16 @@ impl Zone {
             self.last = expected;
         }
         if change_level {
-            verify(l, change_color)?;
+            // An acknowledged color alone does not authorize raising or
+            // lowering a level another controller has taken over since.
+            if change_color {
+                let (current, level) = l.read_light_raw(id, 0)?;
+                ensure!(
+                    level == self.last_raw && current.matches_effect(&next),
+                    "Zone {id} changed in another controller"
+                );
+            }
+            verify(l)?;
             if let Err(e) = cmd::BRIGHTNESS.write_on(l, tx(id), 3, &[0, id, raw]) {
                 if l.read_light_raw(id, 0)
                     .is_ok_and(|(v, level)| next.matches_device(&v) && level == raw)
@@ -342,7 +351,33 @@ impl Scene {
             } else {
                 ((u16::from(frame.brightness()) * 255 + 50) / 100) as u8
             };
-            changed += usize::from(z.put(l, id, frame, raw)?);
+            // In particular a dial can run before the first wake frame.
+            // Renew the full receipt after the zone GETs on every level
+            // transition. Color-only animation keeps its normal cadence.
+            let updated = if raw != z.last_raw
+                && let Some(owner) = &self.owner
+            {
+                z.put_checked(l, id, frame, raw, |link| {
+                    owner.connection(link)?;
+                    if owner.dock.is_some() {
+                        ensure!(
+                            owner.dock_status(link)? == Status::Awake,
+                            "Receiver pairings changed. Check the receiver again."
+                        );
+                    }
+                    if let Some(key) = self.slot_key.as_ref().or(owner.bank.as_ref()) {
+                        ensure!(
+                            key.id == slot && link.mouse_key(slot)? == *key,
+                            "The profile changed. Choose the scene again."
+                        );
+                    }
+                    ensure!(link.slot()? == slot, "Lighting slot changed");
+                    Ok(())
+                })?
+            } else {
+                z.put(l, id, frame, raw)?
+            };
+            changed += usize::from(updated);
         }
         Ok(changed)
     }
@@ -373,19 +408,7 @@ impl Scene {
         };
         let mut result = Ok(());
         for (id, mut z) in zones {
-            let original = z.original;
-            let last = z.last_raw;
-            let verify = |link: &mut Link, after_color| {
-                if after_color {
-                    let (current, raw) = link.read_light_raw(id, 0)?;
-                    ensure!(
-                        raw == last && current.matches_effect(&original),
-                        "Zone {id} changed in another controller"
-                    );
-                }
-                verify_source(link)
-            };
-            if let Err(e) = z.put_checked(l, id, z.original, z.raw_level, verify) {
+            if let Err(e) = z.put_checked(l, id, z.original, z.raw_level, verify_source) {
                 result = Err(e)
             }
         }
@@ -424,10 +447,13 @@ impl LiveEffects {
     /// Check the actual link before a dial gesture. Both outputs share its
     /// slot. A stale queued gesture cannot interrupt a newer valid preview.
     pub fn brightness_slot(&mut self, l: &mut Link, expected: u8) -> Result<u8> {
-        let slot = l.verify().and_then(|()| l.slot()).inspect_err(|_| {
-            self.invalidate();
-            self.interrupt_ambient(None, None);
-        })?;
+        let slot = self
+            .verify_live(l)
+            .and_then(|()| l.slot())
+            .inspect_err(|_| {
+                self.invalidate();
+                self.interrupt_ambient(None, None);
+            })?;
         for (_, scene) in self.previews.values_mut() {
             if scene.slot != slot {
                 scene.interrupt_ambient();
@@ -520,22 +546,25 @@ impl LiveEffects {
         let verify = !self.verified(l.pid, now);
         if verify {
             self.invalidate();
-            if l.pid == DOCK {
-                let current = Inventory::read_for_scan(l)?;
-                self.check_dock(&current)?;
-                ensure!(
-                    current.status(DONGLE) == Status::Awake,
-                    "Dock has no matching awake mouse. Check pairing and wake the mouse"
-                );
-                l.verify_sensor()?;
-            } else {
-                l.verify()?;
-            }
+            self.verify_live(l)?;
             self.checked = Some((l.pid, now));
         }
         // A physical profile switch need not generate a host event. Keep this
         // inexpensive check every frame, once across both lighting targets.
         Ok((l.slot()?, verify))
+    }
+
+    fn verify_live(&self, l: &mut Link) -> Result<()> {
+        if l.pid != DOCK {
+            return l.verify();
+        }
+        let current = Inventory::read_for_scan(l)?;
+        self.check_dock(&current)?;
+        ensure!(
+            current.status(DONGLE) == Status::Awake,
+            "Dock has no matching awake mouse. Check pairing and wake the mouse"
+        );
+        l.verify_sensor()
     }
 
     fn check_dock(&self, current: &Inventory) -> Result<()> {

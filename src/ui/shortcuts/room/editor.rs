@@ -152,7 +152,7 @@ fn effective(
         }
     } else {
         let targets = app.brightness_targets();
-        if let Some((pid, _)) = targets.dedicated {
+        if let Some((pid, ..)) = targets.dedicated {
             names.push(studio::output_name(Output::Mouse).to_owned());
             if route(pid).paired().is_some() {
                 names.push(studio::output_name(Output::Dock).to_owned());

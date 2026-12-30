@@ -898,7 +898,10 @@ mod tests {
         let zone = route(link.pid).model.zones[0].0;
         let original = link.read_light_raw(zone, 0).unwrap();
         let saved = link.read_light_raw(zone, 1).unwrap();
+        let unit = Unit::new(DOCK, b"dock", 1);
         let mut s = Session {
+            usb: vec![DOCK],
+            arrivals: [(DOCK, unit)].into(),
             link: Some(link),
             observed_slot: Some(1),
             ..Default::default()
@@ -924,7 +927,7 @@ mod tests {
                 assert!(turns.push(backlight::Action::Up));
                 let report = s.global_brightness(Request {
                     targets: Targets {
-                        dedicated: Some((DOCK, 1)),
+                        dedicated: Some((DOCK, 1, unit)),
                         ..Default::default()
                     },
                     turns,

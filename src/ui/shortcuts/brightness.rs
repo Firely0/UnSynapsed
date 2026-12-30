@@ -51,11 +51,30 @@ impl App {
                 }
             }
         }
+        // Capture the physical receiver too. A reconnect can put a
+        // different mouse on the same editor route and profile number.
+        let dedicated = if self.online && self.snap.slot > 0 {
+            let pid = route(self.pid).pid;
+            self.hardware
+                .lighting_arrival(pid)
+                .filter(|_| self.hardware.allows_lighting(pid))
+                .map(|unit| (self.pid, self.snap.slot, unit))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let dedicated = dedicated.filter(|(id, _, unit)| {
+            // The active connection may be a child of a receiver or a
+            // dock with its own paired mouse. Respect both LampArrays.
+            [Some(unit.pid), route(*id).paired()]
+                .into_iter()
+                .flatten()
+                .all(|pid| {
+                    crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, pid).is_none()
+                })
+        });
         Targets {
-            dedicated: (self.online
-                && self.snap.slot > 0
-                && !self.hardware.lighting_opted_out(route(self.pid).pid))
-            .then_some((self.pid, self.snap.slot)),
+            dedicated,
             products,
         }
     }
@@ -122,6 +141,33 @@ impl App {
 mod tests {
     use super::*;
     use crate::catalog::units::Unit;
+
+    #[test]
+    fn queued_dedicated_brightness_cannot_follow_the_same_pid_after_replug() {
+        let mut app = App::workspace(&Context::default());
+        app.online = true;
+        app.snap.slot = 1;
+        app.pid = DOCK;
+        app.hardware.connected.push(DOCK);
+        let first = Unit::new(DOCK, b"dock", 1);
+        app.hardware.arrivals.insert(DOCK, first);
+        let before = app.brightness_targets();
+        assert!(before.dedicated.is_some());
+        #[cfg(windows)]
+        for owner in [DOCK, route(DOCK).paired().unwrap()] {
+            app.hardware
+                .owners
+                .insert(owner, crate::catalog::dynamic_lighting::Owner::Windows);
+            assert!(app.brightness_targets().dedicated.is_none());
+            app.hardware.owners.remove(&owner);
+        }
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 2));
+        assert_ne!(app.brightness_targets(), before);
+        app.hardware.arrivals.clear();
+        assert!(app.brightness_targets().dedicated.is_none());
+    }
 
     #[test]
     fn queued_brightness_cannot_follow_a_replugged_receiver() {
