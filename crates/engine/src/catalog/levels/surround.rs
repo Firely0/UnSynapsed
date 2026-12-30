@@ -30,6 +30,8 @@ mod pulse;
 #[cfg(any(windows, target_os = "macos"))]
 use native::play;
 #[cfg(target_os = "linux")]
+pub(in crate::catalog) use pulse::connect as local_pulse;
+#[cfg(target_os = "linux")]
 use pulse::play;
 #[cfg(target_os = "linux")]
 pub use pulse::{AppStream, StreamKey, StreamRoutes};

@@ -125,6 +125,9 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
                     .into_iter()
                     .flat_map(|tab| extras(p.model, tab))
                     .collect::<Vec<_>>();
+                if crate::catalog::system::indicators::supported(p.pid) {
+                    words.push(crate::catalog::system::indicators::TITLE);
+                }
                 if pairing_card(p, "Customize") {
                     words.push(PAIRING);
                 }

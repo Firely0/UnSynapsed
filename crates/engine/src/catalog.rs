@@ -1328,7 +1328,7 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if family == "Laptop" && variant == "Main" {
             use system::panel::Field::*;
             controls.extend(
-                [Gpu, Resolution, Trackpad]
+                [Gpu, Resolution, LocalDimming, Trackpad, Startup]
                     .into_iter()
                     .filter(|s| s.available(pid))
                     .map(Control::Laptop),
@@ -3902,6 +3902,50 @@ mod tests {
     }
 
     #[test]
+    fn charge_advisory_needs_an_exact_controller_and_a_recognized_sku_byte() -> Result<()> {
+        let c = Control::System(system::Field::Charge);
+        let mut warnings = 0;
+        for p in PRODUCTS.values().filter(|p| p.controls.contains(&c)) {
+            for sku in (0..=u8::MAX)
+                .map(|byte| vec![byte])
+                .chain([vec![], vec![4, 0]])
+            {
+                let expected = matches!(p.pid, 671 | 672 | 694..=696 | 709..=711 | 736 | 737)
+                    && matches!(sku.as_slice(), [4..=7]);
+                let mut sim = Simulated::default();
+                let writes = sim.writes.clone();
+                sim.values.insert((13, 15, 0, 0), sku);
+                sim.values.insert((7, 18, 0, 0), vec![0xc1]);
+                sim.values.insert((7, 15, 0, 0), vec![4]);
+                let mut l = Link {
+                    pid: p.pid,
+                    io: Box::new(sim),
+                };
+                let old = c.read(&mut l)?;
+                let Value::Optimizer(mut rule) = old else {
+                    unreachable!()
+                };
+                assert_eq!(rule.battery_warning, expected);
+                assert_eq!(rule.limit, 65);
+                assert_eq!(rule.full, system::one_full_charge(p.pid).then_some(true));
+                assert!(!serde_json::to_string(&rule)?.contains("warning"));
+                warnings += usize::from(rule.battery_warning);
+                rule.battery_warning = !expected;
+                assert!(c.change(&mut l, old, Value::Optimizer(rule)).is_err());
+                assert!(writes.borrow().is_empty());
+                if expected {
+                    rule.battery_warning = true;
+                    rule.limit = 70;
+                    c.change(&mut l, old, Value::Optimizer(rule))?;
+                    assert_eq!(*writes.borrow(), [vec![31, 7, 18, 0xc6]]);
+                }
+            }
+        }
+        assert_eq!(warnings, 40);
+        Ok(())
+    }
+
+    #[test]
     fn system_charge_is_global_and_never_replaces_other_power_bits() -> Result<()> {
         use system::Field;
         let c = Control::System(Field::Charge);
@@ -5031,6 +5075,10 @@ mod tests {
             // fixed-color editions cannot display or replace safely.
             sim.values
                 .insert((15, 2, 0, 4), vec![0, 4, 1, 0, 0, 1, 0, 255, 0]);
+        }
+        if system::panel::Field::Startup.available(pid) {
+            sim.values.insert((0, 7, 0, 0), vec![1, 8, 0, 0]);
+            sim.values.insert((15, 24, 0, 0), vec![0]);
         }
         if let Some(spec) = legacy_matrix::find(pid) {
             let (rows, cols) = spec.size;

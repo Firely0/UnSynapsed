@@ -557,6 +557,7 @@ impl App {
                 | Job::CalibrateKeys(_)
                 | Job::Actuation(_)
                 | Job::PowerLight(_)
+                | Job::Indicators(_)
                 | Job::Cooling(_)
                 | Job::Fans(_)
                 | Job::Screen(_)
@@ -1130,6 +1131,7 @@ impl App {
                     generation,
                 } => self.hybrid_power_changed(blocked, generation),
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
+                Reply::Indicators(result) => self.receive_indicators(result),
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
                 Reply::ScreenStatus(pid, value) => {
@@ -2832,6 +2834,7 @@ impl App {
                     use crate::catalog::levels::rates::label;
                     r.edit.as_deref().map_or_else(String::new,|e|trf!("Set {0} from {1} to {2}? Active audio apps may briefly lose sound while this device restarts. The new rate is also saved in this profile.", e.before.name, label(e.before.hz), label(e.next)))
                 }
+                Job::Indicators(command) => Self::indicator_confirmation(*command),
                 Job::PowerLight(r) => trf!(
                     "Use the saved lighting for “{0}” on {1}? The current power source will apply now. Changes to power and idle state will adjust lighting while UnSynapsed runs. Keyboard and lid settings can persist after exit.",
                     r.profile,
@@ -3089,7 +3092,7 @@ impl App {
                             self.current_button_store(plan)
                         } else if matches!(job, Job::ActivateButtons(_)) {
                             activation_current
-                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(..) | Job::StopRate(..) | Job::Wheel(..)) {
+                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Indicators(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(..) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {
                             self.ready()

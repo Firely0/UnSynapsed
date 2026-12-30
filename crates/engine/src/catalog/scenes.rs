@@ -73,6 +73,9 @@ struct Region {
     // Some older controllers reuse the same zone ID for different shapes.
     // This belongs to the checked session, never to a saved lighting profile.
     legacy_size: Option<(u8, u8)>,
+    // Scoped to the same checked backlight and physical arrival as the
+    // panel. No system SKU or serial number enters the lighting snapshot.
+    edition_orange: bool,
 }
 impl Region {
     fn new(tx: u8, id: u8, mask: u16) -> Self {
@@ -82,6 +85,7 @@ impl Region {
             mask,
             shared_argb: false,
             legacy_size: None,
+            edition_orange: false,
         }
     }
     fn verify_legacy(self, link: &mut Link) -> Result<()> {
@@ -617,6 +621,7 @@ impl Panel {
                     mask,
                     shared_argb: shared.is_some(),
                     legacy_size,
+                    edition_orange: super::system::static_frame::edition_backlight(l, tx, zone),
                 };
                 ensure!(zones.insert(zone, r).is_none(), "Ambiguous lighting zone");
                 let frame = r.read(l)?;
@@ -676,6 +681,10 @@ impl Panel {
             self.wiring = Some(Box::new(strips::Wiring::get(values)));
         }
         self
+    }
+    pub(super) fn edition_orange(&self) -> bool {
+        self.map.as_ref().is_some_and(|m| m.id == 1)
+            && self.zones.get(&5).is_some_and(|r| r.edition_orange)
     }
     pub fn port_map(&self) -> Option<crate::studio::layout::Layout> {
         let p = self.map.as_ref()?.ports.as_ref()?;
@@ -2298,6 +2307,45 @@ mod mode_tests;
 mod tests {
     use super::*;
     use crate::{catalog::tests::fake, studio::Timeline};
+    #[test]
+    fn edition_orange_is_an_explicit_single_backlight_gesture() {
+        use crate::catalog::{quick_lighting::Plan, system::static_frame};
+        let pid = 0x029f;
+        let mut backlight = Region::new(31, 5, 0x10f);
+        backlight.edition_orange = true;
+        let lid = Region::new(31, 4, 0x10f);
+        let rows = [
+            (backlight.level(), Value::Brightness(120)),
+            (lid.level(), Value::Brightness(100)),
+        ];
+        let mut panel = Panel {
+            pid,
+            receiver: None,
+            slot: None,
+            wiring: None,
+            zones: [(5, backlight), (4, lid)].into(),
+            map: Some(matrix::Map {
+                id: 1,
+                frames: Err(matrix::FrameIssue::ZonesOnly),
+                ports: None,
+            }),
+        };
+        assert!(Plan::edition_orange(0x02b7, &rows, &panel).is_none());
+        assert!(Plan::edition_orange(pid, &rows[1..], &panel).is_none());
+        if static_frame::edition_candidate(pid) {
+            let plan = Plan::edition_orange(pid, &rows, &panel).unwrap();
+            assert!(plan.confirmation().contains("#FF6000"));
+            assert!(plan.write_only());
+            assert!(plan.observed_edits().is_empty());
+            assert!(plan.live_edits().is_empty());
+        }
+        panel.map.as_mut().unwrap().id = 9;
+        assert!(Plan::edition_orange(pid, &rows, &panel).is_none());
+        panel.map.as_mut().unwrap().id = 1;
+        panel.zones.get_mut(&5).unwrap().edition_orange = false;
+        assert!(Plan::edition_orange(pid, &rows, &panel).is_none());
+    }
+
     pub(super) fn fixture() -> Result<(Group, Panel, Player)> {
         let routes = radio::Routes::new();
         let mut l = fake(0xf2c);

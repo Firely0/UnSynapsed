@@ -771,6 +771,8 @@ mod tests {
                 "Chroma logo effect",
                 "Read the charge settings again before editing. The one-time charge status is unavailable.",
                 "This laptop has a single native display mode",
+                "This display does not support local dimming",
+                "Read the laptop to check for Mini LED local dimming.",
                 "Battery Saver is unavailable. Check the laptop model and installed firmware.",
                 support,
             ] {

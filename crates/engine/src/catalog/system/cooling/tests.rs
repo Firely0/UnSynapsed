@@ -225,6 +225,47 @@ fn source_and_mode_limits_are_per_device() {
     assert!(mode(711, 1, true).is_err());
 }
 #[test]
+fn every_ac_and_battery_mode_round_trips_in_its_own_bank_only() -> Result<()> {
+    use profile::Plan;
+    let mut accepted = [0; 2];
+    let mut alt_battery = 0;
+    for (&pid, modes) in MODES.iter() {
+        for m in modes {
+            for battery in [false, true] {
+                let mut plan = Plan::default();
+                let bank = plan.at(battery);
+                bank.mode = m.code;
+                bank.settings.entry(m.code).or_default();
+                let copy: Plan = serde_json::from_str(&serde_json::to_string(&plan)?)?;
+                assert_eq!(copy, plan);
+                if m.pad || !m.shown(battery) {
+                    assert!(copy.validate(pid).is_err(), "{pid:04X} {}", m.name);
+                    continue;
+                }
+                copy.validate(pid)?;
+                accepted[usize::from(battery)] += 1;
+                if battery && m.code(battery) != m.code {
+                    alt_battery += 1;
+                    assert_eq!((m.name, m.code(battery)), ("Balanced", 6));
+                }
+                let (mut link, ec) = mock();
+                link.pid = pid;
+                ec.borrow_mut().mode.fill([m.code(battery), 0]);
+                let live = read_with(&mut link, if battery { dc } else { ac })?;
+                assert_eq!(live.name(), m.name);
+                assert_eq!(live.battery, battery);
+                assert_eq!(Plan::new(pid, Some(live)).bank(battery).mode, m.code);
+                assert!(copy.next_change(live)?.is_none());
+                assert!(ec.borrow().writes.is_empty());
+            }
+        }
+    }
+    assert_eq!(accepted, [118, 51]);
+    assert_eq!(alt_battery, 15);
+    Ok(())
+}
+
+#[test]
 fn fixed_speed_uses_firmware_limits_and_checks_each_fan() {
     let (mut l, ec) = mock();
     let old = read_with(&mut l, ac).unwrap();
@@ -775,23 +816,36 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     assert_eq!(read_with(&mut l, dc).unwrap(), saver);
 }
 #[test]
-fn single_high_validates_targets_and_every_step_in_both_directions() -> Result<()> {
-    // 02C5/02C6 Custom CPU Preset and 02E0's direct CPU selector in
-    // Synapse exclude High on one side while the other is High.
-    for pid in [0x02c5, 0x02c6, 0x02e0] {
-        for source in 0..9 {
-            for target in 0..9 {
+fn custom_validates_single_high_and_max_at_every_step_in_both_directions() -> Result<()> {
+    // Some Custom selectors restrict one processor while the other is
+    // High. Older ones allow High/High. Max is a fourth level on two.
+    for pid in [
+        0x02c5, 0x02c6, 0x02e0, 0x0234, 0x0245, 0x024c, 0x02c7, 0x02e1,
+    ] {
+        let single = matches!(pid, 0x02c5 | 0x02c6 | 0x02e0);
+        let width = if matches!(pid, 0x02c7 | 0x02e1) { 4 } else { 3 };
+        let m = mode(pid, 4, false)?;
+        assert!(!m.shown(true));
+        for i in 0..2 {
+            assert_eq!(
+                m.level_names(i),
+                &["Low", "Medium", "High", "Max"][..usize::from(width)]
+            );
+        }
+        assert!(m.level_names(2).is_empty());
+        for source in 0..width * width {
+            for target in 0..width * width {
                 let (mut link, ec) = mock();
                 link.pid = pid;
                 ec.borrow_mut().mode.fill([4, 0]);
-                let initial = [source / 3, source % 3];
-                let goal = [target / 3, target % 3];
+                let initial = [source / width, source % width];
+                let goal = [target / width, target % width];
                 ec.borrow_mut().levels = initial;
                 let live = read_with(&mut link, ac)?;
                 let mut plan = profile::Plan::new(pid, Some(live));
                 plan.validate(pid)?;
                 plan.plugged.settings.get_mut(&4).unwrap().levels = Some(goal);
-                if goal == [2, 2] {
+                if single && goal == [2, 2] {
                     assert!(plan.validate(pid).is_err());
                     assert!(plan.next_change(live).is_err());
                     let next = Setting {
@@ -811,7 +865,9 @@ fn single_high_validates_targets_and_every_step_in_both_directions() -> Result<(
                         break;
                     };
                     let pair = next.levels.unwrap();
-                    assert_ne!(pair, [2, 2]);
+                    if single {
+                        assert_ne!(pair, [2, 2]);
+                    }
                     let idx = usize::from(pair[0] == reviewed.levels.unwrap()[0]);
                     expected.push(vec![1, idx as u8 + 1, pair[idx]]);
                     reviewed = next;
@@ -854,6 +910,62 @@ fn single_high_stops_before_a_raise_if_the_lower_level_is_uncertain() -> Result<
 }
 
 #[test]
+fn custom_legacy_profiles_never_guess_the_new_processors_or_unreadable_levels() -> Result<()> {
+    for pid in [0x0234, 0x0245, 0x024c, 0x02c7, 0x02e1] {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([4, 0]);
+        ec.borrow_mut().levels = [0, 2];
+        let current = read_with(&mut link, ac)?;
+        let mut old: profile::Plan = serde_json::from_str(
+            r#"{
+            "plugged":{"mode":4,"settings":{"4":{"control":"Auto"}}},
+            "battery":{"mode":0,"settings":{}}
+        }"#,
+        )?;
+        assert!(old.next_change(current)?.is_none());
+        let limit = if matches!(pid, 0x02c7 | 0x02e1) { 3 } else { 2 };
+        old.plugged.settings.get_mut(&4).unwrap().levels = Some([limit, limit]);
+        let selected = old.next_change(current)?.unwrap();
+        assert_eq!(selected.levels, Some([limit, 2]));
+        assert!(change_with(&mut link, dc, current, selected).is_err());
+        ec.borrow_mut().unsupported = Some(0x87);
+        assert!(change_with(&mut link, ac, current, selected).is_err());
+        let unread = read_with(&mut link, ac)?;
+        assert!(unread.levels.is_none());
+        assert!(old.next_change(unread).is_err());
+        assert!(ec.borrow().writes.is_empty());
+        ec.borrow_mut().unsupported = None;
+        ec.borrow_mut().lost_ack = 1;
+        assert!(change_with(&mut link, ac, current, selected).is_err());
+        assert!(change_with(&mut link, ac, current, selected).is_err());
+        assert_eq!(ec.borrow().writes, [vec![1, 1, limit]]);
+        let observed = read_with(&mut link, ac)?;
+        assert_eq!(observed, selected);
+        old.plugged.mode = 0;
+        let balanced = old.next_change(observed)?.unwrap();
+        assert!(balanced.levels.is_none());
+        change_with(&mut link, ac, observed, balanced)?;
+        let fresh = read_with(&mut link, ac)?;
+        assert!(old.next_change(fresh)?.is_none());
+        old.plugged.mode = 4;
+        let custom = old.next_change(fresh)?.unwrap();
+        assert!(custom.levels.is_none());
+        change_with(&mut link, ac, fresh, custom)?;
+        let restored = read_with(&mut link, ac)?;
+        assert_eq!(restored, selected);
+        if limit == 3 {
+            assert!(restored.display().contains("CPU Max / GPU High"));
+            let next = old.next_change(restored)?.unwrap();
+            assert!(next.display().contains("CPU Max / GPU Max"));
+            change_with(&mut link, ac, restored, next)?;
+            assert_eq!(read_with(&mut link, ac)?, next);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn custom_cpu_boost_is_a_model_specific_ac_preset() -> Result<()> {
     // Synapse's plugged-in selector: isCPUBoost with a Boost option,
     // or 026E's specificCustomModeValue slider with CPU max 3. The
@@ -864,8 +976,17 @@ fn custom_cpu_boost_is_a_model_specific_ac_preset() -> Result<()> {
             let supported = m.code == 4
                 && matches!(pid, 0x0253 | 0x026d | 0x026e | 0x0270 | 0x0276 | 0x0279 |
                     0x028a..=0x028c | 0x029d..=0x02a0 | 0x02b6..=0x02b8);
-            assert_eq!(m.allows_levels([3, 2]), supported, "{pid:04X} {}", m.name);
-            assert!(!m.allows_levels([2, 3]));
+            let max = m.code == 4 && matches!(pid, 0x02c7 | 0x02e1);
+            assert_eq!(
+                m.allows_levels([3, 2]),
+                supported || max,
+                "{pid:04X} {}",
+                m.name
+            );
+            assert_eq!(m.allows_levels([2, 3]), max);
+            assert_eq!(m.allows_levels([3, 3]), max);
+            assert_eq!(m.level_names(0).get(3) == Some(&"Boost"), supported);
+            assert_eq!(m.level_names(1).get(3) == Some(&"Max"), max);
             assert!(!m.allows_levels([4, 1]));
             if !supported {
                 continue;
@@ -910,7 +1031,9 @@ fn custom_cpu_boost_requires_fresh_supported_levels_and_power() -> Result<()> {
         ec.borrow_mut().mode.fill([4, 0]);
         let old = read_with(&mut link, ac)?;
         for levels in [[3, 1], [1, 3], [4, 1], [3, 2]] {
-            if pid == 0x02b7 && levels == [3, 1] {
+            if (pid == 0x02b7 && levels == [3, 1])
+                || pid == 0x02c7 && matches!(levels, [3, 1] | [1, 3])
+            {
                 continue;
             }
             let new = Setting {
@@ -958,6 +1081,45 @@ fn custom_cpu_boost_requires_fresh_supported_levels_and_power() -> Result<()> {
 }
 
 #[test]
+fn outside_power_overrides_are_never_migrated_selected_or_replayed() -> Result<()> {
+    let mut count = 0;
+    for (&pid, modes) in MODES.iter() {
+        let Some(m) = modes.iter().find(|m| m.levels) else {
+            continue;
+        };
+        count += 1;
+        for pair in [[4, 1], [1, 4], [255, 255]] {
+            let (mut link, ec) = mock();
+            link.pid = pid;
+            ec.borrow_mut().mode.fill([m.code(false), 0]);
+            ec.borrow_mut().levels = pair;
+            let current = read_with(&mut link, ac)?;
+            assert!(!m.standard_levels(pair));
+            let mut plan = profile::Plan::new(pid, Some(current));
+            assert_eq!(plan.plugged.tuning().levels, None);
+            assert!(plan.next_change(current)?.is_none());
+            plan.plugged
+                .settings
+                .get_mut(&m.code(false))
+                .unwrap()
+                .levels = Some(pair);
+            assert!(plan.validate(pid).is_err());
+            plan.plugged
+                .settings
+                .get_mut(&m.code(false))
+                .unwrap()
+                .levels = Some([1, 1]);
+            assert!(plan.next_change(current).is_err());
+            let mut rule = session::Rule::new(link, ac, plan, "Test".into(), current);
+            assert!(rule.select().is_err());
+            assert!(ec.borrow().writes.is_empty());
+        }
+    }
+    assert_eq!(count, 27);
+    Ok(())
+}
+
+#[test]
 fn unconfirmed_cpu_boost_is_never_replayed() -> Result<()> {
     let (mut link, ec) = mock();
     link.pid = 0x02b7;
@@ -986,7 +1148,7 @@ fn custom_cpu_and_gpu_presets_preserve_each_other_and_do_not_program_the_fans() 
     let mut new = old;
     new.levels = Some([2, 2]);
     assert!(change_with(&mut l, ac, old, new).is_err());
-    new.levels = Some([3, 1]);
+    new.levels = Some([4, 1]);
     assert!(change_with(&mut l, ac, old, new).is_err());
     new.levels = Some([1, 2]);
     change_with(&mut l, ac, old, new).unwrap();
@@ -1339,5 +1501,93 @@ fn max_fan_off_refuses_drift_and_never_replays_an_uncertain_write() -> Result<()
         assert!(change_with(&mut link, ac, old, old.stop_max_fan().unwrap()).is_err());
         assert_eq!(ec.borrow().writes.len(), writes);
     }
+    Ok(())
+}
+
+#[test]
+fn battery_boost_is_read_only_and_bound_to_the_028c_balanced_battery_bank() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x028c;
+    ec.borrow_mut().mode.fill([0, 0]);
+    assert_eq!(read_with(&mut link, ac)?.battery_boost_status(), None);
+    assert_eq!(read_with(&mut link, dc)?.battery_boost_status(), None);
+    assert_eq!(ec.borrow().power_reads, 0);
+    ec.borrow_mut().mode.fill([6, 0]);
+    for flags in 0..=255 {
+        ec.borrow_mut().power = flags;
+        let status = read_with(&mut link, dc)?;
+        let enabled = flags & 1 != 0;
+        assert_eq!(
+            status.battery_boost_status(),
+            Some(if enabled { "Enabled" } else { "Disabled" })
+        );
+        assert_eq!(status.max_fan, None);
+        let forged = Setting {
+            battery_boost: Some(!enabled),
+            ..status
+        };
+        assert!(change_with(&mut link, dc, status, forged).is_err());
+        assert!(status.stop_max_fan().is_none());
+        assert_eq!(ec.borrow().power, flags);
+        assert!(ec.borrow().writes.is_empty());
+    }
+    ec.borrow_mut().unsupported = Some(143);
+    assert_eq!(
+        read_with(&mut link, dc)?.battery_boost_status(),
+        Some("Unavailable")
+    );
+    let old = read_with(&mut link, dc)?;
+    let mut manual = old;
+    manual.set_rpm(43);
+    assert!(change_with(&mut link, dc, old, manual).is_err());
+    assert!(ec.borrow().writes.is_empty());
+    for &pid in MODES.keys().filter(|&&pid| pid != 0x028c) {
+        assert!(!observes_battery_boost(pid, true, 6));
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_curves_choose_one_pair_before_rounding_and_require_both_temperatures() -> Result<()> {
+    use profile::*;
+    let points = |cpu, gpu| [50, 70].map(|c| Point { c, cpu, gpu }).to_vec();
+    let mut curve = Curve {
+        source: Sensor::Both,
+        cpu: points(3500, 2900),
+        gpu: points(3500, 4000),
+    };
+    let limits = Limits {
+        min: 15,
+        default: 25,
+        max: 45,
+    };
+    let both = Temperatures {
+        cpu: Some(600),
+        gpu: Some(600),
+    };
+    assert_eq!(curve.targets(both, limits)?, [35, 29]);
+    curve.gpu = points(3550, 4000);
+    assert_eq!(curve.targets(both, limits)?, [35, 40]);
+    curve.gpu = points(3300, 4400);
+    assert_eq!(curve.targets(both, limits)?, [35, 29]);
+    for unavailable in [
+        Temperatures { cpu: None, ..both },
+        Temperatures { gpu: None, ..both },
+        Temperatures {
+            cpu: Some(1000),
+            ..both
+        },
+        Temperatures {
+            gpu: Some(900),
+            ..both
+        },
+    ] {
+        assert!(curve.targets(unavailable, limits).is_err());
+    }
+    curve.source = Sensor::Gpu;
+    assert_eq!(
+        curve.targets(Temperatures { cpu: None, ..both }, limits)?,
+        [33, 44]
+    );
     Ok(())
 }

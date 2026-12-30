@@ -179,6 +179,7 @@ impl Plan {
     pub fn new(pid: u16, live: Option<Setting>) -> Self {
         let mut plan = Self::default();
         if let Some(live) = live
+            && live.pid == pid
             && let Ok(m) = mode(pid, live.code, live.battery)
             && !m.pad
         {
@@ -326,6 +327,9 @@ impl Curve {
                 "Temperature is at the graph limit"
             );
             let rpm = Self::sample(points, gpu, c, min);
+            // Both curves describe *pairs*. Compare the CPU target
+            // before rounding and keep both targets from the same
+            // curve. The reference controller gives ties to CPU.
             if rpm[0] > targets[0] {
                 targets = rpm;
             }

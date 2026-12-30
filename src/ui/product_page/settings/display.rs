@@ -28,23 +28,48 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
         });
         return action;
     }
+    if v.check_panel_separately() {
+        caption(
+            ui,
+            tr(
+                "BOE panel detected. Ask Razer Support to check the panel firmware for this laptop separately.",
+            ),
+        );
+    }
+    ui.label(tr("OS refresh rates"));
     ui.add_enabled_ui(!v.battery, |ui| {
         ui.horizontal_wrapped(|ui| {
             for &n in &screen.rates {
-                if ui.selectable_label(n == screen.rate, hz(n)).clicked() && n != screen.rate {
+                if ui
+                    .add_enabled(
+                        v.rate_allowed(n),
+                        Button::selectable(n == screen.rate, hz(n)),
+                    )
+                    .clicked()
+                    && n != screen.rate
+                {
                     action = Some(Action::Try(n));
                 }
             }
         });
     });
+    if screen.rates.iter().any(|&n| !v.rate_allowed(n)) {
+        caption(
+            ui,
+            tr("Rates outside the supported list for this panel are unavailable."),
+        );
+    }
+    if let Some(rate) = v.panel_rate() {
+        caption(ui, trf!("Panel variant rate · {0}", hz(rate)));
+    }
     if screen.rates.len() == 1 {
         caption(ui, tr("Only one rate is available at this resolution."));
     }
     if screens::handles(v.pid, screens::DISPLAY)
-        && let Some(low) = screen.battery()
+        && let Some(low) = v.battery_rate()
     {
         let mut battery = v.battery;
-        ui.add_enabled_ui(screen.rate > low || v.battery, |ui| {
+        ui.add_enabled_ui(v.battery_ready() || v.battery, |ui| {
             if check_option(ui, &mut battery, trf!("Use {0} on battery", hz(low))).changed() {
                 action = Some(Action::Battery(battery));
             }
@@ -54,7 +79,7 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
                 ui,
                 tr("Returns to the desktop rate on AC power. Turn off the rule to change rates."),
             );
-        } else if screen.rate <= low {
+        } else if !v.battery_ready() {
             caption(
                 ui,
                 tr("Select a higher refresh rate to use a separate battery setting."),
@@ -65,16 +90,60 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
 }
 
 fn colors(ui: &mut Ui, v: &View) -> Option<Action> {
-    let profiles = match &v.panel.colors {
+    color_choices(
+        ui,
+        v.pid,
+        v.panel.signal,
+        v.panel.colors.as_ref().map_err(String::as_str),
+        v.testing.is_none(),
+    )
+}
+fn color_choices(
+    ui: &mut Ui,
+    pid: u16,
+    signal: Option<screens::Signal>,
+    profiles: Result<&screens::Profiles, &str>,
+    ready: bool,
+) -> Option<Action> {
+    if screens::handles(pid, screens::ICC) {
+        ui.strong(format!("{} · {}", tr("Panel preset"), tr("Unavailable")));
+        caption(
+            ui,
+            tr(
+                "Use the laptop’s calibration software to check which panel presets are available and active.",
+            ),
+        );
+        ui.label(
+            [
+                tr("Native"),
+                "DCI-P3",
+                "sRGB",
+                "Rec. 709",
+                tr("Adobe RGB"),
+                tr("Custom"),
+            ]
+            .join(" · "),
+        );
+        ui.separator();
+    }
+    if let Some(mode) = signal {
+        ui.label(format!("{} · {}", tr("OS color mode"), tr(mode.label())));
+    }
+    ui.label(tr("Active ICC profile"));
+    let profiles = match profiles {
         Ok(list) => list,
         Err(e) => {
             caption(ui, notice(e));
             return None;
         }
     };
+    if let Some(reason) = profiles.read_only {
+        ui.label(screens::friendly(&profiles.current));
+        caption(ui, notice(reason));
+        return None;
+    }
     let mut action = None;
-    ui.label(tr("Display profile"));
-    ui.add_enabled_ui(v.testing.is_none(), |ui| {
+    ui.add_enabled_ui(ready, |ui| {
         ComboBox::from_id_salt("display-profiles")
             .selected_text(screens::friendly(&profiles.current))
             .truncate()
@@ -101,6 +170,40 @@ fn colors(ui: &mut Ui, v: &View) -> Option<Action> {
         )
     }
     action
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn an_icc_filename_never_confirms_the_panel_preset() {
+    let ctx = Context::default();
+    let active = screens::Profiles {
+        names: vec!["Native.icm".into()],
+        current: "Native.icm".into(),
+        read_only: Some("Use standard color mode for ICC profile switching."),
+    };
+    for (pid, presets) in [
+        (0x02b6, true),
+        (0x02c7, true),
+        (0x02e1, true),
+        (0x029e, false),
+    ] {
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(320.);
+            assert!(
+                color_choices(ui, pid, Some(screens::Signal::Wide), Ok(&active), true).is_none()
+            );
+        });
+        let has = |part: &str| {
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains(part)))
+        };
+        assert_eq!(has(tr("Panel preset")), presets);
+        assert_eq!(has(tr("Unavailable")), presets);
+        assert!(has(tr("Active ICC profile")) && has("Native.icm"));
+        assert!(has(tr("Wide color gamut")));
+    }
 }
 
 impl App {
@@ -158,7 +261,10 @@ impl App {
                 _ => colors(ui, v),
             })
             .inner;
-        if laptop && choice.is_none() && v.panel.rates.len() == 1 {
+        if laptop
+            && choice.is_none()
+            && v.panel.rates.iter().filter(|&&r| v.rate_allowed(r)).count() <= 1
+        {
             self.open_display_settings(ui);
             return;
         }

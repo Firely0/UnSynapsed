@@ -63,18 +63,48 @@ pub(super) fn read(output: &str, embedded: bool) -> Result<Profiles> {
     let bus = open()?;
     let d = find(&bus, output, embedded)?;
     let items = list(&bus, &d)?;
-    Ok(Profiles {
-        current: items[0].0.clone(),
-        names: items.into_iter().map(|(n, _)| n).collect(),
-    })
+    describe(&items)
 }
 
-pub(super) fn select(output: &str, name: &str, embedded: bool) -> Result<()> {
+// colord puts the active profile first. Record it before sorting the menu
+// so a non-alphabetical default is still comparable at write time.
+fn describe(items: &[(String, Path)]) -> Result<Profiles> {
+    Profiles {
+        current: items
+            .first()
+            .context("No active display profiles")?
+            .0
+            .clone(),
+        names: items.iter().map(|(n, _)| n.clone()).collect(),
+        read_only: None,
+    }
+    .normalize()
+    .map_err(anyhow::Error::msg)
+}
+
+pub(super) fn select(output: &str, name: &str, embedded: bool, current: &Panel) -> Result<()> {
     let bus = open()?;
     let d = find(&bus, output, embedded)?;
-    let (_, p) = list(&bus, &d)?
+    let items = list(&bus, &d)?;
+    ensure!(
+        current.colors.as_ref().ok() == Some(&describe(&items)?),
+        "Display configuration changed"
+    );
+    let (_, p) = items
         .into_iter()
         .find(|(n, _)| n == name)
         .context("Display profile is no longer available")?;
     Ok(d.call("MakeProfileDefault", &(p,))?)
+}
+
+#[test]
+fn alphabetical_order_does_not_replace_the_active_colord_profile() -> Result<()> {
+    let entries = vec![
+        ("Print.icc".into(), Path::try_from("/display/print")?),
+        ("Native.icc".into(), Path::try_from("/display/native")?),
+    ];
+    let active = describe(&entries)?;
+    assert_eq!(active.names, ["Native.icc", "Print.icc"]);
+    assert_eq!(active.current, "Print.icc");
+    Ok(())
 }

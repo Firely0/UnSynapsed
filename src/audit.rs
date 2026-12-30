@@ -211,6 +211,7 @@ fn connection(p: &Product) -> Value {
         None
     });
     add_connection_details(p, &mut result);
+    add_blade_capabilities(p, &mut result);
     if p.controls.contains(&catalog::Control::SmartDimming)
         && let Some(route) = catalog::smart_dimming::experimental_route(p.pid)
     {
@@ -292,6 +293,39 @@ fn add_connection_details(p: &Product, result: &mut Value) {
     if crate::game_keys::wayland_usb_game_input(p) {
         result["wayland_usb_game_input"] = true.into();
     }
+}
+
+// Derived from the same per-controller rows as the editor. No machine
+// identity, sensor values, permissions or eligibility checks in the audit.
+fn add_blade_capabilities(p: &Product, result: &mut Value) {
+    use catalog::system::{self, cooling};
+    let rows = cooling::modes(p.pid);
+    if rows.is_empty() {
+        return;
+    }
+    let modes = rows
+        .iter()
+        .map(|m| {
+            let mut row = json!({
+                "name":m.name, "plugged_in":m.shown(false), "on_battery":m.shown(true),
+                "fixed_fan_on_ac":m.fixed && m.shown(false) && !m.pad,
+                "fan_curve_on_ac":cooling::profile::factory(p.pid,m.code(false)).is_some(),
+                "requires_cooling_pad":m.pad,
+            });
+            if m.levels {
+                row["cpu_presets"] = json!(m.level_names(0));
+                row["gpu_presets"] = json!(m.level_names(1));
+                row["single_high"] = json!(!m.allows_levels([2, 2]));
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut blade = json!({"modes":modes});
+    if p.controls.contains(&Control::System(system::Field::Charge)) {
+        blade["charge_limits_percent"] = json!(system::CHARGE_LIMITS);
+        blade["one_full_charge"] = json!(system::one_full_charge(p.pid));
+    }
+    result["blade"] = blade;
 }
 
 fn desktop_inputs(p: &Product) -> impl Iterator<Item = &str> {
@@ -533,6 +567,59 @@ mod tests {
         assert_eq!(routes["02E3"], "firmware");
         assert_eq!(routes["0113"], "software");
         assert_eq!(routes["0206"], "software");
+    }
+
+    #[test]
+    fn blade_audit_uses_both_power_banks_and_excludes_legacy_entries() {
+        let mut counts = [0; 8];
+        for p in PRODUCTS.values() {
+            let mut info = json!({});
+            add_blade_capabilities(p, &mut info);
+            let Some(blade) = info.get("blade") else {
+                assert!(!p.controls.contains(&Control::PerformanceMode));
+                continue;
+            };
+            assert_eq!((p.family, p.variant), ("Laptop", "Main"));
+            let modes = blade["modes"].as_array().unwrap();
+            for bank in ["plugged_in", "on_battery"] {
+                assert!(
+                    modes
+                        .iter()
+                        .any(|row| row["name"] == "Balanced" && row[bank] == true)
+                );
+            }
+            counts[0] += 1;
+            counts[1] += modes.len();
+            for row in modes {
+                if row["cpu_presets"][3] == "Boost" {
+                    counts[2] += 1;
+                }
+                if row["gpu_presets"][3] == "Max" {
+                    assert_eq!(row["cpu_presets"][3], "Max");
+                    counts[3] += 1;
+                }
+                if row["single_high"] == true {
+                    counts[4] += 1;
+                }
+                if row["fan_curve_on_ac"] == true {
+                    counts[5] += 1;
+                }
+                if row.get("cpu_presets").is_some() {
+                    assert_eq!(row["name"], "Custom");
+                    assert_eq!(row["on_battery"], false);
+                }
+            }
+            if let Some(limits) = blade.get("charge_limits_percent") {
+                counts[6] += 1;
+                assert_eq!(*limits, json!([50, 55, 60, 65, 70, 75, 80]));
+                counts[7] += usize::from(blade["one_full_charge"] == true);
+            }
+        }
+        assert_eq!(counts, [41, 127, 16, 2, 3, 22, 15, 8]);
+        assert_eq!(
+            connection(&PRODUCTS[&0x02b7])["blade"]["one_full_charge"],
+            true
+        );
     }
 
     #[test]

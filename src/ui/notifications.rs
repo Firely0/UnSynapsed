@@ -56,6 +56,7 @@ impl Options {
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 enum Kind {
     Profile,
+    Laptop,
     Battery,
     Scene,
     Dpi,
@@ -144,6 +145,15 @@ impl State {
 }
 
 impl App {
+    pub(super) fn notify_laptop(&mut self, pid: u16, text: Option<String>) {
+        if let Some(text) = text
+            && self.notice_preferences().enabled
+        {
+            self.notices.queue(pid, Kind::Laptop, text);
+        } else {
+            self.notices.pending.remove(&(Some(pid), Kind::Laptop));
+        }
+    }
     pub(super) fn notify_typing(&mut self, pid: u16, label: &str) {
         let config = self.notice_preferences();
         if config.enabled && config.profiles {
@@ -188,6 +198,7 @@ impl App {
             return;
         }
         self.notices.pending.retain(|(_, kind), _| match kind {
+            Kind::Laptop => self.hardware.indicators.is_some(),
             Kind::Dpi => options.dpi,
             Kind::Profile => options.profiles,
             Kind::Battery => options.battery,
@@ -281,6 +292,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_laptop_notice_per_burst_and_none_after_reconnect() {
+        let mut n = State::default();
+        for _ in 0..3 {
+            n.queue(0x02e1, Kind::Laptop, "Trackpad".into());
+        }
+        let now = Instant::now();
+        assert_eq!(
+            n.ready(now + DELAY),
+            Some((Some(0x02e1), "Trackpad".into()))
+        );
+        assert_eq!(n.ready(now + Duration::from_secs(1)), None);
+        n.queue(0x02e1, Kind::Laptop, "Speaker".into());
+        n.disconnected(0x02e1);
+        assert!(n.pending.is_empty());
+    }
+
     #[test]
     fn no_startup_or_reconnect_notices_and_rapid_dpi_steps_are_combined() {
         let mut n = State::default();

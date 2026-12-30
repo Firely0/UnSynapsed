@@ -437,6 +437,9 @@ impl Request {
                 (Catalog(r.pid), action)
             }
             Job::PowerLight(r) => (Catalog(r.pid), "power and lighting"),
+            Job::Indicators(crate::catalog::system::indicators::Command::Start {
+                device, ..
+            }) => (Catalog(device.pid), "laptop shortcuts"),
             Job::Polling(rule, _) | Job::ReviseRate(_, rule) => {
                 (Catalog(rule.pid), "smart polling")
             }
@@ -711,6 +714,9 @@ impl Completed {
             Reply::Controller(id, result) if *id == pid => completed.check(result),
             Reply::Surface(id, result) if *id == pid => completed.check(result),
             Reply::ScreenStatus(id, result) if *id == pid => completed.check(result),
+            Reply::Indicators(result) if !matches!(result,Ok(Some(s)) if s.device.pid!=pid) => {
+                completed.check(result)
+            }
             Reply::Oled(id, _, result) if *id == pid => completed.check(result),
             Reply::Freyja(result) => completed.check(result),
             Reply::Switchblade(unit, result) if *unit == completed.request.scope.unit => {

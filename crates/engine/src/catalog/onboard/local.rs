@@ -27,6 +27,7 @@ pub(crate) mod dpi;
 mod linux_input;
 mod listener;
 pub use diagnostic::special_input_diagnostic;
+pub(in crate::catalog) use listener::BladeInput;
 mod maps;
 pub mod mouse_shift;
 pub mod record_switch;

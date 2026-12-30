@@ -206,6 +206,8 @@ impl State {
             rate: active.refresh as u32,
             rates: ids.keys().copied().collect(),
             colors: Err(String::new()),
+            boe: false,
+            signal: None,
         }
         .normalize()?;
         Ok(Selected {
@@ -355,11 +357,18 @@ fn gnome() -> bool {
         })
     })
 }
+pub(super) fn observed_rate(pid: u16) -> Result<u32> {
+    if gnome() {
+        return mutter::observed_rate(pid);
+    }
+    Ok(inspect(pid, None)?.panel.rate)
+}
 pub(super) fn read(pid: u16) -> Result<Panel> {
     if gnome() {
         return mutter::read(pid);
     }
     let mut d = inspect(pid, None)?;
+    d.panel.boe = super::manufacturer::boe(pid, &d.connector);
     d.panel.colors = profiles::read(&d.connector, pid != super::FAST)
         .map_err(|_| "No associated profiles from the system color manager.".into());
     Ok(d.panel)
@@ -377,11 +386,8 @@ pub(super) fn select(pid: u16, current: &Panel, name: &str) -> Result<()> {
     }
     let d = inspect(pid, None)?;
     ensure!(
-        current.same_screen(&d.panel)
-            && current.rate == d.panel.rate
-            && current.colors.as_ref().ok()
-                == Some(&profiles::read(&d.connector, pid != super::FAST)?),
+        current.same_screen(&d.panel) && current.rate == d.panel.rate,
         CHANGED
     );
-    profiles::select(&d.connector, name, pid != super::FAST)
+    profiles::select(&d.connector, name, pid != super::FAST, current)
 }

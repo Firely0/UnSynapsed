@@ -678,6 +678,9 @@ impl SpeakerInput {
     }
 }
 
+mod blade;
+pub(in crate::catalog) use blade::BladeInput;
+
 pub struct TravelInput(Device);
 fn travel_mask(desc: &[u8]) -> u16 {
     if reports::private_report(desc, 11, |len| matches!(len, 45 | 47 | 63), true) {

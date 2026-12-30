@@ -474,6 +474,20 @@ impl Plan {
         }
     }
 
+    /// A one-shot keyboard gesture. Even when the regular controls are
+    /// linked, this button never changes the lid or a profile.
+    pub fn edition_orange(
+        pid: u16,
+        actual: &[(Control, Value)],
+        panel: &scenes::Panel,
+    ) -> Option<Self> {
+        if pid != panel.pid || !panel.edition_orange() {
+            return None;
+        }
+        let frame = static_frame::Frame::orange(pid, actual)?;
+        Some(Self::temporary(pid, WriteOnly::Static(frame)))
+    }
+
     /// Review the keyboard zone alone. Even when the lid was read with
     /// the keyboard, an unlinked gesture never grants access to the lid.
     pub fn keyboard_color(change: Change, actual: &[(Control, Value)]) -> Result<Self> {

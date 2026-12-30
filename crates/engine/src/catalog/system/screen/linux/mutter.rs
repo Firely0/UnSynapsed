@@ -145,6 +145,8 @@ fn decode(
         rate,
         rates: mode_ids.keys().copied().collect(),
         colors: Err(String::new()),
+        boe: false,
+        signal: None,
     }
     .normalize()?;
     Ok(Layout {
@@ -176,9 +178,15 @@ fn display(bus: &Connection, pid: u16) -> Result<(Proxy<'_>, Layout)> {
         .context("A GNOME Wayland or local X11 session is required")?;
     Ok((proxy, decode(data, super::external(pid)?.as_ref())?))
 }
+pub(super) fn observed_rate(pid: u16) -> Result<u32> {
+    let bus = bus()?;
+    let (_, layout) = display(&bus, pid)?;
+    Ok(layout.panel.rate)
+}
 pub(super) fn read(pid: u16) -> Result<Panel> {
     let bus = bus()?;
     let (_, mut layout) = display(&bus, pid)?;
+    layout.panel.boe = super::manufacturer::boe(pid, &layout.connector);
     layout.panel.colors = profiles::read(&layout.connector, pid != super::FAST)
         .map_err(|_| "No associated profiles from the system color manager.".into());
     Ok(layout.panel)
@@ -208,13 +216,10 @@ pub(super) fn select(pid: u16, current: &Panel, name: &str) -> Result<()> {
     let bus = bus()?;
     let (_, d) = display(&bus, pid)?;
     ensure!(
-        current.same_screen(&d.panel)
-            && current.rate == d.panel.rate
-            && current.colors.as_ref().ok()
-                == Some(&profiles::read(&d.connector, pid != super::FAST)?),
+        current.same_screen(&d.panel) && current.rate == d.panel.rate,
         "Display configuration changed"
     );
-    profiles::select(&d.connector, name, pid != super::FAST)
+    profiles::select(&d.connector, name, pid != super::FAST, current)
 }
 
 #[cfg(test)]

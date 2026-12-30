@@ -600,6 +600,31 @@ impl App {
                 }
             });
         }
+        if frame
+            && can_write
+            && static_frame::edition_candidate(p.pid)
+            && let Some(unit) = self.hardware.arrival(p.pid)
+        {
+            self.studio.wanted = Some((p.pid, unit));
+            if let Some(panel) = self.prepared_panel(p.model)
+                && let Some(plan) = Plan::edition_orange(p.pid, &actual, &panel)
+            {
+                let ready = self.pending.is_none() && self.confirmation.is_none();
+                if ui
+                    .add_enabled(
+                        ready,
+                        Button::new(tr("Lamborghini Edition · Orange keyboard…")),
+                    )
+                    .clicked()
+                {
+                    self.confirmation = Some(Job::QuickLighting(plan));
+                }
+                caption(
+                    ui,
+                    tr("Approximate static color for the keyboard only. The lid stays unchanged."),
+                );
+            }
+        }
         let together = form.linked(p.model, level);
         if !together && can_write {
             if level {

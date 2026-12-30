@@ -73,6 +73,8 @@ pub(super) struct Browser {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub desktop_power_capabilities: unsynapsed_base::power_events::Capabilities,
     pub power_rules: crate::catalog::system::follow::Active,
+    pub indicators: Option<crate::catalog::system::indicators::Status>,
+    pub indicator_audio: Option<crate::catalog::units::Unit>,
     pub screen: Option<Result<Box<crate::catalog::system::screen::View>, String>>,
     pub oled_profile: Option<(u16, String)>,
     pub displays: Vec<u16>,
@@ -4325,10 +4327,17 @@ fn value_editor(
                         ui.selectable_value(setting, v, tr(v.label()));
                     }
                 });
-                if field != Field::Trackpad {
+                if matches!(field, Field::Resolution | Field::Gpu) {
                     caption(ui, tr("Switches across all profiles after a restart."));
+                } else if matches!(field, Field::LocalDimming | Field::Startup) {
+                    caption(ui, tr(field.warning()));
                 }
-            } else if *setting == Setting::SingleResolution {
+            } else if matches!(
+                *setting,
+                Setting::SingleResolution
+                    | Setting::LocalDimming(None)
+                    | Setting::StartupUnavailable
+            ) {
                 caption(ui, tr(setting.label()));
             } else if matches!(
                 *setting,
@@ -4359,6 +4368,12 @@ fn value_editor(
             });
         }
         (Control::System(_), Value::Optimizer(rule)) => {
+            if rule.battery_warning {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr("The laptop reports a battery compatibility warning. Check with Razer Support."),
+                );
+            }
             if rule.missing_override(pid) {
                 caption(
                     ui,

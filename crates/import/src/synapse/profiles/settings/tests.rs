@@ -1719,6 +1719,13 @@ fn cooling_import_requires_a_supported_custom_cpu_and_gpu_pair() {
         (0x02c6, 1, 2, Some([1, 2])),
         (0x02e0, 1, 1, Some([1, 1])),
         (0x02c7, 2, 2, Some([2, 2])),
+        (0x0234, 1, 2, Some([1, 2])),
+        (0x0245, 0, 1, Some([0, 1])),
+        (0x024c, 2, 2, Some([2, 2])),
+        (0x0245, 3, 1, None),
+        (0x02c7, 3, 3, Some([3, 3])),
+        (0x02e1, 1, 3, Some([1, 3])),
+        (0x02e1, 3, 4, None),
     ] {
         let data = json!({"performance":{"plugged":{"mode":"custom",
             "custom":{"cpu":cpu,"gpu":gpu}}}});
@@ -1729,6 +1736,29 @@ fn cooling_import_requires_a_supported_custom_cpu_and_gpu_pair() {
         plan.validate(pid).unwrap();
         assert_eq!(plan.plugged.tuning().levels, expected, "{pid:04X}");
         assert_eq!(settings.skipped, usize::from(expected.is_none()));
+    }
+}
+
+#[test]
+fn cooling_import_never_maps_external_override_or_component_controls_to_a_preset() {
+    use crate::catalog::system::cooling::profile;
+    let data = json!({"performance":{"plugged":{"mode":"custom",
+        "custom":{"cpu":4,"gpu":2,"cpuPowerLimit":60,
+            "cpuVoltageOptimizer":-5,"isCpuOptimizeEnabled":true,
+            "nvidiaGpuOc":true,"maxFanSpeedModeEnabled":true}
+    }}});
+    // Preserve only the independently selected Custom operating mode.
+    let mut expected = profile::Plan::default();
+    expected.plugged.mode = 4;
+    for pid in [
+        0x029d, 0x029f, 0x02a0, 0x02b6, 0x02b7, 0x02b8, 0x02c5, 0x02c6, 0x02c7, 0x02e0, 0x02e1,
+    ] {
+        let settings = Settings::read(&PRODUCTS[&pid], &data);
+        let Preference::Cooling(plan) = &settings.local[&profile::key()] else {
+            panic!()
+        };
+        assert_eq!(**plan, expected, "{pid:04X}");
+        assert_eq!(settings.skipped, 1);
     }
 }
 

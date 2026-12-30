@@ -381,7 +381,7 @@ impl Streams {
         Ok(())
     }
 }
-fn connect() -> Result<Client> {
+pub(in crate::catalog) fn connect() -> Result<Client> {
     let path = backend::socket()?;
     let (socket, _) =
         unsynapsed_base::local::socket(std::path::Path::new(&path)).context(CHECK_AUDIO)?;

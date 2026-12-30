@@ -19,6 +19,7 @@ mod equalizer;
 mod fans;
 pub(in crate::ui) mod game_mode;
 mod headphones;
+mod indicators;
 pub(super) mod instructions;
 mod layout;
 mod lighting;
@@ -501,6 +502,7 @@ fn matrix_editor(pid: u16, section: &str, name: &str) -> bool {
 }
 
 fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
+    use crate::catalog::{Control, Value, system::panel};
     // Defensive guard for stale navigation or a direct settings-card call.
     if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && p.controls.is_empty() {
         return Vec::new();
@@ -509,6 +511,18 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
     let local_dim = section == "Lighting" && app.prefer_local_dimming(p);
     let mut include = |c: crate::catalog::Control| {
         if c.tab_for(p.pid) != section || (local_dim && c == crate::catalog::Control::SmartDimming)
+        {
+            return;
+        }
+        // Only a current controller and a successful animation read
+        // establish this conditional Lighting card.
+        if c == Control::Laptop(panel::Field::Startup)
+            && (!p.controls.contains(&c)
+                || app.hardware.selected != Some(p.pid)
+                || !app.hardware.readings.iter().any(|(field, value, _)| {
+                    *field == c
+                        && matches!(value, Ok(Value::Laptop(panel::Setting::Startup { .. })))
+                }))
         {
             return;
         }
@@ -713,6 +727,9 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
     }
     if section == "Customize" {
         let mut names = app.controller_card_names(p);
+        if crate::catalog::system::indicators::supported(p.pid) {
+            names.push(crate::catalog::system::indicators::TITLE);
+        }
         if app.inline_controller_switches(p) {
             names.push("Switch Dead-Zone");
         }
@@ -1292,6 +1309,10 @@ impl App {
             ui.add_enabled_ui(!self.product.assigning(), |ui| {
                 self.software_fly_card(ui, p);
             });
+            return;
+        }
+        if section == "Customize" && g.name == crate::catalog::system::indicators::TITLE {
+            self.indicator_card(ui, p);
             return;
         }
         if g.name == layout::PAIRING {
@@ -3452,6 +3473,9 @@ mod tests {
                             || matrix_editor(p.pid, section, card.name)
                             || layout::has_pane(p.model, section, card.name)
                             || (card.name == layout::PAIRING && layout::pairing_card(p, section))
+                            || (section == "Customize"
+                                && card.name == crate::catalog::system::indicators::TITLE
+                                && crate::catalog::system::indicators::supported(p.pid))
                             || (section == "Performance"
                                 && card.name == "Sensitivity Matcher"
                                 && (p.controls.iter().any(|c| matches!(
@@ -3494,6 +3518,37 @@ mod tests {
         let naga = &PRODUCTS[&167];
         assert!(!naga.matches_setting("scroll wheel stages"));
         assert!(naga.matches_setting("scroll tension"));
+    }
+
+    #[test]
+    fn startup_animation_is_hidden_until_confirmed_on_the_selected_controller() {
+        use crate::catalog::{Control, Value, system::panel};
+        let mut app = App::workspace(&Context::default());
+        let control = Control::Laptop(panel::Field::Startup);
+        let shown = |app: &App, pid| {
+            groups(app, &PRODUCTS[&pid], "Lighting")
+                .iter()
+                .filter(|g| g.hardware == Some("Startup animation"))
+                .count()
+        };
+        for pid in [0x02c5, 0x02c6, 0x02c7, 0x02e0, 0x02e1] {
+            app.hardware.selected = Some(pid);
+            app.hardware.readings.clear();
+            assert_eq!(shown(&app, pid), 0);
+            app.hardware.readings = vec![(control, Err("missing".into()), None)];
+            assert_eq!(shown(&app, pid), 0);
+            app.hardware.readings[0].1 = Ok(Value::Laptop(panel::Setting::StartupUnavailable));
+            assert_eq!(shown(&app, pid), 0);
+            app.hardware.readings[0].1 = Ok(Value::Laptop(panel::Setting::Startup {
+                firmware: [1, 8, 0, 0],
+                selector: false,
+                enabled: false,
+            }));
+            assert_eq!(shown(&app, pid), 1);
+            app.hardware.selected = Some(0x02b8);
+            assert_eq!(shown(&app, pid), 0);
+            assert_eq!(shown(&app, 0x02b8), 0);
+        }
     }
 
     #[test]
@@ -3541,6 +3596,15 @@ mod tests {
             };
             assert_eq!(rates, [expected], "{:04X}", p.pid);
             assert!(p.matches_setting("refresh rate"));
+            let dimming = matches!(p.pid, 0x02b7 | 0x02b8 | 0x02c5 | 0x02c6 | 0x02e0);
+            let display = groups(&app, p, "Display");
+            let switches = display.iter().filter(|g| g.name == "Local Dimming");
+            assert_eq!(switches.count(), usize::from(dimming), "{:04X}", p.pid);
+            if dimming {
+                let card = display.iter().find(|g| g.name == "Local Dimming").unwrap();
+                assert_eq!(card.hardware, Some("Local Dimming"));
+                assert!(card.fields.is_empty() && card.model_fields.is_empty());
+            }
         }
     }
 

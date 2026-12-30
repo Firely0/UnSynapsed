@@ -6,7 +6,9 @@ use crate::studio::{Group, Output};
 mod feedback;
 use feedback::Review;
 pub const POLLING_STOPPED: &str = "Automatic polling stopped. Check the original profile's rate.";
+mod blade;
 mod game_lights;
+use crate::catalog::system::indicators;
 mod lighting_groups;
 mod lighting_release;
 pub use lighting_release::LightingRelease;
@@ -61,6 +63,7 @@ pub enum Job {
     Backlight(backlight::Request),
     LightingRule(scenes::adaptive::Request),
     PowerLight(Box<crate::catalog::system::follow::Request>),
+    Indicators(indicators::Command),
     Cooling(Box<crate::catalog::system::cooling::session::Request>),
     Fans(Box<crate::catalog::vent::session::Request>),
     Screen(Box<crate::catalog::system::screen::Request>),
@@ -311,6 +314,7 @@ pub enum Reply {
         generation: u64,
     },
     PowerRules(crate::catalog::system::follow::Active),
+    Indicators(Result<Option<indicators::Status>, String>),
     Cooling(crate::catalog::system::cooling::session::Active),
     Fans(crate::catalog::vent::session::Active),
     ScreenStatus(
@@ -560,6 +564,7 @@ impl Job {
             Self::Edit(pid, ..) | Self::Tracking(pid, ..) => Some(*pid),
             Self::Assign(s, _) => Some(s.pid),
             Self::RestoreKeys(pid, ..) => Some(*pid),
+            Self::Indicators(indicators::Command::Start { device, .. }) => Some(device.pid),
             Self::SystemAudio(r) => Some(r.pid),
             Self::Emote(Some(_)) => Some(crate::catalog::emote::PID),
             Self::Fans(r) => Some(r.pid),
@@ -1249,6 +1254,10 @@ impl Worker {
                 } else {
                     wake_at
                 };
+                let wake_at = state
+                    .blade
+                    .as_ref()
+                    .map_or(wake_at, |watch| wake_at.min(watch.next));
                 let wait = wake_at.saturating_duration_since(Instant::now());
                 #[cfg(windows)]
                 let received = if wake_at == colors
@@ -1372,6 +1381,24 @@ impl Worker {
                     }
                     blocked
                 };
+                #[cfg(any(windows, target_os = "macos"))]
+                let blade_power = || {
+                    let p = desktop_power.drain();
+                    (p.sleeping || p.shutting_down, p.generation)
+                };
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let blade_power = || (power_blocked, 0);
+                // Never poll ahead of a queued stop. A sleep/wake pair
+                // invalidates the old arrival's approval even if the final
+                // desktop state is already awake.
+                if state.blade.is_some() {
+                    if pairing.is_some() || power_blocked {
+                        state.stop_indicators(&send);
+                    } else if matches!(received, Err(RecvTimeoutError::Timeout) | Ok(Message::Wake))
+                    {
+                        state.poll_indicators(&blade_power, &send);
+                    }
+                }
                 #[cfg(windows)]
                 if (power_blocked
                     || matches!(&received, Err(RecvTimeoutError::Disconnected))
@@ -1611,6 +1638,14 @@ impl Worker {
                     }
                 }
                 match received {
+                    Ok(Request {
+                        id,
+                        job: Job::Indicators(command),
+                        arrival,
+                    }) if pairing.is_none() || command == indicators::Command::Stop => {
+                        let reply = on_unit(arrival, || state.indicators(command, &blade_power));
+                        finish(id, reply);
+                    }
                     Ok(Request {
                         job: Job::AudioGames(game),
                         ..
@@ -2336,6 +2371,7 @@ struct Session {
     shows: crate::catalog::oled::Shows,
     emote: crate::catalog::emote::Display,
     freyja: crate::catalog::freyja::Player,
+    blade: Option<blade::Monitor>,
     extra: catalog_state::Devices,
     link: Option<Link>,
     // The dock's polling selector stays at zero across physical switches.
@@ -2418,7 +2454,11 @@ impl Session {
         finish: &impl Fn(RequestId, Reply),
     ) -> Option<Request> {
         let reason = if !request.job.current_power(power) {
-            "The sensitivity gesture ended."
+            if matches!(request.job, Job::Indicators(_)) {
+                indicators::STOPPED
+            } else {
+                "The sensitivity gesture ended."
+            }
         } else if !self.current_request(&request) {
             "The device reconnected. Read the settings again."
         } else {
@@ -2429,6 +2469,14 @@ impl Session {
     }
 
     fn current_request(&self, request: &Request) -> bool {
+        if let Job::Indicators(command) = request.job {
+            return match command {
+                indicators::Command::Start { device, .. } => {
+                    request.arrival == Some(device) && self.blade_attached(device)
+                }
+                indicators::Command::Stop => true,
+            };
+        }
         // The user reviewed a pair. A refreshed editor cannot authorize
         // a new Blade or pad that arrived while the prompt was open.
         if let Job::Cooling(r) = &request.job
@@ -5692,6 +5740,7 @@ impl Job {
             Self::Sensitivity(r) if !matches!(r.trigger, sensitivity::Trigger::Focus(..)) => {
                 r.power_generation
             }
+            Self::Indicators(indicators::Command::Start { generation, .. }) => *generation,
             Self::Button(_, _, Some(review)) => review.power_generation,
             _ => return true,
         };

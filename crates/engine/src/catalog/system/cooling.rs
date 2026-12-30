@@ -46,7 +46,7 @@ pub struct Mode {
     supply: &'static str,
     pub reference: Limits,
     pub levels: bool,
-    cpu_boost: bool,
+    presets: [&'static [&'static str]; 2],
     single_high: bool,
     pub fixed: bool,
     pub pad: bool,
@@ -67,11 +67,7 @@ impl Mode {
     /// Custom CPU Boost is distinct from selector 4 (an external power
     /// override), battery boost in 07/8F and the paired HyperBoost mode.
     pub fn level_names(&self, index: usize) -> &'static [&'static str] {
-        match index {
-            0 if self.levels && self.cpu_boost => &["Low", "Medium", "High", "Boost"],
-            0 | 1 if self.levels => &["Low", "Medium", "High"],
-            _ => &[],
-        }
+        self.presets.get(index).copied().unwrap_or_default()
     }
     // The EC may already report High/High. Keep that pair readable and
     // allow lowering either level. External overrides remain read-only.
@@ -113,6 +109,24 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
         };
         let flag = |x: &str| flags.split(',').any(|f| f == x);
         let pid = u16::from_str_radix(id, 16).expect("Cooling PID");
+        // The same 0D/07 value 3 means different things across models.
+        // Read, save and review it against the active processor and mode.
+        let levels = flag("levels");
+        let presets = [
+            (flag("cpu-max"), flag("cpu-boost")),
+            (flag("gpu-max"), false),
+        ]
+        .map(|(max, boost)| -> &'static [&'static str] {
+            if !levels {
+                &[]
+            } else if max {
+                &["Low", "Medium", "High", "Max"]
+            } else if boost {
+                &["Low", "Medium", "High", "Boost"]
+            } else {
+                &["Low", "Medium", "High"]
+            }
+        });
         map.entry(pid).or_default().push(Mode {
             name: match name {
                 "BatterySaver" => "Battery Saver",
@@ -127,8 +141,8 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
                 default: default.parse().unwrap(),
                 max: max.parse().unwrap(),
             },
-            levels: flag("levels"),
-            cpu_boost: flag("cpu-boost"),
+            levels,
+            presets,
             single_high: flag("single-high"),
             fixed: flag("fixed"),
             pad: flag("pad"),
@@ -170,6 +184,10 @@ pub struct Setting {
     /// The firmware Max fan override, where it is known to be readable.
     #[serde(default)]
     max_fan: Option<bool>,
+    /// Only the Balanced battery panel on 028C exposes this status.
+    /// Never persist it as a mode preference or accept it as an edit.
+    #[serde(skip)]
+    battery_boost: Option<bool>,
     /// A worker-side check for a controller from another Blade generation.
     /// Never store system identification or accept it from a saved plan.
     #[serde(skip)]
@@ -184,6 +202,10 @@ pub fn saver_warning(pid: u16, live: Option<Setting>) -> Option<&'static str> {
         .then_some(saver::BLOCKED)
 }
 impl Setting {
+    /// A stale Custom read cannot be interpreted on another system.
+    pub fn belongs_to(self, pid: u16) -> bool {
+        self.pid == pid
+    }
     pub fn adequate(self) -> bool {
         !needs_rating(self.pid, self.battery) || self.adapter.is_some_and(enough_power)
     }
@@ -226,6 +248,15 @@ impl Setting {
     }
     pub fn name(self) -> &'static str {
         mode_name(self.pid, self.code)
+    }
+    pub fn battery_boost_status(self) -> Option<&'static str> {
+        observes_battery_boost(self.pid, self.battery, self.code).then_some(
+            match self.battery_boost {
+                Some(true) => "Enabled",
+                Some(false) => "Disabled",
+                None => "Unavailable",
+            },
+        )
     }
     pub fn stop_max_fan(self) -> Option<Self> {
         (supports_max_fan(self.pid)
@@ -318,6 +349,10 @@ impl Setting {
     }
     pub fn validate_change(self, next: Self) -> Result<()> {
         ensure!(self != next, "No change");
+        ensure!(
+            self.battery_boost == next.battery_boost,
+            "Invalid or read-only setting"
+        );
         if self.max_fan != next.max_fan {
             ensure!(
                 self.stop_max_fan() == Some(next),
@@ -462,6 +497,15 @@ fn limits(link: &mut Link) -> Result<Option<Limits>> {
     };
     Ok(a.valid().then_some(a))
 }
+// A shortcut observer needs only the active preset. Avoid probing
+// sensors, changing power, or opening a cooling session for a key event.
+pub(super) fn observed_preset(link: &mut Link) -> Result<&'static str> {
+    let battery = source()?;
+    let id = read_ids(link)?[0];
+    let (code, _) = read_mode(link, id)?;
+    Ok(mode(link.pid, code, battery)?.name)
+}
+
 fn source() -> Result<bool> {
     match Supply::sample().source {
         Some(Source::Battery) => Ok(true),
@@ -516,6 +560,14 @@ pub fn rpms(rpm: [u16; 4]) -> String {
         .map(|(i, v)| format!("{}  {v} RPM", fan_name(i as u8 + 1)))
         .collect::<Vec<_>>()
         .join("   ·   ")
+}
+
+// 028C has a separate supportCpuBoostEnabled on-battery switch.
+// Similar middleware defaults on 029D and 02B6 are insufficient. Their
+// final panels omit this setting. Never use the unmasked whole-byte
+// CPU boost SET on a shared power register.
+fn observes_battery_boost(pid: u16, battery: bool, code: u8) -> bool {
+    pid == 0x028c && battery && code == 6
 }
 
 pub fn read(link: &mut Link) -> Result<Setting> {
@@ -588,6 +640,11 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
     } else {
         None
     };
+    let battery_boost = if observes_battery_boost(link.pid, battery, code) {
+        super::get_byte(link, 15).ok().map(|flags| flags & 1 != 0)
+    } else {
+        None
+    };
     let saver_verified = saver::verified(link.pid);
     ensure!(power()? == battery, "Power changed. Refresh and try again.");
     Ok(Setting {
@@ -599,6 +656,7 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
         limits,
         levels,
         max_fan,
+        battery_boost,
         saver_verified,
         hyperboost_mismatch: hyperboost::supported(link.pid)
             && hyperboost::check_host_model(link.pid).is_err(),

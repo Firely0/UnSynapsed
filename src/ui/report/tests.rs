@@ -352,6 +352,7 @@ fn blade_reports_distinguish_physical_controls_and_read_only_capabilities() {
                 enabled: true,
                 limit: 75,
                 full: None,
+                battery_warning: true,
             })),
         ),
     ];
@@ -370,7 +371,7 @@ fn blade_reports_distinguish_physical_controls_and_read_only_capabilities() {
     ] {
         assert!(text.lines().any(|s| s == line), "{text}");
     }
-    assert!(!text.contains("private") && !text.contains("75%"));
+    assert!(!text.contains("private") && !text.contains("75%") && !text.contains("compatibility"));
     deliver(
         &mut app,
         Job::Inspect(pid),
