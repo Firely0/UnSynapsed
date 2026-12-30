@@ -3168,6 +3168,7 @@
   "Footstep scaling": "脚步声增强",
   "For Aether lights, complete Matter setup on your home network first. Then use Find lights.": "对于 Aether 灯具，请先在家庭网络上完成 Matter 设置，然后使用“查找灯具”。",
   "For Gamers. By Gamers.": "For Gamers. By Gamers.",
+  "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.": "要使用 Studio，请通过 USB 连接设备，开启灯光并选择内置的“{0}”效果。停止播放后将恢复该效果。",
   "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.": "对于单个按键，按住按钮即可按住该键。保存后将替换宏分配及其计时设置。",
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "如需通过蓝牙播放音频，请使用系统声音设置。请通过 {0} 配置设备。",
   "For custom playback, connect the device by USB or use its original receiver.": "要使用自定义播放，请通过 USB 或设备原装接收器连接。",

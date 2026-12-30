@@ -21,7 +21,7 @@ fn unit() -> Unit {
 #[test]
 fn the_two_cells_keep_the_original_effects_through_game_handoff() -> Result<()> {
     assert!(scenes::game_candidate(PID));
-    assert!(!scenes::candidate(PID));
+    assert!(scenes::candidate(PID));
     Scope::Device(unit()).run(|| {
         let m = mouse();
         let before = m.borrow().effects.clone();
@@ -67,7 +67,7 @@ fn changed_colors_are_throttled_per_completed_update_and_skip_unchanged_zones() 
         m.borrow_mut().lost_ack = true;
         let before = m.borrow().effects.clone();
         let mut l = link(&m);
-        let mut game = Game::open(&mut l)?;
+        let mut game = Playback::open(&mut l)?;
         let start = Instant::now();
         game.show(&mut l, &paint(0x332211, 0x665544).frame, start)?;
         let reports = m.borrow().reports;
@@ -93,6 +93,8 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
         |m| m.regions.truncate(5),
         |m| m.levels[0] = 0,
         |m| m.levels[1] = 0,
+        |m| m.live[0] = 0,
+        |m| m.live[1] = 0,
         |m| m.masks[0] = vec![1, 2, 3],
         |m| m.effects[0] = vec![0, 1, 1, 0, 0, 1, 0, 0, 0],
         |m| m.effects[1] = vec![0, 4, 2, 1, 0, 1, 0, 0, 0],
@@ -101,7 +103,7 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
     for setup in invalid {
         let m = mouse();
         setup(&mut m.borrow_mut());
-        Scope::Device(unit()).run(|| assert!(Game::open(&mut link(&m)).is_err()));
+        Scope::Device(unit()).run(|| assert!(Playback::open(&mut link(&m)).is_err()));
         assert!(m.borrow().writes.is_empty());
     }
     let m = mouse();
@@ -110,7 +112,7 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
         Scope::Device(Unit::paired(PID, b"elite")),
         Scope::Device(Unit::new(0x0046, b"elite", 1)),
     ] {
-        scope.run(|| assert!(Game::open(&mut link(&m)).is_err()));
+        scope.run(|| assert!(Playback::open(&mut link(&m)).is_err()));
     }
     Scope::Device(unit()).run(|| {
         let mut bank = scenes::Bank::default();
@@ -132,6 +134,8 @@ fn between_zone_edits_a_level_peer_or_permission_change_prevents_all_further_wri
     let interventions: &[fn(&mut Mouse)] = &[
         |m| m.levels[0] = 0,
         |m| m.levels[1] += 1,
+        |m| m.live[0] = 0,
+        |m| m.live[1] += 1,
         |m| m.effects[0][7] = 99,
         |m| m.effects[1][8] = 99,
         |m| m.masks[1] = vec![4, 1, 2, 3],
@@ -161,7 +165,7 @@ fn static_rechecks_and_stop_do_not_hide_or_reverse_external_edits() -> Result<()
         for recheck in [false, true] {
             let m = mouse();
             let mut l = link(&m);
-            let mut game = Game::open(&mut l)?;
+            let mut game = Playback::open(&mut l)?;
             let colors = paint(1, 2);
             let start = Instant::now();
             game.show(&mut l, &colors.frame, start)?;

@@ -3168,6 +3168,7 @@
   "Footstep scaling": "足音の強調",
   "For Aether lights, complete Matter setup on your home network first. Then use Find lights.": "Aether ライトの場合は、まずホームネットワークで Matter の設定を完了してください。続いて「ライトを検索」を選択します。",
   "For Gamers. By Gamers.": "For Gamers. By Gamers.",
+  "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.": "Studio では USB で接続し、照明をオンにして内蔵エフェクト「{0}」を選択してください。再生を停止すると、このエフェクトに戻ります。",
   "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.": "単一キーの場合、ボタンを押している間だけキーが押されます。保存するとマクロの割り当てとタイミングが置き換わります。",
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Bluetooth での再生にはシステムのサウンド設定を使用します。デバイスの設定には {0} を使用してください。",
   "For custom playback, connect the device by USB or use its original receiver.": "カスタム再生を使用するには、USB または付属のレシーバーでデバイスを接続してください。",

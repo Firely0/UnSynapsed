@@ -43,7 +43,75 @@ fn row(pid: u16, p: &[u8; 90]) -> Result<Frame> {
     Ok(wire)
 }
 
+// The direct Kraken V4 X Sensa and Hammerhead V3 Chroma use rzDevice40
+// feature reports on separate interfaces. A variable-sized 0F write has
+// its actual length at byte 4 and the command maximum at byte 6. Never
+// copy the entire 80-byte logical capacity into a 64-byte feature report.
+fn direct_report(model: Model, p: &[u8; 90], seq: u8) -> Result<Frame> {
+    ensure!(
+        model.kind == Kind::Chroma
+            && !model.receiver
+            && (1..=31).contains(&seq)
+            && crate::catalog::scenes::wired::allowed(model.pid, p),
+        "Invalid headset lighting request"
+    );
+    let mut sent = [0; 64];
+    sent[0] = model.report_id();
+    sent[2] = seq;
+    sent[6..17].copy_from_slice(&p[5..16]);
+    if matches!(p[6..8], [15, 2 | 3]) {
+        sent[4] = p[5];
+        sent[6] = 80;
+    }
+    sent[62] = xor(&sent[3..62]);
+    Ok(sent)
+}
+
+fn direct_reply(p: &[u8; 90], sent: &Frame, wire: &Frame) -> Result<[u8; 90]> {
+    ensure!(
+        wire[..6] == [sent[0], 2, sent[2], 0, 0, 0]
+            && wire[7..9] == sent[7..9]
+            && wire[6] <= 53
+            && wire[62] == xor(&wire[3..62])
+            && wire[63] == 0,
+        "Unexpected headset lighting reply"
+    );
+    let n = usize::from(wire[6]);
+    let data = &wire[9..9 + n];
+    ensure!(
+        p[7] >= 128 || data.is_empty() || data == &p[8..8 + usize::from(p[5])],
+        "Unexpected audio acknowledgement"
+    );
+    let mut reply = [0; 90];
+    reply[0] = 2;
+    reply[1] = p[1];
+    reply[5..8 + n].copy_from_slice(&wire[6..9 + n]);
+    reply[88] = xor(&reply[2..88]);
+    Ok(reply)
+}
+
 impl Headset {
+    pub(super) fn wired_lighting(&mut self, packet: &[u8; 90]) -> Result<()> {
+        self.seq = self.seq % 31 + 1;
+        let sent = direct_report(self.model, packet, self.seq)?;
+        if packet[6..8] == [15, 3] {
+            // A row has no feature reply. Reading one can return a stale
+            // selector acknowledgement and poison the next status check.
+            crate::catalog::scenes::require_device_management(self.model.pid)?;
+            #[cfg(target_os = "macos")]
+            match &self.device {
+                Device::Feature(device) => device.send(&sent)?,
+                _ => bail!("Wrong USB audio model"),
+            }
+            #[cfg(not(target_os = "macos"))]
+            self.device.send_feature_report(&sent)?;
+        } else {
+            let wire = self.transfer_checked(&sent, packet[7] < 128)?;
+            self.reply = Some(direct_reply(packet, &sent, &wire)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn send_row(&mut self, packet: &[u8; 90]) -> Result<()> {
         let wire = row(self.model.pid, packet)?;
         ensure!(
@@ -79,6 +147,63 @@ mod tests {
         p[5..9].copy_from_slice(&fields);
         p[88] = xor(&p[2..88]);
         p
+    }
+
+    #[test]
+    fn direct_headset_reports_preserve_both_lengths_and_reject_unverified_writes() -> Result<()> {
+        for pid in [0x059f, 0x05b9] {
+            let m = model(pid).unwrap();
+            assert_eq!(m.interface, if pid == 0x059f { 0 } else { 3 });
+            for (cmd, lengths) in [
+                (&[2, 0, 0x84][..], (0, 2)),
+                (&[2, 0, 4, 3, 0], (0, 2)),
+                (&[80, 15, 0x80], (0, 80)),
+                (&[80, 15, 0x81, 4], (0, 80)),
+                (&[80, 15, 0x82, 0, 0], (0, 80)),
+                (&[6, 15, 2, 0, 0, 8, 0, 0, 0], (6, 80)),
+                (&[8, 15, 3, 0, 0, 0, 0, 0, 11, 127, 208], (8, 80)),
+                (&[6, 15, 2, 0, 0, 3, 0, 0, 0], (6, 80)),
+                (&[2, 0, 4, 0, 0], (0, 2)),
+            ] {
+                let mut p = [0; 90];
+                p[1] = 31;
+                p[5..5 + cmd.len()].copy_from_slice(cmd);
+                p[88] = xor(&p[2..88]);
+                let sent = direct_report(m, &p, 12)?;
+                assert_eq!(sent[..7], [2, 0, 12, 0, lengths.0, 0, lengths.1]);
+                assert_eq!(&sent[7..6 + cmd.len()], &cmd[1..]);
+                assert_eq!(sent[62], xor(&sent[3..62]));
+                assert_eq!(sent[63], 0);
+                assert!(direct_report(m, &p, 0).is_err());
+                for wrong in [0x0567, 0x0568, 0x056b, 0x05ad] {
+                    assert!(direct_report(model(wrong).unwrap(), &p, 12).is_err());
+                }
+                if p[7] == 0x82 {
+                    let mut wire = sent;
+                    wire[1] = 2;
+                    wire[6] = 6;
+                    wire[11] = 3;
+                    wire[62] = xor(&wire[3..62]);
+                    let reply = direct_reply(&p, &sent, &wire)?;
+                    assert_eq!(reply[..14], [2, 31, 0, 0, 0, 6, 15, 0x82, 0, 0, 3, 0, 0, 0]);
+                    assert!(crate::link::valid_checksum(&reply));
+                    for index in [0, 1, 2, 3, 4, 7, 8, 62, 63] {
+                        wire[index] ^= 1;
+                        assert!(direct_reply(&p, &sent, &wire).is_err());
+                        wire[index] ^= 1;
+                    }
+                }
+                if p[6] == 15 && p[7] < 128 {
+                    for i in [8, 9, 11, 12, 16] {
+                        let mut bad = p;
+                        bad[i] = 1;
+                        bad[88] = xor(&bad[2..88]);
+                        assert!(direct_report(m, &bad, 12).is_err());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

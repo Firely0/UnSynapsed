@@ -3168,6 +3168,7 @@
   "Footstep scaling": "ขยายเสียงฝีเท้า",
   "For Aether lights, complete Matter setup on your home network first. Then use Find lights.": "สำหรับไฟ Aether ให้ตั้งค่า Matter บนเครือข่ายในบ้านให้เสร็จก่อน แล้วใช้ “ค้นหาไฟ”",
   "For Gamers. By Gamers.": "For Gamers. By Gamers.",
+  "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.": "หากต้องการใช้ Studio ให้เชื่อมต่อผ่าน USB เปิดไฟและเลือกเอฟเฟกต์ในตัว “{0}” หยุดเล่นเพื่อกลับไปใช้เอฟเฟกต์นี้",
   "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.": "หากใช้ปุ่มเดียว ให้กดปุ่มค้างไว้เพื่อกดแป้นนั้นค้างไว้ เมื่อบันทึกจะแทนที่การกำหนดมาโครและจังหวะเวลาเดิม",
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "หากต้องการเล่นเสียงผ่านบลูทูธ ให้ใช้การตั้งค่าเสียงของระบบ ตั้งค่าอุปกรณ์ผ่าน {0}",
   "For custom playback, connect the device by USB or use its original receiver.": "หากต้องการปรับการเล่นเอง ให้เชื่อมต่ออุปกรณ์ผ่าน USB หรือใช้ตัวรับสัญญาณเดิมที่มาพร้อมอุปกรณ์",

@@ -335,7 +335,9 @@ fn fixed(pid: u16) -> impl Iterator<Item = Control> {
                 && p.interface.is_some()
                 && p.variant != "Shared"
                 && matches!(p.family, "Keyboard" | "Mouse")
-                && (!super::candidate(p.pid) || crate::catalog::keyboard_backlight(p.pid).is_some())
+                && (!super::candidate(p.pid)
+                    || p.pid == super::elite_lighting::PID
+                    || crate::catalog::keyboard_backlight(p.pid).is_some())
         })
         .flat_map(|p| p.controls.iter().copied())
         .filter(|c| {
@@ -354,6 +356,7 @@ pub fn candidate(pid: u16) -> bool {
     // for an idle/display rule that requires the live selector.
     !super::nommo::supported(pid)
         && pid != super::kraken::HUB
+        && !super::wired::supported(pid)
         && (super::candidate(pid) || fixed(pid).next().is_some())
 }
 /// Desktop power rules require both a live lighting route and a working listener.
@@ -541,12 +544,17 @@ impl Rule {
             self.interrupt_ambient(scenes);
         }
         self.verify_route()?;
-        let scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
+        let mut scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
         if let Some(s) = scene.as_ref() {
             ensure!(
                 s.key == self.profile,
                 "The active lighting scene belongs to a different profile"
             );
+            if let Some(mouse) = &s.elite {
+                // Its player owns only the effects. Check both live levels
+                // before dimming them on the rule's separate handle.
+                mouse.check(&mut self.link)?;
+            }
         }
         // Capture the latest user brightness only when an override begins.
         // Changing between two dimmed states always starts from that base.
@@ -580,9 +588,25 @@ impl Rule {
             }
             levels.push(level);
         }
+        if let Some(mouse) = scene.as_deref_mut().and_then(|s| s.elite.as_mut()) {
+            for level in &levels {
+                ensure!(
+                    *mouse.live_level(level.control)? == level.last,
+                    "Lighting changed since the last read"
+                );
+            }
+        }
         self.changed = levels;
         for level in &mut self.changed {
             level.update(&mut self.link, &self.profile, scale(level.normal, percent))?;
+        }
+        if let Some(s) = scene.as_ref().filter(|s| s.elite.is_some()) {
+            s.check_arrival()?;
+        }
+        if let Some(mouse) = scene.as_deref_mut().and_then(|s| s.elite.as_mut()) {
+            for level in &self.changed {
+                *mouse.live_level(level.control)? = level.last;
+            }
         }
         self.changed
             .retain(|v| v.normal != v.last || v.pending.is_some());
@@ -614,6 +638,14 @@ impl Rule {
         Ok(())
     }
     fn restore(&mut self, scenes: &mut Bank) -> Result<()> {
+        let saved = if self.link.pid == super::elite_lighting::PID {
+            self.changed
+                .iter()
+                .map(|l| (l.control, l.normal))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         for p in scenes
             .0
             .values_mut()
@@ -623,7 +655,18 @@ impl Rule {
         }
         self.scale = 100;
         self.restore_levels()
-            .inspect_err(|_| self.interrupt_ambient(scenes))
+            .inspect_err(|_| self.interrupt_ambient(scenes))?;
+        if let Some(mouse) = scenes
+            .0
+            .values_mut()
+            .find(|p| p.link.pid == self.link.pid && p.key == self.profile)
+            .and_then(|p| p.elite.as_mut())
+        {
+            for (c, n) in saved {
+                *mouse.live_level(c)? = n;
+            }
+        }
+        Ok(())
     }
     fn restore_levels(&mut self) -> Result<()> {
         if self.changed.is_empty() {
@@ -650,6 +693,30 @@ impl Rule {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+#[cfg(test)]
+pub(in crate::catalog) fn exercise_elite_dimmer(link: Link, bank: &mut Bank) -> Result<()> {
+    let mut rule = Rule::start(
+        link,
+        Settings {
+            profile: "Studio".into(),
+            options: Options {
+                display: true,
+                ..Default::default()
+            },
+            slot: None,
+        },
+        Activity {
+            display_off: Some(false),
+            ..Default::default()
+        },
+    )?;
+    rule.apply(bank, 0)?;
+    let pid = super::elite_lighting::PID;
+    let p = bank.0.get_mut(&Output::Product(pid)).unwrap();
+    p.elite.as_ref().unwrap().check(&mut p.link)?;
+    rule.restore(bank)
 }
 
 // A power event should never start or stop another device's display
@@ -1858,7 +1925,10 @@ mod tests {
         for p in PRODUCTS.values().filter(|p| fixed(p.pid).next().is_some()) {
             assert!(!p.dedicated());
             let fallback = matches!(p.pid, 0x21e | 0x25d | 0x25e | 0x2e3);
-            assert_eq!(super::super::candidate(p.pid), fallback);
+            assert_eq!(
+                super::super::candidate(p.pid),
+                fallback || p.pid == super::super::elite_lighting::PID
+            );
             assert_eq!(
                 p.controls.iter().any(|c| matches!(c, Control::Chroma(_))),
                 fallback

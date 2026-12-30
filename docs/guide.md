@@ -771,6 +771,10 @@ Both Nagas need readings for **Logo brightness**, **Wheel brightness** and **Bac
 
 On a wired DeathAdder Elite, look for **Wheel effect** and **Logo effect**. These controls appear only when both zones report supported effects and brightness. Changes apply live to one zone and are checked against both readings. They stay out of profile saves and automatic restore. If only brightness is available, close other RGB apps and read controls again. Firmware that cannot report both effects keeps the brightness controls.
 
+For **Studio** or **Ambient**, turn on the wheel and logo and choose a visible effect for each. Studio checks both live and stored brightness levels and needs Static support on both lights. You can select either light independently. The other light keeps its previous effect. Playback updates at most four times a second. Stop restores the original effects if the same mouse still reports the expected colors and levels. If another app takes over, check both lights before starting again.
+
+**Kraken V4 X Sensa HD Haptics** (059F), **Kraken Kitty V3** (05B6) and **Hammerhead V3 Chroma** (05B9) can be checked for one USB lighting zone. Turn on lighting and select the built-in **Spectrum Cycling** effect first. Give UnSynapsed lighting control on Windows where available. Studio, Ambient and headset games require the device to report one RGB light, live frames and that exact effect. The check can fail on some firmware. The app checks mode and effect when it starts and stops. Individual colors have no readback. It leaves hardware brightness, saved effects and Cosplay Mode alone. If playback is interrupted, stop other lighting apps and reselect the built-in effect.
+
 On Kitsune, use PC mode, turn on the light strip and select the built-in **Spectrum Cycling** effect first. On Windows, give UnSynapsed lighting control. Studio can then check the 32 lights for software effects, Ambient and Chroma Link games. The app leaves the controller’s brightness alone and checks that Spectrum Cycling returns at its original speed when playback stops. Individual pixel colors cannot be read back. If playback is interrupted, check the strip and reselect the built-in effect if needed. Extended static presets and console mode are excluded.
 
 Use one RGB controller per device. To leave a device to OpenRGB, [turn off lighting management](#desktop-preferences) for its connection.
@@ -846,6 +850,8 @@ Review checks each named device against the editor's current inventory. A discon
 **Offline preview only** lets you edit and save a compatible Synapse 3 or 4 layout locally. Examples include the Mamba TE, Naga Hex V2, Naga Chroma, Firefly Hard Edition, BlackWidow Chroma family, Blade Stealth 13 Base, Blade 16 and Blade 18. The editor also has drawings for selected Nari and Kraken headsets, Mako speakers and the Head Cushion Chroma. A drawing can show one shared backlight or several selectable lights. The lighting controls on a device page have separate requirements.
 
 Check the [edition and layout exceptions](catalog-audit.md#studio-import-and-offline-layouts) if a device is skipped. The editor leaves an unknown layout out of the import instead of expanding its selection to the whole device.
+
+On upgrade, an older linked timeline keeps the lights it could already play. If that timeline also contained an offline DeathAdder Elite, Kitsune or USB headset layer, look for a numbered copy with the new light. Review it before updating the link.
 
 Timelines with only offline previews stay in Studio. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
 

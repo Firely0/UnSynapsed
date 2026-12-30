@@ -21,7 +21,7 @@ impl Zone {
 impl Player {
     pub(super) fn attach_game(&mut self, panel: &Panel, paint: &Paint) -> Result<()> {
         self.check_arrival()?;
-        if self.link.pid == kitsune::PID {
+        if frame_effects_only(self.link.pid) {
             ensure!(
                 self.scale > 0
                     && (self.token == 0
@@ -88,7 +88,7 @@ impl Player {
         Ok(())
     }
     pub(super) fn game_frame(&mut self, full: bool) -> Result<()> {
-        let level = (self.link.pid == kitsune::PID || self.unowned_frame_levels()).then_some(
+        let level = (frame_effects_only(self.link.pid) || self.unowned_frame_levels()).then_some(
             matrix::Levels {
                 override_level: None,
                 scale: self.scale,
@@ -169,7 +169,7 @@ impl Bank {
                 && !self.0.contains_key(&target),
             "Lighting connection changed"
         );
-        let mouse = elite_lighting::Game::open(&mut link)?;
+        let mouse = elite_lighting::Playback::open(&mut link)?;
         let (program, group) = initial(pid);
         self.0.insert(
             target,
@@ -227,7 +227,7 @@ impl Bank {
         if pid == kraken::HUB {
             ensure!(receiver.is_none(), "Unexpected headset lighting target");
         }
-        if matches!(pid, elite_lighting::PID | kitsune::PID) {
+        if pid == elite_lighting::PID || frame_effects_only(pid) {
             ensure!(
                 arrival.is_some() && receiver.is_none(),
                 "Lighting connection changed"
@@ -264,7 +264,18 @@ impl Bank {
             if let Some(layer) = p.game.as_mut() {
                 layer.paint = paint.clone();
             } else if begin {
-                if p.kraken.is_some() {
+                if let Some(mouse) = &p.elite {
+                    ensure!(
+                        p.scale > 0 && matches!(&p.program, Program::Layers(t) if t.level > 0),
+                        "All lighting zones are off"
+                    );
+                    mouse.can_cover(&mut p.link)?;
+                    p.ambient.interrupt();
+                    p.game = Some(Layer {
+                        paint: paint.clone(),
+                        stream: None,
+                    });
+                } else if p.kraken.is_some() {
                     let panel = kraken::panel(&p.link, routes)?;
                     p.attach_game(&panel, paint)?;
                 } else if p.nommo.is_some() {
@@ -325,6 +336,9 @@ impl Bank {
             p.game = None;
             if let Some(hub) = &mut p.kraken {
                 hub.resume_studio();
+            }
+            if let Some(mouse) = &mut p.elite {
+                mouse.resume_studio();
             }
             if let Err(e) = p.frame() {
                 error = Some(e);

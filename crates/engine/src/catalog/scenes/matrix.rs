@@ -59,6 +59,9 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
     // a layout number with different LED or key addresses. In those cases
     // keep quick effects available but never stream an unverified map.
     match (model, id) {
+        (elite_lighting::PID, _) => pid == model && id == 0 && edition == 0,
+        (0x05b6, _) => pid == model && id == 0 && matches!(edition, 0 | 128 | 129),
+        (0x059f | 0x05b9, _) => pid == model && id == 0 && edition == 0,
         (0x1013, 0) => pid == model && matches!(edition, 0 | 128..=133),
         (0x1013, _) => false,
         // The two Japanese layouts assign a single wire address to
@@ -126,6 +129,16 @@ fn verify(
     layout: &Layout,
     inventory: Option<strips::Ports>,
 ) -> Result<Coverage, FrameIssue> {
+    if wired::supported(l.pid) {
+        let zone = wired::region(l).map_err(|_| FrameIssue::Unverified)?;
+        if (layout.rows, layout.cols) != (1, 1)
+            || zones.len() != 1
+            || zones.get(&zone.id) != Some(&zone)
+        {
+            return Err(FrameIssue::OtherRegions);
+        }
+        return Ok(Coverage::Full);
+    }
     if l.pid == kitsune::PID {
         let strip = kitsune::region(l).map_err(|_| FrameIssue::Unverified)?;
         if (layout.rows, layout.cols) != (1, 32)
@@ -450,7 +463,7 @@ impl Stream {
                 .get(&l.pid)
                 .is_some_and(|p| p.variant == "Main" && !p.bluetooth)
             && l.io.paired_receiver().is_none()
-            && l.pid != kitsune::PID
+            && !frame_effects_only(l.pid)
             && legacy_matrix::find(l.pid).is_none()
             && legacy_matrix::staged(l.pid).is_none()
             && !direct_blackwidow_tkl(l)
@@ -506,6 +519,10 @@ impl Stream {
     }
 
     pub(super) fn open(panel: &Panel, id: u8) -> Result<Self> {
+        ensure!(
+            panel.pid != elite_lighting::PID,
+            "No Chroma discovery endpoint"
+        );
         let model = PRODUCTS[&panel.pid].model;
         let layout = match panel.port_map() {
             Some(layout) => std::sync::Arc::new(layout),
@@ -792,8 +809,8 @@ impl Stream {
         if refresh {
             self.verify_layout(l, zones)?;
         }
-        if l.pid == kitsune::PID {
-            // The brightness register on this controller belongs to
+        if frame_effects_only(l.pid) {
+            // The brightness register on these devices belongs to
             // profile one. Apply scene and idle dimming in RGB only.
             let mut image = image;
             if let Some(level) = level {
@@ -804,7 +821,11 @@ impl Stream {
                 }
             }
             if refresh || self.last != image {
-                kitsune::present(l, zones, &image)?;
+                if wired::supported(l.pid) {
+                    wired::present(l, zones, &image)?;
+                } else {
+                    kitsune::present(l, zones, &image)?;
+                }
                 self.last = image;
                 if refresh {
                     self.refresh = Some(Instant::now());

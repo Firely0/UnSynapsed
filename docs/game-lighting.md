@@ -41,7 +41,9 @@ The original Kraken Kitty uses the [Chroma Link layout introduced in SDK 3.8.6](
 
 For the Chroma Hardware Development Kit (HDK), configure the strips first. The app checks which ports and LEDs are active and applies game colors to those LEDs. It does not rescan the strips or change the port configuration.
 
-The wired DeathAdder Elite can update the wheel and logo up to four times per second. Enable both lights and choose lit effects with brightness above zero before starting a game. The Kraken V4 Pro supports game colors through its OLED hub. USB cable and Bluetooth connections can have different capabilities.
+The wired DeathAdder Elite can update the wheel and logo up to four times per second. Enable both lights and choose lit effects with brightness above zero before starting a game. A game can cover a running Studio scene. The app checks both levels and effects before giving the lights back. The Kraken V4 Pro supports game colors through its OLED hub. USB cable and Bluetooth connections can have different capabilities.
+
+On **Kraken V4 X Sensa HD Haptics**, **Kraken Kitty V3** and **Hammerhead V3 Chroma**, connect by USB with the built-in **Spectrum Cycling** effect active and lighting on. Only devices that pass the live mode, effect and single RGB zone checks can play a shared headset color. Slow reads may skip quick changes. Stop the game to restore the original mode and effect.
 
 Older Kraken USB headsets with product IDs `0504`, `0510`, `0527` and `0560` share one color across their lights. Use Static or single-color Breathing with a visible color and brightness above zero. The app can send one color change per second, so brief cues can be missed.
 

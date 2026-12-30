@@ -3168,6 +3168,7 @@
   "Footstep scaling": "Підсилення звуків кроків",
   "For Aether lights, complete Matter setup on your home network first. Then use Find lights.": "Для світильників Aether спочатку завершіть налаштування Matter у домашній мережі. Потім виберіть «Знайти світильники».",
   "For Gamers. By Gamers.": "For Gamers. By Gamers.",
+  "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.": "Щоб скористатися Studio, підключіть пристрій через USB, увімкніть підсвічування та виберіть вбудований ефект «{0}». Зупиніть відтворення, щоб повернути цей ефект.",
   "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.": "Для однієї клавіші тривалість натискання залежить від утримання кнопки. Після збереження це замінить призначення макросу та його затримки.",
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Для відтворення звуку через Bluetooth скористайтеся звуковими налаштуваннями системи. Налаштуйте пристрій через {0}.",
   "For custom playback, connect the device by USB or use its original receiver.": "Для власних параметрів відтворення підключіть пристрій через USB або скористайтеся його штатним приймачем.",

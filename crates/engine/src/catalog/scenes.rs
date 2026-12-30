@@ -13,6 +13,7 @@ pub use ambient::{
 mod cooler;
 mod device_management;
 pub mod dock;
+mod elite;
 mod game;
 mod kitsune;
 mod kraken;
@@ -38,6 +39,7 @@ mod profile;
 pub use profile::ProfileLighting;
 mod reactive;
 mod room;
+pub(super) mod wired;
 use super::elite_lighting;
 use super::hanbo;
 use super::strips;
@@ -325,11 +327,18 @@ pub(crate) fn single_backlight(pid: u16) -> Option<u8> {
 /// A profile with software color effects and independent device brightness.
 /// Inspect its frame endpoint even without generic zone controls.
 pub fn frame_effects_only(pid: u16) -> bool {
-    pid == kitsune::PID
+    pid == kitsune::PID || wired::supported(pid)
+}
+
+/// Some software frames use one reversible preset per selected light.
+/// Omitting a cell leaves its original effect active.
+pub(crate) fn independent_effects(output: Output) -> bool {
+    output == Output::Product(elite_lighting::PID)
 }
 
 pub fn candidate(pid: u16) -> bool {
     pid == hanbo::PID
+        || pid == elite_lighting::PID
         || pid == kraken::HUB
         || frame_effects_only(pid)
         || nommo::supported(pid)
@@ -455,13 +464,14 @@ pub fn ambient_candidate(pid: u16) -> bool {
 /// Catalog game players still need live zone validation. Dedicated devices
 /// use the worker's current link instead of opening a catalog endpoint.
 pub fn game_candidate(pid: u16) -> bool {
-    pid == elite_lighting::PID
-        || candidate(pid)
-        || super::nxp::known(pid)
-        || super::kraken::game_candidate(pid)
+    candidate(pid) || super::nxp::known(pid) || super::kraken::game_candidate(pid)
 }
 fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No Chroma discovery endpoint");
+    ensure!(
+        (pid != elite_lighting::PID && !frame_effects_only(pid)) || !routes.contains_key(&pid),
+        "Lighting connection changed"
+    );
     radio::controls(pid, routes)
 }
 
@@ -528,6 +538,9 @@ impl Panel {
             return Ok(cooler::panel());
         }
         let mut l = open(pid, routes)?;
+        if pid == elite_lighting::PID {
+            return Ok(elite::prepare(&mut l, routes, None)?.0);
+        }
         if pid == kraken::HUB {
             return kraken::probe(&mut l, routes);
         }
@@ -550,6 +563,9 @@ impl Panel {
         recovery: bool,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
         let pid = l.pid;
+        if wired::supported(pid) {
+            return wired::capture(l, routes, prior);
+        }
         if pid == kitsune::PID {
             return kitsune::capture(l, routes, prior);
         }
@@ -685,7 +701,7 @@ impl Panel {
                 r.id,
                 if self.pid == hanbo::PID {
                     cooler::label(r.id)
-                } else if self.pid == kraken::HUB {
+                } else if self.pid == kraken::HUB || wired::supported(self.pid) {
                     "Headset"
                 } else if nommo::supported(self.pid) {
                     nommo::label(r.id)
@@ -739,7 +755,8 @@ impl Panel {
         &self,
         get: impl Fn(&str) -> Option<&'a crate::product::Preference>,
     ) -> Option<Program> {
-        if crate::studio::quick::handles(self.pid)
+        if self.pid == elite_lighting::PID
+            || crate::studio::quick::handles(self.pid)
             || self.frame_check().is_err()
             || (frame_effects_only(self.pid)
                 && get("Enabled") == Some(&crate::product::Preference::Toggle(false)))
@@ -775,6 +792,9 @@ impl Panel {
     }
 
     fn supports_render(&self, program: &Program) -> bool {
+        if self.pid == elite_lighting::PID && !elite::supported(program) {
+            return false;
+        }
         if (frame_effects_only(self.pid) || self.zones.values().any(|r| r.shared_argb))
             && !matches!(program, Program::Layers(t) if self.stream_layout(t).is_ok_and(|m| m.is_some()))
         {
@@ -1035,7 +1055,7 @@ struct Player {
     shared_argb_ports: Option<strips::Ports>,
     nommo: Option<nommo::Stream>,
     kraken: Option<kraken::Stream>,
-    elite: Option<Box<elite_lighting::Game>>,
+    elite: Option<Box<elite_lighting::Playback>>,
     game: Option<game::Layer>,
 }
 // The verified long-frame USB ARGB path can request a shorter interval
@@ -1109,7 +1129,7 @@ impl Player {
     }
 
     fn unowned_frame_levels(&self) -> bool {
-        if self.link.pid == kitsune::PID
+        if frame_effects_only(self.link.pid)
             || self.scale != 100
             || crate::studio::quick::handles(self.link.pid)
             || self.zones.is_empty()
@@ -1128,7 +1148,7 @@ impl Player {
 
     fn can_retune_frame_quick(&self, target: Output, program: &Program) -> bool {
         self.token != 0
-            && self.link.pid != kitsune::PID
+            && !frame_effects_only(self.link.pid)
             && self.game.is_none()
             && self.stream.is_some()
             && self.nommo.is_none()
@@ -1254,10 +1274,20 @@ impl Player {
     ) -> Result<Self> {
         let arrival = super::units::selected();
         ensure!(
-            same_arrival(link.pid, arrival) && prior.is_none_or(|p| p.arrival == arrival),
+            same_arrival(link.pid, arrival)
+                && (!wired::supported(link.pid) || arrival.is_some())
+                && prior.is_none_or(|p| p.arrival == arrival),
             "Lighting connection changed"
         );
-        let (mut fresh, key, original, nommo, kraken) = if link.pid == kraken::HUB {
+        let mut elite = None;
+        let (mut fresh, key, original, nommo, kraken) = if link.pid == elite_lighting::PID {
+            let old = prior
+                .map(|p| p.elite.as_deref().context("The lighting target changed."))
+                .transpose()?;
+            let (panel, playback) = elite::prepare(&mut link, routes, old)?;
+            elite = Some(playback);
+            (panel, Profile(None), BTreeMap::new(), None, None)
+        } else if link.pid == kraken::HUB {
             let (panel, stream) = kraken::prepare(&mut link, routes, prior)?;
             (panel, Profile(None), BTreeMap::new(), None, Some(stream))
         } else if nommo::supported(link.pid) {
@@ -1300,9 +1330,9 @@ impl Player {
         if let Some(old) = prior {
             old.check_previous(&fresh, &key, &original)?;
         }
-        // The speaker and headset targets have dedicated frame protocols.
+        // Dedicated players own their own controls and restore points.
         // Never let the generic zone player own those regions.
-        let mut stream = if nommo.is_some() || kraken.is_some() {
+        let mut stream = if nommo.is_some() || kraken.is_some() || elite.is_some() {
             fresh.zones.clear();
             None
         } else {
@@ -1372,7 +1402,7 @@ impl Player {
             shared_argb_ports,
             nommo,
             kraken,
-            elite: None,
+            elite,
             game: None,
             verified: Instant::now(),
             scale: 100,
@@ -1420,6 +1450,15 @@ impl Player {
             return Ok(());
         }
         require_management()?;
+        if let Some(mouse) = &mut self.elite {
+            return elite::show(
+                mouse,
+                &mut self.link,
+                &self.program,
+                self.start.elapsed(),
+                peak,
+            );
+        }
         if let Some(s) = &mut self.kraken {
             return s.show(
                 &mut self.link,
@@ -1537,6 +1576,9 @@ impl Player {
         }
         if let Some(s) = self.nommo.take() {
             return s.stop(&mut self.link);
+        }
+        if wired::supported(self.link.pid) {
+            return wired::stop(&mut self.link, self.zones);
         }
         if self.link.pid == kitsune::PID {
             return kitsune::stop(&mut self.link, self.zones);
@@ -1848,6 +1890,9 @@ impl Bank {
         if player.kraken.is_some() {
             return kraken::probe(&mut player.link, routes);
         }
+        if let Some(mouse) = player.elite.as_deref() {
+            return Ok(elite::prepare(&mut player.link, routes, Some(mouse))?.0);
+        }
         let follow_levels = player.follows_frame_levels();
         let (panel, key, frames) = Panel::capture_playing(
             &mut player.link,
@@ -2115,6 +2160,9 @@ impl Bank {
                     }
                     if player.kraken.is_some() {
                         old.kraken = None;
+                    }
+                    if player.elite.is_some() {
+                        old.elite = None;
                     }
                     old.restore()?;
                 }

@@ -3168,6 +3168,7 @@
   "Footstep scaling": "腳步聲增強",
   "For Aether lights, complete Matter setup on your home network first. Then use Find lights.": "使用 Aether 燈具時，請先在家用網路上完成 Matter 設定，再使用「尋找燈具」。",
   "For Gamers. By Gamers.": "For Gamers. By Gamers.",
+  "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.": "若要使用 Studio，請透過 USB 連接裝置，開啟燈光並選擇內建的「{0}」效果。停止播放後會恢復該效果。",
   "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.": "若只使用一個按鍵，按住按鈕即可按住該鍵。儲存後會取代巨集指派及其時間設定。",
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "若要透過藍牙播放音訊，請使用系統音效設定。請透過 {0} 設定裝置。",
   "For custom playback, connect the device by USB or use its original receiver.": "若要自訂播放，請透過 USB 或裝置原廠接收器連線。",

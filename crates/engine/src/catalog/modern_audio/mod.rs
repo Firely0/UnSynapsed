@@ -1346,6 +1346,9 @@ impl Model {
 impl Transport for Headset {
     fn send(&mut self, p: &[u8; 90]) -> Result<()> {
         ensure!(self.reply.is_none(), "Pending audio response");
+        if crate::catalog::scenes::wired::allowed(self.model.pid, p) {
+            return self.wired_lighting(p);
+        }
         if p[6..8] == [15, 3] {
             return self.send_row(p);
         }

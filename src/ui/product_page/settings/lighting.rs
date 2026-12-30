@@ -43,6 +43,14 @@ pub(super) fn setup(ui: &mut Ui, pid: u16) {
                 tr("Spectrum Cycling")
             ),
         );
+    } else if crate::catalog::scenes::frame_effects_only(pid) {
+        caption(
+            ui,
+            trf!(
+                "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.",
+                tr("Spectrum Cycling")
+            ),
+        );
     }
 }
 
@@ -1217,54 +1225,55 @@ mod tests {
     mod workflows;
 
     #[test]
-    fn kitsune_frame_setup_preserves_the_brightness_card_and_localizes_the_effect() {
+    fn frame_setup_preserves_the_brightness_card_and_localizes_the_effect() {
         use crate::i18n::Language;
-        let pid = 0x1013;
-        for card in crate::panels::for_tab(pid, "Lighting") {
-            let g = Group {
-                name: &card.title,
-                hardware: None,
-                fields: card.fields.iter().collect(),
-                model_fields: vec![],
-            };
-            assert_eq!(combined(pid, &g, false), g.name == "Effects");
-        }
-        let ctx = Context::default();
-        ctx.set_pixels_per_point(1.5);
-        let before = Language::current();
-        for &language in Language::ALL {
-            language.activate();
-            crate::ui::configure_fonts(&ctx);
-            let out = crate::ui::offscreen_frame(
-                &ctx,
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(265., 272.))),
-                    ..Default::default()
-                },
-                |ui| {
-                    ui.set_width(240.);
-                    setup(ui, pid);
-                },
-            );
-            let name = tr("Spectrum Cycling");
-            let text = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text().contains(name) => Some(t),
-                    _ => None,
-                })
-                .unwrap();
-            assert!(
-                text.galley.size().x <= 241.,
-                "{language:?} {:?}",
-                text.galley.size()
-            );
-            if language == Language::Japanese {
-                assert!(text.galley.text().contains("内蔵エフェクト"));
+        for pid in [0x1013, 0x059f, 0x05b6, 0x05b9] {
+            for card in crate::panels::for_tab(pid, "Lighting") {
+                let g = Group {
+                    name: &card.title,
+                    hardware: None,
+                    fields: card.fields.iter().collect(),
+                    model_fields: vec![],
+                };
+                assert_eq!(combined(pid, &g, false), g.name == "Effects");
             }
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(1.5);
+            let before = Language::current();
+            for &language in Language::ALL {
+                language.activate();
+                crate::ui::configure_fonts(&ctx);
+                let out = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(265., 272.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(240.);
+                        setup(ui, pid);
+                    },
+                );
+                let name = tr("Spectrum Cycling");
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text().contains(name) => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    text.galley.size().x <= 241.,
+                    "{language:?} {:?}",
+                    text.galley.size()
+                );
+                if language == Language::Japanese {
+                    assert!(text.galley.text().contains("内蔵エフェクト"));
+                }
+            }
+            before.activate();
         }
-        before.activate();
     }
 
     fn zones(levels: [u8; 2]) -> Vec<(Control, Value)> {

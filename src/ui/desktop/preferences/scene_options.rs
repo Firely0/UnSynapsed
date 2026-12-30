@@ -33,18 +33,30 @@ struct Preview {
     visible_in_legacy: bool,
 }
 
+// These outputs could be named in an older file, but had no Studio
+// player. An existing game or startup link cannot authorize them.
+fn new_player(l: &crate::studio::Layer) -> bool {
+    matches!(
+        l.target,
+        Some(crate::studio::Output::Product(
+            0x005c | 0x059f | 0x05b6 | 0x05b9 | 0x1013
+        ))
+    )
+}
+
 fn later_map(l: &crate::studio::Layer) -> bool {
     use crate::studio::Output;
-    l.pixels.is_some()
-        && matches!(l.target, Some(Output::Product(model))
-        if matches!(model, 0x1013 | 0x0f09)
-            || (offline_layer(l) && !matches!(model, 0x005c | 0x0221 | 0x0c00)))
+    new_player(l)
+        || (l.pixels.is_some()
+            && matches!(l.target, Some(Output::Product(model))
+        if model == 0x0f09
+            || (offline_layer(l) && !matches!(model, 0x0221 | 0x0c00))))
 }
 
 fn needs_preview(t: &Timeline) -> bool {
     t.layers
         .iter()
-        .any(|l| l.pixels.is_some() && (offline_layer(l) || later_map(l)))
+        .any(|l| (l.pixels.is_some() && offline_layer(l)) || later_map(l))
 }
 
 // Preserve enabled and hidden layers for every supported output exactly.
@@ -61,13 +73,19 @@ fn legacy_view(t: &Timeline) -> Timeline {
     {
         // Keep a linked name reserved even when *every* active layer is
         // newer. Older versions reject an empty timeline and could reuse
-        // an absent name. Neither the HDK nor SagePC has a playable zone
-        // zero. Never replace a cell selection with a whole-device layer.
+        // an absent name. Reserve an unused zone on each output.
+        // Never replace a cell selection with a whole-device layer.
         let mut empty = crate::studio::Layer::new(crate::studio::Kind::Static, t.length);
         empty.target = layer.target;
         empty.name.clone_from(&layer.name);
         empty.opacity = 0;
-        empty.mask.insert(0);
+        empty.mask.insert(
+            if matches!(layer.target, Some(crate::studio::Output::Product(0x059f))) {
+                1
+            } else {
+                0
+            },
+        );
         view.layers = vec![empty];
     }
     view.extents.clear();
@@ -175,6 +193,7 @@ impl Preferences {
         }
         let mut copies = Vec::new();
         let mut names = std::collections::BTreeSet::new();
+        let mut current = std::collections::BTreeSet::new();
         for key in [PREVIEWS, LAYOUTS] {
             let Some(data) = self.extensions.remove(key) else {
                 continue;
@@ -194,11 +213,35 @@ impl Preferences {
                     !self.scene_name_taken(&name)
                 };
                 if restore {
+                    if key == LAYOUTS {
+                        current.insert(name.clone());
+                    }
                     self.timelines.insert(name, t);
                 } else {
                     copies.push((name, t));
                 }
             }
+        }
+        // Old mixed timelines can contain a whole-device layer or a
+        // preview alongside supported lights. Keep exactly the previously
+        // playable targets linked. Return the full timeline for review.
+        let legacy: Vec<_> = self
+            .timelines
+            .iter()
+            .filter_map(|(name, t)| {
+                (!current.contains(name)
+                    && self.scene_linked(name)
+                    && t.layers
+                        .iter()
+                        .any(|l| new_player(l) && l.enabled() && l.opacity > 0))
+                .then_some(name.clone())
+            })
+            .collect();
+        for name in legacy {
+            let view = legacy_view(&self.timelines[&name]);
+            view.validate()?;
+            let full = self.timelines.insert(name.clone(), view).unwrap();
+            copies.push((name, full));
         }
         // A legacy edit, rename or replacement wins. Keep the complete
         // scene under a free name without inheriting any stale triggers.
@@ -267,10 +310,20 @@ mod tests {
     #[test]
     fn new_led_maps_round_trip_without_exposing_pixel_addresses_or_reusing_linked_names()
     -> Result<()> {
-        for (model, ids) in [(0x1013, &[5, 10, 11][..]), (0x0f09, &[5, 26, 27, 28, 29])] {
+        for (model, ids) in [
+            (0x1013, &[5, 10, 11][..]),
+            (0x0f09, &[5, 26, 27, 28, 29]),
+            (0x005c, &[1, 4]),
+            (0x059f, &[0, 4]),
+            (0x05b6, &[4]),
+            (0x05b9, &[4]),
+        ] {
             let target = Output::Product(model);
             let mut t = preview(model, 0);
-            t.layers[0].pixels.as_mut().unwrap().cells.pop_last();
+            let pixels = &mut t.layers[0].pixels.as_mut().unwrap().cells;
+            if pixels.len() > 1 {
+                pixels.pop_last();
+            }
             let mut prefs = Preferences::default();
             prefs.timelines.insert("Arcade".into(), t.clone());
             let mut old = legacy(&prefs)?;
@@ -313,10 +366,46 @@ mod tests {
     }
 
     #[test]
+    fn a_link_never_acquires_a_newly_playable_light_during_upgrade() -> Result<()> {
+        for previous_extension in [false, true] {
+            let mut prefs = Preferences::default();
+            let mut t = preview(0x005c, 0);
+            if !previous_extension {
+                t.layers[0].pixels = None;
+            }
+            let mut mouse = Layer::new(Kind::Static, t.length);
+            mouse.target = Some(Output::Mouse);
+            t.layers.push(mouse.clone());
+            let mut game = crate::games::Game::new_link();
+            game.scenes.insert(Output::Mouse, "Night".into());
+            prefs.games.insert("game.exe".into(), game);
+            if previous_extension {
+                prefs.timelines.insert("Night".into(), legacy_view(&t));
+                prefs.extensions.insert(
+                    PREVIEWS.into(),
+                    serde_json::json!({
+                        "Night":{"timeline":t,"visible_in_legacy":true}
+                    }),
+                );
+            } else {
+                prefs.timelines.insert("Night".into(), t.clone());
+            }
+            let restored = Preferences::decode(Some(&serde_json::to_vec(&prefs)?))?;
+            assert_eq!(restored.timelines["Night"].layers, [mouse]);
+            assert_eq!(restored.timelines["Night (2)"], t);
+            assert!(restored.scene_linked("Night"));
+            assert!(!restored.scene_linked("Night (2)"));
+            let disk = legacy(&restored)?;
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&disk)?))? == restored);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_desktop_keeps_offline_scenes_without_exposing_unknown_maps() -> Result<()> {
         let mut prefs = Preferences::default();
         prefs.timelines.insert("Day".into(), Timeline::default());
-        for (model, id) in [(0x0221, 12), (0x005c, 0), (0x0c00, 0)] {
+        for (model, id) in [(0x0221, 12), (0x0046, 0), (0x0c00, 0)] {
             prefs
                 .timelines
                 .insert(format!("{model:04X}"), preview(model, id));
@@ -356,7 +445,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let ctx = eframe::egui::Context::default();
         let mut prefs = Preferences::default();
-        let mut t = preview(0x005c, 0);
+        let mut t = preview(0x0046, 0);
         prefs.timelines.insert("Offline".into(), t.clone());
         t.layers.push(Layer::new(Kind::Static, t.length));
         prefs.timelines.insert("Mixed".into(), t);
@@ -451,7 +540,7 @@ mod tests {
     #[test]
     fn legacy_name_conflicts_and_missing_links_never_retarget_a_hidden_scene() -> Result<()> {
         let mut prefs = Preferences::default();
-        let mut t = preview(0x005c, 0);
+        let mut t = preview(0x0046, 0);
         t.extents.clear();
         t.ambient = None;
         prefs.timelines.insert("Night".into(), t.clone());

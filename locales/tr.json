@@ -3168,6 +3168,7 @@
   "Footstep scaling": "Ayak sesi güçlendirme",
   "For Aether lights, complete Matter setup on your home network first. Then use Find lights.": "Aether ışıkları için önce ev ağınızda Matter kurulumunu tamamlayın. Ardından “Işıkları bul” seçeneğini kullanın.",
   "For Gamers. By Gamers.": "For Gamers. By Gamers.",
+  "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.": "Studio için cihazı USB ile bağlayın, aydınlatmayı açın ve yerleşik “{0}” efektini seçin. Bu efekte dönmek için oynatmayı durdurun.",
   "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.": "Tek bir tuş için düğmeyi basılı tuttuğunuz sürece tuş da basılı kalır. Kaydettiğinizde makro atamasının ve zamanlamasının yerini alır.",
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Bluetooth üzerinden ses çalmak için sistem ses ayarlarını kullanın. Cihazı {0} üzerinden yapılandırın.",
   "For custom playback, connect the device by USB or use its original receiver.": "Özel oynatma için cihazı USB ile bağlayın veya kendi orijinal alıcısını kullanın.",
