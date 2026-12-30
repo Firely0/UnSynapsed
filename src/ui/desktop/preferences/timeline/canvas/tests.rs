@@ -160,7 +160,23 @@ fn move_uses_the_connected_edition_and_keeps_offline_defaults_offline() {
 #[test]
 fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
     let ctx = Context::default();
-    for (model, id) in [(0x0221, 1), (0x005c, 0), (0x0c00, 0)] {
+    for (model, id) in [
+        (0x0221, 1),
+        (0x0046, 0),
+        (0x0c00, 0),
+        (0x0203, 12),
+        (0x0209, 16),
+        (0x0211, 3),
+        (0x0216, 1),
+        (0x0239, 1),
+        (0x02e0, 1),
+        (0x02e1, 12),
+        (0x051c, 0),
+        (0x056b, 0),
+        (0x0554, 0),
+        (0x05ad, 0),
+        (0x0f36, 0),
+    ] {
         let target = Output::Product(model);
         let map = layout::design::find(model, id).unwrap();
         let mut editor = Editor::default();

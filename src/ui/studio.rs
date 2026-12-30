@@ -586,7 +586,10 @@ impl App {
         for (name, t) in self.timelines() {
             // Room shortcuts and stand actions store a name even with no
             // device attached. Only offer timelines with a live destination.
-            if !offline_only(t) {
+            if t.layers
+                .iter()
+                .any(|layer| layer.enabled() && !layer.preview_only())
+            {
                 v.insert(name.clone(), saved_playback(t));
             }
         }

@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "สตูดิโอจำลองจุดสีโปร่งใสด้วยโหมดผสมสีแบบ Screen",
   "Studio cannot map a lighting region on {0}.": "สตูดิโอจับคู่พื้นที่แสงไฟบางส่วนของ {0} ไม่ได้",
   "Studio loops after 300 seconds. Longer effects restart early.": "สตูดิโอจะเล่นวนซ้ำหลังจาก 300 วินาที เอฟเฟกต์ที่นานกว่านี้จะเริ่มใหม่ก่อนเล่นจบ",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "หากต้องการใช้ Studio ให้เลือกโหมด PC เปิดแถบไฟ และเลือกเอฟเฟกต์ในตัว “{0}” หยุดเล่นเพื่อกลับไปใช้เอฟเฟกต์นี้",
   "Studio uses a straight strip until the controller count matches this layout.": "Studio จะใช้แถบไฟแบบตรงจนกว่าจำนวน LED บนตัวควบคุมจะตรงกับเค้าโครงนี้",
   "Stylized": "แบบมีสไตล์",
   "Subwoofer": "ซับวูฟเฟอร์",

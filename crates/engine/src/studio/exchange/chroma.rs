@@ -5,6 +5,7 @@ use super::*;
 use crate::catalog::{PRODUCTS, Product};
 use serde_json::Value;
 
+mod editions;
 pub(super) mod legacy;
 
 fn audio_gain(boost: f64) -> u16 {
@@ -201,13 +202,38 @@ fn map_to_layer(
         .get(&id)
         .with_context(|| format!("Unknown product {id:04X}."))?;
     let model = p.model;
-    let layout = number(&v["layout"]).unwrap_or(0);
-    let mut variants = layout::variants(model);
-    let (id, map) = u8::try_from(layout)
-        .ok()
-        .and_then(|id| layout::find(model, id).map(|m| (id, m)))
-        .or_else(|| variants.next().filter(|_| variants.next().is_none()))
-        .with_context(|| format!("{} layout {layout} is unavailable.", p.name))?;
+    ensure!(
+        v["vendorId"].is_null() || number(&v["vendorId"]) == Some(0x1532),
+        "No matching lighting device in the file."
+    );
+    let mut edition = None;
+    let invalid = || format!("Studio cannot map a lighting region on {}.", p.name);
+    for key in ["editionId", "editionID", "edition"] {
+        if !v[key].is_null() {
+            let n = number(&v[key])
+                .and_then(|n| u8::try_from(n).ok())
+                .with_context(invalid)?;
+            ensure!(edition.replace(n).is_none_or(|old| old == n), invalid());
+        }
+    }
+    // An omitted layout can identify a single drawing. An explicitly
+    // unknown layout must never silently inherit that drawing.
+    let layout = if v["layout"].is_null() {
+        let mut variants = layout::design::variants(model);
+        variants
+            .next()
+            .filter(|_| variants.next().is_none())
+            .map(|(id, _)| id)
+    } else {
+        number(&v["layout"]).and_then(|n| u8::try_from(n).ok())
+    }
+    .with_context(invalid)?;
+    ensure!(
+        crate::catalog::strips::spec(model).is_none()
+            && editions::accepts(id, model, layout, edition.unwrap_or(0)),
+        invalid()
+    );
+    let map = layout::design::find(model, layout).with_context(invalid)?;
     let mut cells = BTreeSet::new();
     ensure!(
         !leds.is_empty() && leds.len() <= 4096,
@@ -221,7 +247,7 @@ fn map_to_layer(
         };
         cells.insert(((val("row")? << 8) | val("col")?) as u16);
     }
-    bind(l, p, id, map, cells, notes)?;
+    bind(l, p, layout, map, cells, notes)?;
     if v["orientation"].as_f64().is_some_and(|d| d != 0.) {
         notes.insert("Review the direction on rotated devices.".into());
     }
@@ -530,13 +556,95 @@ mod tests {
     }
 
     #[test]
-    fn json_does_not_resolve_a_legacy_preview_layout_as_a_live_map() {
+    fn json_retains_a_preview_selection_but_never_resolves_it_as_a_live_map() {
         let mut file = fixture();
         file["profiles"][0]["devices"][0]["productId"] = json!(545);
         file["profiles"][0]["layers"][0]["layers"][0]["regions"][0]["devices"][0]["leds"][0] =
             json!({"row":0,"col":1});
         let row = &parse(file.to_string().as_bytes()).unwrap()[0];
-        assert!(row.data.is_none() && !row.selected);
+        assert!(!row.selected && row.notes.iter().any(|n| n.ends_with(PREVIEW)));
+        let l = &row.data.as_ref().unwrap().layers[0];
+        assert!(l.preview_only());
+        assert_eq!(l.pixels.as_ref().unwrap().cells, [1].into());
+        for (key, value) in [
+            ("editionId", json!(42)),
+            ("edition", json!(999)),
+            ("vendorId", json!(42)),
+            ("layout", json!("unknown")),
+        ] {
+            let mut invalid = file.clone();
+            invalid["profiles"][0]["devices"][0][key] = value;
+            let row = &parse(invalid.to_string().as_bytes()).unwrap()[0];
+            assert!(row.data.is_none() && !row.selected, "{key}");
+        }
+    }
+
+    #[test]
+    fn preview_maps_retain_the_exact_visual_id_in_both_generations_of_studio() {
+        for pid in layout::design::models().filter(|&p| layout::design::preview_only(p)) {
+            for (id, map) in layout::design::variants(pid) {
+                let edition = if pid == 0x0209 && id >= 16 { 130 } else { 0 };
+                let mut file = fixture();
+                let v = &mut file["profiles"][0]["devices"][0];
+                v["productId"] = json!(pid);
+                v["layout"] = json!(id);
+                v["editionId"] = json!(edition);
+                let cell = map.visible().last().unwrap();
+                let ix = cell.id;
+                file["profiles"][0]["layers"][0]["layers"][0]["regions"][0]["devices"][0]["leds"]
+                    [0] = json!({"row":ix/256,"col":ix%256, "DevicePos":[1,3]});
+                let row = &parse(file.to_string().as_bytes()).unwrap()[0];
+                assert!(
+                    !row.selected && row.notes.iter().any(|n| n.ends_with(PREVIEW)),
+                    "{pid:04X}.{id}: {:?}",
+                    row.notes
+                );
+                let t = row.data.as_ref().unwrap();
+                let l = &t.layers[0];
+                assert!(l.preview_only() && cell.leds.is_empty());
+                assert_eq!(l.pixels.as_ref().unwrap().cells, [ix].into());
+                assert_eq!(t.pixel(0, cell.region, map, cell, 0.).unwrap(), [0, 255, 0]);
+                if let Some(other) = map.visible().find(|c| c.id != ix) {
+                    assert_eq!(t.pixel(0, other.region, map, other, 0.).unwrap(), [0; 3]);
+                }
+                assert!(layout::find(pid, id).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn imported_editions_do_not_cross_product_or_connection_boundaries() {
+        for (pid, id, edition, expected) in [
+            (0x0203, 1, 1, true),
+            (0x0203, 7, 3, true),
+            (0x0203, 7, 1, false),
+            (0x0209, 18, 130, true),
+            (0x0209, 18, 0, false),
+            (0x0211, 1, 0, false),
+            (0x0211, 1, 1, false),
+            (0x0211, 7, 1, true),
+            (0x0216, 6, 129, true),
+            (0x0216, 6, 130, false),
+            (0x0239, 1, 128, true),
+            (0x0239, 3, 128, false),
+            (0x02e0, 12, 0, false),
+            (0x02e1, 12, 0, true),
+            (0x0562, 0, 138, true),
+            (0x0562, 0, 136, false),
+            (0x056c, 0, 128, true),
+            (0x0574, 0, 0, false),
+            (0x0588, 0, 129, true),
+            (0x0589, 0, 129, false),
+            (0x1012, 0, 0, false),
+            (0x1013, 0, 133, true),
+            (0x1013, 0, 134, false),
+        ] {
+            assert_eq!(
+                editions::accepts(pid, PRODUCTS[&pid].model, id, edition),
+                expected,
+                "{pid:04X}/{edition}.{id}"
+            );
+        }
     }
 
     #[test]

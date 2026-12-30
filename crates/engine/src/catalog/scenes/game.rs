@@ -21,6 +21,14 @@ impl Zone {
 impl Player {
     pub(super) fn attach_game(&mut self, panel: &Panel, paint: &Paint) -> Result<()> {
         self.check_arrival()?;
+        if self.link.pid == kitsune::PID {
+            ensure!(
+                self.scale > 0
+                    && (self.token == 0
+                        || matches!(&self.program, Program::Layers(t) if t.level > 0)),
+                "All lighting zones are off"
+            );
+        }
         if let Some(hub) = &self.kraken {
             hub.attach_game(&mut self.link, &self.program, self.scale, &paint.frame)?;
             self.ambient.interrupt();
@@ -80,10 +88,12 @@ impl Player {
         Ok(())
     }
     pub(super) fn game_frame(&mut self, full: bool) -> Result<()> {
-        let level = self.unowned_frame_levels().then_some(matrix::Levels {
-            override_level: None,
-            scale: 100,
-        });
+        let level = (self.link.pid == kitsune::PID || self.unowned_frame_levels()).then_some(
+            matrix::Levels {
+                override_level: None,
+                scale: self.scale,
+            },
+        );
         let game = self.game.as_mut().context("No active game frame")?;
         let frame = &game.paint.frame;
         if let Some(mouse) = &mut self.elite {
@@ -217,7 +227,7 @@ impl Bank {
         if pid == kraken::HUB {
             ensure!(receiver.is_none(), "Unexpected headset lighting target");
         }
-        if pid == elite_lighting::PID {
+        if matches!(pid, elite_lighting::PID | kitsune::PID) {
             ensure!(
                 arrival.is_some() && receiver.is_none(),
                 "Lighting connection changed"

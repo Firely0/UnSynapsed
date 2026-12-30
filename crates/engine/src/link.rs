@@ -384,14 +384,28 @@ impl Link {
     /// One complete RGB row, volatile profile and all regions only. Razer
     /// does not read an acknowledgement between these reports.
     pub(crate) fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+        if self.pid == 0x1013 {
+            // SagePC splits its one 32-pixel row at the 25-pixel packet
+            // boundary. Never expose an arbitrary offset or a partial strip.
+            ensure!(
+                tx == 0 && row == 0 && rgb.len() == 96 && self.io.paired_receiver().is_none(),
+                "Invalid RGB row"
+            );
+            self.lighting_part(0, 0, 0, &rgb[..75])?;
+            return self.lighting_part(0, 0, 25, &rgb[75..]);
+        }
         ensure!(
             row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
             "Invalid RGB row"
         );
+        self.lighting_part(tx, row, 0, rgb)
+    }
+    fn lighting_part(&mut self, tx: u8, row: u8, start: u8, rgb: &[u8]) -> Result<()> {
         let mut data = [0; 80];
         let len = 5 + rgb.len();
         data[2] = row;
-        data[4] = (rgb.len() / 3 - 1) as u8;
+        data[3] = start;
+        data[4] = start + (rgb.len() / 3 - 1) as u8;
         data[5..len].copy_from_slice(rgb);
         #[cfg(any(windows, test))]
         let _gate = hybrid_report_gate(self.pid)

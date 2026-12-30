@@ -68,12 +68,77 @@ class ManifestCheck(unittest.TestCase):
         self.assertIn("0010/0010.128 check embedded layout identity", review)
         self.assertIn("0010/0010.128 check edition or layout aliases", review)
 
+    def test_missing_independent_regions_are_distinct_from_shared_leds(self):
+        self.layout.update(PID=17, MatrixMaxRow=1, MatrixMaxCol=6,
+                           DeviceMaxRow=1, DeviceMaxCol=6, LedRegion=[],
+                           LedMatrix=[{"MatrixPos": [0, i], "DevicePos": [0, i]} for i in range(6)])
+        self.dump(self.product, self.doc)
+        review = self.check()[1]
+        self.assertTrue(any("identifies 1532:0011 without independent LED regions" in s for s in review))
+        self.assertFalse(any("share LED" in s for s in review))
+
+    def test_repeated_records_and_multi_led_keys_do_not_authorize_an_alias(self):
+        self.layout.update(MatrixMaxRow=6, MatrixMaxCol=23, LedMatrix=[
+            {"MatrixPos": [3, 15], "DevicePos": [3, 14]},
+            {"MatrixPos": [3, 15], "DevicePos": [3, 14]},
+            {"MatrixPos": [3, 15], "DevicePos": [3, 15]},
+        ])
+        self.dump(self.product, self.doc)
+        self.assertFalse(any("share LED" in s for s in self.check()[1]))
+        self.layout["LedMatrix"].append({"MatrixPos": [2, 14], "DevicePos": [3, 14]})
+        self.dump(self.product, self.doc)
+        self.assertIn("0010/0010.128 ledConfig_128_1 multiple cells share LED (3, 14)", self.check()[1])
+
+    def test_live_addresses_check_direction_visual_bounds_and_wire_bounds(self):
+        (self.root / "leds.tsv").write_text(
+            "0010.1\tframe\t6\t22\t0:1\t0:0:0:0:0,0,1,1:0 516:0:0:0:0,0,1,1:B5\n",
+            encoding="utf-8",
+        )
+        self.layout.update(MatrixMaxRow=6, MatrixMaxCol=23, LedMatrix=[
+            {"MatrixPos": [0, 0], "DevicePos": [0, 0]},
+            {"MatrixPos": [5, 22], "DevicePos": [5, 21]},
+        ])
+        self.dump(self.product, self.doc)
+        self.assertFalse(any("addresses" in s for s in self.check()[1]))
+        first, last = self.layout["LedMatrix"]
+        first["DevicePos"], last["DevicePos"] = last["DevicePos"], first["DevicePos"]
+        self.dump(self.product, self.doc)
+        self.assertTrue(any("visual-to-device" in s for s in self.check()[1]))
+        last.update(MatrixPos=[6, 23], DevicePos=[0, 22])
+        self.dump(self.product, self.doc)
+        review = self.check()[1]
+        self.assertTrue(any("MatrixPos outside 6 x 23" in s for s in review))
+        self.assertTrue(any("DevicePos outside 6 x 22" in s for s in review))
+        first["DevicePos"] = [True, 0]
+        self.dump(self.product, self.doc)
+        with self.assertRaisesRegex(ValueError, "numeric device field"):
+            self.check()
+
     def test_firmware_and_resource_changes_are_separate(self):
         old, _, _ = self.check()
         self.guide["latestFirmwareInfo"]["version"] = "2"
         self.guide["resourceManifest"] = {"resources": [{"sha256": "a" * 64, "url": "ignored", "size": 8}]}
         self.dump("products/16/mw/manifest.json", self.guide)
         self.assertEqual(list(changes(old, self.check()[0])), ["~ 0010 firmware, resources"])
+
+    def test_offline_drawing_checks_keys_and_regions_independently_of_wire_order(self):
+        path = self.root / "leds.tsv"
+        row = "0010.1\tpreview\t0\t0\t36:100\t0:0:C8:2:0,0,1,1:- 1:0:0:0:0,0,1,1:- 2:4:0:800:0,0,1,1:-\n"
+        path.write_text(row, encoding="utf-8")
+        self.layout.update(
+            MatrixMaxRow=1, MatrixMaxCol=3,
+            LedMatrix=[{"MatrixPos": [0, col], "DevicePos": [0, 2-col]} for col in range(3)],
+            LedInputMap=[{"MatrixPos": [0, 0], "InputType": "kbd", "InputData": [72, 2]}],
+            LedRegion=[{"RegionId": 4, "RegionMatrix": [{"MatrixPos": [0, 2]}]}],
+        )
+        self.dump(self.product, self.doc)
+        self.assertFalse(any("preview" in s for s in self.check()[1]))
+        for other in [row.replace("C8", "48"), row.replace(":4:", ":0:"), row.replace("2:4:", "3:4:")]:
+            path.write_text(other, encoding="utf-8")
+            self.assertTrue(any("preview cells" in s for s in self.check()[1]))
+        path.write_text(row.replace(":-", ":1"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "preview has LED addresses"):
+            self.check()
 
     def test_untrusted_product_paths_and_conflicting_fields_fail_closed(self):
         for bad in (True, "../32", 0, -1, 65536):

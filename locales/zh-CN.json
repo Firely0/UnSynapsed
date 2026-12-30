@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "工作室使用滤色混合模式模拟透明渐变色标。",
   "Studio cannot map a lighting region on {0}.": "工作室无法匹配 {0} 的某个灯光区域。",
   "Studio loops after 300 seconds. Longer effects restart early.": "工作室每 300 秒循环一次。时长超过 300 秒的效果会提前重新开始。",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "使用 Studio 时，请切换到 PC 模式，点亮灯带并选择内置的“{0}”效果。停止播放后将恢复该效果。",
   "Studio uses a straight strip until the controller count matches this layout.": "在控制器的 LED 数量与此布局一致之前，Studio 将使用直线灯带。",
   "Stylized": "风格化",
   "Subwoofer": "低音炮",

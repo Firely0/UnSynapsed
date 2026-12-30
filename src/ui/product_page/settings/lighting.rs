@@ -21,16 +21,28 @@ fn effects(label: &str) -> String {
     key("Lighting", "Effects", label)
 }
 
-pub(super) fn combined(g: &Group, has_zones: bool) -> bool {
+pub(super) fn combined(pid: u16, g: &Group, has_zones: bool) -> bool {
     match g.name {
         "Effects" => has_zones || g.fields.iter().any(|f| f.label == "Quick Effect"),
-        "Brightness" => {
+        "Brightness" if !crate::catalog::scenes::frame_effects_only(pid) => {
             has_zones
                 || g.fields
                     .iter()
                     .any(|f| matches!(f.label.as_str(), "Brightness" | "Global Brightness"))
         }
         _ => false,
+    }
+}
+
+pub(super) fn setup(ui: &mut Ui, pid: u16) {
+    if pid == 0x1013 {
+        caption(
+            ui,
+            trf!(
+                "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.",
+                tr("Spectrum Cycling")
+            ),
+        );
     }
 }
 
@@ -608,7 +620,7 @@ impl App {
             && together
             && !preview
             && !software_frame
-            && can_write
+            && (can_write || crate::catalog::scenes::frame_effects_only(p.pid))
             && let Some(unit) = self.hardware.arrival(p.pid)
             && crate::catalog::scenes::candidate(p.pid)
             && crate::studio::layout::variants(p.model).any(|(_, layout)| layout.frames)
@@ -1203,6 +1215,57 @@ impl App {
 mod tests {
     use super::*;
     mod workflows;
+
+    #[test]
+    fn kitsune_frame_setup_preserves_the_brightness_card_and_localizes_the_effect() {
+        use crate::i18n::Language;
+        let pid = 0x1013;
+        for card in crate::panels::for_tab(pid, "Lighting") {
+            let g = Group {
+                name: &card.title,
+                hardware: None,
+                fields: card.fields.iter().collect(),
+                model_fields: vec![],
+            };
+            assert_eq!(combined(pid, &g, false), g.name == "Effects");
+        }
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let before = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            crate::ui::configure_fonts(&ctx);
+            let out = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(265., 272.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(240.);
+                    setup(ui, pid);
+                },
+            );
+            let name = tr("Spectrum Cycling");
+            let text = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(name) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                text.galley.size().x <= 241.,
+                "{language:?} {:?}",
+                text.galley.size()
+            );
+            if language == Language::Japanese {
+                assert!(text.galley.text().contains("内蔵エフェクト"));
+            }
+        }
+        before.activate();
+    }
 
     fn zones(levels: [u8; 2]) -> Vec<(Control, Value)> {
         [4, 5]

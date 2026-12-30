@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "Студія імітує прозорі точки градієнта в режимі накладання «Екран».",
   "Studio cannot map a lighting region on {0}.": "Студії не вдалося зіставити одну із зон підсвічування пристрою {0}.",
   "Studio loops after 300 seconds. Longer effects restart early.": "Через 300 секунд Студія починає відтворення спочатку. Довші ефекти перезапускаються до завершення.",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "Для Studio потрібні режим ПК, увімкнена світлодіодна стрічка та вбудований ефект «{0}». Зупиніть відтворення, щоб повернутися до цього ефекту.",
   "Studio uses a straight strip until the controller count matches this layout.": "Studio відображає пряму стрічку, доки кількість світлодіодів на контролері не збігатиметься зі схемою.",
   "Stylized": "Стилізоване",
   "Subwoofer": "Сабвуфер",

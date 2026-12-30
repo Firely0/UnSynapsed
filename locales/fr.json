@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "Studio simule les points de couleur transparents avec le mode de fusion Écran.",
   "Studio cannot map a lighting region on {0}.": "Studio ne trouve pas de correspondance pour une zone d’éclairage de {0}.",
   "Studio loops after 300 seconds. Longer effects restart early.": "Studio revient au début après 300 secondes. Les effets plus longs redémarrent avant la fin.",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "Studio nécessite le mode PC, une bande lumineuse allumée et l’effet intégré « {0} ». Arrêtez la lecture pour revenir à cet effet.",
   "Studio uses a straight strip until the controller count matches this layout.": "Studio utilise un ruban droit tant que le nombre de LED du contrôleur ne correspond pas à cette disposition.",
   "Stylized": "Stylisé",
   "Subwoofer": "Caisson de basses",

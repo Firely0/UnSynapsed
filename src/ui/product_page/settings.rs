@@ -1361,7 +1361,7 @@ impl App {
                     && crate::catalog::scenes::candidate(p.pid)
                     && !power_sources::panel(p.pid, g.name)
                     && !special_brightness
-                    && lighting::combined(g, has_zones)));
+                    && lighting::combined(p.pid, g, has_zones)));
         let field_header = local_header_field(g).filter(|_| {
             g.name != "Brightness" || (!power_sources::panel(p.pid, g.name) && !special_brightness)
         });
@@ -1580,9 +1580,10 @@ impl App {
         if matrix_editor(p.pid, section, g.name)
             || (section == "Lighting"
                 && crate::catalog::scenes::candidate(p.pid)
-                && lighting::combined(g, has_zones))
+                && lighting::combined(p.pid, g, has_zones))
         {
             if g.name == "Effects" {
+                lighting::setup(ui, p.pid);
                 let id = ui.id().with("lighting-effect-view");
                 let mut mode = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
                 if let Some(next) =
@@ -1904,7 +1905,8 @@ impl App {
             && groups.iter().any(|g| {
                 g.name == "Effects"
                     && !power_sources::panel(p.pid, g.name)
-                    && (matrix_editor(p.pid, section, g.name) || lighting::combined(g, has_zones))
+                    && (matrix_editor(p.pid, section, g.name)
+                        || lighting::combined(p.pid, g, has_zones))
             });
         let studio_action =
             section == "Lighting" && crate::catalog::scenes::candidate(p.pid) && !studio_in_card;

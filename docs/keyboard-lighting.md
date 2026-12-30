@@ -10,7 +10,9 @@ Use **Devices → Lighting** for whole-backlight effects. In **Studio**, select 
 | `02E3` | [Reclusa X Mini 65%](https://apps.razer.com/synapse/products/739/mw/lighting-manifests/DeviceManifest_739_0.json) | 5 × 16 | Whole backlight | `1F` |
 | `02EA` | [Huntsman V3 HE Magnetic Tenkeyless 8KHz](https://apps.razer.com/synapse/products/746/mw/lighting-manifests/DeviceManifest_746_0.json) | 6 × 18 | 9 | `1F` |
 
-The row and column counts describe the USB frame. A drawing may have extra space or several LEDs per key. The Japanese layouts on both Ornata models assign one address to two cells. Those layouts keep whole-backlight effects only. The Reclusa X Mini definition identifies product 739, but its embedded LED maps identify product 740. Until an independent source confirms the addresses, this model has brightness and supported quick effects only.
+The row and column counts describe the USB frame. A drawing may have extra space or several LEDs per key. Japanese layout 12 on each Ornata maps both visual cells (2, 14) and (3, 15) to LED (3, 14). The V2 also maps (0, 22) and (1, 14) to LED (0, 21), with different input codes. Those layouts keep whole-backlight effects only. The [Ornata Chroma edition 128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_128.json), [edition 129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_129.json) and [Ornata V2 edition 128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_605_128.json) maps independently identify layout 1. Other regional layouts need a matching base edition or their own verified map.
+
+The Reclusa X Mini definition identifies product 739, but all nine embedded LED maps identify product 740. Until an independent source confirms the addresses, this model keeps brightness and whole-backlight effects only.
 
 ## Keyboard brightness
 

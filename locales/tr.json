@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "Stüdyo, saydam renk duraklarını Ekran karıştırma moduyla yaklaşık olarak gösterir.",
   "Studio cannot map a lighting region on {0}.": "Stüdyo, {0} üzerindeki bir aydınlatma bölgesini eşleştiremiyor.",
   "Studio loops after 300 seconds. Longer effects restart early.": "Stüdyo 300 saniye sonra başa döner. Daha uzun efektler bitmeden yeniden başlar.",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "Studio için PC modu, açık bir ışık şeridi ve yerleşik “{0}” efekti gerekir. Bu efekte dönmek için oynatmayı durdurun.",
   "Studio uses a straight strip until the controller count matches this layout.": "Denetleyicideki LED sayısı bu düzenle eşleşene kadar Studio düz bir şerit kullanır.",
   "Stylized": "Stilize",
   "Subwoofer": "Subwoofer",

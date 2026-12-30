@@ -14,6 +14,7 @@ mod cooler;
 mod device_management;
 pub mod dock;
 mod game;
+mod kitsune;
 mod kraken;
 pub(super) use device_management::frame_context;
 pub use device_management::{
@@ -321,9 +322,16 @@ pub(crate) fn single_backlight(pid: u16) -> Option<u8> {
         .then_some(tx)
 }
 
+/// A profile with software color effects and independent device brightness.
+/// Inspect its frame endpoint even without generic zone controls.
+pub fn frame_effects_only(pid: u16) -> bool {
+    pid == kitsune::PID
+}
+
 pub fn candidate(pid: u16) -> bool {
     pid == hanbo::PID
         || pid == kraken::HUB
+        || frame_effects_only(pid)
         || nommo::supported(pid)
         || addresses(pid).next().is_some()
 }
@@ -542,6 +550,9 @@ impl Panel {
         recovery: bool,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
         let pid = l.pid;
+        if pid == kitsune::PID {
+            return kitsune::capture(l, routes, prior);
+        }
         let key = Profile::current(l)?;
         let mut zones = BTreeMap::new();
         let mut original = BTreeMap::new();
@@ -728,7 +739,11 @@ impl Panel {
         &self,
         get: impl Fn(&str) -> Option<&'a crate::product::Preference>,
     ) -> Option<Program> {
-        if crate::studio::quick::handles(self.pid) || self.frame_check().is_err() {
+        if crate::studio::quick::handles(self.pid)
+            || self.frame_check().is_err()
+            || (frame_effects_only(self.pid)
+                && get("Enabled") == Some(&crate::product::Preference::Toggle(false)))
+        {
             return None;
         }
         let native = super::presets::from_preferences(&get).ok().flatten();
@@ -760,7 +775,7 @@ impl Panel {
     }
 
     fn supports_render(&self, program: &Program) -> bool {
-        if self.zones.values().any(|r| r.shared_argb)
+        if (frame_effects_only(self.pid) || self.zones.values().any(|r| r.shared_argb))
             && !matches!(program, Program::Layers(t) if self.stream_layout(t).is_ok_and(|m| m.is_some()))
         {
             return false;
@@ -1094,7 +1109,8 @@ impl Player {
     }
 
     fn unowned_frame_levels(&self) -> bool {
-        if self.scale != 100
+        if self.link.pid == kitsune::PID
+            || self.scale != 100
             || crate::studio::quick::handles(self.link.pid)
             || self.zones.is_empty()
             || !self.zones.values().all(Zone::unowned_level)
@@ -1112,6 +1128,7 @@ impl Player {
 
     fn can_retune_frame_quick(&self, target: Output, program: &Program) -> bool {
         self.token != 0
+            && self.link.pid != kitsune::PID
             && self.game.is_none()
             && self.stream.is_some()
             && self.nommo.is_none()
@@ -1520,6 +1537,9 @@ impl Player {
         }
         if let Some(s) = self.nommo.take() {
             return s.stop(&mut self.link);
+        }
+        if self.link.pid == kitsune::PID {
+            return kitsune::stop(&mut self.link, self.zones);
         }
         // Normally playback can only start with a restorable native receipt.
         // If that receipt is unusable, only an unchanged, owned custom mode

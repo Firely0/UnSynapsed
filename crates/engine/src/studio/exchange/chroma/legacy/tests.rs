@@ -792,9 +792,9 @@ fn accepted_maps_preserve_the_catalog_selection_on_every_layout() {
             continue; // Runtime wiring cannot be taken from imported data.
         }
         for (id, map) in layout::design::variants(pid) {
-            let edition = [0, 128, 129, 134]
+            let edition = [0, 128, 129, 130, 134]
                 .into_iter()
-                .find(|&ed| crate::catalog::scenes::supports_edition(pid, pid, id, ed))
+                .find(|&ed| editions::accepts(pid, pid, id, ed))
                 .unwrap();
             let dev = KEYBOARD
                 .replace(

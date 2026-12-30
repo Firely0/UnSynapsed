@@ -68,13 +68,29 @@ def rows(path):
 def inventory(devices):
     catalog = {int(pid, 16): (int(model, 16), variant)
                for pid, model, variant, *_ in rows(devices / "catalog.tsv")}
-    frames = {}
-    for labels, transport, height, width, *_ in rows(devices / "leds.tsv"):
+    frames, previews = {}, {}
+    for labels, transport, height, width, *details in rows(devices / "leds.tsv"):
         if transport == "frame":
+            pixels = set()
+            if len(details) == 2:
+                for cell in details[1].split():
+                    visual, *_, addresses = cell.split(":")
+                    for addr in addresses.split(","):
+                        pixels.add((divmod(int(visual, 16), 256), divmod(int(addr, 16), 32)))
             for label in labels.split(","):
                 pid, layout = label.split(".")
-                frames[int(pid, 16), int(layout)] = (int(height), int(width))
-    return catalog, frames
+                frames[int(pid, 16), int(layout)] = ((int(height), int(width)), pixels)
+        elif transport == "preview":
+            require(height == width == "0", "preview has device dimensions")
+            cells = set()
+            for cell in details[1].split():
+                visual, zone, scan, *_, addresses = cell.split(":")
+                require(addresses == "-", "preview has LED addresses")
+                cells.add((divmod(int(visual, 16), 256), int(zone, 16), int(scan, 16)))
+            for label in labels.split(","):
+                pid, layout = label.split(".")
+                previews[int(pid, 16), int(layout)] = cells
+    return catalog, frames, previews
 
 
 def dashboard(root):
@@ -115,7 +131,65 @@ def middleware(doc, model, guides):
                       "editions": editions, "version": digest(doc.get("version"))}
 
 
-def lighting(root, model, pid, edition, frames, findings):
+def light_positions(layout, size, wire, name, findings):
+    # Coordinates in the drawing and on the wire have different strides.
+    # Repeating an identical record or using several LEDs for a single key
+    # differs from assigning one wire address to two distinct visual cells.
+    matrix = layout.get("LedMatrix", [])
+    require(isinstance(matrix, list), "invalid LED matrix")
+    if not matrix:
+        if wire:
+            findings.add(f"{name} missing LED addresses")
+        return
+    visual_size = (number(layout["MatrixMaxRow"]), number(layout["MatrixMaxCol"]))
+    positions = set()
+    owners = {}
+
+    def position(cell, key, bounds):
+        coords = cell[key]
+        require(isinstance(coords, list) and len(coords) == 2, "invalid LED position")
+        row, col = map(number, coords)
+        if row >= bounds[0] or col >= bounds[1]:
+            findings.add(f"{name} {key} outside {bounds[0]} x {bounds[1]}")
+        return row, col
+
+    for cell in matrix:
+        visual = position(cell, "MatrixPos", visual_size)
+        address = position(cell, "DevicePos", size)
+        if owners.setdefault(address, visual) != visual:
+            findings.add(f"{name} multiple cells share LED {address}")
+        positions.add((visual, address))
+    if wire and wire[1] and wire[1] != positions:
+        findings.add(f"{name} check visual-to-device addresses against active LEDs")
+
+
+def preview_cells(layout):
+    # A group of LEDs can have a single visual position, for example a
+    # laptop with one logical backlight. Ambiguous key bindings stay unset.
+    def point(cell):
+        row, col = cell["MatrixPos"]
+        return number(row), number(col)
+
+    def single(values):
+        return next(iter(values)) if len(values) == 1 else 0
+
+    cells = {point(c) for c in layout.get("LedMatrix", [])}
+    regions, scans = defaultdict(set), defaultdict(set)
+    for region in layout.get("LedRegion", []):
+        zone = region["RegionId"]
+        require(type(zone) is int and 0 <= zone < 2**32, "invalid LED region")
+        if zone <= 255:
+            for c in region["RegionMatrix"]:
+                regions[point(c)].add(zone)
+    for key in layout.get("LedInputMap", []):
+        if key["InputType"] == "kbd" and len(cells) > 2 and len(key["InputData"]) == 2:
+            code, flags = map(number, key["InputData"])
+            if 1 <= code <= 127 and flags in (0, 2):
+                scans[point(key)].add(code | (128 if flags == 2 else 0))
+    return {(c, single(regions[c]), single(scans[c])) for c in cells}
+
+
+def lighting(root, model, pid, edition, frames, previews, findings):
     name = f"DeviceManifest_{pid}_{edition}.json"
     label = f"{model:04X}/{pid:04X}.{edition}"
     doc = load(root, f"products/{model}/mw/lighting-manifests/{name}")
@@ -141,20 +215,33 @@ def lighting(root, model, pid, edition, frames, findings):
             continue
         size = (number(layout["DeviceMaxRow"]), number(layout["DeviceMaxCol"]))
         index = number(layout["Layout"])
-        if number(layout["PID"], 1) not in (model, pid) or number(layout["VID"], 1) != vendor:
+        nested = (number(layout["VID"], 1), number(layout["PID"], 1))
+        if nested[1] not in (model, pid) or nested[0] != vendor:
             findings.add(f"{label} check embedded layout identity")
-        if number(layout["EID"]) not in (0, edition) or index != int(key.split("_")[-1]):
+            details = f"{label} {key} identifies {nested[0]:04X}:{nested[1]:04X}"
+            if size[0] == 1 and size[1] > 1 and not layout.get("LedRegion"):
+                details += " without independent LED regions"
+            findings.add(details)
+        _, edition_key, layout_key = key.split("_")
+        if (number(layout["EID"]) not in (0, edition) or int(edition_key) != edition
+                or index != int(layout_key)):
             findings.add(f"{label} check edition or layout aliases")
-        wire = frames.get((model, index))
-        if wire and wire != size:
+        # Compare the layout actually requested by the file even if its
+        # embedded Layout points to a different region.
+        wire = frames.get((model, int(layout_key)))
+        if wire and wire[0] != size:
             findings.add(f"{label} {key} check frame dimensions against active LEDs")
+        light_positions(layout, size, wire, f"{label} {key}", findings)
+        preview = previews.get((model, int(layout_key)))
+        if preview is not None and preview_cells(layout) != preview:
+            findings.add(f"{label} {key} check preview cells, regions and key assignments")
         record[key] = digest(layout)
     return record
 
 
 def scan(root, devices=DEVICES):
     root = root.resolve(strict=True)
-    catalog, frames = inventory(devices)
+    catalog, frames, previews = inventory(devices)
     models, owners = dashboard(root)
     findings, guides, records = set(), defaultdict(set), {}
     for pid, parents in owners.items():
@@ -174,7 +261,7 @@ def scan(root, devices=DEVICES):
             records[label].update(details)
         for pid in sorted(ids):
             for ed in editions:
-                layout = lighting(root, model, pid, ed, frames, findings)
+                layout = lighting(root, model, pid, ed, frames, previews, findings)
                 if layout is not None:
                     records[f"{label}/{pid:04X}.{ed}"] = layout
     for models_with_guide in guides.values():

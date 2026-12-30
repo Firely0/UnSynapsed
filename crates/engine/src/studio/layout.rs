@@ -358,6 +358,9 @@ mod tests {
             let width = if let Some((_, rows, cols)) = crate::catalog::strips::spec(model) {
                 assert_eq!((layout.rows, layout.cols), (rows, cols));
                 128
+            } else if model == 0x1013 {
+                assert_eq!((id, layout.rows, layout.cols), (0, 1, 32));
+                32
             } else {
                 assert!((1..=16).contains(&layout.rows) && (1..=25).contains(&layout.cols));
                 32

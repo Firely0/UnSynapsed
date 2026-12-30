@@ -457,6 +457,90 @@ fn edition_specific_layouts_require_the_exact_product_and_variant() -> Result<()
 }
 
 #[test]
+fn ornata_requires_an_independent_edition_and_preserves_each_corner() -> Result<()> {
+    use crate::studio::{Layer, Timeline, layout};
+    for (pid, editions, top_right) in [
+        (0x021e, &[0, 128, 129][..], (0x12, 0x11)),
+        (0x025d, &[0, 128][..], (0x16, 0x15)),
+    ] {
+        let corners = [(1, 1), top_right, (0x501, 0xa1), (0x516, 0x95)];
+        let layers = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| {
+                let mut layer = Layer::new(Kind::Static, 4000);
+                layer.target = Some(Output::Product(pid));
+                layer.pixels = Some(layout::Selection {
+                    layout: 1,
+                    cells: [id].into(),
+                });
+                layer.stops.insert(0, [20 + i as u8, 37, 91]);
+                layer
+            })
+            .collect();
+        let program = Program::Layers(Timeline {
+            layers,
+            ..Default::default()
+        });
+        let routes = radio::Routes::new();
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 1,
+            start: Instant::now(),
+            targets: Default::default(),
+            panels: Default::default(),
+            replacing: Default::default(),
+        };
+        for &variant in editions {
+            let (mut link, state) = device(pid, &[0, 0]);
+            state.borrow_mut().variant = variant;
+            state.borrow_mut().regions = vec![5, 1, 3, 22, 6];
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            assert_eq!(panel.lighting_map(), Some((1, true)));
+            let mut player = Player::prepare(link, &routes, &panel, &group, program.clone(), None)?;
+            player.frame()?;
+            player.restore()?;
+            let trace = state.borrow();
+            for row in 0..6 {
+                let packet = &trace.writes[row];
+                assert_eq!(&packet[..7], &[15, 3, 0, 0, row as u8, 0, 21]);
+                assert_eq!(packet.len(), 7 + 3 * 22);
+                for (col, rgb) in packet[7..].chunks_exact(3).enumerate() {
+                    let color = corners
+                        .iter()
+                        .position(|&(_, addr)| addr == row * 32 + col)
+                        .map_or([0; 3], |i| [20 + i as u8, 37, 91]);
+                    assert_eq!(rgb, color);
+                }
+            }
+            assert_eq!(trace.writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
+        }
+        for (id, variant) in [(1, 255), (3, 128), (12, 0)] {
+            let (mut link, state) = device(pid, &[0, 0]);
+            let checked = Panel::capture(&mut link, &routes)?.0;
+            state.borrow_mut().edition = id;
+            state.borrow_mut().variant = variant;
+            let current = Panel::capture(&mut link, &routes)?.0;
+            assert_eq!(current.lighting_map(), None);
+            assert!(!current.supports(&program));
+            assert!(current.supports(&Program::Preset(Light::default())));
+            assert!(
+                Player::prepare(link, &routes, &checked, &group, program.clone(), None).is_err()
+            );
+            assert!(state.borrow().writes.is_empty());
+        }
+    }
+    for (model, id) in [(0x02e3, 1), (0x0574, 0)] {
+        for variant in [0, 128, 129, 131] {
+            assert!(!matrix::supports_edition(model, model, id, variant));
+            assert!(layout::find(model, id).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn conflicting_led_or_input_maps_retain_only_quick_effects() -> Result<()> {
     for (pid, id, variant) in [
         (0x228, 2, 128),

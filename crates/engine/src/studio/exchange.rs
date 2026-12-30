@@ -128,13 +128,15 @@ impl Entry {
             Ok(t)
         }) {
             Ok(t) => {
-                // Native backups can target an offline-only model even when
-                // "All zones" was saved without a set of individual pixels.
                 for layer in &t.layers {
                     if let Some(out @ Output::Product(id)) = layer.target
-                        && layout::design::preview_only(id)
+                        && layer.preview_only()
                     {
-                        self.notes.insert(format!("{}{PREVIEW}", out.name()));
+                        let name = crate::catalog::PRODUCTS
+                            .get(&id)
+                            .filter(|p| p.model == id)
+                            .map_or_else(|| String::from(out), |p| p.name.to_owned());
+                        self.notes.insert(format!("{name}{PREVIEW}"));
                     }
                     if layer.enabled() && layer.kind == Kind::Audio && !crate::meter::AVAILABLE {
                         self.notes
@@ -273,6 +275,63 @@ pub fn export(folder: &Path, scenes: BTreeMap<String, Timeline>) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_review_checks_each_output_even_without_a_drawing() -> Result<()> {
+        use crate::catalog::{PRODUCTS, scenes};
+        let live = |id| {
+            PRODUCTS.values().any(|p| {
+                p.model == id && !p.dedicated() && p.variant != "Shared" && scenes::candidate(p.pid)
+            })
+        };
+        let layer = |id| {
+            let mut l = Layer::new(Kind::Static, 4000);
+            l.target = Some(Output::Product(id));
+            l
+        };
+        let mut undrawn = 0;
+        let mut available = 0;
+        for model in PRODUCTS
+            .values()
+            .map(|p| p.model)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .chain([0xffff])
+        {
+            let t = Timeline {
+                layers: vec![layer(model)],
+                ..Default::default()
+            };
+            let backup = Backup::new([("Review".to_owned(), t.clone())].into())?;
+            let entries = parse(&serde_json::to_vec(&backup)?, true, &mut 0)?;
+            let item = &entries[0];
+            assert_eq!(item.data.as_ref(), Some(&t), "{model:04X}");
+            assert_eq!(item.selected, live(model), "{model:04X}");
+            assert_eq!(
+                item.review_notes().any(|s| s.ends_with(PREVIEW)),
+                !live(model)
+            );
+            if live(model) {
+                available += 1;
+            } else if layout::design::variants(model).next().is_none() {
+                undrawn += 1;
+            }
+        }
+        assert!(available > 0 && undrawn > 0);
+        let mixed = Timeline {
+            layers: vec![layer(0x021e), layer(0xffff)],
+            ..Default::default()
+        };
+        let mut entry = Entry::new("Mixed");
+        entry.finish(Ok(mixed.clone()));
+        assert!(!entry.selected);
+        assert_eq!(entry.data, Some(mixed));
+        assert_eq!(
+            entry.review_notes().collect::<Vec<_>>(),
+            [format!("Product-FFFF{PREVIEW}")]
+        );
+        Ok(())
+    }
+
     #[test]
     fn files_share_the_review_limits_and_cannot_disguise_following_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;

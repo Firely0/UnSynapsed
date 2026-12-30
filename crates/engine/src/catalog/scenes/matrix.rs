@@ -59,6 +59,17 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
     // a layout number with different LED or key addresses. In those cases
     // keep quick effects available but never stream an unverified map.
     match (model, id) {
+        (0x1013, 0) => pid == model && matches!(edition, 0 | 128..=133),
+        (0x1013, _) => false,
+        // The two Japanese layouts assign a single wire address to
+        // distinct cells. Special editions only supply verified US maps.
+        (0x021e | 0x025d, 12) => false,
+        (0x021e, 1) => matches!(edition, 0 | 128 | 129),
+        (0x025d, 1) => matches!(edition, 0 | 128),
+        (0x021e | 0x025d, _) => edition == 0 && layout::find(model, id).is_some(),
+        // The embedded products are 02E4 and 0573 respectively. No
+        // matching child map has been verified for these parent products.
+        (0x02e3 | 0x0574, _) => false,
         (0x0257, 18) => edition == 129,
         (0x0293, 16..=18) | (0x02b1, 2 | 10 | 16 | 18) => edition == 128,
         (0x0298, 5) => matches!((pid, edition), (0x0296, 128 | 130) | (0x0298, 128)),
@@ -115,6 +126,16 @@ fn verify(
     layout: &Layout,
     inventory: Option<strips::Ports>,
 ) -> Result<Coverage, FrameIssue> {
+    if l.pid == kitsune::PID {
+        let strip = kitsune::region(l).map_err(|_| FrameIssue::Unverified)?;
+        if (layout.rows, layout.cols) != (1, 32)
+            || zones.len() != 1
+            || zones.get(&strip.id) != Some(&strip)
+        {
+            return Err(FrameIssue::OtherRegions);
+        }
+        return Ok(Coverage::Full);
+    }
     if let Some(spec) = legacy_matrix::find(l.pid) {
         let (&id, zone) = zones.first_key_value().ok_or(FrameIssue::OtherRegions)?;
         if zones.len() != 1 || (layout.rows, layout.cols) != spec.size {
@@ -429,6 +450,7 @@ impl Stream {
                 .get(&l.pid)
                 .is_some_and(|p| p.variant == "Main" && !p.bluetooth)
             && l.io.paired_receiver().is_none()
+            && l.pid != kitsune::PID
             && legacy_matrix::find(l.pid).is_none()
             && legacy_matrix::staged(l.pid).is_none()
             && !direct_blackwidow_tkl(l)
@@ -769,6 +791,26 @@ impl Stream {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if refresh {
             self.verify_layout(l, zones)?;
+        }
+        if l.pid == kitsune::PID {
+            // The brightness register on this controller belongs to
+            // profile one. Apply scene and idle dimming in RGB only.
+            let mut image = image;
+            if let Some(level) = level {
+                let value = level.override_level.unwrap_or(255);
+                for c in &mut image {
+                    let dimmed = (u16::from(*c) * u16::from(value) + 127) / 255;
+                    *c = adaptive::scale(dimmed as u8, level.scale);
+                }
+            }
+            if refresh || self.last != image {
+                kitsune::present(l, zones, &image)?;
+                self.last = image;
+                if refresh {
+                    self.refresh = Some(Instant::now());
+                }
+            }
+            return Ok(());
         }
         // Staged keyboards check every register before staging their next
         // picture. Only an already confirmed custom mode may follow dimming.

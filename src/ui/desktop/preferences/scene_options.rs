@@ -14,6 +14,9 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 const EXTENSION: &str = "studio_ambient_v1";
 const PREVIEWS: &str = "studio_preview_v1";
+// Releases that understand PREVIEWS also validate its contents against
+// their own maps. They must preserve later drawings as opaque extensions.
+const LAYOUTS: &str = "studio_layouts_v2";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,10 +33,18 @@ struct Preview {
     visible_in_legacy: bool,
 }
 
+fn later_map(l: &crate::studio::Layer) -> bool {
+    use crate::studio::Output;
+    l.pixels.is_some()
+        && matches!(l.target, Some(Output::Product(model))
+        if matches!(model, 0x1013 | 0x0f09)
+            || (offline_layer(l) && !matches!(model, 0x005c | 0x0221 | 0x0c00)))
+}
+
 fn needs_preview(t: &Timeline) -> bool {
     t.layers
         .iter()
-        .any(|l| l.pixels.is_some() && offline_layer(l))
+        .any(|l| l.pixels.is_some() && (offline_layer(l) || later_map(l)))
 }
 
 // Preserve enabled and hidden layers for every supported output exactly.
@@ -41,7 +52,24 @@ fn needs_preview(t: &Timeline) -> bool {
 // Never turn a pixel selection into a whole-device layer.
 fn legacy_view(t: &Timeline) -> Timeline {
     let mut view = t.clone();
-    view.layers.retain(|l| !offline_layer(l));
+    view.layers.retain(|l| !offline_layer(l) && !later_map(l));
+    if !view.layers.iter().any(crate::studio::Layer::enabled)
+        && let Some(layer) = t
+            .layers
+            .iter()
+            .find(|l| l.enabled() && later_map(l) && !offline_layer(l))
+    {
+        // Keep a linked name reserved even when *every* active layer is
+        // newer. Older versions reject an empty timeline and could reuse
+        // an absent name. Neither the HDK nor SagePC has a playable zone
+        // zero. Never replace a cell selection with a whole-device layer.
+        let mut empty = crate::studio::Layer::new(crate::studio::Kind::Static, t.length);
+        empty.target = layer.target;
+        empty.name.clone_from(&layer.name);
+        empty.opacity = 0;
+        empty.mask.insert(0);
+        view.layers = vec![empty];
+    }
     view.extents.clear();
     view.ambient = None;
     view
@@ -77,6 +105,7 @@ impl Preferences {
         let mut disk = self.clone();
         let mut options = BTreeMap::new();
         let mut previews = BTreeMap::new();
+        let mut layouts = BTreeMap::new();
         for (name, mut t) in std::mem::take(&mut disk.timelines) {
             if needs_preview(&t) {
                 t.validate()?;
@@ -87,7 +116,12 @@ impl Preferences {
                     view.validate()?;
                     disk.timelines.insert(name.clone(), view);
                 }
-                previews.insert(
+                let store = if t.layers.iter().any(later_map) {
+                    &mut layouts
+                } else {
+                    &mut previews
+                };
+                store.insert(
                     name,
                     Preview {
                         timeline: t,
@@ -119,6 +153,10 @@ impl Preferences {
             disk.extensions
                 .insert(PREVIEWS.into(), serde_json::to_value(previews)?);
         }
+        if !layouts.is_empty() {
+            disk.extensions
+                .insert(LAYOUTS.into(), serde_json::to_value(layouts)?);
+        }
         Ok(Cow::Owned(disk))
     }
 
@@ -135,13 +173,17 @@ impl Preferences {
                 }
             }
         }
-        if let Some(data) = self.extensions.remove(PREVIEWS) {
+        let mut copies = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        for key in [PREVIEWS, LAYOUTS] {
+            let Some(data) = self.extensions.remove(key) else {
+                continue;
+            };
             let previews: BTreeMap<String, Preview> = serde_json::from_value(data)?;
-            let mut copies = Vec::new();
             for (name, preview) in previews {
                 let t = preview.timeline;
                 ensure!(
-                    !name.is_empty() && needs_preview(&t),
+                    !name.is_empty() && names.insert(name.clone()) && needs_preview(&t),
                     "Invalid lighting scene"
                 );
                 let restore = if preview.visible_in_legacy {
@@ -157,16 +199,16 @@ impl Preferences {
                     copies.push((name, t));
                 }
             }
-            // A legacy edit, rename or replacement wins. Keep the complete
-            // scene under a free name without inheriting any stale triggers.
-            for (name, t) in copies {
-                let stem = name.chars().take(39).collect::<String>();
-                for n in 2.. {
-                    let copy = format!("{stem} ({n})");
-                    if !self.scene_name_taken(&copy) {
-                        self.timelines.insert(copy, t);
-                        break;
-                    }
+        }
+        // A legacy edit, rename or replacement wins. Keep the complete
+        // scene under a free name without inheriting any stale triggers.
+        for (name, t) in copies {
+            let stem = name.chars().take(39).collect::<String>();
+            for n in 2.. {
+                let copy = format!("{stem} ({n})");
+                if !self.scene_name_taken(&copy) {
+                    self.timelines.insert(copy, t);
+                    break;
                 }
             }
         }
@@ -220,6 +262,54 @@ mod tests {
             }
         }
         Ok(old)
+    }
+
+    #[test]
+    fn new_led_maps_round_trip_without_exposing_pixel_addresses_or_reusing_linked_names()
+    -> Result<()> {
+        for (model, ids) in [(0x1013, &[5, 10, 11][..]), (0x0f09, &[5, 26, 27, 28, 29])] {
+            let target = Output::Product(model);
+            let mut t = preview(model, 0);
+            t.layers[0].pixels.as_mut().unwrap().cells.pop_last();
+            let mut prefs = Preferences::default();
+            prefs.timelines.insert("Arcade".into(), t.clone());
+            let mut old = legacy(&prefs)?;
+            assert!(old.timelines.is_empty());
+            assert!(old.extensions.contains_key(LAYOUTS));
+            assert!(!old.extensions.contains_key(PREVIEWS));
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+
+            let mut game = crate::games::Game::new_link();
+            game.scenes.insert(target, "Arcade".into());
+            prefs.games.insert("game.exe".into(), game);
+            old = legacy(&prefs)?;
+            let reserved = &old.timelines["Arcade"];
+            assert!(
+                reserved
+                    .layers
+                    .iter()
+                    .all(|l| l.target == Some(target) && l.pixels.is_none())
+            );
+            assert!(ids.iter().all(|&zone| !reserved.uses(zone)));
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+
+            let mut wave = Layer::new(Kind::Wave, t.length);
+            wave.target = Some(Output::Mouse);
+            t.layers.push(wave.clone());
+            prefs.timelines.insert("Arcade".into(), t.clone());
+            old = legacy(&prefs)?;
+            assert_eq!(old.timelines["Arcade"].layers, [wave]);
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+            old.timelines.get_mut("Arcade").unwrap().level = 13;
+            let restored = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+            assert_eq!(restored.timelines["Arcade"].level, 13);
+            assert_eq!(restored.timelines["Arcade (2)"], t);
+            assert!(!restored.scene_linked("Arcade (2)"));
+            old.extensions
+                .insert(PREVIEWS.into(), old.extensions[LAYOUTS].clone());
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

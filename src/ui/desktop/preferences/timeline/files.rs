@@ -1,4 +1,5 @@
 mod animation;
+mod targets;
 use super::*;
 use crate::{
     studio::exchange::{self, Entry},
@@ -25,6 +26,7 @@ pub(super) struct Transfer {
     exports: Option<BTreeSet<String>>,
     animation: animation::Picker,
     phase: Phase,
+    issues: Option<Vec<Vec<targets::Issue>>>,
 }
 
 fn title_of(s: &str) -> String {
@@ -147,7 +149,7 @@ fn pack_selection(ui: &mut Ui, entries: &mut [Entry]) {
     });
 }
 
-fn review_entry(ui: &mut Ui, e: &mut Entry) {
+fn review_entry(ui: &mut Ui, e: &mut Entry, issues: &[targets::Issue]) {
     ui.separator();
     ui.add_enabled(
         e.data.is_some(),
@@ -164,17 +166,21 @@ fn review_entry(ui: &mut Ui, e: &mut Entry) {
             .id_salt("lighting-layers")
             .show(ui, |ui| review_layers(ui, t));
     }
-    let mut notes = e.review_notes();
+    let mut notes = e
+        .review_notes()
+        .map(notice)
+        .chain(issues.iter().map(targets::Issue::label));
     let warning = Color32::from_rgb(243, 185, 101);
     for note in notes.by_ref().take(2) {
-        ui.colored_label(warning, notice(note));
+        ui.colored_label(warning, note);
     }
-    if e.notes.len() > 2 {
-        CollapsingHeader::new(trf!("And {0} more issues", e.notes.len() - 2))
+    let count = e.notes.len() + issues.len();
+    if count > 2 {
+        CollapsingHeader::new(trf!("And {0} more issues", count - 2))
             .id_salt("lighting-notes")
             .show(ui, |ui| {
                 for note in notes {
-                    ui.colored_label(warning, notice(note));
+                    ui.colored_label(warning, note);
                 }
             });
     }
@@ -205,9 +211,11 @@ impl Transfer {
             animation: animation::Picker::new(export.as_ref().and_then(|s| s.first().cloned())),
             exports: export,
             phase: Phase::Choose,
+            issues: None,
         })
     }
     fn read(&mut self, paths: Vec<PathBuf>) {
+        self.issues = None;
         self.animation = animation::Picker::default();
         self.path = match paths.as_slice() {
             [path] => path.display().to_string(),
@@ -443,6 +451,9 @@ impl App {
                         ui.label(tr("Synapse effects start at 35% brightness. Adjust the level in Studio after importing."));
                     }
                     caption(ui, tr("This saves locally. It won't start playback or change the devices."));
+                    // Snapshot the current editor once. Never undo a deliberate
+                    // offline selection on a later repaint or inventory change.
+                    let issues = x.issues.get_or_insert_with(|| targets::review(entries, |t, out| self.import_target(t, out)));
                     pack_selection(ui, entries);
                     let remaining = ctx.content_rect().height() - ui.min_rect().height();
                     ScrollArea::vertical()
@@ -453,7 +464,7 @@ impl App {
                                     ui.add_space(6.);
                                     ui.add(Label::new(RichText::new(file.as_str()).strong()).wrap());
                                 }
-                                ui.push_id(i, |ui| review_entry(ui, e));
+                                ui.push_id(i, |ui| review_entry(ui, e, &issues[i]));
                             }
                         });
                     ui.horizontal_wrapped(|ui| {
@@ -618,7 +629,7 @@ mod tests {
                 .unwrap()
                 .native_pixels_per_point = Some(1.5);
             let frame = crate::ui::offscreen_frame(&ctx, input, |ui| {
-                review_entry(ui, &mut entry);
+                review_entry(ui, &mut entry, &[]);
                 review_layers(ui, entry.data.as_ref().unwrap());
             });
             let visible = frame

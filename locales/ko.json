@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "스튜디오는 스크린 혼합 모드로 투명한 색상 정지점과 유사한 효과를 냅니다.",
   "Studio cannot map a lighting region on {0}.": "스튜디오에서 {0}의 조명 영역 중 하나를 매핑할 수 없습니다.",
   "Studio loops after 300 seconds. Longer effects restart early.": "스튜디오는 300초 후 처음으로 돌아갑니다. 더 긴 효과는 끝나기 전에 다시 시작됩니다.",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "Studio를 사용하려면 PC 모드에서 조명 스트립을 켜고 내장 효과인 ‘{0}’을 선택하세요. 재생을 중지하면 이 효과로 돌아갑니다.",
   "Studio uses a straight strip until the controller count matches this layout.": "컨트롤러의 LED 수가 이 레이아웃과 일치할 때까지 Studio는 직선형 스트립을 사용합니다.",
   "Stylized": "스타일 적용",
   "Subwoofer": "서브우퍼",

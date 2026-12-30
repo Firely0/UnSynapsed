@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "スタジオでは、スクリーン合成で透明なカラーストップに近い効果を再現します。",
   "Studio cannot map a lighting region on {0}.": "スタジオで {0} の一部のライティングゾーンを対応付けられません。",
   "Studio loops after 300 seconds. Longer effects restart early.": "スタジオでは 300 秒で先頭に戻ります。それより長いエフェクトは途中で最初から再生されます。",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "Studio を使うには、PC モードでライトストリップを点灯し、内蔵エフェクト「{0}」を選択してください。再生を停止すると、このエフェクトに戻ります。",
   "Studio uses a straight strip until the controller count matches this layout.": "コントローラーの LED 数がこのレイアウトと一致するまで、Studio では直線のストリップを使用します。",
   "Stylized": "スタイライズ",
   "Subwoofer": "サブウーファー",

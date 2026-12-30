@@ -8448,6 +8448,7 @@
   "Studio approximates transparent color stops with Screen blending.": "Studio bildet transparente Farbpositionen mit dem Mischmodus „Negativ multiplizieren“ näherungsweise nach.",
   "Studio cannot map a lighting region on {0}.": "Studio kann einen Beleuchtungsbereich von {0} nicht zuordnen.",
   "Studio loops after 300 seconds. Longer effects restart early.": "Studio wiederholt die Zeitleiste nach 300 Sekunden. Längere Effekte starten vorzeitig neu.",
+  "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.": "Studio benötigt den PC-Modus, einen eingeschalteten Lichtstreifen und den integrierten Effekt „{0}“. Stoppe die Wiedergabe, um zu diesem Effekt zurückzukehren.",
   "Studio uses a straight strip until the controller count matches this layout.": "Studio zeigt einen geraden Streifen, bis die LED-Anzahl des Controllers diesem Layout entspricht.",
   "Stylized": "Stilisiert",
   "Subwoofer": "Subwoofer",

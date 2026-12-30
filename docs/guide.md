@@ -734,6 +734,8 @@ Both Nagas need readings for **Logo brightness**, **Wheel brightness** and **Bac
 
 On a wired DeathAdder Elite, look for **Wheel effect** and **Logo effect**. These controls appear only when both zones report supported effects and brightness. Changes apply live to one zone and are checked against both readings. They stay out of profile saves and automatic restore. If only brightness is available, close other RGB apps and read controls again. Firmware that cannot report both effects keeps the brightness controls.
 
+On Kitsune, use PC mode, turn on the light strip and select the built-in **Spectrum Cycling** effect first. On Windows, give UnSynapsed lighting control. Studio can then check the 32 lights for software effects, Ambient and Chroma Link games. The app leaves the controller’s brightness alone and checks that Spectrum Cycling returns at its original speed when playback stops. Individual pixel colors cannot be read back. If playback is interrupted, check the strip and reselect the built-in effect if needed. Extended static presets and console mode are excluded.
+
 Use one RGB controller per device. To leave a device to OpenRGB, [turn off lighting management](#desktop-preferences) for its connection.
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
@@ -802,11 +804,17 @@ For an individual `.chroma` animation, choose **Chroma animation (.chroma)** in 
 2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
 3. Synapse 3 timelines start unchecked. Pick the ones you want or choose **Select all**, then **Import selected**. Studio skips identical copies and gives different timelines with the same name unique names. Import saves your choices locally without starting playback or changing the hardware.
 
-The BlackWidow Chroma V2, DeathAdder Elite and Firefly Hard Edition have **offline preview only** for these timelines. You can edit compatible Synapse 3 layouts and save them locally. This is separate from the lighting controls on their device pages.
+Review checks each named device against the editor's current inventory. A disconnected device, unavailable lighting control or mismatched layout leaves the timeline unchecked. An offline-only warning can also appear on a whole-device layer with no drawing. To keep the timeline for editing, check it explicitly. Studio preserves its original targets and checks them again before playback.
+
+**Offline preview only** lets you edit and save a compatible Synapse 3 or 4 layout locally. Examples include the Mamba TE, Naga Hex V2, Naga Chroma, Firefly Hard Edition, BlackWidow Chroma family, Blade Stealth 13 Base, Blade 16 and Blade 18. The editor also has drawings for selected Nari and Kraken headsets, Mako speakers and the Head Cushion Chroma. A drawing can show one shared backlight or several selectable lights. The lighting controls on a device page have separate requirements.
+
+Check the [edition and layout exceptions](catalog-audit.md#studio-import-and-offline-layouts) if a device is skipped. The editor leaves an unknown layout out of the import instead of expanding its selection to the whole device.
 
 Timelines with only offline previews stay in Studio. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
 
 Before switching back to 0.4.0, export a lighting backup in the current version. Version 0.4.0 preserves scenes with offline LED selections in desktop settings, but can only show the supported layers of linked scenes. Its exports omit the hidden content. When you reopen this version, unchanged scenes return in full. If you edited the supported layers or reused a name in 0.4.0, your changes stay in place and the complete original returns as a numbered copy without links.
+
+Newer LED selections, including Kitsune and the Chroma HDK, also stay in a separate part of desktop settings. If an older version cannot display any active layer in a linked scene, it keeps the name with a transparent layer that addresses no lights. Open the current version to edit or export the full scene.
 
 Use **Play preview** to check timing, direction and transparent colors before playing a scene on supported hardware. On disconnected devices with whole-zone lighting, Studio shows a swatch for each matching zone. A device drawing appears when the zone layouts share the same geometry. Audio Meter previews use simulated levels. Live Audio Meter playback requires Windows.
 
