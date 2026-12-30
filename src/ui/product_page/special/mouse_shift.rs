@@ -248,7 +248,15 @@ impl App {
         };
         let candidates = self.shift_sources();
         let link = plan.mouse_shift;
-        if candidates.is_empty() && link.is_none() {
+        let asleep =
+            self.hardware.inventory_current
+                && self.hardware.receiver_slots.iter().any(|(&id, slots)| {
+                    self.hardware.connected.contains(&id)
+                        && self.hardware.arrivals.get(&id).is_some_and(|&unit| {
+                            unit.pid == id && Source::asleep(unit, slots, link)
+                        })
+                });
+        if candidates.is_empty() && link.is_none() && !asleep {
             return;
         }
         if link.is_none()
@@ -262,6 +270,9 @@ impl App {
         }
         let (mut plan, profile) = (plan.clone(), name.to_owned());
         overline(ui, tr("Mouse Hypershift"));
+        if asleep && !plan.paused {
+            caption(ui, tr("Wake the mouse and refresh the device list."));
+        }
         if let Some(link) = link {
             let row = self
                 .mouse_shifts
@@ -270,6 +281,7 @@ impl App {
                 .find(|(s, _)| s.matches(link));
             let status = match row.map(|(_, w)| w.status()) {
                 _ if plan.paused => "Paused",
+                _ if asleep => "Asleep",
                 None if candidates.iter().any(|s| s.matches(link)) => "Unavailable",
                 None => "Disconnected",
                 Some(Status::Opening) => "Reading…",
@@ -342,7 +354,9 @@ impl App {
             if command(ui, tr("Cancel")).clicked() {
                 self.mouse_shifts.check = None;
             }
-        } else if let Some(&target) = self.hardware.arrivals.get(&pid) {
+        } else if !candidates.is_empty()
+            && let Some(&target) = self.hardware.arrivals.get(&pid)
+        {
             caption(
                 ui,
                 tr(
@@ -494,6 +508,30 @@ mod tests {
         assert!(app.mouse_shifts.check.is_some());
         assert!(app.mouse_shifts.watching.is_empty());
         assert!(labels(&ctx, &mut app, pid).contains("no special button reports"));
+        let slots = |awake| {
+            crate::pairing::Inventory::read(&mut unsynapsed_engine::simulation::receiver(
+                mouse,
+                [2, awake, 0, 0xe8, 0, 2, 0xd5],
+            ))
+        };
+        app.hardware.receiver_slots.insert(mouse, slots(0)?);
+        app.poll_mouse_shifts(&ctx);
+        assert!(app.mouse_shifts.check.is_none() && app.mouse_shifts.watching.is_empty());
+        assert!(app.shift_sources().is_empty());
+        let shown = labels(&ctx, &mut app, pid);
+        assert!(shown.contains("Wake the mouse and refresh the device list."));
+        assert!(!shown.contains("Check Naga") && !shown.contains("Link Hypershift"));
+        app.hardware.receiver_slots.insert(mouse, slots(1)?);
+        assert_eq!(app.shift_sources().len(), 1);
+        let shown = labels(&ctx, &mut app, pid);
+        assert!(shown.contains("Naga V3 Pro") && !shown.contains("Wake the mouse"));
+        app.mouse_shifts.check = Some(Check {
+            target,
+            profile: "Default".into(),
+            mouse: app.shift_sources()[0],
+            started: Instant::now(),
+            progress: Progress::Failed(Problem::Silent),
+        });
         app.hardware
             .arrivals
             .insert(mouse, Unit::new(mouse, b"receiver", 3));

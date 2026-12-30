@@ -156,6 +156,15 @@ impl MouseInput {
         ensure!(list.len() == 1, "No compatible mouse key report");
         Ok(Self(list.pop().unwrap().0))
     }
+    // On a bundled mouse receiver, the secondary keyboard's Razer keys
+    // use report 8. Its presses and releases cannot change report 4.
+    pub(super) fn snapshot(report: &[u8]) -> Result<Option<&[u8]>> {
+        if report.first() != Some(&4) {
+            return Ok(None);
+        }
+        ensure!(report.len() == 16, "Unexpected special-key report");
+        Ok(Some(&report[1..]))
+    }
     fn read(&self, wait: bool, consume: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
         let mut buf = [0; 256];
         #[cfg(target_os = "macos")]
@@ -169,9 +178,8 @@ impl MouseInput {
             }
             return Ok(false);
         }
-        if buf[0] == 4 {
-            ensure!(n == 16, "Unexpected special-key report");
-            consume(&buf[1..16])?;
+        if let Some(keys) = Self::snapshot(&buf[..n])? {
+            consume(keys)?;
         }
         Ok(true)
     }
