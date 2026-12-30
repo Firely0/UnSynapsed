@@ -31,7 +31,12 @@ impl Player {
         let mode = out.check()?;
         Ok((!self.finished(mode)).then_some(mode))
     }
-    pub(super) fn confirm_screen(&mut self, c: &Controls) -> Result<()> {
+    // A settings read also restarts the periodic verification timer. Never
+    // accept a shorter, longer or unreadable strip for an existing canvas.
+    pub(super) fn confirm_controls(&mut self, c: &Controls) -> Result<()> {
+        if self.length.is_some() {
+            self.confirm_length(c.strip)?;
+        }
         if let Some(s) = &mut self.screen {
             s.confirm(c)?;
         }
@@ -40,6 +45,13 @@ impl Player {
     pub(super) fn name(&self) -> Option<Track> {
         self.source.as_ref().and_then(|s| s.0.track())
     }
+    fn confirm_length(&self, current: Option<u8>) -> Result<()> {
+        ensure!(
+            current == self.length,
+            "Strip length changed. Check the layout and start the effect again."
+        );
+        Ok(())
+    }
     pub(super) fn verify(&mut self, out: &mut Output) -> Result<()> {
         if self.screen.is_some() {
             ensure!(
@@ -47,11 +59,8 @@ impl Player {
                 "Turn on color lighting before starting a Studio effect."
             );
         }
-        if let Some(length) = self.length {
-            ensure!(
-                out.channel.strip_length()? == length,
-                "Strip length changed. Check the layout and start the effect again."
-            )
+        if self.length.is_some() {
+            self.confirm_length(Some(out.channel.strip_length()?))?;
         }
         Ok(())
     }
@@ -121,15 +130,17 @@ impl Player {
                 let on = frames::identify(n, range.clone(), true)?;
                 let off = frames::identify(n, range, false)?;
                 for _ in 0..3 {
-                    let s = out.check()?;
-                    ensure!(
-                        s.power && s.kind != 0 && out.channel.strip_length()? == n,
-                        "The strip was switched off or disconnected"
-                    );
                     for data in [&on, &off] {
                         if !out.lease.active() {
                             return Ok("Stopping identification.");
                         }
+                        // Half a second separates these frames. The strip or
+                        // controller can change during either interval.
+                        let s = out.check()?;
+                        ensure!(
+                            s.power && s.kind != 0 && out.channel.strip_length()? == n,
+                            "The strip was switched off or disconnected"
+                        );
                         out.transmit(data)?;
                         let due = Instant::now() + Duration::from_millis(500);
                         while Instant::now() < due {

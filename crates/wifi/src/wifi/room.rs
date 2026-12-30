@@ -409,7 +409,7 @@ fn listen(
                 if !out.lease.active() {
                     break;
                 }
-                player.confirm_screen(&controls)?;
+                player.confirm_controls(&controls)?;
                 send(Event::Ready(controls, player.name(), msg));
                 last = Instant::now();
             }
@@ -470,13 +470,29 @@ fn stale_mode_never_arms_a_new_stream_after_the_settings_read() {
 #[cfg(test)]
 #[test]
 fn resizing_a_playing_strip_stops_frames_and_returns_ownership() {
+    run_strip_change(None);
+}
+
+#[test]
+fn settings_readback_alone_stops_frames_on_changed_or_unknown_length() {
+    for count in [48, 0] {
+        run_strip_change(Some(count));
+    }
+}
+
+#[cfg(test)]
+fn run_strip_change(readback: Option<u8>) {
     use super::tests::{MAC, exchange, frame, variable};
     use std::io::Write;
 
     exchange(
         false,
-        |mut s| {
+        move |mut s| {
             let active = [3, 0, 1, 1, 10, 11, 12, 13, 14, 15];
+            let mut reply = |class, op, data: &[u8]| {
+                assert_eq!(frame(&s)[6..8], [class, op]);
+                s.write_all(&variable(class, op, data)).unwrap();
+            };
             for (class, op, data) in [
                 (18, 0x8d, &[3, 16][..]),
                 (18, 0x89, &MAC),
@@ -486,15 +502,26 @@ fn resizing_a_playing_strip_stops_frames_and_returns_ownership() {
                 (0, 0x84, &active),
                 (0, 0x84, &active),
                 (15, 0x88, &[1, 26, 96]),
-                (15, 0x88, &[1, 26, 48]),
-                (18, 0x8d, &[3, 16]),
+            ] {
+                reply(class, op, data);
+            }
+            if let Some(n) = readback {
+                reply(15, 0x84, &[0, 0, 200]);
+                reply(0, 0x84, &active);
+                reply(15, 0x88, &[1, 26, n]);
+                reply(15, 0x81, &[]);
+                reply(15, 0x82, &[]);
+            } else {
+                reply(15, 0x88, &[1, 26, 48]);
+            }
+            for (class, op, data) in [
+                (18, 0x8d, &[3, 16][..]),
                 (18, 0x89, &MAC),
                 (0, 0x84, &active),
                 (0, 4, &[]),
                 (0, 0x84, &[0, 0, 1, 1]),
             ] {
-                assert_eq!(frame(&s)[6..8], [class, op]);
-                s.write_all(&variable(class, op, data)).unwrap();
+                reply(class, op, data);
             }
         },
         |channel| {
@@ -522,7 +549,13 @@ fn resizing_a_playing_strip_stops_frames_and_returns_ownership() {
                 let play =
                     Action::Play(scenes::Scenes::default().play("Test", &Timeline::default())?);
                 player.action(out, play)?;
-                player.verify(out)?;
+                if readback.is_some() {
+                    let controls = out.channel.read(out.light.pid)?;
+                    assert_eq!(controls.strip, readback.filter(|n| *n != 0));
+                    player.confirm_controls(&controls)?;
+                } else {
+                    player.verify(out)?;
+                }
                 player.render(out)
             })
             .unwrap_err();

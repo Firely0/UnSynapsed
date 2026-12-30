@@ -240,7 +240,7 @@ fn a_denied_screen_request_exits_through_the_verified_override_release() {
                 let mut player = Player::default();
                 player.action(out, Action::Screen(dequeue(&q)))?;
                 assert!(player.mode(out)?.is_some());
-                player.confirm_screen(c.controls.as_ref().unwrap())?;
+                player.confirm_controls(c.controls.as_ref().unwrap())?;
                 player.render(out)
             });
             assert!(
