@@ -7,6 +7,12 @@ use crate::product::{Assignment, Profiles, function_row::Row as FunctionRow};
 mod maps;
 mod unlink;
 use unlink::{MouseLink, Removal};
+
+pub(super) enum SavedInput<'a> {
+    Dedicated,
+    Catalog(&'a Product, Option<&'a crate::product::Input>, bool),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DesktopPlayback {
     Unavailable,
@@ -277,7 +283,7 @@ impl App {
         &self,
         name: &str,
         action: &Binding,
-        catalog: Option<(&Product, &crate::product::Input)>,
+        source: SavedInput<'_>,
     ) -> String {
         if action.kind == ActionKind::Shortcut
             && let Some((_, label)) = self.macro_shortcut_labels(name).find(|(b, _)| b == action)
@@ -285,10 +291,13 @@ impl App {
             return format!("{} · {label}", tr("App shortcuts"));
         }
         let detail = editing::playback(action);
-        let Some((product, input)) = catalog else {
+        if !action.kind.is_macro() {
             return detail;
-        };
-        if action.kind.is_macro() {
+        }
+        if let SavedInput::Catalog(product, input, shift) = source {
+            let Some(input) = input.filter(|b| b.accepts_macro(product, shift)) else {
+                return trf!("Draft · {0}", detail);
+            };
             if input.requires_macro_shortcut(product) {
                 return trf!("Draft · {0}", detail);
             }
@@ -297,8 +306,14 @@ impl App {
             {
                 return format!("{} · {detail}", tr("Local playback"));
             }
+            if !crate::device::MacroStorage::supported(product.pid) {
+                return trf!("Draft · {0}", detail);
+            }
         }
-        detail
+        if action.kind == ActionKind::MacroQueue {
+            return trf!("Draft · {0}", detail);
+        }
+        trf!("For device · {0}", detail)
     }
 
     pub(super) fn macro_blocker(&self, name: &str) -> Option<String> {
@@ -356,8 +371,11 @@ impl App {
                             .filter(|n| deleting.contains(n))
                             .map(|n| (key, n))
                     }) {
-                        let product = PRODUCTS.get(&id);
-                        let device = product.map_or(tr("Device"), |p| p.name);
+                        let product = self.bind_product(id);
+                        let device = product.map_or_else(
+                            || tr("Device").to_owned(),
+                            |p| profiles::editor_name(p.pid),
+                        );
                         let label = product
                             .and_then(|p| {
                                 p.layout()
@@ -422,12 +440,19 @@ impl App {
         None
     }
 
+    // A catalog profile is keyed by model. Its editor can be a different
+    // connection, including Bluetooth for a dedicated USB mouse.
+    pub(super) fn bind_product(&self, model: u16) -> Option<&'static Product> {
+        self.hardware
+            .profile_connection(model)
+            .and_then(|pid| PRODUCTS.get(&pid))
+    }
+
     fn bind_products(&self) -> Vec<&'static Product> {
         let mut products: Vec<_> = self
             .profile_models()
             .into_iter()
-            .filter_map(|model| self.hardware.profile_connection(model))
-            .filter_map(|pid| PRODUCTS.get(&pid))
+            .filter_map(|model| self.bind_product(model))
             .filter(|p| {
                 p.can_assign()
                     && (p.layout().buttons.iter().any(|b| b.accepts_macro(p, false))
@@ -822,7 +847,7 @@ impl App {
                         };
                         let layer = if key >= 256 { "Hypershift" } else { tr("Standard") };
                         let label = format!("{layer} · {label}");
-                        let playback = self.saved_playback(name, action, None);
+                        let playback = self.saved_playback(name, action, SavedInput::Dedicated);
                         let tile = assignment_tile(ui, model.name, &p.name, &label, &playback, |ui, rect| {
                             self.artwork.draw(ui, "v3", rect.shrink2(vec2(49.5, 0.)))
                         });
@@ -868,8 +893,9 @@ impl App {
                                     || format!("{mode} · {key}"),
                                     |(_, b)| format!("{mode} · {}", input_location(product,b)),
                                 );
-                                let playback = self.saved_playback(name, &action.binding, input.map(|(_, b)| (product, b)));
-                                let tile = assignment_tile(ui, product.name, profile, &label, &playback, |ui, rect| {
+                                let source = SavedInput::Catalog(product, input.map(|(_, b)| b), layer == 1);
+                                let playback = self.saved_playback(name, &action.binding, source);
+                                let tile = assignment_tile(ui, &profiles::editor_name(product.pid), profile, &label, &playback, |ui, rect| {
                                     if !self.photos.draw(ui, product.model, rect) {
                                         self.artwork.device_symbol(ui, product.family, rect.center(), 60.);
                                     }
@@ -961,11 +987,11 @@ impl App {
                                 }
                                 let mut selected = draft.catalog;
                                 let label = match selected {
-                                    None if mouse => model.name,
+                                    None if mouse => model.name.to_owned(),
                                     _ => products
                                         .iter()
                                         .find(|p| Some(p.model) == selected)
-                                        .map_or(tr("Choose a device"), |p| p.name),
+                                        .map_or_else(|| tr("Choose a device").to_owned(), |p| profiles::editor_name(p.pid)),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(tr("Device"));
@@ -978,7 +1004,7 @@ impl App {
                                                 ui.selectable_value(&mut selected, None, model.name);
                                             }
                                             for p in &products {
-                                                ui.selectable_value(&mut selected, Some(p.model), p.name);
+                                                ui.selectable_value(&mut selected, Some(p.model), profiles::editor_name(p.pid));
                                             }
                                         });
                                 });
@@ -1211,18 +1237,115 @@ mod tests {
 }
 
 #[test]
+fn queued_macros_on_device_only_buttons_stay_drafts_and_slot_links_are_targets() {
+    let app = App::workspace(&Context::default());
+    let bind = |kind| Binding {
+        value: 0,
+        ..Binding::new(kind)
+    };
+    let queue = bind(ActionKind::MacroQueue);
+    assert_eq!(
+        app.saved_playback("Save", &queue, SavedInput::Dedicated),
+        "Draft · Queue · local name"
+    );
+    let mut held = bind(ActionKind::MacroHeld);
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Dedicated),
+        "For device · While held · local name"
+    );
+    held.value = 7;
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Dedicated),
+        "For device · While held · onboard slot 7"
+    );
+    let ble = &PRODUCTS[&switching::NAGA_BLE];
+    let input = ble
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.accepts_macro(ble, false))
+        .unwrap();
+    held.value = 0;
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Catalog(ble, Some(input), false)),
+        "Draft · While held · local name"
+    );
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Catalog(ble, None, true)),
+        "Draft · While held · local name"
+    );
+}
+
+#[test]
+fn device_target_tiles_translate_without_changing_the_profile_name() {
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 270.))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(1.5);
+    let app = App::workspace(&Context::default());
+    let held = Binding {
+        value: 0,
+        ..Binding::new(ActionKind::MacroHeld)
+    };
+    for &language in Language::ALL {
+        language.activate();
+        let ctx = Context::default();
+        let playback = app.saved_playback("Save", &held, SavedInput::Dedicated);
+        if language != Language::English {
+            assert!(!playback.starts_with("For device · "), "{playback}");
+        }
+        let frame = crate::ui::offscreen_frame(&ctx, input.clone(), |ui| {
+            assignment_tile(
+                ui,
+                PRODUCTS[&WIRED].name,
+                "Save",
+                tr("Standard"),
+                &playback,
+                |_, _| {},
+            );
+        });
+        let mut text = Vec::new();
+        for s in frame.shapes {
+            if let Shape::Text(t) = s.shape {
+                let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                assert!(bounds.left() >= 0. && bounds.right() <= 320., "{playback}");
+                text.push(t.galley.text().to_owned());
+            }
+        }
+        assert!(text.contains(&trf!("Profile · {0}", "Save")));
+        assert!(text.contains(&playback), "{playback}");
+    }
+    Language::English.activate();
+}
+
+#[test]
 fn saved_bindings_distinguish_host_only_triggers_local_inputs_and_device_actions() {
     let app = App::workspace(&Context::default());
-    let binding = Binding::new(ActionKind::MacroHeld);
-    let mut routes = [false; 3];
-    for product in PRODUCTS.values().filter(|p| p.can_assign() && !p.bluetooth) {
+    let binding = Binding {
+        value: 0,
+        ..Binding::new(ActionKind::MacroHeld)
+    };
+    let mut routes = [false; 4];
+    for product in PRODUCTS
+        .values()
+        .filter(|p| p.can_assign() && !p.dedicated())
+    {
         for input in product
             .layout()
             .buttons
             .iter()
             .filter(|b| b.accepts_macro(product, false))
         {
-            let label = app.saved_playback("Side", &binding, Some((product, input)));
+            let label = app.saved_playback(
+                "Side",
+                &binding,
+                SavedInput::Catalog(product, Some(input), false),
+            );
             if input.requires_macro_shortcut(product) {
                 assert!(label.starts_with("Draft · "), "{label}");
                 routes[0] = true;
@@ -1232,13 +1355,16 @@ fn saved_bindings_distinguish_host_only_triggers_local_inputs_and_device_actions
             {
                 assert!(label.starts_with("Local playback · "), "{label}");
                 routes[1] = true;
-            } else {
-                assert_eq!(label, editing::playback(&binding));
+            } else if crate::device::MacroStorage::supported(product.pid) {
+                assert_eq!(label, trf!("For device · {0}", editing::playback(&binding)));
                 routes[2] = true;
+            } else {
+                assert!(label.starts_with("Draft · "), "{label}");
+                routes[3] = true;
             }
         }
     }
-    assert_eq!(routes, [true; 3]);
+    assert_eq!(routes, [true; 4]);
 }
 
 #[test]

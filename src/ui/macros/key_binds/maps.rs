@@ -80,7 +80,7 @@ impl App {
                     .products
                     .get(&p.model)
                     .map_or(tr("Default"), |s| s.selected.as_str());
-                device(Some(p.model), p.name, profile);
+                device(Some(p.model), &profiles::editor_name(p.pid), profile);
             }
         });
     }

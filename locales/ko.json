@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Bluetooth로 오디오를 재생하려면 시스템 소리 설정을 사용하세요. 기기는 {0} 연결로 설정하세요.",
   "For automatic dimming, select {0} in the device list.": "자동으로 밝기를 낮추려면 장치 목록에서 {0}을(를) 선택하세요.",
   "For custom playback, connect the device by USB or use its original receiver.": "사용자 지정 재생을 사용하려면 장치를 USB로 연결하거나 정품 수신기를 사용하세요.",
+  "For device · {0}": "장치용 · {0}",
   "For more device settings, use {0}.": "기기의 다른 설정을 변경하려면 {0}을(를) 사용하세요.",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "영화의 경우 서라운드 트랙을 선택하고 플레이어에서 PCM으로 디코딩하세요. 오디오 패스스루 및 단독 모드 재생은 믹스를 거치지 않을 수 있습니다.",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "실시간으로 감도를 조절하려면 앱 단축키에서 키를 지정한 다음 해당 키를 누른 채 휠을 돌리세요.",

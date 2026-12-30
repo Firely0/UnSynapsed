@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Bluetooth での再生にはシステムのサウンド設定を使用します。デバイスの設定には {0} を使用してください。",
   "For automatic dimming, select {0} in the device list.": "自動で減光するには、デバイス一覧で {0} を選択してください。",
   "For custom playback, connect the device by USB or use its original receiver.": "カスタム再生を使用するには、USB または付属のレシーバーでデバイスを接続してください。",
+  "For device · {0}": "デバイス用 · {0}",
   "For more device settings, use {0}.": "その他のデバイス設定には {0} を使用してください。",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "映画ではサラウンドの音声トラックを選び、プレーヤーで PCM にデコードしてください。パススルーや排他モードではミックスを経由しない場合があります。",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "感度をその場で調整するには、アプリのショートカットでキーを割り当て、そのキーを押しながらホイールを回します。",

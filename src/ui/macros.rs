@@ -1578,14 +1578,14 @@ impl App {
                             } else {
                                 tr("Standard")
                             },
-                            self.saved_playback(name, binding, None)
+                            self.saved_playback(name, binding, key_binds::SavedInput::Dedicated)
                         ),
                     );
                 }
             }
         }
         for (model, profiles) in &self.library.products {
-            let Some(p) = crate::catalog::PRODUCTS.get(model) else {
+            let Some(p) = self.bind_product(*model) else {
                 continue;
             };
             for (profile, layers) in &profiles.entries {
@@ -1604,16 +1604,17 @@ impl App {
                             "Hypershift"
                         };
                         let input = p.layout().buttons.iter().find(|b| &b.id == key);
-                        let label = input.map_or_else(
-                            || key.clone(),
-                            |b| format!("{}  ·  {}", tr(&b.view), input_caption(&b.label)),
-                        );
-                        ui.label(format!("{profile}  ·  {}", p.name));
+                        let label = input.map_or_else(|| key.clone(), |b| input_location(p, b));
+                        ui.label(format!("{profile}  ·  {}", profiles::editor_name(p.pid)));
                         caption(
                             ui,
                             format!(
                                 "{layer_name}  ·  {label}  ·  {}",
-                                self.saved_playback(name, &a.binding, input.map(|b| (p, b)))
+                                self.saved_playback(
+                                    name,
+                                    &a.binding,
+                                    key_binds::SavedInput::Catalog(p, input, index == 1)
+                                )
                             ),
                         );
                     }

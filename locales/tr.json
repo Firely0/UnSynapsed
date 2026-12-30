@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Bluetooth üzerinden ses çalmak için sistem ses ayarlarını kullanın. Cihazı {0} üzerinden yapılandırın.",
   "For automatic dimming, select {0} in the device list.": "Otomatik karartma için cihaz listesinden {0} seçin.",
   "For custom playback, connect the device by USB or use its original receiver.": "Özel oynatma için cihazı USB ile bağlayın veya kendi orijinal alıcısını kullanın.",
+  "For device · {0}": "Cihaz için · {0}",
   "For more device settings, use {0}.": "Diğer cihaz ayarları için {0} kullanın.",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "Filmler için çevresel ses parçasını seçip oynatıcınızda PCM biçimine çözün. Sesi doğrudan aktarma ve özel modda oynatma sırasında ses mikserden geçmeyebilir.",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "Hassasiyeti anında değiştirmek için Uygulama Kısayolları bölümünde bir tuş atayın ve kaydırırken basılı tutun.",

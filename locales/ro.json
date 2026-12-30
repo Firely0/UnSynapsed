@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Pentru redare audio prin Bluetooth, folosește setările de sunet ale sistemului. Configurează dispozitivul prin {0}.",
   "For automatic dimming, select {0} in the device list.": "Pentru reducerea automată a luminozității, selectează {0} din lista de dispozitive.",
   "For custom playback, connect the device by USB or use its original receiver.": "Pentru redare personalizată, conectați dispozitivul prin USB sau utilizați receptorul original.",
+  "For device · {0}": "Pentru dispozitiv · {0}",
   "For more device settings, use {0}.": "Pentru alte setări ale dispozitivului, folosește {0}.",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "Pentru filme, alegeți o pistă surround și decodați-o în PCM în player. Transmiterea directă a sunetului și redarea în mod exclusiv pot ocoli mixajul.",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "Pentru a regla sensibilitatea din mers, atribuiți o tastă în Comenzi rapide și țineți-o apăsată în timp ce derulați.",

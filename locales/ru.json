@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Для воспроизведения звука по Bluetooth используйте системные настройки звука. Настройте устройство через {0}.",
   "For automatic dimming, select {0} in the device list.": "Для автоматического уменьшения яркости выберите {0} в списке устройств.",
   "For custom playback, connect the device by USB or use its original receiver.": "Для настраиваемого воспроизведения подключите устройство по USB или через штатный приёмник.",
+  "For device · {0}": "Для устройства · {0}",
   "For more device settings, use {0}.": "Чтобы открыть дополнительные настройки устройства, используйте {0}.",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "Для фильмов выберите дорожку с объёмным звуком и декодируйте её в формат PCM в проигрывателе. Сквозная передача звука и монопольный режим воспроизведения могут обходить микшер.",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "Чтобы менять чувствительность на лету, назначьте клавишу в разделе «Горячие клавиши» и удерживайте её при прокрутке.",

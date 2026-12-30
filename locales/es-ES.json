@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "Usa los ajustes de sonido del sistema para la reproducción por Bluetooth. Configura el dispositivo mediante {0}.",
   "For automatic dimming, select {0} in the device list.": "Para la atenuación automática, selecciona {0} en la lista de dispositivos.",
   "For custom playback, connect the device by USB or use its original receiver.": "Para la reproducción personalizada, conecta el dispositivo por USB o usa su receptor original.",
+  "For device · {0}": "Para el dispositivo · {0}",
   "For more device settings, use {0}.": "Para acceder a más ajustes del dispositivo, usa {0}.",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "Para ver películas, elige una pista de sonido envolvente y descodifícala a PCM en el reproductor. El envío directo de audio y la reproducción en modo exclusivo pueden eludir la mezcla.",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "Para ajustar la sensibilidad al vuelo, asigna una tecla en Atajos de la app y mantenla pulsada mientras giras la rueda.",

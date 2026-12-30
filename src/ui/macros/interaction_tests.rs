@@ -753,6 +753,70 @@ fn key_binds_opens_customize_with_saved_name_without_changing_profile() {
 }
 
 #[test]
+fn key_binds_keeps_bluetooth_and_dedicated_profiles_distinct_when_their_names_match() {
+    let mut h = Harness::new(vec![Down(4), Up(4)]);
+    let pid = switching::NAGA_BLE;
+    let mouse = &crate::catalog::PRODUCTS[&pid];
+    let label = profiles::editor_name(pid);
+    assert_eq!(mouse.model, WIRED);
+    assert!(label.contains("Bluetooth Low Energy"));
+    h.app.hardware.discovered(Ok(vec![WIRED, pid]));
+    h.app.seq.name = "Save".into();
+    h.app.library.macros.push(h.app.seq.clone());
+    h.app.open_sequence(h.app.seq.clone(), true);
+    h.app.editor.view = 1;
+    let binding = Binding {
+        value: 0,
+        ..Binding::new(ActionKind::MacroHeld)
+    };
+    let entry = h.app.library.products.entry(WIRED).or_default();
+    let name = entry.selected.clone();
+    let key = mouse
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.accepts_macro(mouse, false))
+        .unwrap();
+    entry.entries.get_mut(&name).unwrap()[0].insert(
+        key.id.clone(),
+        crate::product::Assignment {
+            name: Some("Save".into()),
+            binding: binding.clone(),
+        },
+    );
+    h.app.library.profiles.push(Profile {
+        name: name.clone(),
+        maps: [(3, binding)].into(),
+        macro_names: [(3, "Save".into())].into(),
+        ..Default::default()
+    });
+    let before = h.app.library.clone();
+    assert!(h.app.macro_blocker("Save").unwrap().contains(&label));
+    h.text_center("For device · While held · local name");
+    h.text_center("Draft · While held · local name");
+    h.text_center(&label.to_uppercase());
+    h.click_text("ADD KEY BIND");
+    // The same device is also visible on the saved card below the modal.
+    h.frame(vec![]);
+    let frame = h.frame(vec![]);
+    let picker = frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label.to_uppercase() => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    h.click(picker.x, picker.y);
+    h.text_center(&label);
+    assert_eq!(h.app.library, before);
+    assert!(h.app.pending.is_none() && h.app.confirmation.is_none());
+}
+
+#[test]
 fn key_binds_follows_connected_and_saved_catalog_devices_without_a_mouse() {
     let keyboard = crate::catalog::PRODUCTS
         .values()

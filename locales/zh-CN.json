@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "如需通过蓝牙播放音频，请使用系统声音设置。请通过 {0} 配置设备。",
   "For automatic dimming, select {0} in the device list.": "如需自动调暗灯光，请在设备列表中选择 {0}。",
   "For custom playback, connect the device by USB or use its original receiver.": "要使用自定义播放，请通过 USB 或设备原装接收器连接。",
+  "For device · {0}": "用于设备 · {0}",
   "For more device settings, use {0}.": "如需更多设备设置，请使用 {0}。",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "观看电影时，请选择环绕声音轨，并在播放器中解码为 PCM。音频直通和独占播放可能会绕过混音。",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "要即时调整灵敏度，请在“应用快捷键”中分配一个按键，然后按住该键并滚动滚轮。",

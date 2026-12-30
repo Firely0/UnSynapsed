@@ -3359,6 +3359,7 @@
   "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.": "หากต้องการเล่นเสียงผ่านบลูทูธ ให้ใช้การตั้งค่าเสียงของระบบ ตั้งค่าอุปกรณ์ผ่าน {0}",
   "For automatic dimming, select {0} in the device list.": "หากต้องการลดความสว่างอัตโนมัติ ให้เลือก {0} ในรายการอุปกรณ์",
   "For custom playback, connect the device by USB or use its original receiver.": "หากต้องการปรับการเล่นเอง ให้เชื่อมต่ออุปกรณ์ผ่าน USB หรือใช้ตัวรับสัญญาณเดิมที่มาพร้อมอุปกรณ์",
+  "For device · {0}": "สำหรับอุปกรณ์ · {0}",
   "For more device settings, use {0}.": "หากต้องการตั้งค่าอุปกรณ์เพิ่มเติม ให้ใช้ {0}",
   "For movies, choose a surround track and decode it to PCM in your player. Audio passthrough and exclusive playback can bypass the mix.": "สำหรับภาพยนตร์ ให้เลือกแทร็กเสียงรอบทิศทางและถอดรหัสเป็น PCM ในโปรแกรมเล่น การส่งเสียงแบบพาสทรูและการเล่นแบบเอกสิทธิ์อาจข้ามการผสมเสียง",
   "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.": "หากต้องการปรับความไวทันที ให้กำหนดปุ่มในทางลัดของแอปแล้วกดปุ่มนั้นค้างไว้ขณะหมุนล้อ",
