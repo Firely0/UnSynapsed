@@ -258,6 +258,24 @@ impl Bank {
 }
 
 impl Input {
+    #[cfg(all(test, windows))]
+    pub(super) fn closed_desktop() -> Self {
+        // Model the error latched by sample_keys between the last live
+        // frame and WM_ENDSESSION. No desktop input is opened.
+        Self {
+            keyboard: Keyboard,
+            lights: None,
+            keys: KeyMap {
+                usages: vec![],
+                layers: [0; 256],
+                locks: [0, 1, 0],
+            },
+            toggles: Toggles([None; LAYERS]),
+            fades: Fades::new([false; 256]),
+            failed: Some(anyhow::anyhow!("The active desktop changed.")),
+        }
+    }
+
     pub(super) fn open(panel: &Panel, t: &Timeline, map: &layout::Layout) -> Result<Self> {
         #[cfg(windows)]
         let supported = |key| crate::controls::virtual_key(key).is_some();

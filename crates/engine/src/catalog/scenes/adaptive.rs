@@ -711,7 +711,7 @@ impl Rule {
             // wins the race with a pending shutdown. A zero scale alone
             // does not mean Studio has written the frame yet.
             if percent == 0 && self.settings.options.sleep() {
-                s.frame()?;
+                s.flush_dark()?;
             }
         }
         self.scale = percent;
@@ -990,6 +990,45 @@ fn brightness(
         .collect();
     let values = result?;
     Ok(crate::brightness::percent(values[0].1))
+}
+
+impl Player {
+    // A lock or shutdown can close interactive input before the worker
+    // receives its power notification. An already-owned Custom keyboard
+    // needs only its existing live level for this transition. Do not
+    // sample keys, render rows, clear an input error or enter Custom.
+    fn flush_dark(&mut self) -> Result<()> {
+        if self.game.is_some()
+            || self.stream.as_ref().is_none_or(|s| s.reactive.is_none())
+            || frame_effects_only(self.link.pid)
+        {
+            return self.frame();
+        }
+        ensure!(
+            self.scale == 0
+                && !self.zones.is_empty()
+                && self.zones.values().all(|z| z.last.color == matrix::CUSTOM
+                    && matches!(z.last.level, Value::Brightness(_))),
+            "Lighting changed during playback"
+        );
+        with_device_target(self.link.pid, || {
+            require_management()?;
+            self.check_arrival()?;
+            self.key.check(&mut self.link, true)?;
+            self.verify_frame_map()?;
+            for zone in self.zones.values_mut() {
+                zone.put(
+                    &mut self.link,
+                    &self.key,
+                    Frame {
+                        color: matrix::CUSTOM,
+                        level: Value::Brightness(0),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl Bank {
@@ -2456,6 +2495,84 @@ mod tests {
             assert_eq!(state.identity, 8);
             assert_eq!(state.writes.len(), before, "{wake} {result:?}");
             assert!(result.is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_desktop_cannot_strand_an_owned_caps_lock_scene_on_shutdown() -> Result<()> {
+        use super::super::mode_tests::{device, keyboard_player};
+        let pid = 0x026c;
+        for case in [
+            "sleep",
+            "ordinary",
+            "unstarted",
+            "geometry",
+            "effect",
+            "level",
+            "profile",
+            "disabled",
+        ] {
+            let (mut link, status) = device(pid, &[3]);
+            status.borrow_mut().regions = vec![5, 1, 3, 6, 22];
+            let slot = Profile::current(&mut link)?.0.map(|(slot, _)| slot);
+            let mut rule = display_rule(link, slot)?;
+            rule.settings.options.sleep = case != "ordinary";
+            let mut rules = Rules::default();
+            rules.active.insert(pid, rule);
+            let (mut player, state) = keyboard_player(pid, 6, 22, 0x61)?;
+            if case != "unstarted" {
+                player.frame()?;
+            }
+            player.stream.as_mut().unwrap().reactive = Some(reactive::Input::closed_desktop());
+            match case {
+                "geometry" => state.borrow_mut().regions = vec![5, 1, 3, 1, 1],
+                "effect" => {
+                    state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 9, 10, 11])
+                }
+                "level" => {
+                    let zone = &player.zones[&5];
+                    zone.region.level().write_at(
+                        &mut player.link,
+                        0,
+                        zone.last.level,
+                        Value::Brightness(213),
+                    )?;
+                }
+                "profile" => state.borrow_mut().identity += 1,
+                _ => {}
+            }
+            let before = state.borrow().writes.len();
+            let mut scenes = Bank::default();
+            scenes.0.insert(Output::Product(pid), player);
+            let revoked =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(case == "disabled"));
+            let result = with_management(&revoked, || {
+                with_recovery_deadline(Instant::now() + Duration::from_secs(5), || {
+                    rules.stop_on_shutdown(&mut scenes)?;
+                    scenes.stop(None, None, None)
+                })
+            });
+            assert!(scenes.0.is_empty());
+            assert!(status.borrow().writes.is_empty());
+            let state = state.borrow();
+            let received = &state.writes[before..];
+            let color = vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0];
+            match case {
+                "sleep" => {
+                    result?;
+                    assert_eq!(received, [vec![15, 4, 0, 5, 0], color]);
+                }
+                "ordinary" => {
+                    result?;
+                    assert_eq!(received, [color, vec![15, 4, 0, 5, 127]]);
+                }
+                _ => {
+                    assert!(result.is_err(), "{case}");
+                    assert!(received.is_empty(), "{case}");
+                }
+            }
         }
         Ok(())
     }
