@@ -1,69 +1,19 @@
 use super::*;
 use crate::{
-    catalog::freyja::{PID, PRO, SOMA, Zone, transaction},
+    catalog::freyja::{PID, PRO, SOMA, Zone, seat::Seat},
     chroma::{
         haptics::Cue,
         testing::{registration, send, with_server},
     },
-    link::{Link, Transport},
+    link::Link,
     simulation::{with_control_links, with_library_root},
 };
 use serde_json::json;
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
-struct Seat {
-    unit: Unit,
-    level: u8,
-    region: u8,
-    waiting: Option<[u8; 90]>,
-    sent: Rc<Cell<usize>>,
-}
-
-impl Transport for Seat {
-    fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
-        assert_eq!(units::selected(), Some(self.unit));
-        assert_eq!(packet[1], transaction(self.unit.pid)?);
-        assert_eq!(packet[6], 22);
-        assert!(self.waiting.is_none());
-        match packet[7] {
-            0x88 if self.unit.pid == PID => assert_eq!(packet[5], 3),
-            0xa5 if self.unit.pid != PID => assert_eq!(packet[5], 0),
-            0x89 => {
-                assert_eq!(packet[5], 3);
-                assert_eq!(packet[9..11], Zone::RightLeg.region_id().to_be_bytes());
-            }
-            0x0e => {
-                assert_eq!(packet[5], 51);
-                assert_eq!(packet[8..59], Zone::RightLeg.frame(self.unit.pid)?);
-                self.sent.set(self.sent.get() + 1);
-                return Ok(());
-            }
-            _ => panic!("Unexpected gain, zone or other write"),
-        }
-        self.waiting = Some(*packet);
-        Ok(())
-    }
-    fn recv(&mut self) -> Result<[u8; 90]> {
-        let mut reply = self.waiting.take().unwrap();
-        reply[0] = 2;
-        reply[5] = 5;
-        match reply[7] {
-            0x88 => reply[12] = [0, 17, 33, 50, 67, 83, 100][usize::from(self.level)],
-            0xa5 => {
-                reply[5] = 2;
-                reply[8] = u8::from(self.level != 0);
-                reply[9] = self.level.max(1);
-            }
-            0x89 => reply[12] = self.region,
-            _ => unreachable!(),
-        }
-        reply[88] = reply[2..88].iter().fold(0, |a, b| a ^ b);
-        Ok(reply)
-    }
-}
-
 struct Rig<'a> {
     feed: &'a Feed,
+    shelf: &'a Library,
     port: u16,
     unit: Unit,
     ui: Playback,
@@ -94,13 +44,7 @@ impl Rig<'_> {
         after: impl FnOnce(&mut Playback, Unit) -> Unit,
     ) -> Result<()> {
         let unit = self.unit;
-        let seat = Seat {
-            unit,
-            level,
-            region,
-            waiting: None,
-            sent: self.sent.clone(),
-        };
+        let seat = Seat::new(unit, Zone::RightLeg, level, region, self.sent.clone());
         let links = vec![Link {
             pid: unit.pid,
             io: Box::new(seat),
@@ -174,6 +118,7 @@ fn with_seat(pid: u16, test: impl FnOnce(&mut Rig<'_>)) {
         );
         let mut rig = Rig {
             feed,
+            shelf: &shelf,
             port,
             unit,
             ui,
@@ -185,6 +130,53 @@ fn with_seat(pid: u16, test: impl FnOnce(&mut Rig<'_>)) {
             send(port, "DELETE", "/chromasdk", &json!(null))["result"],
             0
         );
+    });
+}
+
+#[test]
+fn approved_game_and_impact_grants_exclude_each_other_across_editors() {
+    use crate::catalog::freyja::ImpactTarget;
+    use crate::meter::{Energy, Session, Signal, Status};
+    with_seat(PID, |rig| {
+        let target = ImpactTarget {
+            unit: Unit::new(SOMA, b"other", 1),
+            zone: Zone::UpperBack,
+            level: 1,
+            region: 30,
+        };
+        let meter = Session::simulated(Status::Live {
+            signal: Signal::analyzed(Energy::simulated(100, 35, false, None)),
+            sounding: true,
+        });
+        let app = rig.feed.applications()[0].session;
+        let mut other = Playback::default();
+        assert!(other.impact_request(&meter, target).is_err());
+        assert!(rig.ui.game_active());
+        rig.ui.stop();
+        let pending = other.impact_request(&meter, target).unwrap();
+        rig.no_io(rig.unit, false).unwrap();
+        assert!(
+            rig.ui
+                .game_request(rig.feed, rig.shelf, [app].into(), false)
+                .is_err()
+        );
+        let mut impacts = Player::default();
+        with_control_links(vec![], || impacts.start(pending)).unwrap();
+        assert!(
+            rig.ui
+                .game_request(rig.feed, rig.shelf, [app].into(), false)
+                .is_err()
+        );
+        assert!(other.active() && !rig.ui.active());
+        other.stop();
+        let request = rig
+            .ui
+            .game_request(rig.feed, rig.shelf, [app].into(), false)
+            .unwrap();
+        assert!(rig.ui.game_active());
+        drop(request);
+        assert!(!rig.ui.active());
+        assert_eq!(rig.sent.get(), 0);
     });
 }
 
@@ -247,9 +239,9 @@ fn changed_intensity_muted_regions_and_manual_cancellation_cannot_fire() {
 fn a_manual_change_on_the_same_seat_releases_the_game_before_another_read() {
     with_seat(PID, |rig| {
         rig.cue();
-        rig.player.release_game(SOMA);
+        rig.player.release_grant(SOMA);
         assert!(rig.ui.game_active());
-        rig.player.release_game(PID);
+        rig.player.release_grant(PID);
         assert!(!rig.ui.game_active());
         rig.no_io(rig.unit, false).unwrap();
         assert_eq!(rig.sent.get(), 0);

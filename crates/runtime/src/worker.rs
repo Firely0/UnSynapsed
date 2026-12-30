@@ -499,6 +499,7 @@ impl Job {
     fn catalog_usb_target(&self) -> Option<u16> {
         match self {
             Self::Backlight(r) => Some(r.pid),
+            Self::Freyja(r) => Some(r.pid),
             Self::ManualRate(c, _) => Some(c.pid),
             Self::Change(c)
                 if c.control.polling_control()
@@ -619,6 +620,7 @@ impl Job {
             Self::Indicators(indicators::Command::Start { device, .. }) => Some(device.pid),
             Self::SystemAudio(r) => Some(r.pid),
             Self::Emote(Some(_)) => Some(crate::catalog::emote::PID),
+            Self::Freyja(r) => Some(r.pid),
             Self::Fans(r) => Some(r.pid),
             Self::PadShortcut { .. } => Some(PAD),
             Self::Backlight(r) => Some(r.pid),
@@ -2724,6 +2726,11 @@ impl Session {
                     !self.usb.contains(&pid) && crate::pairing::carries(master, pid)
                 })
                 && match &request.job {
+                    Job::Freyja(r) => {
+                        receiver.is_none()
+                            && r.matches_seat(unit)
+                            && self.usb.iter().filter(|&&id| id == pid).count() == 1
+                    }
                     Job::Backlight(_) => {
                         backlight::supported(pid)
                             && self.usb.iter().filter(|&&id| id == unit.pid).count() == 1
@@ -3782,7 +3789,7 @@ impl Session {
             }
             Job::RestoreSettings(request) => {
                 let unit = request.unit;
-                self.freyja.release_game(unit.pid);
+                self.freyja.release_grant(unit.pid);
                 let mut activated = None;
                 let pid = unit.pid;
                 let receiver = self.radios.get(&pid).copied().unwrap_or(pid);
@@ -4028,7 +4035,7 @@ impl Session {
                     change.control,
                     crate::catalog::Control::Haptics | crate::catalog::Control::HapticZone(_)
                 ) {
-                    self.freyja.release_game(change.pid);
+                    self.freyja.release_grant(change.pid);
                 }
                 if self.panels.argb_live_levels(std::slice::from_ref(&change)) {
                     let mut attempted = false;

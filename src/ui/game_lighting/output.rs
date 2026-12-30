@@ -1,6 +1,7 @@
 //! One explicit playback monitor owned by the visible window. Browsing
 //! outputs, editing effects and connecting games cannot start it.
 use super::*;
+mod impact;
 use crate::{
     catalog::levels::outputs::{Key, List},
     meter::{self, Mode, Session, Signal, Status},
@@ -31,6 +32,7 @@ struct Run {
     label: String,
     session: Session,
     status: Status,
+    zone: Option<crate::catalog::freyja::ImpactTarget>,
 }
 
 #[derive(Default)]
@@ -62,6 +64,10 @@ impl App {
     }
 
     pub(in crate::ui) fn stop_meter(&mut self) {
+        if self.freyja.impact_active().is_some() {
+            self.freyja.stop();
+            self.hardware.message = "Audio pulses stopped.".into();
+        }
         let meter = &mut self.game_lights.meter;
         meter.network = false;
         if meter.running.is_some() {
@@ -82,6 +88,23 @@ impl App {
             return;
         };
         run.status = run.session.update(visible);
+        if let Some(target) = self.freyja.impact_active() {
+            let reason = if let Status::Ended(reason) = run.status {
+                Some(reason)
+            } else if self.hardware.seat_arrival(target.unit.pid) != Some(target.unit) {
+                Some("Haptic device disconnected.")
+            } else if let Status::Live { signal, .. } = run.status
+                && signal.energy().is_some_and(|e| e.too_loud())
+            {
+                Some(meter::LOUD)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.freyja.stop();
+                self.hardware.message = format!("Audio pulses stopped. {reason}");
+            }
+        }
         if let Status::Ended(reason) = run.status {
             meter.end(reason);
         } else {
@@ -223,6 +246,7 @@ impl Meter {
             ui.radio_value(&mut self.mode, mode, label(mode));
         }
         if self.mode == Mode::Energy {
+            FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show(ui);
             caption(ui, tr(CALIBRATE));
         }
         ui.add_enabled(
@@ -238,6 +262,7 @@ impl Meter {
                         session,
                         status: Status::Opening,
                         label: name.to_owned(),
+                        zone: None,
                     });
                     self.ended = None;
                     ui.ctx().request_repaint();

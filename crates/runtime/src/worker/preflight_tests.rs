@@ -14,6 +14,75 @@ use std::{cell::RefCell, rc::Rc};
 type Writes = Rc<RefCell<Vec<[u8; 2]>>>;
 
 #[test]
+fn seat_previews_audio_and_impact_approvals_require_the_reviewed_usb_arrival() {
+    use crate::catalog::{
+        freyja::{self, ImpactTarget, PID, Zone},
+        units::Unit,
+    };
+    use crate::meter::{Energy, Signal, Status};
+    let unit = Unit::new(PID, b"seat", 1);
+    let replacement = Unit::new(PID, b"seat", 2);
+    for kind in 0..3 {
+        let mut state = Session {
+            usb: vec![PID],
+            arrivals: [(PID, unit)].into(),
+            ..Default::default()
+        };
+        let mut ui = freyja::Playback::default();
+        let meter = crate::meter::Session::simulated(Status::Live {
+            signal: Signal::analyzed(Energy::simulated(100, 50, false, None)),
+            sounding: true,
+        });
+        let job = Job::Freyja(
+            match kind {
+                0 => ui.request(PID, Some(Zone::UpperBack)),
+                1 => ui.request(PID, None),
+                _ => ui.impact_request(
+                    &meter,
+                    ImpactTarget {
+                        unit,
+                        zone: Zone::UpperBack,
+                        level: 1,
+                        region: 32,
+                    },
+                ),
+            }
+            .unwrap(),
+        );
+        let mut request = Request {
+            id: RequestId(1),
+            arrival: job.arrival_pid().and_then(|p| state.arrival(p)),
+            job,
+        };
+        assert_eq!(request.arrival, Some(unit));
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        request.arrival = Some(unit);
+        state.usb.push(PID);
+        assert!(!state.current_request(&request));
+        state.usb.pop();
+        state.arrivals.insert(PID, replacement);
+        assert!(!state.current_request(&request));
+        if kind == 2 {
+            request.arrival = Some(replacement);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(unit);
+        }
+        let rejected = std::cell::Cell::new(false);
+        crate::simulation::with_control_links(vec![], || {
+            let accepted = state.preflight(request, (false, 0), &|_, reply| {
+                assert!(matches!(reply, Reply::Freyja(Err(_))));
+                rejected.set(true);
+            });
+            assert!(accepted.is_none());
+        });
+        assert!(rejected.get());
+        assert!(!ui.active());
+    }
+}
+
+#[test]
 fn hyperboost_confirmation_pins_the_reviewed_blade_and_pad_through_dispatch() {
     use crate::catalog::{
         system::cooling::{

@@ -1003,6 +1003,18 @@ mod tests {
                 ),
                 "{lang:?}"
             );
+            for reason in [
+                "Playback is too loud. Lower the volume.",
+                "Haptic intensity changed. Read the levels again.",
+                "Could not verify an unlocked desktop session.",
+                "Haptic request expired.",
+            ] {
+                assert_eq!(
+                    notice(format!("Audio pulses stopped. {reason}")),
+                    trf!("Audio pulses stopped. {0}", tr(reason)),
+                    "{lang:?}"
+                );
+            }
         }
         Language::English.activate();
     }

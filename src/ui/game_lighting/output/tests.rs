@@ -24,7 +24,7 @@ fn list() -> List {
     }
 }
 
-fn setup() -> (App, Context, Script) {
+pub(super) fn setup() -> (App, Context, Script) {
     let ctx = Context::default();
     crate::ui::style::configure(&ctx);
     let mut app = App::workspace(&ctx);

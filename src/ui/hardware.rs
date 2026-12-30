@@ -288,6 +288,17 @@ impl Browser {
             .get(self.radios.get(&pid).unwrap_or(&pid))
             .copied()
     }
+    pub(super) fn seat_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        self.arrival(pid).filter(|unit| {
+            self.inventory_current
+                && crate::catalog::freyja::supported(pid)
+                && unit.pid == pid
+                && !unit.bluetooth
+                && *unit != unit.persistent()
+                && !self.radios.contains_key(&pid)
+                && self.connected.iter().filter(|&&p| p == pid).count() == 1
+        })
+    }
     pub(super) fn lighting_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
         #[cfg(target_os = "linux")]
         if pid == crate::catalog::display::FAST {
@@ -2401,7 +2412,7 @@ impl App {
             }
             if crate::catalog::freyja::supported(pid)
                 && (matches!(change.next, Value::Haptics { enabled: false, .. })
-                    || (self.freyja.game_active()
+                    || ((self.freyja.game_active() || self.freyja.impact_active().is_some())
                         && matches!(change.control, Control::Haptics | Control::HapticZone(_))))
             {
                 self.freyja.stop();
@@ -2446,6 +2457,10 @@ impl App {
             }
             return;
         }
+        if let Some(target) = self.freyja.impact_active() {
+            self.live_impacts(ui, target);
+            return;
+        }
         if self.freyja.active() {
             caption(
                 ui,
@@ -2459,22 +2474,20 @@ impl App {
             }
             return;
         }
-        let enabled = self
-            .hardware
-            .readings
-            .iter()
-            .any(|(_, value, _)| matches!(value, Ok(Value::Haptics { enabled: true, .. })));
+        let seat = self.hardware.seat_arrival(pid);
+        let enabled = seat.is_some()
+            && self
+                .hardware
+                .readings
+                .iter()
+                .any(|(_, value, _)| matches!(value, Ok(Value::Haptics { enabled: true, .. })));
         if !enabled {
             caption(
                 ui,
                 tr("Connect via USB and enable haptic intensity to test the zones."),
             );
         }
-        if let Some(unit) = self.hardware.arrival(pid)
-            && unit.pid == pid
-            && !unit.bluetooth
-            && unit != unit.persistent()
-        {
+        if let Some(unit) = seat {
             let feed = self.worker.chroma.get();
             let request = ui
                 .collapsing(tr("Game haptics"), |ui| {
@@ -2485,6 +2498,16 @@ impl App {
                 .flatten();
             if let Some(request) = request {
                 self.send(Job::Freyja(request));
+                return;
+            }
+            if crate::meter::AVAILABLE
+                && ui
+                    .collapsing(tr("Impact pulses"), |ui| {
+                        self.impact_options(ui, unit, ready)
+                    })
+                    .body_returned
+                    == Some(true)
+            {
                 return;
             }
         }
@@ -2500,8 +2523,7 @@ impl App {
                         if muted {
                             button.on_disabled_hover_text(tr("Raise this region’s intensity to test it."));
                         } else if button.clicked() {
-                            let request = self.freyja.request(pid, Some(zone));
-                            self.send(Job::Freyja(request));
+                            self.seat_request(pid, Some(zone));
                         }
                     }
                 });
@@ -2509,10 +2531,16 @@ impl App {
             ui.add_space(12.);
             caption(ui, tr("Bass hits on your default audio output trigger short pulses across the four zones, one at a time. Audio stays local. Hiding the window stops playback."));
             if primary(ui, tr("Start audio pulses"), true) {
-                let request = self.freyja.request(pid, None);
-                self.send(Job::Freyja(request));
+                self.seat_request(pid, None);
             }
         });
+    }
+
+    fn seat_request(&mut self, pid: u16, zone: Option<crate::catalog::freyja::Zone>) {
+        match self.freyja.request(pid, zone) {
+            Ok(request) => self.send(Job::Freyja(request)),
+            Err(e) => self.hardware.message = e.to_string(),
+        }
     }
 }
 

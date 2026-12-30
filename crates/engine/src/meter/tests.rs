@@ -22,10 +22,6 @@ impl Session {
         let _reset = Reset(SIMULATED.replace(Arc::downgrade(&self.0)));
         callback()
     }
-
-    pub(crate) fn advance(&self, next: Status) {
-        self.0.lock().unwrap().publish(Instant::now(), next);
-    }
 }
 
 fn sample(at: Instant, sounding: bool) -> Reading {

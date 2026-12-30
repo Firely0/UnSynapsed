@@ -702,11 +702,20 @@ impl App {
                 tr("Haptics"),
                 if self.freyja.game_active() {
                     tr("Stop game haptics")
+                } else if self.freyja.impact_active().is_some() {
+                    tr("Stop impact pulses")
                 } else {
                     tr("Stop audio pulses and close the playback monitor")
                 },
             ) {
+                let game = self.freyja.game_active();
                 self.freyja.stop();
+                self.hardware.message = if game {
+                    "Game haptics stopped."
+                } else {
+                    "Audio pulses stopped."
+                }
+                .into();
             }
             start.x += if wide { 115. } else { 36. };
         }

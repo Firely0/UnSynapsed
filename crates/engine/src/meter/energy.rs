@@ -1,8 +1,12 @@
 //! A session-local comparison against the listener's usual playback level.
 //! Only aggregate levels from the chosen output reach this detector. It
 //! cannot tell speech, music, games or other playback apart.
-use super::Reading;
-use std::time::{Duration, Instant};
+use super::{Reading, Session, State, Status};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
 
 #[cfg(test)]
 mod tests;
@@ -11,6 +15,81 @@ const CALIBRATION: Duration = Duration::from_secs(2);
 const CLIP_HOLD: Duration = Duration::from_secs(1);
 const REFRACTORY: Duration = Duration::from_millis(900);
 const FRESH: Duration = Duration::from_millis(160);
+const UI_LIMIT: Duration = Duration::from_millis(500);
+const LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// A separate, time-limited permission for one seat. Players never use
+/// the process-wide lighting selection or open a replacement monitor.
+pub(crate) struct ImpactSource {
+    run: Weak<State>,
+    approved: Instant,
+    interruption: Option<Instant>,
+}
+
+impl Session {
+    pub(crate) fn impact_source(&self) -> Result<ImpactSource> {
+        let approved = Instant::now();
+        let (energy, _) = fresh(&self.0, approved, true)?;
+        Ok(ImpactSource {
+            run: Arc::downgrade(&self.0),
+            approved,
+            interruption: energy.interruption,
+        })
+    }
+
+    pub fn accepts_impacts(&self) -> bool {
+        self.impact_source().is_ok()
+    }
+}
+
+fn fresh(run: &State, now: Instant, starting: bool) -> Result<(Energy, bool)> {
+    let mut state = run.lock().map_err(|_| anyhow::anyhow!(super::STOPPED))?;
+    let status = state.check(now);
+    let energy = status.frame(starting)?.energy().context(super::SELECT)?;
+    ensure!(energy.calibrated(), super::CALIBRATING);
+    ensure!(!energy.too_loud(), super::LOUD);
+    ensure!(
+        now.saturating_duration_since(state.heartbeat) < UI_LIMIT
+            && now.saturating_duration_since(energy.at) <= FRESH,
+        "Haptic request expired."
+    );
+    Ok((
+        energy,
+        matches!(status, Status::Live { sounding: true, .. }),
+    ))
+}
+
+impl ImpactSource {
+    pub(crate) fn start(&self) -> Result<()> {
+        self.current(Instant::now(), true).map(drop)
+    }
+
+    pub(crate) fn latest(&self, now: Instant) -> Result<Option<Instant>> {
+        self.current(now, false)
+    }
+
+    fn current(&self, now: Instant, starting: bool) -> Result<Option<Instant>> {
+        ensure!(
+            now >= self.approved && now.duration_since(self.approved) < LIMIT,
+            "Haptic request expired."
+        );
+        let run = self.run.upgrade().context(super::STOPPED)?;
+        let (energy, sounding) = fresh(&run, now, starting)?;
+        ensure!(
+            energy.interruption == self.interruption,
+            "Haptic request expired."
+        );
+        if !sounding {
+            return Ok(None);
+        }
+        Ok(energy.hit.filter(|&hit| {
+            hit > self.approved
+                && hit <= energy.at
+                && hit <= now
+                && now.duration_since(hit) <= FRESH
+        }))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Energy {
@@ -78,7 +157,7 @@ impl Energy {
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulated(progress: u8, amount: u8, loud: bool, hit: Option<Instant>) -> Self {
         assert!(progress <= 100 && amount <= 100);
-        let at = Instant::now();
+        let at = hit.unwrap_or_else(Instant::now);
         Self {
             progress,
             amount,

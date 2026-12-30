@@ -2,7 +2,9 @@
 //! or raw report. Every pulse uses the existing, self-ending zone test.
 #[cfg(test)]
 mod tests;
-use super::{GAP, PRODUCTS, Playback, Player, Request, SAMPLE, Value, accessory};
+use super::{
+    Action, GAP, Owner, PRODUCTS, Playback, Player, Purpose, Request, SAMPLE, Value, accessory,
+};
 use crate::{
     catalog::units::{self, Scope, Unit},
     chroma::{
@@ -20,10 +22,6 @@ use std::{
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 
 impl Playback {
-    pub fn game_active(&self) -> bool {
-        self.game && self.active()
-    }
-
     pub fn game_request(
         &mut self,
         feed: &Feed,
@@ -35,32 +33,24 @@ impl Playback {
             !self.active() && self.ready(),
             "Wait a moment before testing again."
         );
-        let permit = Arc::new(());
-        let weak = Arc::downgrade(&permit);
-        let connection = feed.enroll(library, registrations, allow_unknown_focus, weak.clone())?;
-        let request = Request {
-            pid: library.unit().pid,
-            zone: None,
-            game: Some(connection),
-            permit: weak,
-            created: Instant::now(),
-        };
-        self.permit = Some(permit);
-        self.test = None;
-        self.game = true;
-        Ok(request)
+        self.authorize(library.unit().pid, Purpose::Game, |weak| {
+            feed.enroll(library, registrations, allow_unknown_focus, weak)
+                .map(Action::Game)
+        })
     }
 }
 
 pub(super) struct Game {
     connection: Connection,
+    pub(super) owner: Arc<Owner>,
     pub(super) next: Instant,
 }
 
 impl Game {
-    pub(super) fn new(connection: Connection) -> Self {
+    pub(super) fn new(connection: Connection, owner: Arc<Owner>) -> Self {
         Self {
             connection,
+            owner,
             next: Instant::now(),
         }
     }
@@ -71,13 +61,20 @@ impl Player {
         self.game.is_some()
     }
 
-    pub fn release_game(&mut self, pid: u16) {
+    pub fn release_grant(&mut self, pid: u16) {
         if self
             .game
             .as_ref()
             .is_some_and(|g| g.connection.unit.pid == pid)
         {
             self.game = None;
+        }
+        if self
+            .impact
+            .as_ref()
+            .is_some_and(|m| m.target.unit.pid == pid)
+        {
+            self.impact = None;
         }
     }
 
@@ -100,10 +97,13 @@ impl Player {
         let Some(mut game) = self.game.take() else {
             return Ok(());
         };
+        if !game.owner.valid() {
+            return Ok(());
+        }
         let unit = game.connection.unit;
         ensure!(!pairing, "Receiver pairing started.");
         ensure!(
-            usb.contains(&unit.pid)
+            usb.iter().filter(|&&pid| pid == unit.pid).count() == 1
                 && arrivals.get(&unit.pid) == Some(&unit)
                 && units::accepts(unit.pid, || Some(unit)),
             "Haptic device disconnected."
@@ -129,24 +129,13 @@ impl Player {
         now: Instant,
         identify: impl Fn(u16) -> Result<Unit>,
     ) -> Result<()> {
-        // Rate limits survive a game switch, stop and re-enrollment.
-        self.recent
-            .retain(|t| now.saturating_duration_since(*t) < RATE_WINDOW);
-        if self.recent.len() >= MAX_PULSES
-            || self
-                .last
-                .is_some_and(|t| now.saturating_duration_since(t) < GAP)
-        {
+        if !self.reserve(now) {
             connection.commit(step, Activity::TooFast, now);
             return Ok(());
         }
         let unit = connection.unit;
         let pid = unit.pid;
         ensure!(identify(pid)? == unit, "Haptic device disconnected.");
-        // Even rejected steps consume a slot. A muted region or a stale
-        // caller must not turn repeated event names into rapid USB reads.
-        self.last = Some(now);
-        self.recent.push_back(now);
         let mut link = PRODUCTS[&pid].open_controls()?;
         let Value::Haptics { enabled, level } = accessory::read(&mut link)? else {
             anyhow::bail!("Invalid haptic reply");
@@ -166,10 +155,32 @@ impl Player {
         ensure!(identify(pid)? == unit, "Haptic device disconnected.");
         let when = Instant::now();
         if connection.commit(step, result, when) {
-            self.last = Some(when);
-            *self.recent.back_mut().unwrap() = when;
+            self.committed(when);
             link.freyja_pulse(step.zone)?;
         }
         Ok(())
+    }
+
+    // Games and calibrated playback share a rolling limit across stops
+    // and re-enrollment. Muted or stale attempts count too, preventing a
+    // stream of rejected events from causing rapid repeated USB reads.
+    pub(super) fn reserve(&mut self, now: Instant) -> bool {
+        self.recent
+            .retain(|t| now.saturating_duration_since(*t) < RATE_WINDOW);
+        if self.recent.len() >= MAX_PULSES
+            || self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) < GAP)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        self.recent.push_back(now);
+        true
+    }
+
+    pub(super) fn committed(&mut self, now: Instant) {
+        self.last = Some(now);
+        *self.recent.back_mut().expect("reserved pulse") = now;
     }
 }

@@ -35,6 +35,46 @@ fn calibrated(rms: f32) -> (Detector, Instant) {
 }
 
 #[test]
+fn a_seat_grant_cannot_outlive_interrupted_audio_the_window_or_its_expiry() -> Result<()> {
+    use crate::meter::Signal;
+    for case in 0..5 {
+        let ready = |e| Status::Live {
+            signal: Signal::analyzed(e),
+            sounding: true,
+        };
+        let session = Session::simulated(ready(Energy::simulated(100, 72, false, None)));
+        let source = session.impact_source()?;
+        let old = source.approved;
+        let check = old
+            + match case {
+                1 => UI_LIMIT,
+                2 => LIMIT,
+                _ => SAMPLE,
+            };
+        let mut next = Energy::simulated(100, 70, false, Some(check));
+        if case == 0 {
+            // An overload was published late and quieted while the USB
+            // worker was busy. A healthy current peak cannot re-arm it.
+            next.interruption = Some(old);
+        } else if case == 3 {
+            next.hit = Some(old);
+        }
+        {
+            let mut state = session.0.lock().unwrap();
+            state.published = check;
+            state.heartbeat = if case == 1 { old } else { check };
+            state.status = ready(next);
+        }
+        match case {
+            3 => assert!(source.latest(check)?.is_none()),
+            4 => assert_eq!(source.latest(check)?, Some(check)),
+            _ => assert!(source.latest(check).is_err()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn aggregate_levels_from_generated_output_blocks_separate_bursts_from_sustained_tones() {
     use crate::catalog::levels::surround::spectrum::generated_levels;
     use std::f32::consts::TAU;

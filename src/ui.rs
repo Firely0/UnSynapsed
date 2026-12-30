@@ -1630,7 +1630,15 @@ impl App {
                 Reply::Oled(pid, writing, result) => self.oled_received(pid, writing, result),
                 Reply::ControllerPulse(tag, result) => self.controller_pulse_received(tag, result),
                 Reply::Freyja(result) => {
-                    self.hardware.message = result.map(String::from).unwrap_or_else(|e| e);
+                    if matches!(result, Ok(crate::catalog::freyja::IMPACT_ENABLED))
+                        && self.freyja.impact_active().is_none()
+                    {
+                        if self.hardware.message == "Waiting for the device…" {
+                            self.hardware.message = "Audio pulses stopped.".into();
+                        }
+                    } else {
+                        self.hardware.message = result.map(String::from).unwrap_or_else(|e| e);
+                    }
                 }
                 Reply::Switchblade(unit, result) => {
                     let message = match result {

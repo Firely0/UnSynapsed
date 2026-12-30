@@ -10,6 +10,7 @@ use crate::catalog::levels::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use energy::Energy;
+pub(crate) use energy::ImpactSource;
 pub use signal::Signal;
 use std::{
     sync::{Arc, Mutex, Weak},
@@ -282,6 +283,11 @@ impl Session {
         let session = Self::new(Instant::now(), false);
         session.0.lock().unwrap().status = status;
         session
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance(&self, next: Status) {
+        self.0.lock().unwrap().publish(Instant::now(), next);
     }
 }
 
