@@ -125,7 +125,7 @@ fn one_pulse_snapshot_preserves_output_keys_labels_and_verified_usb_products() {
     let list = outputs::describe(&devices.endpoints).unwrap();
     assert!(!devices.pipewire);
     assert_eq!(list.active, outputs::key(label));
-    assert_eq!(list.label(list.active), "Headphones");
+    assert_eq!(list.label(list.active), "Nommo V2 Pro");
     assert_eq!(list.available[1].pid, Some(0x55a));
     assert_eq!(list.label(outputs::key("movie")), "movie");
     assert!(list.available[0].pid.is_none());
