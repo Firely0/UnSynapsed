@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from check_manifests import (JIS_ENTER, MINI_MAPS, SELECTIONS, board_headers, changes, digest,
-                             joined_enter, light_positions, mini_omissions, scan,
+from check_manifests import (BLACKWIDOW_MEDIA, JIS_ENTER, MINI_MAPS, SELECTIONS, blackwidow_media,
+                             board_headers, changes, digest, joined_enter, light_positions, mini_omissions, scan,
                              settings_only_headset)
 
 
@@ -201,6 +201,37 @@ class ManifestCheck(unittest.TestCase):
             wire[1].clear()
             wire[1].add(((2, 12), (2, 11)))
             self.assertIn("mini check visual-to-device addresses against active LEDs", check())
+
+    def test_blackwidow_media_changes_only_reviewed_positions_in_the_matching_edition(self):
+        for pid, index, interface in [(0x0228, 2, 2), (0x024E, 1, 3)]:
+            key = {"MatrixPos": [0, 3], "DevicePos": [0, 3]}
+            media = {"MatrixPos": [0, 19], "DevicePos": [0, 19]}
+            matrix = [key, media] if pid == 0x0228 else [key]
+            layout = dict(self.layout, PID=pid, Layout=index, LedMatrix=matrix, MatrixMaxRow=7, MatrixMaxCol=22)
+            doc = dict(self.doc, productId=pid, isChromaStudioSupported=True, sendLightingFrameToStorage=False,
+                       rzDeviceConfig={"claimInterface": interface, "rzDeviceName": "rzDevice25"},
+                       ledConfig={f"ledConfig_128_{index}": layout}, svg={f"svg_128_{index}": "known"})
+            positions = {((0, 3), (0, 3)), ((0, 19), (0, 19))}
+            positions.update({((0, 19), (0, 18)), ((0, 19), (0, 20))}
+                             if pid == 0x0228 else {((0, 20), (0, 20))})
+            frames = {(pid, index): ((6, 22), positions.copy())}
+            self.assertFalse(blackwidow_media(doc, pid, 128, frames))
+            expected = digest([[layout, "known"]])
+            with patch.dict(BLACKWIDOW_MEDIA, {(pid, 128): ((index,), expected)}):
+                reduced = blackwidow_media(doc, pid, 128, frames)
+                findings = set()
+                light_positions(layout, (6, 22), reduced[index], "media", findings)
+                self.assertFalse(findings)
+                self.assertEqual(frames[pid, index][1], positions)
+                self.assertFalse(blackwidow_media(doc, pid, 0, frames))
+                for obj, field, value in [
+                        (layout, "PID", 0x024F), (layout, "Layout", 4), (layout, "LedInputMap", []),
+                        (doc, "sendLightingFrameToStorage", True), (doc, "isChromaStudioSupported", False),
+                        (doc, "svg", {}), (doc, "ledConfig", {}), (doc["rzDeviceConfig"], "claimInterface", 1)]:
+                    with patch.dict(obj, {field: value}):
+                        self.assertFalse(blackwidow_media(doc, pid, 128, frames))
+                frames[pid, index][1].clear()
+                self.assertFalse(blackwidow_media(doc, pid, 128, frames))
 
     def test_live_addresses_check_direction_visual_bounds_and_wire_bounds(self):
         (self.root / "leds.tsv").write_text(

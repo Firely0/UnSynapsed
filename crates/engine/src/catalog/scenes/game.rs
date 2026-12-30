@@ -21,6 +21,12 @@ impl Zone {
 impl Player {
     pub(super) fn attach_game(&mut self, panel: &Panel, paint: &Paint) -> Result<()> {
         self.check_arrival()?;
+        if let Some(stream) = self.media_stream() {
+            ensure!(
+                panel.pid == self.link.pid && stream.matches_frame_panel(panel),
+                "Lighting layout changed"
+            );
+        }
         if frame_effects_only(self.link.pid) {
             ensure!(
                 self.scale > 0
@@ -339,6 +345,20 @@ impl Bank {
             }
             if p.token == 0 {
                 // Game-only cleanup needs the stream to verify ownership.
+                remove.push(target);
+                continue;
+            }
+            // Verify the game's map before dropping it. The underlying
+            // scene can have a native effect and no map of its own.
+            if p.media_stream().is_some()
+                && let Err(e) = with_device_target(p.link.pid, || {
+                    require_management()?;
+                    p.check_arrival()?;
+                    p.key.check(&mut p.link, true)?;
+                    p.verify_frame_map()
+                })
+            {
+                error = Some(e);
                 remove.push(target);
                 continue;
             }

@@ -224,6 +224,52 @@ def mini_omissions(doc, pid, edition, index, layout):
     return skip
 
 
+# The Elite's one media selector controls three LEDs on the base model
+# and one on these editions. The V3 loses two hidden positions. Pin the
+# complete numeric definitions and drawings together for each reviewed set.
+BLACKWIDOW_MEDIA = {
+    (0x0228, 128): ((2, 5, 8, 9, 11),
+                    "db858332a157b93c623850e3dc534fe7abc977e80caa442de2dab4a6f7cc157e"),
+    (0x0228, 129): ((2, 4, 5, 8, 9, 10, 11, 15, 16, 17, 18),
+                    "d9a9c4e7f3376fed316e28bf3482bd3c2c9dbb42fe5e83adf9c414b355cd2516"),
+    (0x024E, 128): ((1,),
+                    "c91a29f2d767e797ce911a4e5085b804e7ad3316b955f34b9ccdb93a312aa09e"),
+    (0x024E, 129): ((1, 7, 8, 9, 11, 12, 19),
+                    "c95ec969bf0dc027f9a6bcaf9da9d9ec53c720c95a27086434b2a6bc85c2a544"),
+    (0x024E, 130): ((1,),
+                    "dc24d4422a9d5e0c7a779fb60bdf24008e7cf0564cb25698b45dd301ae39c494"),
+    (0x024E, 132): ((1,),
+                    "681c680e23d014025a0d1101a0e2a7ba8fe7fe7834a81eb2f2328bb51f895453"),
+    (0x024E, 133): ((1,),
+                    "609147308a3fdcb7dbcb5906ff52132f115fe9d04c9df39e7d5bc554367194e0"),
+}
+
+
+def blackwidow_media(doc, pid, edition, frames):
+    entry = BLACKWIDOW_MEDIA.get((pid, edition))
+    driver = doc.get("rzDeviceConfig", {})
+    if (not entry or doc.get("productId") != pid or doc.get("vendorId") != 0x1532
+            or doc.get("isChromaStudioSupported") is not True
+            or doc.get("sendLightingFrameToStorage") is not False
+            or driver.get("rzDeviceName") != "rzDevice25"
+            or driver.get("claimInterface") != (2 if pid == 0x0228 else 3)):
+        return {}
+    indices, fingerprint = entry
+    reviewed = [[doc["ledConfig"].get(f"ledConfig_{edition}_{i}"),
+                 doc.get("svg", {}).get(f"svg_{edition}_{i}")] for i in indices]
+    if digest(reviewed) != fingerprint:
+        return {}
+    omitted = {((0, 19), (0, 18)), ((0, 19), (0, 20))} if pid == 0x0228 else {
+        ((0, 19), (0, 19)), ((0, 20), (0, 20))}
+    reduced = {}
+    for i in indices:
+        wire = frames.get((pid, i))
+        if not wire or wire[0] != (6, 22) or not omitted < wire[1]:
+            return {}
+        reduced[i] = (wire[0], wire[1] - omitted)
+    return reduced
+
+
 def light_positions(layout, size, wire, name, findings, skip=()):
     # Coordinates in the drawing and on the wire have different strides.
     # Repeating an identical record or using several LEDs for a single key
@@ -362,6 +408,12 @@ def lighting(root, model, pid, edition, frames, previews, stills, findings):
             findings.add(f"{label} check the independent selection diagram and offline cells")
     config = doc.get("ledConfig", {})
     require(isinstance(config, dict), "invalid lighting layouts")
+    reduced = {}
+    if (pid, edition) in BLACKWIDOW_MEDIA:
+        if model == pid:
+            reduced = blackwidow_media(doc, pid, edition, frames)
+        if not reduced:
+            findings.add(f"{label} check BlackWidow media LEDs and connection")
     record = {"features": digest({k: v for k, v in doc.items() if isinstance(v, bool)})}
     for key, layout in config.items():
         if not key.startswith("ledConfig_"):
@@ -387,6 +439,8 @@ def lighting(root, model, pid, edition, frames, previews, stills, findings):
         # Compare the layout actually requested by the file even if its
         # embedded Layout points to a different region.
         wire = frames.get((model, int(layout_key)))
+        if key == f"ledConfig_{edition}_{index}" and index in reduced:
+            wire = reduced[index]
         if still := stills.pop((pid, int(layout_key), edition), None):
             require(model == pid and wire is None and (model, int(layout_key)) in previews,
                     "still requires its own preview-only model")

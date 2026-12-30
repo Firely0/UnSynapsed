@@ -4,6 +4,8 @@ use super::*;
 use crate::{catalog::tests::fake, link::Transport};
 use std::{cell::RefCell, rc::Rc};
 
+mod blackwidow;
+
 pub(super) struct State {
     pub(super) mode: Vec<u8>,
     // Get Edition Information carries the regional layout first,
@@ -697,11 +699,12 @@ fn ornata_requires_an_independent_edition_and_preserves_each_corner() -> Result<
 #[test]
 fn conflicting_led_or_input_maps_retain_only_quick_effects() -> Result<()> {
     for (pid, id, variant) in [
-        (0x228, 2, 128),
-        (0x228, 4, 129),
-        (0x24e, 1, 128),
+        (0x228, 2, 130),
+        (0x228, 4, 130),
+        (0x24e, 1, 131),
+        (0x24e, 5, 129),
         (0x24e, 5, 134),
-        (0x24e, 12, 129),
+        (0x24e, 12, 130),
         (0x26c, 8, 128),
         (0x26c, 8, 129),
         (0x295, 16, 128),

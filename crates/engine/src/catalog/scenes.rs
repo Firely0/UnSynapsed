@@ -1135,6 +1135,25 @@ impl Player {
         Ok(())
     }
 
+    // A game can temporarily supply a matrix over a zone-only program.
+    // Keep its edition receipt until the game or the player is released.
+    fn media_stream(&self) -> Option<&matrix::Stream> {
+        if !matrix::media_editions(self.link.pid) {
+            return None;
+        }
+        self.stream
+            .as_ref()
+            .or_else(|| self.game.as_ref()?.stream.as_ref())
+    }
+
+    fn verify_frame_map(&mut self) -> Result<()> {
+        self.stream
+            .as_ref()
+            .or_else(|| self.game.as_ref()?.stream.as_ref())
+            .context("Missing game lighting stream")?
+            .verify_layout(&mut self.link, &self.zones)
+    }
+
     fn follows_frame_levels(&self) -> bool {
         // A Studio probe or replacement during a game still needs the
         // exact receipt. Only the running game can adopt a changed level.
@@ -1256,6 +1275,9 @@ impl Player {
         ensure!(
             self.link.pid == panel.pid
                 && &self.key == key
+                && self
+                    .media_stream()
+                    .is_none_or(|s| s.matches_frame_panel(panel))
                 && (!self.follows_frame_levels()
                     || (panel.zones.len() == self.zones.len()
                         && self
@@ -1672,16 +1694,12 @@ impl Player {
             return self.restore_shared_argb();
         }
         let follow_levels = self.unowned_frame_levels();
+        // Stop can precede the next full check. Recheck the original map
+        // before restoring either the custom effect or its brightness.
+        if (follow_levels && self.game.is_some()) || self.media_stream().is_some() {
+            self.verify_frame_map()?;
+        }
         if follow_levels {
-            if let Some(game) = &self.game {
-                // Stop can precede the next full game refresh. Verify the
-                // same layout before adopting any new level for recovery.
-                game.stream
-                    .as_ref()
-                    .or(self.stream.as_ref())
-                    .context("Missing game lighting stream")?
-                    .verify_layout(&mut self.link, &self.zones)?;
-            }
             matrix::follow_unowned_levels(&mut self.link, &mut self.zones)?;
         }
         // Global Wave is a whole-device mode, not an individual-zone

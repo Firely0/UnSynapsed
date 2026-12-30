@@ -8,6 +8,7 @@ use crate::studio::{
     layout::{self, Cell, Layout},
 };
 
+mod blackwidow;
 mod hdk;
 
 pub(super) const CUSTOM: Value = Value::Effect(8, [0; 3]);
@@ -28,6 +29,10 @@ pub enum FrameIssue {
 pub(super) enum Coverage {
     Full,
     Hdk([u8; 4]),
+    // Preserve the observed edition across preflight and periodic checks,
+    // including transitions between two editions with the same omissions.
+    EliteSingleMedia(u8),
+    V3WithoutMedia(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,9 +41,9 @@ pub(super) struct Map {
     pub(super) frames: Result<Coverage, FrameIssue>,
     pub(super) ports: Option<strips::Ports>,
 }
-fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
+fn edition(l: &mut Link, model: u16, tx: u8) -> Option<(u8, u8)> {
     if layout::find(model, 0).is_some() {
-        return Some(0);
+        return Some((0, 0));
     }
     // Protocol 2.5 Get Edition Information. Only use a known layout.
     let data = l.request(tx, 0, 0x86, 3, &[]).ok()?;
@@ -50,7 +55,11 @@ fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
     if !supports_edition(l.pid, model, id, edition) {
         return None;
     }
-    layout::find(model, id).map(|_| id)
+    layout::find(model, id).map(|_| (id, edition))
+}
+
+pub(super) fn media_editions(model: u16) -> bool {
+    matches!(model, 0x0228 | 0x024e)
 }
 
 pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> bool {
@@ -58,6 +67,14 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
     // Some layouts exist only on a particular edition. Other editions reuse
     // a layout number with different LED or key addresses. In those cases
     // keep quick effects available but never stream an unverified map.
+    if media_editions(model) {
+        if pid != model {
+            return false;
+        }
+        if blackwidow::reduced(pid, id, edition).is_some() {
+            return true;
+        }
+    }
     match (model, id) {
         (elite_lighting::PID, _) => pid == model && id == 0 && edition == 0,
         (0x05b6, _) => pid == model && id == 0 && matches!(edition, 0 | 128 | 129),
@@ -107,8 +124,9 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     {
         return None;
     }
-    let id = edition(l, model, tx)?;
+    let (id, variant) = edition(l, model, tx)?;
     let geometry = layout::find(model, id)?;
+    let reduced = blackwidow::reduced(l.pid, id, variant);
     let external = strips::spec(l.pid).is_some();
     let ports = external
         .then(|| strips::Ports::read(l).ok())
@@ -116,6 +134,13 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
         .filter(|p| p.limits(l.pid).is_ok() && p.total() > 0);
     let frames = if !geometry.frames {
         Err(FrameIssue::ZonesOnly)
+    } else if let Some(coverage) = reduced
+        && (tx != 0x1f
+            || l.io.paired_receiver().is_some()
+            || !zones.keys().copied().eq([5])
+            || !blackwidow::matches_map(geometry, coverage))
+    {
+        Err(FrameIssue::Unverified)
     } else if external
         && !ports.is_some_and(|p| {
             (0..6).all(|i| p.physical[i] == 0 || zones.contains_key(&(26 + i as u8)))
@@ -127,7 +152,7 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     } else if zones.values().any(|z| z.mask & (1 << 8) == 0) {
         Err(FrameIssue::NoCustomFrame)
     } else {
-        verify(l, tx, zones, geometry, ports)
+        verify(l, tx, zones, geometry, ports).map(|normal| reduced.unwrap_or(normal))
     };
     let ports = if l.pid == strips::USB {
         ports.map(strips::Ports::playback_inventory)
@@ -479,7 +504,7 @@ impl Stream {
             && layer.screen().is_none()
             && (layer.preset_rate.is_some() || layer.quick.is_some())
             && self.ports.is_none()
-            && self.coverage == Coverage::Full
+            && !matches!(self.coverage, Coverage::Hdk(_))
             && PRODUCTS
                 .get(&l.pid)
                 .is_some_and(|p| p.variant == "Main" && !p.bluetooth)
@@ -525,6 +550,10 @@ impl Stream {
     pub(super) fn matches_frame_panel(&self, panel: &Panel) -> bool {
         self.ports.is_none()
             && panel.lighting_map() == Some((self.id, true))
+            && panel
+                .map
+                .as_ref()
+                .is_some_and(|m| m.frames == Ok(self.coverage))
             && panel.zones.keys().copied().eq(self.ids.iter().copied())
             && panel.zones.values().all(|r| r.tx == self.tx)
     }
@@ -826,11 +855,19 @@ impl Stream {
         l: &mut Link,
         key: &Profile,
         zones: &mut BTreeMap<u8, Zone>,
-        image: Vec<u8>,
+        mut image: Vec<u8>,
         level: Option<Levels>,
         full: bool,
     ) -> Result<Option<cadence::Rows>> {
         self.stop_fast();
+        // Apply the observed edition after all rendering and adjustments.
+        // Games and whole-board effects can color even hidden media cells.
+        for &column in blackwidow::omitted(self.coverage) {
+            image
+                .get_mut(column * 3..column * 3 + 3)
+                .context("Lighting layout changed")?
+                .fill(0);
+        }
         let mut sent = cadence::Rows::default();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
         let refresh = full
@@ -846,7 +883,6 @@ impl Stream {
         if frame_effects_only(l.pid) {
             // The brightness register on these devices belongs to
             // profile one. Apply scene and idle dimming in RGB only.
-            let mut image = image;
             if let Some(level) = level {
                 let value = level.override_level.unwrap_or(255);
                 for c in &mut image {
@@ -943,7 +979,7 @@ impl Stream {
         for (i, row) in image.chunks_exact(stride).enumerate() {
             let start = i * stride;
             let row = match self.coverage {
-                Coverage::Full => row,
+                Coverage::Full | Coverage::EliteSingleMedia(_) | Coverage::V3WithoutMedia(_) => row,
                 Coverage::Hdk(lengths) => &row[..3 * usize::from(lengths[i])],
             };
             if row.is_empty() || (!resend && self.last.get(start..start + row.len()) == Some(row)) {

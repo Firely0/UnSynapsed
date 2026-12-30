@@ -48,4 +48,17 @@ The Cynosa V2 ISO and Japanese drawings place the L-shaped Enter outline on a pu
 
 The first two bytes of `00/86` identify the regional layout and product edition respectively. Synapse looks up `ledConfig_{edition}_{layout}`. UnSynapsed reuses a map only after comparing its visual cells, LED addresses and key assignments. For example, [Huntsman Mini edition 129](https://apps.razer.com/synapse/products/599/mw/lighting-manifests/DeviceManifest_599_129.json) adds layout 18. On the DeathStalker V2 Pro Tenkeyless, layout 5 is confirmed for edition 128 on both USB routes and edition 130 on receiver `0296` only.
 
-Some BlackWidow Elite, BlackWidow V3, Huntsman V2, DeathStalker V2 and Huntsman V3 Pro Mini editions disagree on physical addresses or key assignments. Studio keeps whole-zone lighting available when the exact map cannot be verified. The [simulated report tests](../crates/engine/src/catalog/scenes/mode_tests.rs) check these cases, row order, interrupted frames, key selection and restoration. Physical testing remains open.
+Some BlackWidow Elite and V3 editions have fewer media LEDs. Their selectable keys and six 22-column reports stay the same. The app keeps saved selections intact and sends black at the unassigned positions for every frame, including games. These exceptions require a direct USB connection, a single RGB backlight on region 5 and confirmed live custom support.
+
+| Keyboard | Edition | Layouts | Active media columns in row 0 |
+| --- | --- | --- | --- |
+| BlackWidow Elite `0228` | [128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_552_128.json) | 2, 5, 8, 9, 11 | 19 |
+| BlackWidow Elite `0228` | [129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_552_129.json) | 2, 4, 5, 8, 9, 10, 11, 15, 16, 17, 18 | 19 |
+| BlackWidow V3 `024E` | [128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_590_128.json), [130](https://apps.razer.com/synapse/products/590/mw/lighting-manifests/DeviceManifest_590_130.json), [132](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_590_132.json), [133](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_590_133.json) | 1 | None |
+| BlackWidow V3 `024E` | [129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_590_129.json) | 1, 7, 8, 9, 11, 12, 19 | None |
+
+The base Elite maps a single media selection to columns 18, 19 and 20. The base V3 has two hidden positions at 19 and 20 that receive whole-board colors. A change of edition during playback invalidates the [reduced map](../crates/engine/src/catalog/scenes/matrix/blackwidow.rs). The regular brightness control and its separate transaction stay unchanged.
+
+V3 edition 131 layout 1 has different key assignments. Layout 5 of editions 129 and 134 identifies a different product. These layouts and conflicting Huntsman V2, DeathStalker V2 and Huntsman V3 Pro Mini maps keep whole-zone lighting available. The [simulated report tests](../crates/engine/src/catalog/scenes/mode_tests.rs) and [media checks](../crates/engine/src/catalog/scenes/mode_tests/blackwidow.rs) cover regional selection, row order, interrupted frames and restoration. Physical testing remains open.
+
+The published definitions do not cover every possible combination of edition and region. For example, [Huntsman edition 130](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_551_130.json) defines layout 1 but leaves 15 regional definitions and their drawings empty. An empty record cannot establish a new layout or a different set of media LEDs. Existing regional checks stay in place where a specific edition has no separate table.

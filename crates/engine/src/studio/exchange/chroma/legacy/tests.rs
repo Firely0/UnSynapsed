@@ -538,6 +538,40 @@ fn unsupported_or_malformed_regions_never_expand_and_valid_ones_survive() {
 }
 
 #[test]
+fn media_editions_accept_visual_ids_without_importing_physical_columns() {
+    for (pid, layout, edition, cell, accepted) in [
+        (0x0228, 2, 128, 0x13, true),
+        (0x0228, 2, 128, 0x12, false),
+        (0x0228, 4, 129, 0x13, true),
+        (0x024e, 1, 133, 0x13, false),
+        (0x024e, 1, 133, 0x515, true),
+        (0x024e, 12, 129, 0x401, true),
+        (0x024e, 1, 131, 0x515, false),
+        (0x024e, 5, 129, 0x515, false),
+    ] {
+        let dev = KEYBOARD
+            .replace("599", &pid.to_string())
+            .replace("<Layout>1", &format!("<Layout>{layout}"))
+            .replace(
+                "</Device>",
+                &format!("<Edition_ID>{edition}</Edition_ID></Device>"),
+            );
+        let selection = region(&item(&dev, &[cell]), RED);
+        let entry = single(&dev, &source("static", "Media", "", &selection));
+        assert_eq!(
+            entry.data.is_some(),
+            accepted,
+            "{pid:04X}.{edition}.{layout} {cell:X}"
+        );
+        if let Some(t) = entry.data {
+            let mask = t.layers[0].pixels.as_ref().unwrap();
+            assert_eq!(mask.layout, layout);
+            assert_eq!(mask.cells, [cell].into());
+        }
+    }
+}
+
+#[test]
 fn late_keyboard_and_mousemat_migrations_and_connection_aliases_are_explicit() {
     for (pid, layout, source_id, expected) in [
         (0x24e, 1, 0x401, 0x400),
