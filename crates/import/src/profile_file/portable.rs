@@ -1,7 +1,7 @@
 //! The transfer format can contain a profile, its assignments and named
 //! dependencies only. It cannot carry a slot claim or desktop shortcut.
 pub mod backup;
-mod keymaps;
+pub(super) mod keymaps;
 pub(super) mod sharing;
 use super::*;
 use crate::bindings::{Sequence, Step};

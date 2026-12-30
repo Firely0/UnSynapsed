@@ -506,7 +506,11 @@ fn documents(
         match data.and_then(|bytes| value::decode_record(&bytes, budget)) {
             Ok(doc) if name == "nodes" => result.push(effective(doc)),
             Ok(doc) => result.push(doc),
-            Err(e) if e.is::<SnapshotChanged>() => return Err(e),
+            // Invalid individual records are reviewable. An exhausted
+            // snapshot budget cannot safely identify what comes later.
+            Err(e) if e.is::<SnapshotChanged>() || e.is::<super::json::TooLarge>() => {
+                return Err(e);
+            }
             Err(e) => {
                 skipped += 1;
                 if skipped <= 8 {

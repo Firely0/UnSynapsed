@@ -246,7 +246,7 @@ impl Controls {
     }
 }
 
-pub(super) fn numbered(base: &str, n: usize) -> String {
+pub(crate) fn numbered(base: &str, n: usize) -> String {
     let suffix = format!(" ({n})");
     let end = base.floor_char_boundary(512 - suffix.len());
     format!("{}{suffix}", &base[..end])

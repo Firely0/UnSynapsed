@@ -1,5 +1,8 @@
 //! Non-executing reader for Chromium's structured-clone records.
-use super::store::{byte, field, int, take};
+use super::{
+    json::{KEY, TooLarge, VALUE},
+    store::{byte, field, int, take},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
@@ -30,6 +33,7 @@ pub(super) fn unpack<'a>(
         );
         *budget = budget
             .checked_sub(size)
+            .ok_or(TooLarge)
             .context("Compressed records exceed the import limit")?;
         data = std::borrow::Cow::Owned(
             snap::raw::Decoder::new()
@@ -59,6 +63,9 @@ pub(super) fn decode_record(mut s: &[u8], budget: &mut usize) -> Result<Value> {
         int(&mut s)?;
     }
     let mut count = 0;
+    // The input bytes have their own limits. Account for the root and
+    // the slots in every retained container, across the whole snapshot.
+    *budget = budget.checked_sub(VALUE).ok_or(TooLarge)?;
     let result = parse(&mut s, 0, &mut count, budget)?;
     ensure!(s.iter().all(|b| *b == 0), "Unexpected trailing data");
     Ok(result)
@@ -116,10 +123,12 @@ fn parse(s: &mut &[u8], depth: usize, count: &mut usize, budget: &mut usize) -> 
                     *s = look;
                     break;
                 }
-                let name = parse(s, depth + 1, count, budget)?;
-                let k = name.as_str().context("Non-string macro property")?;
+                *budget = budget.checked_sub(KEY + VALUE).ok_or(TooLarge)?;
+                let Value::String(k) = parse(s, depth + 1, count, budget)? else {
+                    bail!("Non-string macro property");
+                };
                 let v = parse(s, depth + 1, count, budget)?;
-                m.insert(k.to_owned(), v);
+                m.insert(k, v);
             }
             ensure!(int(s)? == m.len(), "Invalid property count");
             Value::Object(m)
@@ -130,9 +139,7 @@ fn parse(s: &mut &[u8], depth: usize, count: &mut usize, budget: &mut usize) -> 
             let len = int(s)?;
             ensure!(len <= 100_000, "Macro array too large");
             // A few bytes can describe a very large number of empty slots.
-            *budget = budget
-                .checked_sub(len * size_of::<Option<Value>>())
-                .context("Sparse arrays exceed the import limit")?;
+            *budget = budget.checked_sub(len * VALUE).ok_or(TooLarge)?;
             let mut slots = vec![None; len];
             let mut entries = 0;
             loop {
@@ -162,6 +169,7 @@ fn parse(s: &mut &[u8], depth: usize, count: &mut usize, budget: &mut usize) -> 
         b'A' => {
             let len = int(s)?;
             ensure!(len <= 100_000, "Macro array too large");
+            *budget = budget.checked_sub(len * VALUE).ok_or(TooLarge)?;
             let mut a = Vec::new();
             for _ in 0..len {
                 a.push(parse(s, depth + 1, count, budget)?)
@@ -195,8 +203,9 @@ fn unicode_and_truncation() {
 fn sparse_arrays_respect_indices_holes_and_declared_counts() -> Result<()> {
     let record = b"\xff\x0fa\x03I\x04TI\x00F@\x02\x03";
     assert_eq!(decode(record)?, serde_json::json!([false, null, true]));
-    let mut budget = 3 * size_of::<Option<Value>>();
+    let mut budget = 4 * 32;
     decode_record(record, &mut budget)?;
+    assert_eq!(budget, 0);
     assert!(decode_record(record, &mut budget).is_err());
     for bad in [
         &b"\xff\x0fa\x01I\x00TI\x00F@\x02\x01"[..],
@@ -206,6 +215,28 @@ fn sparse_arrays_respect_indices_holes_and_declared_counts() -> Result<()> {
         b"\xff\x0fa\xff\xff\xff\xff\x0f",
     ] {
         assert!(decode(bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_and_sparse_values_share_the_same_object_and_array_costs() -> Result<()> {
+    let dense = b"\xff\x0foS\x01kA\x03FTT$\x00\x03{\x01";
+    let sparse = b"\xff\x0foS\x01ka\x03I\x00FI\x02TI\x04T@\x03\x03{\x01";
+    let cost = 5 * 32 + 24;
+    for bytes in [dense.as_slice(), sparse.as_slice()] {
+        let mut budget = cost;
+        assert_eq!(
+            decode_record(bytes, &mut budget)?,
+            serde_json::json!({"k":[false,true,true]})
+        );
+        assert_eq!(budget, 0);
+        let mut too_small = cost - 1;
+        assert!(
+            decode_record(bytes, &mut too_small)
+                .unwrap_err()
+                .is::<TooLarge>()
+        );
     }
     Ok(())
 }
@@ -225,7 +256,11 @@ fn indexed_db_snappy_is_bounded_and_distinct_from_blink_17() -> Result<()> {
     let expanded = unpack(&record, &mut budget, |_| unreachable!())?;
     assert_eq!(decode(&expanded)?, true);
     assert_eq!(budget, 0);
-    assert!(unpack(&record, &mut budget, |_| unreachable!()).is_err());
+    assert!(
+        unpack(&record, &mut budget, |_| unreachable!())
+            .unwrap_err()
+            .is::<TooLarge>()
+    );
     record.pop();
     let mut budget = raw.len();
     assert!(unpack(&record, &mut budget, |_| unreachable!()).is_err());

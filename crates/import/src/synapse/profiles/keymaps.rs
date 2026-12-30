@@ -357,7 +357,7 @@ pub(super) fn resolve(
     totals: &mut super::CatalogSummary,
     warnings: &mut Vec<String>,
     mut fields: Option<&mut super::FieldReview>,
-    compatible: impl Fn(&str, &super::links::Draft) -> bool,
+    compatible: impl Fn(&str, &Prepared<'_>) -> bool,
 ) -> anyhow::Result<()> {
     use crate::bindings::keymaps::Action;
     let Some(table) = rows.first().and_then(|row| row.view.table.as_deref()) else {
@@ -410,7 +410,7 @@ pub(super) fn resolve(
                     .is_some_and(|n| {
                         profiles.entries.get(n) == Some(&r.layers)
                             && r.settings.matches_map(profiles, n)
-                            && compatible(n, &r.switches)
+                            && compatible(n, r)
                     })
             })
         {
@@ -502,6 +502,21 @@ mod switching_tests {
             set.copy_active("Other".into(), true);
             set.selected = "Maps".into();
             assert_eq!(convert_buttons(p, &lib, &source, &[])?.0, lib);
+            // The earlier bank was renamed locally. A new source profile
+            // with that literal label must keep its own switch target.
+            let mut mixed = files("KEY_C");
+            mixed[0]["common"]["itemsMap"]["q"] = json!(true);
+            mixed.push(doc(
+                &format!("{root}profiles/q"),
+                json!({"guid":"q","name":"Other","directionMode":2,
+                    "mappings":[{"inputID":"KEY_UP_DPAD","outputType":"keyboardGroup","keyboardGroup":{"key":"KEY_C"}}]}),
+            ));
+            let (separate, _) = convert_buttons(p, &lib, &mixed, &[])?;
+            let set = &separate.products[&pid];
+            assert_eq!(keymaps::members(set, "import/p")?[&2], "Other");
+            assert_eq!(keymaps::members(set, "import/p (2)")?[&2], "Maps · Two");
+            assert!(set.entries.contains_key("Other (2)"));
+            assert_eq!(convert_buttons(p, &separate, &mixed, &[])?.0, separate);
             let (rules, warnings, _) = local::playback_rules(p, &lib, true);
             assert!(warnings.is_empty(), "{pid:04X}: {warnings:?}");
             assert_eq!(rules.len(), 8);

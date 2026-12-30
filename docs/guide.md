@@ -838,6 +838,8 @@ For the Naga V3 Pro, choose **Bluetooth Low Energy** to share profiles from the 
 
 Use this file to move profiles between installations of UnSynapsed. Synapse 4 packages are import-only. Keep the original `.synapse4` file for use in Synapse. UnSynapsed verifies its own file before saving. Renaming it cannot recreate vendor settings that were unavailable during import.
 
+Keep either profile format at or below 32 MiB. A compact file with many actions or deeply nested settings can also exceed the import limits. For a large library, export smaller groups of profiles.
+
 Review the assignment totals for the standard and Hypershift layers on either side of a transfer. Expand **Macros** for names, folders and step counts, including nested macros. Delays count the stored rows before playback repeats. Anyone with the file can read recorded keys, text, launch targets and commands. Clear a macro to leave out its assignments. Another selected macro can still require it.
 
 - **Include application lists** keeps Smart Polling filters and scroll wheel app names. Leaving it off disables their rules in the copy. A filtered game rule never becomes a rule for every full-screen app.
@@ -894,6 +896,8 @@ Importing keeps the assignments local. On supported mice, select the profile in 
 When you manually activate a local profile on a supported mouse such as the Basilisk V2 or Naga V2 Pro, UnSynapsed reuses macros with matching names and events. Over USB or the mouse’s own receiver, you can review and confirm any missing uploads. New copies use free onboard macro storage and keep existing versions. Keep the mouse connected until verification finishes. Choose **Preview without switching** to edit the profile or set up a local game link without uploading. Import, reconnect and game links never upload missing macros.
 
 Repeat imports skip identical entries. Macros with different names stay separate even when they play the same events. Different profiles may refer to each name. Matching catalog profiles can gain settings missing from the earlier import. Conflicting saved values produce a numbered copy so existing edits are preserved.
+
+If you import **Desk** and **Desk (2)** together, a conflicting **Desk** skips the number 2. This keeps the two switch targets separate even if their settings match.
 
 On a first import, the selector uses the active Synapse profile when available. Imported values are local until you apply them. On subsequent launches, [verified selections and settings can resume](#what-happens-on-reconnect). Choose **On mouse** or **On dock** to see the latest device reading.
 

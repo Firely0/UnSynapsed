@@ -2,6 +2,7 @@
 //! and slot ownership. Every file is staged against a library snapshot.
 mod portable;
 pub use portable::backup;
+pub(crate) use portable::keymaps::numbered;
 pub use portable::sharing::{Contents, Sharing};
 #[cfg(test)]
 mod tests;

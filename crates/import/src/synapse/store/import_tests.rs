@@ -27,6 +27,41 @@ fn key(store: u8, path: &str) -> Vec<u8> {
     k
 }
 
+#[test]
+fn running_out_of_slots_does_not_return_a_partial_selection() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let rows = Rows::from([
+        (vec![0, 1, 0, 0, 50, 2, 0], (1, utf16("macros"))),
+        (key(2, "a"), (2, b"\x01\xff\x0fT".to_vec())),
+        (key(2, "b"), (3, b"\x01\xff\x0fA\x02FT$\x00\x02".to_vec())),
+    ]);
+    let read = |mut budget| {
+        documents(
+            tmp.path(),
+            &rows,
+            "macros",
+            &mut external::Blobs::new(0),
+            &mut budget,
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(read(4 * 32)?, vec![json!(true), json!([false, true])]);
+    assert!(
+        read(4 * 32 - 1)
+            .unwrap_err()
+            .is::<crate::synapse::json::TooLarge>()
+    );
+    let dir = tmp.path().join("test.indexeddb.leveldb");
+    database(&dir, false)?;
+    let err = capture(&dir, |reader| {
+        reader.blobs = external::Blobs::new(0);
+        reader.read("macros", &mut Vec::new())
+    })
+    .unwrap_err();
+    assert!(err.is::<crate::synapse::json::TooLarge>());
+    Ok(())
+}
+
 fn log(data: &[u8]) -> Vec<u8> {
     assert!(data.len() < 32768 - 7);
     let crc = crc32c::crc32c_append(crc32c::crc32c(&[1]), data)

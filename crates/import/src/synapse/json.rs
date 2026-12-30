@@ -8,8 +8,8 @@ use std::{cell::Cell, fmt};
 
 // Fixed 64-bit accounting on every target. A share must not depend on
 // the reader's pointer width or a particular serde_json memory layout.
-const VALUE: usize = 32;
-const KEY: usize = 24;
+pub(super) const VALUE: usize = 32;
+pub(super) const KEY: usize = 24;
 
 #[derive(Debug)]
 pub(crate) struct TooLarge;

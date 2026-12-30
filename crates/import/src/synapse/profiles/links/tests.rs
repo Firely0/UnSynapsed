@@ -149,6 +149,108 @@ fn folder(scope: &str, model: u16, records: Vec<Value>) -> Vec<Value> {
 }
 
 #[test]
+fn literal_numbered_profiles_keep_their_own_targets_across_repeated_shares_and_snapshots()
+-> Result<()> {
+    let disable = || json!({"inputID":"ScrollButton","outputType":"disableGroup"});
+    for model in [WIRED, NAGA_V2, BLE] {
+        for installed in [false, true] {
+            let load = |lib: &Library, rows: Vec<Value>| -> Result<Library> {
+                if installed {
+                    return Ok(fixtures::convert(lib, &folder("owner", model, rows), &[])?.0);
+                }
+                let entries = rows.into_iter().map(envelope).collect::<Result<Vec<_>>>()?;
+                let mut opts = Options::default();
+                let package = package::Package::open(
+                    &serde_json::to_vec(&json!({"productId":model,"profiles":entries}))?,
+                    &mut opts,
+                )?;
+                Ok(package.merge(&opts, lib, &Default::default())?.0)
+            };
+            let saved = load(
+                &Library::default(),
+                vec![profile("old", "Desk", row("old"))],
+            )?;
+            let incoming = vec![
+                profile("a", "Desk", disable()),
+                profile("b", "Desk (2)", disable()),
+                profile("first", "First", row("a")),
+                profile("second", "Second", row("b")),
+            ];
+            for reversed in [false, true] {
+                let mut rows = incoming.clone();
+                if reversed {
+                    rows.reverse();
+                }
+                let after = load(&saved, rows.clone())?;
+                assert_eq!(after.pending_switches[0], saved.pending_switches[0]);
+                assert_eq!(after.pending_switches.len(), 3);
+                for (id, name) in [("a", "Desk (3)"), ("b", "Desk (2)")] {
+                    let hint = after
+                        .pending_switches
+                        .iter()
+                        .find(|h| h.target.id == id)
+                        .unwrap();
+                    let target = hint.suggestion.as_ref().unwrap();
+                    assert_eq!(
+                        target.name, name,
+                        "{model:04X}, installed={installed}, reversed={reversed}"
+                    );
+                    assert!(target.exists(&after));
+                }
+                assert_eq!(load(&after, rows)?, after);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn long_and_hardware_reserved_labels_remain_distinct_and_exportable() -> Result<()> {
+    let first = format!("{}A", "é".repeat(255));
+    let second = format!("{}B", "é".repeat(255));
+    for model in [WIRED, NAGA_V2] {
+        let load = |lib: &Library, rows| {
+            fixtures::convert(lib, &folder("owner", model, rows), &[]).map(|(lib, _)| lib)
+        };
+        let saved = load(
+            &Library::default(),
+            vec![
+                profile("old-a", &first, row("old-a")),
+                profile("old-b", &second, row("old-b")),
+            ],
+        )?;
+        let disable = || json!({"inputID":"ScrollButton","outputType":"disableGroup"});
+        let mut incoming = vec![
+            profile("a", &first, disable()),
+            profile("b", &second, disable()),
+        ];
+        let mut expected = vec![
+            crate::profile_file::numbered(&first, 2),
+            crate::profile_file::numbered(&second, 3),
+        ];
+        if model == WIRED {
+            incoming.extend([
+                profile("c", "On mouse", disable()),
+                profile("d", "On mouse (imported)", disable()),
+            ]);
+            expected.extend([
+                "On mouse (imported) (2)".into(),
+                "On mouse (imported)".into(),
+            ]);
+        }
+        let imported = load(&saved, incoming.clone())?;
+        assert_eq!(load(&imported, incoming)?, imported);
+        let dir = tempfile::tempdir()?;
+        let path = File::library(&imported, model)?.export(dir.path())?;
+        let file = File::open(&path, Some(model))?;
+        for name in expected {
+            assert!(file.options.rows.iter().any(|row| row.name == name));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_bluetooth_share_files_open_only_in_their_own_editor() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("profile.synapse4");

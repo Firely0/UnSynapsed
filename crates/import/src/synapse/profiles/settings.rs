@@ -973,7 +973,7 @@ impl Settings {
         base: &str,
         layers: Layers,
     ) -> (String, bool, usize, usize) {
-        self.merge_with(profiles, base, layers, |_| true)
+        self.merge_with(profiles, base, layers, &Names::default(), |_| true)
     }
 
     pub(super) fn merge_with(
@@ -981,16 +981,17 @@ impl Settings {
         profiles: &mut Profiles,
         base: &str,
         layers: Layers,
+        names: &Names,
         compatible: impl Fn(&str) -> bool,
     ) -> (String, bool, usize, usize) {
-        let mut name = base.to_owned();
-        let mut n = 2;
-        let added = loop {
+        let mut candidates = names.candidates(base, base);
+        let (name, added) = loop {
+            let name = candidates.next().expect("unbounded numbered names");
             let old = profiles.settings.get(&name);
             let local = profiles.preferences.get(&name);
             let axes = profiles.stage_options.get(&name);
             match profiles.entries.get(&name) {
-                None if old.is_none() && local.is_none() && axes.is_none() => break true,
+                None if old.is_none() && local.is_none() && axes.is_none() => break (name, true),
                 Some(current)
                     if *current == layers
                         && compatible(&name)
@@ -1028,13 +1029,11 @@ impl Settings {
                             map.iter().all(|(pid, v)| self.axes.get(pid) == Some(v))
                         })
                     {
-                        break false;
+                        break (name, false);
                     }
                 }
                 _ => {}
             }
-            name = format!("{base} ({n})");
-            n += 1;
         };
         if added {
             profiles.entries.insert(name.clone(), layers);

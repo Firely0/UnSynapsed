@@ -540,6 +540,34 @@ fn protected_click(
     "Primary click is protected"
 }
 
+// Reserve the incoming labels before assigning any numbered copies. Even
+// identical settings can represent independent switch or game targets.
+// Same-named records can still reuse an equivalent destination.
+#[derive(Default)]
+struct Names(BTreeMap<String, String>);
+
+impl Names {
+    fn claim(&mut self, source: &str, destination: &str) {
+        self.0.insert(destination.to_owned(), source.to_owned());
+    }
+
+    fn available(&self, source: &str, destination: &str) -> bool {
+        self.0.get(destination).is_none_or(|owner| owner == source)
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        source: &'a str,
+        base: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        // A generated keypad label can contain both the profile and the
+        // map name. Every resulting name must fit a later portable export.
+        std::iter::once(base[..base.floor_char_boundary(512)].to_owned())
+            .chain((2..).map(move |n| crate::profile_file::numbered(base, n)))
+            .filter(move |name| self.available(source, name))
+    }
+}
+
 fn merge_catalog(
     p: &Product,
     records: &[records::Record],
@@ -553,9 +581,19 @@ fn merge_catalog(
         .pid;
     let mut totals = CatalogSummary::default();
     let mut warnings = Vec::new();
+    let mut names = Names::default();
+    let mut groups = Vec::new();
     for record in records {
+        let mut views = Vec::new();
+        keymaps::collect(p, record, &mut views, &mut warnings);
+        for view in &views {
+            names.claim(&view.name, &view.name);
+        }
+        groups.push(views);
+    }
+    for views in groups {
         let mut ready =
-            prepare_record(p, editor, record, macros, batch, &mut totals, &mut warnings)?;
+            prepare_record(p, editor, views, macros, batch, &mut totals, &mut warnings)?;
         if ready.is_empty() {
             continue;
         }
@@ -566,7 +604,10 @@ fn merge_catalog(
             &mut totals,
             &mut warnings,
             batch.fields.as_deref_mut(),
-            |name, draft| batch.links.compatible(editor, name, draft),
+            |name, row| {
+                names.available(&row.view.name, name)
+                    && batch.links.compatible(editor, name, &row.switches)
+            },
         )?;
         for keymaps::Prepared {
             view,
@@ -582,10 +623,11 @@ fn merge_catalog(
             let (candidate, new, hardware, local) = if let Some(existing) = reuse {
                 (existing, false, 0, 0)
             } else {
-                settings.merge_with(profiles, name, layers, |candidate| {
+                settings.merge_with(profiles, name, layers, &names, |candidate| {
                     batch.links.compatible(editor, candidate, &switches)
                 })
             };
+            names.claim(name, &candidate);
             batch
                 .links
                 .accept(view.record, editor, &candidate, view.primary, switches);
@@ -615,16 +657,14 @@ fn merge_catalog(
 fn prepare_record<'a>(
     p: &Product,
     editor: u16,
-    record: &'a records::Record,
+    views: Vec<keymaps::View<'a>>,
     macros: &[Value],
     batch: &mut Batch,
     totals: &mut CatalogSummary,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<keymaps::Prepared<'a>>> {
     let out = &mut batch.out;
-    let mut views = Vec::new();
     let mut ready = Vec::new();
-    keymaps::collect(p, record, &mut views, warnings);
     for view in views {
         let data = &view.record.data;
         let name = view.name.as_str();
@@ -928,6 +968,12 @@ fn merge_target(
     let first_import = !out.profiles.iter().any(|old| old.target == target);
     let mut bindings = 0;
     let mut warnings = Vec::new();
+    let mut names = Names::default();
+    for record in records {
+        if let Some(name) = record.data["name"].as_str() {
+            names.claim(name, name);
+        }
+    }
     for record in records {
         // Reject a bad profile as a unit. Never overwrite an unresolved
         // macro key with a default digit, or leave orphan macros behind.
@@ -1007,13 +1053,16 @@ fn merge_target(
         bindings += p.macro_names.len();
         let source = p.name.clone();
         p.disambiguate_import();
-        let base = p.name.clone();
-        let mut n = 2;
-        while let Some(other) = out
-            .profiles
-            .iter()
-            .find(|other| other.target == target && other.name == p.name)
-        {
+        let base = std::mem::take(&mut p.name);
+        for candidate in names.candidates(&source, &base) {
+            p.name = candidate;
+            let Some(other) = out
+                .profiles
+                .iter()
+                .find(|other| other.target == target && other.name == p.name)
+            else {
+                break;
+            };
             let compatible = batch.links.compatible(pid, &p.name, &switches);
             if other == &p && compatible {
                 break;
@@ -1034,9 +1083,8 @@ fn merge_target(
                     break;
                 }
             }
-            p.name = format!("{base} ({n})");
-            n += 1;
         }
+        names.claim(&source, &p.name);
         if source != p.name {
             batch
                 .renamed

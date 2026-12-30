@@ -74,10 +74,7 @@ impl Blobs {
         suffix_len: usize,
         size: usize,
     ) -> Result<Vec<u8>> {
-        ensure!(
-            size > 0 && size <= self.remaining,
-            "External Synapse data exceeds the import limit"
-        );
+        ensure!(size > 0, "Incorrect Synapse blob size");
         // Index 3 stores the blob metadata for the same primary key as index 1.
         let mut index = key.to_vec();
         let offset = key.len() - suffix_len - 1 - usize::from(key[0] & 3);
@@ -106,7 +103,11 @@ impl Blobs {
             before.is_file() && before.len() == size as u64,
             "Incorrect Synapse blob size"
         );
-        self.remaining -= size;
+        self.remaining = self
+            .remaining
+            .checked_sub(size)
+            .ok_or(crate::synapse::json::TooLarge)
+            .context("External Synapse data exceeds the import limit")?;
         let mut bytes = Vec::with_capacity(size);
         fs::File::open(&path)?
             .take(size as u64 + 1)
