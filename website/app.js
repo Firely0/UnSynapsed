@@ -124,9 +124,9 @@ function matches() {
       if(full) {
         const address=p.usb || (p.kinds.some(k=>["USB","Receiver","PlayStation","Xbox","Shared ID"].includes(k)) ? "1532:"+p.pid : "");
         return address===(full[1]+":"+full[2]).toUpperCase() ||
-          (full[1]==="1532" && p.components?.includes(full[2].toUpperCase()));
+          (full[1]==="1532" && (p.components?.includes(full[2].toUpperCase()) || p.fixedReceiver===full[2].toUpperCase()));
       }
-      if(pid && (p.pid===pid || p.usb?.endsWith(":"+pid) || p.components?.includes(pid))) return true;
+      if(pid && (p.pid===pid || p.fixedReceiver===pid || p.usb?.endsWith(":"+pid) || p.components?.includes(pid))) return true;
       if(pid && productIds.has(pid)) return false;
       return terms.every(word=>name.includes(word) || word===p.pid.toLowerCase() ||
         (p.panel && normal(p.panel).includes(word)) ||
@@ -226,7 +226,9 @@ function notes(model,p) {
   if(p.dial) entries.push("Dial presets include "+p.dial.join(", "));
   if(p.variants.some(v=>v.os==="windows" && v.driver)) entries.push("Some remaps require a Windows filter driver to block the original action.");
   if(p.ack?.length) entries.push("Cannot verify changes by reading back "+p.ack.join(", ")+".");
-  if(model.extra==="Shared ID") entries.push("Several devices use this ID. It cannot identify a single model.");
+  if(p.fixedReceiver) entries.push("Also available through receiver "+p.fixedReceiver+" when this device is awake. Its USB cable takes priority.");
+  if(p.children) entries.push("Wake each device to open its controls separately.");
+  else if(model.extra==="Shared ID") entries.push("Several devices use this ID. It cannot identify a single model.");
   if(!p.features.length && model.extra!=="Shared ID") entries.push(p.variants.some(v=>v.access==="local") ?
     "You can edit assignments locally. This connection has no direct hardware controls." :
     "This release can identify the connection but has no hardware controls for it.");
@@ -283,6 +285,7 @@ function detail(m,p) {
   block.append(supportRows(p));
   const facts=notes(m,p);
   if(facts.length) block.append(el("p","notes",facts.join("   ·   ")));
+  for(const child of p.children || []) block.append(related(child.pid, child.name, " ("+child.pid+")"));
   if(p.storage && m.memory) {
     const mem=m.memory;
     const headline=el("div","memory");

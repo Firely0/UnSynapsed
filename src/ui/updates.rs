@@ -1975,7 +1975,7 @@ mod tests {
         app.exit_after_io = true;
         assert!(app.restart_blocker().is_some());
         app.exit_after_io = false;
-        app.pair.open_for_connected(&[]);
+        app.pair.open_for_connected(&app.hardware, 0);
         assert!(app.restart_blocker().is_some());
         app.pair = Default::default();
         assert!(app.restart_blocker().is_none());

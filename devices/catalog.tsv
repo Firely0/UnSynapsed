@@ -186,7 +186,7 @@
 00E3	00E2	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V4 Pro
 00E4	00E2	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V4 Pro
 00E5	00E5	Main	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 Pro
-00E6	00E5	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 Pro
+00E6	00E5	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	Viper V4 Pro
 00E7	00E7	Main	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
 00E8	00E7	Receiver	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
 00E9	00E7	BLE	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
@@ -194,7 +194,7 @@
 00EB	00EB	Main	Mouse	3	33000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,smart-dim	Basilisk V4 HyperSpeed
 00EC	00EB	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V4 HyperSpeed
 00EF	00EF	Main	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro Carbon Fiber Edition
-00F0	00EF	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro Carbon Fiber Edition
+00F0	00EF	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	DeathAdder V4 Pro Carbon Fiber Edition
 00F1	00F1	Main	Accessory	-	0	-	-	-	-	-	Mouse Dock V2 Pro
 00FD	00FD	Shared	Receiver	-	0	-	-	-	-	-	Unify Dongle
 0101	0101	Other	Mouse	-	0	-	-	-	-	-	Copperhead
@@ -659,7 +659,7 @@
 1406	0F28	Monitor	Monitor	-	0	-	-	-	-	-	Raptor 27 (165Hz)
 1407	0F28	Monitor	Monitor	-	0	-	-	-	-	-	Raptor 27 (165Hz)
 1507	1507	Other	Earbuds	-	0	-	-	-	-	microphone	Hammerhead Pro HyperSpeed 2.4
-B005	B005	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 HyperSpeed
+B005	B005	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	Viper V4 HyperSpeed
 B006	B005	BLE	Mouse	-	0	-	-	-	-	-	Viper V4 HyperSpeed
 B007	B007	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 HyperSpeed
 B008	B007	BLE	Mouse	-	0	-	-	-	-	-	DeathAdder V4 HyperSpeed

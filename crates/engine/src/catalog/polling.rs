@@ -254,6 +254,17 @@ pub(super) fn shared_minimum(pid: u16) -> Option<[u8; 4]> {
 // These mouse receivers have isDongleHyperpollingDevice enabled in
 // products 158, 192 and 194. Their high-speed list starts at a 4 kHz cap.
 // 00C3 is the factory HyperPolling edition, distinct from 00B7 via 00B3.
+pub(crate) fn shared_2k_firmware(pid: u16, firmware: Option<[u8; 4]>) -> bool {
+    let minimum = match pid {
+        crate::model::DONGLE => [1, 2, 0, 0], // Naga V3 Pro uses the dedicated mouse editor.
+        _ => match shared_minimum(pid) {
+            Some(v) => v,
+            None => return false,
+        },
+    };
+    firmware.is_some_and(|v| v[0] != 0 && !v.contains(&255) && v >= minimum)
+}
+
 fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
     match pid {
         0x9f => Some([1, 3, 1, 0]),
@@ -283,10 +294,7 @@ pub fn paired_mouse(
     }
     let (base, required) = mouse_rates(pid)?;
     let max = if shared {
-        if receiver == DOCK
-            && let Some(minimum) = shared_minimum(pid)
-            && firmware.is_some_and(|v| v[0] != 0 && !v.contains(&255) && v >= minimum)
-        {
+        if receiver == DOCK && shared_2k_firmware(pid, firmware) {
             2000
         } else {
             1000
@@ -543,8 +551,10 @@ fn mouse_limit_hint(
 /// On these wireless keyboards the bundled radio has a different cap
 /// from a keyboard paired by itself to an 8 kHz multi-device dock.
 pub fn limit(pid: u16, via: Option<u16>, shared_dock: bool) -> u16 {
-    if shared_dock && (pid == DOCK || via == Some(DOCK))
-        || matches!(pid, 0x2c9 | 0x2d2 | 0x2d5) && via != Some(DOCK)
+    if via.is_some_and(crate::pairing::original::host)
+        || shared_dock && (pid == DOCK || via == Some(DOCK))
+        || matches!(pid, 0x2c9 | 0x2d2 | 0x2d5)
+            && !matches!(via, Some(DOCK | crate::pairing::HYPERPOLLING))
         || via == Some(0xcf) && mouse_rates(pid).is_some()
     {
         1000

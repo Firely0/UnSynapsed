@@ -19,13 +19,13 @@ impl Sources {
     // Selecting a physical receiver explicitly includes the reports of
     // its paired devices. No receiver child is a separate Linux input.
     pub fn receiver(unit: units::Unit) -> bool {
-        !unit.bluetooth
-            && crate::pairing::RECEIVERS
-                .iter()
-                .any(|&(pid, _)| pid == unit.pid)
+        !unit.bluetooth && crate::pairing::is_receiver(unit.pid)
     }
     pub fn eligible(unit: units::Unit, mouse: bool) -> bool {
         if Self::receiver(unit) {
+            if crate::pairing::original::host(unit.pid) {
+                return PRODUCTS.contains_key(&unit.pid);
+            }
             let eligible = if mouse {
                 crate::pairing::MICE
             } else {
@@ -320,15 +320,12 @@ mod tests {
 
     #[test]
     fn eligible_receiver_roles_come_from_the_pairing_catalog() {
-        use crate::pairing::{DOCK_PRO, HYPERPOLLING, RECEIVERS};
+        use crate::pairing::{DOCK_PRO, RECEIVERS};
         for &(pid, _) in RECEIVERS {
             let receiver = units::Unit::new(pid, b"receiver", 1);
             assert!(Sources::receiver(receiver));
             assert!(Sources::eligible(receiver, true), "{pid:04X}");
-            assert_eq!(
-                Sources::eligible(receiver, false),
-                !matches!(pid, DOCK_PRO | HYPERPOLLING)
-            );
+            assert_eq!(Sources::eligible(receiver, false), pid != DOCK_PRO);
             assert!(!Sources::eligible(units::Unit::paired(pid, b"bt"), true));
         }
         assert!(!Sources::eligible(

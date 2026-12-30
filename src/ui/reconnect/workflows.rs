@@ -40,7 +40,8 @@ fn catalog_edits_pin_the_transport_and_cannot_approve_a_replacement() -> anyhow:
         let pid = p.pid;
         let receivers = pairing::RECEIVERS
             .iter()
-            .filter_map(|&(id, _)| pairing::supports(id, pid).then_some(id));
+            .filter_map(|&(id, _)| pairing::supports(id, pid).then_some(id))
+            .chain(pairing::fixed_receiver(pid));
         for master in std::iter::once(pid).chain(receivers) {
             let receiver = (pid != master).then_some(master);
             let (first, replacement) = if p.bluetooth {

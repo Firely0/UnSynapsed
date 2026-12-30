@@ -170,8 +170,8 @@ impl App {
     }
     #[cfg(target_os = "linux")]
     fn record_inputs_ready(&self, take: &crate::recorder::game::Take) -> bool {
-        take.sources_ready(|u| {
-            self.hardware.inventory_current
+        take.sources_ready(|u, mouse| {
+            self.usb_input_available(&u, mouse)
                 && (self.hardware.arrivals.get(&u.pid) == Some(&u)
                     || self.hardware.units.contains(&u))
         })

@@ -15,6 +15,21 @@ fn surface(ui: &mut Ui, height: f32) -> Pos2 {
     r.center_top() - vec2(610., -20.)
 }
 impl App {
+    pub(super) fn mouse_rates(&self) -> &'static [u16] {
+        if self.pid == DOCK
+            && self.online
+            && self.hardware.shared_dock
+            && let Some(peer) = self.snap.shared_2k_peer
+            && let Some(list) = self.hardware.receiver_slots.get(&DOCK)
+            && list.status(DONGLE) == crate::pairing::Status::Awake
+            && list.devices().any(|d| d.pid == peer)
+        {
+            let rates = route(DOCK).rates;
+            return &rates[..rates.partition_point(|n| *n <= 2000)];
+        }
+        self.hardware.mouse_rates(self.pid)
+    }
+
     fn shared_polling_read_only(&self) -> bool {
         self.online
             && self.pid == DOCK
@@ -74,7 +89,7 @@ impl App {
             self.shared_rate_panel(ui, a, tr("POLLING RATE"));
             return 158.;
         }
-        let supported = self.hardware.mouse_rates(self.pid);
+        let supported = self.mouse_rates();
         panel_at(
             ui,
             rect(a, 0., 0., 600., 301.),
@@ -88,7 +103,9 @@ impl App {
             a,
             40.,
             80.,
-            if self.hardware.rate_limit(self.pid) == 1000 {
+            if supported.last() == Some(&2000) {
+                tr("Two devices share this dock. The limit is 2,000 Hz.")
+            } else if self.hardware.rate_limit(self.pid) == 1000 {
                 tr("Two devices share this dock. The limit is 1,000 Hz.")
             } else {
                 tr("The frequency (Hz) of data updates in a second.")
@@ -291,11 +308,12 @@ impl App {
             INK,
         );
         if self.p.eco {
+            let supported = self.mouse_rates();
             rates(
                 ui,
                 cap + vec2(40., 103.),
                 &mut self.p.eco_hz,
-                self.hardware.mouse_rates(self.pid),
+                supported,
                 false,
             );
         }
@@ -827,7 +845,7 @@ impl App {
                 if shared && matches!(self.page, Screen::Performance | Screen::Power) {
                     ui.label(self.reported_rate());
                 } else if self.page == Screen::Performance {
-                    let supported = self.hardware.mouse_rates(self.pid);
+                    let supported = self.mouse_rates();
                     for (label, game) in [(tr("Base"), false), (tr("Game"), true)] {
                         ui.label(label);
                         let selected = self.p.edit_rate(self.pid, game);
@@ -840,7 +858,8 @@ impl App {
                 }
                 if self.page == Screen::Power && !shared {
                     ui.checkbox(&mut self.p.eco, tr("Cap polling at the low battery threshold"));
-                    hz_menu(ui, "cap", &mut self.p.eco_hz, self.hardware.mouse_rates(self.pid));
+                    let supported = self.mouse_rates();
+                    hz_menu(ui, "cap", &mut self.p.eco_hz, supported);
                 }
                 if !self.hardware.lighting_paused(route(self.pid).pid) && self.page == Screen::Lighting {
                     ui.horizontal(|ui| {

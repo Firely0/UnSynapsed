@@ -899,6 +899,13 @@ impl Devices {
             }
         }
     }
+    pub fn receiver_quality(&mut self, pid: u16) -> Option<u8> {
+        self.linked
+            .get_mut(&pid)
+            .unwrap_or(&mut self.other)
+            .receiver_quality(pid)
+    }
+
     pub fn battery(
         &mut self,
         pid: u16,

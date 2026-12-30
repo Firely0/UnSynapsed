@@ -451,7 +451,7 @@ impl App {
             return;
         };
         let hz = self.p.rates(self.pid)[0];
-        if !self.hardware.mouse_rates(self.pid).contains(&hz)
+        if !self.mouse_rates().contains(&hz)
             || self.snap.stored_hz.is_none()
             || (self.snap.hz == Some(hz)
                 && self.snap.stored_hz == Some(hz)

@@ -59,6 +59,7 @@ pub mod presets;
 pub mod prompts;
 pub mod quick_lighting;
 mod readback;
+mod receiver_leds;
 pub use readback::{Readback, WriteEvidence};
 pub mod restore;
 pub mod room_lights;
@@ -78,6 +79,8 @@ pub mod switchblade;
 pub mod system;
 pub mod timers;
 pub mod turn;
+#[cfg(test)]
+mod turret_tests;
 pub mod units;
 #[cfg(windows)]
 mod usb_windows;
@@ -188,6 +191,7 @@ pub enum Control {
     FluxColor,
     HeadsetIndicator(u8),
     ReceiverLeds,
+    ReceiverQuality,
     ProfileLed {
         number: u8,
         led: u8,
@@ -302,6 +306,7 @@ pub enum Value {
     Chemistry(power::Chemistry),
     Indicator(u8),
     ReceiverLeds([u8; 3]),
+    ReceiverQuality(u8),
     Dynamic(advanced::Dynamic),
     Rotation(bool, i8),
     #[serde(alias = "V2Tracking")]
@@ -481,6 +486,7 @@ impl Value {
             Self::SwitchOptimization(gaming) => if gaming { "Gaming" } else { "Typing" }.into(),
             Self::WindowsMode(windows) => if windows { "Windows" } else { "Mac" }.into(),
             Self::ReceiverLeds(modes) => modes.map(Self::receiver_label).join(" · "),
+            Self::ReceiverQuality(q) => format!("{q}/4"),
             Self::Sleep(0) => "Off".into(),
             Self::Sleep(seconds) => format!("{} min {} sec", seconds / 60, seconds % 60),
             Self::Threshold(level) => format!("{}% battery", threshold_percent(level)),
@@ -740,7 +746,9 @@ impl Product {
             return "Wi-Fi lighting".into();
         }
         if crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid) {
-            let mut labels = if self.keyboard_pairing() {
+            let mut labels = if self.pid == crate::pairing::HYPERPOLLING {
+                vec!["Mouse or keyboard pairing (firmware dependent)"]
+            } else if self.keyboard_pairing() {
                 vec!["Multi-Device Pairing", "Keyboard + mouse"]
             } else {
                 vec!["Mouse pairing"]
@@ -1134,7 +1142,9 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                 "indicator" if matches!(pid, 0x9f | 0xb3 | 0xc1 | 0xc3) => {
                     controls.push(Control::Indicator(tx(arg)?))
                 }
-                "receiver-leds" if pid == 0xbf => controls.push(Control::ReceiverLeds),
+                "receiver-leds" if receiver_leds::supported(pid) => {
+                    controls.extend([Control::ReceiverLeds, Control::ReceiverQuality]);
+                }
                 "switches" if keyswitch::Timings::for_pid(pid).is_some() => {
                     controls.push(Control::SwitchOptimization)
                 }
@@ -1456,6 +1466,7 @@ impl Control {
     pub fn read_only(self) -> bool {
         match self {
             Self::Battery(_)
+            | Self::ReceiverQuality
             | Self::KeyboardMode
             | Self::StreamFirmware
             | Self::Fan(_)
@@ -1575,6 +1586,7 @@ impl Control {
             | Self::FluxIndicator(_)
             | Self::FluxColor
             | Self::ReceiverLeds
+            | Self::ReceiverQuality
             | Self::ProfileLed { .. }
             | Self::BladeBrightness
             | Self::BladeLogo { .. } => "Lighting",
@@ -1795,6 +1807,7 @@ impl Control {
             Self::Indicator(_) => "Receiver indicator",
             Self::HeadsetIndicator(_) => "Indicator LED",
             Self::ReceiverLeds => "Receiver indicators",
+            Self::ReceiverQuality => "Connection quality",
             Self::Dynamic => "Dynamic Sensitivity",
             Self::Rotation => "Rotation",
             Self::Tracking => "Smart Tracking",
@@ -1866,6 +1879,9 @@ impl Control {
         self.read_checked(l, None)
     }
     fn read_checked(self, l: &mut Link, reviewed: Option<u8>) -> Result<Value> {
+        if self.original_receiver_only() {
+            receiver_leds::check(l, self)?;
+        }
         if audio::headset_receiver(l.pid) {
             ensure!(
                 l.request(0x1f, 0, 0xb8, 1, &[])?.as_slice() == [1],
@@ -2035,11 +2051,8 @@ impl Control {
                     _ => bail!("Unsupported indicator mode"),
                 }
             }
-            Self::ReceiverLeds => {
-                let modes: [u8; 3] = l.request(0x1f, 7, 0x95, 3, &[])?.as_slice().try_into()?;
-                ensure!(modes.iter().all(|&m| m <= 4), "Unknown receiver indicator");
-                Value::ReceiverLeds(modes)
-            }
+            Self::ReceiverLeds => Value::ReceiverLeds(receiver_leds::read(l)?),
+            Self::ReceiverQuality => Value::ReceiverQuality(receiver_leds::quality(l)?),
             Self::SwitchOptimization => keyswitch::read(l)?,
             Self::KeyboardMode => Value::WindowsMode(mode_slider::windows(l)?),
             Self::BladeBrightness if system::dual_power(l.pid) => {
@@ -2284,6 +2297,9 @@ impl Control {
             );
             *evidence = None;
         }
+        if self.original_receiver_only() {
+            receiver_leds::check(l, self)?;
+        }
         match (self, new) {
             (Self::Sound(sound::Setting::Cosplay), v) if l.pid == 0x5b6 => {
                 sound::cosplay::numbered_write(l, v)?
@@ -2459,6 +2475,7 @@ impl Control {
             Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. }
+            | Self::ReceiverLeds
             | Self::Sleep(_)
             | Self::Brightness { extended: true, .. }
             | Self::Zone { .. } => settled_value(old, || self.read_checked(l, Some(slot))),
@@ -2859,6 +2876,16 @@ pub fn read_paired_mouse(pid: u16, receiver: u16) -> Result<(Readings, String)> 
     Ok((rows, format!("{info}\n{summary}")))
 }
 
+pub fn read_fixed_child(pid: u16, receiver: u16) -> Result<(Readings, String)> {
+    ensure!(
+        crate::pairing::fixed_children(receiver).is_some_and(|ids| ids.contains(&pid)),
+        "No fixed device route for {pid:04X} via {receiver:04X}"
+    );
+    let (mut link, info) = crate::pairing::radio::diagnostic(pid, receiver)?;
+    let (_, rows, _) = verified_controls(&PRODUCTS[&pid], &mut link)?;
+    Ok((rows, info))
+}
+
 pub(crate) fn paired_readings(
     p: &Product,
     receiver: u16,
@@ -2924,6 +2951,9 @@ fn read_controls_observed(
     let mut readings = vec![];
     let mut deferred_master = None;
     for &c in &p.controls {
+        if c.original_receiver_only() && link.io.paired_receiver().is_some() {
+            continue;
+        }
         let c = polling::for_link(link, c);
         if matches!(c, Control::Display(_)) {
             continue;
@@ -3520,6 +3550,7 @@ mod tests {
                             (7, 0x14, 0) => vec![0],
                             (15, 4, 22 | 23) if b[8] == 1 => vec![1, b[9], 0],
                             (7, 0x15, 0) => vec![1, 2, 3],
+                            (7, 0x16, 0) => vec![4],
                             (14, 4, 0) => vec![1, 127],
                             (0, 0x35, 0) if b[8] == 3 => {
                                 let n = b[9];
@@ -6140,6 +6171,103 @@ mod tests {
     }
 
     #[test]
+    fn receiver_indicators_and_link_quality_belong_to_the_original_radio() -> Result<()> {
+        use Control::{ReceiverLeds as Leds, ReceiverQuality as Quality};
+        for (&pid, product) in &*PRODUCTS {
+            let triple = matches!(pid, 0xbf | 0xe6 | 0xf0 | 0xb005);
+            assert_eq!(product.controls.contains(&Leds), triple);
+            assert_eq!(product.controls.contains(&Quality), triple);
+            for &c in product
+                .controls
+                .iter()
+                .filter(|c| c.original_receiver_only())
+            {
+                let sim = Simulated {
+                    receiver: Some((crate::model::DOCK, false)),
+                    ..Default::default()
+                };
+                let writes = sim.writes.clone();
+                let mut l = Link {
+                    pid,
+                    io: Box::new(sim),
+                };
+                let _ = read_controls_with(product, &mut l, |field, _| {
+                    assert!(!field.original_receiver_only());
+                    bail!("skip unrelated control")
+                });
+                assert!(c.read(&mut l).is_err());
+                assert!(
+                    c.change(
+                        &mut l,
+                        Value::ReceiverLeds([1, 2, 3]),
+                        Value::ReceiverLeds([0, 2, 3])
+                    )
+                    .is_err()
+                );
+                assert!(writes.borrow().is_empty());
+            }
+            if !triple {
+                continue;
+            }
+            let sim = Simulated::default();
+            let writes = sim.writes.clone();
+            let mut l = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let mut modes = [1, 2, 3];
+            for i in 0..3 {
+                let old = Value::ReceiverLeds(modes);
+                assert_eq!(Leds.read(&mut l)?, old);
+                modes[i] = [2, 0, 4][i];
+                Leds.change(&mut l, old, Value::ReceiverLeds(modes))?;
+                assert_eq!(
+                    writes.borrow()[i],
+                    [0x1f, 7, 0x15, modes[0], modes[1], modes[2]]
+                );
+            }
+            assert!(
+                Leds.change(
+                    &mut l,
+                    Value::ReceiverLeds([1, 2, 3]),
+                    Value::ReceiverLeds([0; 3])
+                )
+                .is_err()
+            );
+            assert_eq!(Quality.read(&mut l)?, Value::ReceiverQuality(4));
+            assert!(Quality.read_only());
+            assert!(
+                Quality
+                    .change(&mut l, Value::ReceiverQuality(4), Value::ReceiverQuality(2))
+                    .is_err()
+            );
+            assert_eq!(writes.borrow().len(), 3);
+        }
+        for q in [0, 1, 2, 3, 4, 5, 255] {
+            let mut sim = Simulated::default();
+            sim.values.insert((7, 0x16, 0, 0), vec![q]);
+            let mut session = Session(
+                Some((
+                    Link {
+                        pid: 0xe6,
+                        io: Box::new(sim),
+                    },
+                    vec![],
+                )),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(session.receiver_quality(0xf0), None);
+            assert_eq!(
+                session.receiver_quality(0xe6),
+                (1..=4).contains(&q).then_some(q)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn writes_use_the_exact_selector_for_each_model() {
         let check = |pid, control: Control, new, expected: &[&[u8]]| {
             assert!(PRODUCTS[&pid].controls.contains(&control));
@@ -6625,8 +6753,10 @@ mod tests {
             pid: 0x91,
             io: Box::new(sim),
         };
+        l.pid = 0xbf;
+        assert!(Control::ReceiverLeds.read(&mut l).is_err());
+        l.pid = 0x91;
         for control in [
-            Control::ReceiverLeds,
             Control::SwitchOptimization,
             Control::Threshold(0xff),
             Control::Sleep(0x1f),
@@ -6646,13 +6776,18 @@ mod tests {
         for (control, invalid) in [
             (Control::Sleep(0x1f), Value::Sleep(901)),
             (Control::Threshold(0xff), Value::Threshold(11)),
-            (Control::Indicator(0xff), Value::Indicator(0)),
             (fast, Value::Polling(250)),
         ] {
             let old = control.read(&mut l).unwrap();
             assert!(control.change(&mut l, old, invalid).is_err());
         }
+        let single = Control::Indicator(0xff);
+        assert!(single.read(&mut l).is_err());
+        l.pid = 0xb3;
+        let old = single.read(&mut l).unwrap();
+        assert!(single.change(&mut l, old, Value::Indicator(0)).is_err());
         assert!(writes.borrow().is_empty());
+        l.pid = 0x91;
         assert!(
             fast.change(&mut l, Value::Polling(1000), Value::Polling(8000))
                 .is_err()
@@ -7515,6 +7650,11 @@ mod tests {
                 let old = old.unwrap();
                 let new = match old {
                     Value::WindowsMode(_) => unreachable!("Physical selector is read only"),
+                    Value::ReceiverQuality(level) => {
+                        assert_eq!(level, 4);
+                        assert!(c.read_only());
+                        continue;
+                    }
                     Value::Seiren(..) => {
                         unreachable!("Broadcaster controls tested on their own route")
                     }

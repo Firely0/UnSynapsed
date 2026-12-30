@@ -281,9 +281,15 @@ fn main() -> eframe::Result {
                 }
                 let direct = catalog::polling::diagnostic::direct(pid);
                 let rows = if let Some(rx) = receiver {
-                    let (rows, info) = catalog::read_paired_mouse(pid, rx)?;
-                    println!("Paired mouse {pid:04X} via receiver {rx:04X}\n{info}");
-                    rows
+                    if pairing::fixed_children(rx).is_some() {
+                        let (rows, info) = catalog::read_fixed_child(pid, rx)?;
+                        println!("{info}");
+                        rows
+                    } else {
+                        let (rows, info) = catalog::read_paired_mouse(pid, rx)?;
+                        println!("Paired mouse {pid:04X} via receiver {rx:04X}\n{info}");
+                        rows
+                    }
                 } else if let Some(p) = direct {
                     let (rows, info) = catalog::polling::diagnostic::read(p, p.open_controls()?)?;
                     println!("Direct mouse connection {pid:04X}\n{info}");

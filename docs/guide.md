@@ -34,7 +34,7 @@ For a Raptor 27, search for the display ID to identify the video input. Use the 
 | 335 dashboard products on Windows and Linux | 332 have a setting write or pairing command. Three have separate actions for audio modes, fan sessions or a microphone display. Of 489 unambiguous connections, 415 have a hardware path. Check your specific connection, firmware and platform. |
 | 116 products | [Onboard profiles](#storing-profiles-on-the-device) on supported connections. 81 support multiple slots and 35 have one. Onboard macro storage is a separate capability on 76 models. |
 | 50 products | [Local playback](#local-playback) can replace selected controls while the app runs. Save starts playback after the device and output checks pass. |
-| 4 wireless receivers | The [pairing utility](../crates/engine/src/pairing.rs) checks paired devices and scans for compatible mice and keyboards in free slots. |
+| Wireless pairing | The [pairing utility](../crates/engine/src/pairing.rs) checks four receiver accessories and compatible original mouse and keyboard dongles. |
 | 7 Wi-Fi lights | [Local discovery and lighting](../crates/wifi/src/wifi/mod.rs) for Key Light Chroma and six Aether models. |
 | 66 catalog mouse models | Add and remove sensitivity stages on 96 wired or receiver connections. The editor also checks the range, step and independent X/Y support for each sensor. |
 | 45 catalog mouse models | Selected physical switches can be queried on compatible routes. Each write depends on successful DPI, switch inventory, layer and assignment reads on the connected device. |
@@ -52,8 +52,16 @@ For a Raptor 27, search for the display ID to identify the video input. Use the 
 | --- | ---: | ---: |
 | Mouse Dock V2 Pro | 17 | 9 |
 | Mouse Dock Pro | 11 | — |
-| HyperPolling Wireless Dongle | 17 | — |
+| HyperPolling Wireless Dongle | 17 | 3 |
 | HyperFlux V2 Hard Edition | 19 | 9 |
+
+The HyperPolling Wireless Dongle (`00B3`) pairs with **one device at a time**. Choose **Check receiver** to see which firmware is installed. Keyboard firmware supports the BlackWidow V4 Tenkeyless HyperSpeed and both sizes of the BlackWidow V4 Low-profile HyperSpeed at up to 4,000 Hz. To change the dongle between mouse and keyboard firmware, follow [Razer’s instructions](https://www.razer.com/newsroom/product-news/4000-hz-hyperpolling-expands-blackwidow). UnSynapsed checks both chips and leaves firmware updates to Razer.
+
+**Using a bundled dongle** · Open **Customize > HyperSpeed Multi-Device Pairing** on the original mouse or keyboard. The selector also lists original receivers connected over USB. Choose **Check receiver**. The original device keeps its slot. You can add one compatible device of the other kind. For example, a Viper V2 Pro and BlackWidow V3 Pro can share a receiver. Pro Click Mini and Pro Type Ultra use a separate pairing list.
+
+The choice of dongle matters. For example, when pairing a Naga V2 HyperSpeed and a BlackWidow V3 Pro, use the mouse dongle. A [Joro](https://www.razer.com/eu-en/gaming-keyboards/razer-joro) can join a compatible mouse dongle. If a device appears in Razer’s compatibility list only under an old or Bluetooth ID, UnSynapsed needs a matching radio ID before it can offer pairing.
+
+The [compatibility table](../crates/engine/src/pairing/original.rs) includes 166 candidate combinations across 32 original receivers. The app requires a match in both directions, a matching primary device and a two-slot report from the receiver. Hardware combinations are experimental. If the check fails, check for a firmware update for the specific model. A mouse that can pair with a dock may still come with a single-device dongle. See [Razer’s pairing guide](https://mysupport.razer.com/app/answers/detail/a_id/6188).
 
 Paired-device cards and the pairing utility show the same bundled model photos as the dashboard, including sleeping devices. If a photo is unavailable, a generic device icon is shown.
 
@@ -94,6 +102,7 @@ When a keyboard shares a **Mouse Dock V2 Pro** (`00F1`), the following mice can 
 | Basilisk V3 Pro 35K Xbox 25 Anniversary Edition | 1.0.5 |
 | Basilisk V4 Pro | 1.0.12 |
 | Basilisk V4 HyperSpeed | 1.0.16 |
+| Naga V3 Pro | 1.2.0 |
 
 When a Naga V3 Pro shares a Mouse Dock V2 Pro with a keyboard, the receiver may reject high-speed reads. If the pairing and profile stay the same and the mouse confirms a standard rate, **Performance** shows that rate as **Read only**. Polling changes, Smart Polling and the battery cap are unavailable on this connection. You can still edit local profiles. Refresh the device after changing the pairing.
 
@@ -102,6 +111,12 @@ On the Mouse Dock V2 Pro, both readings can show 8,000 Hz after reconnect while 
 **Low Power Mode** sets the battery percentage at which the mouse starts saving power. On mice with a 5–100% slider, select a live rate of 1,000 Hz or less before adjusting it. UnSynapsed saves the setting to the selected local profile and checks the device after a live change. Synapse can keep its own cached value. Close it before testing and use **Refresh** in UnSynapsed to check the mouse. Sleep time and low-battery lighting are separate settings.
 
 If the keyboard wheel scrolls, close Synapse and open **Customize → Volume wheel**. **Restore volume** clears both local Standard wheel overrides for that profile. If **Check keyboard mode** shows the keyboard is in software mode, review the active slot before choosing **Activate standalone**. For custom wheel playback, connect the keyboard directly or use its own receiver. A shared receiver can report both wheels as the same input.
+
+### Receiver indicators
+
+Connect the original USB receiver and open **Lighting > Receiver indicators**. On the DeathAdder V4 Pro, its Carbon Fiber Edition and the Viper V4 Pro, choose what the left, middle and right indicators show. Each can display battery level, connection quality, polling rate or DPI, or stay off. Viper V4 HyperSpeed uses the same editor when its receiver confirms all three settings.
+
+Connection quality updates with device scans while the receiver is open. The scale runs from 1/4 (red) to 4/4 (green). An unavailable reading does not change the indicator settings. When a dock or another receiver carries the mouse connection, the original receiver’s settings stay with that receiver.
 
 ### Add WiFi Device
 
@@ -129,7 +144,7 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
 
 - **Naga Epic Chroma** can report a 180-minute sleep timer. UnSynapsed shows it after two matching reads and leaves it alone on reconnect. The editor can set 1–15 minutes. If you change the timer, the editor cannot restore 180 minutes.
 - **Blade Pro (2014) and DeathStalker Ultimate** have ten programmable [Switchblade keys and an LCD trackpad](switchblade.md). Key assignments run locally. Open **Display** to send key icons or a trackpad image.
-- **Turret** mice and keyboards for Xbox One and Gears of War 5 can report battery level and charging over their individual USB cables. The shared receivers cannot identify a single battery. **BlackWidow V4 Low-profile HyperSpeed** and **Joro** have battery readings over USB and their receivers. If the reading is missing, wake the device and select **Refresh**.
+- **Turret** for Xbox One (0904) and Gears of War 5 (0A21) use one receiver for the mouse and keyboard. Wake each to see its own controls, battery level and charging status. Connecting one by cable leaves the other on the receiver. To check an Xbox One kit without writing settings, use `UnSynapsed --read-controls 0075 --via 0904` for the mouse and `UnSynapsed --read-controls 023E --via 0904` for the keyboard. **BlackWidow V4 Low-profile HyperSpeed** and **Joro** have battery readings over USB and their receivers. If the reading is missing, wake the device and select **Refresh**.
 - **Kraken Tournament Edition (2019)** needs its USB Audio Controller (`1532:0520`). Use **Mic** for sidetone and microphone level. Under **Sound**, select the system playback channel for Game or Chat when both are available. The physical controls adjust bass and Game/Chat balance. The analog headset alone has no USB settings. THX Spatial Audio processing requires separate software.
 - **BlackShark V3 and V3 Pro** can store EQ presets over supported wired and receiver connections. Under **Sound > Audio Equalizer**, check **Onboard EQ** if the headset reports that switch. Choosing a preset or editing a band turns the switch on. Reordering the preset list and opening a linked game leave the switch alone. If you see **Editing the local equalizer**, select **Read controls** before editing the headset. If a change fails, use **Copy device report** before another edit. The report can show which EQ step failed and whether the previous table was verified. A successful refresh alone does not confirm an edit.
 - **Spatial Audio** processes the demo and audio routed through UnSynapsed. It leaves the Windows spatial sound setting, including Dolby Atmos for Headphones, alone. For other audio, select a separate playback source and choose **Start local monitoring**. On Linux, you can also choose **Start app audio** and route the application to the UnSynapsed output. UnSynapsed does not install a system-wide THX driver.

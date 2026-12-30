@@ -55,6 +55,9 @@ impl Snapshot {
     pub fn update_polling(&mut self, reading: Option<PollingReading>) {
         self.save = None;
         self.hz = reading.and_then(PollingReading::live).map(|rate| rate.hz);
+        if !matches!(self.hz, Some(125 | 500 | 1000 | 2000)) {
+            self.shared_2k_peer = None;
+        }
         self.shared_hz = match reading {
             Some(PollingReading::SharedDock(hz)) => {
                 self.stored_hz = None;
@@ -206,6 +209,8 @@ pub struct Snapshot {
     pub stored_hz: Option<u16>,
     /// Standard selector zero on a shared dock. Never a writable high-speed read.
     pub shared_hz: Option<u16>,
+    /// Keyboard sharing a verified high-speed receiver when this mouse was read.
+    pub shared_2k_peer: Option<u16>,
     pub hz: Option<u16>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +564,9 @@ impl Link {
         });
         let p = &mut s.profile;
         if let Some(hz) = s.hz {
+            if self.pid == DOCK {
+                s.shared_2k_peer = self.shared_2k_peer(hz).ok().flatten();
+            }
             if self.polling_route().receiver_polling()
                 && s.slot != 0
                 && let Ok(saved) = self.rate_at(s.slot)

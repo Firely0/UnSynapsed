@@ -373,6 +373,27 @@ pub fn game_dock(mut before: impl FnMut(&[u8; 90]) -> ([u8; 7], Slot) + 'static)
     }))
 }
 
+pub fn receiver(pid: u16, slots: [u8; 7]) -> Link {
+    if pid != crate::pairing::HYPERPOLLING {
+        return Link { pid, ..dock(slots) };
+    }
+    let keyboard = slots[1..]
+        .chunks_exact(3)
+        .any(|s| crate::pairing::keyboard(u16::from_be_bytes([s[1], s[2]])));
+    let major = if keyboard { 3 } else { 2 };
+    let mut link = intercept(move |endpoint, d| {
+        assert_eq!(d[1], BASE);
+        endpoint.reply = match (d[6], d[7]) {
+            (0, 0xbf) => response(d, &slots),
+            (0, 0x87) => response(d, &[major, 1, 0, 0, major, 1, 0, 0]),
+            _ => panic!("Unexpected HyperPolling command"),
+        };
+        Ok(())
+    });
+    link.pid = pid;
+    link
+}
+
 pub fn dock(slots: [u8; 7]) -> Link {
     Link {
         pid: DOCK,
@@ -2003,6 +2024,70 @@ fn cleanup_allows_one_exact_unacknowledged_chunk_but_never_torn_or_unexpected_by
             assert_eq!(l.macro_ids().unwrap(), [1]);
         }
     }
+}
+
+#[test]
+fn naga_shared_dock_requires_live_2k_and_current_mouse_firmware() -> Result<()> {
+    use std::{cell::Cell, rc::Rc};
+
+    let firmware = Rc::new(Cell::new([1, 2, 0, 0]));
+    let peer = Rc::new(Cell::new(0x90));
+    let writes = Rc::new(Cell::new(0));
+    let mut l = intercept({
+        let firmware = firmware.clone();
+        let peer = peer.clone();
+        let writes = writes.clone();
+        move |m, d| {
+            match (d[6], d[7]) {
+                (0, 0xbf) => {
+                    assert_eq!(d[1], BASE);
+                    m.reply = response(d, &[2, 1, 0, 0xe8, 0, 2, peer.get()]);
+                }
+                (0, 0x87) => {
+                    assert_eq!((d[1], d[5]), (MOUSE, 4));
+                    m.reply = response(d, &firmware.get());
+                }
+                (0, 0x40) => {
+                    assert_eq!((d[1], d[5], d[8], d[9]), (MOUSE, 2, 0, 4));
+                    writes.set(writes.get() + 1);
+                    m.send(d)?;
+                }
+                _ => {
+                    assert!(d[7] >= 128);
+                    m.send(d)?;
+                }
+            }
+            Ok(())
+        }
+    });
+    let before = l.polling()?;
+    let snapshot = l.snapshot(true)?;
+    assert_eq!(snapshot.shared_2k_peer, Some(0x290));
+    assert_eq!(l.polling_limit()?, 2000);
+    for v in [[1, 1, 99, 0], [0, 2, 0, 0], [2, 255, 0, 0], [255; 4]] {
+        firmware.set(v);
+        assert_eq!(l.polling_limit()?, 1000);
+        assert!(l.set_rate(before, 2000).is_err());
+    }
+    firmware.set([1, 2, 0, 0]);
+    assert!(l.set_rate(before, 4000).is_err());
+    assert!(l.set_rate(before, 8000).is_err());
+    assert!(
+        l.set_rate_guarded(before, 2000, |_| {
+            peer.set(0x5c);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(writes.get(), 0);
+    assert_eq!(l.set_rate(before, 2000)?.hz, 2000);
+    assert_eq!(writes.get(), 1);
+    let live = l.snapshot(true)?;
+    assert_eq!(
+        (live.shared_2k_peer, live.hz, live.stored_hz),
+        (Some(0x25c), Some(2000), Some(1000))
+    );
+    Ok(())
 }
 
 #[test]

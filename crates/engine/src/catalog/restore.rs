@@ -739,6 +739,9 @@ impl Request {
         if lighting_blocked() {
             self.skip_lighting();
         }
+        if master.pid != unit.pid {
+            self.fields.retain(|(c, _)| !c.original_receiver_only());
+        }
         let unavailable = |c: Control| busy(c) || c.device_lighting() && lighting_blocked();
         let slot = self.slot.clone();
         let buttons = self

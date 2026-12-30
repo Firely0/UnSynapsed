@@ -262,7 +262,7 @@ impl Session {
                 && self.device_lighting_allowed(pid)
                 && self.usb.contains(&master)
                 && (receiver.is_none()
-                    || (!self.usb.contains(&pid) && crate::pairing::supports(master, pid))),
+                    || (!self.usb.contains(&pid) && crate::pairing::carries(master, pid))),
             "Lighting connection changed"
         );
         #[cfg(windows)]

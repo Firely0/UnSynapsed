@@ -109,7 +109,7 @@ pub fn starting_value(pid: u16, c: Control) -> Option<Value> {
             Value::Tracking(super::calibration::Family::for_pid(pid)?.fallback(false))
         }
         Control::SwitchOptimization => Value::SwitchOptimization(false),
-        Control::ReceiverLeds => Value::ReceiverLeds([1, 2, 3]),
+        Control::ReceiverLeds => Value::ReceiverLeds([2, 1, 3]),
         Control::Kraken { rgb: true } => Value::Effect(0, [0; 3]),
         _ => return None,
     })

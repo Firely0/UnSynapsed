@@ -490,7 +490,17 @@ impl Browser {
                 }
                 self.plates = data.plates;
                 if let Some(pid) = self.selected {
-                    for (control, value, _) in &mut self.readings {
+                    for (control, value, edit) in &mut self.readings {
+                        if *control == Control::ReceiverQuality {
+                            *edit = data
+                                .receiver_quality
+                                .get(&pid)
+                                .filter(|_| !self.radios.contains_key(&pid))
+                                .copied()
+                                .map(Value::ReceiverQuality);
+                            *value =
+                                edit.ok_or_else(|| "Connection quality unavailable".to_owned());
+                        }
                         // An inventory GET cannot confirm that an earlier
                         // temporary mode switch was restored. Keep that
                         // warning until the user rereads the controls.
@@ -1198,7 +1208,7 @@ impl App {
             }
             return;
         }
-        if crate::pairing::RECEIVERS.iter().any(|r| r.0 == pid) {
+        if crate::pairing::is_receiver(pid) && !self.hardware.radios.contains_key(&pid) {
             self.receiver_summary(ui, pid);
             if command(ui, tr("Open Pairing Utility")).clicked() {
                 self.pair.receiver_for(pid);
@@ -1250,6 +1260,28 @@ impl App {
         });
         wireless::compatible_receivers(ui, p.model);
         if p.variant == "Shared" {
+            if let Some(children) = crate::pairing::fixed_children(pid) {
+                for id in children {
+                    let device = &PRODUCTS[&id];
+                    if ui
+                        .selectable_label(
+                            false,
+                            format!(
+                                "{}  ·  {}",
+                                device.name,
+                                self.hardware.connection_info(device)
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.hardware.select(id);
+                    }
+                }
+                if online && !self.hardware.radios.values().any(|&rx| rx == pid) {
+                    caption(ui, tr("Wake the paired device and refresh."));
+                }
+                return;
+            }
             caption(
                 ui,
                 if p.bluetooth_address() {
@@ -1945,6 +1977,20 @@ impl App {
                             next: *edit,
                         }));
                     }
+                    return;
+                }
+                if let Value::ReceiverQuality(q) = *old {
+                    let tint = match q {
+                        1 => Color32::RED,
+                        2 => Color32::from_rgb(255, 127, 0),
+                        3 => Color32::YELLOW,
+                        _ => Color32::GREEN,
+                    };
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 6., tint);
+                        ui.label(control_value(*old));
+                    });
                     return;
                 }
                 if !menu && !matches!(c, Control::Threshold(_)) {
@@ -3501,6 +3547,7 @@ pub(crate) fn control_group(c: Control) -> &'static str {
             "Polling Rate"
         }
         Control::Threshold(_) => "Low Power Mode",
+        Control::ReceiverQuality => Control::ReceiverLeds.label(),
         Control::FluxIndicator(_) | Control::FluxColor => "Power Indicator",
         Control::Indicator(_) => "LED Indicator",
         Control::Surface => "Mouse Mat Surface Calibration",
@@ -6418,6 +6465,26 @@ mod tests {
     }
 
     #[test]
+    fn shared_naga_polling_proof_expires_on_a_different_keyboard_or_failed_read() {
+        use unsynapsed_engine::{pairing::Inventory, simulation};
+        let mut app = App::workspace(&Context::default());
+        app.pid = DOCK;
+        app.online = true;
+        app.hardware.shared_dock = true;
+        app.snap.shared_2k_peer = Some(0x290);
+        assert_eq!(app.mouse_rates().last(), Some(&1000));
+        for (peer, limit) in [(0x90, 2000), (0x5c, 1000), (0x90, 2000)] {
+            let mut dock = simulation::dock([2, 1, 0, 0xe8, 0, 2, peer]);
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, Inventory::read(&mut dock).unwrap());
+            assert_eq!(app.mouse_rates().last(), Some(&limit));
+        }
+        app.snap.update_polling(None);
+        assert_eq!(app.mouse_rates().last(), Some(&1000));
+    }
+
+    #[test]
     fn shared_basilisk_polling_only_offers_two_khz_after_live_discovery() {
         use crate::catalog::polling;
         let pid = 0xe3;
@@ -7060,6 +7127,37 @@ mod tests {
         editing.refresh(scan(vec![0x296, 0x298]), false);
         assert_eq!(editing.selected, Some(0x296));
         assert_eq!(editing.readings[0].2, Some(Value::Sleep(600)));
+    }
+
+    #[test]
+    fn receiver_signal_refresh_expires_without_clobbering_an_indicator_edit() {
+        let mut browser = Browser::default();
+        let scan = |signal: Option<u8>| {
+            Ok(crate::worker::Inventory {
+                usb: vec![0xe6],
+                receiver_quality: signal.into_iter().map(|q| (0xe6, q)).collect(),
+                ..Default::default()
+            })
+        };
+        browser.refresh(scan(None), true);
+        browser.received(
+            0xe6,
+            Ok(vec![
+                (Control::ReceiverLeds, Ok(Value::ReceiverLeds([2, 1, 3]))),
+                (Control::ReceiverQuality, Ok(Value::ReceiverQuality(1))),
+            ]),
+        );
+        let edit = Some(Value::ReceiverLeds([2, 1, 4]));
+        browser.readings[0].2 = edit;
+        for q in [Some(3), None, Some(4)] {
+            browser.refresh(scan(q), false);
+            assert_eq!(browser.readings[0].2, edit);
+            assert_eq!(
+                browser.readings[1].1.as_ref().ok().copied(),
+                q.map(Value::ReceiverQuality)
+            );
+            assert_eq!(browser.readings[1].2, q.map(Value::ReceiverQuality));
+        }
     }
 
     #[test]

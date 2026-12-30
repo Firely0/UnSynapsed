@@ -91,15 +91,13 @@ impl Take {
         Ok(())
     }
     #[cfg(target_os = "linux")]
-    pub fn sources_ready(&self, present: impl Fn(crate::catalog::units::Unit) -> bool) -> bool {
+    pub fn sources_ready(
+        &self,
+        present: impl Fn(crate::catalog::units::Unit, bool) -> bool,
+    ) -> bool {
         self.wayland.as_ref().is_none_or(|w| {
-            [
-                w.sources.keys.filter(|_| !self.keys.is_empty()),
-                w.sources.mouse,
-            ]
-            .into_iter()
-            .flatten()
-            .all(present)
+            (self.keys.is_empty() || w.sources.keys.is_some_and(|u| present(u, false)))
+                && w.sources.mouse.is_none_or(|u| present(u, true))
         })
     }
     pub fn stop_trigger(&self) -> Option<(Chord, Instant)> {
@@ -341,9 +339,9 @@ mod tests {
         assert!(take.select_sources(sources).is_err());
         take.program = Some("/games/arena".into());
         take.select_sources(sources).unwrap();
-        assert!(take.sources_ready(|u| Some(u) == sources.keys));
+        assert!(take.sources_ready(|u, mouse| !mouse && Some(u) == sources.keys));
         let replacement = crate::catalog::units::Unit::new(0x0228, b"board", 2);
-        assert!(!take.sources_ready(|u| u == replacement));
+        assert!(!take.sources_ready(|u, _| u == replacement));
         let w = take.wayland.as_mut().unwrap();
         assert!(w.input.is_none());
         w.wheel.add(true, 60, 120);

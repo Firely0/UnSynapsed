@@ -19,7 +19,8 @@ impl Session {
                 && Some(unit) == self.arrival(receiver)
                 && !unit.bluetooth
                 && unit.pid == receiver
-                && removing.is_none_or(|pid| slots.devices().any(|d| d.pid == pid)),
+                && removing
+                    .is_none_or(|pid| pid != receiver && slots.devices().any(|d| d.pid == pid)),
             "Check the receiver again."
         );
         anyhow::ensure!(

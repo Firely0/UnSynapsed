@@ -15,6 +15,9 @@ fn audio_interface(p: &Product) -> Option<i32> {
 
 pub fn interface(pid: u16) -> Option<i32> {
     let product = PRODUCTS.get(&pid)?;
+    if crate::pairing::fixed_children(pid).is_some() {
+        return Some(0);
+    }
     if product.bluetooth || product.variant == "Shared" {
         return None;
     }
@@ -114,7 +117,7 @@ fn direct_rule(pid: u16) -> String {
 }
 
 fn pairing_receiver(pid: u16) -> bool {
-    crate::pairing::RECEIVERS.iter().any(|r| r.0 == pid)
+    crate::pairing::is_receiver(pid)
 }
 
 /// Protocol 2.5 scan notifications are on interface 1. This can carry
@@ -296,7 +299,9 @@ mod tests {
                 continue;
             };
             let normal = commands(pid).unwrap();
-            assert!(found.contains(&pid));
+            // The optional bulk rule is intentionally limited to accessories.
+            // Bundled receivers get an individual command for the selected ID.
+            assert_eq!(found.contains(&pid), !crate::pairing::original::host(pid));
             assert!(pairing.contains(&format!(r#"ATTRS{{idProduct}}=="{pid:04x}""#)));
             assert!(pairing.contains(r#"ATTRS{bInterfaceNumber}=="01""#));
             assert!(pairing.contains(&format!("70-unsynapsed-{pid:04x}-pairing.rules")));
@@ -321,10 +326,12 @@ mod tests {
             (0x0568, 4),
             (0x00e8, 3),
             (0x00f1, 3),
+            (0x0904, 0),
+            (0x0a21, 0),
         ] {
             assert_eq!(interface(pid), Some(expected));
         }
-        for pid in [0x0572, 0x0116, 0xffff] {
+        for pid in [0x0572, 0x0116, 0x0a65, 0xffff] {
             assert!(commands(pid).is_none());
         }
         for p in PRODUCTS.values() {
@@ -332,7 +339,7 @@ mod tests {
                 assert!(p.interface.is_none() && !p.dedicated());
                 continue;
             };
-            assert!(!p.bluetooth && p.variant != "Shared");
+            assert!(!p.bluetooth && (p.variant != "Shared" || matches!(p.pid, 0x0904 | 0x0a21)));
             let index = interface(p.pid).unwrap();
             assert!((0..=6).contains(&index));
             assert!(rule.contains(&format!(r#"ATTRS{{bInterfaceNumber}}=="{index:02x}""#)));

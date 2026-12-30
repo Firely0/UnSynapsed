@@ -5,7 +5,9 @@ pub mod commands;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod macos;
 use crate::model::*;
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(target_os = "macos"))]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use std::{thread, time::Duration};
 pub trait Transport {
     fn mixer_effect(
@@ -338,6 +340,12 @@ impl std::fmt::Display for RegionsUnavailable {
     }
 }
 impl std::error::Error for RegionsUnavailable {}
+enum ReplyData {
+    Declared,
+    AllowEmptyDockButton,
+    HyperPollingChips,
+}
+
 impl Link {
     pub fn connect(pid: u16) -> Result<Self> {
         let r = ROUTES
@@ -358,7 +366,19 @@ impl Link {
         Ok(())
     }
     pub fn request(&mut self, tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<Vec<u8>> {
-        self.exchange(tx, (class, op), len, args, false, None)
+        self.exchange(tx, (class, op), len, args, ReplyData::Declared, None)
+    }
+
+    // This receiver declares the first four bytes while populating the
+    // second chip's version in the same checksummed feature report.
+    pub(super) fn hyperpolling_chips(&mut self) -> Result<[u8; 8]> {
+        ensure!(
+            self.pid == crate::pairing::HYPERPOLLING && self.io.paired_receiver().is_none(),
+            "Unsupported connection"
+        );
+        let data = self.exchange(BASE, (0, 0x87), 4, &[], ReplyData::HyperPollingChips, None)?;
+        data.try_into()
+            .map_err(|_| anyhow::anyhow!("Incomplete firmware version"))
     }
     /// Track a live button SET only when the transport can forward it.
     /// A lost reply and a receiver declining the write need different recovery.
@@ -367,7 +387,7 @@ impl Link {
         args: &[u8; 10],
         written: &std::cell::Cell<bool>,
     ) -> Result<()> {
-        self.exchange(MOUSE, (2, 12), 10, args, false, Some(written))?;
+        self.exchange(MOUSE, (2, 12), 10, args, ReplyData::Declared, Some(written))?;
         Ok(())
     }
     /// A single, fixed seat haptics preview. Like Chroma rows, stream
@@ -442,7 +462,12 @@ impl Link {
         Ok(())
     }
     pub(super) fn assignment_sample(&mut self, address: &[u8; 3], strict: bool) -> Result<Vec<u8>> {
-        self.exchange(MOUSE, (2, 0x8c), 10, address, !strict, None)
+        let data = if strict {
+            ReplyData::Declared
+        } else {
+            ReplyData::AllowEmptyDockButton
+        };
+        self.exchange(MOUSE, (2, 0x8c), 10, address, data, None)
     }
     fn exchange(
         &mut self,
@@ -450,9 +475,11 @@ impl Link {
         (class, op): (u8, u8),
         len: u8,
         args: &[u8],
-        allow_empty: bool,
+        data: ReplyData,
         written: Option<&std::cell::Cell<bool>>,
     ) -> Result<Vec<u8>> {
+        let tx = crate::pairing::turret::address(self)
+            .unwrap_or_else(|| crate::pairing::original::control_address(self, tx, class, op));
         let cmd = packet(tx, class, op, len, args)?;
         // Includes linked profiles and restores, which can outlive a UI read.
         // The slider query is itself a GET. Acquire any report gate afterwards.
@@ -472,7 +499,10 @@ impl Link {
         // layer can echo layer 1 with the checksum for layer 0. Accept only
         // this exact empty frame on three separate GETs. Strict reads (in
         // particular macro deletion) always require a valid original frame.
-        let empty = if allow_empty && self.pid == DOCK && matches!(args, [0..=5, 128, 1]) {
+        let empty = if matches!(data, ReplyData::AllowEmptyDockButton)
+            && self.pid == DOCK
+            && matches!(args, [0..=5, 128, 1])
+        {
             let mut reply = packet(MOUSE, 2, 0x8c, 10, &[args[0], 128, 0])?;
             reply[0] = 2;
             reply[10] = 1;
@@ -684,6 +714,10 @@ impl Link {
                         } else if EDIT_WRITE.get() == Some(EditWrite::Attempted) {
                             EDIT_WRITE.set(Some(EditWrite::Acknowledged));
                         }
+                        if matches!(data, ReplyData::HyperPollingChips) {
+                            ensure!(matches!(b[5], 4 | 8 | 80), "Incomplete firmware version");
+                            return Ok(b[8..16].to_vec());
+                        }
                         return Ok(reply.to_vec());
                     }
                     3 if (class, op) == (5, 0x88) && args == [1, 0, 0] => {
@@ -728,33 +762,16 @@ impl Link {
     }
     /// Check the actual receiver before arming a rule or writing a rate.
     /// A sleeping second device still occupies a radio slot.
-    pub fn polling_limit(&mut self) -> Result<u16> {
+    pub(crate) fn polling_peer(&mut self) -> Result<Option<u16>> {
         if self.pid != DOCK {
-            return Ok(u16::MAX);
+            return Ok(None);
         }
         let list = commands::PAIRED_DEVICES.read_on(self, BASE, 80, &[])?;
         ensure!(
             paired(&list, DONGLE),
             "Dock has no matching awake mouse. Check pairing and wake the mouse"
         );
-        Ok(crate::catalog::polling::limit(
-            self.pid,
-            None,
-            !alone(&list, DONGLE),
-        ))
-    }
-    pub(crate) fn check_polling_link(&mut self, hz: u16) -> Result<()> {
-        let limit = self.polling_limit()?;
-        ensure!(
-            hz <= limit,
-            "Rates above 1,000 Hz require the mouse to be the only device paired to this dock"
-        );
-        if self.pid == DOCK && limit == 1000 {
-            // A readable saved bank alone must never authorize a stored
-            // write when selector zero rejects high-speed polling (#40).
-            self.polling().context("Cannot verify polling")?;
-        }
-        Ok(())
+        Ok(peer(&list, DONGLE))
     }
     pub fn verify(&mut self) -> Result<()> {
         if let Some(expected) = route(self.pid).paired() {
@@ -777,13 +794,12 @@ impl Link {
 }
 // Polling does not need the empty slots that a pairing review requires.
 // Accept either a single listed mouse or a mouse and an empty record.
-fn alone(a: &[u8], expected: u16) -> bool {
-    paired(a, expected)
-        && a[1..1 + 3 * usize::from(a[0])]
-            .chunks_exact(3)
-            .filter(|row| *row != [0, 255, 255])
-            .count()
-            == 1
+// Called only on a checked list. A sleeping keyboard still shares bandwidth.
+fn peer(a: &[u8], expected: u16) -> Option<u16> {
+    a[1..1 + 3 * usize::from(a[0])]
+        .chunks_exact(3)
+        .map(|row| u16::from_be_bytes([row[1], row[2]]))
+        .find(|&id| id != expected && id != u16::MAX)
 }
 fn paired(a: &[u8], expected: u16) -> bool {
     let Some(&n) = a.first() else { return false };
@@ -807,7 +823,7 @@ fn paired(a: &[u8], expected: u16) -> bool {
                 return false;
             }
             found = true;
-        } else if !crate::pairing::keyboard(id) {
+        } else if !crate::pairing::keyboard(id) || !crate::pairing::supports(DOCK, id) {
             return false;
         }
     }
@@ -1216,6 +1232,7 @@ mod tests {
 
     #[test]
     fn reject_other_mice() {
+        let alone = |a: &[u8], id| paired(a, id) && peer(a, id).is_none();
         assert!(alone(&[1, 1, 0, 232], DONGLE));
         assert!(alone(&[2, 1, 0, 232, 0, 255, 255], DONGLE));
         assert!(alone(&[2, 0, 255, 255, 1, 0, 232], DONGLE));
@@ -1225,6 +1242,9 @@ mod tests {
         assert!(paired(&[2, 1, 0, 232, 0, 255, 255], DONGLE));
         assert!(paired(&[2, 1, 2, 0x5c, 1, 0, 232], DONGLE));
         assert!(paired(&[2, 1, 0, 232, 0, 2, 0x71], DONGLE));
+        for id in [0x7b, 0xf5] {
+            assert!(!paired(&[2, 1, 0, 232, 1, 2, id], DONGLE));
+        }
         assert!(!paired(&[2, 1, 0, 232, 1, 0, 0xa8], DONGLE));
         for input in [
             &[1, 1, 0, 168][..],

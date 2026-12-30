@@ -71,8 +71,13 @@ def usb_alias(c, kind):
 def pairing_features(c):
     if not c["pairing_receiver"]:
         return []
+    if c.get("pairing_by_firmware") and c.get("mouse_pairing") and c.get("keyboard_pairing"):
+        return ["Mouse or keyboard pairing (firmware dependent)"]
     # Earlier native inventories only identified mouse pairing.
-    return ["Mouse pairing", "Keyboard pairing"] if c.get("keyboard_pairing") else ["Mouse pairing"]
+    features = ["Mouse pairing"] if c.get("mouse_pairing", True) else []
+    if c.get("keyboard_pairing"):
+        features.append("Keyboard pairing")
+    return features
 
 
 def snap_tap(names, access, backend=UNREPORTED):
@@ -270,6 +275,10 @@ def extra_route(pid, shared, desc, record):
         path["kind"] = "Bluetooth"
     if shared and (record["input_test"] or record["has_controls"] or record["desktop_inputs"]):
         raise ValueError(f"Ambiguous control route for {pid}")
+    if "fixed_children" in record:
+        if path["kind"] != "Shared ID" or record["connection"] != f"USB 1532:{pid}":
+            raise ValueError(f"Invalid shared receiver {pid}")
+        path["children"] = record["fixed_children"]
     if record["input_test"]:
         path.update(access="read", features=["Optional input test (read only)"])
     elif not record["has_controls"]:
@@ -356,6 +365,7 @@ def load(source, platform, records, art, notes):
             or not set(notes) <= set(pids)):
         raise ValueError(f"Connection inventory mismatch for {platform}")
     check_components(models, pids)
+    link_fixed_receivers(models)
     by_pid = {p["pid"]: m for m in models for p in m["paths"]}
     for model in models:
         for path in model["paths"]:
@@ -368,6 +378,27 @@ def load(source, platform, records, art, notes):
     print(platform,
           doc["products"], "products,", len(extras), "additional IDs,", len(pids), "total connections")
     return models
+
+
+def link_fixed_receivers(models):
+    """Show both child editors. The radio itself has no controls."""
+    routes = {p["pid"]: (m, p) for m in models for p in m["paths"]}
+    for pid, (_, path) in routes.items():
+        if "children" not in path:
+            continue
+        ids = path["children"]
+        if not isinstance(ids, list) or len(ids) != 2:
+            raise ValueError(f"Expected a mouse and keyboard for {pid}")
+        path["children"] = []
+        for family, child in zip(("Mouse", "Keyboard"), ids):
+            if not isinstance(child, str) or child not in routes:
+                raise ValueError(f"Unknown device for {pid}")
+            model, route = routes[child]
+            if (model["family"] != family or model["id"] != child or "extra" in model
+                    or "fixedReceiver" in route):
+                raise ValueError(f"Ambiguous {family} for {pid}")
+            path["children"].append(dict(pid=child, name=model["name"]))
+            route["fixedReceiver"] = pid
 
 
 def check_components(models, pids):

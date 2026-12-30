@@ -212,6 +212,7 @@ pub struct Inventory {
     pub paired_routes: std::collections::BTreeSet<u16>,
     pub plates: std::collections::BTreeMap<u16, u8>,
     pub battery: std::collections::BTreeMap<u16, crate::catalog::Battery>,
+    pub receiver_quality: BTreeMap<u16, u8>,
 }
 impl Inventory {
     pub fn dock_slots(&self) -> Option<crate::pairing::Inventory> {
@@ -447,7 +448,7 @@ pub fn smart_dimming_arrival(
         && unit != unit.persistent()
         && connected.iter().filter(|&&id| id == master).count() == 1
         && crate::catalog::smart_dimming::available(pid, receiver)
-        && receiver.is_none_or(|id| crate::pairing::supports(id, pid)))
+        && receiver.is_none_or(|id| crate::pairing::carries(id, pid)))
     .then_some(unit)
 }
 
@@ -2514,7 +2515,7 @@ impl Session {
                 && self.usb.contains(&unit.pid)
                 && self.arrival(pid) == Some(unit)
                 && receiver.is_none_or(|master| {
-                    !self.usb.contains(&pid) && crate::pairing::supports(master, pid)
+                    !self.usb.contains(&pid) && crate::pairing::carries(master, pid)
                 })
                 && match &request.job {
                     Job::Backlight(_) => {
@@ -2850,7 +2851,13 @@ impl Session {
         self.shared_dock = shared_dock;
         self.reconcile_device_lighting();
         let mut battery = std::collections::BTreeMap::new();
+        let mut receiver_quality = BTreeMap::new();
         for &pid in &devices {
+            if !radios.contains_key(&pid)
+                && let Some(q) = self.extra.receiver_quality(pid)
+            {
+                receiver_quality.insert(pid, q);
+            }
             if let Ok(power) = self.extra.battery(pid, &radios) {
                 battery.insert(pid, power);
             }
@@ -2920,6 +2927,7 @@ impl Session {
             shared_dock,
             receiver_slots,
             battery,
+            receiver_quality,
             paired_routes,
         };
         self.retire_missing_dock_mouse(&inventory);

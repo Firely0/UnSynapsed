@@ -897,6 +897,7 @@ impl App {
         self.snap.battery = None;
         self.snap.charging = crate::catalog::Charge::Unavailable;
         self.snap.shared_hz = None;
+        self.snap.shared_2k_peer = None;
         self.snap.rules.clear();
         self.writes = Default::default();
         if matches!(

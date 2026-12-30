@@ -111,7 +111,7 @@ impl App {
             return None;
         }
         let master = self.hardware.radios.get(&pid).copied().unwrap_or(pid);
-        if master != pid && (!unique(master) || !crate::pairing::supports(master, pid)) {
+        if master != pid && (!unique(master) || !crate::pairing::carries(master, pid)) {
             return None;
         }
         let unit = self.hardware.arrival(pid)?;

@@ -161,9 +161,9 @@ pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
                 PRODUCTS
                     .get(&radio)
                     .is_some_and(|device| device.model == p.model)
-                    && crate::pairing::RECEIVERS
-                        .iter()
-                        .any(|&(receiver, _)| crate::pairing::supports(receiver, radio))
+                    && (crate::pairing::original::host(radio)
+                        || crate::pairing::receivers()
+                            .any(|&(receiver, _)| crate::pairing::supports(receiver, radio)))
             })
 }
 

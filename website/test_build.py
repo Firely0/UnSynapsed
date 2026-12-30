@@ -123,6 +123,28 @@ class SnapTapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build.extra_route("0A65", True, desc, record | dict(has_controls=True))
 
+    def test_fixed_receiver_links_to_both_editors_without_claiming_controls(self):
+        record = dict(transport="Shared", connection="USB 1532:0904", reports="Identification only",
+                      input_test=False, has_controls=False, desktop_inputs=[], fixed_children=["0075", "023E"])
+
+        def kit(ids):
+            route = build.extra_route("0904", True, record["reports"], record | dict(fixed_children=ids))
+            models = [dict(id=i, name=f, family=f, paths=[dict(pid=i)]) for i, f in
+                      [("0075", "Mouse"), ("023E", "Keyboard")]]
+            build.link_fixed_receivers(models + [dict(paths=[route])])
+            return route, models
+
+        receiver, models = kit(record["fixed_children"])
+        self.assertEqual(receiver["access"], "id")
+        self.assertEqual([c["pid"] for c in receiver["children"]], ["0075", "023E"])
+        for model in models:
+            self.assertEqual(model["paths"][0]["fixedReceiver"], "0904")
+        for bad in [[], ["023E", "0075"], ["0075", "0075"], ["0075", "9999"]]:
+            with self.assertRaises(ValueError):
+                kit(bad)
+        with self.assertRaises(ValueError):
+            build.extra_route("0A65", True, record["reports"], record | dict(connection="Bluetooth 0A65"))
+
     def test_legacy_bluetooth_keeps_its_transport_and_software_only_access(self):
         records = [["0206", "0206", "BLE", "Keyboard", "Turret Keyboard"],
                    ["0014", "0013", "Bluetooth", "Mouse", "Orochi 2011"]]
@@ -191,11 +213,17 @@ class DisplayTests(unittest.TestCase):
     def test_keyboard_pairing_requires_an_explicit_receiver_capability(self):
         receiver = dict(pairing_receiver=True)
         self.assertEqual(build.pairing_features(receiver), ["Mouse pairing"])
+        self.assertEqual(build.pairing_features(dict(receiver, pairing_by_firmware=True,
+                                                     mouse_pairing=True, keyboard_pairing=True)),
+                         ["Mouse or keyboard pairing (firmware dependent)"])
         self.assertEqual(build.pairing_features(dict(receiver, keyboard_pairing=False)),
                          ["Mouse pairing"])
         self.assertEqual(build.pairing_features(dict(receiver, keyboard_pairing=True)),
                          ["Mouse pairing", "Keyboard pairing"])
         self.assertEqual(build.pairing_features(dict(pairing_receiver=False, keyboard_pairing=True)), [])
+        self.assertEqual(build.pairing_features(dict(receiver, mouse_pairing=False, keyboard_pairing=True)),
+                         ["Keyboard pairing"])
+        self.assertEqual(build.pairing_features(dict(receiver, mouse_pairing=False)), [])
 
     def test_display_stands_retain_the_usb_address_from_the_native_audit(self):
         for pid in ["0F12", "0F28"]:

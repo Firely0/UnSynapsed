@@ -1325,7 +1325,7 @@ impl App {
                             .hint_text("game.exe, another.exe"),
                     );
                     ui.label(tr("Polling rate in game"));
-                    let supported = self.hardware.mouse_rates(self.pid);
+                    let supported = self.mouse_rates();
                     let selected = self.p.edit_rate(self.pid, true);
                     if let Some(hz) =
                         hardware::rate_choices(ui, supported, u16::MAX, Some(*selected))

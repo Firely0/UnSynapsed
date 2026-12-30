@@ -176,8 +176,6 @@ fn connection(p: &Product) -> Value {
         "import": crate::synapse::profiles::can_import(p) || dedicated.is_some(),
         "wifi": crate::catalog::room_lights::supported(p.pid),
         "hue_bridge": p.pid == 0x301,
-        "pairing_receiver": crate::pairing::RECEIVERS.iter().any(|x| x.0 == p.pid),
-        "keyboard_pairing": p.keyboard_pairing(),
         "controls": p.controls.iter().map(|c| c.label()).collect::<Vec<_>>(),
         "reports": p.support(),
         "editable_inputs": inputs.len(),
@@ -275,6 +273,16 @@ fn add_media_features(p: &Product, result: &mut Value) {
 }
 
 fn add_connection_details(p: &Product, result: &mut Value) {
+    if let Some(children) = crate::pairing::fixed_children(p.pid) {
+        result["fixed_children"] = json!(children.map(|id| format!("{id:04X}")));
+    }
+    result["pairing_receiver"] = crate::pairing::is_receiver(p.pid).into();
+    result["keyboard_pairing"] = p.keyboard_pairing().into();
+    result["pairing_by_firmware"] = (p.pid == crate::pairing::HYPERPOLLING).into();
+    result["mouse_pairing"] = crate::pairing::MICE
+        .iter()
+        .any(|m| crate::pairing::supports(p.pid, m.0))
+        .into();
     let a = p.assignment_support();
     if a.inputs > 0 {
         result["assignment_support"] = json!({
@@ -733,17 +741,34 @@ mod tests {
             (0x00f1, true),
             (0x00cf, true),
             (0x00a4, false),
-            (0x00b3, false),
+            (0x00b3, true),
         ] {
             let receiver = connection(&PRODUCTS[&pid]);
             assert_eq!(receiver["pairing_receiver"], true);
             assert_eq!(receiver["keyboard_pairing"], keyboard);
             let labels = receiver["reports"].as_str().unwrap();
+            assert_eq!(receiver["pairing_by_firmware"], pid == 0x00b3);
+            if pid == 0x00b3 {
+                assert!(labels.contains("Mouse or keyboard pairing"));
+                assert!(!labels.contains("Multi-Device Pairing"));
+                continue;
+            }
             assert_eq!(labels.contains("Keyboard + mouse"), keyboard);
             assert_eq!(labels.contains("Multi-Device Pairing"), keyboard);
             assert_eq!(labels.contains("Mouse pairing"), !keyboard);
         }
-        for pid in [0x00e8, 0x025c] {
+        for (pid, keyboard) in [
+            (0x00e8, true),
+            (0x025c, false),
+            (0x009a, true),
+            (0x027b, false),
+        ] {
+            let receiver = connection(&PRODUCTS[&pid]);
+            assert_eq!(receiver["pairing_receiver"], true);
+            assert_eq!(receiver["keyboard_pairing"], keyboard);
+            assert_eq!(receiver["mouse_pairing"], !keyboard);
+        }
+        for pid in [0x00c1, 0x025a] {
             let child = connection(&PRODUCTS[&pid]);
             assert_eq!(child["pairing_receiver"], false);
             assert_eq!(child["keyboard_pairing"], false);

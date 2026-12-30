@@ -671,10 +671,7 @@ impl App {
             && let Some(key) = self.library.mouse_slot(self.snap.slot)
             && let Some(p) = self.selected_profile(Target::Mouse)
             && let Some(live) = self.snap.hz
-            && self
-                .hardware
-                .mouse_rates(self.pid)
-                .contains(&p.rates(self.pid)[0])
+            && self.mouse_rates().contains(&p.rates(self.pid)[0])
             && (p.smart
                 || p.eco
                 || (self.snap.stored_hz.is_some()

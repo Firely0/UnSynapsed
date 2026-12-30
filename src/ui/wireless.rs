@@ -6,7 +6,9 @@ pub(super) use hue::HueSettings;
 mod lighting;
 mod room;
 use crate::chroma::Feed;
-use crate::pairing::{Inventory as Radios, KEYBOARDS, Kind, MICE, RECEIVERS, supports};
+use crate::pairing::{
+    Inventory as Radios, KEYBOARDS, Kind, MICE, RECEIVERS, original, receivers, supports,
+};
 
 // Consent belongs to the running area or lamp, never to an IP address,
 // a saved effect or a future connection. No worker request on toggle.
@@ -84,8 +86,14 @@ impl PairDialog {
     pub(super) fn busy(&self) -> bool {
         self.open || self.pairing.is_some() || self.checking || self.removing
     }
-    pub fn open_for_connected(&mut self, connected: &[u16]) {
-        let mut receivers = RECEIVERS.iter().filter(|r| connected.contains(&r.0));
+    pub fn open_for_connected(&mut self, browser: &hardware::Browser, pid: u16) {
+        let physical = |id| browser.connected.contains(&id) && !browser.radios.contains_key(&id);
+        let host = browser.radios.get(&pid).copied().unwrap_or(pid);
+        if physical(host) && crate::pairing::is_receiver(host) {
+            self.receiver_for(host);
+            return;
+        }
+        let mut receivers = receivers().filter(|r| physical(r.0));
         let selected = match (receivers.next(), receivers.next()) {
             (Some(&(id, _)), None) => id,
             _ => 0,
@@ -249,6 +257,16 @@ fn radio_name(pid: u16) -> &'static str {
 // Compatibility belongs to the model, including its cable and Bluetooth
 // pages. These names must never become selectable connections on their own.
 pub(super) fn compatible_receivers(ui: &mut Ui, model: u16) {
+    if let Some(id) = crate::pairing::fixed_receiver(model) {
+        caption(
+            ui,
+            trf!(
+                "Compatible receivers · {0}",
+                format_args!("USB 1532:{id:04X}")
+            ),
+        );
+        return;
+    }
     let radios = MICE.iter().chain(KEYBOARDS).filter(|(pid, _)| {
         crate::catalog::PRODUCTS
             .get(pid)
@@ -261,6 +279,17 @@ pub(super) fn compatible_receivers(ui: &mut Ui, model: u16) {
         .collect::<Vec<_>>();
     if !names.is_empty() {
         caption(ui, trf!("Compatible receivers · {0}", names.join(" · ")));
+    }
+    let originals = receivers()
+        .filter(|(id, _)| original::host(*id) && radios.clone().any(|(pid, _)| supports(*id, *pid)))
+        .map(|(id, name)| format!("{name} ({id:04X})"))
+        .collect::<Vec<_>>();
+    if !originals.is_empty() {
+        ui.collapsing(tr("Compatible bundled receivers"), |ui| {
+            for label in originals {
+                caption(ui, label);
+            }
+        });
     }
 }
 
@@ -698,19 +727,23 @@ impl App {
         let d = &mut self.pair;
         let mut job = None;
         let mut preview = false;
+        let mut firmware_help = false;
         let m = dialog("pair-mouse").show(ctx, |ui| {
             ui.set_width(510.);
             heading(ui, tr("HyperSpeed Pairing Utility"));
             ui.add_enabled_ui(self.pending.is_none() && d.remove.is_none(), |ui| {
                 let prev_receiver = d.receiver;
-                let receiver_name = RECEIVERS.iter().find(|r| r.0 == d.receiver).map_or(tr("Choose a receiver"), |r| r.1);
+                let receiver_name = receivers().find(|r| r.0 == d.receiver).map_or(tr("Choose a receiver"), |r| r.1);
                 Grid::new("pair-settings").spacing(vec2(14., 8.)).show(ui, |ui| {
                     ui.label(tr("Receiver"));
                     ComboBox::from_id_salt("receiver")
                         .width(380.)
                         .selected_text(receiver_name)
                         .show_ui(ui, |ui| {
-                            for &(id, name) in RECEIVERS {
+                            for &(id, name) in receivers().filter(|(id, _)| {
+                                !original::host(*id) || self.hardware.connected.contains(id)
+                                    && !self.hardware.radios.contains_key(id)
+                            }) {
                                 ui.selectable_value(&mut d.receiver, id, name);
                             }
                         });
@@ -721,16 +754,29 @@ impl App {
                 });
             });
             ui.add_space(10.);
+            if original::host(d.receiver) {
+                caption(ui, tr("You can add one compatible device. The original device stays paired. If the check fails, check the receiver firmware."));
+            }
+            if d.receiver == crate::pairing::HYPERPOLLING {
+                if let Some(kind) = d.radios.and_then(|slots| slots.hyperpolling_mode()) {
+                    caption(ui, match kind {
+                        Kind::Mouse => tr("Mouse firmware. One mouse can be paired."),
+                        Kind::Keyboard => tr("Keyboard firmware. One keyboard can be paired."),
+                    });
+                }
+                firmware_help = ui.link(tr("Switching firmware in Razer Synapse")).clicked();
+            }
             if let Some(radios) = d.radios {
                 overline(ui, tr("PAIRED DEVICES"));
                 for device in radios.devices() {
                     ui.horizontal_wrapped(|ui| {
-                        let label = if supports(d.receiver, device.pid) {
+                        let primary = original::host(d.receiver) && d.receiver == device.pid;
+                        let label = if primary || supports(d.receiver, device.pid) {
                             radio_name(device.pid).to_owned()
                         } else {
                             trf!("Radio {0}", format_args!("{:04X}", device.pid))
                         };
-                        if supports(d.receiver, device.pid) {
+                        if primary || supports(d.receiver, device.pid) {
                             paired_device_thumbnail(ui, &mut self.photos, &self.artwork, device.pid);
                         }
                         if d.highlight.is_some_and(|(_, pid)| pid == device.pid) {
@@ -739,7 +785,9 @@ impl App {
                             ui.label(label);
                         }
                         caption(ui, if device.awake { tr("Awake") } else { tr("Asleep") });
-                        if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
+                        if primary {
+                            caption(ui, tr("Original device"));
+                        } else if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
                             d.remove = Some(device.pid);
                         }
                     });
@@ -866,6 +914,9 @@ impl App {
         }
         if preview {
             self.preview_receiver_report(self.pair.receiver);
+        }
+        if firmware_help {
+            self.open_website("https://www.razer.com/newsroom/product-news/4000-hz-hyperpolling-expands-blackwidow".into());
         }
         if let Some(job) = job {
             self.send(job);

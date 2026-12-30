@@ -147,7 +147,10 @@ pub(super) fn read(link: &mut Link, tx: u8) -> Result<Value> {
     let receiver = link.io.paired_receiver();
     ensure!(
         address(link.pid) == Some(tx)
-            && receiver.is_none_or(|(id, _)| tx == 0x80 && crate::pairing::supports(id, link.pid)),
+            && receiver.is_none_or(|(id, _)| {
+                tx == 0x80 && crate::pairing::supports(id, link.pid)
+                    || tx == 0 && crate::pairing::fixed_receiver(link.pid) == Some(id)
+            }),
         "Unsupported connection"
     );
     // getChargingStatus(0) precedes getBatteryLevel(0). The protocol

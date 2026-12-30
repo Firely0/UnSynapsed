@@ -26,7 +26,7 @@ impl hardware::Browser {
             || current.is_some_and(|expected| expected != unit)
             || !self.allows_lighting(pid)
             || receiver.is_some_and(|master| {
-                !self.allows_lighting(master) || !crate::pairing::supports(master, pid)
+                !self.allows_lighting(master) || !crate::pairing::carries(master, pid)
             })
         {
             return None;

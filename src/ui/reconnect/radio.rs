@@ -50,7 +50,7 @@ impl Arrivals {
             }
             for child in slots
                 .devices()
-                .filter(|d| pairing::supports(receiver, d.pid))
+                .filter(|d| pairing::carries(receiver, d.pid))
             {
                 let pid = child.pid;
                 if !slots.known() {
@@ -92,11 +92,11 @@ fn unique(scan: &Inventory, receiver: u16, pid: u16) -> bool {
         && !scan
             .units
             .iter()
-            .any(|u| same(u.pid) || pairing::supports(u.pid, pid))
+            .any(|u| same(u.pid) || pairing::carries(u.pid, pid))
         && !scan.usb.iter().any(|&id| {
             id != receiver
                 && (same(id)
-                    || pairing::supports(id, pid)
+                    || pairing::carries(id, pid)
                         && scan.receiver_slots.get(&id).is_none_or(|other| {
                             other.receiver != id
                                 || !other.known()
@@ -114,8 +114,7 @@ mod tests {
     };
 
     fn scan(receiver: u16, slots: [u8; 7], arrival: u64) -> Inventory {
-        let mut link = unsynapsed_engine::simulation::dock(slots);
-        link.pid = receiver;
+        let mut link = unsynapsed_engine::simulation::receiver(receiver, slots);
         let list = pairing::Inventory::read(&mut link).unwrap();
         let mut scan = Inventory {
             arrivals: [(receiver, Unit::new(receiver, b"receiver", arrival))].into(),

@@ -531,7 +531,7 @@ impl App {
         );
         self.artwork.symbol(ui, "pair", b.min + vec2(62., 93.), 43.);
         if link_at(ui, b.min + vec2(104., 89.), tr("Open Pairing Utility")) {
-            self.pair.open_for_connected(&self.hardware.connected);
+            self.pair.open_for_connected(&self.hardware, self.pid);
         }
     }
     pub(super) fn scroll_panel(&mut self, ui: &mut Ui, o: Pos2) {

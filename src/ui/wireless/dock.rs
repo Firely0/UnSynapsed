@@ -77,6 +77,9 @@ impl App {
         let mut children = Vec::new();
         for device in slots.devices() {
             let pid = device.pid;
+            if pid == receiver {
+                continue;
+            }
             let routed = self.hardware.radios.get(&pid) == Some(&receiver)
                 || crate::routes::paired_route(receiver, pid)
                     .is_some_and(|r| self.hardware.paired_routes.contains(&r.id));
@@ -372,8 +375,7 @@ mod tests {
     use crate::{catalog::units::Unit, pairing::DOCK_PRO, worker::Inventory};
 
     fn receiver(id: u16, data: [u8; 7]) -> Inventory {
-        let mut link = unsynapsed_engine::simulation::dock(data);
-        link.pid = id;
+        let mut link = unsynapsed_engine::simulation::receiver(id, data);
         let slots = Radios::read(&mut link).unwrap();
         Inventory {
             usb: vec![id],
@@ -404,6 +406,24 @@ mod tests {
             .expect("bundled model photo was painted")
     }
 
+    #[test]
+    fn a_logical_child_never_becomes_a_second_physical_host() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let host = 0x025c;
+        let guest = 0x00a6;
+        app.hardware.connected = vec![host, guest];
+        app.hardware.radios.insert(guest, host);
+        for selected in [0, host, guest] {
+            app.pair.open_for_connected(&app.hardware, selected);
+            assert_eq!(app.pair.receiver, host);
+        }
+        app.hardware.connected.push(DOCK);
+        app.pair.open_for_connected(&app.hardware, 0);
+        assert_eq!(app.pair.receiver, 0);
+        app.pair.open_for_connected(&app.hardware, guest);
+        assert_eq!(app.pair.receiver, host);
+    }
     #[test]
     fn paired_device_photos_use_catalog_models_for_every_supported_radio() {
         let ctx = Context::default();
@@ -637,6 +657,11 @@ mod tests {
                 crate::pairing::HYPERPOLLING,
                 0xb005,
                 [1, 1, 0xb0, 5, 0, 0, 0],
+            ),
+            (
+                crate::pairing::HYPERPOLLING,
+                0x2d5,
+                [1, 1, 2, 0xd5, 0, 0, 0],
             ),
         ] {
             let mut scan = receiver(master, data);

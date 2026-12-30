@@ -510,6 +510,9 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
     let mut groups = Vec::<Group>::new();
     let local_dim = section == "Lighting" && app.prefer_local_dimming(p);
     let mut include = |c: crate::catalog::Control| {
+        if c.original_receiver_only() && app.hardware.radios.contains_key(&p.pid) {
+            return;
+        }
         if c.tab_for(p.pid) != section || (local_dim && c == crate::catalog::Control::SmartDimming)
         {
             return;
@@ -1332,7 +1335,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.pair.open_for_connected(&self.hardware.connected);
+                    self.pair.open_for_connected(&self.hardware, p.pid);
                 }
             });
             return;
@@ -2661,7 +2664,7 @@ mod tests {
             );
             assert!(cards.iter().any(|g| g.hardware == Some("Scroll Wheel")));
         }
-        for pid in [0x9c, 0x2d5, 0x2d7] {
+        for pid in [0x9c, 0xb4, 0xb8, 0x2d5, 0x2d7, 0x2f5] {
             let p = &PRODUCTS[&pid];
             let cards = groups(&app, p, "Customize");
             assert_eq!(
