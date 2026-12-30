@@ -1872,6 +1872,56 @@ fn watermark_import_preserves_all_six_positions_when_visibility_is_off() {
     }
 }
 #[test]
+fn old_camera_manual_focus_imports_one_combined_value() {
+    for pid in [0xe03, 0xe05, 0xe06] {
+        for camera in [
+            json!({"cameraMode":"manual","cameraValue":68}),
+            json!({"autoFocus":{"isEnabled":false,"manualFocus":68}}),
+        ] {
+            let imported = Settings::read(&PRODUCTS[&pid], &json!({"camera":camera}));
+            let key = |k| preference_key("Customize", "Camera", k);
+            assert_eq!(
+                imported.local[&key("Auto Focus")],
+                Preference::Toggle(false)
+            );
+            assert_eq!(imported.local[&key("Manual Focus")], Preference::Number(68));
+            #[cfg(any(windows, target_os = "linux"))]
+            assert!(
+                matches!(imported.connections[&pid].get("Focus"),Some(Setting::Optics(d)) if d.auto==Some(false) && d.value==68)
+            );
+        }
+    }
+}
+#[test]
+fn v2_pro_shutter_guard_imports_an_exposure_limit_only() {
+    let key = preference_key("Camera", "Camera", "Shutter Guard");
+    for (mode, enabled) in [("normal", false), ("bright", true)] {
+        let data =
+            json!({"camera":{"autoExposure":{"isEnabled":false,"shutterLimitControl":mode}}});
+        for pid in [0xe08, 0xe0a, 0xe0b, 0xe0c] {
+            let imported = Settings::read(&PRODUCTS[&pid], &data);
+            if pid == 0xe0a {
+                assert_eq!(imported.local[&key], Preference::Toggle(enabled));
+                #[cfg(any(windows, target_os = "linux"))]
+                assert!(
+                    matches!(imported.connections[&pid].get("Auto exposure limit"), Some(Setting::Optics(d)) if d.value == i32::from(enabled))
+                );
+            } else {
+                assert!(!imported.local.contains_key(&key));
+            }
+        }
+    }
+    for value in [json!(1), json!(true), json!("manual"), json!(null)] {
+        let imported = Settings::read(
+            &PRODUCTS[&0xe0a],
+            &json!({"camera":{"autoExposure":{"shutterLimitControl":value}}}),
+        );
+        assert!(!imported.local.contains_key(&key));
+        assert!(imported.skipped > 0);
+    }
+}
+
+#[test]
 fn camera_presets_and_processing_survive_reordered_source_rows() {
     use crate::catalog::camera::{Framing, Views};
     let data = json!({"camera":{"viewPresets":{"viewMode":2,"data":[

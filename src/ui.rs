@@ -1564,6 +1564,8 @@ impl App {
                     }
                 }
                 Reply::SpeakerPreset(pid, result) => self.preset_received(pid, result),
+                Reply::CameraDefaults(unit, result) => self.camera_defaults_received(unit, result),
+                Reply::CameraView(unit, result) => self.camera_view_received(unit, result),
                 Reply::Speakers(write, result) => self.speakers_received(write, result),
                 Reply::Mic(result) => match result {
                     Ok(message) => self.msg = message,

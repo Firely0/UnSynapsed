@@ -1239,6 +1239,30 @@ impl App {
             self.desk.prefs.data.record.shortcut,
         ]
     }
+    /// Disarm exactly the reviewed camera shortcuts and reconnect settings
+    /// in one desktop save before clearing any camera values in the library.
+    pub(in crate::ui) fn clear_camera_links(
+        &mut self,
+        profile: &str,
+        links: &[shortcuts::Link],
+        reconnect: &std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, crate::catalog::Value>,
+        >,
+    ) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.global.retain(|link| !links.contains(link));
+        for (unit, fields) in reconnect {
+            if let Some(saved) = next
+                .device_restore
+                .get_mut(unit)
+                .and_then(|d| d.profiles.get_mut(profile))
+            {
+                saved.values.retain(|key, _| !fields.contains_key(key));
+            }
+        }
+        self.store_preferences(next)
+    }
     pub(in crate::ui) fn save_global_links(&mut self, links: Vec<shortcuts::Link>) -> bool {
         if !self.check_recording_reservation(&links) {
             return false;

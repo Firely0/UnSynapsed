@@ -631,6 +631,7 @@ fn power_calibration_and_audio_follow_their_model_scope() {
         Property::View,
         Property::Isp(Feature::ViewAngle),
         Property::Isp(Feature::Tracking),
+        Property::Isp(Feature::ExposureLimit),
     ] {
         assert!(!eligible(0xe0a, Control::Camera(property)));
     }

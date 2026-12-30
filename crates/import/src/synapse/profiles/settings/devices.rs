@@ -843,6 +843,21 @@ impl Settings {
     fn camera_options(&mut self, d: &Value) {
         let c = &d["camera"];
         self.camera_views(&c["viewPresets"]);
+        // The V2 Pro stores a mode under auto exposure. It says nothing
+        // about whether the physical lens cover is open.
+        if self.model == 0xe0a
+            && let Some(value) = c.pointer("/autoExposure/shutterLimitControl")
+        {
+            match value.as_str() {
+                Some(mode @ ("normal" | "bright")) => self.field(
+                    "Camera",
+                    "Camera",
+                    "Shutter Guard",
+                    Preference::Toggle(mode == "bright"),
+                ),
+                _ => self.skipped += 1,
+            }
+        }
         self.copy_fields(c, "Customize", "Camera", &[("HDR", "/hdrActive")]);
         self.copy_fields(
             c,
@@ -993,6 +1008,18 @@ impl Settings {
                     Preference::Toggle(mode == "auto"),
                 );
             }
+        }
+        if c["cameraMode"].is_null()
+            && self
+                .descriptor("Customize", "Camera", "Auto Focus")
+                .is_some()
+        {
+            self.copy_fields(
+                c,
+                "Customize",
+                "Camera",
+                &[("Auto Focus", "/autoFocus/isEnabled")],
+            );
         }
         self.copy_fields(
             c,

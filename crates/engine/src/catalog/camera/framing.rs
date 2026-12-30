@@ -4,7 +4,7 @@ use super::{Dial, Property, Unit};
 use crate::product::{Preference, Preferences};
 use serde::{Deserialize, Serialize};
 
-const KEY: &str = "Camera\u{1f}Pan & Tilt\u{1f}View presets";
+pub const KEY: &str = "Camera\u{1f}Pan & Tilt\u{1f}View presets";
 pub const AXES: [Property; 3] = [Property::Zoom, Property::Pan, Property::Tilt];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,11 +100,20 @@ impl Views {
     pub fn validate(self, pid: u16) -> bool {
         Framing::draft(pid).is_some()
             && self.selected <= 5
-            && self.slots.iter().flatten().all(|[z, x, y]| {
-                (0..=2_000_000).contains(z)
-                    && (-1_296_000..=1_296_000).contains(x)
-                    && (-1_296_000..=1_296_000).contains(y)
-            })
+            && self.slots.iter().flatten().all(Self::valid_position)
+    }
+    pub(super) fn valid_position([z, x, y]: &[i32; 3]) -> bool {
+        (0..=2_000_000).contains(z)
+            && (-1_296_000..=1_296_000).contains(x)
+            && (-1_296_000..=1_296_000).contains(y)
+    }
+    /// The editor may suggest a centered value for an empty slot. A
+    /// shortcut can only use positions explicitly saved in the profile.
+    pub fn saved(self, slot: u8) -> Option<[i32; 3]> {
+        *self.slots.get(usize::from(slot.checked_sub(1)?))?
+    }
+    pub fn saved_selection(self) -> Option<u8> {
+        self.saved(self.selected).map(|_| self.selected)
     }
     pub fn get(pid: u16, prefs: Option<&Preferences>) -> Self {
         match prefs.and_then(|p| p.get(KEY)) {

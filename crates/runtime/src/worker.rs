@@ -120,6 +120,11 @@ pub enum Job {
     SampleRate(crate::catalog::levels::rates::Request, Option<String>),
     Mic(crate::catalog::levels::MicAction),
     SpeakerPreset(crate::catalog::speakers::presets::Action),
+    CameraDefaults(crate::catalog::units::Unit),
+    CameraView {
+        action: crate::catalog::camera::shortcut::Request,
+        generation: u64,
+    },
     Speakers(Option<crate::catalog::levels::outputs::Action>),
     Memory(crate::catalog::onboard::Request),
     Boss(crate::product::boss::Change),
@@ -371,6 +376,14 @@ pub enum Reply {
     Mic(Result<String, String>),
     Pod(Result<&'static str, String>),
     SpeakerPreset(u16, Result<crate::catalog::Value, String>),
+    CameraDefaults(
+        crate::catalog::units::Unit,
+        Result<Vec<crate::catalog::camera::defaults::Preview>, String>,
+    ),
+    CameraView(
+        crate::catalog::units::Unit,
+        Result<crate::catalog::camera::Framing, String>,
+    ),
     Speakers(bool, Result<crate::catalog::levels::outputs::List, String>),
     SampleRate(u16, Option<String>, crate::catalog::levels::rates::Reply),
     DefaultAudio(
@@ -513,6 +526,8 @@ impl Job {
             Self::PowerLight(r) => Some(r.pid),
             Self::MicSource(r) => Some(r.pid),
             Self::SpeakerPreset(a) => Some(a.target.pid),
+            Self::CameraDefaults(unit) => Some(unit.pid),
+            Self::CameraView { action, .. } => Some(action.unit().pid),
             Self::Pod(..) => Some(crate::catalog::onboard::pod::PID),
             _ => None,
         }
@@ -2355,6 +2370,8 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Inspect(pid) => Reply::Controls(pid, Err(reason)),
         Job::Mic(_) => Reply::Mic(Err(reason)),
         Job::SpeakerPreset(a) => Reply::SpeakerPreset(a.target.pid, Err(reason)),
+        Job::CameraDefaults(unit) => Reply::CameraDefaults(unit, Err(reason)),
+        Job::CameraView { action, .. } => Reply::CameraView(action.unit(), Err(reason)),
         Job::Speakers(a) => Reply::Speakers(a.is_some(), Err(reason)),
         Job::SampleRate(r, name) => Reply::SampleRate(r.pid, name, Err(reason)),
         Job::DefaultAudio(r) => Reply::DefaultAudio(r, Err(reason)),
@@ -2529,7 +2546,9 @@ impl Session {
         finish: &impl Fn(RequestId, Reply),
     ) -> Option<Request> {
         let reason = if !request.job.current_power(power) {
-            if matches!(request.job, Job::PadShortcut { .. }) {
+            if matches!(request.job, Job::CameraView { .. }) {
+                "Camera shortcut expired"
+            } else if matches!(request.job, Job::PadShortcut { .. }) {
                 "The cooling pad changed."
             } else if matches!(request.job, Job::Indicators(_)) {
                 indicators::STOPPED
@@ -2546,6 +2565,17 @@ impl Session {
     }
 
     fn current_request(&self, request: &Request) -> bool {
+        if let Some(unit) = match &request.job {
+            Job::CameraDefaults(u) => Some(*u),
+            Job::CameraView { action, .. } => Some(action.unit()),
+            _ => None,
+        } {
+            return request.arrival == Some(unit)
+                && !unit.bluetooth
+                && self.usb.contains(&unit.pid)
+                && !self.radios.contains_key(&unit.pid)
+                && self.arrival(unit.pid) == Some(unit);
+        }
         if let Job::PadShortcut { action, .. } = request.job {
             return request.arrival == Some(action.pair().pad) && self.pad_attached(action.pair());
         }
@@ -3346,6 +3376,23 @@ impl Session {
                     pid,
                     result.map_err(|e| device_error(e, status)),
                 ));
+            }
+            Job::CameraDefaults(unit) => {
+                let result = crate::catalog::camera::defaults::read(self.extra.get(unit.pid), unit)
+                    .map_err(|e| device_error(e, status));
+                return Ok(Reply::CameraDefaults(unit, result));
+            }
+            Job::CameraView { action, .. } => {
+                let unit = action.unit();
+                let result = if self.usb.contains(&unit.pid) && self.arrival(unit.pid) == Some(unit)
+                {
+                    action
+                        .run(self.extra.get(unit.pid))
+                        .map_err(|e| device_error(e, status))
+                } else {
+                    Err("Camera disconnected".into())
+                };
+                return Ok(Reply::CameraView(unit, result));
             }
             Job::SpeakerPreset(action) => {
                 let pid = action.target.pid;
@@ -4521,6 +4568,75 @@ mod delivery_tests {
                 assert!(!units::accepts(pid, || Some(replacement)));
             })
         });
+    }
+
+    #[test]
+    fn camera_defaults_require_the_same_usb_arrival_as_the_open_editor() {
+        use crate::catalog::units::Unit;
+        let pid = 0xe0a;
+        let unit = Unit::new(pid, b"desk", 1);
+        let mut state = Session::default();
+        state.arrivals.insert(pid, unit);
+        state.usb.push(pid);
+        let mut request = Request {
+            id: RequestId(1),
+            arrival: Some(unit),
+            job: Job::CameraDefaults(unit),
+        };
+        assert_eq!(request.job.arrival_pid(), Some(pid));
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        let other = Unit::new(pid, b"desk", 2);
+        state.arrivals.insert(pid, other);
+        request.arrival = Some(other);
+        assert!(!state.current_request(&request));
+        assert!(
+            matches!(aborted(request.job, "expired".into()), Reply::CameraDefaults(u, Err(_)) if u == unit)
+        );
+    }
+
+    #[test]
+    fn camera_view_expires_on_power_change_or_replug_before_dispatch() {
+        use crate::catalog::{
+            camera::{Framing, Views, shortcut::Action},
+            units::Unit,
+        };
+        let pid = 0xe08;
+        let unit = Unit::new(pid, b"desk", 1);
+        let mut state = Session::default();
+        state.arrivals.insert(pid, unit);
+        state.usb.push(pid);
+        let mut prefs = Default::default();
+        Views::save(pid, &mut prefs, Framing::draft(pid).unwrap());
+        let views = Views::get(pid, Some(&prefs));
+        let action = Action::new(unit, "Desk", views, 1)
+            .unwrap()
+            .request(unit, "Desk", views)
+            .unwrap();
+        let job = Job::CameraView {
+            action,
+            generation: 1,
+        };
+        assert_eq!(job.arrival_pid(), Some(pid));
+        assert!(job.current_power((false, 1)));
+        assert!(!job.current_power((true, 1)));
+        assert!(!job.current_power((false, 2)));
+        let mut request = Request {
+            id: RequestId(1),
+            arrival: Some(unit),
+            job,
+        };
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        let other = Unit::new(pid, b"desk", 2);
+        state.arrivals.insert(pid, other);
+        request.arrival = Some(other);
+        assert!(!state.current_request(&request));
+        assert!(
+            matches!(aborted(request.job, "expired".into()), Reply::CameraView(u, Err(_)) if u == unit)
+        );
     }
 
     #[test]
@@ -5836,6 +5952,7 @@ impl Job {
                 r.power_generation
             }
             Self::Indicators(indicators::Command::Start { generation, .. })
+            | Self::CameraView { generation, .. }
             | Self::PadShortcut { generation, .. } => *generation,
             Self::Button(_, _, Some(review)) => review.power_generation,
             _ => return true,

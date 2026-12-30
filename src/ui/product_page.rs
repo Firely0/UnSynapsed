@@ -2,6 +2,7 @@
 //! can opt in to a hardware control. Switching models clears all live reads.
 pub(super) mod actuation;
 mod analog;
+mod camera_defaults;
 mod controller;
 mod emote;
 mod gamepad_input;
@@ -20,7 +21,6 @@ mod switchblade;
 mod turn;
 use crate::catalog::onboard::{inputs, knob};
 pub(crate) mod settings;
-#[cfg(any(windows, target_os = "linux"))]
 mod video;
 mod wheel;
 use super::*;
@@ -203,6 +203,7 @@ pub(super) struct Page {
     live: Option<(buttons::Target, [u8; 7])>,
     button_read: ButtonRead,
     local: settings::Drafts,
+    camera_defaults: camera_defaults::State,
     wheels: wheel::Editor,
     #[cfg(any(windows, target_os = "linux"))]
     video: video::Video,
@@ -426,6 +427,7 @@ impl Page {
         }
     }
     pub(super) fn stop_previews(&mut self) {
+        self.camera_defaults = Default::default();
         self.mic_check = None;
         #[cfg(windows)]
         {
@@ -473,6 +475,7 @@ impl Page {
         self.profile_selected();
     }
     fn profile_selected(&mut self) {
+        self.camera_defaults = Default::default();
         self.mic_check = None;
         #[cfg(windows)]
         {

@@ -655,6 +655,28 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
         if custom_panel(p, title) {
             continue;
         }
+        // Old camera profiles use Camera / Camera or Customize / Camera
+        // keys. Keep those exact fields in the matching live card's saved
+        // preferences, including when manual focus has a stored value.
+        let mut moved = Vec::new();
+        if title == "Camera" && crate::catalog::camera::known(p.pid) {
+            use crate::catalog::camera::{Feature, Property};
+            for field in &panel.fields {
+                let property = match field.label.as_str() {
+                    "Auto Focus" | "Manual Focus" => Property::Focus,
+                    "Shutter Guard" => Property::Isp(Feature::ExposureLimit),
+                    _ => continue,
+                };
+                if p.controls.contains(&Control::Camera(property))
+                    && let Some(g) = groups
+                        .iter_mut()
+                        .find(|g| g.hardware == Some(property.group()))
+                {
+                    g.model_fields.push((title, field));
+                    moved.push(field.label.as_str());
+                }
+            }
+        }
         let fields = || {
             panel.fields.iter().filter(|field| {
                 if crate::catalog::dsp::supported(p.pid)
@@ -663,12 +685,7 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
                 {
                     return false;
                 }
-                if title == "Camera"
-                    && field.label == "Auto Focus"
-                    && p.controls.contains(&crate::catalog::Control::Camera(
-                        crate::catalog::camera::Property::Focus,
-                    ))
-                {
+                if moved.contains(&field.label.as_str()) {
                     return false;
                 }
                 !(title.eq_ignore_ascii_case(game_mode::TITLE)
@@ -797,7 +814,12 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
     groups.sort_by_key(|g| {
         order
             .iter()
-            .position(|panel| group_name(&panel.title).eq_ignore_ascii_case(g.name))
+            .position(|panel| {
+                group_name(&panel.title).eq_ignore_ascii_case(g.name)
+                    || (g.hardware == Some("Focus")
+                        && panel.title == "Camera"
+                        && g.model_fields.iter().any(|(name, _)| *name == "Camera"))
+            })
             .unwrap_or(usize::MAX)
     });
     groups
@@ -1857,6 +1879,9 @@ impl App {
                 return;
             }
             self.product_controls_with_header(ui, p.pid, Some((section, group)), native_header);
+            if section == "Camera" && group == "Pan & Tilt" {
+                self.camera_view_shortcuts(ui, p.pid);
+            }
             if group == "Home Screen Display" && crate::catalog::oled::supported(p.pid) {
                 self.oled_controls(ui, p.pid, false);
             }
@@ -2047,6 +2072,16 @@ impl App {
         if section == "OLED" && matches!(p.pid, 0x567 | 0x572) && self.hub_link(ui) {
             return;
         }
+        if crate::catalog::camera::known(p.pid) {
+            #[cfg(any(windows, target_os = "linux"))]
+            if self.preview_camera(ui, p.pid) {
+                return;
+            }
+            self.camera_companion(ui, p.pid);
+            if self.camera_defaults(ui, p, section) {
+                return;
+            }
+        }
         let mut groups = groups(self, p, section);
         let has_zones = self.live_lighting_zones(p.pid)
             || p.controls.iter().any(|c| {
@@ -2108,10 +2143,6 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(full);
                 ui.spacing_mut().item_spacing.x = 10.;
-                #[cfg(any(windows, target_os = "linux"))]
-                if crate::catalog::camera::known(p.pid) && self.hardware.connected.contains(&p.pid) && !self.product.preview {
-                    self.product.video.show(ui, p.pid);
-                }
                 if matches!(p.pid, 0x0d06 | 0x0d09) && section == "Home" {
                     card(ui, |ui| {
                         heading(ui, tr("Loupedeck Profiles"));
@@ -3974,6 +4005,83 @@ mod tests {
             assert!(app.pending.is_none() && app.confirmation.is_none());
         }
         before.activate();
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn one_focus_editor_owns_both_legacy_and_current_camera_keys() {
+        use crate::catalog::{Control, Value, camera::Property};
+        use crate::product::{Profiles, preference_key};
+        let app = Box::new(App::workspace(&Context::default()));
+        for pid in [0xe03, 0xe05, 0xe06, 0xe08, 0xe0a, 0xe0b, 0xe0c] {
+            let p = &PRODUCTS[&pid];
+            let tab = Control::Camera(Property::Focus).tab_for(pid);
+            let old = if tab == "Customize" {
+                "Camera"
+            } else {
+                "Focus"
+            };
+            let cards = groups(&app, p, tab);
+            let focus: Vec<_> = cards
+                .iter()
+                .filter(|g| g.hardware == Some("Focus"))
+                .collect();
+            assert_eq!(focus.len(), 1);
+            assert!(cards.iter().all(|g| {
+                g.fields
+                    .iter()
+                    .all(|f| !matches!(f.label.as_str(), "Auto Focus" | "Manual Focus"))
+            }));
+            for key in ["Auto Focus", "Manual Focus"] {
+                assert!(
+                    focus[0]
+                        .model_fields
+                        .iter()
+                        .any(|(name, f)| *name == old && f.label == key)
+                );
+            }
+            let mut profiles = Profiles::default();
+            profiles.preferences.insert(
+                profiles.selected.clone(),
+                std::collections::BTreeMap::from([
+                    (
+                        preference_key(tab, old, "Auto Focus"),
+                        Preference::Toggle(false),
+                    ),
+                    (
+                        preference_key(tab, old, "Manual Focus"),
+                        Preference::Number(56),
+                    ),
+                ]),
+            );
+            let before = profiles.clone();
+            let saved = hardware::editor_settings(&profiles, p);
+            assert!(
+                matches!(saved.get("Focus"),Some(Value::Optics(d)) if d.auto == Some(false) && d.value == 56)
+            );
+            assert_eq!(profiles, before);
+        }
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn shutter_guard_is_one_camera_exposure_control_with_the_old_profile_key() {
+        let ctx = Context::default();
+        let app = Box::new(App::workspace(&ctx));
+        let pid = 0xe0a;
+        let entries = groups(&app, &PRODUCTS[&pid], "Camera");
+        assert!(!entries.iter().any(|g| g.name == "Camera"));
+        let exposure = entries
+            .iter()
+            .find(|g| g.hardware == Some("Exposure"))
+            .unwrap();
+        assert!(
+            exposure
+                .model_fields
+                .iter()
+                .any(|(name, f)| *name == "Camera" && f.label == "Shutter Guard")
+        );
+        assert!(exposure.fields.iter().all(|f| f.label != "Shutter Guard"));
     }
 
     #[test]

@@ -363,6 +363,7 @@ impl App {
             Destination::Speakers(action) => self.sound_title(*action),
             Destination::Mixer(id) => self.mixer_shortcut_name(*id),
             Destination::NextPad { blade } => pad::title(*blade),
+            Destination::CameraView(a) => camera::title(a),
             Destination::AudioEq(a) => format!(
                 "{} · {}",
                 games::device_name(a.target.pid),
@@ -1279,7 +1280,9 @@ impl App {
                                         || self.trigger_can_hold())
                                     && !matches!(
                                         l.action,
-                                        Destination::WheelButton(_) | Destination::NextPad { .. }
+                                        Destination::WheelButton(_)
+                                            | Destination::NextPad { .. }
+                                            | Destination::CameraView(_)
                                     )
                                     && !self.shortcuts.registry.errors.contains_key(&l.chord)
                             })

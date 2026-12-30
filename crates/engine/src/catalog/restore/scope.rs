@@ -138,7 +138,10 @@ pub fn eligible(pid: u16, c: Control) -> bool {
                     View | Pan
                         | Tilt
                         | Zoom
-                        | Isp(Feature::Tracking | Feature::ViewAngle | Feature::Lens)
+                        | Isp(Feature::Tracking
+                            | Feature::ViewAngle
+                            | Feature::Lens
+                            | Feature::ExposureLimit)
                 )
         }
         // Smart Tracking on Orca sends a sensor command from the user's

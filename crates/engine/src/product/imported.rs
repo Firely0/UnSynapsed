@@ -204,7 +204,9 @@ impl Product {
                             let Value::Optics(mut dial) = prop.draft(self.pid)? else {
                                 return None;
                             };
-                            let group = if tab == "Customize" {
+                            let group = if tab == "Customize"
+                                || prop == Property::Isp(Feature::ExposureLimit)
+                            {
                                 "Camera"
                             } else {
                                 prop.group()
@@ -213,6 +215,7 @@ impl Product {
                                 Property::Isp(Feature::Hdr) if tab != "Customize" => "Enabled",
                                 Property::Isp(Feature::HdrMode | Feature::FocusMode) => "Mode",
                                 Property::Isp(Feature::Lighting) => "Lighting",
+                                Property::Isp(Feature::ExposureLimit) => "Shutter Guard",
                                 Property::Isp(Feature::Compression) => match get(group, "Auto")? {
                                     Preference::Toggle(false) => "Quality",
                                     Preference::Toggle(true) => "Mode",

@@ -16,6 +16,7 @@ pub enum Feature {
     Noise3,
     Meter,
     Compensation,
+    ExposureLimit,
     FocusMode,
     Lighting,
     Tracking,
@@ -33,6 +34,7 @@ pub(super) fn fields(pid: u16) -> impl Iterator<Item = Property> {
         Lighting,
         Meter,
         Compensation,
+        ExposureLimit,
         Mirror,
         Watermark,
         WatermarkPosition,
@@ -53,6 +55,11 @@ pub(super) fn fields(pid: u16) -> impl Iterator<Item = Property> {
 
 impl Feature {
     fn available(self, pid: u16) -> bool {
+        // This command is only implemented by the V2 Pro override.
+        // Never inherit it through another model's default feature set.
+        if self == ExposureLimit {
+            return pid == 0xe0a;
+        }
         match pid {
             0xe05 => matches!(self, Hdr | ViewAngle),
             0xe08 => !matches!(self, AdaptiveNoise | Voice | ViewAngle),
@@ -90,6 +97,7 @@ impl Feature {
             Noise3 => "3D Noise Reduction",
             Meter => "Metering",
             Compensation => "Compensation",
+            ExposureLimit => "Auto exposure limit",
             FocusMode => "Focus Mode",
             Lighting => "Focus Lighting",
             Tracking => "Tracking",
@@ -101,7 +109,7 @@ impl Feature {
         match self {
             ViewAngle => "Customize",
             Mirror | Watermark | WatermarkPosition => "Image",
-            Meter | Compensation | FocusMode | Lighting | Tracking => "Camera",
+            Meter | Compensation | ExposureLimit | FocusMode | Lighting | Tracking => "Camera",
             AdaptiveNoise | Voice => "Mic",
             _ => "Processing",
         }
@@ -112,14 +120,15 @@ impl Feature {
             Compression => "MJPEG Quality",
             Mirror | Watermark | WatermarkPosition => "Image",
             Hdr | HdrMode => "HDR",
-            Meter | Compensation => "Exposure",
+            Meter | Compensation | ExposureLimit => "Exposure",
             FocusMode | Lighting | Tracking => "Focus",
             AdaptiveNoise | Voice => "Microphone",
             _ => "Processing",
         }
     }
     pub fn matches(self, g: &str, label: &str) -> bool {
-        if (self == Hdr && g == "Camera" && label == "HDR")
+        if (self == ExposureLimit && matches!(g, "Exposure" | "Camera") && label == "Shutter Guard")
+            || (self == Hdr && g == "Camera" && label == "HDR")
             || (self.group() == g && self.label() == label)
         {
             return true;
@@ -136,7 +145,14 @@ impl Feature {
     pub fn toggle(self) -> bool {
         matches!(
             self,
-            Hdr | Lens | Mirror | Watermark | Noise2 | Noise3 | AdaptiveNoise | Voice
+            Hdr | Lens
+                | Mirror
+                | Watermark
+                | Noise2
+                | Noise3
+                | AdaptiveNoise
+                | Voice
+                | ExposureLimit
         )
     }
     pub fn display(self, d: Dial) -> String {
@@ -300,6 +316,7 @@ impl Feature {
                     Noise3 => (6, 2),
                     Meter => (8, 15),
                     Compensation => (0x14, 0),
+                    ExposureLimit => (0x1c, 0),
                     _ => bail!("Unsupported camera property"),
                 };
                 ([0xa0, id, mode, 0, 0, 0, 0, 0], 3)
@@ -333,7 +350,8 @@ impl Feature {
                 .iter()
                 .position(|&n| n == raw)
                 .map(|n| n as i32),
-            (FocusMode, 0xe0c) => (raw <= 1).then_some(i32::from(raw ^ 1)),
+            // 0E0A bright-light limit is 0 (enabled), normal is 1.
+            (FocusMode, 0xe0c) | (ExposureLimit, 0xe0a) => (raw <= 1).then_some(i32::from(raw ^ 1)),
             (Compensation, 0xe0a) => STOPS.get(raw as usize).copied(),
             (Compensation, _) => Some(i32::from(raw) - 30),
             _ => Some(i32::from(raw)),
@@ -346,8 +364,25 @@ impl Feature {
         }
         bail!("Unknown {} value. Read the camera again.", self.label())
     }
+    // 3594 enables this feature only for auto exposure. The dispatch
+    // has no numeric firmware cutoff. Require a valid installed version,
+    // a writable auto/manual control and an exact, successful live GET.
+    fn ready_for_limit(pid: u16, driver: &dyn Driver) -> Result<()> {
+        ensure!(pid == 0xe0a, "Unsupported camera property");
+        #[cfg(any(windows, target_os = "linux", test))]
+        super::extension::firmware(pid, |_, q| driver.exchange(q))?;
+        let exposure = driver.read(Property::Exposure)?;
+        ensure!(
+            exposure.valid(Property::Exposure) && exposure.auto == Some(true),
+            "Enable Auto Exposure and read the camera again."
+        );
+        Ok(())
+    }
     pub(super) fn read(self, pid: u16, driver: &dyn Driver) -> Result<Dial> {
         let (q, i) = self.query(pid)?;
+        if self == ExposureLimit {
+            Self::ready_for_limit(pid, driver)?;
+        }
         let response = transfer(driver, q)?;
         if matches!(self, Watermark | WatermarkPosition) {
             Watermark.decode(pid, response[2])?;
@@ -380,7 +415,7 @@ impl Feature {
         );
         let v = match (self, pid) {
             (Meter, _) => Self::meter_codes(pid)[new.value as usize],
-            (FocusMode, 0xe0c) => 1 - new.value as u8,
+            (FocusMode, 0xe0c) | (ExposureLimit, 0xe0a) => 1 - new.value as u8,
             (Compensation, 0xe0a) => STOPS
                 .iter()
                 .position(|n| *n == new.value)
@@ -455,6 +490,16 @@ impl Feature {
             }
             (Meter, 0xe0c) => [0x25, 0, v, 0, 0, 0, 0, 0],
             (Mirror, 0xe0c) => [0x29, 0, v, 0, 0, 0, 0, 0],
+            // RzNative_GenericCamera 1.0.36.1 0E0A methods at 52710
+            // and 52790. SET carries a single mode byte. Confirm on GET,
+            // never treat a transport failure as bright-light mode.
+            (ExposureLimit, 0xe0a) => {
+                ensure!(
+                    self.read(pid, driver)? == old,
+                    "Camera setting changed. Read again."
+                );
+                [0xa0, 0x1c, 1, v, 0, 0, 0, 0]
+            }
             (Compensation, 0xe0a) => [0xa0, 0x14, 1, v, 0, 0, 0, 0],
             (Compensation, _) => [0xc0, 14, 5, v, 0, 0, 0, 0],
             (_, 0xe0a) => [0xa0, q[1], v, 0, 0, 0, 0, 0],
@@ -472,6 +517,9 @@ impl Feature {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod limit;
 
 #[cfg(test)]
 mod tests {
@@ -659,6 +707,61 @@ mod tests {
             assert!(Compression.read(pid, &f).is_err());
         }
     }
+    #[test]
+    fn v2_pro_and_x_commands_match_their_own_extension_layouts() {
+        // RzNative_GenericCamera 1.0.36.1 (0E0A) and 1.0.35.0 (0E0C).
+        // Both models differ from the shared 0E0B image transport.
+        struct Check([u8; 8]);
+        impl Driver for Check {
+            fn read(&self, _: Property) -> Result<Dial> {
+                unreachable!()
+            }
+            fn write(&self, _: Property, _: Dial) -> Result<()> {
+                unreachable!()
+            }
+            fn exchange(&self, command: [u8; 8]) -> Result<[u8; 8]> {
+                assert_eq!(self.0, command);
+                Ok([0; 8])
+            }
+        }
+        for (pid, feature, query, index, next, set) in [
+            (0xe0a, Hdr, [0xc0, 3, 17], 3, 1, [0xa0, 1, 1, 0]),
+            (0xe0a, HdrMode, [0xc0, 3, 17], 4, 1, [0xa0, 0x15, 1, 1]),
+            // AFMode is low focus sensitivity, independent of auto framing.
+            (0xe0a, Tracking, [0xc0, 3, 17], 5, 1, [0xa0, 0x18, 1, 0]),
+            (0xe0a, Noise3, [0xa0, 6, 2], 3, 1, [0xa0, 6, 1, 0]),
+            (0xe0a, Mirror, [0xa0, 7, 2], 3, 1, [0xa0, 7, 1, 0]),
+            (0xe0a, Meter, [0xa0, 8, 15], 3, 2, [0xa0, 8, 5, 0]),
+            (
+                0xe0a,
+                Compensation,
+                [0xa0, 0x14, 0],
+                3,
+                -17,
+                [0xa0, 0x14, 1, 14],
+            ),
+            (0xe0c, FocusMode, [14, 0, 0], 2, 1, [0x2e, 0, 0, 0]),
+            (0xe0c, Meter, [5, 0, 0], 2, 2, [0x25, 0, 3, 0]),
+            (0xe0c, Mirror, [9, 0, 0], 2, 1, [0x29, 0, 1, 0]),
+        ] {
+            let [a, b, c] = query;
+            assert_eq!(
+                feature.query(pid).unwrap(),
+                ([a, b, c, 0, 0, 0, 0, 0], index)
+            );
+            let [a, b, c, d] = set;
+            let check = Check([a, b, c, d, 0, 0, 0, 0]);
+            feature
+                .write(
+                    pid,
+                    &check,
+                    feature.range(pid, 0).unwrap(),
+                    feature.range(pid, next).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+
     #[test]
     fn ranges_are_model_specific_and_encoded_values_are_unambiguous() {
         assert_eq!(fields(0xe03).count(), 0);

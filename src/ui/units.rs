@@ -16,6 +16,8 @@ use std::{collections::BTreeMap, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Destination {
     Primary(Option<u16>),
+    #[cfg(any(windows, target_os = "linux"))]
+    Camera(Unit),
     Device(Unit, u16),
     Setting(Unit, u16, product_page::settings::Hit),
     History(Option<Unit>, bool),
@@ -630,6 +632,37 @@ impl Window {
             return;
         }
         let (next, pid) = match dest {
+            // A camera picker names a physical source even when it is
+            // the only camera of this model. Never substitute by PID.
+            #[cfg(any(windows, target_os = "linux"))]
+            Destination::Camera(unit) => {
+                let pid = unit.pid;
+                let current = |app: &App| {
+                    app.inventory_available()
+                        && app.hardware.connected.contains(&pid)
+                        && !app.hardware.radios.contains_key(&pid)
+                        && app.hardware.arrival(pid) == Some(unit)
+                };
+                if unit.bluetooth
+                    || unit == unit.persistent()
+                    || !crate::catalog::camera::known(pid)
+                    || !self.main.inventory_available()
+                {
+                    return;
+                }
+                if self.main.devices.card(unit, pid).is_some()
+                    && self.main.hardware.units.contains(&unit)
+                    && self.peers.get(&unit).is_some_and(|a| current(a))
+                {
+                    (Some(unit), Some(pid))
+                } else if current(&self.main)
+                    && !self.main.hardware.units.iter().any(|u| u.pid == pid)
+                {
+                    (None, Some(pid))
+                } else {
+                    return;
+                }
+            }
             Destination::History(next, forward) => {
                 self.navigate_history(next, forward);
                 return;
@@ -1720,6 +1753,46 @@ mod tests {
         assert_eq!(features[0].pid, 0xaa);
         assert_eq!(features[0].number, None);
         assert!(app.pending.is_none() && window.main.pending.is_none());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn camera_picker_follows_numbered_cards_but_rejects_stale_or_replaced_arrivals() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let first = Unit::new(0xe0b, b"left", 1);
+        let second = Unit::new(0xe0b, b"right", 2);
+        let solo = Unit::new(0xe05, b"solo", 3);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![unit.pid]));
+            app.hardware.arrivals.insert(unit.pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.discovered(Ok(vec![solo.pid]));
+        window.main.hardware.arrivals.insert(solo.pid, solo);
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        for unit in [first, second] {
+            window.navigate(Destination::Camera(unit));
+            assert_eq!(window.active, Some(unit));
+            window.foreground(|app| {
+                assert!(app.product.opened(unit.pid));
+                assert_eq!(app.hardware.arrival(unit.pid), Some(unit));
+                assert!(app.pending.is_none());
+            });
+        }
+        window.main.hardware.units.retain(|u| *u != first);
+        window.navigate(Destination::Camera(first));
+        assert_eq!(window.active, Some(second));
+        let replacement = Unit::new(solo.pid, b"solo", 8);
+        window.main.hardware.arrivals.insert(solo.pid, replacement);
+        window.navigate(Destination::Camera(solo));
+        assert_eq!(window.active, Some(second));
+        window.navigate(Destination::Camera(replacement));
+        assert_eq!(window.active, None);
+        assert!(window.main.product.opened(solo.pid));
     }
 
     #[test]

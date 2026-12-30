@@ -256,8 +256,8 @@ impl Drop for FormatGuard<'_> {
         }
     }
 }
-pub(super) fn run(device: Device, output: &mut Producer) -> Result<()> {
-    let file = verified_file(&device)?;
+pub(super) fn run(device: Device, selection: &Selection<'_>, output: &mut Producer) -> Result<()> {
+    let file = selection.pinned(|| verified_file(&device))?;
     let mut guard = FormatGuard {
         file: &file,
         previous: FormatBlock::new(),
@@ -269,6 +269,7 @@ pub(super) fn run(device: Device, output: &mut Producer) -> Result<()> {
     request::<21, _>(&file, &mut guard.timing)?;
     output.offer(enumerate(&file))?;
     while let Some(mode) = output.desired() {
+        selection.check()?;
         let mut config = FormatBlock::new();
         let code = match mode.format {
             Format::Mjpeg => MJPEG,

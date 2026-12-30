@@ -1,5 +1,6 @@
 //! Opt-in camera preview. Only the live product page can start and keep a
 //! session alive. Frames go directly to one bounded in-memory slot.
+use crate::catalog::units::{self, Scope, Unit};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::Cursor,
@@ -125,7 +126,45 @@ struct Feed {
     frame: Option<Frame>,
     error: Option<String>,
 }
+impl Feed {
+    fn active(&self) -> bool {
+        !self.closed && self.last_view.elapsed() <= Duration::from_secs(2)
+    }
+}
 type Shared = Arc<Mutex<Feed>>;
+
+/// A source is bound to one USB arrival in the editor that requested it.
+/// Recheck that editor before and after discovery and opening. Scope only
+/// the actual lookup to this unit so a replacement can never fill its role.
+struct Selection<'a> {
+    unit: Unit,
+    shared: &'a Shared,
+    resolve: &'a dyn Fn(u16) -> Result<Unit>,
+}
+impl Selection<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.shared.lock().is_ok_and(|s| s.active()),
+            "Camera preview stopped"
+        );
+        ensure!(
+            super::supported(self.unit.pid)
+                && !self.unit.bluetooth
+                && self.unit != self.unit.persistent()
+                && units::accepts(self.unit.pid, || Some(self.unit))
+                && (self.resolve)(self.unit.pid)? == self.unit,
+            "Camera disconnected"
+        );
+        Ok(())
+    }
+
+    fn pinned<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        let result = Scope::Device(self.unit).run(run)?;
+        self.check()?;
+        Ok(result)
+    }
+}
 pub struct View(Shared);
 impl View {
     pub fn snapshot(&self) -> Result<(Vec<Mode>, Option<Mode>, Option<Frame>)> {
@@ -136,7 +175,7 @@ impl View {
         if let Some(ref e) = data.error {
             bail!("{e}");
         }
-        ensure!(!data.closed, "Camera preview stopped");
+        ensure!(data.active(), "Camera preview stopped");
         data.last_view = Instant::now();
         Ok((data.modes.clone(), data.mode, data.frame.take()))
     }
@@ -188,7 +227,7 @@ impl Producer {
     }
     fn desired(&self) -> Option<Mode> {
         let d = self.shared.lock().ok()?;
-        if d.closed || d.last_view.elapsed() > Duration::from_secs(2) {
+        if !d.active() {
             return None;
         }
         d.mode
@@ -199,7 +238,7 @@ impl Producer {
             && self
                 .shared
                 .lock()
-                .is_ok_and(|d| !d.closed && d.frame.is_none())
+                .is_ok_and(|d| d.active() && d.frame.is_none())
     }
     fn image(&mut self, mode: Mode, stride: usize, raw: &[u8]) -> Result<()> {
         if !self.needed() {
@@ -207,7 +246,7 @@ impl Producer {
         }
         let frame = decode(mode, stride, raw)?;
         if let Ok(mut d) = self.shared.lock()
-            && !d.closed
+            && d.active()
             && d.mode == Some(mode)
         {
             d.frame = Some(frame);
@@ -234,19 +273,29 @@ fn channel() -> (View, Producer) {
         },
     )
 }
-pub fn start(pid: u16) -> Result<View> {
-    ensure!(super::supported(pid), "Camera preview is unavailable");
+pub fn start(unit: Unit) -> Result<View> {
+    ensure!(
+        !crate::TEST_SUPPORT
+            && super::supported(unit.pid)
+            && !unit.bluetooth
+            && unit != unit.persistent()
+            && units::accepts(unit.pid, || Some(unit)),
+        "Camera preview is unavailable"
+    );
     let (view, mut output) = channel();
     std::thread::Builder::new()
         .name("camera preview".into())
         .spawn(crate::catalog::units::scoped(move || {
             let shared = output.shared.clone();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let device = super::unique(pid, super::platform::devices()?)?;
-                if !output.needed() {
-                    return Ok(());
-                }
-                capture::run(device, &mut output)
+                let source = Selection {
+                    unit,
+                    shared: &shared,
+                    resolve: &units::unique_usb,
+                };
+                let device =
+                    source.pinned(|| super::unique(unit.pid, super::platform::devices()?))?;
+                capture::run(device, &source, &mut output)
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Camera preview interrupted")));
             if let Ok(mut d) = shared.lock() {
@@ -271,6 +320,76 @@ mod tests {
     fn input(format: Format) -> Mode {
         Mode::new(128, 64, 30, 1, format).unwrap()
     }
+    #[test]
+    fn preview_opens_only_the_selected_arrival_and_never_falls_back() {
+        use std::cell::Cell;
+        let pid = 0xe0b;
+        let a = Unit::new(pid, b"left", 1);
+        let b = Unit::new(pid, b"right", 2);
+        let replacement = Unit::new(pid, b"left", 3);
+        let (view, output) = channel();
+        let live = Cell::new(a);
+        let lookup = |id| {
+            assert_eq!(id, pid);
+            Ok(live.get())
+        };
+        let choice = Selection {
+            unit: a,
+            shared: &output.shared,
+            resolve: &lookup,
+        };
+        let cameras = [a, b];
+        let sources = || {
+            cameras
+                .into_iter()
+                .filter(|&unit| units::accepts(pid, || Some(unit)))
+                .map(|unit| (pid, unit))
+                .collect()
+        };
+        assert!(super::super::unique(pid, sources()).is_err());
+        assert_eq!(
+            choice
+                .pinned(|| super::super::unique(pid, sources()))
+                .unwrap(),
+            a
+        );
+        assert!(
+            Scope::Device(b)
+                .run(|| choice.pinned::<()>(|| panic!("other editor")))
+                .is_err()
+        );
+        for unit in [b, replacement] {
+            live.set(unit);
+            assert!(choice.pinned::<()>(|| panic!("new camera")).is_err());
+        }
+        live.set(a);
+        assert!(
+            choice
+                .pinned(|| {
+                    assert_eq!(units::selected(), Some(a));
+                    live.set(replacement);
+                    Ok("opened")
+                })
+                .is_err()
+        );
+        live.set(a);
+        for unit in [
+            a.persistent(),
+            Unit::paired(pid, b"radio"),
+            Unit::new(0x524, b"microphone", 1),
+        ] {
+            let invalid = Selection { unit, ..choice };
+            assert!(
+                invalid
+                    .pinned::<()>(|| panic!("not an attached camera"))
+                    .is_err()
+            );
+        }
+        assert!(start(a).is_err());
+        drop(view);
+        assert!(choice.pinned::<()>(|| panic!("closed")).is_err());
+    }
+
     #[test]
     fn yuy2_checks_stride_and_chroma_before_display() {
         let m = input(Format::Yuy2);
@@ -330,9 +449,12 @@ mod tests {
     }
     #[test]
     fn unattended_previews_time_out_even_when_the_window_stops_drawing() {
-        let (_view, worker) = channel();
+        let (view, worker) = channel();
         worker.offer(vec![input(Format::Mjpeg)]).unwrap();
         worker.shared.lock().unwrap().last_view = Instant::now() - Duration::from_secs(4);
+        assert!(worker.desired().is_none());
+        assert!(!worker.needed());
+        assert!(view.snapshot().is_err());
         assert!(worker.desired().is_none());
         assert!(Mode::new(0, 0, 30, 1, Format::Yuy2).is_none());
         assert!(Mode::new(1920, 1080, 30, 0, Format::Mjpeg).is_none());

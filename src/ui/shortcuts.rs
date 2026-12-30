@@ -7,6 +7,7 @@ use crate::launcher::Launch;
 mod apps;
 mod assignments;
 mod brightness;
+mod camera;
 mod check;
 pub(super) mod combined;
 pub(super) mod keymaps;
@@ -89,6 +90,7 @@ pub(super) enum Destination {
     Room(studio::Choose),
     Mixer(u32),
     AudioEq(crate::catalog::speakers::presets::Action),
+    CameraView(crate::catalog::camera::shortcut::Action),
     Lighting {
         target: crate::studio::Output,
         name: String,
@@ -135,6 +137,12 @@ impl Link {
         }
     }
 
+    pub(super) fn camera_view(&self) -> Option<(Chord, &crate::catalog::camera::shortcut::Action)> {
+        match &self.action {
+            Destination::CameraView(action) => Some((self.chord, action)),
+            _ => None,
+        }
+    }
     fn mouse6(&self) -> bool {
         matches!(self.action, Destination::MouseButton6 { .. })
     }
@@ -193,6 +201,9 @@ impl Link {
                         Destination::Room(_) => true,
                         Destination::Mixer(id) => *id != 0,
                         Destination::AudioEq(a) => a.valid(),
+                        Destination::CameraView(a) => a.valid() && links.iter().filter(|l| {
+                            matches!(&l.action, Destination::CameraView(b) if a.same_slot(b))
+                        }).count() == 1,
                         Destination::NextPad { blade } => pad::supported(*blade),
                         Destination::Speakers(action) => {
                             !matches!(action, crate::catalog::levels::outputs::Action::Speaker(_))
@@ -302,6 +313,7 @@ pub(super) struct State {
     waiting: VecDeque<Waiting>,
     levels: brightness::Pending,
     pad: pad::Status,
+    camera: BTreeMap<Chord, camera::Registration>,
     room: room::Grants,
     pub(super) speakers:
         Option<Result<std::sync::Arc<crate::catalog::levels::outputs::List>, String>>,
@@ -335,6 +347,7 @@ impl State {
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn sensitivity_power_changed(&mut self) {
         self.pad = Default::default();
+        self.camera.clear();
         // A resume or lost listener invalidates even a queued press or a
         // live button read completed against the previous power state.
         self.fly = None;
@@ -364,6 +377,7 @@ impl State {
     pub(super) fn suspend(&mut self) {
         self.tester = None;
         self.pad = Default::default();
+        self.camera.clear();
         self.revoke_launches();
         self.cancel_playback();
         self.cancel_button6();
@@ -606,6 +620,7 @@ impl App {
             self.active_shortcuts()
         };
         self.shortcuts.sensitivity = held;
+        self.refresh_camera_shortcuts(&keys, capturing);
         #[cfg(any(windows, target_os = "linux"))]
         let keys = if !capturing || portal {
             keys.union(&self.shortcuts.media_row.keys)
@@ -699,6 +714,7 @@ impl App {
                         }
                         Destination::AudioEq(a) => self.hardware.connected.contains(&a.target.pid),
                         Destination::NextPad { blade } => self.pad_enabled(*blade),
+                        Destination::CameraView(a) => self.camera_target(a).is_some(),
                         Destination::Sensitivity { .. } | Destination::WheelButton(_) => {
                             let Some(scope) = self.registration_scope(l) else {
                                 return false;
@@ -1011,6 +1027,10 @@ impl App {
             }
             Mixer(id) => {
                 self.choose_mixer_preset(id);
+                return;
+            }
+            CameraView(action) => {
+                self.run_camera_shortcut(key, action, at);
                 return;
             }
             AudioEq(action) => {
@@ -1362,7 +1382,10 @@ impl App {
                 .find(|l| l.enabled && l.conflicts(key, false))
             {
                 if (link.action.sensitivity().is_some()
-                    || matches!(link.action, Destination::NextPad { .. }))
+                    || matches!(
+                        link.action,
+                        Destination::NextPad { .. } | Destination::CameraView(_)
+                    ))
                     && !self.shortcuts.registry.registered(key)
                 {
                     continue;
@@ -1495,6 +1518,7 @@ impl App {
         let choices = || {
             let mut actions = self.destinations();
             let active_pad = self.pad_destination(&mut actions);
+            self.camera_destinations(&mut actions);
             #[cfg(target_os = "linux")]
             if portal {
                 actions.retain(|(a, _)| a.portal_kind().is_some());
@@ -1544,6 +1568,7 @@ impl App {
                         |p| trf!("Stream Mixer · {0} · Unavailable", p.name),
                     ),
                     Destination::AudioEq(a) => notice(a.choice.label()),
+                    Destination::CameraView(a) => trf!("{0} · Unavailable", camera::title(a)),
                     Destination::NextPad { blade } if active_pad == Some(*blade) => pad::title(*blade),
                     Destination::NextPad { blade } => trf!("{0} · Unavailable", pad::title(*blade)),
                     Destination::Speakers(action) => tr(action.label()).to_owned(),
@@ -1822,7 +1847,17 @@ impl App {
                         ),
                     );
                 }
-                let approved = if let Some(action @ Destination::NextPad { .. }) = &d.action {
+                let approved = if let Some(action @ Destination::CameraView(view)) = &d.action {
+                    caption(ui, tr(camera::RECALL));
+                    let duplicate = next.iter().any(|l| {
+                        Some(l.chord) != d.old
+                            && matches!(&l.action, Destination::CameraView(v) if view.same_slot(v))
+                    });
+                    if duplicate {
+                        caption(ui, tr("Edit the existing shortcut for this view."));
+                    }
+                    !duplicate && actions.iter().any(|(a, _)| a == action)
+                } else if let Some(action @ Destination::NextPad { .. }) = &d.action {
                     actions.iter().any(|(a, _)| a == action)
                 } else if let Some(Destination::Keymap { action, .. }) = &d.action {
                     if matches!(action, MapAction::Hold(_)) {
@@ -2026,6 +2061,7 @@ impl Destination {
             | Self::Mic(_)
             | Self::Speakers(_)
             | Self::AudioEq(_)
+            | Self::CameraView(_)
             | Self::NextPad { .. }
             | Self::Hypershift { .. }
             | Self::LocalKeymap { .. }

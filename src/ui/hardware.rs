@@ -2309,6 +2309,7 @@ impl App {
                             *c,
                             Control::Tracking | Control::SurfaceTracking | Control::PerformanceMode | Control::Cooler(_) | Control::Ports
                         )
+                        || matches!(*c, Control::Camera(_))
                         || matches!(old, Value::Effect(8, _)))
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -3809,7 +3810,9 @@ impl DependentControls {
                 Property::Exposure => self.manual_exposure = d.auto != Some(true),
                 Property::Isp(HdrMode) if self.hdr_off => ui.disable(),
                 Property::Isp(FocusMode | Tracking) if self.manual_focus => ui.disable(),
-                Property::Isp(Meter | Compensation) if self.manual_exposure => ui.disable(),
+                Property::Isp(Meter | Compensation | ExposureLimit) if self.manual_exposure => {
+                    ui.disable()
+                }
                 _ => {}
             }
         }

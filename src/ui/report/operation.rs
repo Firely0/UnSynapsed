@@ -344,6 +344,8 @@ impl Request {
             Job::DefaultAudio(r) => panel(r.pid, Audio::Default(r.flow), r.select.is_none()),
             Job::MicSource(r) => panel(r.pid, Audio::Source, r.select.is_none()),
             Job::SpeakerPreset(a) => (Catalog(a.target.pid), "speaker preset"),
+            Job::CameraDefaults(unit) => (Catalog(unit.pid), "camera defaults"),
+            Job::CameraView { action, .. } => (Catalog(action.unit().pid), "camera view"),
             Job::SampleRate(r, _) => panel(r.pid, Audio::Rate, r.edit.is_none()),
             Job::SystemAudio(r) => panel(r.pid, Audio::Channels(r.flow), r.edit.is_none()),
             Job::DockLight(_, edit) => (
@@ -695,6 +697,8 @@ impl Completed {
             Reply::DefaultAudio(r, result) if r.pid == pid => completed.check(result),
             Reply::MicSource(id, result) if *id == pid => completed.check(result),
             Reply::SpeakerPreset(id, result) if *id == pid => completed.check(result),
+            Reply::CameraDefaults(unit, result) if unit.pid == pid => completed.check(result),
+            Reply::CameraView(unit, result) if unit.pid == pid => completed.check(result),
             Reply::SampleRate(id, _, result) if *id == pid => completed.check(result),
             Reply::SystemAudio(id, _, result) if *id == pid => completed.check(result),
             Reply::MapStatus(id, _, _) if *id == pid => {}

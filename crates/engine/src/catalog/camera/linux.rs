@@ -139,17 +139,24 @@ impl Camera {
     }
 }
 
-struct Camera(File, Option<u8>);
+struct Camera(File, Option<u8>, Extension);
 
-pub(super) fn open(device: Device) -> Result<impl Driver> {
+pub(super) fn open(pid: u16, device: Device) -> Result<impl Driver> {
+    ensure!(pid == device.pid, "Camera changed during discovery");
+    let xu = Extension::for_pid(pid)?;
     Ok(Camera(
         verified_file(&device)?,
-        extension_id(&device, Extension::Image),
+        extension_id(&device, xu),
+        xu,
     ))
 }
 
 pub(super) fn firmware(device: Device, xu: Extension, query: [u8; 8]) -> Result<[u8; 8]> {
-    Camera(verified_file(&device)?, extension_id(&device, xu)).exchange_xu(xu, query)
+    ensure!(
+        Extension::for_pid(device.pid)? == xu,
+        "Camera changed during discovery"
+    );
+    open(device.pid, device)?.exchange(query)
 }
 
 pub(super) fn verified_file(device: &Device) -> Result<File> {
@@ -222,6 +229,11 @@ impl Query {
             "Camera field unavailable or not writable"
         );
         Ok(())
+    }
+    fn manual_default(&self, p: Property, before: Dial) -> Option<i32> {
+        let range = self.range(p, before.auto).ok()?;
+        (before.auto != Some(true) && range.same_range(before) && range.accepts(self.default_value))
+            .then_some(self.default_value)
     }
     fn range(&self, p: Property, auto: Option<bool>) -> Result<Dial> {
         let (kind, unit) = match p {
@@ -343,7 +355,8 @@ struct Switch {
     auto: i32,
 }
 impl Camera {
-    fn exchange_xu(&self, xu: Extension, mut packet: [u8; 8]) -> Result<[u8; 8]> {
+    fn exchange_xu(&self, mut packet: [u8; 8]) -> Result<[u8; 8]> {
+        let xu = self.2;
         let (set, get) = xu.selectors();
         for (selector, access) in [(set, 2), (get, 1)] {
             let mut len = [0; 2];
@@ -365,9 +378,12 @@ impl Camera {
 
 impl Driver for Camera {
     fn exchange(&self, packet: [u8; 8]) -> Result<[u8; 8]> {
-        self.exchange_xu(Extension::Image, packet)
+        self.exchange_xu(packet)
     }
 
+    fn manual_default(&self, p: Property, before: Dial) -> Option<i32> {
+        self.query(control_id(p)).ok()?.manual_default(p, before)
+    }
     fn read(&self, p: Property) -> Result<Dial> {
         let id = control_id(p);
         let mode = self.automatic(p)?;
@@ -422,6 +438,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_defaults_use_the_live_v4l2_step_and_property_id() {
+        let p = Property::Focus;
+        let mut q = Query {
+            id: control_id(p),
+            kind: 1,
+            min: 0,
+            max: 400,
+            step: 5,
+            default_value: 135,
+            ..Default::default()
+        };
+        let before = q.range(p, Some(false)).unwrap();
+        assert_eq!(q.manual_default(p, before), Some(135));
+        assert_eq!(
+            q.manual_default(
+                p,
+                Dial {
+                    auto: Some(true),
+                    ..before
+                }
+            ),
+            None
+        );
+        assert_eq!(q.manual_default(Property::Exposure, before), None);
+        q.default_value = 137;
+        assert_eq!(q.manual_default(p, before), None);
+        q.default_value = 135;
+        q.max = 500;
+        assert_eq!(q.manual_default(p, before), None);
+        q.max = 400;
+        q.flags = 1;
+        assert_eq!(q.manual_default(p, before), None);
+    }
+
+    #[test]
     fn v4l2_only_accepts_the_requested_manual_image_range() {
         assert_eq!(size_of::<Query>(), 68);
         assert_eq!(size_of::<Setting>(), 8);
@@ -469,8 +520,21 @@ fn extension_requires_one_matching_control_interface_and_both_selectors() {
 }
 
 #[test]
+fn v2_pro_uses_only_its_own_single_selector_extension() {
+    let xu = Extension::V2Pro;
+    let mut d = vec![9, 4, 2, 0, 1, 14, 1, 0, 0, 26, 0x24, 6, 9];
+    d.extend_from_slice(b"RAZER_USBCAM_EXT");
+    d.extend_from_slice(&[1, 1, 4, 1, 1, 0]);
+    assert_eq!(extension(&d, 2, xu), Some(9));
+    assert_eq!(extension(&d, 2, Extension::Image), None);
+    assert_eq!(extension(&d, 2, Extension::V2X), None);
+    d[33] = 2;
+    assert_eq!(extension(&d, 2, xu), None);
+}
+
+#[test]
 fn v2x_version_requires_its_own_extension_and_selector_five() {
-    let xu = Extension::V2XVersion;
+    let xu = Extension::V2X;
     let mut d = vec![9, 4, 2, 0, 1, 14, 1, 0, 0, 26, 0x24, 6, 9];
     d.extend_from_slice(&xu.bytes());
     d.extend_from_slice(&[5, 1, 4, 1, 0x10, 0]);

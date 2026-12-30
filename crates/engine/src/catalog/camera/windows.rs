@@ -9,15 +9,15 @@ pub(super) fn devices() -> Result<Vec<(u16, String)>> {
     super::super::usb_windows::interfaces(&KSCATEGORY_VIDEO_CAMERA, known)
 }
 
-pub(super) fn open(path: String) -> Result<impl Driver> {
-    Camera::open(path)
+pub(super) fn open(pid: u16, path: String) -> Result<impl Driver> {
+    Camera::open(path, Extension::for_pid(pid)?)
 }
 
 pub(super) fn firmware(path: String, xu: Extension, query: [u8; 8]) -> Result<[u8; 8]> {
-    Camera::open(path)?.exchange_xu(xu, query)
+    Camera::open(path, xu)?.exchange(query)
 }
 
-struct Camera(File);
+struct Camera(File, Extension);
 
 // Only accept a single UVC extension node with the declared GUID and both
 // selector directions. No driver installation, filter graph or video stream.
@@ -34,8 +34,8 @@ fn node(xu: Extension, id: u32, selector: u8, flags: u32) -> KSNODEPROPERTY {
     req
 }
 impl Camera {
-    fn open(path: String) -> Result<Self> {
-        Ok(Self(File::options().read(true).write(true).open(path)?))
+    fn open(path: String, xu: Extension) -> Result<Self> {
+        Ok(Self(File::options().read(true).write(true).open(path)?, xu))
     }
 
     fn request_data<T>(&self, request: &T, buf: &mut [u8]) -> Result<usize> {
@@ -113,7 +113,8 @@ impl Camera {
         found.context("Camera does not expose the expected extension")
     }
 
-    fn exchange_xu(&self, xu: Extension, mut packet: [u8; 8]) -> Result<[u8; 8]> {
+    fn exchange_xu(&self, mut packet: [u8; 8]) -> Result<[u8; 8]> {
+        let xu = self.1;
         let id = self.extension_id(xu)?;
         let (set, get) = xu.selectors();
         self.request_data(&node(xu, id, set, KSPROPERTY_TYPE_SET), &mut packet)?;
@@ -226,8 +227,33 @@ impl Support {
     }
 }
 
+// KSPROPERTY_TYPE_DEFAULTVALUES returns a description and explicitly
+// marked members. Accept exactly one LONG value, never a range endpoint.
+#[repr(C)]
+#[derive(Default)]
+struct DefaultValue {
+    description: KSPROPERTY_DESCRIPTION,
+    members: KSPROPERTY_MEMBERSHEADER,
+    value: i32,
+}
+impl DefaultValue {
+    fn single(&self, bytes: u32) -> Option<i32> {
+        let min = std::mem::offset_of!(Self, value) as u32 + 4;
+        (self.description.DescriptionSize >= min
+            && self.description.DescriptionSize <= bytes
+            && bytes as usize <= size_of_val(self)
+            && self.description.MembersListCount == 1
+            && self.members.MembersFlags == KSPROPERTY_MEMBER_VALUES
+            && self.members.Flags == KSPROPERTY_MEMBER_FLAG_DEFAULT
+            && self.members.MembersCount == 1
+            && self.members.MembersSize == 4)
+            .then_some(self.value)
+    }
+}
+
 enum Data<'a> {
     Support(&'a mut Support),
+    DefaultValue(&'a mut DefaultValue),
     Setting(&'a mut KSPROPERTY_VIDEOPROCAMP_S),
 }
 
@@ -235,6 +261,7 @@ impl Camera {
     fn transfer(&self, request: &KSPROPERTY_VIDEOPROCAMP_S, data: Data<'_>) -> Result<u32> {
         let (output, len) = match data {
             Data::Support(s) => (ptr::from_mut(s).cast(), size_of_val(s)),
+            Data::DefaultValue(s) => (ptr::from_mut(s).cast(), size_of_val(s)),
             Data::Setting(s) => (ptr::from_mut(s).cast(), size_of_val(s)),
         };
         let mut returned = 0;
@@ -291,7 +318,7 @@ fn value(
 
 impl Driver for Camera {
     fn exchange(&self, packet: [u8; 8]) -> Result<[u8; 8]> {
-        self.exchange_xu(Extension::Image, packet)
+        self.exchange_xu(packet)
     }
 
     fn read(&self, property: Property) -> Result<Dial> {
@@ -305,6 +332,16 @@ impl Driver for Camera {
         let mut data = get;
         let bytes = self.transfer(&get, Data::Setting(&mut data))?;
         value(property, range, data, bytes)
+    }
+    fn manual_default(&self, property: Property, _before: Dial) -> Option<i32> {
+        let mut reply = DefaultValue::default();
+        let bytes = self
+            .transfer(
+                &request(property, KSPROPERTY_TYPE_DEFAULTVALUES),
+                Data::DefaultValue(&mut reply),
+            )
+            .ok()?;
+        reply.single(bytes)
     }
     fn write(&self, property: Property, value: Dial) -> Result<()> {
         let mut set = request(property, KSPROPERTY_TYPE_SET);
@@ -326,7 +363,11 @@ mod tests {
 
     #[test]
     fn version_properties_preserve_guid_node_and_direction() {
-        for (xu, set, get) in [(Extension::Image, 1, 2), (Extension::V2XVersion, 5, 5)] {
+        for (xu, set, get) in [
+            (Extension::Image, 1, 2),
+            (Extension::V2Pro, 1, 1),
+            (Extension::V2X, 5, 5),
+        ] {
             for (sel, flags) in [(set, KSPROPERTY_TYPE_SET), (get, KSPROPERTY_TYPE_GET)] {
                 let request = node(xu, 12, sel, flags);
                 assert_eq!(request.NodeId, 12);
@@ -340,6 +381,32 @@ mod tests {
                 assert_eq!(property.Set.data4, xu.bytes()[8..]);
             }
         }
+    }
+
+    #[test]
+    fn camera_defaults_require_one_complete_explicit_value() {
+        let mut d = DefaultValue::default();
+        let n = std::mem::offset_of!(DefaultValue, value) as u32 + 4;
+        d.description.DescriptionSize = n;
+        d.description.MembersListCount = 1;
+        d.members.MembersFlags = KSPROPERTY_MEMBER_VALUES;
+        d.members.Flags = KSPROPERTY_MEMBER_FLAG_DEFAULT;
+        d.members.MembersCount = 1;
+        d.members.MembersSize = 4;
+        d.value = -5;
+        assert_eq!(d.single(n), Some(-5));
+        assert_eq!(d.single(n - 1), None);
+        d.members.Flags = 0;
+        assert_eq!(d.single(n), None);
+        d.members.Flags = KSPROPERTY_MEMBER_FLAG_DEFAULT;
+        d.members.MembersFlags = KSPROPERTY_MEMBER_RANGES;
+        assert_eq!(d.single(n), None);
+        d.members.MembersFlags = KSPROPERTY_MEMBER_VALUES;
+        d.members.MembersCount = 2;
+        assert_eq!(d.single(n), None);
+        d.members.MembersCount = 1;
+        d.description.MembersListCount = 2;
+        assert_eq!(d.single(n), None);
     }
 
     #[test]

@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn camera_firmware_requires_a_registered_direct_video_connection() {
-        for pid in [0xe08, 0xe0b, 0xe0c] {
+        for pid in [0xe08, 0xe0a, 0xe0b, 0xe0c] {
             let direct = Target { pid, via: None };
             assert_eq!(direct.readable(), cfg!(any(windows, target_os = "linux")));
             assert!(!direct.has_receiver());
@@ -610,7 +610,7 @@ mod tests {
             };
             assert!(!via.readable());
         }
-        for pid in [0xe05, 0xe0a] {
+        for pid in [0xe03, 0xe05, 0xe06] {
             assert!(!Target { pid, via: None }.readable());
         }
     }
@@ -665,7 +665,7 @@ mod tests {
             }
         }
         let cameras = if cfg!(any(windows, target_os = "linux")) {
-            3
+            4
         } else {
             0
         };
