@@ -1,6 +1,7 @@
 # USB PID	Mode	Code	Source (DC6 = both, battery code 6)	Min	Default	Max (100 RPM)	Flags
 # cpu-boost: Synapse Custom explicitly offers CPU value 3 as Boost.
 # Exclude three-level selectors and separate Max or power-limit controls.
+# single-high: the Custom selector permits High on only one processor.
 0233	Balanced	0	Both	35	45	57	fixed
 0233	Gaming	1	AC	45	50	57	fixed
 0234	Balanced	0	Both	37	45	53	fixed,adapter
@@ -102,12 +103,12 @@
 02C5	Balanced	0	DC6	33	43	54	fixed,adapter
 02C5	Silent	5	AC	22	30	38	fixed,adapter
 02C5	Performance	2	AC	33	43	54	fixed,adapter
-02C5	Custom	4	AC	33	43	54	levels,fixed,adapter
+02C5	Custom	4	AC	33	43	54	levels,single-high,fixed,adapter
 02C5	BatterySaver	3	DC	33	43	54	adapter
 02C6	Balanced	0	DC6	33	43	54	fixed,adapter
 02C6	Silent	5	AC	22	30	38	fixed,adapter
 02C6	Performance	2	AC	33	43	54	fixed,adapter
-02C6	Custom	4	AC	33	43	54	levels,fixed,adapter
+02C6	Custom	4	AC	33	43	54	levels,single-high,fixed,adapter
 02C6	Hyperboost	7	AC	33	43	54	fixed,pad,adapter
 02C6	BatterySaver	3	DC	33	43	54	adapter
 02C7	Balanced	0	DC6	33	43	54	fixed,adapter
@@ -119,7 +120,7 @@
 02E0	Balanced	0	DC6	33	43	54	fixed,adapter
 02E0	Silent	5	AC	22	30	38	fixed,adapter
 02E0	Performance	2	AC	33	43	54	fixed,adapter
-02E0	Custom	4	AC	33	43	54	levels,fixed,adapter
+02E0	Custom	4	AC	33	43	54	levels,single-high,fixed,adapter
 02E0	Hyperboost	7	AC	33	43	54	fixed,pad,adapter
 02E0	BatterySaver	3	DC	33	43	54	adapter
 02E1	Balanced	0	DC6	33	43	54	fixed,adapter

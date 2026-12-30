@@ -77,6 +77,33 @@ fn discrete() -> Option<u16> {
     adapter(true)?.1
 }
 pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
+    single_nvidia(|handle, id| {
+        let value = if temperature {
+            query::<D3DKMT_ADAPTER_PERFDATA>(handle, KMTQAITYPE_ADAPTERPERFDATA)
+                .and_then(|p| deci(f64::from(p.Temperature) / 10.))
+        } else {
+            None
+        };
+        (id, value)
+    })
+}
+
+pub(super) fn video_bios() -> Option<(u32, String)> {
+    single_nvidia(|handle, id| {
+        // Device IDs and BIOS must refer to the same physical GPU. Do
+        // not pick adapter zero in a linked set or use the driver version.
+        let count =
+            query::<D3DKMT_PHYSICAL_ADAPTER_COUNT>(handle, KMTQAITYPE_PHYSICALADAPTERCOUNT)?;
+        if count.Count != 1 {
+            return None;
+        }
+        let gpu = query::<D3DKMT_GPUVERSION>(handle, KMTQUITYPE_GPUVERSION)?;
+        let n = gpu.BiosVersion.iter().position(|c| *c == 0)?;
+        Some((id, String::from_utf16(&gpu.BiosVersion[..n]).ok()?))
+    })?
+}
+
+fn single_nvidia<T>(mut sample: impl FnMut(u32, u32) -> T) -> Option<T> {
     let mut adapters = D3DKMT_ENUMADAPTERS::default();
     // SAFETY: enumeration uses the SDK's fixed-size structure. All returned
     // handles are closed exactly once, including unselected adapters.
@@ -92,13 +119,7 @@ pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
             query::<D3DKMT_QUERY_DEVICE_IDS>(info.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS)
             && ids.DeviceIds.VendorID == 0x10de
         {
-            let value = if temperature {
-                query::<D3DKMT_ADAPTER_PERFDATA>(info.hAdapter, KMTQAITYPE_ADAPTERPERFDATA)
-                    .and_then(|p| deci(f64::from(p.Temperature) / 10.))
-            } else {
-                None
-            };
-            readings.push((ids.DeviceIds.DeviceID, value));
+            readings.push(sample(info.hAdapter, ids.DeviceIds.DeviceID));
         }
         // SAFETY: each adapter is an open enumeration handle.
         unsafe {
@@ -107,10 +128,7 @@ pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
             });
         }
     }
-    match readings.as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }
+    (readings.len() == 1).then(|| readings.pop()).flatten()
 }
 fn query<T: Default>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE) -> Option<T> {
     let mut value = T::default();

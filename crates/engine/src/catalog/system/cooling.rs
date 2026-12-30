@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod hyperboost;
 pub mod profile;
+mod saver;
 pub use sensors::TemperatureHistory;
 pub(in crate::catalog) mod sensors;
 pub mod session;
@@ -46,6 +47,7 @@ pub struct Mode {
     pub reference: Limits,
     pub levels: bool,
     cpu_boost: bool,
+    single_high: bool,
     pub fixed: bool,
     pub pad: bool,
     adapter: bool,
@@ -71,10 +73,32 @@ impl Mode {
             _ => &[],
         }
     }
-    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+    // The EC may already report High/High. Keep that pair readable and
+    // allow lowering either level. External overrides remain read-only.
+    pub fn standard_levels(&self, pair: [u8; 2]) -> bool {
         pair.into_iter()
             .enumerate()
             .all(|(i, v)| usize::from(v) < self.level_names(i).len())
+    }
+    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+        self.standard_levels(pair) && !(self.single_high && pair == [2, 2])
+    }
+
+    /// Both the single-change review and the power follower must use a
+    /// permitted intermediate pair. For example, lower GPU before raising
+    /// CPU from [1,2] to [2,1] on a single-High controller.
+    fn next_levels(&self, current: [u8; 2], target: [u8; 2]) -> Result<[u8; 2]> {
+        ensure!(
+            self.standard_levels(current) && self.allows_levels(target),
+            "Invalid CPU or GPU preset"
+        );
+        if current[0] != target[0] && self.allows_levels([target[0], current[1]]) {
+            Ok([target[0], current[1]])
+        } else {
+            let next = [current[0], target[1]];
+            ensure!(self.allows_levels(next), "Invalid CPU or GPU preset");
+            Ok(next)
+        }
     }
 }
 static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
@@ -105,6 +129,7 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
             },
             levels: flag("levels"),
             cpu_boost: flag("cpu-boost"),
+            single_high: flag("single-high"),
             fixed: flag("fixed"),
             pad: flag("pad"),
             adapter: flag("adapter"),
@@ -149,6 +174,14 @@ pub struct Setting {
     /// Never store system identification or accept it from a saved plan.
     #[serde(skip)]
     hyperboost_mismatch: bool,
+    #[serde(skip)]
+    saver_verified: bool,
+}
+/// Available only with a worker observation on the same controller.
+/// Legacy DC modes and models with unconditional support are unchanged.
+pub fn saver_warning(pid: u16, live: Option<Setting>) -> Option<&'static str> {
+    (saver::required(pid) && !live.is_some_and(|v| v.pid == pid && v.saver_verified))
+        .then_some(saver::BLOCKED)
 }
 impl Setting {
     pub fn adequate(self) -> bool {
@@ -296,6 +329,11 @@ impl Setting {
             bail!("{reason}");
         }
         let m = mode(self.pid, next.code, self.battery)?;
+        if next.code == 3
+            && let Some(reason) = saver_warning(self.pid, Some(self))
+        {
+            bail!("{reason}");
+        }
         ensure!(
             !m.pad && (self.code != hyperboost::MODE || (m.code == 0 && !next.fixed())),
             "HyperBoost requires a compatible cooling pad and its active power policy."
@@ -325,7 +363,7 @@ impl Setting {
             let pair = next.levels.context("Choose CPU and GPU settings")?;
             ensure!(
                 !self.battery
-                    && m.allows_levels(current)
+                    && m.standard_levels(current)
                     && m.allows_levels(pair)
                     && (current[0] == pair[0] || current[1] == pair[1]),
                 "Change one standard CPU or GPU preset at a time"
@@ -550,6 +588,7 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
     } else {
         None
     };
+    let saver_verified = saver::verified(link.pid);
     ensure!(power()? == battery, "Power changed. Refresh and try again.");
     Ok(Setting {
         pid: link.pid,
@@ -560,6 +599,7 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
         limits,
         levels,
         max_fan,
+        saver_verified,
         hyperboost_mismatch: hyperboost::supported(link.pid)
             && hyperboost::check_host_model(link.pid).is_err(),
     })
@@ -624,6 +664,14 @@ fn set_byte(link: &mut Link, op: u8, id: u8, value: u8) -> Result<()> {
 }
 fn ensure_power(link: &mut Link, power: Power, target: Setting) -> Result<()> {
     ensure!(power()? == target.battery, "Power source changed");
+    // Recheck before both selectors, including any attempted rollback.
+    // A readable but unsupported Battery Saver can always be left.
+    if target.code == 3 && saver::required(link.pid) {
+        ensure!(
+            target.saver_verified && saver::verified(link.pid),
+            saver::BLOCKED
+        );
+    }
     ensure!(
         target.code == 0 && !target.fixed()
             || adapter_rating(link, target.battery)?.is_none_or(enough_power),

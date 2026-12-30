@@ -4,6 +4,9 @@
 use super::profile::Temperatures;
 use anyhow::{Result, ensure};
 
+// UnSynapsed's policy deliberately ends here. The pad itself supports
+// 2700 and Synapse has an eighth, sentinel-bounded row. Its return and
+// sensor-loss behavior are not established for our latched controller.
 const RPM: [u16; 7] = [1000, 1200, 1400, 1600, 1850, 2100, 2400];
 
 pub(super) const MAX_RPM: u16 = RPM[RPM.len() - 1];
@@ -105,8 +108,8 @@ impl Policy {
     }
 
     pub(super) fn rpm(&mut self, t: Temperatures) -> u16 {
-        // Missing either sensor must never result in a lower target. Use
-        // the highest *documented* pad level, not an extrapolated speed.
+        // Losing either sensor selects our policy ceiling. The pad
+        // session also retains any already higher target at that level.
         let (Some(cpu @ 10..=1250), Some(gpu @ 10..=1250)) = (t.cpu, t.gpu) else {
             self.level = RPM.len() - 1;
             return RPM[self.level];

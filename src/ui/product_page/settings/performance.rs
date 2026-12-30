@@ -18,7 +18,7 @@ pub(super) fn panel(pid: u16, title: &str) -> bool {
     title == "Performance Modes" && !cooling::modes(pid).is_empty()
         || title == "Fan Control" && profile::graph(pid)
 }
-fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
+fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank, live: Option<Setting>) {
     let choices = cooling::modes(pid)
         .iter()
         .filter(|m| m.shown(battery) && !m.pad)
@@ -28,26 +28,34 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
         .iter()
         .position(|m| bank.mode == m.code(false))
         .unwrap_or(choices.len());
-    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |_| true) {
+    let warning = cooling::saver_warning(pid, live);
+    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |i| {
+        choices[i].code(false) != 3 || warning.is_none()
+    }) {
         bank.mode = choices[i].code(false);
+    }
+    if battery && let Some(reason) = warning {
+        caption(ui, tr(reason));
     }
     let Ok(m) = bank.definition(pid, battery) else {
         return;
     };
     if m.levels {
         let mut tune = bank.tuning();
-        let mut pair = tune.levels.unwrap_or([1, 1]);
-        for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
-            ui.push_id(kind, |ui| {
-                ui.label(kind);
-                let names = m.level_names(idx).iter().map(|s| tr(s)).collect::<Vec<_>>();
-                if let Some(i) = option_strip(ui, &names, usize::from(pair[idx])) {
-                    pair[idx] = i as u8;
-                    tune.levels = Some(pair);
-                }
-            });
-        }
-        if tune != bank.tuning() {
+        // A reported High/High pair can be lowered, but must not be
+        // copied into a new profile or misrepresented as Medium/Medium.
+        let before = tune
+            .levels
+            .or_else(|| {
+                live.filter(|v| v.battery == battery && v.code == m.code(battery))
+                    .and_then(|v| v.levels)
+                    .filter(|&pair| m.standard_levels(pair))
+            })
+            .unwrap_or([1, 1]);
+        let mut pair = before;
+        hardware::cooling::presets(ui, m, &mut pair);
+        if pair != before {
+            tune.levels = Some(pair);
             bank.settings.insert(bank.mode, tune);
         }
     }
@@ -182,7 +190,7 @@ fn one(pid: u16, previous: Setting, battery: bool, before: &Plan, after: &Plan) 
         let mut pair = previous.levels?;
         for (a, (was, edit)) in pair
             .iter_mut()
-            .zip(old.levels.unwrap_or([1, 1]).into_iter().zip(t.levels?))
+            .zip(old.levels.or(previous.levels)?.into_iter().zip(t.levels?))
         {
             if was != edit {
                 *a = edit;
@@ -210,8 +218,26 @@ fn change(pid: u16, previous: Setting, next: Setting) -> Change {
     }
 }
 fn compatible_plan(pid: u16, form: &Form, live: Option<Setting>) -> Plan {
-    let mut plan = match form.get(&profile::key()) {
-        Some(Preference::Cooling(plan)) if plan.validate(pid).is_ok() => (**plan).clone(),
+    let saved = match form.get(&profile::key()) {
+        Some(Preference::Cooling(plan)) => {
+            // Older profiles could store High/High on a single-High model.
+            // Keep the rest of both banks and never replay the invalid pair.
+            let mut plan = (**plan).clone();
+            for mode in cooling::modes(pid) {
+                if mode.standard_levels([2, 2])
+                    && !mode.allows_levels([2, 2])
+                    && let Some(tune) = plan.plugged.settings.get_mut(&mode.code(false))
+                    && tune.levels == Some([2, 2])
+                {
+                    tune.levels = None;
+                }
+            }
+            plan.validate(pid).is_ok().then_some(plan)
+        }
+        _ => None,
+    };
+    let mut plan = match saved {
+        Some(plan) => plan,
         _ => {
             let mut p = Plan::new(pid, live);
             if let Some(Preference::Choice(s)) =
@@ -262,6 +288,26 @@ fn source_changed(battery: bool, source: Option<Source>) -> bool {
         (battery, source),
         (true, Some(Source::Plugged)) | (false, Some(Source::Battery))
     )
+}
+
+fn boost_checks(
+    ui: &mut Ui,
+    pid: u16,
+    live: Option<Setting>,
+    blade: bool,
+    pad: bool,
+    running: bool,
+) {
+    ui.collapsing(tr("HyperBoost checks"), |ui| {
+        for (label, result) in hyperboost::checks(pid, live, blade, pad, running) {
+            let status = match result {
+                Some(true) => tr("OK"),
+                Some(false) => tr("Blocked"),
+                None => tr("Unverified"),
+            };
+            caption(ui, format!("{} · {status}", tr(label)));
+        }
+    });
 }
 
 impl App {
@@ -342,6 +388,9 @@ impl App {
         };
         if let Some(rpm) = controller.as_ref().and_then(|s| s.pad_rpm) {
             ui.label(trf!("HyperBoost · Cooling pad target {0} RPM", rpm));
+            if full {
+                boost_checks(ui, pid, value, true, true, true);
+            }
             if command(ui, tr("Stop HyperBoost")).clicked() && self.pending.is_none() {
                 self.send(Job::Cooling(Box::new(Request {
                     pid,
@@ -361,6 +410,14 @@ impl App {
                 .hardware
                 .arrival(PAD)
                 .filter(|unit| unit.pid == PAD && !unit.bluetooth);
+            boost_checks(
+                ui,
+                pid,
+                live,
+                connected && blade.is_some(),
+                pad.is_some(),
+                false,
+            );
             let blocked = if !connected {
                 Some(
                     "HyperBoost needs a powered Razer Laptop Cooling Pad, the recommended adapter and automatic laptop fans. Stop other fan rules first.",
@@ -405,7 +462,7 @@ impl App {
         let bank = plan.at(battery);
         if full {
             ui.add_space(6.);
-            presets(ui, pid, battery, bank);
+            presets(ui, pid, battery, bank, value);
         }
         if !full || !profile::graph(pid) {
             if full {
@@ -575,6 +632,10 @@ impl App {
                 {
                     self.confirmation = Some(Job::Change(change(pid, v, next)));
                 }
+            } else if full && let Err(e) = plan.validate_follow(v) {
+                if !battery {
+                    caption(ui, notice(e.to_string()));
+                }
             } else if full
                 && command(ui, tr("Follow power changes")).clicked()
                 && self.pending.is_none()
@@ -638,6 +699,93 @@ impl App {
 }
 
 #[test]
+fn a_saved_saver_is_visible_but_needs_local_evidence_for_selection() {
+    for (pid, allowed) in [
+        (0x02c5, false),
+        (0x02c6, false),
+        (0x02c7, false),
+        (0x02e0, true),
+        (0x02e1, true),
+    ] {
+        let ctx = Context::default();
+        let mut bank = profile::Bank::default();
+        let click = |bank: &mut profile::Bank, label| {
+            super::tests::click_label(
+                &mut |events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_width(360.);
+                            presets(ui, pid, true, bank, None);
+                        },
+                    )
+                },
+                tr(label),
+            );
+        };
+        click(&mut bank, "Battery Saver");
+        assert_eq!(bank.mode == 3, allowed);
+        bank.mode = 3;
+        click(&mut bank, "Balanced");
+        assert_eq!(bank.mode, 0);
+    }
+}
+
+#[test]
+fn single_high_editor_disables_a_conflict_but_allows_recovery_and_keeps_saved_fans() {
+    for pid in [0x02c5, 0x02c6, 0x02e0] {
+        let ctx = Context::default();
+        let mut form = Form::default();
+        let mut saved = Plan::default();
+        saved.plugged.mode = 4;
+        let tune = saved.plugged.settings.entry(4).or_default();
+        tune.fixed = Some(4000);
+        tune.levels = Some([2, 2]);
+        form.saved
+            .insert(profile::key(), Preference::Cooling(Box::new(saved)));
+        for (pair, click, expected) in [
+            ([1, 2], "High", Some([1, 2])),
+            ([2, 2], "Medium", Some([1, 2])),
+        ] {
+            let live: Setting = serde_json::from_value(serde_json::json!({
+                "pid": pid, "battery": false, "adapter": [18, 14], "code": 4,
+                "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+                "limits": null, "levels": pair
+            })).unwrap();
+            let before = compatible_plan(pid, &form, Some(live));
+            before.validate(pid).unwrap();
+            assert_eq!(before.plugged.tuning().fixed, Some(4000));
+            let mut after = before.clone();
+            super::tests::click_label(
+                &mut |events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_width(360.);
+                            presets(ui, pid, false, &mut after.plugged, Some(live));
+                        },
+                    )
+                },
+                tr(click),
+            );
+            assert_eq!(after.plugged.tuning().levels, expected);
+            assert_eq!(
+                one(pid, live, false, &before, &after).is_some(),
+                pair == [2, 2]
+            );
+        }
+    }
+}
+
+#[test]
 fn custom_cpu_boost_is_a_single_reviewed_preset_independent_of_hyperboost() {
     const PID: u16 = 0x02b7;
     let ctx = Context::default();
@@ -663,7 +811,7 @@ fn custom_cpu_boost_is_a_single_reviewed_preset_independent_of_hyperboost() {
             },
             |ui| {
                 ui.set_width(360.);
-                presets(ui, PID, false, &mut after.plugged);
+                presets(ui, PID, false, &mut after.plugged, Some(live));
             },
         )
     };
@@ -692,7 +840,7 @@ fn custom_cpu_boost_is_a_single_reviewed_preset_independent_of_hyperboost() {
         let mut bank = before.plugged.clone();
         let f = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(360.);
-            presets(ui, pid, battery, &mut bank);
+            presets(ui, pid, battery, &mut bank, None);
         });
         assert_eq!(count_boost(&f), 0);
     }

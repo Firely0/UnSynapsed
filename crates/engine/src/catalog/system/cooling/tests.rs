@@ -765,6 +765,7 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     v.select(1);
     assert!(change_with(&mut l, ac, old, v).is_err());
     ec.borrow_mut().mode = [[6, 0]; 2];
+    l.pid = 0x02e1;
     let on_dc = read_with(&mut l, dc).unwrap();
     let mut saver = on_dc;
     saver.select(3);
@@ -773,6 +774,85 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     change_with(&mut l, dc, on_dc, saver).unwrap();
     assert_eq!(read_with(&mut l, dc).unwrap(), saver);
 }
+#[test]
+fn single_high_validates_targets_and_every_step_in_both_directions() -> Result<()> {
+    // 02C5/02C6 Custom CPU Preset and 02E0's direct CPU selector in
+    // Synapse exclude High on one side while the other is High.
+    for pid in [0x02c5, 0x02c6, 0x02e0] {
+        for source in 0..9 {
+            for target in 0..9 {
+                let (mut link, ec) = mock();
+                link.pid = pid;
+                ec.borrow_mut().mode.fill([4, 0]);
+                let initial = [source / 3, source % 3];
+                let goal = [target / 3, target % 3];
+                ec.borrow_mut().levels = initial;
+                let live = read_with(&mut link, ac)?;
+                let mut plan = profile::Plan::new(pid, Some(live));
+                plan.validate(pid)?;
+                plan.plugged.settings.get_mut(&4).unwrap().levels = Some(goal);
+                if goal == [2, 2] {
+                    assert!(plan.validate(pid).is_err());
+                    assert!(plan.next_change(live).is_err());
+                    let next = Setting {
+                        levels: Some(goal),
+                        ..live
+                    };
+                    assert!(change_with(&mut link, ac, live, next).is_err());
+                    let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+                    assert!(rule.select().is_err());
+                    assert!(ec.borrow().writes.is_empty());
+                    continue;
+                }
+                let mut reviewed = live;
+                let mut expected = vec![];
+                for _ in 0..2 {
+                    let Some(next) = plan.next_change(reviewed)? else {
+                        break;
+                    };
+                    let pair = next.levels.unwrap();
+                    assert_ne!(pair, [2, 2]);
+                    let idx = usize::from(pair[0] == reviewed.levels.unwrap()[0]);
+                    expected.push(vec![1, idx as u8 + 1, pair[idx]]);
+                    reviewed = next;
+                }
+                assert_eq!(reviewed.levels, Some(goal));
+                assert_eq!(plan.next_change(reviewed)?, None);
+                let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+                rule.select()?;
+                assert_eq!(ec.borrow().writes, expected);
+                assert_eq!(ec.borrow().levels, goal);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn single_high_stops_before_a_raise_if_the_lower_level_is_uncertain() -> Result<()> {
+    for fault in [0, 1, 2] {
+        let (mut link, ec) = mock();
+        link.pid = 0x02c6;
+        ec.borrow_mut().mode.fill([4, 0]);
+        ec.borrow_mut().levels = [1, 2];
+        let live = read_with(&mut link, ac)?;
+        let mut plan = profile::Plan::new(link.pid, Some(live));
+        plan.plugged.settings.get_mut(&4).unwrap().levels = Some([2, 1]);
+        match fault {
+            0 => ec.borrow_mut().unsupported = Some(0x87),
+            1 => ec.borrow_mut().fail = 1,
+            _ => ec.borrow_mut().lost_ack = 1,
+        }
+        let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+        assert!(rule.select().is_err());
+        assert_eq!(
+            ec.borrow().writes,
+            [vec![1, 2, 1]][..usize::from(fault != 0)]
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn custom_cpu_boost_is_a_model_specific_ac_preset() -> Result<()> {
     // Synapse's plugged-in selector: isCPUBoost with a Boost option,
@@ -948,8 +1028,73 @@ fn partial_curve_setup_never_leaves_one_fan_on_a_stale_target() -> Result<()> {
     Ok(())
 }
 #[test]
+fn unverified_saver_is_readable_and_can_exit_but_never_activates() -> Result<()> {
+    for pid in [0x02c5, 0x02c6, 0x02c7] {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([6, 0]);
+        let old = read_with(&mut link, dc)?;
+        let mut saver = old;
+        saver.select(3);
+        let plan = profile::Plan::new(pid, Some(saver));
+        plan.validate(pid)?;
+        assert!(plan.next_change(old).is_err());
+        assert!(change_with(&mut link, dc, old, saver).is_err());
+        let mut rule = session::Rule::new(link, dc, plan.clone(), "Test".into(), old);
+        assert!(rule.select().is_err());
+        assert!(ec.borrow().writes.is_empty());
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        assert!(plan.validate_follow(read_with(&mut link, ac)?).is_err());
+        ec.borrow_mut().mode.fill([3, 0]);
+        let reading = read_with(&mut link, dc)?;
+        assert_eq!(reading.name(), "Battery Saver");
+        assert!(saver_warning(pid, Some(reading)).is_some());
+        change_with(&mut link, dc, reading, old)?;
+        assert_eq!(ec.borrow().writes, [vec![1, 1, 6, 0], vec![1, 2, 6, 0]]);
+        ec.borrow_mut().writes.clear();
+        saver::SIMULATED.set(Some(pid));
+        let verified = read_with(&mut link, dc)?;
+        let next = plan.next_change(verified)?.unwrap();
+        let copy = serde_json::from_value(serde_json::to_value(verified)?)?;
+        assert!(plan.next_change(copy).is_err());
+        saver::SIMULATED.set(None);
+        assert!(change_with(&mut link, dc, verified, next).is_err());
+        assert!(ec.borrow().writes.is_empty());
+        saver::SIMULATED.set(Some(pid));
+        change_with(&mut link, dc, verified, next)?;
+        assert_eq!(ec.borrow().writes, [vec![1, 1, 3, 0], vec![1, 2, 3, 0]]);
+        saver::SIMULATED.set(None);
+    }
+    Ok(())
+}
+
+#[test]
+fn losing_saver_eligibility_on_unplug_never_activates_the_dc_mode() -> Result<()> {
+    for eligible in [false, true] {
+        let (mut link, ec) = mock();
+        let pid = link.pid;
+        saver::SIMULATED.set(Some(pid));
+        let live = read_with(&mut link, ac)?;
+        let mut plan = profile::Plan::new(pid, Some(live));
+        plan.battery.mode = 3;
+        let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+        rule.select()?;
+        if !eligible {
+            saver::SIMULATED.set(None);
+        }
+        assert_eq!(rule.switch_supply(dc).is_ok(), eligible);
+        assert_eq!(ec.borrow().writes.is_empty(), !eligible);
+        assert_eq!(ec.borrow().mode, [[if eligible { 3 } else { 0 }, 0]; 2]);
+        saver::SIMULATED.set(None);
+    }
+    Ok(())
+}
+
+#[test]
 fn disconnecting_power_leaves_manual_control_and_applies_the_dc_preset() -> Result<()> {
     let (mut l, ec) = mock();
+    l.pid = 0x02e1;
     let current = read_with(&mut l, ac)?;
     let mut plan = profile::Plan::default();
     plan.plugged.settings.insert(
@@ -961,7 +1106,7 @@ fn disconnecting_power_leaves_manual_control_and_applies_the_dc_preset() -> Resu
         },
     );
     plan.battery.mode = 3;
-    plan.validate(711)?;
+    plan.validate(l.pid)?;
     let mut rule = session::Rule::new(l, ac, plan, "Work".into(), current);
     rule.select()?;
     assert_eq!(ec.borrow().mode, [[0, 1]; 2]);

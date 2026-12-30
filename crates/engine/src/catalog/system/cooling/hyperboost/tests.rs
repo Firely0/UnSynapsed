@@ -63,7 +63,7 @@ fn swapped_keyboard_controllers_cannot_choose_another_blades_thermal_limits() ->
     )
     .err()
     .unwrap();
-    assert!(error.to_string().contains("matching Blade model"));
+    assert!(format!("{error:#}").contains("matching Blade model"));
     assert!(state.borrow().writes.is_empty());
     Ok(())
 }
@@ -97,6 +97,43 @@ fn hottest_sensor_wins_with_hysteresis_and_bounded_fallback() {
     );
     assert_eq!(policy.rpm(temps(430, 410)), 1000);
     assert_eq!(policy.rpm(temps(0, 400)), 2400);
+}
+
+#[test]
+fn sample_history_stays_within_app_policy_on_all_four_controllers() -> Result<()> {
+    use std::time::Duration;
+    assert!(!due(Duration::from_millis(999))?);
+    assert!(due(Duration::from_millis(1000))?);
+    assert!(due(Duration::from_millis(4999))?);
+    assert!(due(Duration::from_millis(5000)).is_err());
+    // The eighth vendor row starts above 85 C CPU or the model-specific
+    // GPU boundary below. It is not an additional UnSynapsed speed.
+    for (pid, gpu, boundary, cpu_return, gpu_return) in [
+        (0x029f, 0x2717, 800, 730, 710),
+        (0x02b7, 0x2717, 730, 750, 670),
+        (0x02c6, 0x2c19, 710, 730, 640),
+        (0x02e0, 0x2c18, 710, 730, 640),
+    ] {
+        let mut policy = Policy::new(pid, &[2, 0, 0, 0], Some(gpu), None)?;
+        for (cpu, gpu, expected) in [
+            (Some(300), Some(300), 1000),
+            (Some(850), Some(300), 2400),
+            (Some(851), Some(300), 2400),
+            (None, Some(300), 2400),
+            (Some(cpu_return), Some(300), 2400),
+            (Some(cpu_return - 1), Some(300), 2100),
+            (Some(300), Some(boundary), 2400),
+            (Some(300), Some(boundary + 1), 2400),
+            (Some(300), None, 2400),
+            (Some(300), Some(gpu_return), 2400),
+            (Some(300), Some(gpu_return - 1), 2100),
+            (None, None, 2400),
+            (Some(300), Some(300), 1000),
+        ] {
+            assert_eq!(policy.rpm(Temperatures { cpu, gpu }), expected, "{pid:04X}");
+        }
+    }
+    Ok(())
 }
 
 struct State {
@@ -312,11 +349,58 @@ fn rejected_or_ambiguous_pair_never_writes() {
     }
 }
 #[test]
+fn checklist_separates_arrival_from_worker_checks_and_reports_the_last_verified_step() -> Result<()>
+{
+    for state in [
+        State {
+            foreign: true,
+            ..Default::default()
+        },
+        State {
+            connected: true,
+            ..Default::default()
+        },
+        State {
+            on: false,
+            ..Default::default()
+        },
+    ] {
+        let (mut blade, pad, state) = fixture(state);
+        let before = read_with(&mut blade, ac)?;
+        let rows = checks(blade.pid, Some(before), true, true, false);
+        assert!(rows[..4].iter().all(|(_, ok)| *ok == Some(true)));
+        assert!(rows[4..].iter().all(|(_, ok)| ok.is_none()));
+        let blocked = Setting {
+            adapter: None,
+            hyperboost_mismatch: true,
+            ..before
+        };
+        let rejected = checks(blade.pid, Some(blocked), true, false, false);
+        for i in [0, 1, 3] {
+            assert_eq!(rejected[i].1, Some(false));
+        }
+        let reason = prepared(&mut blade, pad).err().unwrap();
+        let expected = if state.borrow().on { POWER } else { FIRMWARE };
+        assert_eq!(
+            reason.to_string(),
+            format!("Last verified HyperBoost step · {expected}")
+        );
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn verified_pad_before_boost_and_return_to_auto_before_detach() -> Result<()> {
     let (mut blade, pad, state) = fixture(State::default());
     let mut rule = prepared(&mut blade, pad)?;
     let active = rule.begin(&mut blade, ac)?;
     assert_eq!(active.code, 7);
+    assert!(
+        checks(blade.pid, Some(active), true, true, true)
+            .into_iter()
+            .all(|(_, ok)| ok == Some(true))
+    );
     rule.release(&mut blade, ac)?;
     assert_eq!(
         state.borrow().writes,
@@ -341,7 +425,13 @@ fn lost_ack_never_replays_and_only_owned_settings_are_restored() -> Result<()> {
             ..Default::default()
         });
         let mut rule = prepared(&mut blade, pad)?;
-        assert!(rule.begin(&mut blade, ac).is_err());
+        let error = rule.begin(&mut blade, ac).unwrap_err();
+        let step = match lost {
+            1 => LIST,
+            2 => TARGET,
+            _ => REGISTER,
+        };
+        assert!(error.to_string().ends_with(step), "{error:#}");
         rule.release(&mut blade, ac)?;
         let state = state.borrow();
         assert_eq!(state.mode, [0; 2]);
@@ -443,6 +533,45 @@ fn interrupted_entry_never_reduces_cooling_for_an_unowned_mode() -> Result<()> {
         assert_eq!(state.mode, mode);
         assert_eq!(state.speed, 48);
         assert_eq!(state.writes.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn higher_pad_target_survives_either_sensor_loss_until_both_cool() -> Result<()> {
+    for cut_power in [false, true] {
+        let (mut blade, pad, state) = fixture(State {
+            speed: 54,
+            ..Default::default()
+        });
+        let mut boost = prepared(&mut blade, pad)?;
+        boost.begin(&mut blade, ac)?;
+        for (cpu, gpu) in [
+            (Some(900), Some(550)),
+            (None, Some(350)),
+            (Some(350), None),
+            (Some(750), Some(670)),
+        ] {
+            boost.follow(Temperatures { cpu, gpu })?;
+            assert_eq!(boost.target(), 2700);
+        }
+        assert!(
+            !state
+                .borrow()
+                .writes
+                .iter()
+                .any(|w| w.starts_with(&[13, 1]))
+        );
+        state.borrow_mut().on = !cut_power;
+        let cooled = boost.follow(Temperatures {
+            cpu: Some(350),
+            gpu: Some(350),
+        });
+        assert_eq!(cooled.is_err(), cut_power);
+        assert_eq!(boost.target(), if cut_power { 2700 } else { 1000 });
+        boost.release(&mut blade, ac)?;
+        assert_eq!(state.borrow().speed, 54);
+        assert_eq!(state.borrow().mode, [0; 2]);
     }
     Ok(())
 }

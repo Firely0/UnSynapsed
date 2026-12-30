@@ -2843,6 +2843,7 @@ mod tests {
             return;
         }
         assert!(shows(&unverified, prompt));
+        assert!(shows(&unverified, tr("HyperBoost checks")));
         click_label(&mut |events| draw(&mut app, events), start);
         assert!(app.confirmation.is_none());
         app.hardware.arrivals.insert(PAD, pad);

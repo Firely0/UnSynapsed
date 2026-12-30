@@ -165,12 +165,17 @@ impl Pad {
         bail!("The Blade did not confirm the cooling pad connection.")
     }
 
-    pub(super) fn attach(&mut self, blade: &mut Link) -> Result<()> {
-        self.check()?;
+    pub(super) fn available(&self, blade: &mut Link) -> Result<()> {
         ensure!(
             !self.connected(blade)?,
             "The cooling pad is already managed by another controller."
         );
+        Ok(())
+    }
+
+    pub(super) fn attach(&mut self, blade: &mut Link) -> Result<()> {
+        self.check()?;
+        self.available(blade)?;
         self.registered = true;
         self.signal(blade, true)
     }

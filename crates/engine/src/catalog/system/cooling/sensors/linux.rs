@@ -2,6 +2,21 @@ use super::{Sensor, Temperatures, deci};
 use std::{fs, path::Path};
 
 pub(super) fn discrete_id(root: &Path) -> Option<u32> {
+    discrete_adapter(root).map(|(id, _)| id)
+}
+
+pub(super) fn video_bios(root: &Path, gpus: &Path) -> Option<(u32, String)> {
+    let (id, address) = discrete_adapter(root)?;
+    let info = fs::read_to_string(gpus.join(address).join("information")).ok()?;
+    let mut bios = info.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == "Video BIOS").then(|| value.trim().to_owned())
+    });
+    let version = bios.next()?;
+    bios.next().is_none().then_some((id, version))
+}
+
+fn discrete_adapter(root: &Path) -> Option<(u32, std::ffi::OsString)> {
     let mut found = None;
     for entry in fs::read_dir(root).ok()? {
         let path = entry.ok()?.path();
@@ -13,7 +28,7 @@ pub(super) fn discrete_id(root: &Path) -> Option<u32> {
             if found.is_some() {
                 return None;
             }
-            found = Some(number("device")?);
+            found = Some((number("device")?, path.file_name()?.to_owned()));
         }
     }
     found
@@ -79,6 +94,29 @@ pub(super) fn sample(sensor: Sensor, root: &Path) -> Temperatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graphics_firmware_follows_one_matching_display_function() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let gpus = tempfile::tempdir()?;
+        for (bus, class) in [("0000:01:00.0", "0x030200"), ("0000:01:00.1", "0x040300")] {
+            let p = root.path().join(bus);
+            fs::create_dir(&p)?;
+            fs::write(p.join("class"), class)?;
+            fs::write(p.join("vendor"), "0x10de")?;
+            fs::write(p.join("device"), "0x2c19")?;
+        }
+        let read = || video_bios(root.path(), gpus.path());
+        let gpu = gpus.path().join("0000:01:00.0");
+        fs::create_dir(&gpu)?;
+        let info = gpu.join("information");
+        assert_eq!(read(), None);
+        fs::write(&info, "Model: Test\nVideo BIOS:  98.03.5c.40.16\n")?;
+        assert_eq!(read(), Some((0x2c19, "98.03.5c.40.16".into())));
+        fs::write(root.path().join("0000:01:00.1/class"), "0x030000")?;
+        assert_eq!(read(), None);
+        Ok(())
+    }
+
     #[test]
     fn filters_unrelated_thermal_zones_and_rejects_ambiguous_discrete_adapters()
     -> anyhow::Result<()> {

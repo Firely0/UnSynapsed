@@ -35,6 +35,21 @@ pub(super) fn discrete_id() -> Option<u32> {
 
 const TIMEOUT: Duration = Duration::from_millis(1200);
 
+pub(super) fn video_bios() -> Option<(u32, String)> {
+    if crate::TEST_SUPPORT {
+        return None;
+    }
+    #[cfg(windows)]
+    return windows::video_bios();
+    #[cfg(target_os = "linux")]
+    return linux::video_bios(
+        std::path::Path::new("/sys/bus/pci/devices"),
+        std::path::Path::new("/proc/driver/nvidia/gpus"),
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
 enum Purpose {
     Curve(Sensor),
     Display(Wake),

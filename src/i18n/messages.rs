@@ -94,6 +94,7 @@ impl Pattern {
         matches!(
             self.key,
             "Turbo {0}"
+                | "Last verified HyperBoost step · {0}: {1}"
                 | "Perfect 180 · {0} · {1}"
                 | "{0} calibration verified."
                 | "Audio EQ · {0}"
@@ -769,6 +770,7 @@ mod tests {
                 "Chroma logo effect",
                 "Read the charge settings again before editing. The one-time charge status is unavailable.",
                 "This laptop has a single native display mode",
+                "Battery Saver is unavailable. Check the laptop model and installed firmware.",
                 support,
             ] {
                 assert_eq!(notice(text), tr(text));
@@ -780,6 +782,20 @@ mod tests {
                 notice(format!("Check the current performance settings. {support}")),
                 trf!("Check the current performance settings. {0}", tr(support)),
                 "{lang:?}"
+            );
+            let occupied = "The cooling pad is already managed by another controller.";
+            assert_eq!(
+                notice(format!(
+                    "Check the current performance settings. Last verified HyperBoost step · Cooling pad power and speed: {occupied}"
+                )),
+                trf!(
+                    "Check the current performance settings. {0}",
+                    trf!(
+                        "Last verified HyperBoost step · {0}: {1}",
+                        tr("Cooling pad power and speed"),
+                        tr(occupied)
+                    )
+                )
             );
         }
     }

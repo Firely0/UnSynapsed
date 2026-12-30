@@ -8,7 +8,7 @@ use crate::catalog::{
     system::static_frame,
 };
 mod camera;
-mod cooling;
+pub(super) mod cooling;
 mod display;
 mod dsp;
 mod matching;

@@ -1543,6 +1543,13 @@ fn cooling_import_requires_a_supported_custom_cpu_and_gpu_pair() {
         (0x02b7, 4, 2, None),
         (0x02b7, 1, 3, None),
         (0x02c6, 3, 1, None),
+        (0x02c5, 2, 2, None),
+        (0x02c6, 2, 2, None),
+        (0x02e0, 2, 2, None),
+        (0x02c5, 2, 1, Some([2, 1])),
+        (0x02c6, 1, 2, Some([1, 2])),
+        (0x02e0, 1, 1, Some([1, 1])),
+        (0x02c7, 2, 2, Some([2, 2])),
     ] {
         let data = json!({"performance":{"plugged":{"mode":"custom",
             "custom":{"cpu":cpu,"gpu":gpu}}}});
