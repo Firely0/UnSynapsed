@@ -1342,7 +1342,7 @@ UnSynapsed tries to switch off live lighting when the system signals sleep or, o
 
 For a Naga V3 Pro paired to a Mouse Dock V2 Pro, enable **Sleep or Shutdown** on both the mouse and the dock to dim both. The display rule works independently while the PC stays awake. When the mouse confirms contact or charging, UnSynapsed rechecks that status before requesting **Off** for mouse effects that still match the profile and can be restored exactly. On wake it checks the active slot, effect and brightness before restoring them. These changes use live settings only.
 
-If the mouse stays green, open help on the mouse page after waking the PC and choose **Copy device report**. The **Mouse before suspend** line shows how many zones reported zero brightness and how many effect changes the mouse confirmed. It applies only to the same connection and profile. The [charge indicator](https://www.razer.com/gaming-mice-accessories/razer-mouse-dock-v2-pro) can still light up after the host stops communicating over USB.
+If the mouse stays green, open help on the mouse page after waking the PC and choose **Copy device report**. The **Mouse before suspend** line shows how many zones last reported zero brightness and how many effect changes the mouse confirmed. It applies only to the same connection and profile. An incomplete brightness or profile check leaves the line out. The [charge indicator](https://www.razer.com/gaming-mice-accessories/razer-mouse-dock-v2-pro) can still light up after the host stops communicating over USB.
 
 ### Display and idle rules on Wayland
 
@@ -1354,7 +1354,7 @@ If the mouse stays green, open help on the mouse page after waking the PC and ch
 
 Open a supported device’s **Lighting → Switch Off Lighting** card and enable **Sleep or Shutdown**. Leave UnSynapsed running. On Linux systems with logind, the app asks for a short delay to turn off live lighting before sleep or shutdown. It skips this step during receiver pairing. When you wake the computer or cancel shutdown, brightness returns unless another rule still dims the device or another controller changed the level. This setting is off by default and leaves onboard profiles unchanged.
 
-If a charging mouse has already gone dark with the display, UnSynapsed checks its live brightness again before sleep. If the charger has restored the original brightness, the sleep rule can turn it back down. Once the USB connection suspends, the device firmware controls any charging lights.
+If a charging mouse has already gone dark with the display, UnSynapsed checks its live brightness again before sleep. If the charger has restored the original brightness, the sleep rule can turn it back down. If the level changes again during that check, the app reports the last reading without repeating the change. Once the USB connection suspends, the device firmware controls any charging lights.
 
 The dedicated mouse and dock editors remember confirmed changes separately on this computer. In editors with **Start saved rules**, reconnect the device and read its controls before starting rules edited offline. Use **Stop rules** to stop those rules for that device. Devices that disconnect during sleep use the usual [reconnect checks](#what-happens-on-reconnect).
 

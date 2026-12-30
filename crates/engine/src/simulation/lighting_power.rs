@@ -16,6 +16,9 @@ enum Change {
     ReuseBank,
     MissingHeader,
     ChargeReload,
+    ReloadAfterLostReply,
+    ReloadAgain,
+    ReloadAndSwitch,
     ColorBeforeMask,
     ColorBeforeRestore,
     NewEffect,
@@ -75,7 +78,12 @@ fn simulate(change: Change) -> Result<ResultLog> {
                     || (s.changed
                         && matches!(
                             change,
-                            BeforeFirstZone | BetweenZones | BeforeMask | AfterMask | AfterRestore
+                            BeforeFirstZone
+                                | BetweenZones
+                                | BeforeMask
+                                | AfterMask
+                                | AfterRestore
+                                | ReloadAndSwitch
                         ));
                 dev.reply = response(d, &[if named { 2 } else { 1 }]);
             }
@@ -92,7 +100,9 @@ fn simulate(change: Change) -> Result<ResultLog> {
             }
             (15, 0x84) if s.active && d[9] == 4 => match change {
                 BeforeFirstZone | NewChild | MoveChild => s.changed = true,
-                ChargeReload if s.zero_sent && !s.changed => {
+                ChargeReload | ReloadAfterLostReply | ReloadAgain | ReloadAndSwitch
+                    if s.zero_sent && !s.changed =>
+                {
                     // The zero acknowledgement is in flight.
                     assert_eq!(dev.reply[10], 0);
                     s.changed = true;
@@ -136,6 +146,9 @@ fn simulate(change: Change) -> Result<ResultLog> {
                 if d[7] == 4 && d[10] == 0 {
                     s.zero_sent = true;
                     s.changed = change == BetweenZones;
+                    if change == ReloadAfterLostReply {
+                        bail!("Lost brightness reply");
+                    }
                 } else if d[7] == 2 {
                     s.masked = d[10] == 0;
                     s.restored = !s.masked;
@@ -171,6 +184,18 @@ fn simulate(change: Change) -> Result<ResultLog> {
             assert!(result.is_err(), "{change:?}")
         }
         _ => result?,
+    }
+    if change == ReloadAgain {
+        // A second transition has a fresh shutdown deadline. That does
+        // not identify which controller reloaded the original level.
+        assert_eq!(rules.before_sleep().unwrap().zero_levels, 0);
+        rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+        state.borrow_mut().changed = false;
+        state.borrow_mut().zero_sent = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        crate::catalog::scenes::with_recovery_deadline(deadline, || {
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))
+        })?;
     }
     if matches!(
         change,
@@ -224,13 +249,29 @@ fn dock_power_rechecks_each_level_mask_and_receipt() -> Result<()> {
             }
         );
     }
-    let reload = simulate(ChargeReload)?;
-    assert_eq!(reload.writes, [(4, 4, 0)]);
-    let check = reload.check.unwrap();
-    assert_eq!(
-        (reload.raw, check.zero_levels, check.attempted),
-        (100, 0, 0)
-    );
+    Ok(())
+}
+
+#[test]
+fn dock_reports_a_reloaded_level_without_repeating_the_zero() -> Result<()> {
+    use Change::*;
+    for change in [
+        ChargeReload,
+        ReloadAfterLostReply,
+        ReloadAgain,
+        ReloadAndSwitch,
+    ] {
+        let log = simulate(change)?;
+        let transitions = if change == ReloadAgain { 2 } else { 1 };
+        assert_eq!(log.writes, vec![(4, 4, 0); transitions], "{change:?}");
+        assert_eq!(log.raw, 100);
+        if change == ReloadAndSwitch {
+            assert_eq!(log.check, None);
+        } else {
+            let check = log.check.unwrap();
+            assert_eq!((check.zero_levels, check.attempted), (0, 0));
+        }
+    }
     Ok(())
 }
 
