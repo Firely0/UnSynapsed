@@ -10,6 +10,12 @@ Keep UnSynapsed running. The program must have focus. On Windows, macOS and X11 
 
 Windows uses the existing local input player. On macOS the player needs the usual input and accessibility permissions. Linux needs local X11 or [Wayland input setup](guide.md#wayland-input-setup). This feature adds no USB access rules, device input modes, firmware macros or onboard storage operations.
 
+## Identifying older mouse revisions
+
+For a wired Orochi 2011 (`0013`), DeathAdder 3.5G (`0016`) or DeathAdder 3.5G Black (`0029`), run `UnSynapsed --inventory`. The interface lines include a filtered USB product label and the device revision (`bcdDevice`) when available. These are USB descriptors. The revision alone cannot tell you the installed firmware or DPI. The original Orochi’s Bluetooth connection (`0014`) has a different interface.
+
+These three wired models support local assignments. They stay outside the Synapse 4 dashboard totals. The [legacy mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c) keeps DPI and polling values in memory. The DeathAdders send several settings together, and the Orochi packs polling and axis settings into [one report](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c). UnSynapsed leaves these hardware settings alone because it cannot confirm the previous values from the mouse.
+
 ## Mice
 
 The base set is **right click, wheel click, scroll up and scroll down**. Left click is protected. Some mice also have **Back and Forward**. These mean the desktop events for buttons 4 and 5 even if the physical switches are numbered differently. Side grids, sensitivity controls and tilt are excluded here.

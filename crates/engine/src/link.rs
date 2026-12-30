@@ -862,12 +862,13 @@ pub fn connected() -> Result<Vec<u16>> {
     pids.dedup();
     Ok(pids)
 }
-/// Only for unclassified products and ambiguous receiver IDs. Descriptors
-/// can help identify a device but cannot select a child or grant a route.
+/// Unclassified products, ambiguous receivers and three revision-sensitive
+/// wired mice. Descriptors cannot select a child or authorize a command.
 pub(crate) fn needs_usb_identity(pid: u16) -> bool {
-    crate::catalog::PRODUCTS
-        .get(&pid)
-        .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
+    matches!(pid, 0x0013 | 0x0016 | 0x0029)
+        || crate::catalog::PRODUCTS
+            .get(&pid)
+            .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
 }
 
 /// USB strings are untrusted. Keep ordinary factory product labels and
@@ -1133,11 +1134,33 @@ mod tests {
             .copied()
             .filter(|&pid| needs_usb_identity(pid))
             .collect();
-        assert_eq!(unresolved, [0x00fd, 0x02a8, 0x0904, 0x0a21, 0x0a65]);
+        assert_eq!(
+            unresolved,
+            [
+                0x0013, 0x0016, 0x0029, 0x00fd, 0x02a8, 0x0904, 0x0a21, 0x0a65
+            ]
+        );
         for pid in unresolved {
             let product = &crate::catalog::PRODUCTS[&pid];
             assert!(!product.has_hardware());
         }
+        for (pid, name) in [
+            (0x0013, "Razer Orochi"),
+            (0x0016, "Razer DeathAdder 3.5G"),
+            (0x0029, "Razer DeathAdder 3.5G Black"),
+        ] {
+            let product = &crate::catalog::PRODUCTS[&pid];
+            assert_eq!(product.model, pid);
+            assert!(product.can_assign() && product.controls.is_empty());
+            assert_eq!(
+                usb_identity(Some(name), Some(0x0102)),
+                format!(" · USB product {name} · bcdDevice 0102")
+            );
+        }
+        // Original Orochi Bluetooth and the later DeathAdder 3500 edition
+        // must never inherit the USB routes of similarly named models.
+        assert!(!needs_usb_identity(0x0014));
+        assert!(!needs_usb_identity(0x0054));
         assert_eq!(
             usb_identity(Some("Razer Sample Mini 65%"), Some(0x0102)),
             " · USB product Razer Sample Mini 65% · bcdDevice 0102"
