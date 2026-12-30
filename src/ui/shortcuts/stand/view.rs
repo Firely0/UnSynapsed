@@ -4,8 +4,15 @@ use super::*;
 use crate::catalog::levels::{Flow, outputs::routing::Command};
 use config::{Item, Quick, effect_name};
 use std::sync::mpsc::{self, Receiver};
+mod imported;
 
 const SIDES: [&str; 2] = ["Lifting a headset", "Placing a headset back"];
+fn title(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Chroma => kind.label(),
+        _ => tr(kind.label()),
+    }
+}
 pub(super) struct Editor {
     item: Item,
     old: Option<Item>,
@@ -126,10 +133,7 @@ impl Editor {
             ui.set_width((size.x - 76.).clamp(360., 820.));
             if self.remove {
                 heading(ui, tr("Delete Action"));
-                ui.label(trf!(
-                    "Remove {0} from this profile?",
-                    self.item.kind.title()
-                ));
+                ui.label(trf!("Remove {0} from this profile?", title(self.item.kind)));
                 ui.horizontal(|ui| {
                     close = command(ui, tr("CANCEL")).clicked();
                     save = primary(ui, tr("DELETE"), true);
@@ -149,18 +153,20 @@ impl Editor {
                 let mut next = self.item.kind;
                 ComboBox::from_id_salt("stand-actions")
                     .width(256.)
-                    .selected_text(next.title())
+                    .selected_text(title(next))
                     .show_ui(ui, |ui| {
                         for k in Kind::ALL {
                             if Some(k) == self.old.as_ref().map(|x| x.kind)
                                 || !rules.0.iter().any(|x| x.kind == k)
                             {
-                                ui.selectable_value(&mut next, k, k.title());
+                                ui.selectable_value(&mut next, k, title(k));
                             }
                         }
                     });
                 if next != self.item.kind {
+                    let enabled = self.item.enabled;
                     self.item = Item::empty(next);
+                    self.item.enabled = enabled;
                     self.active = [true, next != Kind::Game];
                     self.checking = None;
                     self.error.clear();
@@ -188,7 +194,11 @@ impl Editor {
             ui.separator();
             caption(
                 ui,
-                tr("Enabled actions run locally while UnSynapsed is open, including in the tray."),
+                if self.item.enabled {
+                    tr("Enabled actions run locally while UnSynapsed is open, including in the tray.")
+                } else {
+                    tr("Check local selections, timing and sync. Saved actions stay off until you enable them.")
+                },
             );
             ui.horizontal(|ui| {
                 close = command(ui, tr("CANCEL")).clicked();
@@ -549,6 +559,13 @@ impl App {
                             tr("Set up actions on this computer before using this profile."),
                         );
                     }
+                    if let Some(preview) = self.library.products.get(&PID)
+                        .and_then(|p| p.preferences.get(&profile))
+                        .and_then(imported::review)
+                        && let Some(draft) = imported::show(ui, &profile, preview, &rules)
+                    {
+                        edit = Some(draft);
+                    }
                     let state = &mut self.shortcuts.stand;
                     let mut retry = false;
                     if let Some(w) = &state.watcher {
@@ -567,7 +584,7 @@ impl App {
                                 },
                             );
                         }
-                    } else if !self.hardware.connected.contains(&PID) {
+                    } else if !self.hardware.connected.contains(&PID) && rules.0.iter().any(|r| r.enabled) {
                         caption(
                             ui,
                             tr("Actions start when the stand reconnects and UnSynapsed is running."),
@@ -590,7 +607,7 @@ impl App {
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
                                 let mut enabled = item.enabled;
-                                if ui.checkbox(&mut enabled, item.kind.title()).changed() {
+                                if ui.checkbox(&mut enabled, title(item.kind)).changed() {
                                     if enabled && !ready {
                                         edit =
                                             Some(Editor::open(profile.clone(), item.clone(), true));

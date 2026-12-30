@@ -160,6 +160,94 @@ fn automatic_playback_covers_each_assignable_local_control() -> Result<()> {
 }
 
 #[test]
+fn stand_lighting_button_has_one_remap_and_no_implicit_default_action() -> Result<()> {
+    for pid in [0x0f59, 0x0f5c] {
+        let p = &PRODUCTS[&pid];
+        assert!(p.tabs().contains(&"Customize"));
+        let buttons = &p.layout().buttons;
+        let [tap, hold] = buttons.as_slice() else {
+            panic!("Unexpected stand controls")
+        };
+        assert!(tap.assignment_allowed(p));
+        assert_eq!(inputs::route(p, tap), Some(Route::Special(0x5c)));
+        assert_eq!(reports::code(p.model, &tap.id), Some(0x5c));
+        assert!(!hold.assignment_allowed(p));
+        assert_eq!(inputs::route(p, hold), None);
+        assert_eq!(reports::code(p.model, &hold.id), None);
+
+        // Neither an untouched profile nor an imported assignment can arm
+        // the listener. The two middleware defaults share this single input.
+        let mut lib = Library::default();
+        lib.products.entry(p.model).or_default();
+        assert!(rules(p, &lib, false).0.is_empty());
+        let mut plan = Automatic::default();
+        for button in buttons {
+            lib.products
+                .get_mut(&p.model)
+                .unwrap()
+                .entries
+                .get_mut("Default")
+                .unwrap()[0]
+                .insert(
+                    button.id.clone(),
+                    Assignment {
+                        binding: Binding {
+                            value: 104,
+                            ..Default::default()
+                        },
+                        name: None,
+                    },
+                );
+        }
+        assert!(selected_rules(p, &lib, false, Some(&plan)).0.is_empty());
+        plan.record(p, &lib, false, &[&tap.id])?;
+        let (rules, _, _) = selected_rules(p, &lib, false, Some(&plan));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].trigger, Trigger::Special(0x5c));
+        for len in [16, 22, 48] {
+            let state = Control::automatic(1);
+            state.select_auto(0, None);
+            state.isolated.store(true, Ordering::Release);
+            state.activate_auto();
+            let mut gates = [Gate::default()];
+            let log = Log::default();
+            {
+                let mut player = Player::new(&log, 1);
+                let start = Instant::now();
+                // Tap, hold with repeated snapshots across the middleware
+                // threshold, then disconnect while pressed a third time.
+                for (ms, down) in [
+                    (0, true),
+                    (60, false),
+                    (110, true),
+                    (3109, true),
+                    (3110, true),
+                    (3510, true),
+                    (4010, false),
+                    (4100, true),
+                ] {
+                    let mut report = [0; 48];
+                    report[0] = 4;
+                    report[len - 1] = if down { 0x5c } else { 0 };
+                    dispatch(
+                        &rules,
+                        &mut gates,
+                        &state,
+                        Some(&mut player),
+                        Signal::Special,
+                        Sample::Keys(reports::decode(&report[..len]).unwrap()),
+                    )?;
+                    player.tick(0, &rules[0].program, start + Duration::from_millis(ms))?;
+                }
+                assert_eq!(log.0.borrow().len(), 5);
+            }
+            assert_eq!(*log.0.borrow(), [(104, true), (104, false)].repeat(3));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_mouse_dpi_buttons_have_distinct_local_press_and_release_events() -> Result<()> {
     for pid in [0x005c, 0x0046] {
         let p = &PRODUCTS[&pid];

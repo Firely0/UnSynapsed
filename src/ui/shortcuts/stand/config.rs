@@ -1,11 +1,11 @@
 //! A stand profile carries a content ID. The settings themselves (including
 //! authority to run anything) are only stored in this computer's preferences.
 use super::*;
-use crate::catalog::levels::{Flow, outputs::Key};
+use crate::catalog::levels::outputs::Key;
+pub(super) use crate::product::stand::{BINDING, Kind};
 use crate::studio::Kind as LayerKind;
 use ring::digest::{SHA256, digest};
 
-pub(super) const BINDING: &str = "Customize\u{1f}Automations\u{1f}Local actions";
 pub(super) fn hash(value: &impl Serialize) -> Option<String> {
     let bytes = serde_json::to_vec(value).ok()?;
     Some(
@@ -15,42 +15,6 @@ pub(super) fn hash(value: &impl Serialize) -> Option<String> {
             .map(|b| format!("{b:02x}"))
             .collect(),
     )
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) enum Kind {
-    Chroma,
-    Playback,
-    Mic,
-    Macro,
-    Game,
-    Shortcut,
-}
-impl Kind {
-    pub(super) const ALL: [Self; 6] = [
-        Self::Chroma,
-        Self::Playback,
-        Self::Mic,
-        Self::Macro,
-        Self::Game,
-        Self::Shortcut,
-    ];
-    pub(super) fn title(self) -> &'static str {
-        match self {
-            Self::Playback => tr("Playback device"),
-            Self::Mic => tr("Microphone"),
-            Self::Chroma => "Chroma",
-            Self::Game => tr("Launch Linked Games"),
-            Self::Macro => tr("Macro"),
-            Self::Shortcut => tr("Global Shortcut"),
-        }
-    }
-    pub(super) fn flow(self) -> Option<Flow> {
-        match self {
-            Self::Mic => Some(Flow::Capture),
-            Self::Playback => Some(Flow::Playback),
-            _ => None,
-        }
-    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Action {

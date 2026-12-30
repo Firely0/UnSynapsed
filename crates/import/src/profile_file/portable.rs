@@ -31,6 +31,7 @@ impl Controls {
     }
 
     fn clear_approvals(&mut self) {
+        self.preferences.remove(crate::product::stand::BINDING);
         for value in self.preferences.values_mut() {
             value.clear_hardware_approval();
         }
@@ -90,6 +91,7 @@ impl Controls {
         c
     }
     fn insert(mut self, set: &mut Profiles) -> Result<String> {
+        self.clear_approvals();
         let original = self.name.clone();
         let mut n = 2;
         while set.entries.contains_key(&self.name) {
@@ -259,6 +261,14 @@ impl Item {
                     }
                 }
                 for (key, value) in &c.preferences {
+                    if let crate::product::Preference::StandReview(review) = value {
+                        ensure!(
+                            p.model == crate::catalog::onboard::local::StandInput::PID
+                                && key == crate::product::stand::FIELD
+                                && review.valid(),
+                            "Invalid imported button profile"
+                        );
+                    }
                     if let crate::product::Preference::Actuation(s) = value {
                         s.validate(p)?;
                     }
@@ -602,4 +612,36 @@ impl Portable {
         temp.persist_noclobber(&out)?;
         Ok(out)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stand_transfer_preserves_drafts_without_activating_a_local_rule_book() -> Result<()> {
+    use crate::product::{
+        Preference,
+        stand::{BINDING, FIELD, Hint, Kind, Review},
+    };
+
+    let mut local = Profiles::default();
+    let review = Review([(Kind::Macro, [Some(Hint::Select), None])].into());
+    let fields = local.preferences.entry("Default".into()).or_default();
+    let reference = Preference::Choice("a".repeat(64));
+    fields.insert(BINDING.into(), reference.clone());
+    fields.insert(FIELD.into(), Preference::StandReview(review.clone()));
+    let mut exported = Controls::from(&local, "Default");
+    assert!(!exported.preferences.contains_key(BINDING));
+    assert_eq!(exported.preferences[FIELD], Preference::StandReview(review));
+    // Older files and hand-edited inputs can contain the local key.
+    exported
+        .preferences
+        .insert(BINDING.into(), reference.clone());
+    exported.name = "Transferred".into();
+    assert_eq!(exported.clone().insert(&mut local)?, "Transferred");
+    assert_eq!(exported.clone().insert(&mut local)?, "Transferred");
+    assert!(!local.preferences["Transferred"].contains_key(BINDING));
+    assert_eq!(local.preferences["Default"][BINDING], reference);
+    exported.name = "Restored".into();
+    exported.insert_fresh(&mut local);
+    assert!(!local.preferences["Restored"].contains_key(BINDING));
+    Ok(())
 }

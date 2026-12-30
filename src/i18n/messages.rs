@@ -662,6 +662,29 @@ fn translate(text: &str, depth: u8) -> String {
             };
         }
     }
+    // Only the fixed suffix after the last marker belongs to the app.
+    // Setup may prefix it with both the device and the profile name.
+    if !text.contains('\n')
+        && let Some((name, detail)) = text.rsplit_once(" · Stand action · ")
+        && let Some((
+            edge @ ("Lifting a headset" | "Placing a headset back" | "Automations"),
+            action,
+        )) = detail.split_once(" · ")
+        && let Some((kind, state)) = action.split_once(" · ")
+        && (crate::product::stand::Kind::ALL
+            .into_iter()
+            .any(|k| k.label() == kind)
+            || kind == "Unknown")
+    {
+        let state = match state.strip_prefix("Preview only · ") {
+            Some(hint) => format!("{} · {}", tr("Preview only"), tr(hint)),
+            None => tr(state).to_owned(),
+        };
+        let marker = tr("Stand action");
+        let edge = tr(edge);
+        let kind = if kind == "Chroma" { kind } else { tr(kind) };
+        return format!("{name} · {marker} · {edge} · {kind} · {state}");
+    }
     // Automatic and PWM fan reports put the mode before a numeric reading.
     if let Some((mode, reading)) = text.split_once(" · ")
         && matches!(
@@ -1078,6 +1101,35 @@ mod tests {
         assert!(single.ends_with(&trf!("1 import warning\n{0}", tr("Invalid catalog data"))));
         assert!(!single.contains("could be imported"));
         Language::English.activate();
+    }
+
+    #[test]
+    fn stand_action_reviews_translate_only_the_sensor_and_result() {
+        let before = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let report = notice(
+                "Base Station V3 Chroma · Save · Delete · Stand action · Lifting a headset · Chroma · Preview only · Wave\nSave · Stand action · Placing a headset back · Playback device · Conflicting actions",
+            );
+            assert!(report.starts_with("Base Station V3 Chroma · Save · Delete · "));
+            assert!(report.contains(tr("Lifting a headset")));
+            assert!(report.contains(tr("Preview only")) && report.contains(tr("Wave")));
+            assert!(report.contains("\nSave · ") && report.contains(tr("Playback device")));
+            assert!(
+                report.ends_with(tr("Conflicting actions")),
+                "{language:?} {report}"
+            );
+            let warning = notice(
+                "1 import warning\nSave · Stand action · Automations · Unknown · Incomplete action",
+            );
+            assert!(
+                warning.ends_with(tr("Incomplete action")) && warning.contains(tr("Stand action"))
+            );
+            if language == Language::German {
+                assert!(report.contains("Widersprüchliche Aktionen"));
+            }
+        }
+        before.activate();
     }
 
     #[test]

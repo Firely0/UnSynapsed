@@ -17,6 +17,7 @@ pub mod package;
 mod records;
 mod settings;
 mod stages;
+mod stand;
 mod welcome;
 use actions::{assignment, resolve_macro};
 pub use welcome::welcome;
@@ -96,14 +97,15 @@ fn selected_buttons(
     let mut warnings = Vec::new();
     let docs = read("nodes", &mut warnings)?;
     let target = format!("/devices/{}/profiles/", p.model);
-    let needs_macros = docs.iter().any(|doc| {
-        doc["path"]
-            .as_str()
-            .is_some_and(|path| path.contains(&target))
-            && doc["common"]["body"]
+    let needs_macros = p.model != stand::MODEL
+        && docs.iter().any(|doc| {
+            doc["path"]
                 .as_str()
-                .is_some_and(|s| s.contains("macroGroup"))
-    });
+                .is_some_and(|path| path.contains(&target))
+                && doc["common"]["body"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("macroGroup"))
+        });
     let macros = if needs_macros {
         read("macros", &mut warnings)?
     } else {
@@ -486,6 +488,11 @@ fn prepare_record<'a>(
         let before = totals.skipped;
         let mut mapped = false;
         let mut settings = settings::Settings::read(p, data);
+        if p.model == stand::MODEL && view.primary {
+            let (notes, omitted) = stand::preview(data, name, &mut settings);
+            warnings.extend(notes);
+            totals.omitted += omitted;
+        }
         use crate::product::boss;
         let boss_action = (p.model == boss::MODEL)
             .then(|| boss::Action::from_id(data["bossKey"].as_u64().unwrap_or(0)))
@@ -509,6 +516,15 @@ fn prepare_record<'a>(
                 break;
             }
             for row in rows {
+                if p.model == stand::MODEL
+                    && panel.is_none()
+                    && !from_map
+                    && stand::side(row).is_some()
+                {
+                    // Handled alongside the root automation list. Stand
+                    // sensors are never ordinary keyboard/macro buttons.
+                    continue;
+                }
                 if panel.is_none() && settings::audio_mapping(p, row).is_some() {
                     // These configure the headset itself. Import their
                     // device-specific settings once below.

@@ -347,6 +347,14 @@ impl App {
                 });
                 ui.separator();
             }
+            if matches!(p.pid, 0x0f59 | 0x0f5c) {
+                caption(
+                    ui,
+                    tr(
+                        "One assignment covers taps and holds. Without an assignment, the device handles this button.",
+                    ),
+                );
+            }
             let running = self.playback.contains_key(&p.pid);
             let title = match self.playback.get(&p.pid) {
                 Some(s) if s.identifying() => "Local playback · Turn the wheel once",
@@ -618,10 +626,6 @@ impl App {
                         if p.family == "Laptop" {
                             tr(
                                 "Testing temporarily puts the built-in keyboard in software mode. Check the other function keys too. Cancel or stop playback to restore the original mode.",
-                            )
-                        } else if matches!(p.pid, 0x0f59 | 0x0f5c) {
-                            tr(
-                                "This button sends the same press for a tap and a hold. The assignment replaces both while playback is active.",
                             )
                         } else {
                             tr(
@@ -1082,6 +1086,37 @@ fn restore_volume_preserves_other_assignments_profiles_and_layers() {
         assert_eq!(after[1], other[1]);
         assert_eq!(set.entries["Other"], other);
     }
+}
+
+#[test]
+fn stands_describe_one_button_before_enabling_local_playback() {
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    let before = Language::current();
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::configure_fonts(&ctx);
+        for pid in [0x0f59, 0x0f5c] {
+            let p = &PRODUCTS[&pid];
+            app.product.select(p);
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(320.);
+                app.special_inputs(ui, p);
+            });
+            let note = tr(
+                "One assignment covers taps and holds. Without an assignment, the device handles this button.",
+            );
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == note)),
+                "{lang:?} {pid:04X}"
+            );
+            assert!(app.playback.is_empty() && app.pending.is_none() && app.confirmation.is_none());
+        }
+    }
+    before.activate();
 }
 
 #[test]

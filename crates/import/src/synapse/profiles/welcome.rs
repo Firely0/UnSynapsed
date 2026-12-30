@@ -56,7 +56,9 @@ pub(super) fn stage_selected(
             .and_then(|s| s.rsplit_once("/devices/"))
             .and_then(|(_, s)| s.split_once("/profiles/"))
             .and_then(|(id, _)| id.parse::<u16>().ok())
-            .is_some_and(|pid| matches!(pid, WIRED | DOCK) || models.contains(&pid))
+            .is_some_and(|pid| {
+                pid != stand::MODEL && (matches!(pid, WIRED | DOCK) || models.contains(&pid))
+            })
             && doc["common"]["body"]
                 .as_str()
                 .is_some_and(|s| s.contains("macroGroup"))

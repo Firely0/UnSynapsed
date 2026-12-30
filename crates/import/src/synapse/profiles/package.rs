@@ -84,6 +84,11 @@ fn groups(data: &mut Value, mut visit: impl FnMut(&mut Vec<Value>)) {
     }
 }
 fn reference(row: &Value, model: u16) -> Option<&str> {
+    // Sensor macro destinations have to be chosen again locally. Keep
+    // the inert review even when the package omits a referenced macro.
+    if model == stand::MODEL && stand::side(row).is_some() {
+        return None;
+    }
     let row = if matches!(model, WIRED | DOCK) {
         row
     } else {

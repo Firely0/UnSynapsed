@@ -355,6 +355,7 @@ Open **Customize → Local playback** to see which assignments are on. If a keyb
 - **Stop playback** pauses automatic replacement for that device across restarts. Choose **Resume playback** or save a new assignment to start again.
 - To activate an older or imported assignment, open it on the active profile and save it. Do the same after changing the actions in a linked macro. Saving one control leaves unrelated imports inactive. Profile previews stay local.
 - **Test inputs** is optional. Stop automatic playback first. Select the controls you want to diagnose, choose **Test replacement** and check that the original actions stop. For a wheel, turn each direction once before selecting it. **Enable selected** runs this test selection for the current session. **Keep original actions too**, where available, deliberately allows both actions.
+- **Monitor Stand Chroma** and **Handheld Dock Chroma** each have one assignable lighting button. A single local assignment covers a tap and a hold. UnSynapsed adds no default lighting action. To check native behavior, leave the button unassigned and exit lighting apps. Try a tap, another tap, then a three-second hold. Check the effect and brightness after each release. Reconnect the stand or dock and repeat. The two default actions in Synapse can depend on its software. During **Test replacement**, cancel if either action still runs.
 
 Shortcuts, mouse actions, media controls, disabled buttons and compatible macros are available according to the input and platform. Pair every press with a release. Fixed delays can be up to 60 seconds and random delays up to 5 seconds. A single wheel step has no held state. Commands and program launches never run from local macros.
 
@@ -506,6 +507,12 @@ Locking Windows or switching desktops stops playback. Release the controls and r
 ### Headset stand automations
 
 Open **Automations** on a supported stand. Choose actions for lifting the headset or putting it back. On the Base Station V3 Chroma, choose **Chroma → Quick Effects → Starlight** to set two colors, speed and brightness separately for each event. The sensor and local rules run while UnSynapsed is open. Game pause sends Esc only when the linked game is in front.
+
+Synapse 4 profiles for the Base Station V3 can list sensor events twice, under automations and as button mappings. Import combines matching references on each side. Check the preview for disabled, incomplete, conflicting or unsupported actions. Ordinary brightness settings import independently.
+
+For an imported profile, open **Automations → Imported actions → Review**. Choose the local scene, playback or recording device, game, macro or global shortcut again. Import macros separately if needed. Quick effects can retain their colors, wave direction and profile brightness. Check their timing and choose whether other devices should follow. **Save** adds a disabled rule. Enable it separately after review. Existing local rules take precedence. Portable backups omit the suggestions and the stand’s local permissions.
+
+Individual profile files can carry these suggestions. They cannot grant permission to run the stand’s local actions, even when the same computer previously approved another profile.
 
 On Wayland, pause, text and one-shot macros require [focus detection](#wayland-input-setup). After saving the rule and connecting the stand, choose **Use desktop portals** to request input control or **Use /dev/uinput** for [local virtual input](#wayland-shortcut-source). This grant applies only to the reviewed stand rules. Changing the profile, disconnecting the stand, locking the desktop or leaving the session ends the grant. Use **Stop playback** to revoke it. Audio and lighting rules work separately.
 

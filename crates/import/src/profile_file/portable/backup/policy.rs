@@ -150,6 +150,7 @@ fn preference(model: u16, key: &str, value: &Preference) -> bool {
         Preference::Turn(_)
         | Preference::AudioMixer(_)
         | Preference::SpeakerPair(_)
+        | Preference::StandReview(_)
         | Preference::Emote(_)
         | Preference::Switchblade(_) => false,
     }

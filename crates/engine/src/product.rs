@@ -335,6 +335,8 @@ pub enum Preference {
     Keymap(keymaps::Member),
     SpeakerPair(crate::catalog::levels::outputs::Pair),
     BossKey(Binding),
+    // Inert suggestions only. Active stand rules are kept on this computer.
+    StandReview(stand::Review),
 }
 
 impl Preference {
@@ -359,6 +361,7 @@ pub fn preference_key(section: &str, title: &str, label: &str) -> String {
 pub type Preferences = BTreeMap<String, Preference>;
 pub mod boss;
 pub mod keymaps;
+pub mod stand;
 pub type Layers = [BTreeMap<String, Assignment>; 2];
 // The hardware table cannot represent hidden stages or equal but unlinked axes.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
