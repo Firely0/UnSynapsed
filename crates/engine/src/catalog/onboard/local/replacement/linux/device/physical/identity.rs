@@ -25,14 +25,15 @@ pub(super) struct Identity {
 
 impl Identity {
     pub(super) fn checked(unit: units::Unit, file: &File) -> Result<Self> {
+        Self::checked_source(units::sysfs::Input::usb(unit)?, file)
+    }
+
+    pub(super) fn checked_source(source: units::sysfs::Input, file: &File) -> Result<Self> {
         let id = NodeId::of(file)?;
         let sys = Path::new("/sys/dev/char")
             .join(format!("{}:{}", libc::major(id.2), libc::minor(id.2)))
             .canonicalize()?;
-        ensure!(
-            units::sysfs::hid(unit, &sys).is_some(),
-            "Input device changed"
-        );
+        ensure!(source.hid(&sys).is_some(), "Input device changed");
         let node = sys
             .file_name()
             .and_then(|n| n.to_str())

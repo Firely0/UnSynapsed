@@ -49,23 +49,10 @@ impl InputId {
     }
     #[cfg(any(target_os = "linux", test))]
     pub fn address(id: &str) -> Result<Self> {
-        let mut parts = id.split(':');
-        let mut bytes = [0u8; 6];
-        for byte in &mut bytes {
-            let Some(p) = parts
-                .next()
-                .filter(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
-            else {
-                bail!("Missing the Pod’s Bluetooth address")
-            };
-            *byte = u8::from_str_radix(p, 16)?;
-        }
-        let v = Self::Address(bytes);
-        ensure!(
-            parts.next().is_none() && v.valid(),
-            "Invalid Bluetooth address"
-        );
-        Ok(v)
+        let Some(bytes) = super::address_bytes(id) else {
+            bail!("Missing the Pod’s Bluetooth address")
+        };
+        Ok(Self::Address(bytes))
     }
     #[cfg(any(target_os = "macos", test))]
     pub fn serial(text: &str) -> Result<Self> {

@@ -291,8 +291,19 @@ impl Inputs {
                 .iter()
                 .filter_map(|(&k, &u)| (u == unit).then_some(k))
                 .collect::<Vec<_>>();
-            ensure!(units::unique_usb(unit.pid)? == unit, "Input device changed");
-            let group = selection::nodes(unit, &requested)?;
+            let device = units::sysfs::Input::mapping(unit)?;
+            if !unit.bluetooth {
+                ensure!(units::unique_usb(unit.pid)? == unit, "Input device changed");
+            }
+            let group = selection::nodes(device, &requested)?;
+            // Resolve BlueZ before the focus check and before grabbing any node.
+            // The open descriptors and event-node identities then pin this arrival.
+            if unit.bluetooth {
+                ensure!(
+                    units::sysfs::Input::mapping(unit)? == device,
+                    "Input device changed"
+                );
+            }
             native_macros |= group.native_macros;
             nodes.extend(group.nodes);
             arrivals.push(unit);
@@ -382,7 +393,7 @@ impl Inputs {
                     return Ok(());
                 }
             }
-            for &unit in &self.arrivals {
+            for &unit in self.arrivals.iter().filter(|unit| !unit.bluetooth) {
                 ensure!(units::unique_usb(unit.pid)? == unit, "Input device changed");
             }
             ensure!(

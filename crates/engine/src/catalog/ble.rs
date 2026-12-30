@@ -18,6 +18,8 @@ pub use paired::scan_for;
 #[cfg(unix)]
 use paired::{current, shared};
 use transport::Connection;
+#[cfg(target_os = "linux")]
+pub(crate) use transport::InputPeer;
 #[cfg(windows)]
 pub(crate) use transport::known_units;
 #[cfg(windows)]
@@ -49,6 +51,8 @@ mod accessory;
 mod dpi;
 pub mod equalizer;
 mod mouse;
+#[cfg(any(windows, target_os = "linux"))]
+mod numbered;
 mod protocol30;
 use protocol30::Protocol;
 pub(super) mod lighting;
@@ -109,6 +113,34 @@ pub(super) fn known(pid: u16) -> bool {
     Family::of(pid).is_some()
 }
 
+// Rescanning a service with an open editor must not subscribe a second
+// time. A matching host path alone cannot vouch for the old connection.
+fn verify_rescan(
+    pid: u16,
+    family: Family,
+    subscribed: bool,
+    identity: impl FnOnce() -> Result<u16>,
+) -> Result<()> {
+    ensure!(subscribed, "Bluetooth notifications unavailable");
+    ensure!(
+        Family::of(pid) == Some(family) && identity()? == pid,
+        "Bluetooth product changed"
+    );
+    Ok(())
+}
+
+impl Connection {
+    fn recheck(&self, family: Family) -> Result<()> {
+        verify_rescan(self.pid, family, self.subscribed()?, || {
+            if family == Family::Kitty {
+                kitty_id(self)
+            } else {
+                self.product(family)
+            }
+        })
+    }
+}
+
 // BLE product IDs use a separate service and command set. A USB model
 // with onboard memory does not imply support over Bluetooth.
 fn profile_capacity(pid: u16) -> Option<u8> {
@@ -128,18 +160,22 @@ pub(crate) fn supports_profiles(pid: u16) -> bool {
     profile_capacity(pid).is_some()
 }
 
+fn razer_vendor(source: u8, vendor: u16, pid: u16) -> bool {
+    matches!(
+        (source, vendor, pid),
+        (2, 0x1532, _) | (1, 0x068e, _)
+        // These two captures report the Bluetooth company ID with USB source.
+        | (2, 0x068e, 0x00e9 | 0x00ec)
+    )
+}
+
 fn parse_pnp(b: &[u8], family: Family) -> Result<u16> {
     let &[source, vl, vh, lo, hi, _, _] = b else {
         bail!("Invalid PnP ID")
     };
     let pid = u16::from_le_bytes([lo, hi]);
     ensure!(
-        matches!(
-            (source, u16::from_le_bytes([vl, vh]), pid),
-            (2, 0x1532, _) | (1, 0x068e, _)
-                // These two captures report the Bluetooth company ID with USB source.
-                | (2, 0x068e, 0x00e9 | 0x00ec)
-        ),
+        razer_vendor(source, u16::from_le_bytes([vl, vh]), pid),
         "Expected a Razer PnP ID"
     );
     ensure!(
@@ -205,6 +241,24 @@ fn set_kitty_timer(io: &dyn Channel, minutes: u8) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(target_os = "linux")]
+pub fn wayland_input(pid: u16) -> bool {
+    input_battery(pid) && super::PRODUCTS[&pid].bluetooth
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn address_bytes(id: &str) -> Option<[u8; 6]> {
+    let mut parts = id.split(':');
+    let mut bytes = [0u8; 6];
+    for byte in &mut bytes {
+        let p = parts
+            .next()
+            .filter(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        *byte = u8::from_str_radix(p, 16).ok()?;
+    }
+    (parts.next().is_none() && bytes != [0; 6] && bytes != [255; 6]).then_some(bytes)
+}
+
 fn input_battery(pid: u16) -> bool {
     super::PRODUCTS.get(&pid).is_some_and(|p| {
         p.variant == "BLE"

@@ -8,6 +8,23 @@ use std::{
     },
 };
 
+#[test]
+fn rescanning_an_open_service_needs_notifications_and_the_same_live_identity() -> Result<()> {
+    let pid = 0xec;
+    assert!(verify_rescan(pid, Family::Rz30, false, || panic!("lost stream")).is_err());
+    assert!(verify_rescan(pid, Family::Kitty, true, || panic!("wrong service")).is_err());
+    assert!(verify_rescan(pid, Family::Rz30, true, || Ok(0xe9)).is_err());
+    assert!(verify_rescan(pid, Family::Rz30, true, || bail!("timeout")).is_err());
+    for (family, id) in [
+        (Family::Rz30, pid),
+        (Family::Pod, 0x566),
+        (Family::Kitty, 0x57e),
+    ] {
+        verify_rescan(id, family, true, || Ok(id))?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Script {
     pub(super) tx: Cell<u8>,

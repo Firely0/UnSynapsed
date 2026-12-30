@@ -345,6 +345,14 @@ impl Connection {
             Ok(io)
         })
     }
+    pub(super) fn subscribed(&self) -> Result<bool> {
+        self.peer.central.delegate.valid()?;
+        // SAFETY: This connection retains its own peer and notification
+        // characteristic. Reading their state does not change the delegate.
+        Ok(autoreleasepool(|_| unsafe {
+            self.peer.device.state() == CBPeripheralState::Connected && self.rx.isNotifying()
+        }))
+    }
     pub(super) fn product(&self, family: Family) -> Result<u16> {
         ensure!(family == self.family, "Bluetooth service changed");
         autoreleasepool(|_| {

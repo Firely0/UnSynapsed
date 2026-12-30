@@ -125,7 +125,11 @@ impl Caps {
     }
 }
 
-fn open_input(pid: u16, name: &std::ffi::OsStr, expected: &Path) -> Result<(File, Caps)> {
+fn open_input(
+    expected_id: (u16, u16, u16),
+    name: &std::ffi::OsStr,
+    expected: &Path,
+) -> Result<(File, Caps)> {
     let path = Path::new("/dev/input").join(name);
     let file = File::options()
         .read(true)
@@ -151,7 +155,7 @@ fn open_input(pid: u16, name: &std::ffi::OsStr, expected: &Path) -> Result<(File
         id
     };
     ensure!(
-        id.bustype == 3 && id.vendor == 0x1532 && id.product == pid,
+        (id.bustype, id.vendor, id.product) == expected_id,
         "Unexpected input device"
     );
     let caps = Caps::read(fd)?;
@@ -183,7 +187,7 @@ fn inputs(pid: u16, parent: &Path, pad: Option<usize>) -> Result<Vec<(File, Caps
             if !numbered(&entry.file_name().to_string_lossy(), "event") {
                 continue;
             }
-            let (file, caps) = open_input(pid, &entry.file_name(), &entry.path())?;
+            let (file, caps) = open_input((3, 0x1532, pid), &entry.file_name(), &entry.path())?;
             found.push((file, caps));
         }
     }

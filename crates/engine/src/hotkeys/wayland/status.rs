@@ -199,14 +199,17 @@ fn events_for(
     unit: Unit,
     mut include: impl FnMut(&Path, &Path, &str, &str) -> bool,
 ) -> Vec<InputEvent> {
-    let Ok(nodes) = sysfs::events(unit) else {
+    let Ok(source) = sysfs::Input::mapping(unit) else {
+        return vec![];
+    };
+    let Ok(nodes) = source.events() else {
         return vec![];
     };
     let mut result: Vec<_> = nodes
         .into_iter()
         .filter_map(|(name, path)| {
             let number = name.strip_prefix("event")?.parse().ok()?;
-            let parent = sysfs::hid(unit, &path)?.parent()?;
+            let parent = source.hid(&path)?.parent()?;
             let interface = fs::read_to_string(parent.join("bInterfaceNumber"))
                 .ok()
                 .and_then(|n| u8::from_str_radix(n.trim(), 16).ok());

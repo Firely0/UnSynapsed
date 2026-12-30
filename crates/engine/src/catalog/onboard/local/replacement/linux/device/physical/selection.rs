@@ -1,4 +1,4 @@
-//! Scope by USB arrival and by the capabilities of the opened event
+//! Scope by physical source and by the capabilities of the opened event
 //! node. Never guess between a boot and a second keyboard collection.
 use super::*;
 use crate::keycodes::code;
@@ -119,19 +119,25 @@ pub(super) fn allowed(caps: &Caps, types: &[u16]) -> bool {
             .all(|r| matches!(*r, 0 | 1 | HWHEEL | WHEEL | WHEEL_HI | HWHEEL_HI))
 }
 
-/// Verify both the USB parent and the opened file. The predicate is only
+/// Verify both the device identity and the opened file. The predicate is only
 /// a filter on advertised capabilities, never evidence of device identity.
 pub(super) fn matching(
     unit: units::Unit,
+    wanted: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<(File, Caps, bool)>> {
+    matching_source(units::sysfs::Input::usb(unit)?, wanted)
+}
+
+fn matching_source(
+    device: units::sysfs::Input,
     wanted: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<(File, Caps, bool)>> {
     ensure!(
         !crate::TEST_SUPPORT,
         "Linux input is unavailable during tests"
     );
-    let pid = unit.pid;
     let mut candidates = Vec::new();
-    for (name, path) in units::sysfs::events(unit)? {
+    for (name, path) in device.events()? {
         let capabilities = path
             .parent()
             .context("No Linux input node")?
@@ -141,8 +147,8 @@ pub(super) fn matching(
         if !wanted(&keys, &rel) {
             continue;
         }
-        let (file, c) = open_input(pid, name.as_ref(), &path)?;
-        let hid = units::sysfs::hid(unit, &path).context("Input device changed")?;
+        let (file, c) = open_input(device.evdev_id(), name.as_ref(), &path)?;
+        let hid = device.hid(&path).context("Input device changed")?;
         let kernel = hid
             .join("driver")
             .canonicalize()
@@ -152,11 +158,12 @@ pub(super) fn matching(
     Ok(candidates)
 }
 
-pub(super) fn nodes(unit: units::Unit, requested: &[u8]) -> Result<Group> {
+pub(super) fn nodes(device: units::sysfs::Input, requested: &[u8]) -> Result<Group> {
+    let unit = device.unit();
     let pid = unit.pid;
     let mut files = Vec::new();
     let mut caps = Vec::new();
-    for (file, c, kernel) in matching(unit, |keys, rel| {
+    for (file, c, kernel) in matching_source(device, |keys, rel| {
         requested
             .iter()
             .any(|&u| source(pid, u, |c| advertised(keys, c), |c| advertised(rel, c)).is_some())
@@ -186,7 +193,7 @@ pub(super) fn nodes(unit: units::Unit, requested: &[u8]) -> Result<Group> {
         );
         let mirror = caps[i].mirror(fd, b"UnSynapsed local controls")?;
         nodes.push(Node {
-            identity: identity::Identity::checked(unit, &file)?,
+            identity: identity::Identity::checked_source(device, &file)?,
             file,
             mirror,
             frame,

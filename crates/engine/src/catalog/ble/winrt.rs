@@ -1,7 +1,7 @@
 use super::*;
 use crate::catalog::winrt::{Runtime, wait};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Weak,
     sync::{
@@ -34,9 +34,15 @@ struct Devices {
 thread_local! {static DEVICES:RefCell<Devices>=RefCell::new(Devices::default());}
 pub(crate) fn known_units() -> Vec<Unit> {
     DEVICES.with_borrow_mut(|known| {
-        known.entries.retain(|_, (_, dev)| {
-            dev.ConnectionStatus()
-                .is_ok_and(|s| s == BluetoothConnectionStatus::Connected)
+        let Devices { entries, live, .. } = &mut *known;
+        entries.retain(|&unit, (id, dev)| {
+            let active = dev
+                .ConnectionStatus()
+                .is_ok_and(|s| s == BluetoothConnectionStatus::Connected);
+            if !active {
+                disconnected(live, unit, id);
+            }
+            active
         });
         known.entries.keys().copied().collect()
     })
@@ -132,6 +138,24 @@ fn notifications(properties: GattCharacteristicProperties, mode: Ccc) -> Result<
     Ok(())
 }
 
+fn subscription_mode(rx: &GattCharacteristic) -> Result<Ccc> {
+    let state = wait(rx.ReadClientCharacteristicConfigurationDescriptorAsync()?)?;
+    ensure!(
+        state.Status()? == GattCommunicationStatus::Success,
+        "Cannot check Bluetooth notifications"
+    );
+    Ok(state.ClientCharacteristicConfigurationDescriptor()?)
+}
+
+fn retained_notification(subscribed: &Cell<bool>, mode: Ccc) -> bool {
+    // Only a successful subscription can grant ownership. A later Notify
+    // value on the same host path might belong to another editor.
+    if mode != Ccc::Notify {
+        subscribed.set(false);
+    }
+    subscribed.get()
+}
+
 struct Inbox {
     queue: Receiver<Vec<u8>>,
     invalid: Arc<AtomicBool>,
@@ -205,13 +229,14 @@ pub(super) struct Connection {
     rx: GattCharacteristic,
     handle: i64,
     inbox: Inbox,
-    subscribed: bool,
+    subscribed: Cell<bool>,
+    numbered: Option<numbered::Subscription>,
     pub(super) pid: u16,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.rx.RemoveValueChanged(self.handle);
-        if self.subscribed
+        if self.owns_subscription()
             && let Ok(op) = self
                 .rx
                 .WriteClientCharacteristicConfigurationDescriptorAsync(Ccc::None)
@@ -223,6 +248,10 @@ impl Drop for Connection {
 }
 impl Channel for Connection {
     fn send(&self, data: &[u8]) -> Result<()> {
+        ensure!(
+            self.owns_subscription(),
+            "Bluetooth connection changed. Stop playback and scan again."
+        );
         self.inbox.valid()?;
         ensure!(
             matches!(self.inbox.queue.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -245,7 +274,22 @@ impl Channel for Connection {
 }
 
 impl Connection {
+    fn owns_subscription(&self) -> bool {
+        self.subscribed.get()
+            && self
+                .numbered
+                .as_ref()
+                .is_none_or(numbered::Subscription::current)
+    }
+    pub(super) fn subscribed(&self) -> Result<bool> {
+        Ok(self.owns_subscription()
+            && retained_notification(&self.subscribed, subscription_mode(&self.rx)?))
+    }
     fn device(&self, family: Family) -> Result<BluetoothLEDevice> {
+        ensure!(
+            self.owns_subscription(),
+            "Bluetooth connection changed. Stop playback and scan again."
+        );
         self.inbox.valid()?;
         ensure!(self.family == family, "Bluetooth service changed");
         active(&self.service, family)
@@ -265,15 +309,7 @@ impl Connection {
         let tx = characteristic(&service, out)?;
         let write_mode = write_mode(family, tx.CharacteristicProperties()?)?;
         let rx = characteristic(&service, input)?;
-        let state = wait(rx.ReadClientCharacteristicConfigurationDescriptorAsync()?)?;
-        ensure!(
-            state.Status()? == GattCommunicationStatus::Success,
-            "Cannot check Bluetooth notifications"
-        );
-        notifications(
-            rx.CharacteristicProperties()?,
-            state.ClientCharacteristicConfigurationDescriptor()?,
-        )?;
+        notifications(rx.CharacteristicProperties()?, subscription_mode(&rx)?)?;
         let (inbox, receive) = Inbox::channel(family, pid);
         let handle = rx.ValueChanged(&TypedEventHandler::<
             GattCharacteristic,
@@ -294,7 +330,8 @@ impl Connection {
             rx,
             handle,
             inbox,
-            subscribed: false,
+            subscribed: Cell::new(false),
+            numbered: None,
             pid,
         };
         ensure!(
@@ -304,7 +341,7 @@ impl Connection {
             )? == GattCommunicationStatus::Success,
             "Bluetooth notifications unavailable"
         );
-        conn.subscribed = true;
+        conn.subscribed.set(true);
         if family == Family::Kitty {
             conn.pid = kitty_id(&conn)?;
         }
@@ -321,7 +358,40 @@ fn identity(pid: u16, id: &HSTRING) -> Unit {
     Unit::paired(pid, path.as_bytes())
 }
 
+// A numbered editor subscribes on its own worker. Verify its live service,
+// product and CCCD without registering for or writing any notifications.
+fn numbered_device(id: &HSTRING, family: Family) -> Option<(u16, BluetoothLEDevice)> {
+    let unit = DEVICES.with_borrow(|known| {
+        known.entries.iter().find_map(|(unit, (path, _))| {
+            (id == path && Family::of(unit.pid) == Some(family)).then_some(*unit)
+        })
+    })?;
+    if identity(unit.pid, id) != unit {
+        return None;
+    }
+    let check = || -> Result<BluetoothLEDevice> {
+        let service = wait(GattDeviceService::FromIdAsync(id)?)?;
+        let device = single_service(&service, family)?;
+        if family != Family::Kitty {
+            ensure!(
+                accessory_pid(&device, family)? == unit.pid,
+                "Bluetooth product changed"
+            );
+        }
+        let rx = characteristic(&service, GUID::from_u128(family.ids()[2]))?;
+        ensure!(
+            subscription_mode(&rx)? == Ccc::Notify,
+            "Bluetooth notifications unavailable"
+        );
+        Ok(device)
+    };
+    numbered::verified(unit, &id.to_string(), || check().ok()).map(|device| (unit.pid, device))
+}
+
 fn identify(id: &HSTRING, family: Family) -> Result<(u16, BluetoothLEDevice)> {
+    if let Some(entry) = numbered_device(id, family) {
+        return Ok(entry);
+    }
     let live = DEVICES.with_borrow(|known| {
         known
             .live
@@ -332,18 +402,21 @@ fn identify(id: &HSTRING, family: Family) -> Result<(u16, BluetoothLEDevice)> {
     let io = match live {
         Some(io) => {
             single_service(&io.service, family)?;
-            let pid = if family == Family::Kitty {
-                io.device(family)?;
-                kitty_id(io.as_ref())?
-            } else {
-                io.product(family)?
-            };
-            ensure!(pid == io.pid, "Bluetooth product changed");
+            io.recheck(family)?;
             io
         }
         None => Rc::new(Connection::connect(id, family)?),
     };
     Ok((io.pid, io.device(family)?))
+}
+
+fn disconnected(live: &mut BTreeMap<Unit, Weak<Connection>>, unit: Unit, id: &HSTRING) {
+    // Never carry a subscription across a disconnect. A new subscriber
+    // may own the same descriptor by the time the old editor is dropped.
+    if let Some(io) = live.remove(&unit).and_then(|weak| weak.upgrade()) {
+        io.subscribed.set(false);
+    }
+    numbered::disconnected(unit, &id.to_string());
 }
 
 pub fn scan_for(target: Option<u16>) -> Result<()> {
@@ -397,7 +470,19 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
         }
     }
     let empty = entries.is_empty();
-    DEVICES.with_borrow_mut(|known| known.entries = entries);
+    DEVICES.with_borrow_mut(|known| {
+        let Devices {
+            entries: before,
+            live,
+            ..
+        } = &mut *known;
+        for (&unit, (id, _)) in before.iter() {
+            if entries.get(&unit).is_none_or(|(next, _)| next != id) {
+                disconnected(live, unit, id);
+            }
+        }
+        *before = entries;
+    });
     if empty {
         if let Some(e) = last_error {
             return Err(e.context("No supported paired device responded"));
@@ -442,8 +527,10 @@ pub(super) fn shared(pid: u16) -> Result<Rc<Connection>> {
         io.device(family)?;
         return Ok(io);
     }
-    let io = Rc::new(Connection::connect(&id, family)?);
+    let mut io = Connection::connect(&id, family)?;
     ensure!(io.pid == pid, "Bluetooth product changed");
+    io.numbered = numbered::Subscription::new(unit, &id.to_string());
+    let io = Rc::new(io);
     DEVICES.with_borrow_mut(|d| {
         d.live.insert(unit, Rc::downgrade(&io));
     });
@@ -469,6 +556,16 @@ mod tests {
         assert!(notifications(notify, Ccc::Notify).is_err());
         assert!(notifications(notify, Ccc::Indicate).is_err());
         assert!(notifications(GattCharacteristicProperties::Read, Ccc::None).is_err());
+    }
+
+    #[test]
+    fn a_lost_descriptor_cannot_reauthorize_an_old_editor() {
+        for missing in [Ccc::None, Ccc::Indicate] {
+            let subscribed = Cell::new(true);
+            assert!(retained_notification(&subscribed, Ccc::Notify));
+            assert!(!retained_notification(&subscribed, missing));
+            assert!(!retained_notification(&subscribed, Ccc::Notify));
+        }
     }
 
     #[test]

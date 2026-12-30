@@ -114,7 +114,7 @@ impl Config {
         Ok(self)
     }
 
-    /// Software mappings on Wayland require a specific USB input node.
+    /// Software mappings on Wayland require an identifiable input node.
     /// A paired child authorizes its reviewed receiver's evdev interfaces.
     /// Keep the child slot pinned for every session and disclose that scope.
     /// Hardware-only actions don't need an evdev source at all.
@@ -123,11 +123,16 @@ impl Config {
             .into_iter()
             .map(|(key, pid)| {
                 let source = self.connections.get(&pid).context("Input device changed")?;
-                ensure!(
-                    !source.arrival.bluetooth
-                        && (source.child.is_some() || source.arrival.pid == pid),
-                    "Expected a USB device"
-                );
+                let unit = source.arrival;
+                let valid = if unit.bluetooth {
+                    unit.pid == pid
+                        && source.child.is_none()
+                        && crate::catalog::ble::wayland_input(pid)
+                } else {
+                    source.child.is_some()
+                        || unit.pid == pid && !crate::catalog::ble::wayland_input(pid)
+                };
+                ensure!(valid, "Input device changed");
                 Ok((key, source.arrival))
             })
             .collect()
@@ -217,6 +222,25 @@ impl Mappings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_reviewed_bluetooth_input_can_supply_a_wireless_profile() -> Result<()> {
+        let pid = 0x0272;
+        let device = Unit::paired(pid, b"keyboard");
+        let mut c = Config {
+            keyboard: Some(pid),
+            pairs: vec![[4, 5]],
+            ..Config::default()
+        };
+        c.attach_input(pid, device, None)?;
+        assert_eq!(c.wayland_inputs()?, [(4, device), (5, device)].into());
+        let other = Unit::paired(pid, b"second");
+        c.attach_input(pid, other, None)?;
+        assert!(c.wayland_inputs()?.values().all(|&u| u == other));
+        c.attach_input(pid, Unit::new(pid, b"usb", 1), None)?;
+        assert!(c.wayland_inputs().is_err());
+        Ok(())
+    }
 
     #[test]
     fn controller_override_and_typing_mask_stay_on_the_selected_keyboard() -> Result<()> {
