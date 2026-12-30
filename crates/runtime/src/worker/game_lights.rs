@@ -674,53 +674,109 @@ mod tests {
         Ok(())
     }
 
+    // One public address may cover several connections. In particular, the
+    // Naga Epic Chroma cable can pass a read check, but its dock cannot
+    // inherit that approval. Include a synthetic arrival for every PID, even
+    // for a BLE-only product erroneously included by an inventory source.
+    const UNVERIFIED_NAMED: [u16; 30] = [
+        0x003f, 0x0044, 0x0045, 0x0046, 0x0048, 0x004c, 0x0050, 0x0053, 0x0056, 0x0203, 0x0204,
+        0x0205, 0x0207, 0x0209, 0x020f, 0x0210, 0x0211, 0x0215, 0x0216, 0x021a, 0x0220, 0x0224,
+        0x0225, 0x022d, 0x022f, 0x0232, 0x0a02, 0x0c00, 0x0f00, 0x0f01,
+    ];
+
     #[test]
-    fn named_legacy_blade_frames_never_open_unverified_lighting_routes() {
+    fn named_legacy_frames_never_open_unverified_lighting_routes() {
+        let paths: BTreeSet<_> = UNVERIFIED_NAMED
+            .iter()
+            .map(|pid| {
+                let guid = crate::chroma::model_guid(PRODUCTS[pid].model).unwrap();
+                format!("devid={guid}")
+            })
+            .collect();
+        assert_eq!(paths.len(), 22);
+        verify_unroutable(&UNVERIFIED_NAMED, paths.iter().map(String::as_str));
+    }
+
+    #[test]
+    fn class_frames_cannot_claim_manual_preview_or_unverified_routes() {
+        let mut pids = UNVERIFIED_NAMED.to_vec();
+        pids.extend([
+            0x0221, 0x0239, 0x02e0, 0x02e1, 0x0309, 0x030a, 0x051a, 0x051c, 0x0530, 0x0533, 0x0534,
+            0x0537, 0x0549, 0x0554, 0x0562, 0x056b, 0x056c, 0x056d, 0x0574, 0x057e, 0x057f, 0x0587,
+            0x0588, 0x0589, 0x05ab, 0x0f36, 0x1012,
+        ]);
+        verify_unroutable(
+            &pids,
+            [
+                "keyboard",
+                "mouse",
+                "keypad",
+                "headset",
+                "mousepad",
+                "chromalink",
+            ],
+        );
+    }
+
+    fn verify_unroutable<'a>(pids: &[u16], paths: impl IntoIterator<Item = &'a str>) {
         use crate::chroma::{
-            model_guid,
+            Inventory,
             testing::{registration, send, with_server},
         };
         use serde_json::{Value, json};
         let mut s = Session::default();
-        let mut paths = BTreeSet::new();
-        for device in PRODUCTS.values().filter(|d| d.family == "Laptop") {
-            if let Some(guid) = model_guid(device.model) {
-                let pid = device.pid;
-                assert!(!scenes::game_candidate(pid));
-                s.usb.push(pid);
-                s.arrivals.insert(pid, Unit::new(pid, b"test laptop", 1));
-                paths.insert(format!("/chromasdk/devid={guid}"));
-            }
+        let mut inventory = Inventory::default();
+        for &pid in pids {
+            assert!(!scenes::game_candidate(pid), "{pid:04X}");
+            s.usb.push(pid);
+            s.arrivals.insert(pid, Unit::new(pid, b"unverified", 1));
+            inventory.add(&PRODUCTS[&pid]);
+            #[cfg(windows)]
+            s.owners
+                .insert(pid, crate::catalog::dynamic_lighting::Owner::App);
         }
-        assert_eq!((s.usb.len(), paths.len()), (9, 3));
         with_server(|feed, discovery| {
+            feed.configure(inventory, &Default::default());
             let session = send(
                 discovery,
                 "POST",
                 "/razer/chromasdk",
-                &registration("Unverified systems", "game"),
+                &registration("Unverified devices", "game"),
             );
             let port = session["sessionid"].as_u64().unwrap() as u16;
+            let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+            assert_eq!(status["connected_mask"], 0);
+            assert_eq!(status["access"], false);
             let color = json!({"effect":"CHROMA_STATIC","param":0x010203});
-            for path in paths {
-                assert_eq!(send(port, "PUT", &path, &color)["result"], 0);
+            for suffix in paths {
+                let path = format!("/chromasdk/{suffix}");
+                if suffix.starts_with("devid=") {
+                    assert_eq!(
+                        send(port, "GET", &path, &Value::Null)["connected"],
+                        0,
+                        "{path}"
+                    );
+                }
+                assert_eq!(send(port, "PUT", &path, &color)["result"], 0, "{path}");
             }
             let snapshot = feed.snapshot();
-            assert!(
-                s.usb
-                    .iter()
-                    .all(|pid| snapshot.product(&PRODUCTS[pid]).is_some())
-            );
+            for pid in pids {
+                assert!(snapshot.product(&PRODUCTS[pid]).is_some(), "{pid:04X}");
+            }
             crate::simulation::with_control_links(Vec::new(), || {
                 let blocked = AtomicBool::new(false);
-                s.game_lights(feed, &blocked).unwrap();
-                assert!(!s.games.active());
-                assert_eq!(
-                    send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
-                    0
-                );
-                s.game_lights(feed, &blocked).unwrap();
-                assert!(!s.games.active());
+                for active in [true, false] {
+                    if !active {
+                        assert_eq!(
+                            send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                            0
+                        );
+                    }
+                    s.game_lights(feed, &blocked).unwrap();
+                    s.panels.tick().unwrap();
+                    assert!(!s.games.active() && s.games.checked.is_empty());
+                    assert!(s.panels.tokens().next().is_none());
+                }
             });
         });
     }
