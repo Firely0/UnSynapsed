@@ -547,6 +547,38 @@ fn keyboard_import_keeps_function_keys_and_snap_tap_on_the_right_pages() {
 }
 
 #[test]
+fn keypad_interruptions_keep_the_active_selection_and_reject_unknown_switches() {
+    use crate::game_keys::{depth, interrupt};
+    let p = &PRODUCTS[&0x2eb];
+    let b = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| depth::original(p, b).is_ok())
+        .unwrap();
+    let scan = depth::sensor(p, b).unwrap();
+    let read = |rule| {
+        let data = json!({"interruptKey":rule});
+        let mut settings = Settings::read(p, &data);
+        settings.switches(p, &data, None);
+        interrupt::read(p, &settings.local)
+    };
+    for names in [json!([b.input]), json!({"0":b.input})] {
+        let rule = read(json!({"isEnabled":true,"interruptionKey":"dedicated","interrupts":names}))
+            .unwrap();
+        assert!(rule.enabled && rule.dedicated);
+        assert_eq!(rule.keys, [scan]);
+        let any =
+            read(json!({"isEnabled":true,"interruptionKey":"any","interrupts":names})).unwrap();
+        assert!(any.enabled && !any.dedicated && any.keys.is_empty());
+    }
+    let any = read(json!({"isEnabled":true,"interrupts":["KEY_ANY"]})).unwrap();
+    assert!(any.enabled && !any.dedicated && any.keys.is_empty());
+    for names in [json!([]), json!(["KEY_UNKNOWN"]), json!([b.input, b.input])] {
+        assert!(read(json!({"isEnabled":true,"interrupts":names})).is_none());
+    }
+}
+#[test]
 fn playback_and_timer_fields_follow_each_products_own_page() {
     let source = json!({"voiceClarity":{"isEnabled":true,"value":100},"soundNormalization":{"isEnabled":true,"value":38}});
     for pid in [1330, 1443] {

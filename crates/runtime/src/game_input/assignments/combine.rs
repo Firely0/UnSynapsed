@@ -119,6 +119,12 @@ impl Config {
         let target = &mut self.assignments;
         target.legacy_macros = target.legacy_macros.or(table.legacy_macros);
         let offset = target.actions.append(table.actions);
+        for (key, mut indices) in table.interrupts {
+            for i in &mut indices {
+                *i += offset;
+            }
+            target.interrupts.insert(key, indices);
+        }
         for v in table.routing.values_mut().flatten().flatten() {
             if let Output::Program(index) = v {
                 *index += offset;

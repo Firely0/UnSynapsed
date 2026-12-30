@@ -16,6 +16,7 @@ mod keymaps;
 pub mod package;
 mod records;
 mod settings;
+mod stages;
 mod welcome;
 use actions::{assignment, resolve_macro};
 pub use welcome::welcome;
@@ -398,14 +399,62 @@ fn merge_catalog(
     macros: &[Value],
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
-    let out = &mut batch.out;
-    let first_import = !out.products.contains_key(&p.model);
+    let first_import = !batch.out.products.contains_key(&p.model);
     let mut totals = CatalogSummary::default();
     let mut warnings = Vec::new();
-    let mut views = Vec::new();
     for record in records {
-        keymaps::collect(p, record, &mut views, &mut warnings);
+        let mut ready = prepare_record(p, record, macros, batch, &mut totals, &mut warnings)?;
+        if ready.is_empty() {
+            continue;
+        }
+        let profiles = batch.out.products.entry(p.model).or_default();
+        keymaps::resolve(profiles, &mut ready, &mut totals, &mut warnings)?;
+        for keymaps::Prepared {
+            view,
+            settings,
+            layers,
+            reuse,
+            ..
+        } in ready
+        {
+            let name = view.name.as_str();
+            let (candidate, new, hardware, local) = if let Some(existing) = reuse {
+                (existing, false, 0, 0)
+            } else {
+                settings.merge(profiles, name, layers)
+            };
+            batch.accepted += 1;
+            if candidate != name {
+                batch
+                    .renamed
+                    .push(format!("{} profile · {name} → {candidate}", p.name));
+            }
+            if view.primary && view.record.active && first_import {
+                profiles.selected = candidate;
+            }
+            totals.added += usize::from(new);
+            totals.settings_added += hardware;
+            totals.preferences_added += local;
+            ensure!(profiles.validate(), "Invalid imported button profile");
+        }
     }
+    batch.added += totals.added;
+    batch.warnings.extend(warnings);
+    Ok(totals)
+}
+
+fn prepare_record<'a>(
+    p: &Product,
+    record: &'a records::Record,
+    macros: &[Value],
+    batch: &mut Batch,
+    totals: &mut CatalogSummary,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<keymaps::Prepared<'a>>> {
+    let out = &mut batch.out;
+    let mut views = Vec::new();
+    let mut ready = Vec::new();
+    keymaps::collect(p, record, &mut views, warnings);
     for view in views {
         let data = &view.record.data;
         let name = view.name.as_str();
@@ -451,7 +500,7 @@ fn merge_catalog(
         }
         let switches = settings.switches(p, data, view.map);
         let mut strokes = crate::game_keys::depth::Mappings::default();
-        let member = view.membership(p);
+        let member = view.membership();
         let customized = (p.family == "Keypad" && settings.keypad(data, view.map))
             || switches
             || member.is_some();
@@ -566,10 +615,12 @@ fn merge_catalog(
                     continue;
                 }
                 if let Some((0, id)) = input_for(p, row, panel)
-                    && let Some(a) = action_row
                     && !layers[0].contains_key(id)
                     && !strokes.0.contains_key(id)
-                    && let Some(d) = depth_action(p, id, a, &strokes)
+                    && let Some(d) = match action_row {
+                        Some(a) => depth_action(p, id, a, &strokes),
+                        None => stages::import(p, id, row, &strokes),
+                    }
                 {
                     strokes.0.insert(id.to_owned(), d);
                     mapped |= from_map;
@@ -622,37 +673,15 @@ fn merge_catalog(
         {
             continue;
         }
-        let profiles = out.products.entry(p.model).or_default();
-        let (candidate, new, hardware, local) = settings.merge(profiles, name, layers);
-        if let Some(m) = member {
-            use crate::product::keymaps;
-            if keymaps::member(profiles, &candidate).is_none() {
-                if keymaps::attach(profiles, &candidate, Some(m)).is_ok() {
-                    totals.preferences_added += 1;
-                } else {
-                    warnings.push(format!(
-                        "{candidate} · map number already used. Kept as a separate profile."
-                    ));
-                }
-            }
-        }
-        batch.accepted += 1;
-        if candidate != name {
-            batch
-                .renamed
-                .push(format!("{} profile · {name} → {candidate}", p.name));
-        }
-        if view.primary && view.record.active && first_import {
-            profiles.selected = candidate;
-        }
-        totals.added += usize::from(new);
-        totals.settings_added += hardware;
-        totals.preferences_added += local;
-        ensure!(profiles.validate(), "Invalid imported button profile");
+        ready.push(keymaps::Prepared {
+            view,
+            settings,
+            layers,
+            member,
+            reuse: None,
+        });
     }
-    batch.added += totals.added;
-    batch.warnings.extend(warnings);
-    Ok(totals)
+    Ok(ready)
 }
 
 fn body(node: &Value) -> Result<Value> {

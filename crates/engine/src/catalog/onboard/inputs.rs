@@ -211,7 +211,7 @@ pub fn direction_key() -> String {
 pub fn stick_preference(p: &Product, set: &Profiles) -> Option<bool> {
     stick_preference_for(p, set, &set.selected)
 }
-pub(crate) fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> Option<bool> {
+pub fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> Option<bool> {
     if p.family != "Keypad" {
         return None;
     }
@@ -255,6 +255,37 @@ pub fn set_stick_preference(set: &mut Profiles, eight: bool) {
             direction_key(),
             Preference::Choice(if eight { "8-Way" } else { "4-Way" }.into()),
         );
+}
+
+/// Digital playback replaces the complete stick. The local fallback is
+/// keyboard navigation. Synapse can fill missing directions with axes on
+/// these layouts, so the importer offers that conversion explicitly.
+pub fn stick_defaults(
+    p: &Product,
+    b: &Input,
+    eight: bool,
+) -> Option<(u8, Option<crate::game_keys::pad::Direction>)> {
+    use crate::game_keys::pad::{Direction::*, Port};
+    if route(p, b) != Some(Route::Stick(eight)) {
+        return None;
+    }
+    let key = super::stick::navigation(&b.id)?;
+    let axis = if (eight || p.model == super::joystick::PID) && Port::Joystick.available(p, b) {
+        match b.id.as_str() {
+            "KEY_UP_ARROW" | "KEY_UP_DPAD" => Some(Up),
+            "KEY_DOWN_ARROW" | "KEY_DOWN_DPAD" => Some(Down),
+            "KEY_LEFT_ARROW" | "KEY_LEFT_DPAD" => Some(Left),
+            "KEY_RIGHT_ARROW" | "KEY_RIGHT_DPAD" => Some(Right),
+            "KEY_UP_LEFT_ARROW" => Some(Nw),
+            "KEY_UP_RIGHT_ARROW" => Some(Ne),
+            "KEY_DOWN_LEFT_ARROW" => Some(Sw),
+            "KEY_DOWN_RIGHT_ARROW" => Some(Se),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Some((key, axis))
 }
 
 fn dial_key() -> String {

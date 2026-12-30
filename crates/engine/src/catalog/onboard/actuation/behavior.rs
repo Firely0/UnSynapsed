@@ -65,6 +65,9 @@ impl Interrupt {
             interrupts(pid),
             "This profile has no hardware interruption tables"
         );
+        self.validate_keys(ids)
+    }
+    pub(crate) fn validate_keys(&self, ids: &BTreeMap<u8, &str>) -> Result<()> {
         ensure!(
             self.keys.len() <= 4 && (self.dedicated || self.keys.is_empty()),
             "Choose Any or up to four dedicated keys"

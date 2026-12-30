@@ -388,6 +388,7 @@ impl App {
         self.controller_cards_visible(p)
             && table::behavior::zones(p.pid)
             && !table::behavior::interrupts(p.pid)
+            && !crate::game_keys::interrupt::supported(p.pid)
             && !table::gaming::available(p.pid)
             && !table::modtap::available(p.pid)
             && !table::priority_on_customize(p.pid)

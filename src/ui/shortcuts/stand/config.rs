@@ -219,6 +219,7 @@ pub(super) fn eligible(action: &Destination) -> bool {
             | Destination::WheelButton(_)
             | Destination::Hypershift { .. }
             | Destination::Keymap { .. }
+            | Destination::LocalKeymap { .. }
             | Destination::Macro {
                 method: Playback::Toggle | Playback::Held | Playback::Queue,
                 ..

@@ -30,6 +30,7 @@ pub use diagnostic::special_input_diagnostic;
 mod maps;
 pub mod mouse_shift;
 pub mod record_switch;
+mod travel;
 pub use listener::{
     MagneticInput, SpeakerInput, StandEvent, StandInput, SurfaceEvent, SurfaceInput, TravelInput,
 };
@@ -97,6 +98,7 @@ enum Trigger {
 /// break or the name of a built-in action in any language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caption {
+    Travel(crate::game_keys::depth::Rule, Option<Box<Caption>>),
     Assignment(Assignment),
     Pad(crate::game_keys::pad::Destination),
     Default(Option<u8>),
@@ -475,6 +477,7 @@ struct Control {
     inactive: std::sync::OnceLock<Vec<(u32, &'static str)>>,
     identifying: AtomicBool,
     active_map: AtomicU32,
+    steps: Option<maps::Steps>,
     seen: AtomicU32,
     pulses: AtomicU32,
     media: AtomicU32,
@@ -497,6 +500,7 @@ pub struct Session {
     pub rules: Vec<Rule>,
     pub eight: bool,
     pub checked: u32,
+    travel: u32,
     pub defaults: u32,
     pub keep_native: bool,
     pub checked_native: bool,
@@ -509,8 +513,9 @@ impl Session {
         lib: &Library,
         eight: bool,
         mode: crate::input_mode::Host,
+        arrival: Option<crate::catalog::units::Unit>,
     ) -> Result<Self> {
-        Self::open(pid, lib, eight, mode, None)?
+        Self::open(pid, lib, eight, mode, arrival, None)?
             .context("Save a supported Standard assignment first")
     }
     pub fn resume(
@@ -518,18 +523,20 @@ impl Session {
         lib: &Library,
         eight: bool,
         mode: crate::input_mode::Host,
+        arrival: Option<crate::catalog::units::Unit>,
         approved: &Automatic,
     ) -> Result<Option<Self>> {
         if approved.paused {
             return Ok(None);
         }
-        Self::open(pid, lib, eight, mode, Some(approved))
+        Self::open(pid, lib, eight, mode, arrival, Some(approved))
     }
     fn open(
         pid: u16,
         lib: &Library,
         eight: bool,
         mode: crate::input_mode::Host,
+        arrival: Option<crate::catalog::units::Unit>,
         auto: Option<&Automatic>,
     ) -> Result<Option<Self>> {
         let p = PRODUCTS.get(&pid).context("Unknown input device")?;
@@ -570,8 +577,21 @@ impl Session {
         } else {
             0
         };
-        let checked = checked | automatic;
+        let travel = travel::required(&rules);
+        ensure!(
+            travel == 0
+                || (arrival.is_some_and(|u| u.pid == pid && !u.bluetooth)
+                    && pid == travel::PID
+                    && auto.is_none()),
+            "Connect this keyboard directly by USB"
+        );
+        let checked = checked | automatic | travel;
         let mut control = Control::automatic(automatic);
+        if bank.is_some()
+            && let Some(unit) = arrival.filter(|u| u.pid == pid && !u.bluetooth)
+        {
+            control.steps = Some(maps::Steps::new(unit));
+        }
         if let Some(plan) = auto
             && plan.linked()
             && inputs::layer_target(p.model)
@@ -594,6 +614,7 @@ impl Session {
             macros: lib.macros.clone(),
             eight,
             checked,
+            travel,
             defaults,
             keep_native: false,
             checked_native: false,
@@ -733,11 +754,15 @@ impl Session {
         // A key can have no vendor report until the switch. In particular,
         // don't make a user trigger Screen Lock to select a replacement.
         self.checked != 0
+            && self.checked & self.travel == self.travel
             && !self.missing_modifier()
             && self.checked & self.wheels() & !self.seen() == 0
             && !self.keep_native
             && self.armed() == 0
             && self.replacing() == 0
+    }
+    pub fn required_travel(&self) -> u32 {
+        self.travel
     }
     pub fn permits_native(&self) -> bool {
         !keypad::supported(self.model)
@@ -837,7 +862,6 @@ fn dispatch<S: player::Sink>(
     for down in [false, true] {
         for (i, rule) in rules.iter().enumerate() {
             let bit = 1 << i;
-            #[cfg(any(test, not(windows)))]
             let Some((kind, sample)) = sample.for_input(kind, rule.trigger) else {
                 continue;
             };
@@ -908,7 +932,7 @@ fn dispatch<S: player::Sink>(
                 if down {
                     let modifier = match &rule.program {
                         Program::Modifier => true,
-                        Program::Bank(bank) => bank.is_modifier(p.active_map())?,
+                        Program::Bank(bank) => bank.selects_layer(p.active_map())?,
                         _ => false,
                     };
                     presses[usize::from(!modifier)] |= bit;
@@ -944,6 +968,7 @@ fn dispatch<S: player::Sink>(
 
 #[derive(Default)]
 struct Playback {
+    travel: Option<travel::Input>,
     capture: Option<Capture>,
     player: Option<Player<player::Devices>>,
 }
@@ -967,9 +992,14 @@ fn run(
     let mut device = Listener::open(pid, rules.iter().map(|r| r.trigger))?;
     let mut playback = Playback::default();
     let result = listen(pid, rules, eight, ctl, &mode, &mut device, &mut playback);
+    ctl.playing.store(false, Ordering::Release);
     // Release playback keys before returning the device to normal use.
     let released = playback.player.as_mut().map_or(Ok(()), Player::release_all);
-    let restored = playback.capture.map_or(Ok(()), Capture::finish);
+    ctl.active_map.store(0, Ordering::Release);
+    let restored = playback
+        .travel
+        .map_or(Ok(()), travel::Input::finish)
+        .and(playback.capture.map_or(Ok(()), Capture::finish));
     finish_playback(ctl.automatic != 0, result, released, restored)
 }
 
@@ -1057,7 +1087,11 @@ fn listen(
     device: &mut Listener,
     playback: &mut Playback,
 ) -> Result<()> {
-    let Playback { capture, player } = playback;
+    let Playback {
+        capture,
+        player,
+        travel,
+    } = playback;
     let media_keys = rules.iter().any(
         |rule| matches!(rule.trigger, Trigger::Special(code) if reports::media(code).is_some()),
     );
@@ -1098,8 +1132,11 @@ fn listen(
             }
         }
         let replace = ctl.replace.load(Ordering::Acquire);
-        if replace != 0 && capture.is_none() {
-            let selection = Selection::new(rules, replace, ctl, eight)?;
+        if replace != 0 && capture.is_none() && travel.is_none() {
+            let (digital, positions) = travel::split(rules, replace)?;
+            let selection = (digital != 0)
+                .then(|| Selection::new(rules, digital, ctl, eight))
+                .transpose()?;
             for (i, rule) in rules.iter().enumerate() {
                 if replace & (1 << i) != 0 {
                     device.require_vendor(rule.trigger)?;
@@ -1117,17 +1154,29 @@ fn listen(
             if ctl.cancel.load(Ordering::Acquire) {
                 break;
             }
-            let filter = capture.insert(Capture::open(pid, selection, device, mode)?);
-            if ctl.cancel.load(Ordering::Acquire) {
-                break;
+            if let Some(selection) = selection {
+                let _filter = capture.insert(Capture::open(pid, selection, device, mode)?);
+                if ctl.cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                #[cfg(windows)]
+                _filter.route_keypad(mode)?;
+            }
+            if let Some(positions) = positions {
+                ensure!(
+                    pid == travel::PID && ctl.automatic == 0,
+                    "Unknown keypad switch"
+                );
+                let unit = ctl.steps.as_ref().context("Input connection changed")?.unit;
+                *travel = Some(travel::Input::open(mode, positions, unit)?);
+            }
+            device.drain(eight, |_, _| Ok(()))?;
+            if let Some(filter) = capture.as_mut() {
+                filter.drain(|_, _| Ok(()))?;
+                filter.discard_pending();
             }
             #[cfg(windows)]
-            filter.route_keypad(mode)?;
-            device.drain(eight, |_, _| Ok(()))?;
-            filter.drain(|_, _| Ok(()))?;
-            #[cfg(windows)]
             replacement::check_desktop()?;
-            filter.discard_pending();
             for (i, g) in gates.iter_mut().enumerate() {
                 if replace & (1 << i) != 0 {
                     *g = Gate::default();
@@ -1162,9 +1211,18 @@ fn listen(
                 Some(o) => o,
                 None => player::prepare(rules, ctl.armed.load(Ordering::Acquire))?,
             };
+            if let Some(input) = travel.as_mut() {
+                input.begin()?;
+            }
             *player = Some(Player::new(output, rules.len()));
             deadline = None;
+            if let Some(steps) = &ctl.steps {
+                steps.activate();
+            }
             ctl.playing.store(true, Ordering::Release);
+        }
+        if let Some(p) = player.as_mut() {
+            ctl.advance_keymap(rules, p)?;
         }
         if let (Some(links), Some(p)) = (&ctl.links, player.as_mut()) {
             p.external_shift(links.shifted())?;
@@ -1172,6 +1230,9 @@ fn listen(
         drain_events(device, capture, eight, media_keys, |kind, sample| {
             dispatch(rules, &mut gates, ctl, player.as_mut(), kind, sample)
         })?;
+        if let Some(input) = travel.as_mut() {
+            input.drain(rules, &mut gates, ctl, player.as_mut())?;
+        }
         if let Some(p) = player.as_mut()
             && !ctl.cancel.load(Ordering::Acquire)
         {

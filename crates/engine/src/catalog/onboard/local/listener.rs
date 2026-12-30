@@ -491,7 +491,6 @@ pub(super) enum Sample<'a> {
     Button(u8, bool),
     // Boot and extended reports can press the modifier and its target
     // together. Keep these edges in the same frame until dispatch.
-    #[cfg(any(test, not(windows)))]
     KeypadFrame {
         changed: u32,
         held: u32,
@@ -501,7 +500,6 @@ pub(super) enum Sample<'a> {
     Dirs([Option<&'static str>; 2]),
 }
 impl Sample<'_> {
-    #[cfg(any(test, not(windows)))]
     pub(super) fn for_input(self, kind: Signal, trigger: Trigger) -> Option<(Signal, Self)> {
         let Self::KeypadFrame {
             changed,

@@ -318,6 +318,7 @@ pub enum Preference {
     KeyPairs(crate::game_keys::Pairs),
     Strokes(crate::game_keys::depth::Mappings),
     LocalSwitches(crate::game_keys::response::Settings),
+    LocalInterrupt(crate::catalog::onboard::actuation::behavior::Interrupt),
     Turn(crate::catalog::turn::Game),
     SystemLighting(Box<crate::catalog::system::banks::Banks>),
     Cooling(Box<crate::catalog::system::cooling::profile::Plan>),

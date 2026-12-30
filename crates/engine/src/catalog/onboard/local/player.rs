@@ -342,6 +342,13 @@ pub(super) struct Devices {
     pads: crate::game_keys::pad::Digital,
 }
 impl Sink for Devices {
+    fn pressure(&mut self, values: &super::travel::Axes) -> Result<()> {
+        #[cfg(windows)]
+        if !values.is_empty() {
+            super::check_desktop()?;
+        }
+        self.pads.travel(values)
+    }
     fn send(&mut self, key: Key, down: bool) -> Result<()> {
         #[cfg(windows)]
         if down {
@@ -367,10 +374,13 @@ pub(super) fn prepare(rules: &[Rule], selected: u32) -> Result<Devices> {
             other => std::slice::from_ref(other),
         })
         .filter(|p| !matches!(p, Program::Navigate(_) | Program::Modifier));
-    let pads = crate::game_keys::pad::Digital::open(programs.clone().filter_map(|p| match p {
-        Program::Direct(Key::Pad(target)) => Some(*target),
-        _ => None,
-    }))?;
+    let axes = super::travel::outputs(rules, selected);
+    let pads = crate::game_keys::pad::Digital::open(axes.chain(programs.clone().filter_map(
+        |p| match p {
+            Program::Direct(Key::Pad(target)) => Some(*target),
+            _ => None,
+        },
+    )))?;
     let keyboard = if programs
         .clone()
         .all(|p| matches!(p, Program::Disabled | Program::Direct(Key::Pad(_))))
@@ -387,6 +397,10 @@ pub(super) fn prepare(rules: &[Rule], selected: u32) -> Result<Devices> {
 
 pub(super) trait Sink {
     fn send(&mut self, key: Key, down: bool) -> Result<()>;
+    fn pressure(&mut self, values: &super::travel::Axes) -> Result<()> {
+        ensure!(values.is_empty(), "No controller selected");
+        Ok(())
+    }
 }
 impl Sink for Option<output::Output> {
     fn send(&mut self, key: Key, down: bool) -> Result<()> {
@@ -554,6 +568,42 @@ impl<S: Sink> Player<S> {
     }
     pub(super) fn active_map(&self) -> u8 {
         self.maps.current()
+    }
+    pub(super) fn shifted(&self) -> bool {
+        self.maps.shifted()
+    }
+    pub(super) fn pressure(&mut self, values: &super::travel::Axes) -> Result<()> {
+        self.sink.pressure(values)
+    }
+    pub(super) fn depth_edge(
+        &mut self,
+        i: usize,
+        row: Option<crate::game_keys::depth::Row>,
+    ) -> Result<()> {
+        if i >= self.voices.len() {
+            if row.is_none() {
+                return Ok(());
+            }
+            self.voices.resize_with(i + 1, Voice::default);
+        }
+        self.release(i)?;
+        if let Some(row) = row {
+            for key in row.keys() {
+                self.change(i, Key::Keyboard(key), true)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn step(
+        &mut self,
+        bank: &super::maps::Bank,
+        action: crate::bindings::keymaps::Action,
+    ) -> Result<()> {
+        if self.maps.step(bank, action)? {
+            self.cancel_switched(|_| true)?;
+        }
+        Ok(())
     }
     fn start_macro(&mut self, i: usize, kind: ActionKind, count: u8, steps: &[Step]) -> Result<()> {
         self.voices[i] = Voice {
@@ -863,7 +913,7 @@ impl<S: Sink> Player<S> {
     pub(super) fn release_all(&mut self) -> Result<()> {
         // The last owner releases shared keys. Continue even when sending
         // one release fails, so a failing button cannot strand a modifier.
-        let mut result = Ok(());
+        let mut result = self.pressure(&Default::default());
         for voice in &self.voices {
             for key in voice.held.iter().rev() {
                 if self.owners.remove(key).is_none() {

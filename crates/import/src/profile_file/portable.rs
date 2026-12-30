@@ -298,6 +298,13 @@ impl Item {
                     if let crate::product::Preference::LocalSwitches(settings) = value {
                         settings.validate(p)?;
                     }
+                    if let crate::product::Preference::LocalInterrupt(rule) = value {
+                        ensure!(
+                            key == crate::game_keys::interrupt::FIELD,
+                            "Invalid interruption preference"
+                        );
+                        crate::game_keys::interrupt::validate(p, rule)?;
+                    }
                     if let crate::product::Preference::Strokes(map) = value {
                         map.validate(p)?;
                     }

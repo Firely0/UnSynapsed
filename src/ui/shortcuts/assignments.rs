@@ -388,6 +388,7 @@ impl App {
             Destination::Room(choice) => choice.label(),
             Destination::Lighting { name, .. } => trf!("Lighting · {0}", name),
             Destination::Hypershift { pid } => shift_title(*pid),
+            Destination::LocalKeymap { pid, action } => local_map_title(*pid, *action),
             Destination::Keymap { action, .. } => notice(action.label()),
             Destination::Macro { name, .. } => name.clone(),
             Destination::Launch(a) => a.label(),

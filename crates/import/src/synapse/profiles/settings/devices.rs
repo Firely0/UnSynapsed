@@ -434,25 +434,27 @@ impl Settings {
             "Switch Dead-Zone",
             &[("Response", "/bottomDeadzone/value")],
         );
-        self.copy_fields(
-            d,
-            "Customize",
-            "Macro & Keystroke Interruption",
-            &[("Enabled", "/interruptKey/isEnabled")],
-        );
-        if let Some(list) = d["interruptKey"]["interrupts"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-        {
-            if list.len() == 1 && list[0] == "KEY_ANY" {
-                self.field(
-                    "Customize",
-                    "Macro & Keystroke Interruption",
-                    "Interruption",
-                    Preference::Choice("Any".into()),
-                );
-            } else if !crate::catalog::onboard::actuation::behavior::interrupts(self.model) {
-                self.skipped += 1;
+        if !crate::game_keys::interrupt::supported(self.model) {
+            self.copy_fields(
+                d,
+                "Customize",
+                "Macro & Keystroke Interruption",
+                &[("Enabled", "/interruptKey/isEnabled")],
+            );
+            if let Some(list) = d["interruptKey"]["interrupts"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+            {
+                if list.len() == 1 && list[0] == "KEY_ANY" {
+                    self.field(
+                        "Customize",
+                        "Macro & Keystroke Interruption",
+                        "Interruption",
+                        Preference::Choice("Any".into()),
+                    );
+                } else if !crate::catalog::onboard::actuation::behavior::interrupts(self.model) {
+                    self.skipped += 1;
+                }
             }
         }
         if let Some(keys) = d["functionKeyPrimary"].as_str() {

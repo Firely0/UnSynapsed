@@ -466,6 +466,189 @@ fn approved_bank_starts_on_the_activated_map_even_with_a_different_editor_select
 }
 
 #[test]
+fn v2_pro_stick_clutch_applies_before_the_other_axis_and_releases_the_pinned_key() -> Result<()> {
+    use crate::{
+        bindings::keymaps::Action,
+        product::keymaps::{self, Member},
+    };
+    let pid = 0x2eb;
+    let mut lib = Library::default();
+    let set = lib.products.entry(pid).or_default();
+    for (id, name) in [(1, "Default"), (6, "Alternate")] {
+        let layers = set.entries.entry(name.into()).or_default();
+        if id == 1 {
+            layers[0].insert(
+                "KEY_RIGHT_ARROW".into(),
+                Assignment {
+                    binding: Action::Hold(6).binding(),
+                    name: None,
+                },
+            );
+        }
+        layers[0].insert("KEY_UP_ARROW".into(), key(4));
+        layers[1].insert("KEY_UP_ARROW".into(), key(4 + u16::from(id)));
+        keymaps::attach(
+            set,
+            name,
+            Some(Member {
+                id,
+                bank: "Maps".into(),
+            }),
+        )?;
+    }
+    let p = &PRODUCTS[&pid];
+    let (manual, _, _) = playback_rules(p, &lib, false);
+    assert!(!maps::missing_modifier(&manual, 15));
+    let mut plan = Automatic::default();
+    for name in ["Alternate", "Default"] {
+        lib.products.get_mut(&pid).unwrap().selected = name.into();
+        plan.record(p, &lib, false, &["KEY_RIGHT_ARROW", "KEY_UP_ARROW"])?;
+        plan.record_layer(p, &lib, false, &["KEY_UP_ARROW"], true)?;
+    }
+    let linked = plan.with_links(
+        [Chord {
+            usage: 104,
+            mods: 0,
+        }]
+        .into(),
+        None,
+    );
+    let (mut rules, warnings, _) = selected_rules(p, &lib, false, Some(&linked));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(rules.len(), 4);
+    for disconnect in [false, true] {
+        rules.reverse();
+        let out = Log::default();
+        let ctl = Control::default();
+        ctl.armed.store(15, Ordering::Release);
+        let mut gates = Vec::new();
+        gates.resize_with(4, Gate::default);
+        let mut player = Player::new(&out, 4);
+        player.external_shift(true)?;
+        let mut sample = |p: &mut Player<_>, axes| {
+            dispatch(
+                &rules,
+                &mut gates,
+                &ctl,
+                Some(p),
+                Signal::Stick,
+                Sample::Dirs(axes),
+            )
+        };
+        sample(&mut player, [Some("KEY_UP_ARROW"), Some("KEY_RIGHT_ARROW")])?;
+        assert_eq!(player.active_map(), 6);
+        if !disconnect {
+            player.external_shift(false)?;
+            sample(&mut player, [Some("KEY_UP_ARROW"), None])?;
+            assert_eq!(player.active_map(), 1);
+            sample(&mut player, [None, None])?;
+        }
+        drop(player);
+        assert_eq!(*out.0.borrow(), [(10, true), (10, false)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Result<()> {
+    use crate::{
+        bindings::keymaps::Action::*,
+        catalog::units::Unit,
+        product::keymaps::{self, Member},
+    };
+    for pid in [0x22b, 0x244, 0x2eb] {
+        let unit = Unit::new(pid, b"keypad", 10);
+        let mut lib = Library::default();
+        let set = lib.products.entry(pid).or_default();
+        for (id, name) in [(1, "Default"), (4, "Middle"), (8, "End")] {
+            set.entries.entry(name.into()).or_default()[0]
+                .insert("KEY_UP_DPAD".into(), key(id + 4));
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    id: id as u8,
+                    bank: "Test".into(),
+                }),
+            )?;
+        }
+        assert!(set.stored_slots.is_empty());
+        let (rules, errors, _) = playback_rules(&PRODUCTS[&pid], &lib, true);
+        assert!(errors.is_empty(), "{errors:?}");
+        let i = index(&rules, Trigger::Stick("KEY_UP_DPAD"));
+        let mut session = wheel_session(rules);
+        session.model = pid;
+        session.name = "Default".into();
+        session.eight = true;
+        session.assignments = lib.products[&pid].entries["Default"].clone();
+        session.bank = Some(Box::new(lib.products[&pid].clone()));
+        session.state = Arc::new(Control {
+            steps: Some(maps::Steps::new(unit)),
+            ..Default::default()
+        });
+        let ctl = &session.state;
+        assert!(!session.can_step(unit));
+        ctl.armed.store(1 << i, Ordering::Release);
+        ctl.playing.store(true, Ordering::Release);
+        assert!(!session.step_keymap(&lib, unit, Instant::now(), Next));
+        ctl.steps.as_ref().unwrap().activate();
+        assert!(session.keymap_unit_current(Some(unit)));
+        assert!(!session.keymap_unit_current(None));
+        assert!(!session.keymap_unit_current(Some(Unit::new(pid, b"keypad", 11))));
+        assert_eq!(session.keymap(), Some(1));
+        assert!(!session.step_keymap(&lib, unit, Instant::now() - Duration::from_secs(1), Next));
+        assert!(!session.step_keymap(&lib, Unit::new(pid, b"keypad", 11), Instant::now(), Next));
+        assert!(!session.step_keymap(&lib, unit, Instant::now(), Hold(4)));
+        let mut edited = lib.clone();
+        edited
+            .products
+            .get_mut(&pid)
+            .unwrap()
+            .entries
+            .remove("Middle");
+        assert!(!session.step_keymap(&edited, unit, Instant::now(), Next));
+        let out = Log::default();
+        let mut p = Player::new(&out, session.rules.len());
+        let key = &session.rules[i].program;
+        for (a, want) in [
+            (Previous, 1),
+            (CycleDown, 8),
+            (Next, 8),
+            (CycleUp, 1),
+            (Next, 4),
+            (Previous, 1),
+        ] {
+            if a == CycleDown {
+                p.event(i, key, true)?;
+            }
+            assert!(session.step_keymap(&lib, unit, Instant::now(), a));
+            ctl.advance_keymap(&session.rules, &mut p)?;
+            assert_eq!(session.keymap(), Some(want));
+            if a == CycleDown {
+                p.event(i, key, false)?;
+                p.event(i, key, true)?;
+                p.event(i, key, false)?;
+            }
+        }
+        assert_eq!(
+            *out.0.borrow(),
+            [(5, true), (5, false), (12, true), (12, false)]
+        );
+        for _ in 0..2 {
+            assert!(session.step_keymap(&lib, unit, Instant::now(), Next));
+        }
+        ctl.advance_keymap(&session.rules, &mut p)?;
+        assert_eq!(session.keymap(), Some(8));
+        assert!(session.step_keymap(&lib, unit, Instant::now(), CycleUp));
+        ctl.cancel.store(true, Ordering::Release);
+        assert!(!session.can_step(unit));
+        ctl.advance_keymap(&session.rules, &mut p)?;
+        assert_eq!(session.keymap(), Some(8));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_held_map_and_secondary_key_release_in_any_order() -> Result<()> {
     use crate::{
         bindings::keymaps::Action,

@@ -1046,6 +1046,7 @@ fn queue_and_latched_actions_do_not_leak_into_the_next_keymap() -> Result<()> {
             start: 1,
             order: vec![1, 2],
             commands: vec![first, Program::Disabled],
+            travel: vec![],
         })
     };
     let toggle = bank(Program::Macro(

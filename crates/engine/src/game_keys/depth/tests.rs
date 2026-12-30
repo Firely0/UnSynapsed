@@ -1,4 +1,65 @@
 use super::*;
+
+#[test]
+fn two_actions_keep_independent_distance_and_reverse_release_on_full_lift() -> Result<()> {
+    use stages::{Output, Pair};
+    let mut models = Vec::new();
+    for p in crate::catalog::PRODUCTS
+        .values()
+        .filter(|p| pad::supported(p.pid) && p.pid == p.model && !p.bluetooth)
+    {
+        let b = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| stages::available(p, b))
+            .unwrap_or_else(|| panic!("no staged key for {:04X}", p.pid));
+        models.push(p.pid);
+        let mut pair = Pair::new(p.pid, 4);
+        assert!(pair.validate(p.pid).is_err());
+        pair.stages[1].output = Output::Keyboard { key: 5, mods: 1 };
+        let mut assignments = Mappings::default();
+        let action = Action::Stages(pair.clone());
+        assignments.0.insert(b.id.clone(), action.clone());
+        assignments.validate(p)?;
+        assert_eq!(assignments.sensor_rules(p), assignments);
+        let decoded: Action = serde_json::from_str(&serde_json::to_string(&action)?)?;
+        assert_eq!(action, decoded);
+        let rule = Rule::Mapping(decoded);
+        assert_eq!(rule.output(0, 1)?, [224, 5]);
+        let mut travel = Travel::default();
+        let [low, high] = pair.stages;
+        let value = |v| {
+            if stages::byte_sensor(p.pid) {
+                v * 257u16
+            } else {
+                v
+            }
+        };
+        let mut frame = |v| {
+            let mut events = Vec::new();
+            travel.update_mapping(p.pid, &action, v, |i, e| events.push((i, e)));
+            events
+        };
+        use Edge::{Press, Release};
+        assert!(frame(value(low.press) - 1).is_empty());
+        assert_eq!(frame(value(low.press)), [(0, Press)]);
+        assert_eq!(frame(value(high.press)), [(1, Press)]);
+        assert!(frame(value(high.release)).is_empty());
+        assert_eq!(frame(value(high.release) - 1), [(1, Release)]);
+        assert!(frame(value(high.press) - 1).is_empty());
+        assert_eq!(frame(0), [(0, Release)]);
+        assert_eq!(frame(u16::MAX), [(0, Press), (1, Press)]);
+        assert_eq!(frame(0), [(1, Release), (0, Release)]);
+        pair.stages[0].release = pair.stages[0].press + 1;
+        assert!(pair.validate(p.pid).is_err());
+        pair.stages.swap(0, 1);
+        pair.stages[1].release = low.release;
+        assert!(pair.validate(p.pid).is_err());
+    }
+    assert!(models.len() >= 15, "{models:?}");
+    Ok(())
+}
 use crate::catalog::PRODUCTS;
 
 fn sample() -> Stroke {

@@ -86,7 +86,7 @@ pub(super) fn combined(row: &Value) -> Option<crate::bindings::combined::Combine
     let c = crate::bindings::combined::Combined { keyboard, mouse };
     c.valid().then_some(c)
 }
-fn action(row: &Value) -> Result<Assignment> {
+pub(super) fn action(row: &Value) -> Result<Assignment> {
     let simple = |kind, value| Binding {
         kind,
         value,

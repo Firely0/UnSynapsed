@@ -1071,6 +1071,7 @@ impl App {
                     self.switch_panel(ui, p, false, false);
                 } else if section == "Customize"
                     && (crate::catalog::onboard::actuation::behavior::zones(p.pid)
+                        || crate::game_keys::interrupt::supported(p.pid)
                         || crate::catalog::onboard::actuation::modtap::available(p.pid)
                         || crate::catalog::onboard::actuation::priority_on_customize(p.pid))
                     && !self.inline_controller_switches(p)
@@ -2981,7 +2982,9 @@ impl App {
             return;
         }
         let layer = self.product.layer;
-        let dynamic = layer == 0 && crate::game_keys::depth::available(p, input);
+        let dynamic = layer == 0
+            && (crate::game_keys::depth::available(p, input)
+                || crate::game_keys::depth::stages::available(p, input));
         use crate::game_keys::pad::Port;
         let ports = [Port::Controller, Port::Joystick]
             .map(|port| (layer == 0 && port.available(p, input)).then_some(port));
@@ -3157,19 +3160,21 @@ impl App {
             let before = app.product.draft.clone();
             if dynamic {
                 let saved = strokes::existing(&app.library, p, input);
-                let edit = if saved.is_some() {
+                let edit = if saved.and_then(crate::game_keys::depth::Action::stages).is_some() || !crate::game_keys::depth::available(p,input) {
+                    tr(crate::game_keys::depth::stages::TITLE)
+                } else if saved.is_some() {
                     tr("Edit Dynamic Keystroke")
                 } else {
-                    crate::game_keys::depth::TITLE
+                    tr(crate::game_keys::depth::TITLE)
                 };
                 if depth || command(ui, edit).clicked() {
-                    app.product.depth = Some(strokes::Editor::new(p.model, saved));
+                    app.product.depth = Some(strokes::Editor::new(p, input, saved));
                     app.reset_assignment_link();
                     app.product.initial_read = false;
                     return;
                 }
                 if let Some(rule) = saved {
-                    ui.colored_label(GREEN, rule.summary());
+                    ui.colored_label(GREEN, crate::ui::game_keys::labels::summary(rule));
                     caption(ui, tr("Saving another assignment here will replace this local action."));
                 }
                 ui.separator();

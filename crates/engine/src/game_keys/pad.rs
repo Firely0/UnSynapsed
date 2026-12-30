@@ -13,6 +13,7 @@ pub use output::Frame;
 pub use output::Output;
 pub use output::frame;
 pub use output::physical;
+pub use output::with_buttons;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(test, target_os = "macos"))]

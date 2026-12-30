@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod assignments;
 pub mod depth;
+pub mod interrupt;
 pub mod pad;
 pub mod pointer;
 pub mod response;

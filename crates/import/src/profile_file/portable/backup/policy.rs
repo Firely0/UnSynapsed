@@ -116,6 +116,7 @@ fn preference(model: u16, key: &str, value: &Preference) -> bool {
         Preference::LocalSwitches(_) => {
             key == preference_key("Actuation", "Rapid Trigger", "Local switches")
         }
+        Preference::LocalInterrupt(_) => key == crate::game_keys::interrupt::FIELD,
         Preference::SystemLighting(_) => key == catalog::system::banks::key(),
         Preference::Cooling(_) => key == catalog::system::cooling::profile::key(),
         Preference::Fans(_) => key == catalog::vent::key(model),

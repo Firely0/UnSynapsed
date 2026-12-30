@@ -363,6 +363,10 @@ For a second layer in the same keymap, select **Standard**. Assign a key you can
 
 **Tartarus V2 Pro** · The local layer covers the thumbstick. In 4-way mode you can hold one axis to shift the other. In 8-way mode each diagonal has its own action, so use **App Shortcuts > Hold Hypershift** or link a mouse to hold the layer.
 
+For local keymaps, use **Customize > Keymap**. The V2 Pro can switch local thumbstick assignments while you hold a direction or cycle through them one map at a time. The other keys keep their device settings. Use the same direction mode for all maps in a bank. Local switches leave stored hardware keymaps alone. On import, a changed bank gets a separate copy so its switches still point to the intended destinations.
+
+To change maps from another device, use **Inter-Device** or **App Shortcuts** and choose the keypad’s **Local playback** action. **Next** and **Previous** stop at the ends of the active bank. **Cycle up** and **Cycle down** wrap around. These shortcuts work while the keypad is running local playback, even if no onboard slots are saved. The V2 Pro also offers separate slot actions for its hardware maps.
+
 **Special keys** · Where the device reports independent presses and releases, you can hold one local special key to change the others on the same device. If the usual action changes DPI or runs a system shortcut, save a supported **Standard** action first. A button that only reports a tap or a wheel turn cannot hold a layer. A single eligible key can follow a shortcut or a linked mouse.
 
 **Use the mouse’s own Hypershift button on another device** · Leave the mouse button assigned to **Hypershift**. If you previously assigned a function key or **Inter-Device** to that button, switch it back first.
@@ -385,9 +389,13 @@ Keep UnSynapsed running. On Windows the keypad still needs a compatible input fi
 
 **Tartarus Pro (`0244`)** · Testing switch travel for actuation or controller assignments can suspend normal typing on **all 20 main keys**, even if you selected only one. During playback, switching away from the game stops the assigned output but can leave the keypad in travel mode. Choose **Stop** in **Local key playback** or **Stop test** in the controller tester. If the app closed unexpectedly or the keys still do not type normally, unplug the keypad and reconnect it. This [whole-keypad mode](https://github.com/openrazer/openrazer/issues/2916) is separate from ordinary key assignments.
 
+For a **Tartarus Pro** bank that uses switch travel, open **Customize > Local playback** to review the keys, curves and actuation points in each map. Use **Test inputs**, run the replacement test and confirm that normal actions stopped before enabling the bank. All pressure-sensitive inputs are required. Wait for the keys to be fully released before testing. The main grid uses position reports. The thumb button, wheel and directional pad still need their regular input support. Changing maps clears the previous axes. Release and press again to use an axis on the new map. This bank runs until you stop playback, change its assignments, disconnect the device or exit the app. The game-specific travel test uses just the selected profile.
+
 If Linux reported “This is not a separate keypad switch interface,” the assignment is already saved. A media control on the keypad can report the same arrow codes as its thumbstick. The app now checks for the keypad’s physical keys to distinguish the two. Close any other remapper using the keypad, release its controls and choose **Retry playback** if it remains inactive.
 
 **Thumbsticks** · 4-way can press two cardinal directions together. 8-way gives each diagonal its own action. Selecting a direction replaces the whole stick. Default directions use navigation keys. Uncheck a direction to leave it inactive. On a supported analog keypad, local playback temporarily uses digital output. **Read device mode → Change device mode** is a separate explicit change to the device-wide report mode and the runtime mapping in profile 1. Choose **Analog** there to return to joystick output.
+
+When you import a partly mapped Tartarus stick, the preview shows the output for each direction on Standard and Hypershift. **Keyboard navigation** keeps the local defaults, including Page Up for up-right. Choose **Joystick** to fill only the missing directions with joystick axes. This option is available for eight directions on all three models and four directions on the V2 Pro. Unassigned Hypershift directions follow Standard. The preview lists the required output backend. Cancel to keep your library unchanged.
 
 On a compatible Tartarus, choose **Set up WASD… → Save WASD locally** in local playback. This replaces the four Standard directions in the selected profile and keeps your separate 8-way assignments. Hold up-right for W+D, then move to up to release D while keeping W held.
 
@@ -419,6 +427,20 @@ Playback and testing can temporarily switch a whole device into software mode an
 - **Windows** uses standard device access for most controls. Replacing the original action on some keyboard wheels, gaming keypads and mouse number pads needs a device filter. See [Windows input support](#windows-input-support).
 - **Linux** needs device access and permission to use `/dev/uinput` for output. Dedicated wheel and keypad inputs also need exclusive access to the corresponding `/dev/input/event*` nodes.
 - **macOS** requires separate USB interfaces for wheel or keypad interception. Allow Input Monitoring and Accessibility if prompted.
+
+### Stop a local macro with another key
+
+On the Tartarus V2 Pro, open **Customize > Macro & Keystroke Interruption**. Choose **Any** to interrupt with any eligible key or select up to four dedicated keys. During local playback a fresh press stops the other running macros for that keypad and releases held dynamic keystrokes. Release an interrupted key before pressing it again. If your operating system combines keyboards, the same key on another keyboard can also stop a local macro.
+
+This option requires UnSynapsed to be running. It leaves onboard macros alone. Keyboards with hardware interruption tables still use their own device settings.
+
+### Two actions on one analog key
+
+1. Connect a supported analog keyboard or keypad by USB. In **Customize**, select an ordinary key on the standard layer. Open **Dynamic Keystroke > Dual-step actuation**. On keys that only offer the second editor, choose **Dual-step actuation** directly.
+2. Choose a keyboard shortcut, controller button or joystick button for each stage. Set a deeper press point for the second action. Each action stays held until the key travels back above its own release point.
+3. Drag **Preview** to check both actions without sending input. Choose **Save locally**. Under **Local key playback**, choose a game and test the switches. For a Tartarus Pro bank, use the [keypad playback test](#keypad-keymaps) instead.
+
+Keep UnSynapsed running. The device keeps its normal mapping outside the session. Import previews list both actions and their distances. If either action needs an unsupported output, the importer skips the pair. The two actions travel together in a local profile backup. Writing one switch setting to an older keyboard still stops if that would replace an independent second stage.
 
 ### Gaming Mode combinations and Dual-Keypress Priority
 

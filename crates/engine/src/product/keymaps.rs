@@ -13,7 +13,7 @@ pub struct Member {
     pub id: u8,
 }
 pub fn supported(model: u16) -> bool {
-    matches!(model, 0x22b | 0x244)
+    matches!(model, 0x22b | 0x244 | 0x2eb)
 }
 pub fn member<'a>(set: &'a Profiles, name: &str) -> Option<&'a Member> {
     match set.preferences.get(name)?.get(FIELD)? {

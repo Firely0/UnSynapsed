@@ -915,6 +915,21 @@ impl Settings {
 
     // Backfill a legacy button-only import under its original name. Any edited
     // value is a collision: keep it untouched and find a numbered copy.
+    pub(super) fn matches_map(&self, profiles: &Profiles, name: &str) -> bool {
+        use crate::product::keymaps::FIELD;
+        profiles.settings.get(name).map_or_else(
+            || self.connections.is_empty(),
+            |values| values == &self.connections,
+        ) && profiles
+            .stage_options
+            .get(name)
+            .map_or_else(|| self.axes.is_empty(), |values| values == &self.axes)
+            && profiles.preferences.get(name).is_some_and(|values| {
+                values.contains_key(FIELD)
+                    && values.len() == self.local.len() + 1
+                    && self.local.iter().all(|(k, v)| values.get(k) == Some(v))
+            })
+    }
     pub(super) fn merge(
         self,
         profiles: &mut Profiles,
@@ -929,7 +944,11 @@ impl Settings {
             let axes = profiles.stage_options.get(&name);
             match profiles.entries.get(&name) {
                 None if old.is_none() && local.is_none() && axes.is_none() => break true,
-                Some(current) if *current == layers => {
+                Some(current)
+                    if *current == layers
+                        && self.local.get(crate::product::keymaps::FIELD)
+                            == local.and_then(|m| m.get(crate::product::keymaps::FIELD)) =>
+                {
                     // New importers can fill fields earlier versions did not know
                     // about, but a change to any saved value creates a new copy.
                     // A portable export can omit shared device fields (e.g.

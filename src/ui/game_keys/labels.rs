@@ -76,11 +76,15 @@ pub(in crate::ui) fn summary(rule: &depth::Action) -> String {
     match rule {
         depth::Action::Keys(stroke) => stroke.summary(),
         depth::Action::Pad(mapping) => notice(mapping.summary()),
+        depth::Action::Stages(s) => s.stages.map(|v| notice(v.output.summary())).join("  →  "),
     }
 }
 
 pub(super) fn travel(name: &str, rule: &TravelRule) -> String {
-    let detail = match rule {
+    format!("{}   →   {}", input_caption(name), travel_detail(rule))
+}
+pub(in crate::ui) fn travel_detail(rule: &TravelRule) -> String {
+    match rule {
         TravelRule::Mapping(m) => format!("{}   ·   {}", tr(m.title()), summary(m)),
         TravelRule::Switch(k) => {
             let distance = |value| format!("{:.1}", f32::from(value) / 10.);
@@ -96,8 +100,7 @@ pub(super) fn travel(name: &str, rule: &TravelRule) -> String {
                 trf!("Actuation   ·   {0} mm", point)
             }
         }
-    };
-    format!("{}   →   {detail}", input_caption(name))
+    }
 }
 
 #[cfg(test)]

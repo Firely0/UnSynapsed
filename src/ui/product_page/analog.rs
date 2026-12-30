@@ -86,7 +86,7 @@ impl Editor {
             .into_iter()
             .flat_map(|m| &m.0)
             .filter(|(id, _)| **id != b.id)
-            .filter_map(|(key, rule)| Some((rule.mapping()?.target, key)))
+            .flat_map(|(key, rule)| rule.targets().map(move |t| (t, key)))
             .collect::<BTreeMap<_, _>>();
         overline(ui, tr(self.port.title()));
         if self.port == Port::Joystick {

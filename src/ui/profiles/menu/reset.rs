@@ -44,6 +44,7 @@ pub(super) fn reset(lib: &mut Library, group: Group, name: &str, all: bool) -> R
                                 v,
                                 Preference::Combined(_)
                                     | Preference::Strokes(_)
+                                    | Preference::LocalInterrupt(_)
                                     | Preference::Turn(_)
                                     | Preference::BossKey(_)
                                     | Preference::KeyPairs(_)

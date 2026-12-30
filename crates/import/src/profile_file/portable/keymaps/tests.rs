@@ -24,18 +24,23 @@ fn bank(pid: u16) -> Result<Library> {
         )?;
     }
     let first = &mut set.entries.get_mut("Default").unwrap()[0];
-    first.insert("KEY_1".into(), button(Action::Hold(4)));
-    first.insert("ScrollUp".into(), button(Action::Next));
+    let [hold, step, select] = if pid == 0x2eb {
+        ["KEY_UP_DPAD", "KEY_LEFT_DPAD", "KEY_RIGHT_DPAD"]
+    } else {
+        ["KEY_1", "ScrollUp", "KEY_2"]
+    };
+    first.insert(hold.into(), button(Action::Hold(4)));
+    first.insert(step.into(), button(Action::Next));
     let next = &mut set.entries.get_mut("Builder").unwrap()[0];
-    next.insert("KEY_2".into(), button(Action::Select(1)));
-    assert!(next["KEY_2"].binding.encode().is_err());
+    next.insert(select.into(), button(Action::Select(1)));
+    assert!(next[select].binding.encode().is_err());
     lib.validate(default_route().model)?;
     Ok(lib)
 }
 
 #[test]
 fn complete_numbered_banks_preserve_cycles_and_never_claim_a_local_bank() -> Result<()> {
-    for pid in [0x22b, 0x244] {
+    for pid in [0x22b, 0x244, 0x2eb] {
         let dir = tempfile::tempdir()?;
         let source = bank(pid)?;
         let mut share = File::library(&source, pid)?;

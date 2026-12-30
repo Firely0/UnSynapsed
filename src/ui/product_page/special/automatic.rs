@@ -220,6 +220,7 @@ impl App {
                 &self.library,
                 eight,
                 self.worker.input_mode(),
+                self.keypad_arrival(pid),
                 &self.local_approvals()[&pid].with_links(keys, mouse),
             ) {
                 Ok(Some(session)) => {

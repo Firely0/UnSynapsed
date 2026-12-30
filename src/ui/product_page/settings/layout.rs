@@ -56,7 +56,8 @@ fn shared_customize_grid(p: &Product, section: &str) -> bool {
     use crate::catalog::onboard::actuation::behavior;
     section == "Customize"
         && (super::super::controller::available(p)
-            || (behavior::zones(p.pid) && behavior::interrupts(p.pid)))
+            || (behavior::zones(p.pid)
+                && (behavior::interrupts(p.pid) || crate::game_keys::interrupt::supported(p.pid))))
 }
 
 // Keep standalone links inside existing two-column Customize pages too.

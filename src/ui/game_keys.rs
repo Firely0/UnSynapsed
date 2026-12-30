@@ -123,7 +123,7 @@ struct HybridRecovery {
 // of the entire 20-key grid. A regular key link never enters this mode.
 // https://github.com/openrazer/openrazer/issues/2916
 const KEYPAD_TRAVEL_WARNING: &str = "Travel mode can disable normal input from all 20 main keys, even outside the game. Stop the test or playback to restore them. Reconnect the keypad if needed.";
-fn keypad_travel_warning(ui: &mut Ui) {
+pub(super) fn keypad_travel_warning(ui: &mut Ui) {
     ui.colored_label(Color32::from_rgb(243, 185, 76), tr(KEYPAD_TRAVEL_WARNING));
 }
 

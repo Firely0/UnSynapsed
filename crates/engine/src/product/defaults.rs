@@ -290,7 +290,9 @@ pub fn allows_extra(p: &Product, id: &str, shift: bool, a: &Binding) -> bool {
             matches!(p.family, "Keyboard" | "Keypad" | "Laptop")
                 && binding(p.model, id, shift).as_ref() == Some(a)
         }
-        ActionKind::HyperShift if super::keymaps::supported(p.model) => {
+        // On the V2 Pro only the digital stick uses local map switching.
+        // Its native analog keys keep the device's own Hypershift support.
+        ActionKind::HyperShift if matches!(p.model, 0x22b | 0x244) => {
             !shift
                 && p.layout()
                     .buttons

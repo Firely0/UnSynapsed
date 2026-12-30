@@ -31,33 +31,8 @@ struct Action {
     original: u8,
     rule: Rule,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Rule {
-    Mapping(depth::Action),
-    Switch(Key),
-}
-impl Rule {
-    fn mapping(&self) -> Option<pad::Mapping> {
-        match self {
-            Self::Mapping(m) => m.mapping(),
-            Self::Switch(_) => None,
-        }
-    }
-    fn keys(&self) -> Option<&depth::Stroke> {
-        match self {
-            Self::Mapping(m) => m.keys(),
-            Self::Switch(_) => None,
-        }
-    }
-    fn output(&self, original: u8, row: usize) -> Result<Vec<u8>> {
-        match self {
-            Self::Switch(_) => Ok(vec![original]),
-            Self::Mapping(m) => Ok(m.keys().context("Missing key output")?.rows[row]
-                .keys()
-                .collect()),
-        }
-    }
-}
+pub use depth::Rule;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pid: u16,
@@ -66,12 +41,15 @@ pub struct Plan {
     keep_mapped: bool,
     quiet: BTreeSet<u8>,
     priority: Vec<[usize; 2]>,
+    // Physical switch addresses, never virtual output keys. These samples
+    // share the selected device's existing pressure report.
+    interrupts: Vec<(u8, u16)>,
 }
 impl Plan {
     pub fn ports(&self) -> BTreeSet<pad::Port> {
         self.rows
             .iter()
-            .filter_map(|a| a.rule.mapping().map(|m| m.target.port()))
+            .flat_map(|a| a.rule.targets().map(|t| t.port()))
             .collect()
     }
     pub fn label(&self) -> &'static str {
@@ -93,14 +71,18 @@ impl Plan {
             || self.rows.iter().any(|a| {
                 a.original == usage
                     || a.rule
-                        .keys()
-                        .is_some_and(|k| k.rows.iter().any(|row| row.key == usage))
+                        .keyboard_rows()
+                        .any(|row| row.keys().any(|key| key == usage))
             })
     }
     pub(super) fn sources(&self) -> impl Iterator<Item = &u8> {
         self.rows
             .iter()
-            .filter(|a| !self.keep_mapped || a.rule.mapping().is_none())
+            .filter(|a| {
+                !self.keep_mapped
+                    || a.rule.targets().next().is_none()
+                    || a.rule.keyboard_rows().next().is_some()
+            })
             .map(|a| &a.original)
             .chain(&self.quiet)
     }
@@ -112,7 +94,7 @@ impl Plan {
         let pass = prefs.passthrough || !quick::can_toggle_input(p);
         self.keep_mapped = pass && !prefs.override_mapped;
         self.quiet.clear();
-        if pass || !self.rows.iter().any(|a| a.rule.mapping().is_some()) {
+        if pass || self.ports().is_empty() {
             return;
         }
         // The filter is game-scoped. Never mute Escape, modifiers, Tab,
@@ -148,6 +130,7 @@ impl Plan {
                 keep_mapped: false,
                 quiet: BTreeSet::new(),
                 priority: Vec::new(),
+                interrupts: Vec::new(),
             }
         } else {
             Self::new(p, &map, pairs)?
@@ -233,6 +216,17 @@ impl Plan {
                 }
             }
         }
+        if plan.rows.iter().any(|a| a.rule.keys().is_some()) {
+            plan.interrupts = crate::game_keys::interrupt::selected(p, prefs)?
+                .into_iter()
+                .map(|(scan, _, point)| {
+                    (
+                        scan,
+                        u16::from(point) * crate::catalog::onboard::actuation::TENTH,
+                    )
+                })
+                .collect();
+        }
         Ok((!plan.rows.is_empty()).then_some(plan))
     }
     fn switch_row(&self, usage: u8) -> Option<usize> {
@@ -278,10 +272,7 @@ impl Plan {
                 "{} has no native keyboard input here",
                 a.name
             );
-            let Some(rule) = a.rule.keys() else {
-                continue;
-            };
-            for r in rule.rows.iter().filter(|r| r.key != 0) {
+            for r in a.rule.keyboard_rows() {
                 ensure!(
                     r.keys().all(output::supports),
                     "{} is unavailable on this system",
@@ -301,6 +292,7 @@ impl Plan {
             keep_mapped: false,
             quiet: BTreeSet::new(),
             priority: Vec::new(),
+            interrupts: Vec::new(),
         })
     }
 }
@@ -310,17 +302,13 @@ impl Plan {
 /// No unrelated switch position leaves this function.
 fn decode(pid: u16, report: &[u8], wanted: Selection) -> Result<Option<[u16; 256]>> {
     if pid == 0x244 {
-        if report.first() != Some(&6) {
+        let Some(positions) = depth::keypad_positions(report)? else {
             return Ok(None);
-        }
-        ensure!(
-            matches!(report.len(), 21 | 22 | 23 | 24 | 32 | 64),
-            "Invalid keypad position report"
-        );
+        };
         let mut values = [0; 256];
-        for (index, &value) in report[1..=20].iter().enumerate() {
+        for (index, value) in positions.into_iter().enumerate() {
             if wanted.selected(index as u8 + 1) {
-                values[index + 1] = u16::from(value) * 257;
+                values[index + 1] = value;
             }
         }
         return Ok(Some(values));
@@ -357,6 +345,7 @@ fn decode(pid: u16, report: &[u8], wanted: Selection) -> Result<Option<[u16; 256
 }
 #[derive(Default, Clone, Copy)]
 struct Test {
+    held: [bool; 4],
     seen: bool,
     returned: bool,
     depth: u16,
@@ -522,7 +511,15 @@ impl Plan {
     fn preview(&self, results: &[Test]) -> pad::Frame {
         let mut values = [0; 256];
         let mut controls = Vec::new();
+        let mut buttons = Vec::new();
         for (a, t) in self.rows.iter().zip(results) {
+            if let Some(pair) = a.rule.stages() {
+                for (s, held) in pair.stages.iter().zip(t.held) {
+                    if held {
+                        buttons.extend(s.output.target());
+                    }
+                }
+            }
             if let Some(m) = a
                 .rule
                 .mapping()
@@ -532,7 +529,13 @@ impl Plan {
                 values[usize::from(a.scan)] = t.depth;
             }
         }
-        pad::frame(self.pid, pad::Port::Controller, &controls, &values)
+        pad::with_buttons(
+            self.pid,
+            pad::Port::Controller,
+            &controls,
+            &values,
+            &buttons,
+        )
     }
 }
 fn run(plan: Plan, path: Option<&Path>, host: Host, status: Status) -> Result<()> {
@@ -546,6 +549,10 @@ fn run(plan: Plan, path: Option<&Path>, host: Host, status: Status) -> Result<()
             plan.rows
                 .iter()
                 .filter_map(|a| a.rule.mapping().map(|m| (a.scan, m))),
+            plan.rows
+                .iter()
+                .filter_map(|a| a.rule.stages())
+                .flat_map(depth::stages::Pair::targets),
         )?
     } else {
         vec![]
@@ -562,6 +569,8 @@ fn run(plan: Plan, path: Option<&Path>, host: Host, status: Status) -> Result<()
 
 #[derive(Default)]
 struct Clock {
+    observed: Vec<bool>,
+    cancelled: Vec<bool>,
     positions: Vec<Travel>,
     motion: Vec<response::Motion>,
     winners: Vec<Option<usize>>,
@@ -572,6 +581,8 @@ impl Clock {
     fn new(plan: &Plan) -> Self {
         Self {
             positions: vec![Travel::default(); plan.rows.len()],
+            observed: vec![false; plan.interrupts.len()],
+            cancelled: vec![false; plan.rows.len()],
             motion: vec![response::Motion::default(); plan.rows.len()],
             winners: vec![None; plan.priority.len()],
             pair_outputs: vec![[false; 2]; plan.priority.len()],
@@ -586,7 +597,34 @@ impl Clock {
         mut emit: impl FnMut(usize, Edge),
     ) {
         let mut rising = [None; 4];
+        for (&(scan, threshold), held) in plan.interrupts.iter().zip(&mut self.observed) {
+            let down = frame[scan as usize] >= threshold;
+            if std::mem::replace(held, down) || !down {
+                continue;
+            }
+            for (i, a) in plan.rows.iter().enumerate() {
+                if a.scan == scan || a.rule.keys().is_none() {
+                    continue;
+                }
+                let pos = &mut self.positions[i];
+                self.cancelled[i] |= pos.position != 0;
+                for (j, pressed) in pos.held.iter_mut().enumerate() {
+                    let index = i * 4 + j;
+                    if std::mem::take(pressed) || self.due[index].is_some() {
+                        self.due[index] = None;
+                        emit(index, Edge::Release);
+                    }
+                }
+            }
+        }
         for (index, (pos, action)) in self.positions.iter_mut().zip(&plan.rows).enumerate() {
+            if self.cancelled[index] {
+                if frame[usize::from(action.scan)] == 0 {
+                    self.cancelled[index] = false;
+                    *pos = Travel::default();
+                }
+                continue;
+            }
             if let Rule::Switch(settings) = action.rule {
                 let mm = pad::physical(plan.pid, frame[usize::from(action.scan)]);
                 if let Some(edge) = self.motion[index].update(settings, mm) {
@@ -600,12 +638,11 @@ impl Clock {
                 }
                 continue;
             }
-            let Some(rule) = action.rule.keys() else {
-                continue;
-            };
-            pos.update(rule, frame[usize::from(action.scan)], |row, e| {
-                emit(index * 4 + row, e)
-            });
+            if let Rule::Mapping(rule) = &action.rule {
+                pos.update_mapping(plan.pid, rule, frame[usize::from(action.scan)], |row, e| {
+                    emit(index * 4 + row, e)
+                });
+            }
         }
         for (i, [a, b]) in plan.priority.iter().copied().enumerate() {
             let held = [self.motion[a].held(), self.motion[b].held()];
@@ -657,10 +694,14 @@ fn read(
     status: &Status,
     ports: &mut [pad::Output],
 ) -> Result<()> {
-    let emits_keys = plan.rows.iter().any(|a| a.rule.mapping().is_none());
+    let emits_keys = plan
+        .rows
+        .iter()
+        .any(|a| matches!(a.rule, Rule::Switch(_)) || a.rule.keyboard_rows().next().is_some());
     let mut bank = None;
     let mut clock = Clock::new(plan);
     let mut events = Vec::new();
+    let mut buttons = Vec::new();
     let mut current = None;
     let mut latest = [0; 256];
     let mut neutral = false;
@@ -690,7 +731,12 @@ fn read(
         mode.check()?;
         let focused = target.filter(|t| path.is_some() && t.focused());
         let watch = super::typing::supported(plan.pid) && focused.is_some();
-        let selected = chord.observe(plan.switches, watch);
+        let mut selected = chord.observe(plan.switches, watch);
+        if current.is_some() {
+            for &(scan, _) in &plan.interrupts {
+                selected.include(scan);
+            }
+        }
         let target = focused.as_ref().filter(|_| !paused).cloned();
         if target != current {
             bank = None;
@@ -741,8 +787,18 @@ fn read(
             }
             latest = frame;
             if current.is_some() && neutral {
+                events.clear();
+                clock.update(plan, &latest, pair_priority, |i, e| events.push((i, e)));
+                buttons.clear();
+                if !ports.is_empty() {
+                    for (position, a) in clock.positions.iter().zip(&plan.rows) {
+                        if let Some(pair) = a.rule.stages() {
+                            buttons.extend(position.buttons(pair));
+                        }
+                    }
+                }
                 for port in ports.iter_mut() {
-                    port.update(&latest, || {
+                    port.update(&latest, &buttons, || {
                         current
                             .as_ref()
                             .is_some_and(|t| path.is_some_and(|path| t.matches_program(path)))
@@ -751,8 +807,6 @@ fn read(
                 let Some(output) = bank.as_mut() else {
                     continue;
                 };
-                events.clear();
-                clock.update(plan, &latest, pair_priority, |i, e| events.push((i, e)));
                 for &(i, edge) in &events {
                     if edge == Edge::Release {
                         output(i, &[])?;
@@ -779,6 +833,9 @@ fn read(
                 s.connected = true;
                 for (test, a) in s.results.iter_mut().zip(&plan.rows) {
                     test.sample(latest[usize::from(a.scan)]);
+                    if let Some(pair) = a.rule.stages() {
+                        pair.update(plan.pid, &mut test.held, test.depth, |_, _| {});
+                    }
                 }
             }
         }
@@ -935,6 +992,111 @@ mod tests {
         map.0.insert("KEY_A".to_string(), depth::Action::Keys(rule));
         Plan::new(&PRODUCTS[&719], &map, &[]).unwrap()
     }
+    #[test]
+    fn dynamic_interruption_ends_holds_and_taps_until_full_release() -> Result<()> {
+        use crate::{catalog::onboard::actuation::behavior::Interrupt, game_keys::interrupt};
+        let p = &PRODUCTS[&0x2eb];
+        let keys = interrupt::keys(p);
+        let input = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| depth::available(p, b) && depth::original(p, b).is_ok())
+            .unwrap();
+        let scan = depth::sensor(p, input).unwrap();
+        let mut others = keys.keys().copied().filter(|s| *s != scan);
+        let selected = others.next().unwrap();
+        let ignore = others.next().unwrap();
+        let mut map = Mappings::default();
+        let mut rule = depth::Stroke::new(p.pid);
+        rule.rows[0].key = 27;
+        rule.rows[0].span(0, 3);
+        rule.rows[1].key = 28;
+        rule.rows[1].span(1, 1);
+        map.0.insert(input.id.clone(), depth::Action::Keys(rule));
+        let mut prefs = crate::product::Preferences::default();
+        map.save(&mut prefs);
+        interrupt::save(
+            p,
+            &mut prefs,
+            Interrupt {
+                enabled: true,
+                dedicated: true,
+                keys: vec![selected],
+            },
+        )?;
+        let plan = Plan::configure(p, &prefs, &[])?.unwrap();
+        assert_eq!(plan.interrupts.len(), 1);
+        assert!(!plan.switches.selected(selected));
+        let mut clock = Clock::new(&plan);
+        let mut read = |depth: u16, other: u8| {
+            let mut frame = [0; 256];
+            frame[scan as usize] = depth;
+            if other != 0 {
+                frame[other as usize] = 65535;
+            }
+            let mut events = vec![];
+            clock.update(&plan, &frame, true, |i, edge| events.push((i, edge)));
+            for &(i, edge) in &events {
+                clock.event(i, edge, Instant::now())
+            }
+            events
+        };
+        assert_eq!(read(65535, 0), [(0, Edge::Press), (1, Edge::Tap)]);
+        assert!(read(65535, ignore).is_empty());
+        assert_eq!(
+            read(65535, selected),
+            [(0, Edge::Release), (1, Edge::Release)]
+        );
+        assert!(read(9000, 0).is_empty());
+        assert!(read(65535, 0).is_empty());
+        assert!(read(0, 0).is_empty());
+        assert_eq!(read(65535, 0), [(0, Edge::Press), (1, Edge::Tap)]);
+        Ok(())
+    }
+
+    #[test]
+    fn second_stage_can_share_one_sample_with_keyboard_and_controller() -> Result<()> {
+        use depth::stages::{Output, Pair};
+        use pad::{Control, Destination};
+        let p = &PRODUCTS[&719];
+        let button = Destination::Controller(Control::A);
+        let mut map = Mappings::default();
+        let mut pair = Pair::new(p.model, 27);
+        pair.stages[1].output = Output::Button(button);
+        map.0
+            .insert("KEY_W".into(), depth::Action::Stages(pair.clone()));
+        let plan = Plan::new(p, &map, &[])?;
+        assert_eq!(plan.ports(), BTreeSet::from([pad::Port::Controller]));
+        assert!(plan.triggers(27));
+        assert!(Plan::new(p, &map, &[[27, 28]]).is_err());
+        let mut frame = [0; 256];
+        let mut clock = Clock::new(&plan);
+        let mut keys = vec![];
+        let mut sample = Test::default();
+        for (depth, expected) in [(0, 0), (22000, 0), (65535, Control::A.bit()), (0, 0)] {
+            frame[plan.rows[0].scan as usize] = depth;
+            clock.update(&plan, &frame, true, |i, e| keys.push((i, e)));
+            let position = &clock.positions[0];
+            let buttons = position.buttons(&pair).collect::<Vec<_>>();
+            sample.sample(depth);
+            pair.update(p.pid, &mut sample.held, depth, |_, _| {});
+            let preview = plan.preview(&[sample]);
+            assert_eq!(preview.buttons, u32::from(expected));
+            assert_eq!(
+                preview,
+                pad::with_buttons(p.pid, pad::Port::Controller, &[], &frame, &buttons)
+            );
+        }
+        assert_eq!(keys, [(0, Edge::Press), (0, Edge::Release)]);
+        map.0.insert(
+            "KEY_D".into(),
+            depth::Action::Pad(pad::Mapping::new(p.model, button)),
+        );
+        assert!(Plan::new(p, &map, &[]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn disabling_passthrough_does_not_change_the_override_or_watch_more_sensors() -> Result<()> {
         let p = &PRODUCTS[&719];

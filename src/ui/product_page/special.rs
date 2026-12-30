@@ -10,6 +10,13 @@ pub(in crate::ui) use mouse_shift::MouseShifts;
 fn playback_caption(p: &Product, input: &str, caption: &local::Caption) -> String {
     use local::Caption;
     match caption {
+        Caption::Travel(detail, output) => {
+            let action = crate::ui::game_keys::labels::travel_detail(detail);
+            output.as_ref().map_or_else(
+                || format!("{input} → {action}"),
+                |target| format!("{} · {action}", playback_caption(p, input, target)),
+            )
+        }
         Caption::Assignment(a) => format!("{input} → {}", assignment_text(a, p)),
         Caption::Pad(target) => format!(
             "{input} → {} · {}",
@@ -229,6 +236,7 @@ impl App {
                 || self.stopped
                 || self.recorder.is_some()
                 || !session.current(&self.library)
+                || !session.keymap_unit_current(self.keypad_arrival(*pid))
                 || (session.automatic()
                     && (self.editor.game_take.is_some()
                         || self.local_playback_inactive(*pid)
@@ -432,12 +440,6 @@ impl App {
             );
             return;
         }
-        caption(
-            ui,
-            tr(
-                "Save a Standard assignment to start playback automatically. Test inputs is optional and only applies to the current session.",
-            ),
-        );
         if let Some(s) = self.playback.get_mut(&p.pid) {
             let mut stop = false;
             let armed = s.armed();
@@ -491,6 +493,10 @@ impl App {
                     ),
                 );
             }
+            let travel = s.required_travel();
+            if travel != 0 {
+                crate::ui::game_keys::keypad_travel_warning(ui);
+            }
             for (i, rule) in s.rules.iter().enumerate() {
                 let bit = 1 << i;
                 if s.keep_native && s.defaults & bit != 0 {
@@ -502,7 +508,7 @@ impl App {
                         let ready = detected || wheels & bit == 0;
                         let mut selected = s.checked & bit != 0;
                         if ui
-                            .add_enabled_ui(ready && p.pid != pod::PID, |ui| {
+                            .add_enabled_ui(ready && p.pid != pod::PID && travel & bit == 0, |ui| {
                                 check_option(ui, &mut selected, playback_label(p, rule))
                             })
                             .inner
@@ -682,6 +688,20 @@ impl App {
             local::supported(p.pid) && !self.stopped && self.hardware.connected.contains(&p.pid);
         self.local_assignment_picker(ui, p, eight);
         let (rules, warnings, _) = local::playback_rules(p, &self.library, eight);
+        if rules.iter().any(local::Rule::uses_travel) {
+            caption(
+                ui,
+                tr("Test all maps in Local playback before enabling switch travel."),
+            );
+            crate::ui::game_keys::keypad_travel_warning(ui);
+        } else {
+            caption(
+                ui,
+                tr(
+                    "Save a Standard assignment to start playback automatically. Test inputs is optional and only applies to the current session.",
+                ),
+            );
+        }
         for rule in &rules {
             ui.label(playback_label(p, rule));
         }
@@ -708,7 +728,13 @@ impl App {
             );
         }
         if primary(ui, tr("Test inputs"), ready) {
-            match local::Session::start(p.pid, &self.library, eight, self.worker.input_mode()) {
+            match local::Session::start(
+                p.pid,
+                &self.library,
+                eight,
+                self.worker.input_mode(),
+                self.keypad_arrival(p.pid),
+            ) {
                 Ok(s) => {
                     self.playback.insert(p.pid, s);
                 }

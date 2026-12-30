@@ -2,22 +2,123 @@
 //! output is prepared before the first test. Actions are selected at press
 //! time and keep their release even if another button changes the active map.
 use super::*;
+use crate::catalog::units::Unit;
 use crate::{
     bindings::keymaps::Action,
     product::{Profiles, keymaps as maps},
 };
 use player::Key;
+use std::{collections::VecDeque, sync::OnceLock};
+
+// Keep shortcut events on the same worker that handles physical map keys. A
+// freshly opened bank must never consume presses from the preceding session.
+pub(super) struct Steps {
+    pub(super) unit: Unit,
+    active: OnceLock<Instant>,
+    pending: Mutex<VecDeque<(Instant, Action)>>,
+}
+impl Steps {
+    pub(super) fn new(unit: Unit) -> Self {
+        Self {
+            unit,
+            active: OnceLock::new(),
+            pending: Mutex::default(),
+        }
+    }
+    pub(super) fn activate(&self) {
+        self.active.get_or_init(Instant::now);
+    }
+    fn timely(&self, at: Instant) -> bool {
+        self.active.get().is_some_and(|&start| start <= at)
+            && Instant::now()
+                .checked_duration_since(at)
+                .is_some_and(|age| age < Duration::from_millis(500))
+    }
+}
+
+impl Session {
+    pub fn keymap_unit_current(&self, unit: Option<Unit>) -> bool {
+        self.state
+            .steps
+            .as_ref()
+            .is_none_or(|q| Some(q.unit) == unit)
+    }
+
+    pub fn can_step(&self, unit: Unit) -> bool {
+        self.state.steps.as_ref().is_some_and(|q| q.unit == unit)
+            && self.playing()
+            && self.armed() != 0
+            && !self.state.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn step_keymap(&self, lib: &Library, unit: Unit, at: Instant, action: Action) -> bool {
+        let Some(q) = &self.state.steps else {
+            return false;
+        };
+        if !Action::STEPS.contains(&action)
+            || !self.can_step(unit)
+            || !q.timely(at)
+            || !self.current(lib)
+        {
+            return false;
+        }
+        let Ok(mut queue) = q.pending.lock() else {
+            return false;
+        };
+        if queue.len() >= 16 {
+            return false;
+        }
+        queue.push_back((at, action));
+        true
+    }
+}
+
+impl Control {
+    pub(super) fn advance_keymap(
+        &self,
+        rules: &[Rule],
+        player: &mut Player<impl player::Sink>,
+    ) -> Result<()> {
+        let Some(steps) = &self.steps else {
+            return Ok(());
+        };
+        // All rules are compiled from the same checked snapshot of the bank.
+        let Some(Program::Bank(bank)) = rules.first().map(|r| &r.program) else {
+            anyhow::bail!("Choose a local keymap bank first.")
+        };
+        for _ in 0..16 {
+            let Some((at, action)) = steps.pending.lock().ok().and_then(|mut q| q.pop_front())
+            else {
+                break;
+            };
+            if !steps.timely(at)
+                || !self.playing.load(Ordering::Acquire)
+                || self.armed.load(Ordering::Acquire) == 0
+                || self.cancel.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            player.step(bank, action)?;
+            self.active_map
+                .store(player.active_map().into(), Ordering::Release);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Bank {
     pub start: u8,
     pub order: Vec<u8>,
     pub commands: Vec<Program>,
+    pub travel: Vec<Option<crate::game_keys::depth::Rule>>,
 }
 impl Bank {
-    pub(super) fn is_modifier(&self, current: u8) -> Result<bool> {
+    pub(super) fn selects_layer(&self, current: u8) -> Result<bool> {
         let command = self.select(if current == 0 { self.start } else { current })?;
-        Ok(matches!(command, Program::Modifier))
+        // A four-way sample may press the map clutch and its target together.
+        // Select the map before processing the other axis, regardless of layout.
+        Ok(matches!(command, Program::Modifier | Program::Navigate(_)))
     }
     fn select(&self, id: u8) -> Result<&Program> {
         self.order
@@ -93,7 +194,7 @@ pub(super) fn add_shift(model: u16, rules: &mut Vec<Rule>, alt: Rule) -> Result<
             standard(model, alt.trigger).context("Save a supported Standard assignment first")?;
         rules.push(Rule {
             input: alt.input,
-            caption: Caption::Default(None),
+            caption: fallback(alt.trigger),
             trigger: alt.trigger,
             program,
         });
@@ -104,6 +205,13 @@ pub(super) fn add_shift(model: u16, rules: &mut Vec<Rule>, alt: Rule) -> Result<
     row.program = Program::Layers(Box::new([base, alt.program]));
     row.caption = Caption::Layers(Box::new([caption, alt.caption]));
     Ok(())
+}
+
+fn fallback(trigger: Trigger) -> Caption {
+    Caption::Default(match trigger {
+        Trigger::Stick(id) => stick::navigation(id),
+        _ => None,
+    })
 }
 
 pub(super) fn build(
@@ -122,14 +230,21 @@ pub(super) fn build(
     );
     let order = members.keys().copied().collect::<Vec<_>>();
     let mut layers = Vec::new();
+    let mut sensors = Vec::new();
     let mut triggers = Vec::new();
     for (id, name) in &members {
         ensure!(
             inputs::stick_preference_for(p, set, name).is_none_or(|m| m == eight),
             "Use the same thumbstick direction mode on every map. Check {name}."
         );
-        let (rows, issues) = rules_for(p, set, name, macros, eight, auto);
+        let (mut rows, issues) = rules_for(p, set, name, macros, eight, auto);
         ensure!(issues.is_empty(), "Keymap {id} · {}", issues.join("\n"));
+        let switches = travel::annotate(p, set, name, &mut rows)?;
+        ensure!(
+            switches.is_empty() || auto.is_none(),
+            "Test all maps in Local playback before enabling switch travel."
+        );
+        sensors.push(switches);
         for r in &rows {
             if let Program::Navigate(a) = r.program.standard() {
                 a.target(*id, &order)
@@ -153,6 +268,12 @@ pub(super) fn build(
     }
     let mut rules = vec![];
     for (trigger, input) in triggers {
+        let travel = match trigger {
+            Trigger::Keypad(n) if sensors.iter().any(|rows| rows.contains_key(&n)) => {
+                sensors.iter().map(|rows| rows.get(&n).cloned()).collect()
+            }
+            _ => vec![],
+        };
         let mut commands = Vec::new();
         let mut lines = Vec::new();
         for (&id, rows) in order.iter().zip(&layers) {
@@ -160,6 +281,9 @@ pub(super) fn build(
                 lines.push((id, r.caption.clone()));
                 commands.push(r.program.clone());
             } else {
+                if matches!(trigger, Trigger::Stick(_)) {
+                    lines.push((id, fallback(trigger)));
+                }
                 commands
                     .push(standard(p.model, trigger).context("Missing default keypad output.")?);
             }
@@ -176,6 +300,7 @@ pub(super) fn build(
                 start: current.id,
                 order: order.clone(),
                 commands,
+                travel,
             }),
         });
     }
@@ -194,6 +319,19 @@ pub(super) struct Navigation {
     pins: [Option<(u8, bool)>; 32],
 }
 impl Navigation {
+    pub(super) fn step(&mut self, bank: &Bank, action: Action) -> Result<bool> {
+        ensure!(Action::STEPS.contains(&action), "Unknown local keymap.");
+        let current = if self.permanent == 0 {
+            bank.start
+        } else {
+            self.current()
+        };
+        let target = action.target(current, &bank.order)?;
+        bank.select(target)?;
+        self.held.clear();
+        self.permanent = target;
+        Ok(current != target)
+    }
     pub fn current(&self) -> u8 {
         self.held.last().map_or(self.permanent, |&(_, id)| id)
     }

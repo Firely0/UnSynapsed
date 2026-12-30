@@ -26,6 +26,8 @@ pub(super) struct Table {
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_macros: Option<(u16, u8)>,
     routing: BTreeMap<u8, [Option<Output>; 2]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    interrupts: BTreeMap<u8, Vec<usize>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     layered_actions: Vec<usize>,
     labels: Vec<AssignmentLabel>,
@@ -37,6 +39,44 @@ pub(super) struct Table {
     label_models: Vec<u16>,
 }
 impl Table {
+    fn interruptible(&mut self, p: &Product, set: &Profiles, c: &Config) -> Result<()> {
+        let Some(prefs) = set.preferences.get(&set.selected) else {
+            return Ok(());
+        };
+        let selected = crate::game_keys::interrupt::selected(p, prefs)?;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        // Each cut list names only programs on this physical profile. Keep
+        // the key's own macro running, including its queue and toggle mode.
+        let mut macros = Vec::new();
+        for (&key, row) in &self.routing {
+            for out in row.iter().flatten() {
+                if let Output::Program(i) = out
+                    && self.actions.is_macro(*i)
+                {
+                    macros.push((key, *i));
+                }
+            }
+        }
+        for (_, usage, _) in selected {
+            let cancel: Vec<_> = macros
+                .iter()
+                .filter(|(key, _)| *key != usage)
+                .map(|(_, i)| *i)
+                .collect();
+            if !cancel.is_empty() {
+                self.interrupts.insert(usage, cancel);
+                // A source with no assignment passes through untouched. Keys
+                // already handled by Snap Tap or switch travel retain their
+                // existing route and do not acquire another platform grab.
+                if !c.sources().any(|&k| k == usage) {
+                    self.routing.entry(usage).or_default();
+                }
+            }
+        }
+        Ok(())
+    }
     fn add(
         &mut self,
         key: u8,
@@ -309,6 +349,7 @@ impl Config {
                 .fold(0u8, |bits, key| bits | (1 << (key - 104)));
             table.legacy_macros = (mask != 0).then_some((p.pid, mask));
         }
+        table.interruptible(p, set, &config)?;
         table.skipped_devices = (0..table.skipped.len())
             .map(|index| (p.model, details.remove(&index)))
             .collect();
@@ -381,6 +422,8 @@ impl Config {
 }
 #[derive(Default)]
 pub(super) struct Routing {
+    interrupts: BTreeMap<u8, std::sync::Arc<[usize]>>,
+    observed: BTreeSet<u8>,
     outputs: BTreeMap<u8, [Option<Output>; 2]>,
     held: BTreeMap<u8, Option<Output>>,
     owners: BTreeMap<u8, u16>,
@@ -393,6 +436,11 @@ impl Routing {
         let table = &c.assignments;
         Ok(Self {
             outputs: table.routing.clone(),
+            interrupts: table
+                .interrupts
+                .iter()
+                .map(|(&key, indices)| (key, indices.clone().into()))
+                .collect(),
             owners: c.owners.clone(),
             layered: !table.layered_actions.is_empty(),
             playback: if !table.actions.is_empty() && !table.is_empty() {
@@ -461,6 +509,15 @@ impl Routing {
         }
     }
     pub(super) fn change(&mut self, key: u8, down: bool) -> Option<Change> {
+        if let Some(indices) = self.interrupts.get(&key) {
+            if !down {
+                self.observed.remove(&key);
+            } else if self.observed.insert(key)
+                && let Some(bank) = self.playback.as_mut()
+            {
+                bank.interrupt(indices.clone());
+            }
+        }
         let shifted = self.shifted(key);
         let (change, index) = self.route(key, down)?;
         let owner = self.owner(key);
@@ -513,6 +570,107 @@ mod tests {
             name: None,
         }
     }
+    #[test]
+    fn local_interrupts_track_only_the_other_macros_in_the_same_profile() -> Result<()> {
+        use crate::{
+            catalog::onboard::actuation::behavior::Interrupt,
+            game_keys::{depth, interrupt},
+        };
+        let p = &PRODUCTS[&0x2eb];
+        let eligible = p
+            .layout()
+            .buttons
+            .iter()
+            .filter_map(|b| {
+                Some((
+                    b.id.clone(),
+                    depth::sensor(p, b)?,
+                    depth::original(p, b).ok()?,
+                ))
+            })
+            .take(3)
+            .collect::<Vec<_>>();
+        let macros = [Sequence {
+            name: "Local".into(),
+            steps: vec![Step::Down(27), Step::Delay(20), Step::Up(27)],
+        }];
+        let mut store = Profiles::default();
+        let name = store.selected.clone();
+        let compile = |set: &Profiles| Config::linked(p, set, &macros, Sources::default());
+        for (id, _, _) in &eligible[..2] {
+            let mut action = assigned(ActionKind::MacroRepeat, 1);
+            action.name = Some("Local".into());
+            store.entries.get_mut(&name).unwrap()[0].insert(id.to_owned(), action);
+        }
+        let ordinary = compile(&store)?;
+        assert_eq!(ordinary.assignments.routing.len(), 2);
+        assert!(ordinary.assignments.interrupts.is_empty());
+        let (ref _id, scan, watch) = eligible[2];
+        interrupt::save(
+            p,
+            store.preferences.entry(name.clone()).or_default(),
+            Interrupt {
+                enabled: true,
+                dedicated: true,
+                keys: vec![scan],
+            },
+        )?;
+        let selected = compile(&store)?;
+        assert_eq!(selected.assignments.interrupts.len(), 1);
+        assert_eq!(selected.assignments.interrupts[&watch].len(), 2);
+        assert_eq!(selected.assignments.routing[&watch], [None; 2]);
+        let mut state = Routing {
+            outputs: selected.assignments.routing.clone(),
+            ..Default::default()
+        };
+        assert_eq!(state.change(watch, true), Some(Change::Pass));
+        assert_eq!(state.change(watch, false), Some(Change::Pass));
+        interrupt::save(
+            p,
+            store.preferences.entry(name).or_default(),
+            Interrupt {
+                enabled: true,
+                ..Default::default()
+            },
+        )?;
+        let all = compile(&store)?;
+        for (_, _, source) in &eligible[..2] {
+            let blocked = &all.assignments.interrupts[source];
+            let Some(Output::Program(own)) = all.assignments.routing[source][0] else {
+                panic!()
+            };
+            assert_eq!(blocked.len(), 1);
+            assert!(!blocked.contains(&own));
+        }
+        assert_eq!(
+            all.sources().count(),
+            all.sources().collect::<BTreeSet<_>>().len()
+        );
+        let mut together = Table::default();
+        together.add(
+            111,
+            false,
+            "Other device",
+            &assigned(ActionKind::Shortcut, 28),
+            &[],
+            false,
+        )?;
+        let scoped = Config {
+            assignments: together,
+            ..Default::default()
+        }
+        .with_keyboard(all)?;
+        assert!(
+            !scoped
+                .assignments
+                .interrupts
+                .values()
+                .flatten()
+                .any(|i| *i == 0)
+        );
+        Ok(())
+    }
+
     #[test]
     fn legacy_blackwidows_use_only_local_keys_and_their_own_macro_column() -> Result<()> {
         let macros = [Sequence {

@@ -69,6 +69,10 @@ pub(super) enum Destination {
     Hypershift {
         pid: u16,
     },
+    LocalKeymap {
+        pid: u16,
+        action: MapAction,
+    },
     Keymap {
         pid: u16,
         slot: Slot,
@@ -106,6 +110,14 @@ fn keypad_target(pid: u16) -> bool {
 
 fn shift_title(pid: u16) -> String {
     trf!("{0} · Hold Hypershift", games::device_name(pid))
+}
+fn local_map_title(pid: u16, action: MapAction) -> String {
+    format!(
+        "{} · {} · {}",
+        games::device_name(pid),
+        tr("Local playback"),
+        notice(action.label())
+    )
 }
 
 impl Link {
@@ -153,6 +165,10 @@ impl Link {
                             slot.id > 0 && scene.as_ref().is_none_or(|(_, s)| !s.trim().is_empty())
                         }
                         Destination::Hypershift { pid } => e.chord.mods == 0 && keypad_target(*pid),
+                        Destination::LocalKeymap { pid, action } => {
+                            crate::product::keymaps::supported(*pid)
+                                && MapAction::STEPS.contains(action)
+                        }
                         Destination::Keymap { pid, slot, action } => {
                             *pid == crate::catalog::onboard::joystick::PID
                                 && slot.id > 0
@@ -596,6 +612,43 @@ impl App {
             .map(|l| l.chord)
             .collect()
     }
+    pub(super) fn keypad_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        if !crate::product::keymaps::supported(pid)
+            || self.hardware.inventory_failed()
+            || self
+                .hardware
+                .connected
+                .iter()
+                .filter(|&&id| id == pid)
+                .count()
+                != 1
+            || self.hardware.radios.contains_key(&pid)
+        {
+            return None;
+        }
+        let unit = self.hardware.arrival(pid)?;
+        (unit.pid == pid
+            && !unit.bluetooth
+            && match self.devices.current {
+                Some((current, _)) => current == unit,
+                None => !self.hardware.units.iter().any(|u| u.pid == pid),
+            })
+        .then_some(unit)
+    }
+    fn local_maps_available(&self, pid: u16) -> bool {
+        use crate::product::keymaps;
+        self.keypad_arrival(pid).is_some()
+            && self.library.products.get(&pid).is_some_and(|set| {
+                let mut seen = BTreeSet::new();
+                set.entries
+                    .keys()
+                    .filter_map(|n| keymaps::member(set, n))
+                    .any(|m| {
+                        !seen.insert(&m.bank)
+                            && keymaps::members(set, &m.bank).is_ok_and(|v| v.len() > 1)
+                    })
+            })
+    }
     fn active_shortcuts(&self) -> (BTreeSet<Chord>, BTreeMap<Chord, sensitivity::Registration>) {
         let mut held = BTreeMap::new();
         let keys = self
@@ -607,6 +660,11 @@ impl App {
                     && match &l.action {
                         Destination::Keymap { pid, .. } | Destination::Hypershift { pid } => {
                             self.hardware.connected.contains(pid)
+                        }
+                        Destination::LocalKeymap { pid, .. } => {
+                            self.keypad_arrival(*pid).is_some_and(|unit| {
+                                self.playback.get(pid).is_some_and(|s| s.can_step(unit))
+                            })
                         }
                         Destination::MouseButton6 { model } => self.button6_available(*model),
                         Destination::HorizontalScroll { model, .. } => {
@@ -804,6 +862,11 @@ impl App {
             if keypad_target(pid) {
                 items.push((Hypershift { pid }, shift_title(pid)));
             }
+            if self.local_maps_available(pid) {
+                for action in MapAction::STEPS {
+                    items.push((LocalKeymap { pid, action }, local_map_title(pid, action)));
+                }
+            }
         }
         let pid = crate::catalog::onboard::joystick::PID;
         if self.hardware.connected.contains(&pid)
@@ -884,6 +947,7 @@ impl App {
                 action,
                 Destination::Launch(_)
                     | Destination::Hypershift { .. }
+                    | Destination::LocalKeymap { .. }
                     | Destination::Macro { .. }
                     | Destination::Combined(_)
                     | Destination::Text(_)
@@ -962,6 +1026,14 @@ impl App {
             Hypershift { pid } => {
                 if let Some(session) = self.playback.get(&pid) {
                     session.hold_shift(&self.shortcuts.registry, key, at);
+                }
+                return;
+            }
+            LocalKeymap { pid, action } => {
+                if let Some(unit) = self.keypad_arrival(pid)
+                    && let Some(session) = self.playback.get(&pid)
+                {
+                    session.step_keymap(&self.library, unit, at, action);
                 }
                 return;
             }
@@ -1438,6 +1510,7 @@ impl App {
                         trf!("Lighting · {0} · Unavailable", name)
                     }
                     Destination::Hypershift { pid } => trf!("{0} · Unavailable", shift_title(*pid)),
+                    Destination::LocalKeymap {pid, action} => trf!("{0} · Unavailable", local_map_title(*pid, *action)),
                     Destination::Keymap { action, .. } => trf!("{0} · Unavailable", notice(action.label())),
                     Destination::Macro { name, revision, method } => {
                         if actions
@@ -1881,6 +1954,7 @@ impl Destination {
             | Self::Speakers(_)
             | Self::AudioEq(_)
             | Self::Hypershift { .. }
+            | Self::LocalKeymap { .. }
             | Self::Keymap { .. } => Some(Kind::Device),
         }
     }
@@ -2162,6 +2236,72 @@ mod tests {
             assert_eq!(action.portal_kind(), Some(kind));
         }
     }
+    #[test]
+    fn local_keymap_steps_are_separate_from_slots_and_need_one_current_keypad() {
+        use crate::{
+            catalog::units::Unit,
+            product::keymaps::{self, Member},
+        };
+        let mut app = App::workspace(&Context::default());
+        for pid in [0x22b, 0x244, 0x2eb] {
+            let unit = Unit::new(pid, b"keypad", 1);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            assert!(!app.local_maps_available(pid));
+            let set = app.library.products.entry(pid).or_default();
+            for (id, name) in [(3, "Default"), (6, "Other")] {
+                set.entries.entry(name.into()).or_default();
+                keymaps::attach(
+                    set,
+                    name,
+                    Some(Member {
+                        id,
+                        bank: "Test".into(),
+                    }),
+                )
+                .unwrap();
+            }
+            assert!(set.stored_slots.is_empty());
+            assert!(app.local_maps_available(pid));
+            let dests = app.destinations();
+            for action in MapAction::STEPS {
+                let entry = Destination::LocalKeymap { pid, action };
+                assert!(dests.iter().any(|(d, _)| d == &entry));
+                assert!(App::dispatch_ready(&entry, true, false));
+            }
+            assert!(
+                !dests
+                    .iter()
+                    .any(|(d, _)| matches!(d, Destination::Keymap { .. }))
+            );
+            for action in [
+                MapAction::Next,
+                MapAction::CycleDown,
+                MapAction::Select(6),
+                MapAction::Hold(3),
+            ] {
+                let link = Link {
+                    chord: Chord {
+                        usage: 104,
+                        mods: 0,
+                    },
+                    action: Destination::LocalKeymap { pid, action },
+                    enabled: true,
+                };
+                let saved = serde_json::to_vec(&link).unwrap();
+                assert_eq!(
+                    Link::valid(&[serde_json::from_slice(&saved).unwrap()]),
+                    MapAction::STEPS.contains(&action)
+                );
+            }
+            app.hardware.units = vec![unit, Unit::new(pid, b"other", 2)];
+            assert!(!app.local_maps_available(pid));
+            app.hardware.units.clear();
+            app.hardware.connected.clear();
+            assert!(!app.local_maps_available(pid));
+        }
+    }
+
     #[test]
     fn linked_shift_needs_a_held_key_and_a_connected_keypad() {
         let ctx = Context::default();

@@ -4,6 +4,7 @@ use super::*;
 use crate::model::reuse::{self, Choices, Match};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
+mod stick;
 
 pub(in crate::ui) enum Data {
     Macros(synapse::Group),
@@ -112,6 +113,52 @@ struct OversizedKey {
     key: &'static crate::product::Input,
 }
 
+// Include only new or changed dual steps. Leaving this out of the summary
+// would make a pair of local outputs look like one onboard assignment.
+fn dual_steps(before: &Library, after: &Library) -> Vec<String> {
+    use crate::game_keys::depth::{Mappings, stages};
+    let mut rows = Vec::new();
+    for (&model, set) in &after.products {
+        let Some(p) = crate::catalog::PRODUCTS.get(&model) else {
+            continue;
+        };
+        for (name, prefs) in &set.preferences {
+            let Some(current) = Mappings::get(prefs) else {
+                continue;
+            };
+            let previous = before
+                .products
+                .get(&model)
+                .and_then(|s| s.preferences.get(name))
+                .and_then(Mappings::get);
+            for (key, rule) in &current.0 {
+                let Some(pair) = rule.stages() else { continue };
+                if previous.and_then(|m| m.0.get(key)) == Some(rule) {
+                    continue;
+                }
+                let Some(input) = p.layout().buttons.iter().find(|b| b.id == *key) else {
+                    continue;
+                };
+                let points = pair.stages.map(|s| {
+                    format!(
+                        "{}  ↓{:.1}  ↑{:.1} mm",
+                        notice(s.output.summary()),
+                        f32::from(stages::tenths(model, s.press)) / 10.,
+                        f32::from(stages::tenths(model, s.release)) / 10.
+                    )
+                });
+                rows.push(format!(
+                    "{} · {name} · {} · {}",
+                    p.name,
+                    input_location(p, input),
+                    points.join("  →  ")
+                ));
+            }
+        }
+    }
+    rows
+}
+
 fn oversized_keys(before: &Library, after: &Library) -> Vec<OversizedKey> {
     let mut issues = Vec::new();
     for (&model, set) in &after.products {
@@ -151,6 +198,8 @@ pub(in crate::ui) struct Change {
     pub report: String,
     pub macros_only: bool,
     oversized: Vec<OversizedKey>,
+    dual: Vec<String>,
+    sticks: Vec<stick::Review>,
     selection: selection::Selection,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
@@ -207,6 +256,8 @@ impl Change {
         let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
             oversized: oversized_keys(&before, &after),
+            dual: dual_steps(&before, &after),
+            sticks: stick::reviews(&before, &after),
             model,
             before,
             after,
@@ -241,6 +292,9 @@ impl Change {
         if self.macros_only {
             self.selection
                 .apply(&self.before, &mut self.after, &mut self.report)?;
+        }
+        for review in &self.sticks {
+            review.apply(&mut self.after)?;
         }
         Ok(())
     }
@@ -292,6 +346,8 @@ impl Change {
         self.rows.extend(available);
         self.report = report;
         self.oversized = oversized_keys(&self.before, &after);
+        self.dual = dual_steps(&self.before, &after);
+        self.sticks = stick::reviews(&self.before, &after);
         self.after = after;
         self.applied = self.choices.clone();
         Ok(())
@@ -422,6 +478,23 @@ impl Change {
                         ),
                     );
                 }
+            }
+            if !self.dual.is_empty() {
+                ui.strong(tr("Dual-step actuation"));
+                caption(
+                    ui,
+                    tr(
+                        "Local profile only. Choose a game and test the switches in Customize → Local key playback. The keyboard keeps its normal action when playback is off.",
+                    ),
+                );
+                for row in &self.dual {
+                    ui.add(Label::new(row).wrap());
+                }
+                ui.separator();
+            }
+            let expanded = self.sticks.len() <= 2;
+            for review in &mut self.sticks {
+                review.show(ui, &self.after, expanded);
             }
             let details = self.selection.details(&self.report);
             if !details.is_empty() {

@@ -267,7 +267,8 @@ fn custom_panel(p: &Product, name: &str) -> bool {
     if (name == "Dual-Purpose Modifier Keys"
         && crate::catalog::onboard::actuation::modtap::available(p.pid))
         || (name == "Switch Dead-Zone" && behavior::zones(p.pid))
-        || (name == "Macro & Keystroke Interruption" && behavior::interrupts(p.pid))
+        || (name == "Macro & Keystroke Interruption"
+            && (behavior::interrupts(p.pid) || crate::game_keys::interrupt::supported(p.pid)))
         || (matches!(name, "Snap Tap" | "Snap Flex" | "Dual-Keypress Priority")
             && crate::catalog::onboard::actuation::priority_on_customize(p.pid))
     {
