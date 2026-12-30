@@ -7,6 +7,7 @@ fn ac() -> Result<bool> {
 fn dc() -> Result<bool> {
     Ok(true)
 }
+type Drift = fn(&mut Fans);
 struct Fans {
     mode: [[u8; 2]; 2],
     speeds: [u8; 2],
@@ -28,6 +29,7 @@ struct Fans {
     adapter_after_manual_limits: Option<[u8; 2]>,
     override_mode: Option<[u8; 2]>,
     levels: [u8; 2],
+    after_levels: Option<(u8, Drift)>,
     ids: [u8; 2],
     writes: Vec<Vec<u8>>,
     fail: usize,
@@ -60,6 +62,7 @@ impl Default for Fans {
             adapter_after_manual_limits: None,
             override_mode: None,
             levels: [1, 1],
+            after_levels: None,
             ids: [1, 2],
             writes: vec![],
             fail: 0,
@@ -134,7 +137,16 @@ impl Transport for Ec {
                     ec.adapter = rating;
                 }
             }
-            (13, 135, 3) => r[10] = ec.levels[idx],
+            (13, 135, 3) => {
+                r[10] = ec.levels[idx];
+                if let Some((left, change)) = ec.after_levels.take() {
+                    if left == 1 {
+                        change(&mut ec);
+                    } else {
+                        ec.after_levels = Some((left - 1, change));
+                    }
+                }
+            }
             (13, 136, 3) => r[10] = [32, 37][idx],
             (13, 2, 4) if ec.paired => {
                 let requested = [b[10], b[11]];
@@ -880,6 +892,35 @@ fn custom_validates_single_high_and_max_at_every_step_in_both_directions() -> Re
                 assert_eq!(ec.borrow().levels, goal);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_rechecks_the_other_level_last_after_slow_adapter_or_firmware_checks() -> Result<()> {
+    // The first two level reads still match the reviewed pair. Simulate
+    // another controller changing the board before our edit is sent.
+    let faults: [(u16, usize, u8, Drift); 7] = [
+        (0x02c5, 0, 3, |ec| ec.levels[1] = 2),
+        (0x02c6, 1, 3, |ec| ec.levels[0] = 2),
+        (0x02e0, 0, 2, |ec| ec.mode.fill([0, 0])),
+        (0x02b7, 0, 2, |ec| ec.power |= MAX_FAN),
+        (0x02c7, 1, 2, |ec| ec.levels[1] = 4),
+        (0x02e1, 0, 2, |ec| ec.ids.swap(0, 1)),
+        (0x0245, 1, 2, |ec| ec.unsupported = Some(0x87)),
+    ];
+    for (pid, edited, reads, change) in faults {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([4, 0]);
+        let old = read_with(&mut link, ac)?;
+        let mut new = old;
+        new.levels.as_mut().unwrap()[edited] = 2;
+        old.validate_change(new)?;
+        ec.borrow_mut().after_levels = Some((reads, change));
+        assert!(change_with(&mut link, ac, old, new).is_err(), "{pid:04X}");
+        assert!(ec.borrow().after_levels.is_none());
+        assert!(ec.borrow().writes.is_empty(), "{pid:04X}");
     }
     Ok(())
 }

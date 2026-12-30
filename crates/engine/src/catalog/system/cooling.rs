@@ -1019,11 +1019,31 @@ fn restore(link: &mut Link, power: Power, old: Setting, new: Setting, touched: [
     })
     .len()
 }
+const CHANGED: &str = "Fan settings changed. Refresh before applying this edit.";
+
+// Adapter negotiation and firmware checks can outlast an external mode
+// switch. Check the live selectors after those waits. Read the opposing
+// level last so a switch to High cannot rely on a stale lower value.
+fn confirm_levels(link: &mut Link, old: Setting, pair: [u8; 2], edited: usize) -> Result<()> {
+    let ids = read_ids(link)?;
+    ensure!(ids == old.fans.map(|f| f.id), CHANGED);
+    for id in ids.into_iter().filter(|id| *id != 0) {
+        ensure!(read_mode(link, id)? == (old.code, old.fixed()), CHANGED);
+    }
+    if supports_max_fan(old.pid) {
+        ensure!(super::get_byte(link, 15)? & MAX_FAN == 0, CHANGED);
+    }
+    for i in [edited, 1 - edited] {
+        ensure!(read_byte(link, 0x87, i as u8 + 1)? == pair[i], CHANGED);
+    }
+    Ok(())
+}
+
 fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Result<()> {
     old.validate_change(new)?;
     ensure!(
         old.pid == link.pid && read_with(link, power)? == old,
-        "Fan settings changed. Refresh before applying this edit."
+        CHANGED
     );
     if old.max_fan != new.max_fan {
         // Read the whole shared byte on both sides of the final AC check.
@@ -1049,6 +1069,8 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
         let b = new.levels.context("Select CPU or GPU level")?;
         let idx = usize::from(a[0] == b[0]);
         ensure_power(link, power, new)?;
+        confirm_levels(link, old, a, idx)?;
+        ensure!(!power()?, "Power source changed");
         set_byte(link, 7, idx as u8 + 1, b[idx])
             .context("Performance preset could not be confirmed. Refresh before trying again.")?;
         ensure!(
