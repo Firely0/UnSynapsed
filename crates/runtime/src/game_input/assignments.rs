@@ -383,15 +383,23 @@ impl Config {
                 {
                     continue;
                 }
-                // An explicit native key on the secondary layer overrides a
-                // remapped Standard key. An absent assignment inherits it.
+                // An explicit native switch on the secondary layer overrides
+                // a Standard action, including a keymap hold. An absent
+                // assignment inherits it. Pointer codes are not HID usages.
                 let pass = pad_switch(key)
                     && shift
-                    && matches!(standard, Some(Output::Program(_)))
+                    && matches!(standard, Some(Output::Program(_) | Output::Navigate { .. }))
                     && a.name.is_none()
-                    && a.binding.kind == ActionKind::Shortcut
                     && a.binding.mods == 0
-                    && a.binding.value == u16::from(key)
+                    && match a.binding.kind {
+                        ActionKind::Shortcut => a.binding.value == u16::from(key),
+                        ActionKind::Mouse => {
+                            self.requires_physical_buttons()
+                                && pointer::Button::source(key)
+                                && defaults::is_original(p, &b.id, false, a)
+                        }
+                        _ => false,
+                    }
                     && a.binding.encode().is_ok();
                 if !pass && row.original(p, b, shift, a) {
                     continue;
@@ -1109,6 +1117,37 @@ mod tests {
             let active = Config::linked(p, &set, &[], Sources::default())?;
             assert!(active.uses(30) && active.uses(31));
             assert_eq!(active.assignments.routing[&31][1], Some(Output::Original));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shifted_native_dock_button_passes_without_running_its_standard_action() -> Result<()> {
+        use crate::game_keys::pointer::Button;
+        for pid in [0x0025, 0x003f, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut("Default").unwrap();
+            layers[0].insert("Button4".into(), assigned(ActionKind::HyperShift, 1));
+            layers[0].insert("RightClick".into(), assigned(ActionKind::Shortcut, 9));
+            layers[1].insert("RightClick".into(), assigned(ActionKind::Mouse, 2));
+            let c = Config::physical_buttons(p, Some(&set), &[])?;
+            assert!(c.skipped().is_empty(), "{:?}", c.skipped());
+            let mut routing = Routing::configured(&c);
+            let (modifier, key) = (Button::Back as u8, Button::Right as u8);
+            let shift = Some((Change::Consume, None));
+            let native = Some((Change::Pass, None));
+            assert_eq!(routing.route(modifier, true), shift);
+            assert_eq!(routing.route(key, true), native);
+            assert_eq!(routing.route(modifier, false), shift);
+            assert_eq!(routing.route(key, true), native);
+            assert_eq!(routing.route(key, false), native);
+            for down in [true, false] {
+                assert!(matches!(
+                    routing.route(key, down),
+                    Some((Change::Consume, Some(_)))
+                ));
+            }
         }
         Ok(())
     }

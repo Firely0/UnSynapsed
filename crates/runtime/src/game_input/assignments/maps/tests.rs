@@ -93,6 +93,51 @@ fn desktop_keymaps_pin_releases_and_pass_unassigned_keys_through_map_changes() -
 }
 
 #[test]
+fn shifted_native_key_overrides_a_map_hold_even_as_the_only_shifted_action() -> Result<()> {
+    let pid = 0x0207;
+    let p = &PRODUCTS[&pid];
+    let mut set = pad()?;
+    assign(&mut set, "Default", "KEY_Q", Action::Hold(4).binding());
+    assign(
+        &mut set,
+        "Default",
+        "KEY_W",
+        Binding::new(ActionKind::HyperShift),
+    );
+    assign(&mut set, "Work", "KEY_E", key(9));
+    set.entries.get_mut("Default").unwrap()[1].insert(
+        "KEY_Q".into(),
+        Assignment {
+            binding: key(Q.into()),
+            name: None,
+        },
+    );
+    for config in [
+        Config::reviewed(p, Some(&set), &[])?,
+        Config::linked(p, &set, &[], Sources::default())?,
+        Config::shortcut(p, &set, &[], Sources::default())?,
+    ] {
+        assert!(config.skipped().is_empty(), "{:?}", config.skipped());
+        let mut r = Routing::configured(&config);
+        let pass = Some((Change::Pass, None));
+        let consume = Some((Change::Consume, None));
+        assert_eq!(r.route(W, true), consume);
+        assert_eq!(r.route(Q, true), pass);
+        assert_eq!(r.maps[&pid].current(), 1);
+        assert_eq!(r.route(W, false), consume);
+        assert_eq!(r.route(Q, true), pass);
+        assert_eq!(r.route(Q, false), pass);
+        assert_eq!(r.maps[&pid].current(), 1);
+        assert_eq!(r.route(Q, true), consume);
+        assert_eq!(r.maps[&pid].current(), 4);
+        assert_eq!(r.route(Q, false), consume);
+        assert_eq!(r.maps[&pid].current(), 1);
+        assert!(r.held.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn permanent_choice_supersedes_holds_and_steps_follow_surviving_numbers() -> Result<()> {
     let p = &PRODUCTS[&0x207];
     let mut set = pad()?;

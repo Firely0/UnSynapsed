@@ -1462,20 +1462,29 @@ impl App {
             );
         }
         let active = self.library.products.get(&p.model);
-        let layer = active
-            .and_then(|v| v.entries.get(profile.unwrap_or(&v.selected)))
-            .map(|v| &v[usize::from(shift)]);
+        let layers = active.and_then(|v| v.entries.get(profile.unwrap_or(&v.selected)));
+        let layer = layers.map(|v| &v[usize::from(shift)]);
         let dynamic = active
             .filter(|_| !shift)
             .and_then(|s| s.preferences.get(profile.unwrap_or(&s.selected)))
             .and_then(crate::game_keys::depth::Mappings::get);
         let audio = headset::input(p, &key.id);
+        let local_layer = shift
+            && (crate::product::keymaps::desktop(p.model)
+                || crate::game_keys::mouse_ports::physical_only(p, key));
+        let local_override = local_layer
+            && layers
+                .and_then(|v| v[0].get(&key.id))
+                .is_some_and(|a| !row.original(p, key, false, a));
         let custom = layer.and_then(|map| map.get(&key.id)).filter(|a| {
-            audio.is_none() && (inputs::route(p, key).is_some() || !row.original(p, key, shift, a))
+            audio.is_none()
+                && (local_override
+                    || inputs::route(p, key).is_some()
+                    || !row.original(p, key, shift, a))
         });
         if shift
             && custom.is_none()
-            && inputs::route(p, key).is_some_and(|r| r.local_layers(p.model))
+            && (local_layer || inputs::route(p, key).is_some_and(|r| r.local_layers(p.model)))
         {
             // Unassigned keys keep their Standard command while held.
             let (label, _, kind) = self.action_at(p, key, false, profile);
@@ -3826,6 +3835,55 @@ mod tests {
             }
         };
         app
+    }
+
+    #[test]
+    fn desktop_layers_show_inherited_actions_and_explicit_native_overrides() {
+        use crate::bindings::keymaps::Action;
+        for (pid, id) in [(0x0207, "KEY_Q"), (0x003f, "RightClick"), (0x003e, "KEY_1")] {
+            let p = &PRODUCTS[&pid];
+            let key = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+            let mut app = App::workspace(&Context::default());
+            app.product.select(p);
+            let standard = Assignment {
+                binding: if pid == 0x0207 {
+                    Action::Hold(4).binding()
+                } else {
+                    Binding {
+                        value: 9,
+                        ..Binding::new(ActionKind::Shortcut)
+                    }
+                },
+                name: None,
+            };
+            let native = Assignment {
+                binding: crate::product::defaults::binding(pid, id, false).unwrap(),
+                name: None,
+            };
+            app.library
+                .products
+                .entry(pid)
+                .or_default()
+                .entries
+                .get_mut("Default")
+                .unwrap()[0]
+                .insert(id.into(), standard);
+            let (name, changed, kind) = app.action_at(p, key, false, None);
+            assert!(changed);
+            assert_eq!(app.action_at(p, key, true, None), (name, false, kind));
+            app.library
+                .products
+                .get_mut(&pid)
+                .unwrap()
+                .entries
+                .get_mut("Default")
+                .unwrap()[1]
+                .insert(id.into(), native.clone());
+            let (name, changed, _) = app.action_at(p, key, true, None);
+            assert_eq!(name, assignment_text(&native, p));
+            assert!(changed);
+            assert!(app.pending.is_none() && app.playback.is_empty());
+        }
     }
 
     #[test]

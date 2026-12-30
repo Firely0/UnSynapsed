@@ -415,6 +415,8 @@ A keymap is a set of assignments inside a keypad profile. Import keeps the activ
 
 Under **Local key playback**, choose a program and **Enable for this session**, or review the profile in **Linked Games**. The program must have focus. The review includes assignments from every map that a switch can reach. On Windows, macOS and X11, matching keys on other keyboards can also trigger them. Wayland uses the selected inputs. These [classic keypads](legacy-usb.md#laptops-keyboard-docks-and-keypads) keep the maps in UnSynapsed. Switching leaves the device indicators and stored settings alone.
 
+On these five models an unassigned **Hypershift** key inherits its **Standard** action. If **Q** switches maps and you want to type **Q** while holding Hypershift, assign **Q** to that same key on the **Hypershift** layer.
+
 When **Read keymaps** appears next to the active slot, use it to list existing maps. **Switch keymap** changes the active map in standalone mode. A confirmed profile save links the local profile to that slot and map. Switching back selects the linked local profile. A map without a link leaves your editor selection unchanged. Review the map number and assignments before saving. Importing alone never creates or switches maps on the device.
 
 ### Sensitivity shortcuts
