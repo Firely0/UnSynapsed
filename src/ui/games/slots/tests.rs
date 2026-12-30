@@ -29,11 +29,30 @@ fn connect(app: &mut App, pid: u16) -> Reader {
 #[test]
 fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval()
 -> anyhow::Result<()> {
+    same_slot_scenarios(&[
+        "return", "newer", "manual", "revoked", "replug", "slot", "nested",
+    ])
+}
+
+#[test]
+fn same_slot_return_rechecks_stage_options_even_when_dpi_is_unchanged() -> anyhow::Result<()> {
+    same_slot_scenarios(&["table", "metadata"])
+}
+
+#[test]
+fn editor_selection_survives_game_exit_and_late_switch_replies() -> anyhow::Result<()> {
+    same_slot_scenarios(&["editor", "queued", "entry_pending", "return_pending"])
+}
+
+#[test]
+fn dispatched_return_rechecks_saved_stage_options_and_approval() -> anyhow::Result<()> {
+    same_slot_scenarios(&["pending_metadata", "pending_revoke", "pending_other"])
+}
+
+fn same_slot_scenarios(cases: &[&str]) -> anyhow::Result<()> {
     use crate::catalog::{PRODUCTS, Value};
     use crate::worker::script::same_slot_overlay;
-    for case in [
-        "return", "newer", "manual", "revoked", "replug", "slot", "nested",
-    ] {
+    for &case in cases {
         let dir = tempfile::tempdir()?;
         with_library_root(dir.path(), || -> anyhow::Result<()> {
             let mut app = App::workspace(&Context::default());
@@ -48,6 +67,7 @@ fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval(
             let set = library.products.entry(model).or_default();
             set.onboard.insert(1, "Default".into());
             set.entries.insert("Desktop".into(), Default::default());
+            set.entries.insert("Other".into(), Default::default());
             set.selected = "Desktop".into();
             set.settings
                 .entry("Desktop".into())
@@ -55,7 +75,43 @@ fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval(
                 .entry(pid)
                 .or_default()
                 .insert("DPI".into(), Value::Dpi(1200, 1200));
+            if matches!(case, "metadata" | "table" | "pending_metadata") {
+                set.settings
+                    .get_mut("Desktop")
+                    .unwrap()
+                    .get_mut(&pid)
+                    .unwrap()
+                    .insert(
+                        "DPI stages".into(),
+                        Value::Stages {
+                            active: 1,
+                            count: 2,
+                            dpi: [[1200, 1200], [2400, 2400], [0; 2], [0; 2], [0; 2]],
+                        },
+                    );
+                set.stage_options
+                    .entry("Desktop".into())
+                    .or_default()
+                    .insert(
+                        pid,
+                        crate::product::StageOptions {
+                            split: vec![false, false],
+                            ..Default::default()
+                        },
+                    );
+            }
             app.commit_library(library)?;
+            let verify_editor = |app: &App| -> anyhow::Result<()> {
+                assert_eq!(app.library.products[&model].selected, "Other");
+                assert_eq!(
+                    Library::load(route(app.pid).model)?.products[&model].selected,
+                    "Other"
+                );
+                assert!(app.games.pending_overlay(model).is_none());
+                assert_eq!(app.active_catalog_slot(pid), Some(1));
+                assert!(!app.live_catalog_profile(pid));
+                Ok(())
+            };
             app.catalog_slot(pid, 1, Some(key(1)));
             let plan = app.manual_plan(p, "Desktop")?.unwrap();
             assert!(
@@ -108,12 +164,37 @@ fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval(
                 assert_eq!(exit.slot, key(1));
                 assert!(copy.pending_overlay(model).is_some());
             }
+            if case == "entry_pending" {
+                app.preview_catalog_profile(p, "Other");
+            }
             script.deliver(Some(id), Reply::Switched(Ok(result)));
             app.replies();
+            if case == "entry_pending" {
+                verify_editor(&app)?;
+                app.games.active.clear();
+                assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
             assert!(!app.live_catalog_profile(pid));
             assert_eq!(app.library.products[&model].selected, "Default");
             assert!(script.next_request().is_none());
+            let change_metadata = |app: &mut App| -> anyhow::Result<()> {
+                let mut edited = app.library.clone();
+                edited
+                    .products
+                    .get_mut(&model)
+                    .unwrap()
+                    .stage_options
+                    .get_mut("Desktop")
+                    .unwrap()
+                    .get_mut(&pid)
+                    .unwrap()
+                    .split[1] = true;
+                app.commit_library(edited)
+            };
             match case {
+                "metadata" => change_metadata(&mut app)?,
+                "editor" => app.preview_catalog_profile(p, "Other"),
                 "manual" => app.games.manual(model),
                 "newer" => {
                     app.library
@@ -140,6 +221,11 @@ fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval(
             }
             app.games.active.clear();
             let mut actions = app.next_game_slots();
+            if case == "editor" {
+                verify_editor(&app)?;
+                assert!(actions.is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
             if case == "manual" {
                 assert!(actions.is_empty());
                 return Ok(());
@@ -148,8 +234,25 @@ fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval(
             let back = actions.remove(0);
             assert_eq!(back.origin, Origin::Restore);
             assert_eq!(back.from.as_ref(), Some(&back.slot));
+            if case == "queued" {
+                app.request_switch(back);
+                assert!(app.switching_busy());
+                app.preview_catalog_profile(p, "Other");
+                verify_editor(&app)?;
+                assert!(!app.switching_busy() && script.next_request().is_none());
+                return Ok(());
+            }
             app.begin_switch(back);
-            if !matches!(case, "return" | "nested") {
+            if !matches!(
+                case,
+                "return"
+                    | "nested"
+                    | "table"
+                    | "return_pending"
+                    | "pending_metadata"
+                    | "pending_revoke"
+                    | "pending_other"
+            ) {
                 assert!(
                     script.next_request().is_none(),
                     "{case} should cancel the return"
@@ -161,10 +264,50 @@ fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval(
                 panic!("expected return")
             };
             assert_eq!(arrival, Some(unit));
+            match case {
+                "pending_metadata" => change_metadata(&mut app)?,
+                "pending_revoke" => app.clear_resume(pid),
+                "pending_other" => {
+                    let mut edited = app.library.clone();
+                    edited
+                        .products
+                        .get_mut(&model)
+                        .unwrap()
+                        .settings
+                        .entry("Other".into())
+                        .or_default()
+                        .entry(pid)
+                        .or_default()
+                        .insert("DPI".into(), Value::Dpi(1500, 1500));
+                    app.commit_library(edited)?;
+                }
+                _ => {}
+            }
+            if matches!(case, "pending_metadata" | "pending_revoke") {
+                let error = crate::worker::script::cancelled_same_slot_overlay(unit, ticket)
+                    .err()
+                    .expect("stale approvals must cancel before opening live settings");
+                assert_eq!(error.to_string(), "The active local profile changed");
+                script.deliver(Some(id), Reply::Switched(Err(error.to_string())));
+                app.replies();
+                assert!(app.games.pending_overlay(model).is_none());
+                assert!(!app.live_catalog_profile(pid));
+                assert_eq!(app.library.products[&model].selected, "Default");
+                assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
             let result = same_slot_overlay(unit, ticket)?;
             assert!(result.overlay.as_ref().is_some_and(|o| o.restored()));
+            if case == "return_pending" {
+                app.preview_catalog_profile(p, "Other");
+            }
             script.deliver(Some(id), Reply::Switched(Ok(result)));
             app.replies();
+            if case == "return_pending" {
+                verify_editor(&app)?;
+                assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
             assert_eq!(app.library.products[&model].selected, "Desktop");
             assert_eq!(app.live_button_owner(pid), Some("Desktop"));
             assert!(app.live_catalog_profile(pid));

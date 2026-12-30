@@ -6,6 +6,20 @@ use crate::catalog::units::Unit;
 /// Exercise the real handover against a synthetic factory slot. The only
 /// permitted write is live DPI. No worker, discovery or device handle.
 pub fn same_slot_overlay(unit: Unit, ticket: profiles::Switch) -> Result<profiles::Switched> {
+    let count = if ticket.from.is_none() { 4 } else { 2 };
+    run_same_slot(unit, ticket, count)
+}
+
+/// A cancelled return may inspect the slot but must never open a live control.
+pub fn cancelled_same_slot_overlay(
+    unit: Unit,
+    ticket: profiles::Switch,
+) -> Result<profiles::Switched> {
+    assert!(ticket.from.is_some());
+    run_same_slot(unit, ticket, 1)
+}
+
+fn run_same_slot(unit: Unit, ticket: profiles::Switch, count: usize) -> Result<profiles::Switched> {
     use crate::link::{Link, Transport};
     use std::{cell::RefCell, rc::Rc};
     use unsynapsed_engine::simulation::{mock_with_inventory, with_control_links};
@@ -28,7 +42,6 @@ pub fn same_slot_overlay(unit: Unit, ticket: profiles::Switch) -> Result<profile
         ..Default::default()
     };
     let io = Rc::new(RefCell::new(mock_with_inventory().io));
-    let count = if ticket.from.is_none() { 4 } else { 2 };
     let links = (0..count)
         .map(|_| Link {
             pid,

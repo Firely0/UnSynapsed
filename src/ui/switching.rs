@@ -96,10 +96,17 @@ struct Cycle {
     arrival: Option<crate::catalog::units::Unit>,
 }
 
+struct PendingSwitch {
+    selection: Selection,
+    // A late hardware reply still updates the observed slot. It cannot
+    // replace a newer profile choice saved for editing.
+    keep_editor: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     queue: VecDeque<Selection>,
-    active: Option<Selection>,
+    active: Option<PendingSwitch>,
     cycle: Option<Cycle>,
     scene: Option<(Selection, std::time::Instant)>,
     pub(super) observed: std::collections::BTreeMap<u16, u8>,
@@ -116,6 +123,18 @@ pub(super) struct State {
 }
 
 impl State {
+    fn editor_selected(&mut self, model: u16) {
+        let automatic = |s: &Selection| {
+            s.model == model && matches!(s.origin, Origin::Game(_) | Origin::Restore)
+        };
+        self.queue.retain(|s| !automatic(s));
+        if let Some(active) = &mut self.active
+            && automatic(&active.selection)
+        {
+            active.keep_editor = true;
+        }
+    }
+
     // Only the local alias follows a rename. The worker's original name
     // identifies the live bank until the next confirmed activation.
     pub(super) fn rename_local(&mut self, group: profiles::Group, old: &str, name: &str) {
@@ -159,7 +178,7 @@ impl State {
         self.observed.remove(&pid);
         self.identities.remove(&pid);
         self.queue.retain(|item| item.pid != pid);
-        if self.active.as_ref().is_some_and(|s| s.pid == pid) {
+        if self.active.as_ref().is_some_and(|s| s.selection.pid == pid) {
             self.active = None;
         }
         if self.scene.as_ref().is_some_and(|(s, _)| s.pid == pid) {
@@ -668,6 +687,12 @@ impl App {
         if next != self.library && !self.update_library(next) {
             return false;
         }
+        if edit_locally {
+            // The saved selection also changes when its product page is
+            // closed. Cancel pending game returns before they can replace it.
+            self.games.manual(p.model);
+            self.switching.editor_selected(p.model);
+        }
         if !self.stop_playback(p.pid) {
             return false;
         }
@@ -924,13 +949,20 @@ impl App {
                     &s.name
                 }
             );
-            self.switching.active = Some(s);
+            self.switching.active = Some(PendingSwitch {
+                selection: s,
+                keep_editor: false,
+            });
         } else if s.origin == Origin::Restore {
             self.games.end_return(s.model);
         }
     }
     pub(super) fn switched(&mut self, result: Result<Switched, String>) {
-        let Some(s) = self.switching.active.take() else {
+        let Some(PendingSwitch {
+            selection: s,
+            keep_editor,
+        }) = self.switching.active.take()
+        else {
             return;
         };
         let returning =
@@ -974,9 +1006,12 @@ impl App {
         {
             self.studio.switching(s.model, s.pid);
         }
-        if result.overlay.as_ref().is_some_and(|overlay| {
-            overlay.restored() != returning || !self.current_overlay(overlay, s.pid)
-        }) {
+        if let Some(overlay) = &result.overlay
+            && (keep_editor
+                || overlay.restored() != returning
+                || !self.current_overlay(overlay, s.pid))
+        {
+            overlay.revoke();
             result.overlay = None;
             result.warning = Some("The local profile changed. Go back and review it again.".into());
         }
@@ -986,7 +1021,9 @@ impl App {
             .filter(|overlay| overlay.restored())
             .and_then(|overlay| overlay.plan().selection())
             .map(str::to_owned);
-        self.games.confirmed(&s, &result);
+        if !keep_editor {
+            self.games.confirmed(&s, &result);
+        }
         if matches!(s.origin, Origin::Manual | Origin::Shortcut(..)) {
             self.remember_stored(&s, result.selected.clone());
         }
@@ -1011,7 +1048,9 @@ impl App {
                     && set.onboard.get(&s.slot.id) == Some(&s.name)
                     && set.entries.contains_key(&s.name)
                 {
-                    set.selected = s.name.clone();
+                    if !keep_editor {
+                        set.selected = s.name.clone();
+                    }
                     if !onboard::bluetooth(s.pid) {
                         set.stored_slots.insert(s.slot.id, result.selected.clone());
                     }
@@ -1024,7 +1063,7 @@ impl App {
                 if next != self.library {
                     self.update_library(next);
                 }
-                if self.product.opened(s.pid) {
+                if !keep_editor && self.product.opened(s.pid) {
                     self.product.preview = resumed.is_some();
                     self.product.edit_locally = false;
                     self.product.selected_catalog_profile();

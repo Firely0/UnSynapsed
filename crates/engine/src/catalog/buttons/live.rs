@@ -531,13 +531,14 @@ impl Active {
         Ok(())
     }
     fn write(&mut self, keys: Vec<Key>, previous: &[Change]) -> Result<Vec<Change>> {
-        self.write_checked(keys, previous, None)
+        self.write_checked(keys, previous, None, || Ok(()))
     }
     fn write_checked(
         &mut self,
         keys: Vec<Key>,
         previous: &[Change],
         returning: Option<&[Change]>,
+        approved: impl Fn() -> Result<()>,
     ) -> Result<Vec<Change>> {
         self.guard()?;
         let ids = mouse_inventory(&mut self.link, MOUSE).context(Step::Inventory)?;
@@ -634,6 +635,7 @@ impl Active {
             if !self.current() {
                 break;
             }
+            approved()?;
             // A failed preflight or a receiver refusal owns nothing. Keep
             // the original on any attempted SET, even on a lost reply.
             let sibling = write.sibling;
@@ -645,6 +647,7 @@ impl Active {
             result.context(Step::Write)?;
         }
         self.guard()?;
+        approved()?;
         Ok(owned)
     }
 }

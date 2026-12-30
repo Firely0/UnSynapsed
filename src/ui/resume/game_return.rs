@@ -26,8 +26,22 @@ impl App {
             set.entries.get(name)?,
             set.preferences.get(name),
             set.settings.get(name),
+            set.stage_options.get(name),
             self.local_approvals().get(&pid),
         ))
+    }
+
+    // A queued return shares its cancellation token with the worker. An
+    // edit can arrive after dispatch and before the slot is confirmed.
+    pub(in crate::ui) fn recheck_game_returns(&self) {
+        for held in self.games.pending_overlays() {
+            let plan = held.plan();
+            let revision = self
+                .hardware
+                .arrival(plan.pid)
+                .and_then(|unit| self.overlay_revision(plan, unit));
+            held.retain_revision(revision);
+        }
     }
 
     pub(in crate::ui) fn game_overlay(&self, pid: u16) -> Option<Box<Overlay>> {

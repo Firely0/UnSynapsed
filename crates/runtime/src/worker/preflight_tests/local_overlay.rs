@@ -11,10 +11,21 @@ use std::cell::Cell;
 
 const PID: u16 = 0xa7;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Stable,
+    Edited,
+    CancelOnSelect,
+    CancelOnRead,
+}
+use Scenario::*;
+
 struct Mouse {
     inner: Box<dyn Transport>,
     dpi: Rc<Cell<u16>>,
     writes: Rc<RefCell<Vec<u16>>>,
+    scenario: Scenario,
+    cancel: Rc<RefCell<Option<Box<Overlay>>>>,
     response: [u8; 90],
 }
 impl Transport for Mouse {
@@ -29,6 +40,13 @@ impl Transport for Mouse {
             }
             (5, 4) => self.dpi.set(800),
             (_, op) => assert!(op >= 128, "unexpected write"),
+        }
+        if matches!(
+            (self.scenario, packet[6], packet[7]),
+            (CancelOnSelect, 5, 4) | (CancelOnRead, 4, 0x85)
+        ) && let Some(held) = self.cancel.borrow_mut().take()
+        {
+            held.revoke();
         }
         self.inner.send(packet)?;
         self.response = self.inner.recv()?;
@@ -47,6 +65,20 @@ impl Transport for Mouse {
 
 #[test]
 fn linked_slot_returns_the_verified_live_dpi_once_unless_an_owner_changed_it() -> Result<()> {
+    verify_returns(&[(1, Stable), (2, Stable), (1, Edited)])
+}
+
+#[test]
+fn a_return_revoked_during_slot_confirmation_skips_live_dpi() -> Result<()> {
+    verify_returns(&[(2, CancelOnSelect)])
+}
+
+#[test]
+fn a_return_revoked_during_the_dpi_read_skips_the_write() -> Result<()> {
+    verify_returns(&[(1, CancelOnRead)])
+}
+
+fn verify_returns(cases: &[(u8, Scenario)]) -> Result<()> {
     let p = &PRODUCTS[&PID];
     let mut set = Profiles::default();
     set.entries.insert("Local".into(), Default::default());
@@ -57,17 +89,20 @@ fn linked_slot_returns_the_verified_live_dpi_once_unless_an_owner_changed_it() -
         .or_default()
         .insert("DPI".into(), Value::Dpi(1200, 1200));
     let plan = live::Plan::manual(p, &set, "Local", None, Some(1), &[], false)?.unwrap();
-    for (target, edit) in [(1, false), (2, false), (1, true)] {
+    for &(target, scenario) in cases {
         let unit = Unit::new(PID, b"left", 1);
         let active = Rc::new(Cell::new(1));
         let dpi = Rc::new(Cell::new(800));
         let writes = Rc::new(RefCell::new(Vec::new()));
+        let cancel = Rc::new(RefCell::new(None));
         let link = || Link {
             pid: PID,
             io: Box::new(Mouse {
                 inner: two_slot_mouse(active.clone(), false).io,
                 dpi: dpi.clone(),
                 writes: writes.clone(),
+                scenario,
+                cancel: cancel.clone(),
                 response: [0; 90],
             }),
         };
@@ -103,24 +138,38 @@ fn linked_slot_returns_the_verified_live_dpi_once_unless_an_owner_changed_it() -
         assert!(held.matches(unit, None, [5; 32]));
         assert!(!held.matches(unit, None, [6; 32]));
         assert!(!held.matches(Unit::new(PID, b"left", 2), None, [5; 32]));
-        if edit {
+        if scenario == Edited {
             dpi.set(1000);
         }
+        if matches!(scenario, CancelOnSelect | CancelOnRead) {
+            *cancel.borrow_mut() = Some(held.clone());
+        }
         let restore = job(1, Some(result.selected), Some(held.clone()));
-        let count = if target == 1 { 2 } else { 3 };
+        let count = if target == 1 || scenario == CancelOnSelect {
+            2
+        } else {
+            3
+        };
         let back = with_control_links((0..count).map(|_| link()).collect(), || {
             worker.switch_profile(restore.clone())
         })?;
         assert_eq!(active.get(), 1);
-        assert_eq!(back.warning.is_some(), edit);
-        assert_eq!(back.overlay.is_some_and(|o| o.restored()), !edit);
-        assert_eq!(worker.extra.local.contains_key(&PID), !edit);
-        assert_eq!(dpi.get(), if edit { 1000 } else { 1200 });
-        let expected = match (target, edit) {
-            (1, true) => vec![1200, 800],
-            (1, false) => vec![1200, 800, 1200],
-            _ => vec![1200, 1200],
+        assert!(cancel.borrow().is_none());
+        assert_eq!(back.warning.is_some(), scenario != Stable);
+        assert_eq!(
+            back.overlay.is_some_and(|o| o.restored()),
+            scenario == Stable
+        );
+        assert_eq!(worker.extra.local.contains_key(&PID), scenario == Stable);
+        let (final_dpi, expected) = match (target, scenario) {
+            (1, Edited) => (1000, vec![1200, 800]),
+            (1, Stable) => (1200, vec![1200, 800, 1200]),
+            (2, Stable) => (1200, vec![1200, 1200]),
+            (2, CancelOnSelect) => (800, vec![1200]),
+            (1, CancelOnRead) => (800, vec![1200, 800]),
+            _ => panic!("unexpected test case"),
         };
+        assert_eq!(dpi.get(), final_dpi);
         assert_eq!(*writes.borrow(), expected);
         assert!(!held.matches(unit, None, [5; 32]));
         assert!(with_control_links(vec![link()], || worker.switch_profile(restore)).is_err());

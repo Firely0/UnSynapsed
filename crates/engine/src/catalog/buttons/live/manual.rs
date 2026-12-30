@@ -28,6 +28,18 @@ impl Suspended {
     }
 
     pub fn resume(&self, routes: &radio::Routes, selected: &Slot) -> Result<Applied> {
+        self.resume_while(routes, selected, || Ok(()))
+    }
+
+    /// A later user choice can cancel a return during the slot and
+    /// control reads. Check again before each live change.
+    pub fn resume_while(
+        &self,
+        routes: &radio::Routes,
+        selected: &Slot,
+        approved: impl Fn() -> Result<()>,
+    ) -> Result<Applied> {
+        approved()?;
         let original = &self.previous;
         let mut live = original.checked_target(&self.plan, routes, selected)?;
         if let Some(dpi) = original.dpi {
@@ -38,11 +50,16 @@ impl Suspended {
         }
         let result = (|| {
             if !self.plan.keys.is_empty() {
-                live.write_checked(self.plan.keys.clone(), &[], Some(&original.buttons))?;
+                live.write_checked(
+                    self.plan.keys.clone(),
+                    &[],
+                    Some(&original.buttons),
+                    &approved,
+                )?;
             }
             if let Some(dpi) = original.dpi {
                 live.guard()?;
-                dpi.reapply(&mut live.link, original.key.as_ref())
+                dpi.reapply(&mut live.link, original.key.as_ref(), approved)
                     .context(Step::Dpi)?;
             }
             Ok(original.clone())

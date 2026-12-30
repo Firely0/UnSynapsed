@@ -480,6 +480,39 @@ fn a_game_return_requires_every_original_button_and_the_same_plate_and_slot() ->
     Ok(())
 }
 #[test]
+fn cancelling_a_partial_game_return_releases_only_restored_buttons() -> Result<()> {
+    use crate::simulation::with_control_links;
+    let routes = radio::Routes::new();
+    let slot = Slot::named(1, "Default");
+    let (link, device) = mouse();
+    let pid = link.pid;
+    let mut active = BTreeMap::new();
+    let req = request()?;
+    let plan = req.plan.clone();
+    req.apply_on(link, &mut active)?;
+    let again = || Link {
+        pid,
+        io: Box::new(Mouse(device.clone(), [0; 90])),
+    };
+    let value = active.remove(&pid).unwrap();
+    with_control_links(vec![again(), again(), again()], || -> Result<()> {
+        let archived = value.suspend(plan, &routes, &slot)?;
+        value.release(pid, &routes, slot.id)?;
+        assert_eq!(device.borrow().values, [TWO, [0; 7]]);
+        let result = archived.resume_while(&routes, &slot, || {
+            ensure!(device.borrow().writes.len() == 4, "Cancelled");
+            Ok(())
+        });
+        assert!(result.is_err());
+        let state = device.borrow();
+        assert_eq!(state.values, [TWO, [0; 7]]);
+        assert_eq!(state.writes.len(), 6);
+        assert_eq!(state.writes[4], state.writes[5]);
+        Ok(())
+    })
+}
+
+#[test]
 fn switching_local_profiles_restores_the_real_prior_value_and_preserves_an_outside_edit()
 -> Result<()> {
     let (link, device) = mouse();

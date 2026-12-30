@@ -378,6 +378,7 @@ impl App {
             self.macro_library_changed();
         }
         self.library = lib;
+        self.recheck_game_returns();
         self.review_changed_links();
     }
     pub(in crate::ui) fn reload_renamed_switches(&mut self, before: &Library) {

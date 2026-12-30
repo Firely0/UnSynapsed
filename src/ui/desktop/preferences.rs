@@ -1501,7 +1501,12 @@ impl App {
             self.shortcuts.revoke_launches();
         }
         self.desk.hide_notices = data.hide_notices;
+        let approvals_changed = previous.active_profiles != data.active_profiles
+            || previous.local_playback != data.local_playback;
         self.desk.prefs.data = data;
+        if approvals_changed {
+            self.recheck_game_returns();
+        }
     }
 
     pub(in crate::ui) fn offer_tutorial(&mut self, topic: guides::Topic, ui: &Ui) {

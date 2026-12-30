@@ -393,6 +393,7 @@ impl App {
                 self.library = Library::default()
             }
         }
+        self.recheck_game_returns();
     }
     fn resolve_confirmation(&mut self, yes: bool) {
         if yes {

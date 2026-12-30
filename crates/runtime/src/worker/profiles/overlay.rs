@@ -8,8 +8,14 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
+
+// A prepared return cannot be replayed, but the editor can still cancel
+// it while the worker verifies the original slot.
+const AVAILABLE: u8 = 0;
+const PREPARED: u8 = 1;
+const REVOKED: u8 = 2;
 
 #[derive(Clone)]
 enum Stage {
@@ -24,7 +30,7 @@ pub struct Overlay {
     child: Option<(usize, u8)>,
     revision: [u8; 32],
     stage: Stage,
-    consumed: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl std::fmt::Debug for Overlay {
@@ -58,7 +64,7 @@ impl Overlay {
             child,
             revision,
             stage: Stage::Capture(Box::new(plan)),
-            consumed: Arc::default(),
+            state: Arc::new(AtomicU8::new(AVAILABLE)),
         }))
     }
     pub fn plan(&self) -> &live::Plan {
@@ -71,13 +77,20 @@ impl Overlay {
         matches!(self.stage, Stage::Restored(_))
     }
     pub fn revoke(&self) {
-        self.consumed.store(true, Ordering::Release);
+        self.state.store(REVOKED, Ordering::Release);
+    }
+    pub fn retain_revision(&self, revision: Option<[u8; 32]>) {
+        if revision != Some(self.revision) {
+            self.revoke();
+        }
     }
     pub fn matches(&self, unit: Unit, inventory: Option<&Inventory>, revision: [u8; 32]) -> bool {
-        (self.restored() || !self.consumed.load(Ordering::Acquire))
-            && self.unit == unit
-            && Self::slot(self.plan().pid, unit, inventory) == Some(self.child)
+        (self.restored() || self.state.load(Ordering::Acquire) == AVAILABLE)
+            && self.same_device(unit, inventory)
             && self.revision == revision
+    }
+    fn same_device(&self, unit: Unit, inventory: Option<&Inventory>) -> bool {
+        self.unit == unit && Self::slot(self.plan().pid, unit, inventory) == Some(self.child)
     }
     // Returns true only for a restore. A missing permission or a newer
     // activation must stop the switch before it can release any controls.
@@ -93,12 +106,14 @@ impl Overlay {
                 && !ticket.resume_only
                 && ticket.rule.is_none()
                 && pid == self.plan().pid
-                && worker.arrival(pid).is_some_and(|unit| self.matches(
-                    unit,
-                    worker.receiver_slots.get(&unit.pid),
-                    self.revision
-                )),
+                && worker.arrival(pid).is_some_and(|unit| {
+                    self.same_device(unit, worker.receiver_slots.get(&unit.pid))
+                }),
             "The selected device changed. Refresh the device list."
+        );
+        ensure!(
+            self.state.load(Ordering::Acquire) == AVAILABLE,
+            "The active local profile changed"
         );
         let local = worker.extra.local.get(&pid);
         match &self.stage {
@@ -113,7 +128,15 @@ impl Overlay {
                     ticket.from.as_ref() == Some(previous)
                         && &ticket.target == original
                         && local.is_none()
-                        && !self.consumed.swap(true, Ordering::AcqRel),
+                        && self
+                            .state
+                            .compare_exchange(
+                                AVAILABLE,
+                                PREPARED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok(),
                     "The active local profile changed"
                 );
                 Ok(true)
@@ -126,7 +149,13 @@ impl Overlay {
             anyhow::bail!("The active local profile changed")
         };
         ensure!(selected == original, "The active mouse profile changed");
-        let applied = held.resume(&worker.radios, selected)?;
+        let applied = held.resume_while(&worker.radios, selected, || {
+            ensure!(
+                self.state.load(Ordering::Acquire) == PREPARED,
+                "The active local profile changed"
+            );
+            Ok(())
+        })?;
         let plan = held.plan().clone();
         worker.extra.local.insert(plan.pid, applied);
         self.stage = Stage::Restored(Box::new(plan));

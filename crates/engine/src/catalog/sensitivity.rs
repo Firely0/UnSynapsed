@@ -372,9 +372,17 @@ impl LiveDpi {
     }
     /// A game can release the live value without switching slots. Only
     /// reapply the earlier selection over its exact original sensitivity.
-    pub(super) fn reapply(self, link: &mut Link, key: Option<&crate::model::Slot>) -> Result<()> {
+    pub(super) fn reapply(
+        self,
+        link: &mut Link,
+        key: Option<&crate::model::Slot>,
+        approved: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.sensor
-            .set_if(link, self.slot, self.before, self.applied, key, || Ok(true))
+            .set_if(link, self.slot, self.before, self.applied, key, || {
+                approved()?;
+                Ok(true)
+            })
     }
     pub fn apply(link: &mut Link, slot: u8, applied: [u16; 2]) -> Result<Self> {
         let sensor = Sensor::new(link.pid).context("No live sensitivity control")?;

@@ -185,6 +185,9 @@ impl State {
     pub(super) fn pending_overlay(&self, model: u16) -> Option<&Overlay> {
         self.returning.get(&model).map(Box::as_ref)
     }
+    pub(super) fn pending_overlays(&self) -> impl Iterator<Item = &Overlay> {
+        self.returning.values().map(Box::as_ref)
+    }
     pub(super) fn end_return(&mut self, model: u16) {
         if let Some(overlay) = self.returning.remove(&model) {
             overlay.revoke();
