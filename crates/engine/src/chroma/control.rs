@@ -320,6 +320,14 @@ mod tests {
         assert_eq!(read(&mut all), [2, 1, 1, 1, 1, 1, 1, 0]);
         assert_eq!(read(&mut keys), [0; 8]);
         assert_eq!(read(&mut link), [0, 0, 0, 0, 0, 1, 1, 2]);
+        let mut with_docks = inventory();
+        for _ in 0..2 {
+            with_docks.add_endpoint(Kind::Mouse);
+            with_docks.add_endpoint(Kind::Link);
+        }
+        feed.configure(with_docks, &Rules::new());
+        assert_eq!(read(&mut all), [2, 3, 1, 1, 1, 2, 2, 4]);
+        assert_eq!(read(&mut link), [0, 0, 0, 0, 0, 1, 1, 4]);
         feed.configure(Inventory::default(), &Rules::new());
         assert_eq!(read(&mut all), [0; 8]);
         assert!(!feed.snapshot().active());

@@ -2,7 +2,7 @@
 //! independent of the selected tab or the stand's current sensor state.
 use super::*;
 use crate::catalog::levels::{Flow, outputs::routing::Command};
-use config::{Item, effect_name};
+use config::{Item, Quick, effect_name};
 use std::sync::mpsc::{self, Receiver};
 
 const SIDES: [&str; 2] = ["Lifting a headset", "Placing a headset back"];
@@ -381,6 +381,17 @@ fn audio(
     }
 }
 
+fn quick_picker(ui: &mut Ui, l: &mut Light) {
+    ComboBox::from_id_salt("quick")
+        .width(ui.available_width())
+        .selected_text(tr(effect_name(l.effect)))
+        .show_ui(ui, |ui| {
+            for q in Quick::choices() {
+                ui.selectable_value(&mut l.effect, q.id, tr(q.name));
+            }
+        });
+}
+
 fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
     let initial = || Action::Quick {
         light: Light {
@@ -434,16 +445,7 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
         }
         Some(Action::Quick { light: l, sync }) => {
             if l.effect != 0 {
-                ComboBox::from_id_salt("quick")
-                    .width(ui.available_width())
-                    .selected_text(tr(effect_name(l.effect)))
-                    .show_ui(ui, |ui| {
-                        for e in [4, 3, 10, 2, 6, 11, 1, 8] {
-                            if e != 10 || crate::meter::AVAILABLE {
-                                ui.selectable_value(&mut l.effect, e, tr(effect_name(e)));
-                            }
-                        }
-                    });
+                quick_picker(ui, l);
                 if l.effect == 2 {
                     ui.checkbox(&mut l.random, tr("Random color"));
                 } else {
@@ -501,7 +503,9 @@ impl App {
                 Action::Scene(name) => {
                     self.saved_scenes().contains_key(name) || self.timelines().contains_key(name)
                 }
-                Action::Quick { light, .. } => light.effect != 10 || crate::meter::AVAILABLE,
+                Action::Quick { light, .. } => {
+                    Quick::for_light(*light).is_some_and(Quick::available)
+                }
                 Action::Endpoint(k, _) => item
                     .kind
                     .flow()
@@ -644,5 +648,103 @@ impl App {
         {
             self.shortcuts.stand.editor = Some(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starlight_saves_on_both_edges_without_changing_the_other_action_or_general_studio() {
+        let light = Light {
+            effect: 11,
+            level: 76,
+            speed: 3,
+            ..Default::default()
+        };
+        let action = Action::Quick { light, sync: true };
+        assert!(!light.valid_scene());
+        for event in [StandEvent::Lift, StandEvent::Return] {
+            let i = event.index();
+            let other = 1 - i;
+            let mut item = Item::empty(Kind::Chroma);
+            item.events[other] = Some(Action::Scene("Save".into()));
+            let mut edit = Editor::open("Desk".into(), item.clone(), true);
+            edit.item.events[i] = Some(action.clone());
+            // Cancelling or unchecking this event keeps the existing scene.
+            assert_eq!(edit.old.as_ref(), Some(&item));
+            assert_eq!(edit.saved(), Some(item.clone()));
+            edit.active[i] = true;
+            let rules = Rules(vec![edit.saved().unwrap()]);
+            let id = hash(&rules).unwrap();
+            let book = Book(BTreeMap::from([(id.clone(), rules)]));
+            let restored: Book =
+                serde_json::from_slice(&serde_json::to_vec(&book).unwrap()).unwrap();
+            assert_eq!(book, restored);
+            assert!(restored.valid());
+            let entry = &restored.0[&id];
+            assert_eq!(entry.actions(event).next(), Some((Kind::Chroma, &action)));
+            assert_eq!(entry.0[0].events[other], item.events[other]);
+        }
+        for bad in [
+            Light { speed: 0, ..light },
+            Light { speed: 4, ..light },
+            Light {
+                level: 101,
+                ..light
+            },
+            Light {
+                random: true,
+                ..light
+            },
+            Light {
+                playback: crate::studio::Playback {
+                    fps: 15,
+                    ..Default::default()
+                },
+                ..light
+            },
+        ] {
+            assert!(
+                !Action::Quick {
+                    light: bad,
+                    sync: true
+                }
+                .fits(Kind::Chroma, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn stand_picker_localizes_starlight_at_narrow_width() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let mut light = Light {
+            effect: 11,
+            ..Default::default()
+        };
+        let before = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            let out = offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 180.))),
+                    ..Default::default()
+                },
+                |ui| quick_picker(ui, &mut light),
+            );
+            let name = Action::Quick { light, sync: false }.title();
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == name && t.visual_bounding_rect().right() <= 240.)),
+                "{language:?}: {name}");
+            assert_eq!(name, tr("Starlight"));
+            if language == Language::Japanese {
+                assert_eq!(name, "スターライト");
+            }
+        }
+        before.activate();
     }
 }

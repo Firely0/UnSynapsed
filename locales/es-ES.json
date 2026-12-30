@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "Este preajuste abarca ambas capas. Usa «Perfiles integrados» para guardarlo en el dispositivo.",
   "This preset is fixed": "Este preajuste no se puede modificar",
   "This preset is local. Select a device preset to change the onboard EQ.": "Este preajuste es local. Elige un preajuste del dispositivo para cambiar el ecualizador integrado.",
+  "This preset lets you change Wave speed only.": "Este efecto predefinido solo permite ajustar la velocidad de la onda.",
   "This profile has no hardware interruption tables": "Este perfil no tiene tablas de interrupción de hardware",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "Este perfil tiene cambios sin guardar. Para conservarlos, cancela y guarda una copia con otro nombre.",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "Este perfil incluye la iluminación. Para guardarlo en el dispositivo, activa «Gestionar iluminación de dispositivos» en Ajustes.",

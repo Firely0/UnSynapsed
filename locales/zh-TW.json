@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "此預設組合涵蓋兩個層級。請使用「內建設定檔」將它儲存至裝置。",
   "This preset is fixed": "此預設值無法修改",
   "This preset is local. Select a device preset to change the onboard EQ.": "這是本機預設組合。若要變更內建等化器，請選取裝置上的預設組合。",
+  "This preset lets you change Wave speed only.": "此預設只能調整波浪速度。",
   "This profile has no hardware interruption tables": "此設定檔沒有硬體中斷表",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "此設定檔有未儲存的變更。若要保留變更，請取消並以其他名稱儲存副本。",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "此設定檔包含燈光設定。若要儲存至裝置，請在「設定」中啟用「管理裝置燈光」。",

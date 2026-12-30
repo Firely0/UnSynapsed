@@ -4,6 +4,7 @@ use crate::catalog::scenes::{AmbientBatch, Bank, ambient};
 use crate::link::commands as cmd;
 use crate::studio::{Program, Request};
 mod game;
+pub use game::GameSource;
 mod playback;
 use crate::{device::effect_data, link::Link, meter, model::*};
 use anyhow::{Context, Result, ensure};
@@ -610,8 +611,15 @@ impl LiveEffects {
         {
             return Ok(quiet_after_frame(0, false));
         }
-        let (slot, verified_now) = match self.live_slot(l) {
-            Ok(slot) => slot,
+        let (slot, verified_now) = match self.game_slot(l) {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
+                // A recognized sleeping child keeps its claim, without
+                // probing its sensor or touching the live registers.
+                self.invalidate();
+                self.interrupt_ambient(None, None);
+                return Ok(quiet_after_frame(0, false));
+            }
             Err(e) => {
                 self.invalidate();
                 // A disconnected transport may now point to a different device.

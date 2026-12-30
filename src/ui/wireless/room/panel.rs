@@ -162,7 +162,7 @@ impl Editor<'_> {
             }
             ui.add_space(10.);
         }
-        if room.advanced {
+        if self.light.pid != 0x30c && room.advanced {
             if !self.advanced {
                 caption(
                     ui,

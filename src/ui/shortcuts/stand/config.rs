@@ -2,6 +2,7 @@
 //! authority to run anything) are only stored in this computer's preferences.
 use super::*;
 use crate::catalog::levels::{Flow, outputs::Key};
+use crate::studio::Kind as LayerKind;
 use ring::digest::{SHA256, digest};
 
 pub(super) const BINDING: &str = "Customize\u{1f}Automations\u{1f}Local actions";
@@ -67,9 +68,7 @@ impl Action {
         let valid =
             |s: &str| !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control);
         match self {
-            Self::Quick { light: l, .. } => {
-                kind == Kind::Chroma && l.valid_scene() && matches!(l.effect,0..=4|6|8..=10)
-            }
+            Self::Quick { light: l, .. } => kind == Kind::Chroma && Quick::for_light(*l).is_some(),
             Self::Scene(name) => kind == Kind::Chroma && valid(name),
             Self::Endpoint(k, name) => kind.flow().is_some() && *k != [0; 32] && valid(name),
             Self::Restore => kind.flow().is_some() && side == 1,
@@ -103,8 +102,57 @@ impl Action {
         }
     }
 }
+// Stand choice IDs are saved in the local rule book. They aren't firmware
+// effect IDs. In particular 11 is a stand-only two-color Starlight layer.
+pub(super) struct Quick {
+    pub id: u8,
+    pub name: &'static str,
+    pub layer: Option<LayerKind>,
+}
+impl Quick {
+    const fn new(id: u8, name: &'static str, layer: Option<LayerKind>) -> Self {
+        Self { id, name, layer }
+    }
+    const ALL: &[Self] = &[
+        Self::new(4, FX[4], Some(LayerKind::Wave)),
+        Self::new(3, FX[3], None),
+        Self::new(10, FX[10], Some(LayerKind::Audio)),
+        Self::new(2, FX[2], Some(LayerKind::Breathing)),
+        Self::new(6, FX[6], Some(LayerKind::Breathing)),
+        Self::new(11, "Starlight", Some(LayerKind::Starlight)),
+        Self::new(1, FX[1], None),
+        Self::new(8, FX[8], Some(LayerKind::Fire)),
+        // Off has its own tab. Tidal was valid in older books but was
+        // never a stand picker entry.
+        Self::new(0, FX[0], None),
+        Self::new(9, FX[9], Some(LayerKind::Tidal)),
+    ];
+    pub(super) fn available(&self) -> bool {
+        self.layer != Some(LayerKind::Audio) || crate::meter::AVAILABLE
+    }
+    pub(super) fn choices() -> impl Iterator<Item = &'static Self> {
+        Self::ALL
+            .iter()
+            .filter(|q| !matches!(q.id, 0 | 9) && q.available())
+    }
+    pub(super) fn for_light(light: Light) -> Option<&'static Self> {
+        let spec = Self::ALL.iter().find(|q| q.id == light.effect)?;
+        let valid = if spec.layer == Some(LayerKind::Starlight) {
+            light.level <= 100
+                && (1..=3).contains(&light.speed)
+                && light.playback.is_default()
+                && !light.random
+        } else {
+            light.valid_scene()
+        };
+        valid.then_some(spec)
+    }
+}
 pub(super) fn effect_name(index: u8) -> &'static str {
-    FX.get(index as usize).copied().unwrap_or(tr("Unsupported"))
+    Quick::ALL
+        .iter()
+        .find(|q| q.id == index)
+        .map_or("Unsupported", |q| q.name)
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Item {

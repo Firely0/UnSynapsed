@@ -53,7 +53,7 @@ impl Inventory {
     /// The dedicated editor accepts a single Naga record in link::paired.
     /// Preserve its presence for reconnects. A scan cannot infer an empty
     /// second slot, authorize a pairing or release the dock lighting.
-    pub(super) fn read_for_scan(receiver: &mut Link) -> Result<Self> {
+    pub(crate) fn read_for_scan(receiver: &mut Link) -> Result<Self> {
         let data = receiver.request(BASE, 0, 0xbf, 80, &[])?;
         if receiver.pid == DOCK
             && let [1, online, high, low, padding @ ..] = data.as_slice()
@@ -136,6 +136,15 @@ impl Inventory {
     }
     fn ids(&self) -> std::collections::BTreeSet<u16> {
         self.devices().map(|d| d.pid).collect()
+    }
+    /// A paused dedicated lighting claim belongs to the same physical
+    /// slots. Only the two devices' awake flags may change.
+    pub(crate) fn same_pairing(&self, other: &Self) -> bool {
+        self.receiver == other.receiver
+            && self.count == other.count
+            && self.known()
+            && other.known()
+            && self.slots.map(|s| s.map(|d| d.pid)) == other.slots.map(|s| s.map(|d| d.pid))
     }
     /// Recheck the same logical child's slot without treating another
     /// child's sleep/wake as a change of this lighting target.

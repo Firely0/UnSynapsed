@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "Bu ön ayar her iki katmanı da kapsar. Cihaza kaydetmek için Dahili profiller bölümünü kullanın.",
   "This preset is fixed": "Bu ön ayar değiştirilemez",
   "This preset is local. Select a device preset to change the onboard EQ.": "Bu ön ayar yereldir. Dahili EQ ayarını değiştirmek için cihazdaki bir ön ayarı seçin.",
+  "This preset lets you change Wave speed only.": "Bu ön ayarda yalnızca dalga hızını değiştirebilirsiniz.",
   "This profile has no hardware interruption tables": "Bu profilde donanım kesinti tabloları yok",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "Bu profilde kaydedilmemiş değişiklikler var. Korumak için iptal edin ve farklı bir adla bir kopya kaydedin.",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "Bu profil aydınlatmayı da içerir. Cihaza kaydetmek için Ayarlar bölümünde “Cihaz aydınlatmasını yönet” seçeneğini etkinleştirin.",

@@ -106,7 +106,10 @@ fn a_replaced_arrival_cannot_receive_a_frame_or_rollback() -> Result<()> {
                         .is_err()
                 );
             }
-            assert!(s.pause_games().is_err());
+            let error = s.pause_games().unwrap_err();
+            assert!(error.to_string().contains("Lighting connection changed"));
+            assert!(!s.games.active());
+            s.pause_games()?;
             assert_eq!(writes.get(), 0);
             assert!(!s.live.has_sessions());
         }

@@ -165,8 +165,20 @@ impl Session {
     }
 
     pub(super) fn pause_games(&mut self) -> Result<()> {
+        // A failed check of the shared receiver can drop both players before
+        // the worker dismisses their claims. Stopping in that interval must
+        // still report the lost connection. The dimmer already restored any
+        // deliberately paused players.
+        let lost = self.games.current.iter().any(|(&out, claim)| {
+            !claim.paused
+                && out
+                    .dedicated()
+                    .is_some_and(|t| self.live.game_owner(t) != Some(claim.owner))
+        });
         self.games = Games::default();
-        self.end_game_lights(&BTreeSet::new())
+        self.end_game_lights(&BTreeSet::new())?;
+        anyhow::ensure!(!lost, "Lighting connection changed");
+        Ok(())
     }
 
     // Drop the temporary layer only on the affected devices. Keep the claim
@@ -297,7 +309,11 @@ impl Session {
                     (Output::Mouse, Target::Mouse, Kind::Mouse),
                     (Output::Dock, Target::Dock, Kind::Link),
                 ] {
-                    if !self.device_lighting_allowed(r.pid) {
+                    if !self.device_lighting_allowed(r.pid)
+                        || self
+                            .arrival(r.pid)
+                            .is_some_and(|u| self.reset_lighting.contains(&(r.pid, u)))
+                    {
                         continue;
                     }
                     if target == Target::Dock && r.paired().is_none() {
@@ -337,7 +353,12 @@ impl Session {
                 let (Some(link), Some(slot)) = (&mut self.link, self.observed_slot) else {
                     continue;
                 };
-                self.live.game(link, target, slot, paint, begin)
+                let source = crate::live_effects::GameSource {
+                    slot,
+                    key: self.observed_key.as_ref(),
+                    pairing: self.receiver_slots.get(&link.pid),
+                };
+                self.live.game_at(link, target, source, paint, begin)
             } else {
                 self.catalog_lighting_scope(pid, None).and_then(|scope| {
                     scope.run(|| {
@@ -360,6 +381,9 @@ impl Session {
         ended
     }
 }
+
+#[cfg(test)]
+mod sleep;
 
 #[cfg(test)]
 mod tests {

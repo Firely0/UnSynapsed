@@ -110,6 +110,8 @@ Use **Dashboard > Add WiFi Device** or **Devices & Modules > Wi-Fi lights**. Ope
 - For a new **Key Light Chroma**, join the light's setup Wi-Fi from your operating system. Select **Set up Key Light → Identify Key Light** and check that your light flashes. Its setup protocol sends the home Wi-Fi name and password in clear text on that network. Only continue on the isolated network you trust. After setup, rejoin the home network and select **Search**. UnSynapsed never stores the password in its configuration or runs a shell command with it.
 - For **Aether Lamp Pro, Lamp, Light Bulb, Light Strip, Monitor Light Bar and Standing Light Bars**, complete initial Matter commissioning separately. Use **Find lights** once the light has joined your network. UnSynapsed does not implement Matter commissioning or cloud accounts.
 - Controls depend on device replies. They include white and RGB brightness, white panel temperature, power in normal device mode and advertised static, breathing and spectrum effects. Light bars check their supply limits. Key Light Chroma requires the white panel at 15% or below before enabling Chroma. Each write requests a fresh reading for verification.
+- When Key Light Chroma or Aether Lamp Pro offers **Wave**, you can select it and adjust **Wave Rate**. The direct preset has no verified rotation selector. A speed change retains the direction reported by the light. **Wheel** is a separate effect.
+- On an **Aether Light Strip**, open **Device layout** to compare configured and detected LEDs. Studio and Chroma Link leave any LEDs after the last configured section dark. Select a bend count to divide the full strip into sections again. If you remove an extension and the layout no longer fits, playback uses one straight section. A length change detected during playback ends the override.
 
 These paths are experimental. The Windows hardware check read the actual V3 pairing and opened both notification interfaces on a Mouse Dock V2 Pro. A [macOS test report](https://github.com/remesis/UnSynapsed/issues/39) confirmed mouse and keyboard scans, pairing and removal on that dock with corrected scan and bind addresses. Automated pairing and Wi-Fi tests use synthetic devices.
 
@@ -429,7 +431,7 @@ Locking Windows or switching desktops stops playback. Release the controls and r
 
 ### Headset stand automations
 
-Open **Automations** on a supported stand. Choose actions for lifting the headset or putting it back. The sensor and local rules run while UnSynapsed is open. Game pause sends Esc only when the linked game is in front.
+Open **Automations** on a supported stand. Choose actions for lifting the headset or putting it back. On the Base Station V3 Chroma, choose **Chroma → Quick Effects → Starlight** to set two colors, speed and brightness separately for each event. The sensor and local rules run while UnSynapsed is open. Game pause sends Esc only when the linked game is in front.
 
 On Wayland, pause, text and one-shot macros require [focus detection](#wayland-input-setup). After saving the rule and connecting the stand, choose **Use desktop portals** to request input control or **Use /dev/uinput** for [local virtual input](#wayland-shortcut-source). This grant applies only to the reviewed stand rules. Changing the profile, disconnecting the stand, locking the desktop or leaving the session ends the grant. Use **Stop playback** to revoke it. Audio and lighting rules work separately.
 

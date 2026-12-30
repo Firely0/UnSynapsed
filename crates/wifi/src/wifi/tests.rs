@@ -9,7 +9,7 @@ use std::{
 };
 
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 12);
-const MAC: [u8; 6] = [0x32, 0x12, 0x43, 0x65, 0x55, 0xaa];
+pub(super) const MAC: [u8; 6] = [0x32, 0x12, 0x43, 0x65, 0x55, 0xaa];
 fn light() -> Light {
     Light {
         ip: ADDRESS,
@@ -21,7 +21,7 @@ fn checksum(data: &[u8]) -> u8 {
     data[2..data.len() - 2].iter().fold(0, |a, b| a ^ b)
 }
 
-fn frame(mut io: &TcpStream) -> Vec<u8> {
+pub(super) fn frame(mut io: &TcpStream) -> Vec<u8> {
     let mut head = [0; 4];
     io.read_exact(&mut head).unwrap();
     let n = u16::from_be_bytes([head[2], head[3]]) as usize;
@@ -30,7 +30,7 @@ fn frame(mut io: &TcpStream) -> Vec<u8> {
     io.read_exact(&mut bytes[4..]).unwrap();
     bytes
 }
-fn variable(class: u8, op: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn variable(class: u8, op: u8, data: &[u8]) -> Vec<u8> {
     let mut r = vec![
         2,
         0,
@@ -47,7 +47,7 @@ fn variable(class: u8, op: u8, data: &[u8]) -> Vec<u8> {
     r[last] = checksum(&r);
     r
 }
-fn exchange(
+pub(super) fn exchange(
     bridge: bool,
     server: impl FnOnce(TcpStream) + Send + 'static,
     client: impl FnOnce(Session<TcpStream>),

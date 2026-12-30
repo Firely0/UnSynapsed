@@ -119,6 +119,38 @@ mod tests {
     }
 
     #[test]
+    fn wave_flag_and_speed_follow_the_exact_light_and_readback() -> Result<()> {
+        let wave = |direction, rate| Value::Preset(Preset::Wave { direction, rate });
+        for pid in [0x30c, 0x30d, 0x310, 0x316, 0x317] {
+            let spectrum = [0, 5, 3, 0, 0, 0];
+            let no_wave = Effects::read(pid, &[5, 3], &spectrum)?;
+            assert!(no_wave.encode(pid, wave(1, 33)).is_err());
+            let before = Effects::read(pid, &[5, 3, 4], &spectrum)?;
+            assert_eq!(
+                before.encode(pid, wave(1, 33))?,
+                [0, 5, 4, 1, 33, 0, 0, 0, 0, 0, 0, 0]
+            );
+            for direction in [1, 2] {
+                let current = Effects::read(pid, &[5, 4], &[0, 5, 4, direction, 40, 0])?;
+                let raw = current.encode(pid, wave(direction, 55))?;
+                assert_eq!(raw, [0, 5, 4, direction, 55, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(
+                    Effects::read(pid, &[5, 4], &raw)?.current,
+                    Some(wave(direction, 55))
+                );
+                assert_eq!(
+                    current.encode(pid, wave(3 - direction, 55)).is_err(),
+                    matches!(pid, 0x30c | 0x30d)
+                );
+            }
+            for direction in 3..=8 {
+                assert!(before.encode(pid, wave(direction, 33)).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wifi_has_fixed_length_regions_and_roundtrips_dual_palettes() {
         let ids = [0, 1, 2, 3, 4, 7, 9];
         let pid = 0x30d;

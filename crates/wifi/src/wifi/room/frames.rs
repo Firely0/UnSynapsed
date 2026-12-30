@@ -6,8 +6,31 @@ use unsynapsed_engine::chroma::Frame;
 
 pub(super) struct Canvas {
     pub(super) geometry: Layout,
-    runs: Vec<(u8, u8, u8, usize)>,
+    runs: Vec<Run>,
 }
+
+// Wire dimensions include every detected LED. A user can leave a tail
+// unassigned on the strip, including after adding an extension.
+struct Run {
+    region: u8,
+    rows: u8,
+    cols: u8,
+    cells: std::ops::Range<usize>,
+}
+impl Run {
+    fn new(region: u8, rows: u8, cols: u8, cells: std::ops::Range<usize>) -> Self {
+        Self {
+            region,
+            rows,
+            cols,
+            cells,
+        }
+    }
+    fn count(&self) -> usize {
+        usize::from(self.rows) * usize::from(self.cols)
+    }
+}
+
 pub fn compatible(t: &Timeline) -> bool {
     t.layers.iter().all(|l| {
         !l.enabled()
@@ -33,27 +56,28 @@ impl Canvas {
                         points.push([((x + 7) % 8) * 5, y * 3]);
                     }
                 }
-                runs.push((5, 10, 8, 0));
+                runs.push(Run::new(5, 10, 8, 0..points.len()));
             }
             0x30e | 0x30f => {
                 points.push([0, 0]);
-                runs.push((5, 1, 1, 0));
+                runs.push(Run::new(5, 1, 1, 0..points.len()));
             }
             room_lights::STRIP => {
                 let n = length
                     .filter(|&v| (1..=strip::LIMIT).contains(&v))
                     .context("Check the strip length before streaming")?;
                 points = bends.positions(n);
-                runs.push((26, 1, n, 0));
+                runs.push(Run::new(26, 1, n, 0..points.len()));
             }
             0x316 => {
                 points.extend((0..40).map(|x| [if x < 20 { x } else { x + 10 }, 0]));
-                runs.push((0, 1, 40, 0));
+                runs.push(Run::new(0, 1, 40, 0..points.len()));
             }
             0x317 => {
                 for x in 0..2 {
-                    runs.push((16 + x, 1, 30, points.len()));
+                    let start = points.len();
                     points.extend((0..30).rev().map(|y| [u16::from(x) * 14, y]));
+                    runs.push(Run::new(16 + x, 1, 30, start..points.len()));
                 }
             }
             _ => anyhow::bail!("This light requires another frame format"),
@@ -62,16 +86,26 @@ impl Canvas {
         let h = 1 + points.iter().map(|p| p[1]).max().unwrap_or_default();
         let unit = 4096 / w.max(h);
         let mut cells = Vec::with_capacity(points.len());
-        for (i, [x, y]) in points.into_iter().enumerate() {
-            let region = runs.iter().rev().find(|a| a.3 <= i).unwrap().0;
-            cells.push(Cell {
-                id: i as u16,
-                region,
-                key: None,
-                groups: 0,
-                bounds: [x * unit + unit / 2, y * unit + unit / 2, unit, unit],
-                leds: vec![],
-            });
+        for run in &runs {
+            let range = run.cells.clone();
+            let count = run.count();
+            ensure!(
+                range.start == cells.len()
+                    && !range.is_empty()
+                    && range.end <= points.len()
+                    && (range.len() == count || (pid == room_lights::STRIP && range.len() < count)),
+                "Invalid LED matrix dimensions"
+            );
+            for &[x, y] in &points[range] {
+                cells.push(Cell {
+                    id: cells.len() as u16,
+                    region: run.region,
+                    key: None,
+                    groups: 0,
+                    bounds: [x * unit + unit / 2, y * unit + unit / 2, unit, unit],
+                    leds: vec![],
+                });
+            }
         }
         let geometry = Layout {
             frames: true,
@@ -93,18 +127,24 @@ impl Canvas {
         game: Option<&Frame>,
         mut send: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        for &(region, rows, cols, offset) in &self.runs {
-            let mut rgb = vec![[0; 3]; usize::from(rows) * usize::from(cols)];
-            for (i, dst) in rgb.iter_mut().enumerate() {
-                let index = offset + i;
-                let cell = &self.geometry.cells[index];
+        for run in &self.runs {
+            let assigned = self
+                .geometry
+                .cells
+                .get(run.cells.clone())
+                .context("Invalid LED matrix dimensions")?;
+            // Zero-fill the unassigned tail for Studio and Chroma Link, as
+            // for section identification. Never address another position.
+            let mut rgb = vec![[0; 3]; run.count()];
+            for (i, (cell, dst)) in assigned.iter().zip(&mut rgb).enumerate() {
+                let index = run.cells.start + i;
                 let color = match game {
                     Some(frame) => frame.cell(&self.geometry, cell, index),
-                    None => t.pixel(time, region, &self.geometry, cell, peak)?,
+                    None => t.pixel(time, run.region, &self.geometry, cell, peak)?,
                 };
                 *dst = color.map(|x| ((u16::from(x) * u16::from(t.level) + 50) / 100) as u8);
             }
-            send(&protocol::frame_v2(region, rows, cols, &rgb)?)?;
+            send(&protocol::frame_v2(run.region, run.rows, run.cols, &rgb)?)?;
         }
         Ok(())
     }
@@ -124,6 +164,75 @@ pub(super) fn identify(n: u8, segment: std::ops::Range<u8>, lit: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortened_and_resized_strips_keep_the_full_packet_with_unassigned_leds_off() -> Result<()> {
+        let game = unsynapsed_engine::chroma::fixture(
+            unsynapsed_engine::chroma::Kind::Link,
+            serde_json::json!({"effect":"CHROMA_CUSTOM","param":[255,255,255,255,255]}),
+        );
+        let mut t = Timeline {
+            level: 100,
+            ..Default::default()
+        };
+        t.layers[0].kind = crate::studio::Kind::Static;
+        t.layers[0]
+            .stops
+            .values_mut()
+            .for_each(|c| *c = [20, 40, 60]);
+        assert!(compatible(&t));
+        let mut short = strip::Layout::split(48, 1);
+        assert!(short.set(0, 48, 23));
+        let mut balanced = short;
+        assert!(balanced.set(1, 48, 25));
+        for (layout, detected, lit) in [
+            (short, 48, 47),
+            (balanced, 48, 48),
+            (strip::Layout::split(48, 2), 96, 48),
+            (strip::Layout::split(96, 2), 48, 48),
+            (strip::Layout::default(), 240, 240),
+            (strip::Layout::split(1, 0), 240, 1),
+        ] {
+            let board = Canvas::for_light(room_lights::STRIP, Some(detected), layout)?;
+            assert_eq!(board.geometry.cells.len(), lit);
+            for (source, color) in [
+                (None, [20, 40, 60]),
+                (Some(game.frame.as_ref()), [255, 0, 0]),
+            ] {
+                let mut packets = 0;
+                board.render(&t, 0, 0., source, |bytes| {
+                    packets += 1;
+                    assert_eq!(bytes.len(), 16 + 3 * usize::from(detected));
+                    assert_eq!(bytes[8..14], [26, 132, 0, 0, 0, detected - 1]);
+                    let rgb = &bytes[14..bytes.len() - 2];
+                    for (i, p) in rgb.chunks_exact(3).enumerate() {
+                        assert_eq!(p, if i < lit { color } else { [0; 3] });
+                    }
+                    Ok(())
+                })?;
+                assert_eq!(packets, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_strip_cells_or_invalid_reports_cannot_send_a_partial_frame() -> Result<()> {
+        let make = |n| Canvas::for_light(room_lights::STRIP, n, strip::Layout::default());
+        for n in [None, Some(0), Some(241)] {
+            assert!(make(n).is_err());
+        }
+        let mut board = make(Some(48))?;
+        board.geometry.cells.pop();
+        assert!(
+            board
+                .render(&Timeline::default(), 0, 0., None, |_| panic!(
+                    "sent a frame"
+                ))
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn extension_uses_big_endian_total_and_only_the_selected_section() {
         for (n, run) in [(48, 12..24), (96, 23..43), (240, 200..240)] {

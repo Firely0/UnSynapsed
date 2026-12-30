@@ -14,20 +14,17 @@ pub(super) struct State {
     pub(super) confirm_exit: bool,
 }
 
-impl App {
+impl hardware::Browser {
     // Match the worker's physical route. A PID can still be listed after
     // the separate USB identity scan loses sight of that device.
-    fn sdk_arrival(&self, pid: u16) -> Option<Unit> {
-        let unit = self.hardware.lighting_arrival(pid)?;
-        let receiver = self.hardware.radios.get(&pid).copied();
+    fn sdk_arrival(&self, pid: u16, current: Option<Unit>) -> Option<Unit> {
+        let unit = self.lighting_arrival(pid)?;
+        let receiver = self.radios.get(&pid).copied();
         if unit.pid != receiver.unwrap_or(pid)
-            || self
-                .devices
-                .current
-                .is_some_and(|(expected, _)| expected != unit)
-            || !self.hardware.allows_lighting(pid)
+            || current.is_some_and(|expected| expected != unit)
+            || !self.allows_lighting(pid)
             || receiver.is_some_and(|master| {
-                !self.hardware.allows_lighting(master) || !crate::pairing::supports(master, pid)
+                !self.allows_lighting(master) || !crate::pairing::supports(master, pid)
             })
         {
             return None;
@@ -35,47 +32,43 @@ impl App {
         Some(unit)
     }
 
-    /// Inventory only. Do not open hardware or revive an offline receiver
-    /// on behalf of a game asking which device types are present.
-    pub(super) fn sdk_devices(
+    fn sdk_physical(
         &self,
+        current: Option<Unit>,
+        active: Option<u16>,
         inventory: &mut chroma::Inventory,
         seen: &mut BTreeSet<(Unit, u16)>,
     ) {
-        if self.hardware.lighting_disabled {
-            return;
-        }
-        if self.streaming_link() {
-            inventory.include(Kind::Link);
-        }
-        if !self.inventory_available() {
-            return;
-        }
         let mut products = BTreeMap::new();
-        for &pid in &self.hardware.connected {
-            let Some(unit) = self.sdk_arrival(pid) else {
+        for &pid in &self.connected {
+            let Some(unit) = self.sdk_arrival(pid, current) else {
                 continue;
             };
+            if self.game_lighting_holds.contains(&(pid, unit)) {
+                continue;
+            }
             if ROUTES.iter().any(|r| r.pid == pid) {
-                if self.online
-                    && let Some(r) = ROUTES.iter().find(|r| r.id == self.pid && r.pid == pid)
+                // A shared dock stays online while its mouse sleeps.
+                // Only the latest verified route can serve either canvas.
+                if let Some(r) = ROUTES.iter().find(|r| Some(r.id) == active && r.pid == pid)
+                    && (r.paired().is_none() || self.paired_routes.contains(&r.id))
                 {
                     #[cfg(windows)]
                     if r.paired().is_some_and(|mouse| {
-                        crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, mouse)
-                            .is_some()
+                        crate::catalog::dynamic_lighting::blocked(&self.owners, mouse).is_some()
                     }) {
                         continue;
                     }
-                    inventory.include(Kind::Mouse);
-                    if r.paired().is_some() && self.hardware.paired_routes.contains(&r.id) {
-                        inventory.include(Kind::Link);
+                    if seen.insert((unit, pid)) {
+                        inventory.add_endpoint(Kind::Mouse);
+                        if r.paired().is_some() {
+                            inventory.add_endpoint(Kind::Link);
+                        }
                     }
                 }
             } else if crate::catalog::scenes::game_candidate(pid)
-                && !self.hardware.game_lighting_holds.contains(&(pid, unit))
-                && !self.hardware.power_rules.contains_key(&pid)
-                && !self.hardware.lighting_rules.contains_key(&pid)
+                && !self.power_rules.contains_key(&pid)
+                && !self.lighting_rules.contains_key(&pid)
                 && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
             {
                 // Like Session::game_lights, one worker can only drive one
@@ -93,6 +86,32 @@ impl App {
                 inventory.add(product);
             }
         }
+    }
+}
+
+impl App {
+    /// Inventory only. Do not open hardware or revive an offline receiver
+    /// on behalf of a game asking which device types are present.
+    pub(super) fn sdk_devices(
+        &self,
+        inventory: &mut chroma::Inventory,
+        seen: &mut BTreeSet<(Unit, u16)>,
+    ) {
+        if self.hardware.lighting_disabled {
+            return;
+        }
+        if self.streaming_link() {
+            inventory.include(Kind::Link);
+        }
+        if !self.inventory_available() {
+            return;
+        }
+        self.hardware.sdk_physical(
+            self.devices.current.map(|(unit, _)| unit),
+            (self.online && self.snap.slot != 0).then_some(self.pid),
+            inventory,
+            seen,
+        );
     }
 
     pub(super) fn animation_dirty(&self) -> bool {
@@ -299,9 +318,23 @@ mod tests {
     use crate::chroma::testing::{registration, send, with_server};
     use serde_json::Value;
 
+    #[derive(Default)]
+    struct Editor {
+        hardware: hardware::Browser,
+        current: Option<Unit>,
+        active: Option<u16>,
+    }
+
+    impl Editor {
+        fn sdk_devices(&self, inventory: &mut chroma::Inventory, seen: &mut BTreeSet<(Unit, u16)>) {
+            self.hardware
+                .sdk_physical(self.current, self.active, inventory, seen);
+        }
+    }
+
     #[test]
     fn sdk_access_requires_the_workers_lighting_arrival() {
-        let mut app = App::workspace(&Context::default());
+        let mut app = Editor::default();
         with_server(|feed, discovery| {
             let instance = send(
                 discovery,
@@ -310,7 +343,7 @@ mod tests {
                 &registration("Game", "game"),
             );
             let port = instance["sessionid"].as_u64().unwrap() as u16;
-            let check = |app: &App, mask: u8| {
+            let check = |app: &Editor, mask: u8| {
                 let mut inventory = chroma::Inventory::default();
                 let mut seen = BTreeSet::new();
                 app.sdk_devices(&mut inventory, &mut seen);
@@ -341,12 +374,11 @@ mod tests {
             check(&app, 0);
             let unit = Unit::new(pid, b"keyboard", 1);
             app.hardware.arrivals.insert(pid, unit);
-            app.devices.current = Some((Unit::new(pid, b"keyboard", 2), 1));
+            app.current = Some(Unit::new(pid, b"keyboard", 2));
             check(&app, 0);
-            app.devices.current = Some((unit, 1));
+            app.current = Some(unit);
             check(&app, keyboard);
             assert_eq!(huntsman(), 1);
-            app.devices.reset_lighting.insert((pid, unit));
             app.hardware.game_lighting_holds.insert((pid, unit));
             check(&app, 0);
             assert_eq!(huntsman(), 0);
@@ -355,7 +387,7 @@ mod tests {
             app.hardware.game_lighting_holds.clear();
             check(&app, keyboard);
             assert_eq!(huntsman(), 1);
-            app.devices.current = None;
+            app.current = None;
             app.hardware.lighting_excluded.insert(unit.folder());
             check(&app, 0);
             assert_eq!(huntsman(), 0);
@@ -383,10 +415,9 @@ mod tests {
             // The dedicated editor has separate mouse and dock canvases.
             app.hardware.connected = vec![DOCK];
             app.hardware.radios.clear();
-            app.pid = default_route().id;
-            app.hardware.paired_routes.insert(app.pid);
+            app.hardware.paired_routes.insert(default_route().id);
             check(&app, 0);
-            app.online = true;
+            app.active = Some(default_route().id);
             check(&app, mouse | Kind::Link.bit());
             #[cfg(windows)]
             {
@@ -405,9 +436,68 @@ mod tests {
     }
 
     #[test]
+    fn sdk_counts_each_verified_dock_and_its_awake_children_once() {
+        let keys = 0x025c;
+        let editor = |unit| {
+            let mut e = Editor {
+                current: Some(unit),
+                active: Some(DOCK),
+                ..Default::default()
+            };
+            e.hardware.connected = vec![DOCK, keys];
+            e.hardware.arrivals.insert(DOCK, unit);
+            e.hardware.radios.insert(keys, DOCK);
+            e.hardware.paired_routes.insert(DOCK);
+            e
+        };
+        let a = editor(Unit::new(DOCK, b"first", 1));
+        let second = Unit::new(DOCK, b"second", 2);
+        let mut b = editor(second);
+        with_server(|feed, discovery| {
+            let instance = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Game", "game"),
+            );
+            let port = instance["sessionid"].as_u64().unwrap() as u16;
+            let count = |b: &Editor| {
+                let mut inventory = chroma::Inventory::default();
+                let mut seen = BTreeSet::new();
+                for editor in [&a, b, &a, b] {
+                    editor.sdk_devices(&mut inventory, &mut seen);
+                }
+                feed.configure(inventory, &Rules::new());
+                let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+                ["count_mouse", "count_keyboard", "count_link"]
+                    .map(|key| status[key].as_u64().unwrap())
+            };
+            assert_eq!(count(&b), [2, 2, 2]);
+            b.hardware.paired_routes.clear();
+            assert_eq!(count(&b), [1, 2, 1]);
+            b.hardware.paired_routes.insert(DOCK);
+            assert_eq!(count(&b), [2, 2, 2]);
+            b.hardware.game_lighting_holds.insert((DOCK, second));
+            assert_eq!(count(&b), [1, 2, 1]);
+            b.hardware.game_lighting_holds.clear();
+            b.hardware.arrivals.clear();
+            assert_eq!(count(&b), [1, 1, 1]);
+            let next = Unit::new(DOCK, b"second", 3);
+            b.hardware.arrivals.insert(DOCK, next);
+            assert_eq!(count(&b), [1, 1, 1]);
+            b.current = Some(next);
+            assert_eq!(count(&b), [2, 2, 2]);
+            assert_eq!(
+                send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                0
+            );
+        });
+    }
+
+    #[test]
     fn ambiguous_cable_and_receiver_are_excluded_per_worker() {
-        let mut app = App::workspace(&Context::default());
-        let mut peer = App::workspace(&Context::default());
+        let mut app = Editor::default();
+        let mut peer = Editor::default();
         let wired = Unit::new(0x00aa, b"wired", 1);
         let receiver = Unit::new(0x00ab, b"receiver", 1);
         app.hardware.connected = vec![wired.pid, receiver.pid];
@@ -420,7 +510,7 @@ mod tests {
                 &registration("Game", "game"),
             );
             let port = instance["sessionid"].as_u64().unwrap() as u16;
-            let check = |apps: &[&App], mice: u32| {
+            let check = |apps: &[&Editor], mice: u32| {
                 let mut inventory = chroma::Inventory::default();
                 let mut seen = BTreeSet::new();
                 for app in apps {
@@ -455,8 +545,8 @@ mod tests {
             app.hardware.lighting_excluded.insert(receiver.folder());
             check(&[&app], 1);
             app.hardware.lighting_excluded.clear();
-            app.devices.current = Some((wired, 1));
-            peer.devices.current = Some((receiver, 2));
+            app.current = Some(wired);
+            peer.current = Some(receiver);
             peer.hardware.connected = vec![receiver.pid];
             peer.hardware.arrivals.insert(receiver.pid, receiver);
             check(&[&app, &peer, &app], 2);

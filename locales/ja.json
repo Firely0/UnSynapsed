@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "このプリセットは両方のレイヤーに適用されます。デバイスに保存するには「オンボードプロファイル」を使用してください。",
   "This preset is fixed": "このプリセットは変更できません",
   "This preset is local. Select a device preset to change the onboard EQ.": "ローカルプリセットです。オンボード EQ を変更するにはデバイスのプリセットを選択してください。",
+  "This preset lets you change Wave speed only.": "このプリセットではウェーブの速度のみ変更できます。",
   "This profile has no hardware interruption tables": "このプロファイルにはハードウェアの中断テーブルがありません",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "このプロファイルには未保存の変更があります。変更を残すには、キャンセルして別の名前でコピーを保存してください。",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "このプロファイルにはライティングが含まれます。デバイスに保存するには「設定」で「デバイスのライティングを管理」を有効にしてください。",

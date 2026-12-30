@@ -253,10 +253,11 @@ fn drive(
         link,
         suspended: None,
     };
-    let outcome = out
-        .channel
-        .acquire(light)
-        .and_then(|_| listen(&mut out, queue, cancel, send));
+    with_override(&mut out, |out| listen(out, queue, cancel, send))
+}
+
+fn with_override(out: &mut Output, run: impl FnOnce(&mut Output) -> Result<()>) -> Result<()> {
+    let outcome = out.channel.acquire(out.light).and_then(|_| run(out));
     match (outcome, out.release()) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) => Err(e),
@@ -332,6 +333,78 @@ fn listen(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resizing_a_playing_strip_stops_frames_and_returns_ownership() {
+    use super::tests::{MAC, exchange, frame, variable};
+    use std::io::Write;
+
+    exchange(
+        false,
+        |mut s| {
+            let active = [3, 0, 1, 1, 10, 11, 12, 13, 14, 15];
+            for (class, op, data) in [
+                (18, 0x8d, &[3, 16][..]),
+                (18, 0x89, &MAC),
+                (0, 0xca, &active[4..]),
+                (0, 0x84, &[0, 0, 1, 1]),
+                (0, 4, &[]),
+                (0, 0x84, &active),
+                (0, 0x84, &active),
+                (15, 0x88, &[1, 26, 96]),
+                (15, 0x88, &[1, 26, 48]),
+                (18, 0x8d, &[3, 16]),
+                (18, 0x89, &MAC),
+                (0, 0x84, &active),
+                (0, 4, &[]),
+                (0, 0x84, &[0, 0, 1, 1]),
+            ] {
+                assert_eq!(frame(&s)[6..8], [class, op]);
+                s.write_all(&variable(class, op, data)).unwrap();
+            }
+        },
+        |channel| {
+            let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket.connect(sink.local_addr().unwrap()).unwrap();
+            let mut out = Output {
+                channel,
+                socket,
+                light: Light {
+                    pid: room_lights::STRIP,
+                    ip: Ipv4Addr::LOCALHOST,
+                    mac: MAC,
+                },
+                options: Options {
+                    bends: strip::Layout::split(48, 2),
+                    ..Default::default()
+                },
+                suspended: None,
+                link: Arc::default(),
+            };
+            let err = with_override(&mut out, |out| {
+                let mut player = Player::default();
+                let play = Action::Play("Test".into(), Timeline::default());
+                player.action(out, play, &AtomicBool::new(false))?;
+                player.verify(out)?;
+                player.render(out)
+            })
+            .unwrap_err();
+            assert!(err.to_string().starts_with("Strip length changed"));
+            assert!(out.channel.owner.is_none());
+            let mut buf = [0; 320];
+            sink.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            assert_eq!(sink.recv(&mut buf).unwrap(), 16 + 3 * 96);
+            assert_eq!(buf[14 + 3 * 48..14 + 3 * 96], [0; 3 * 48]);
+            sink.set_nonblocking(true).unwrap();
+            assert_eq!(
+                sink.recv(&mut buf).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        },
+    );
 }
 
 #[cfg(test)]

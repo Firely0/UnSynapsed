@@ -85,14 +85,23 @@ const DEVICES: &[(&str, Kind, &[u16])] = &{
 #[derive(Default)]
 pub struct Inventory {
     pub(super) classes: u8,
-    unaddressed: u8,
+    virtuals: u8,
+    dedicated: BTreeMap<Kind, u32>,
     models: BTreeMap<u16, (Kind, u32)>,
 }
 
 impl Inventory {
+    /// Multiple editors can share the same virtual stream.
     pub fn include(&mut self, class: Kind) {
         self.classes |= class.bit();
-        self.unaddressed |= class.bit();
+        self.virtuals |= class.bit();
+    }
+
+    /// One verified physical endpoint, deduplicated locally by the caller.
+    /// The public address is still a canvas shared by all such endpoints.
+    pub fn add_endpoint(&mut self, class: Kind) {
+        self.classes |= class.bit();
+        *self.dedicated.entry(class).or_default() += 1;
     }
 
     pub fn add(&mut self, product: &crate::catalog::Product) {
@@ -118,11 +127,11 @@ impl Inventory {
                 counts[device_type(kind, model) as usize - 1] += count;
             }
         }
-        // A dedicated route or virtual stream without model information
-        // supplies presence only. Repeated reports set the same bit.
         for kind in Kind::ALL {
-            if visible & self.unaddressed & kind.bit() != 0 {
-                counts[canvas_type(kind) as usize - 1] += 1;
+            if visible & kind.bit() != 0 {
+                counts[canvas_type(kind) as usize - 1] +=
+                    self.dedicated.get(&kind).copied().unwrap_or_default()
+                        + u32::from(self.virtuals & kind.bit() != 0);
             }
         }
         counts
@@ -134,7 +143,8 @@ impl Inventory {
         let classes = classes & self.classes;
         classes != 0
             && (claimed.is_empty()
-                || classes & self.unaddressed != 0
+                || classes & self.virtuals != 0
+                || self.dedicated.keys().any(|kind| classes & kind.bit() != 0)
                 || self.models.iter().any(|(model, (kind, _))| {
                     classes & kind.bit() != 0 && !claimed.contains(model)
                 }))
@@ -144,7 +154,7 @@ impl Inventory {
     pub(super) fn classes(classes: u8) -> Self {
         Self {
             classes,
-            unaddressed: classes,
+            virtuals: classes,
             ..Default::default()
         }
     }

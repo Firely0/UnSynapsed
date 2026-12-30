@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "ค่าที่ตั้งไว้นี้ใช้กับทั้งสองเลเยอร์ ใช้ “โปรไฟล์ในอุปกรณ์” เพื่อบันทึกลงในอุปกรณ์",
   "This preset is fixed": "ไม่สามารถแก้ไขค่าที่ตั้งไว้ล่วงหน้านี้ได้",
   "This preset is local. Select a device preset to change the onboard EQ.": "ค่าที่ตั้งไว้นี้อยู่ในเครื่อง หากต้องการเปลี่ยน EQ ในอุปกรณ์ ให้เลือกค่าที่ตั้งไว้บนอุปกรณ์",
+  "This preset lets you change Wave speed only.": "ค่าที่ตั้งไว้ล่วงหน้านี้ปรับได้เฉพาะความเร็วคลื่น",
   "This profile has no hardware interruption tables": "โปรไฟล์นี้ไม่มีตารางการขัดจังหวะของฮาร์ดแวร์",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "โปรไฟล์นี้มีการแก้ไขที่ยังไม่ได้บันทึก หากต้องการเก็บไว้ ให้ยกเลิกแล้วบันทึกสำเนาโดยใช้ชื่ออื่น",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "โปรไฟล์นี้มีการตั้งค่าแสงไฟด้วย หากต้องการบันทึกลงในอุปกรณ์ ให้เปิด “จัดการไฟอุปกรณ์” ในการตั้งค่า",

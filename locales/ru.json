@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "Этот пресет охватывает оба слоя. Для сохранения на устройстве откройте «Встроенные профили».",
   "This preset is fixed": "Эту предустановку нельзя изменить",
   "This preset is local. Select a device preset to change the onboard EQ.": "Это локальный пресет. Чтобы изменить встроенный эквалайзер, выберите пресет устройства.",
+  "This preset lets you change Wave speed only.": "В этой предустановке можно изменить только скорость волны.",
   "This profile has no hardware interruption tables": "В этом профиле нет аппаратных таблиц прерывания",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "В профиле есть несохранённые изменения. Чтобы не потерять их, отмените действие и сохраните копию под другим именем.",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "Этот профиль включает подсветку. Чтобы сохранить его на устройстве, откройте «Настройки» и включите «Управлять подсветкой устройств».",

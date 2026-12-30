@@ -29,6 +29,10 @@ Settings lists connected clients by the titles they supply. A title can be share
 
 Games can send colors for keyboards, mice, headsets, mouse mats, keypads and Chroma Link. UnSynapsed maps them to each connected device's available layout or zones. A game can target a supported model by its public SDK GUID. The virtual Desktop canvas projects onto the requested device classes. It does not know where you physically placed your peripherals.
 
+Device counts include each eligible mouse and dock once, even when several editors show the same connection. A sleeping mouse on a shared dock makes both of those outputs unavailable until the route is verified again. The keyboard can stay available. A shared virtual Chroma Link stream counts separately. Games still address the entire class or a supported model.
+
+If a Naga V3 Pro sleeps on Mouse Dock V2 Pro, the game waits for the same receiver, paired devices, radio slots and onboard profile. Before resuming a painted effect, UnSynapsed checks the last colors and brightness again. A manual edit takes priority. If a game closes while the mouse is still asleep, the app cannot safely restore those colors later.
+
 A **Connected** status confirms the session. **Sending colors** shows the device types the client is driving. The connection still needs a working live lighting route, enabled zones and permission to use them. A device that accepts a static color may not accept live frames. Game colors do not replace onboard profiles.
 
 Mouse mats use the game’s clockwise 15- or 20-position canvas. On the wider Strider Chroma, some neighboring positions share a segment. The app blends them across the 19 lights so single-position effects stay visible.

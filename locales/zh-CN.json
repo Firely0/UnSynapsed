@@ -9279,6 +9279,7 @@
   "This preset covers both layers. Use Onboard profiles to save it to the device.": "此预设适用于两个层级。请使用“板载配置文件”将其保存到设备。",
   "This preset is fixed": "此预设不可修改",
   "This preset is local. Select a device preset to change the onboard EQ.": "这是本地预设。要更改板载均衡器，请选择设备预设。",
+  "This preset lets you change Wave speed only.": "此预设只能调整波浪速度。",
   "This profile has no hardware interruption tables": "此配置文件没有硬件中断表",
   "This profile has unsaved edits. Cancel and save a copy under another name to keep them.": "此配置文件有未保存的更改。若要保留更改，请取消并以其他名称保存副本。",
   "This profile includes lighting. Enable Manage device lighting in Settings to save it to the device.": "此配置文件包含灯光设置。要保存到设备，请在“设置”中启用“管理设备灯光”。",

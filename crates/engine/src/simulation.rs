@@ -353,6 +353,26 @@ pub fn mock(fail: bool) -> Link {
     }
 }
 
+/// Two changing receiver slots and a selected onboard profile, backed by
+/// the ordinary live registers. Tests can inspect every attempted report.
+pub fn game_dock(mut before: impl FnMut(&[u8; 90]) -> ([u8; 7], Slot) + 'static) -> Result<Link> {
+    let mut lit = crate::live_effects::LiveEffects::lit_mock()?;
+    Ok(intercept(move |endpoint, d| {
+        assert_eq!(d[88], checksum(d));
+        let (slots, slot) = before(d);
+        endpoint.reply = match (d[6], d[7]) {
+            (0, 0xbf) => response(d, &slots),
+            (5, 0x84) => response(d, &[slot.id]),
+            (5, 0x88) => response(d, &header_page(d, &slot)),
+            _ => {
+                lit.io.send(d)?;
+                lit.io.recv()?.to_vec()
+            }
+        };
+        Ok(())
+    }))
+}
+
 pub fn dock(slots: [u8; 7]) -> Link {
     Link {
         pid: DOCK,

@@ -1,19 +1,14 @@
 //! Resolve the current profile, library and foreground at dispatch time.
 use super::*;
-use crate::studio::{Kind as Effect, Layer, Output, Program, Timeline};
+use crate::studio::{Layer, Output, Program, Timeline};
 use anyhow::{Context as _, Result, ensure};
 
-fn quick(l: Light) -> Program {
-    if l.effect <= 3 && !l.random {
-        return Program::Preset(l);
-    }
-    let kind = match l.effect {
-        2 | 6 => Effect::Breathing,
-        4 => Effect::Wave,
-        8 => Effect::Fire,
-        11 => Effect::Starlight,
-        10 => Effect::Audio,
-        _ => Effect::Static,
+fn quick(l: Light) -> Result<Program> {
+    let effect = config::Quick::for_light(l)
+        .filter(|q| q.available())
+        .context("Review changed or unavailable actions.")?;
+    let Some(kind) = effect.layer.filter(|_| l.effect != 2 || l.random) else {
+        return Ok(Program::Preset(l));
     };
     let length = match l.speed {
         1 => 6000,
@@ -23,11 +18,8 @@ fn quick(l: Light) -> Program {
     let mut layer = Layer::new(kind, length);
     layer.reverse = l.reverse;
     layer.angle = 90;
-    if l.effect == 11 {
+    if matches!(l.effect, 6 | 9 | 11) {
         layer.stops = [(0, l.rgb), (500, l.alt), (1000, l.rgb)].into();
-    }
-    if l.effect == 6 {
-        layer.stops = [(0, l.rgb), (500, l.alt), (1000, l.rgb)].into()
     }
     if l.effect == 2 {
         layer.stops = [(0, l.rgb), (1000, l.rgb)].into();
@@ -38,14 +30,16 @@ fn quick(l: Light) -> Program {
             screen: None,
         });
     }
-    Program::Layers(Timeline {
+    let t = Timeline {
         level: l.brightness(),
         length,
         layers: vec![layer],
         positions: Default::default(),
         extents: Default::default(),
         ambient: None,
-    })
+    };
+    t.validate()?;
+    Ok(Program::Layers(t))
 }
 
 #[derive(Clone, Copy)]
@@ -214,10 +208,12 @@ impl App {
                 }
             }
             Action::Quick { light, sync } => {
-                let p = quick(light);
+                let p = quick(light)?;
                 let stand = Output::model(PID);
                 ensure!(
-                    self.scene_ready() && self.scene_supported(&p, stand),
+                    self.scene_ready()
+                        && self.can_play_target(stand)
+                        && self.scene_supported(&p, stand),
                     "Read the stand lighting zones before playing this effect."
                 );
                 let mut targets = BTreeMap::from([(stand, p.clone())]);
@@ -235,6 +231,7 @@ impl App {
                 let output = Output::model(PID);
                 ensure!(
                     self.scene_ready()
+                        && self.can_play_target(output)
                         && self
                             .room_scenes()
                             .get(&name)
@@ -250,13 +247,48 @@ impl App {
 #[cfg(test)]
 #[test]
 fn stand_effects_have_playable_parameters() {
-    for effect in [0, 1, 2, 3, 4, 6, 8, 10, 11] {
+    for effect in config::Quick::choices().map(|q| q.id).chain([0, 9]) {
         let p = quick(Light {
             effect,
             ..Default::default()
-        });
+        })
+        .unwrap();
         if let Program::Layers(t) = p {
             t.validate().unwrap()
         }
+    }
+    for effect in [5, 7, 12, 255] {
+        assert!(
+            quick(Light {
+                effect,
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stand_starlight_plays_the_selected_palette_speed_and_level() {
+    for (speed, ms) in [(1, 6000), (2, 4000), (3, 2000)] {
+        let light = Light {
+            effect: 11,
+            level: 68,
+            speed,
+            ..Default::default()
+        };
+        let Program::Layers(t) = quick(light).unwrap() else {
+            panic!("expected local playback")
+        };
+        assert_eq!((t.length, t.level), (ms, 68));
+        assert_eq!(t.layers[0].kind, crate::studio::Kind::Starlight);
+        assert_eq!(t.layers[0].gradient(0), light.rgb);
+        assert_eq!(t.layers[0].gradient(500), light.alt);
+        assert!(
+            (0..ms)
+                .step_by(30)
+                .any(|at| t.sample(at, 1, 0, None, 0.).unwrap() != [0; 3])
+        );
     }
 }
