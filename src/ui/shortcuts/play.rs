@@ -91,6 +91,7 @@ impl State {
             previous.iter().find(|l| l.chord == *key) == next.iter().find(|l| l.chord == *key)
         });
         self.wheel_readings.retain_links(next);
+        self.room.retain_links(next);
         if self.fly.as_ref().is_some_and(|g| !g.saved(next)) {
             self.fly = None;
         }

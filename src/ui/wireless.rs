@@ -572,6 +572,7 @@ impl WifiDialog {
         }
     }
     fn find(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
+        self.room_screen_status(ui);
         ui.label(tr(
             "Connect your computer and the light to the same local network.",
         ));

@@ -291,6 +291,7 @@ zbus.workspace = true
 unsynapsed-engine = { workspace = true, features = ["test-support"] }
 unsynapsed-import = { workspace = true, features = ["test-support"] }
 unsynapsed-runtime = { workspace = true, features = ["test-support"] }
+unsynapsed-wifi = { workspace = true, features = ["test-support"] }
 
 [profile.dev.package.pulseaudio]
 # Keep the audio server protocol loop responsive during debug playback.

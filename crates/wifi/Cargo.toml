@@ -9,6 +9,9 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+test-support = ["unsynapsed-engine/test-support"]
+
 [dependencies]
 unsynapsed-base.workspace = true
 unsynapsed-engine.workspace = true

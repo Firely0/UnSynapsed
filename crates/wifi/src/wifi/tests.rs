@@ -9,7 +9,7 @@ use std::{
 };
 
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 12);
-pub(super) const MAC: [u8; 6] = [0x32, 0x12, 0x43, 0x65, 0x55, 0xaa];
+pub(super) use crate::wifi::room::testing::MAC;
 fn light() -> Light {
     Light {
         ip: ADDRESS,

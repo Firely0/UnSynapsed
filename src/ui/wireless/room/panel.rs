@@ -154,12 +154,17 @@ impl Editor<'_> {
             .and_then(|c| c.playing.clone());
         if let Some(track) = &current {
             projection::playing(ui, track);
+            caption(
+                ui,
+                format!("{} · {}%", tr("Global brightness"), track.level()),
+            );
         }
         if self.light.pid != 0x30c {
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (RoomTab::Quick, "Quick Effects"),
                     (RoomTab::Live, "Live effects"),
+                    (RoomTab::Ambient, "Ambient"),
                     (RoomTab::Studio, "Advanced Effects"),
                 ] {
                     if ui.selectable_value(&mut room.tab, tab, tr(label)).clicked() {
@@ -171,6 +176,9 @@ impl Editor<'_> {
                 }
             });
             ui.add_space(10.);
+            if room.tab == RoomTab::Ambient {
+                return;
+            }
             if room.tab == RoomTab::Live {
                 room.live_panel(ui, self.light, current.as_ref(), self.advanced, self.job);
                 return;

@@ -170,6 +170,7 @@ impl App {
         self.worker.manage_lighting(enabled);
         if !enabled {
             self.writes.cancel_lighting();
+            self.shortcuts.clear_room_shortcuts();
             self.studio = Default::default();
             self.emote_stream = Default::default();
             self.snap.rules.clear();

@@ -1137,7 +1137,7 @@ impl App {
                             "Adjust all available Chroma outputs. Each turn changes live brightness by 1%. Saved profiles stay unchanged.",
                         ),
                     );
-                    let available = !self.brightness_targets().is_empty();
+                    let available = !self.brightness_targets().is_empty() || self.has_live_light();
                     if !available {
                         caption(ui, tr("Connect a supported lighting device first."));
                     }
@@ -1391,6 +1391,7 @@ impl App {
         }
         if let Some(l) = &self.shortcuts.inline.link {
             ui.colored_label(GREEN, self.shortcut_title(&l.action));
+            self.shortcut_output_preview(ui, l);
             #[cfg(target_os = "linux")]
             if crate::hotkeys::wayland::session()
                 && !self.shortcuts.inline.waiting_for_button

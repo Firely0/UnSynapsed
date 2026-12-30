@@ -17,6 +17,7 @@ struct Burst {
     start: Instant,
     keys: BTreeMap<Chord, backlight::Action>,
     request: Request,
+    lights: room::Levels,
 }
 #[derive(Default)]
 pub(super) struct Pending {
@@ -59,9 +60,10 @@ impl App {
         }
     }
 
-    pub(super) fn queue_brightness(&mut self, key: Chord, action: backlight::Action) {
+    pub(super) fn queue_brightness(&mut self, key: Chord, action: backlight::Action, at: Instant) {
         let targets = self.brightness_targets();
-        if targets.is_empty() {
+        let lights = self.light_press(key, &Destination::GlobalBrightness(action), at);
+        if targets.is_empty() && lights.empty() {
             self.msg = "No available Chroma lighting outputs.".into();
             return;
         }
@@ -74,6 +76,7 @@ impl App {
         let b = pending.waiting.get_or_insert_with(|| Burst {
             start: Instant::now(),
             keys: BTreeMap::new(),
+            lights: Default::default(),
             request: Request {
                 targets,
                 turns: Turns::default(),
@@ -81,6 +84,7 @@ impl App {
         });
         if b.request.turns.push(action) {
             b.keys.insert(key, action);
+            b.lights.push(key, action, lights);
         }
     }
     pub(super) fn flush_brightness(&mut self) {
@@ -100,6 +104,10 @@ impl App {
                 })
             })
         {
+            return;
+        }
+        b.lights.flush(self, b.start);
+        if b.request.targets.is_empty() {
             return;
         }
         self.send(Job::GlobalBrightness(b.request));

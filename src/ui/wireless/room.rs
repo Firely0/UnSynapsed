@@ -8,6 +8,7 @@ use crate::wifi::{
 use std::collections::BTreeMap;
 mod live;
 mod panel;
+mod screen;
 use live::RoomTab;
 pub(super) use live::wave_hint;
 
@@ -19,6 +20,7 @@ pub(super) struct Room {
     controllers: BTreeMap<String, Control>,
     tab: RoomTab,
     live: Option<live::Draft>,
+    screen: screen::Editor,
     rules_preview: Option<Options>,
 }
 impl Room {
@@ -42,12 +44,40 @@ impl Room {
     fn reset_view(&mut self) {
         self.rules_preview = None;
         self.tab = RoomTab::Quick;
+        self.screen.clear();
         self.live = None;
         self.review = None;
     }
 }
 
 impl WifiDialog {
+    pub(in crate::ui) fn controlled_lights(&self) -> impl Iterator<Item = &Control> {
+        self.room
+            .controllers
+            .values()
+            .filter(|c| self.lights.contains(&c.light))
+    }
+    pub(in crate::ui) fn controlled_light(
+        &mut self,
+        id: wifi::room::Instance,
+    ) -> Option<&mut Control> {
+        self.room
+            .controllers
+            .values_mut()
+            .find(|c| c.instance() == id && self.lights.contains(&c.light))
+    }
+    pub(in crate::ui) fn shortcut_show(
+        &mut self,
+        name: &str,
+        timeline: &crate::studio::Timeline,
+    ) -> Option<wifi::scenes::Show> {
+        self.room.scenes.play(name, timeline).ok()
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn attach_light(&mut self, control: Control) {
+        self.lights.remember(control.light);
+        self.room.controllers.insert(control.light.key(), control);
+    }
     pub(in crate::ui) fn timelines_changed(
         &mut self,
         saved: &BTreeMap<String, crate::studio::Timeline>,
@@ -263,6 +293,19 @@ impl App {
             return;
         };
         let key = l.key();
+        let sharing = self.wifi.room_screen_status(ui);
+        if self
+            .wifi
+            .room
+            .controllers
+            .get(&key)
+            .and_then(Control::screen)
+            .is_some()
+        {
+            // The Stop control above stays available during setup or teardown.
+            self.wifi.preview = None;
+            return;
+        }
         let active = self.wifi.room.controllers.get(&key);
         let owns = active.is_some();
         let stopping = active.is_some_and(Control::stopping);
@@ -346,6 +389,10 @@ impl App {
                         job: &mut job,
                     };
                     panel.draw(ui, self.desk.room_timelines());
+                    if pid != wifi::KEY_LIGHT && self.wifi.room.tab == RoomTab::Ambient && !sharing
+                        && job.is_none() && opts==self.room_options(l) {
+                        self.wifi.screen_editor(ui);
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {

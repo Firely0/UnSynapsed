@@ -3,18 +3,50 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Player {
     source: Option<(Show, Instant)>,
+    screen: Option<Box<screen::Target>>,
     canvas: Option<Canvas>,
     length: Option<u8>,
     meter: Option<crate::meter::Meter>,
+    levels: unsynapsed_engine::brightness::Memory,
 }
 impl Player {
     pub(super) fn active(&self) -> bool {
-        self.source.is_some()
+        self.source.is_some() || self.screen.is_some()
+    }
+    pub(super) fn finished(&self, mode: device::Status) -> bool {
+        self.screen.as_ref().is_some_and(|s| s.finished(mode))
+    }
+    pub(super) fn mode(&self, out: &mut Output) -> Result<Option<device::Status>> {
+        if self.screen.is_none() {
+            return out.reconcile().map(Some);
+        }
+        // End the share when this bar would go dark. Do not briefly turn
+        // it off and back on or resume sampling on the next wake.
+        if out.light.pid == 0x316
+            && (out.options.display || out.options.idle)
+            && out.options.off(crate::activity::sample())
+        {
+            return Ok(None);
+        }
+        let mode = out.check()?;
+        Ok((!self.finished(mode)).then_some(mode))
+    }
+    pub(super) fn confirm_screen(&mut self, c: &Controls) -> Result<()> {
+        if let Some(s) = &mut self.screen {
+            s.confirm(c)?;
+        }
+        Ok(())
     }
     pub(super) fn name(&self) -> Option<Track> {
         self.source.as_ref().and_then(|s| s.0.track())
     }
     pub(super) fn verify(&mut self, out: &mut Output) -> Result<()> {
+        if self.screen.is_some() {
+            ensure!(
+                out.channel.brightness(false)? > 0,
+                "Turn on color lighting before starting a Studio effect."
+            );
+        }
         if let Some(length) = self.length {
             ensure!(
                 out.channel.strip_length()? == length,
@@ -38,6 +70,7 @@ impl Player {
     }
     pub(super) fn action(&mut self, out: &mut Output, job: Action) -> Result<&'static str> {
         let pid = out.light.pid;
+        ensure!(self.screen.is_none(), "The lighting target changed.");
         Ok(match job {
             Action::Refresh => {
                 self.verify(out)?;
@@ -108,41 +141,45 @@ impl Player {
                 }
                 "Section preview finished."
             }
+            Action::Screen(target) => {
+                ensure!(target.matches(out), "The lighting target changed.");
+                *self = Self {
+                    length: target.length(),
+                    screen: Some(target),
+                    ..Default::default()
+                };
+                "Ambient"
+            }
             Action::Play(show) => {
-                let t = show.timeline();
-                ensure!(compatible(t), "Select a Studio effect for all devices.");
                 let state = out.channel.status()?;
                 ensure!(
                     state.power && state.kind != 0,
                     "Turn on color lighting before starting a Studio effect."
                 );
-                self.length = if pid == room_lights::STRIP {
+                let length = if pid == room_lights::STRIP {
                     Some(out.channel.strip_length()?)
                 } else {
                     None
                 };
-                self.canvas = Some(Canvas::for_show(
-                    pid,
-                    self.length,
-                    out.options.bends,
-                    &show,
-                )?);
-                self.meter = if t
-                    .layers
-                    .iter()
-                    .any(|l| l.enabled() && l.kind == crate::studio::Kind::Audio)
-                {
-                    Some(crate::meter::open()?)
-                } else {
-                    None
-                };
-                let live = show.track().and_then(|t| t.effect()).is_some();
-                self.source = Some((show, Instant::now()));
-                self.render(out)?;
-                if live {
-                    "Streaming"
-                } else {
-                    "Sending the Studio effect over the local network."
+                self.start(out, show, length)?
+            }
+            Action::Shortcut(job) => {
+                let (change, length) = job.preflight(out)?;
+                match change {
+                    shortcuts::Change::Play(show) => {
+                        ensure!(show.shortcut(), "The lighting target changed.");
+                        self.start(out, show, length)?
+                    }
+                    shortcuts::Change::Dim(expected, turns) => {
+                        ensure!(self.length == length, "The lighting target changed.");
+                        let (show, _) = self
+                            .source
+                            .as_mut()
+                            .context("The lighting target changed.")?;
+                        shortcuts::adjust(pid, &mut self.levels, &turns, &expected, show)?;
+                        self.render(out)?;
+                        "Streaming"
+                    }
                 }
             }
             Action::Quick => {
@@ -153,7 +190,40 @@ impl Player {
             }
         })
     }
+    fn start(&mut self, out: &Output, show: Show, length: Option<u8>) -> Result<&'static str> {
+        let pid = out.light.pid;
+        self.length = length;
+        let t = show.timeline();
+        ensure!(compatible(t), "Select a Studio effect for all devices.");
+        self.canvas = Some(Canvas::for_show(
+            pid,
+            self.length,
+            out.options.bends,
+            &show,
+        )?);
+        self.meter = if t
+            .layers
+            .iter()
+            .any(|l| l.enabled() && l.kind == crate::studio::Kind::Audio)
+        {
+            Some(crate::meter::open()?)
+        } else {
+            None
+        };
+        let live = show.track().and_then(|t| t.effect()).is_some();
+        self.levels = Default::default();
+        self.source = Some((show, Instant::now()));
+        self.render(out)?;
+        Ok(if live {
+            "Streaming"
+        } else {
+            "Sending the Studio effect over the local network."
+        })
+    }
     pub(super) fn render(&mut self, out: &Output) -> Result<()> {
+        if let Some(screen) = &self.screen {
+            return screen.render(out);
+        }
         if let (Some((show, local)), Some(board)) = (&self.source, &self.canvas) {
             let ms = show.time(*local, Instant::now());
             let t = show.timeline();

@@ -12,6 +12,7 @@ pub(super) enum RoomTab {
     Quick,
     Live,
     Studio,
+    Ambient,
 }
 
 pub(super) struct Draft {

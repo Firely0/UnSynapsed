@@ -30,19 +30,27 @@ impl Choose {
 }
 
 impl App {
-    pub(in crate::ui) fn choose_scene(&mut self, choice: Choose) {
-        if !self.scene_ready() {
-            return;
-        }
+    /// Use the same target resolution for the editor and dispatch.
+    /// Only explicitly approved overrides can add a room-only timeline.
+    pub(in crate::ui) fn shortcut_scene(
+        &self,
+        choice: &Choose,
+        include_lights: bool,
+        light_title: Option<&str>,
+    ) -> Option<(String, BTreeMap<Output, Program>)> {
         let room = self.room_scenes();
         let outputs = self
             .scene_outputs()
             .into_iter()
-            .filter(|&o| self.can_play_target(o))
+            .filter(|&o| self.can_play_target(o) && self.scene_route(o).is_some())
             .collect::<Vec<_>>();
         let options = room
             .iter()
-            .filter(|(_, program)| outputs.iter().any(|&o| self.scene_supported(program, o)))
+            .filter(|(_, program)| {
+                outputs.iter().any(|&o| self.scene_supported(program, o))
+                    || include_lights
+                        && matches!(program,Program::Layers(t) if crate::wifi::room::compatible(t))
+            })
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
         let current = self.studio.current.values().rev().find(|r| {
@@ -56,15 +64,7 @@ impl App {
                             .is_some_and(|route| self.scene_route(*t) == Some(route))
                 })
         });
-        let Some(index) = choice.select(&options, current.map(|r| r.title.as_str())) else {
-            self.msg = if room.is_empty() {
-                "Save a lighting scene in Chroma Studio first."
-            } else {
-                "Connect a compatible lighting device and check the selected scene."
-            }
-            .into();
-            return;
-        };
+        let index = choice.select(&options, current.map(|r| r.title.as_str()).or(light_title))?;
         let title = options[index];
         let program = &room[title];
         let targets = outputs
@@ -72,7 +72,7 @@ impl App {
             .filter(|&t| self.scene_supported(program, t))
             .map(|t| (t, program.clone()))
             .collect();
-        self.start_scene(title.into(), targets, false);
+        Some((title.into(), targets))
     }
 }
 #[cfg(test)]

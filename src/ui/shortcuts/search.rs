@@ -67,6 +67,7 @@ mod tests {
             action: Some(action.clone()),
             picker: None,
             query: MicAction::Up.name().into(),
+            lights: Default::default(),
         };
         let aliases = vec![(Destination::Mic(MicAction::Up), draft.query.clone())];
         crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {

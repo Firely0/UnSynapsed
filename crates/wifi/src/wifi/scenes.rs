@@ -84,7 +84,7 @@ pub fn compatible(t: &Timeline) -> bool {
 #[derive(Debug)]
 struct Revision {
     effect: Option<(u16, Effect)>,
-    level: u8,
+    fully_global: bool,
     name: String,
     current: AtomicBool,
     start: Instant,
@@ -93,6 +93,7 @@ struct Revision {
 #[derive(Clone, Debug)]
 pub struct Track {
     revision: Arc<Revision>,
+    level: u8,
 }
 
 impl Track {
@@ -101,7 +102,7 @@ impl Track {
     }
 
     pub fn level(&self) -> u8 {
-        self.revision.level
+        self.level
     }
     pub fn name(&self) -> &str {
         &self.revision.name
@@ -138,9 +139,10 @@ impl Show {
     pub(crate) fn live(pid: u16, effect: Effect, timeline: &Timeline) -> Result<Self> {
         let mut show = Self::temporary(timeline)?;
         show.track = Some(Track {
+            level: timeline.level,
             revision: Arc::new(Revision {
                 effect: Some((pid, effect)),
-                level: timeline.level,
+                fully_global: false,
                 name: effect.label().to_owned(),
                 current: true.into(),
                 start: Instant::now(),
@@ -154,6 +156,19 @@ impl Show {
             .as_ref()
             .and_then(|t| t.revision.effect)
             .is_none_or(|(target, _)| Some(target) == pid)
+    }
+
+    pub(super) fn shortcut(&self) -> bool {
+        self.track
+            .as_ref()
+            .is_some_and(|t| t.current() && t.revision.fully_global && t.effect().is_none())
+    }
+
+    pub(super) fn set_level(&mut self, level: u8) {
+        self.timeline.level = level;
+        if let Some(track) = &mut self.track {
+            track.level = level;
+        }
     }
 
     pub fn timeline(&self) -> &Timeline {
@@ -238,7 +253,7 @@ impl Scenes {
                 let revision = Arc::new(Revision {
                     name: name.to_owned(),
                     effect: None,
-                    level: review.original.level,
+                    fully_global: !review.mixed(),
                     current: true.into(),
                     start: now,
                 });
@@ -253,7 +268,10 @@ impl Scenes {
             });
         Show {
             timeline: review.project(),
-            track: Some(Track { revision }),
+            track: Some(Track {
+                revision,
+                level: review.original.level,
+            }),
         }
     }
 }

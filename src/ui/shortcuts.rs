@@ -21,6 +21,7 @@ use crate::bindings::playback::Playback;
 mod on_the_fly;
 mod pad;
 mod presets;
+mod room;
 mod search;
 pub(super) mod sensitivity;
 mod sound;
@@ -301,6 +302,7 @@ pub(super) struct State {
     waiting: VecDeque<Waiting>,
     levels: brightness::Pending,
     pad: pad::Status,
+    room: room::Grants,
     pub(super) speakers:
         Option<Result<std::sync::Arc<crate::catalog::levels::outputs::List>, String>>,
     speaker_watch: sound::Watch,
@@ -445,6 +447,7 @@ struct Draft {
     action: Option<Destination>,
     picker: Option<launch::Picker>,
     query: String,
+    lights: room::Edit,
 }
 #[derive(Clone)]
 pub(super) struct OptionRow {
@@ -845,7 +848,7 @@ impl App {
         for action in crate::catalog::levels::MicAction::ALL {
             items.push((Mic(action), tr(action.name()).into()));
         }
-        if !self.brightness_targets().is_empty() {
+        if !self.brightness_targets().is_empty() || self.has_live_light() {
             for action in backlight::Action::ALL {
                 items.push((
                     GlobalBrightness(action),
@@ -1027,7 +1030,7 @@ impl App {
                 return;
             }
             GlobalBrightness(action) => {
-                self.queue_brightness(key, action);
+                self.queue_brightness(key, action, at);
                 return;
             }
             Backlight { model, action } => {
@@ -1070,7 +1073,7 @@ impl App {
                 return;
             }
             Room(choice) => {
-                self.choose_scene(choice);
+                self.choose_scene(key, choice, at);
                 return;
             }
             Lighting { target, name } => {
@@ -1576,6 +1579,7 @@ impl App {
                 })
         };
         let mut remove = None;
+        let mut save_lights = None;
         compact_card(ui, |ui| {
             heading(ui, tr("Global shortcuts"));
             self.pad_shortcut_card(ui);
@@ -1649,6 +1653,7 @@ impl App {
                                 action: Some(l.action.clone()),
                                 picker: None,
                                 query: String::new(),
+                                lights: Default::default(),
                             });
                         }
                         if small(ui, tr("Remove")).clicked() {
@@ -1657,6 +1662,7 @@ impl App {
                     });
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     self.wheel_access_option(ui, l);
+                    self.shortcut_lights_status(ui,l);
                     if let Some(report) = &self.shortcuts.last_macro
                         && let Some(message) = report.message(l)
                     {
@@ -1682,7 +1688,8 @@ impl App {
                 next.remove(i);
                 self.shortcuts.editing = None;
             }
-            if let Some(d) = &mut self.shortcuts.editing {
+            if let Some(mut draft) = self.shortcuts.editing.take() {
+                let d = &mut draft;
                 ui.separator();
                 let mut close = false;
                 if let Some((usage, mods)) =
@@ -1895,26 +1902,33 @@ impl App {
                             .as_ref()
                             .and_then(Destination::portal_kind)
                             .is_some_and(|kind| kind.accepts(d.key)));
+                let scope = d.lights.draw(self, ui, d.key, d.action.as_ref());
                 ui.horizontal_wrapped(|ui| {
                     close = command(ui, tr("Cancel")).clicked();
-                    if primary(
-                        ui,
-                        tr("Save"),
-                        d.picker.is_none()
-                            && valid_clutch
-                            && text_ok
-                            && approved
-                            && d.key.valid()
-                            && !used
-                            && !recording
-                            && d.action.is_some(),
-                    ) && let Some(a) = &d.action
+                    if ui
+                        .push_id(scope, |ui| {
+                            primary(
+                                ui,
+                                tr("Save"),
+                                d.picker.is_none()
+                                    && valid_clutch
+                                    && text_ok
+                                    && approved
+                                    && d.key.valid()
+                                    && !used
+                                    && !recording
+                                    && d.action.is_some(),
+                            )
+                        })
+                        .inner
+                        && let Some(a) = &d.action
                     {
                         let l = Link {
                             chord: d.key,
                             enabled: true,
                             action: a.clone(),
                         };
+                        save_lights = Some((l.clone(), std::mem::take(&mut d.lights)));
                         if let Some(i) = next
                             .iter()
                             .position(|existing| Some(existing.chord) == d.old)
@@ -1926,8 +1940,8 @@ impl App {
                         close = true;
                     }
                 });
-                if close {
-                    self.shortcuts.editing = None;
+                if !close {
+                    self.shortcuts.editing = Some(draft);
                 }
             } else if next.len() < 64
                 && ui
@@ -1951,11 +1965,21 @@ impl App {
                     action: None,
                     picker: None,
                     query: String::new(),
+                    lights: Default::default(),
                 });
             }
         });
-        if next != self.global_links() && Link::valid(&next) && self.save_global_links(next) {
+        if next != self.global_links() {
+            if !Link::valid(&next) || !self.save_global_links(next) {
+                return;
+            }
             self.shortcuts.sequences.clear();
+        }
+        if let Some((link, lights)) = save_lights
+            && self.global_links().contains(&link)
+        {
+            self.shortcuts.levels.clear();
+            self.shortcuts.room.commit(link, lights);
         }
     }
 }

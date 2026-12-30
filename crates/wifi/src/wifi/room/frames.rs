@@ -117,6 +117,40 @@ impl Canvas {
         time: u32,
         peak: f32,
         game: Option<&Frame>,
+        send: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.encode(
+            |run, cell, index| {
+                let color = match game {
+                    Some(frame) => frame.cell(&self.geometry, cell, index),
+                    None => {
+                        let layout = self.wave.as_ref().unwrap_or(&self.geometry);
+                        let point = layout
+                            .cells
+                            .get(index)
+                            .context("Invalid LED matrix dimensions")?;
+                        t.pixel(time, run.region, layout, point, peak)?
+                    }
+                };
+                Ok(color.map(|x| ((u16::from(x) * u16::from(t.level) + 50) / 100) as u8))
+            },
+            send,
+        )
+    }
+    pub(super) fn screen(
+        &self,
+        colors: &[crate::studio::Rgb],
+        send: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            colors.len() == self.geometry.cells.len(),
+            "Invalid LED matrix dimensions"
+        );
+        self.encode(|_, _, i| Ok(colors[i]), send)
+    }
+    fn encode(
+        &self,
+        mut color: impl FnMut(&Run, &Cell, usize) -> Result<crate::studio::Rgb>,
         mut send: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         for run in &self.runs {
@@ -130,18 +164,7 @@ impl Canvas {
             let mut rgb = vec![[0; 3]; run.count()];
             for (i, (cell, dst)) in assigned.iter().zip(&mut rgb).enumerate() {
                 let index = run.cells.start + i;
-                let color = match game {
-                    Some(frame) => frame.cell(&self.geometry, cell, index),
-                    None => {
-                        let layout = self.wave.as_ref().unwrap_or(&self.geometry);
-                        let point = layout
-                            .cells
-                            .get(index)
-                            .context("Invalid LED matrix dimensions")?;
-                        t.pixel(time, run.region, layout, point, peak)?
-                    }
-                };
-                *dst = color.map(|x| ((u16::from(x) * u16::from(t.level) + 50) / 100) as u8);
+                *dst = color(run, cell, index)?;
             }
             send(&protocol::frame_v2(run.region, run.rows, run.cols, &rgb)?)?;
         }

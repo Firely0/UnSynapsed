@@ -436,7 +436,7 @@ impl Projection {
         color
     }
 
-    pub(super) fn color(&self, cell: u16) -> Option<Rgb> {
+    pub(crate) fn color(&self, cell: u16) -> Option<Rgb> {
         self.cells.get(&cell).map(|p| p.1.rgb())
     }
 }

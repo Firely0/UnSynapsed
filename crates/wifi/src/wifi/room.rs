@@ -17,10 +17,15 @@ mod frames;
 mod lease;
 pub mod live;
 mod playback;
+pub mod screen;
+mod shortcuts;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub use super::scenes::compatible;
 use frames::Canvas;
 use lease::{Consent, Lease};
 use playback::Player;
+pub use shortcuts::{Instance, Shortcut};
 use unsynapsed_base::wake::Wake;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -49,6 +54,8 @@ pub enum Action {
     Identify,
     Flash { segment: usize, expected: u8 },
     Play(Show),
+    Screen(Box<screen::Target>),
+    Shortcut(Box<Shortcut>),
     Quick,
 }
 pub enum Event {
@@ -60,6 +67,11 @@ pub struct Control {
     pub controls: Option<Controls>,
     pub playing: Option<Track>,
     pub waiting: bool,
+    generation: u64,
+    instance: Instance,
+    ready_since: Instant,
+    options: Options,
+    screen: Option<Arc<screen::Group>>,
     link: Arc<GameLink>,
     consent: Consent,
     // Power notifications only wake the worker. All decisions and device
@@ -106,6 +118,11 @@ impl Control {
             controls: None,
             playing: None,
             waiting: true,
+            generation: shortcuts::generation(),
+            instance: Instance::fresh(),
+            ready_since: Instant::now(),
+            screen: None,
+            options,
             link,
             consent,
             task: Some(task),
@@ -114,6 +131,9 @@ impl Control {
         })
     }
     pub fn send(&mut self, a: Action) -> bool {
+        if self.screen.is_some() {
+            return false;
+        }
         // A manual request to stop streaming or switch off color releases
         // the grant immediately, even while the lamp is acknowledging it.
         // Automatic idle/display suspension can still resume the same stream.
@@ -122,10 +142,11 @@ impl Control {
             Action::Quick
                 | Action::Set(Setting::Power(false) | Setting::ColorMode(0) | Setting::Effect(..))
         );
-        let shutdown = match &a {
-            Action::Design(options) => Some(options.shutdown),
+        let design = match &a {
+            Action::Design(options) => Some(*options),
             _ => None,
         };
+        let shutdown = design.map(|o| o.shutdown);
         if shutdown == Some(false) {
             self.consent.set_shutdown(false);
         }
@@ -135,6 +156,10 @@ impl Control {
         if shutdown == Some(true) {
             self.consent.set_shutdown(true);
         }
+        if let Some(options) = design {
+            self.options = options;
+        }
+        self.generation = shortcuts::generation();
         self.waiting = true;
         if release {
             self.link.follow(None);
@@ -150,11 +175,15 @@ impl Control {
             .as_ref()
             .is_some_and(|c| c.power == Some(true) && c.color_ready(self.light.pid));
         (!self.stopping()
+            && self.screen.is_none()
             && self.playing.is_some()
             && ((!self.waiting && color) || self.link.enabled()))
         .then_some(&self.link)
     }
     pub fn stop(&mut self) {
+        if let Some(group) = &self.screen {
+            group.stop();
+        }
         self.consent.stop();
         self.link.follow(None);
         self.task = None;
@@ -167,6 +196,9 @@ impl Control {
                 "The Wi-Fi controller stopped unexpectedly."
             ))),
         };
+        if matches!(msg, Event::Ready(..)) {
+            self.ready_since = Instant::now();
+        }
         if matches!(msg, Event::End(_))
             && let Some(j) = self.join.take()
         {
@@ -363,9 +395,16 @@ fn listen(
                 if !out.lease.active() {
                     break;
                 }
-                mode = out.reconcile()?;
+                let Some(next_mode) = player.mode(out)? else {
+                    break;
+                };
+                mode = next_mode;
                 let controls = out.channel.read(out.light.pid)?;
                 confirm_mode(out.light.pid, mode, &controls)?;
+                if !out.lease.active() {
+                    break;
+                }
+                player.confirm_screen(&controls)?;
                 send(Event::Ready(controls, player.name(), msg));
                 last = Instant::now();
             }
@@ -374,9 +413,15 @@ fn listen(
             break;
         }
         if last.elapsed() >= Duration::from_secs(2) {
-            mode = out.reconcile()?;
+            let Some(next_mode) = player.mode(out)? else {
+                break;
+            };
+            mode = next_mode;
             player.verify(out)?;
             last = Instant::now();
+        }
+        if player.finished(mode) {
+            break;
         }
         if mode.power
             && mode.kind != 0
@@ -511,6 +556,11 @@ fn only_the_running_color_stream_can_grant_or_keep_link() {
         }),
         playing: None,
         waiting: false,
+        generation: shortcuts::generation(),
+        instance: Instance::fresh(),
+        ready_since: Instant::now(),
+        screen: None,
+        options: Default::default(),
         link: Arc::default(),
         consent: Consent::default(),
         task: Some(task),

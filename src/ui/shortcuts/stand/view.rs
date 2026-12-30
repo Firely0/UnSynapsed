@@ -300,6 +300,13 @@ impl Editor {
                         {
                             caption(ui, text_route(true));
                         }
+                        if let Some(Action::Shortcut(key, id)) = v
+                            && let Some(link) = app.global_links().iter().find(|l| {
+                                l.enabled && l.chord == *key && hash(l).as_deref() == Some(id)
+                            })
+                        {
+                            app.shortcut_output_preview(ui, link);
+                        }
                     }
                     Kind::Mic | Kind::Playback => audio(
                         ui,

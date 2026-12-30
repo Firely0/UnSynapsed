@@ -470,6 +470,13 @@ impl App {
                         )
                     });
                 ui.colored_label(GREEN, text);
+                if let Some(link) = plan
+                    .links
+                    .iter()
+                    .find(|l| l.enabled && l.chord.binding() == *b)
+                {
+                    self.shortcut_output_preview(ui, link);
+                }
             }
             if let Some(click) = wheel.click
                 && !plan.rows.iter().any(|(row, _)| row.id == click.id)

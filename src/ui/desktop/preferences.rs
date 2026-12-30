@@ -751,6 +751,7 @@ impl App {
     pub(in crate::ui) fn init_desktop(&mut self, startup: DesktopStartup) -> bool {
         self.desk.prefs.interrupted = startup.0.as_ref().is_err_and(workspace::interrupted);
         self.desk.prefs.api_suspended = startup.0.is_err().then_some(ApiSuspension::Unavailable);
+        self.shortcuts.clear_room_shortcuts();
         // A failed read cannot prove whether the main library reserved a
         // shortcut or paused automatic mappings in a retained workspace.
         self.devices.desktop_unavailable = startup.0.is_err();
@@ -1394,6 +1395,8 @@ impl App {
     fn install_preferences(&mut self, data: Preferences) {
         let previous = &self.desk.prefs.data;
         if data.timelines != previous.timelines {
+            self.shortcuts
+                .room_scenes_changed(&previous.timelines, &data.timelines);
             self.studio.timelines_changed();
             self.wifi.timelines_changed(&data.timelines);
         }

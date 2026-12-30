@@ -10,7 +10,7 @@ pub(super) use ambient::ambient_notice;
 pub(in crate::ui) fn ambient_panel_for_test(ui: &mut Ui) {
     ambient::panel_for_test(ui);
 }
-pub(super) use ambient::{ambient_rate, screen_region};
+pub(super) use ambient::{RoomDisplay, ambient_rate, region_summary, screen_region};
 mod selection;
 mod startup;
 use crate::catalog::{
@@ -643,13 +643,22 @@ impl App {
         targets: BTreeMap<Output, Program>,
         game: bool,
     ) {
+        self.start_scene_at(title, targets, game, Instant::now());
+    }
+    pub(in crate::ui) fn start_scene_at(
+        &mut self,
+        title: String,
+        targets: BTreeMap<Output, Program>,
+        game: bool,
+        start: Instant,
+    ) {
         self.play_scene(Run {
             startup: None,
             title,
             targets,
             routes: BTreeMap::new(),
             game,
-            start: Instant::now(),
+            start,
         });
     }
     fn scene_route(&self, target: Output) -> Option<(u16, Unit)> {

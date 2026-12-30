@@ -3,6 +3,7 @@
 //! held in memory only while an explicit preview is open.
 mod monitors;
 mod plan;
+pub mod room;
 mod view;
 #[cfg(any(test, feature = "test-support"))]
 use crate::studio::ambient::TILES;
