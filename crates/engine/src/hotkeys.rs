@@ -25,6 +25,8 @@ mod linux;
 use linux as platform;
 #[cfg(any(target_os = "macos", test))]
 mod carbon;
+mod check;
+pub use check::Tester;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]

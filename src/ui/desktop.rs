@@ -6,7 +6,7 @@ use eframe::emath::GuiRounding;
 
 mod language;
 #[cfg(any(test, target_os = "macos"))]
-mod mac_permissions;
+pub(super) mod mac_permissions;
 mod preferences;
 pub(crate) use preferences::DesktopStartup;
 pub(super) use preferences::{WorkspaceRepair, WorkspaceSave};

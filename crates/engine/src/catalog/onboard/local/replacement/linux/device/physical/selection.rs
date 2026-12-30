@@ -44,14 +44,17 @@ fn source(pid: u16, u: u8, key: impl Fn(u16) -> bool, rel: impl Fn(u16) -> bool)
     (k != POWER && key(k)).then_some(Source::Key(k))
 }
 
-fn choose(
+pub(super) fn candidate(caps: &Caps, pid: u16, u: u8) -> Option<Source> {
+    source(pid, u, |v| caps.key.contains(&v), |v| caps.rel.contains(&v))
+}
+
+pub(super) fn choose(
     candidates: &[Caps],
     pid: u16,
     u: u8,
     preference: Option<[usize; 2]>,
 ) -> Result<(usize, Source)> {
-    let matches =
-        |caps: &Caps| source(pid, u, |v| caps.key.contains(&v), |v| caps.rel.contains(&v));
+    let matches = |caps: &Caps| candidate(caps, pid, u);
     let mapped = keyboard_macro(pid, u).map(Source::Key);
     let kernel = mapped.is_some() && candidates.iter().any(|c| matches(c) == mapped);
     let mut options = candidates.iter().enumerate().filter_map(|(i, c)| {
@@ -183,6 +186,7 @@ pub(super) fn nodes(unit: units::Unit, requested: &[u8]) -> Result<Group> {
         );
         let mirror = caps[i].mirror(fd, b"UnSynapsed local controls")?;
         nodes.push(Node {
+            identity: identity::Identity::checked(unit, &file)?,
             file,
             mirror,
             frame,

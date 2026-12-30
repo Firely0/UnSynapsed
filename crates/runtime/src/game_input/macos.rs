@@ -13,15 +13,10 @@ use objc2_core_graphics::{
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut};
 
 pub(super) fn preflight_pairs() -> Result<()> {
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> u8;
-    }
-    // SAFETY: query this process's Accessibility trust without prompting
-    // or inspecting another app. The game need not have focus yet.
+    // Read-only. The game need not have focus yet.
     ensure!(
-        unsafe { AXIsProcessTrusted() } != 0,
-        "Allow UnSynapsed in Privacy & Security → Accessibility for local shortcuts."
+        crate::foreground::macos::trusted(),
+        "To send local shortcuts, request Accessibility in Settings → Devices."
     );
     // Posting is checked separately. No event tap is installed until focus.
     Output::open(false, false)?;
@@ -130,10 +125,11 @@ unsafe extern "C-unwind" fn priority(
 pub(super) struct Guard {
     pid: i32,
     tap: Tap<Filter>,
+    checked: std::time::Instant,
 }
 impl Guard {
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
-        Output::open(false, false)?;
+        preflight_pairs()?;
         let pid = (target.window >> 32) as i32;
         ensure!(
             pid > 0 && pid as u32 != std::process::id() && target.focused(),
@@ -174,9 +170,20 @@ impl Guard {
         // SAFETY: priority handles nullable events and borrows RefCell<Filter>
         // only for the duration of one main-thread callback.
         let tap = unsafe { Tap::attach(pid, CGEventTapOptions::Default, mask, priority, filter) }?;
-        Ok(Self { pid, tap })
+        Ok(Self {
+            pid,
+            tap,
+            checked: std::time::Instant::now(),
+        })
     }
     pub(super) fn running(&mut self) -> Result<bool> {
+        if self.checked.elapsed() >= std::time::Duration::from_millis(250) {
+            if let Err(error) = preflight_pairs() {
+                self.tap.disable();
+                return Err(error);
+            }
+            self.checked = std::time::Instant::now();
+        }
         if !self.tap.state.borrow().keys.routing.healthy() {
             self.tap.state.borrow_mut().keys.routing.finish()?;
             return Ok(false);

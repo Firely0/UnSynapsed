@@ -20,7 +20,8 @@ impl Capture {
         plan: Plan,
         listener: &mut Listener,
     ) -> Result<Self> {
-        let (device, pan) = listener.take_wheel(pid)?;
+        let passthrough = !plan.takes(-1) || !plan.takes(1);
+        let (device, pan) = listener.take_wheel(pid, passthrough)?;
         Ok(Self { device, pan, plan })
     }
 

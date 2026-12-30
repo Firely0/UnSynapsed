@@ -67,6 +67,7 @@ impl Filter {
 
 pub(crate) struct Keys {
     files: Vec<AsyncFd<File>>,
+    identities: Vec<identity::Identity>,
     // A mouse or keyboard can expose a boot and an extended report.
     // Pin each trigger to the first collection that actually sends it.
     // A mirrored report must never fire the same shortcut again.
@@ -96,11 +97,19 @@ impl Keys {
             "Linux did not expose all selected controls on this device."
         );
         let mut files = Vec::new();
+        let mut identities = Vec::new();
         for (file, _, _) in nodes {
+            identities.push(identity::Identity::checked(unit, &file)?);
             Self::enable(&file, &filter)?;
             files.push(file);
         }
-        Self::attach(files, filter)
+        let mut keys = Self::attach(files, filter)?;
+        keys.identities = identities;
+        Ok(keys)
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.identities.iter().all(identity::Identity::current)
     }
 
     fn enable(file: &File, filter: &Filter) -> Result<()> {
@@ -142,6 +151,7 @@ impl Keys {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             files,
+            identities: Vec::new(),
             filter,
             origins: BTreeMap::new(),
             start: 0,
@@ -193,6 +203,12 @@ impl Keys {
 
     pub(crate) async fn next(&mut self) -> Result<Option<(u8, bool)>> {
         let (i, event) = self.event().await?;
+        ensure!(
+            self.identities
+                .get(i)
+                .is_none_or(identity::Identity::current),
+            LOST
+        );
         let Some((u, down)) = self.filter.decode(event)? else {
             return Ok(None);
         };

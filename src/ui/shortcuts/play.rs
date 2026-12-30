@@ -85,6 +85,7 @@ impl State {
     pub(in crate::ui) fn links_changed(&mut self, previous: &[Link], next: &[Link]) {
         // The desktop can keep the registration when the action on a key
         // changes. A press from before Save belongs to the old assignment.
+        self.tester = None;
         self.registry.discard_pending();
         self.sensitivity.retain(|key, _| {
             previous.iter().find(|l| l.chord == *key) == next.iter().find(|l| l.chord == *key)

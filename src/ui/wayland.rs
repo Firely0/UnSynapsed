@@ -8,7 +8,7 @@ use crate::catalog::{
     onboard::local::physical::{keyboard, record::Sources},
     units::{Scope, Unit},
 };
-pub(super) use setup::Setup;
+pub(super) use setup::{Setup, input_row, permission};
 
 pub(super) fn input_choice(
     ui: &mut Ui,

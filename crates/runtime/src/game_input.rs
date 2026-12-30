@@ -103,6 +103,15 @@ impl Config {
             self.includes(pid) && !self.connections.contains_key(&pid),
             "Choose one input profile per device."
         );
+        self.attach_input(pid, arrival, child)
+    }
+
+    fn attach_input(
+        &mut self,
+        pid: u16,
+        arrival: crate::catalog::units::Unit,
+        child: Option<(u16, &crate::pairing::Inventory)>,
+    ) -> Result<()> {
         let child = match child {
             Some((id, inventory)) => {
                 let Some((slot, count)) = inventory
@@ -171,8 +180,18 @@ impl Config {
         // Bind a Wayland review to the exact source ownership as well.
         #[cfg(target_os = "linux")]
         let bytes = if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
+            // Only the receiver has an evdev identity. A prior approval
+            // for a child PID alone must never authorize that wider scope.
+            use crate::catalog::onboard::local::physical::record::Sources;
+            let shared = self
+                .wayland_inputs()
+                .is_ok_and(|inputs| inputs.into_values().any(Sources::receiver));
             serde_json::to_vec(&(
-                "wayland-input-v1",
+                if shared {
+                    "wayland-receiver-v1"
+                } else {
+                    "wayland-input-v1"
+                },
                 self.block,
                 self.keyboard,
                 &self.owners,
@@ -257,6 +276,21 @@ impl Config {
         Activation {
             pairs: self.gaming_only.is_none() || gaming,
             shortcuts: !self.fullscreen_shortcuts || fullscreen,
+        }
+    }
+    /// Typing Mode retains only the effective Gaming Mode shortcut mask.
+    /// Wayland must still verify the physical owner of each blocked key.
+    fn typing_mask(&self) -> Self {
+        Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            block: self.block,
+            #[cfg(target_os = "linux")]
+            keyboard: self.keyboard,
+            #[cfg(target_os = "linux")]
+            owners: self.owners.clone(),
+            #[cfg(target_os = "linux")]
+            connections: self.connections.clone(),
+            ..Self::default()
         }
     }
     fn effective(&self, active: Activation) -> std::borrow::Cow<'_, Self> {
@@ -468,12 +502,18 @@ impl Session {
             "Enable a gaming shortcut or a key pair first"
         );
         Pairs(config.pairs.clone()).validate()?;
-        // A software pair requires foreground identity. Check eligibility
-        // before arming the link or entering a switch travel test.
+        // Check foreground eligibility before arming a link or entering
+        // a switch travel test. Every per-process Mac filter needs AX,
+        // including a plain mouse profile with no Snap Tap pairs.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !unsynapsed_engine::TEST_SUPPORT
-            && (!config.pairs.is_empty() || device_scoped() && config.needs_filter())
+            && (!config.pairs.is_empty()
+                || (device_scoped() || cfg!(target_os = "macos")) && config.needs_filter())
         {
+            #[cfg(target_os = "linux")]
+            if device_scoped() {
+                config.wayland_inputs()?;
+            }
             platform::preflight_pairs()?;
         }
         let stream = config
@@ -744,21 +784,8 @@ impl Session {
             self.reconcile_live_focus(previous_target.as_ref(), Some(&target));
         }
         let effective = self.config.effective(active);
-        // Typing Mode retains the effective Gaming Mode OS shortcut mask.
-        let plain = Config {
-            #[cfg(any(windows, target_os = "linux"))]
-            block: effective.block,
-            #[cfg(target_os = "linux")]
-            keyboard: effective.keyboard,
-            #[cfg(target_os = "linux")]
-            owners: effective.owners.clone(),
-            ..Config::default()
-        };
-        let keys = if self.typing {
-            &plain
-        } else {
-            effective.as_ref()
-        };
+        let plain = self.typing.then(|| effective.typing_mask());
+        let keys = plain.as_ref().unwrap_or(effective.as_ref());
         let (guard, claim) = if keys.needs_filter() {
             ensure!(
                 !unsynapsed_engine::TEST_SUPPORT,

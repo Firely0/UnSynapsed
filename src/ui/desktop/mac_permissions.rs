@@ -1,6 +1,7 @@
 //! Request one capability on an explicit click. Launch, discovery and
 //! background playback never request access or post a test event.
 use super::*;
+mod host;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
@@ -25,7 +26,37 @@ pub(super) fn show(ui: &mut Ui) {
             Access::Post => CGPreflightPostEventAccess() || (request && CGRequestPostEventAccess()),
         }
     };
-    panel(ui, access, crate::foreground::macos::trusted);
+    panel(
+        ui,
+        host::current(),
+        access,
+        crate::foreground::macos::trusted,
+    );
+}
+
+const FOCUS: &str =
+    "Accessibility identifies the focused game window and lets UnSynapsed send local input.";
+const EXCLUSIVE: &str = "Keypad replacement also needs exclusive access. If macOS refuses, the original controls stay active.";
+
+fn identity(ui: &mut Ui, app: Option<&str>) {
+    if let Some(bundle) = app
+        && let Some(name) = bundle.rsplit('/').next()
+    {
+        caption(
+            ui,
+            trf!(
+                "macOS may list {0}. Check the app named in the prompt.",
+                name
+            ),
+        );
+        ui.add(Label::new(bundle).wrap().selectable(true));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::ui) fn local_input(ui: &mut Ui) {
+    caption(ui, tr(FOCUS));
+    identity(ui, host::current());
 }
 
 #[derive(Clone, Copy, Default)]
@@ -35,7 +66,12 @@ struct Status {
     asked: bool,
 }
 
-fn panel(ui: &mut Ui, mut access: impl FnMut(Access, bool) -> bool, trusted: impl Fn() -> bool) {
+fn panel(
+    ui: &mut Ui,
+    app: Option<&str>,
+    mut access: impl FnMut(Access, bool) -> bool,
+    trusted: impl Fn() -> bool,
+) {
     let id = ui.make_persistent_id("mac-permissions");
     let permissions = [Access::Listen, Access::Post];
     let mut update = |state: &mut Status, permission, request| {
@@ -56,6 +92,7 @@ fn panel(ui: &mut Ui, mut access: impl FnMut(Access, bool) -> bool, trusted: imp
         });
     card(ui, |ui| {
         heading(ui, tr("macOS permissions"));
+        identity(ui, app);
         caption(
             ui,
             tr(
@@ -88,6 +125,10 @@ fn panel(ui: &mut Ui, mut access: impl FnMut(Access, bool) -> bool, trusted: imp
                 }
             });
             caption(ui, help);
+            match permission {
+                Access::Listen => caption(ui, tr(EXCLUSIVE)),
+                Access::Post => caption(ui, tr(FOCUS)),
+            }
         }
         ui.add_space(10.);
         caption(
@@ -128,6 +169,7 @@ mod tests {
                 |ui| {
                     panel(
                         ui,
+                        None,
                         |which, ask| {
                             calls.borrow_mut().push((which, ask));
                             which == Access::Post && granted.get()
@@ -187,6 +229,20 @@ mod tests {
         );
         click("Request Input Monitoring…");
         assert_eq!(calls.take(), [(Access::Listen, true)]);
+        granted.set(false);
+        trusted.set(false);
+        click("Check again");
+        assert_eq!(
+            calls.take(),
+            [(Access::Listen, false), (Access::Post, false)]
+        );
+        let output = frame(Vec::new());
+        assert!(
+            !output
+                .shapes
+                .iter()
+                .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Enabled") })
+        );
     }
 
     #[test]
@@ -197,6 +253,7 @@ mod tests {
                 let frame = offscreen_frame(&ctx, RawInput::default(), |ui| {
                     panel(
                         ui,
+                        Some("/Applications/UnSynapsed.app"),
                         |which, ask| {
                             assert!(!ask);
                             which == Access::Post && post
@@ -212,6 +269,7 @@ mod tests {
                 };
                 assert_eq!(visible("Enabled"), post && trusted);
                 assert_eq!(visible("Unavailable"), post && !trusted);
+                assert!(visible("/Applications/UnSynapsed.app"));
                 assert!(visible(
                     "If no prompt appears, check System Settings → Privacy & Security. Quit and reopen UnSynapsed after changes."
                 ));
@@ -238,6 +296,7 @@ mod tests {
                 let frame = offscreen_frame(&ctx, input, |ui| {
                     panel(
                         ui,
+                        Some("/System/Applications/Utilities/Terminal.app"),
                         |which, ask| {
                             assert!(!ask);
                             which == Access::Listen
@@ -261,6 +320,9 @@ mod tests {
                 }
                 assert!(labels.contains(&tr("Request Input Monitoring…")));
                 assert!(labels.contains(&tr("Request Accessibility…")));
+                assert!(labels.contains(&"/System/Applications/Utilities/Terminal.app"));
+                assert!(labels.contains(&tr(FOCUS)));
+                assert!(labels.contains(&tr(EXCLUSIVE)));
                 assert!(labels.contains(&tr("Only approve a trusted app. If macOS lists Terminal, access can extend to other commands.")));
                 assert!(labels.contains(&tr("Enabled")));
             }

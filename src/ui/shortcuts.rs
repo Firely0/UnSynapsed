@@ -7,6 +7,7 @@ use crate::launcher::Launch;
 mod apps;
 mod assignments;
 mod brightness;
+mod check;
 pub(super) mod combined;
 pub(super) mod keymaps;
 #[cfg(any(windows, target_os = "linux"))]
@@ -264,6 +265,7 @@ pub(super) fn text_route(desktop: bool) -> &'static str {
 #[derive(Default)]
 pub(super) struct State {
     pub registry: Registry,
+    tester: Option<crate::hotkeys::Tester>,
     #[cfg(target_os = "linux")]
     source_choice: Option<crate::catalog::units::Unit>,
     #[cfg(any(windows, target_os = "linux"))]
@@ -340,6 +342,7 @@ impl State {
     }
 
     fn discard_pending(&mut self) {
+        self.tester = None;
         self.waiting.clear();
         self.levels.clear();
         self.registry.discard_pending();
@@ -349,6 +352,7 @@ impl State {
     // them also discards queued input before another workspace claims a key.
     // This is independent of the window's visibility and local device playback.
     pub(super) fn suspend(&mut self) {
+        self.tester = None;
         self.revoke_launches();
         self.cancel_playback();
         self.cancel_button6();
@@ -1133,6 +1137,7 @@ impl App {
     }
     pub(super) fn poll_shortcuts(&mut self, ctx: &Context) {
         if self.closing || self.stopped {
+            self.shortcuts.stop_test();
             self.shortcuts.fly = None;
             return;
         }
@@ -1141,6 +1146,7 @@ impl App {
             return;
         }
         if self.recorder.is_some() || self.editor.game_take.is_some() {
+            self.shortcuts.stop_test();
             self.shortcuts.cancel_playback();
             self.shortcuts.cancel_button6();
         }
@@ -1255,6 +1261,15 @@ impl App {
             || self.desk.assignment
             || (self.page == Screen::Product && self.product.assigning())
             || (self.page == Screen::Shortcuts && self.shortcuts.editing.is_some());
+        if self.shortcuts.tester.is_some() {
+            // No dispatch, playback, queued device action or target lookup
+            // can consume a press used to check the listener.
+            self.poll_speakers(ctx, true);
+            self.poll_stand(ctx, true);
+            self.shortcuts
+                .poll_test(!blocked && self.page == Screen::Shortcuts && ctx.input(|i| i.focused));
+            return;
+        }
         if blocked {
             // We discard presses while an editor or confirmation is open.
             // A toggle must not outlive its user's ability to stop it.
@@ -1559,6 +1574,9 @@ impl App {
                         "Use a keyboard shortcut or the same Hotkey on a Stream Deck. Keep UnSynapsed running, even in the tray.",
                     ),
                 );
+            }
+            if self.shortcuts.show_test(ui, &next) {
+                return;
             }
             if next
                 .iter()

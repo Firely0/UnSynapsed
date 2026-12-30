@@ -370,6 +370,10 @@ impl App {
             }
             anyhow::bail!("Save a supported button, key or gaming rule first.");
         }
+        #[cfg(target_os = "linux")]
+        if crate::game_input::device_scoped() {
+            config.wayland_inputs()?;
+        }
         Ok((pid, config))
     }
     /// Reserve the linked devices while the foreground plan is being read.
@@ -873,6 +877,8 @@ impl App {
                                 return;
                             }
                         };
+                        #[cfg(target_os = "linux")]
+                        self.game_keys.wayland.show(ui, &path, &c);
                         if let Some(approved) = game.local_approval {
                             let current = c.approval(&game).is_ok_and(|digest| digest == approved);
                             ui.horizontal_wrapped(|ui| {
@@ -893,6 +899,8 @@ impl App {
                         }
                         if c.needs_filter() {
                             caption(ui, notice(c.warning(game.mouse.is_some())));
+                            #[cfg(target_os = "macos")]
+                            crate::ui::desktop::mac_permissions::local_input(ui);
                             if c.legacy_macros().is_some() {
                                 caption(ui, tr(LEGACY_MACRO_HINT));
                             }

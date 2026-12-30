@@ -2,6 +2,8 @@
 //! Linked Games can remember explicitly reviewed mappings. Device tests are temporary.
 pub(super) mod labels;
 mod linked;
+#[cfg(target_os = "linux")]
+mod wayland;
 pub(super) use linked::follow as follow_profile;
 mod workspaces;
 use super::*;
@@ -130,6 +132,8 @@ pub(super) fn keypad_travel_warning(ui: &mut Ui) {
 
 #[derive(Default)]
 pub(super) struct State {
+    #[cfg(target_os = "linux")]
+    wayland: wayland::Check,
     access: DesktopAccess,
     selected: Option<String>,
     armed: Option<Session>,
@@ -210,6 +214,29 @@ impl App {
     fn conflicting_shortcut(&self, c: &Config) -> Option<String> {
         self.shortcut_using(|u| c.conflicts_with(u))
     }
+    fn manual_input_config(&self, p: &Product, config: Config) -> anyhow::Result<Config> {
+        #[cfg(target_os = "linux")]
+        if crate::game_input::device_scoped() && config.needs_filter() {
+            let arrival = self
+                .hardware
+                .arrival(p.pid)
+                .ok_or_else(|| anyhow::anyhow!("Input device changed"))?;
+            let radio = if self.hardware.radios.contains_key(&p.pid) {
+                Some(
+                    self.hardware
+                        .receiver_slots
+                        .get(&arrival.pid)
+                        .ok_or_else(|| anyhow::anyhow!("Input device changed"))?,
+                )
+            } else {
+                None
+            };
+            return config.for_wayland(p.pid, arrival, radio);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = p;
+        Ok(config)
+    }
     fn applicable(&self, session: &Session) -> bool {
         if self.closing
             || self.exit_after_io
@@ -236,6 +263,7 @@ impl App {
         let set = self.library.products.get(&product.model);
         set.is_some_and(|s| s.selected == session.profile)
             && Config::reviewed(product, set, &self.library.macros)
+                .and_then(|config| self.manual_input_config(product, config))
                 .is_ok_and(|c| c == session.config)
     }
     /// A software-only selector follows the same policy as Gaming Mode.
@@ -1643,6 +1671,10 @@ impl App {
                 ui.label(trf!("Disabled    {0}", labels));
             }
             caption(ui, notice(config.warning(mouse)));
+            #[cfg(target_os = "macos")]
+            if config.needs_filter() {
+                super::desktop::mac_permissions::local_input(ui);
+            }
             if config.legacy_macros().is_some() {
                 caption(ui, tr(LEGACY_MACRO_HINT));
             }
@@ -1659,6 +1691,13 @@ impl App {
                 );
                 return;
             }
+            let config = match self.manual_input_config(p, config) {
+                Ok(c) => c,
+                Err(e) => {
+                    caption(ui, notice(e.to_string()));
+                    return;
+                }
+            };
             let links = self.game_links();
             let mut games = links
                 .iter()
@@ -1702,6 +1741,8 @@ impl App {
             });
             if let Some((id, _, path)) = selection(current) {
                 caption(ui, path.display().to_string());
+                #[cfg(target_os = "linux")]
+                self.game_keys.wayland.show(ui, path, &config);
                 if start {
                     match Session::new(
                         p.pid,

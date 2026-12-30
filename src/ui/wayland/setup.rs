@@ -307,7 +307,7 @@ fn portal_entry(ui: &mut Ui, registered: bool, entry: Entry) -> Option<bool> {
     None
 }
 
-fn permission(access: NodeAccess) -> &'static str {
+pub(in crate::ui) fn permission(access: NodeAccess) -> &'static str {
     match access {
         NodeAccess::Granted => tr("Access allowed"),
         NodeAccess::Denied => tr("Access denied"),
@@ -315,7 +315,7 @@ fn permission(access: NodeAccess) -> &'static str {
     }
 }
 
-fn input_row(ui: &mut Ui, input: InputEvent) {
+pub(in crate::ui) fn input_row(ui: &mut Ui, input: InputEvent) {
     let kind = match input.kind {
         InputKind::Keyboard => tr("Keyboard"),
         InputKind::Mouse => tr("Mouse"),

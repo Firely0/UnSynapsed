@@ -2,6 +2,7 @@
 //! reviewed plan, never by a title or by whichever keyboard typed last.
 use super::*;
 use crate::catalog::onboard::local::physical::{Inputs, Route, SLEEP, Switch};
+use crate::catalog::units::Unit;
 use blocking::{Held, Keys};
 use std::sync::{
     Arc, Weak,
@@ -88,6 +89,51 @@ fn owners(c: &Config) -> Result<BTreeMap<u8, u16>> {
     Ok(result)
 }
 
+impl Config {
+    pub fn needs_fullscreen(&self) -> bool {
+        self.fullscreen_shortcuts
+            || self.local_gaming == Some(crate::catalog::Value::FullscreenOnly)
+    }
+
+    /// Temporary device tests have no saved connection record. Bind the
+    /// current USB arrival before any focus changes or switch travel test.
+    pub fn for_wayland(
+        mut self,
+        pid: u16,
+        arrival: Unit,
+        radio: Option<&crate::pairing::Inventory>,
+    ) -> Result<Self> {
+        ensure!(
+            self.connections.is_empty()
+                && self.keyboard.is_none_or(|keyboard| keyboard == pid)
+                && (self.includes(pid) || self.keyboard == Some(pid)),
+            "Input device changed"
+        );
+        self.attach_input(pid, arrival, radio.map(|inventory| (pid, inventory)))?;
+        self.wayland_inputs()?;
+        Ok(self)
+    }
+
+    /// Software mappings on Wayland require a specific USB input node.
+    /// A paired child authorizes its reviewed receiver's evdev interfaces.
+    /// Keep the child slot pinned for every session and disclose that scope.
+    /// Hardware-only actions don't need an evdev source at all.
+    pub fn wayland_inputs(&self) -> Result<BTreeMap<u8, Unit>> {
+        owners(self)?
+            .into_iter()
+            .map(|(key, pid)| {
+                let source = self.connections.get(&pid).context("Input device changed")?;
+                ensure!(
+                    !source.arrival.bluetooth
+                        && (source.child.is_some() || source.arrival.pid == pid),
+                    "Expected a USB device"
+                );
+                Ok((key, source.arrival))
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Mappings {
     target: Target,
     inputs: Inputs,
@@ -117,7 +163,7 @@ fn dispatch(state: &mut State, mask: &mut Mask, event: Switch) -> Route {
 impl Mappings {
     pub(super) fn open(target: &Target, c: &Config) -> Result<Self> {
         ensure!(target.focused(), "Select the game window");
-        let inputs = Inputs::prepare(&owners(c)?, &c.pairs)?;
+        let inputs = Inputs::prepare(&c.wayland_inputs()?, &c.pairs)?;
         let state = State::open(c, target)?;
         Ok(Self {
             target: target.clone(),
@@ -199,14 +245,61 @@ mod tests {
             pairs: vec![[20, 8]],
             ..Config::default()
         };
-        let combined = board.with_keyboard(pad)?;
+        let board_usb = Unit::new(0x203, b"keyboard", 1);
+        let pad_usb = Unit::new(0x22b, b"keypad", 1);
+        assert!(board.wayland_inputs().is_err());
+        assert!(board.clone().for_wayland(0x203, pad_usb, None).is_err());
+        assert!(
+            board
+                .clone()
+                .for_wayland(0x203, Unit::paired(0x203, b"keyboard"), None)
+                .is_err()
+        );
+        let restored = board
+            .clone()
+            .for_wayland(0x203, Unit::new(0x203, b"keyboard", 2), None)?;
+        let board = board.for_wayland(0x203, board_usb, None)?;
+        assert_ne!(board, restored);
+        let combined = board.with_keyboard(pad.for_wayland(0x22b, pad_usb, None)?)?;
         let assigned = owners(&combined)?;
+        let inputs = combined.wayland_inputs()?;
         for key in [4, 7] {
             assert_eq!(assigned[&key], 0x203);
+            assert_eq!(inputs[&key], board_usb);
         }
         for key in [20, 8, 0x2b, 0xe2, 0xe6] {
             assert_eq!(assigned[&key], 0x22b);
+            assert_eq!(inputs[&key], pad_usb);
         }
+        let mask = combined.typing_mask();
+        assert!(mask.pairs.is_empty());
+        assert_eq!(
+            mask.wayland_inputs()?,
+            BTreeMap::from([(0x2b, pad_usb), (0xe2, pad_usb), (0xe6, pad_usb)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_radio_maps_only_a_reviewed_awake_slot_to_the_actual_usb_arrival() -> Result<()> {
+        let unit = Unit::new(crate::model::DOCK, b"dock", 12);
+        let pid = 0xe8;
+        let plan = Config {
+            keyboard: Some(pid),
+            pairs: vec![[4, 7]],
+            ..Config::default()
+        };
+        let via = |awake| {
+            let mut dock = crate::simulation::dock([2, awake, 0, 0xe8, 0, 255, 255]);
+            let inventory = crate::pairing::Inventory::read(&mut dock)?;
+            plan.clone().for_wayland(pid, unit, Some(&inventory))
+        };
+        assert_eq!(
+            via(1)?.wayland_inputs()?,
+            BTreeMap::from([(4, unit), (7, unit)])
+        );
+        assert!(via(0).is_err());
+        assert!(plan.for_wayland(pid, unit, None).is_err());
         Ok(())
     }
 

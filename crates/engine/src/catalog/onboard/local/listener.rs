@@ -303,7 +303,7 @@ impl Listener {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn take_wheel(&mut self, pid: u16) -> Result<(Device, bool)> {
+    pub(super) fn take_wheel(&mut self, pid: u16, passthrough: bool) -> Result<(Device, bool)> {
         let i = self
             .sources
             .iter()
@@ -311,8 +311,18 @@ impl Listener {
             .context(
                 "This keyboard does not expose a dedicated wheel. Its controls are unchanged.",
             )?;
+        let pan = self.sources[i]
+            .pan
+            .context("Unknown keyboard wheel layout")?;
+        // Never take the native wheel away when the app cannot relay
+        // its unassigned direction or a horizontal detent.
+        if passthrough || pan {
+            ensure!(
+                objc2_core_graphics::CGPreflightPostEventAccess(),
+                "To send local shortcuts, request Accessibility in Settings → Devices."
+            );
+        }
         let source = self.sources.remove(i);
-        let pan = source.pan.context("Unknown keyboard wheel layout")?;
         Ok((source.device.seize_wheel(pid)?, pan))
     }
 
