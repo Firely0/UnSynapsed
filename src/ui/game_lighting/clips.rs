@@ -165,6 +165,7 @@ impl Selected {
 #[derive(Default)]
 pub(super) struct Manager {
     shelf: Option<Shelf>,
+    commands: commands::Builder,
     started: bool,
     pending: Option<Receiver<anyhow::Result<Change>>>,
     browser: Browser,
@@ -202,7 +203,10 @@ fn event_stem(path: &Path) -> String {
 
 impl Manager {
     pub(super) fn dirty(&self) -> bool {
-        self.selected.as_ref().is_some_and(Selected::changed)
+        self.mapping_dirty() || self.selected.as_ref().is_some_and(Selected::changed)
+    }
+    pub(super) fn mapping_dirty(&self) -> bool {
+        self.commands.dirty()
     }
     fn close_transfer(&mut self) {
         if let Some(clip) = self.incoming.take().and_then(Dialog::close)
@@ -296,6 +300,7 @@ impl Manager {
             Ok(Change::Loaded(shelf) | Change::Saved(shelf)) => {
                 feed.load_library(shelf.library());
                 self.shelf = Some(shelf);
+                self.commands = commands::Builder::default();
                 self.selected = None;
                 self.incoming = None;
             }
@@ -344,6 +349,15 @@ impl Manager {
                 return;
             }
             if self.selected.is_none() && self.browser.kind().is_none() {
+                if let Some(shelf) = self.shelf.clone() {
+                    if let Some(mappings) = self.commands.show(ui, &shelf.library(), feed) {
+                        self.run(move || shelf.set_mappings(mappings).map(Change::Saved));
+                        return;
+                    }
+                    if self.commands.active() {
+                        return;
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     if command(ui, tr("Reload library")).clicked() {
                         self.load();

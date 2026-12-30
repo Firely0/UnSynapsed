@@ -2,11 +2,13 @@
 //! https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#hotkey-cooldown
 //! Keep only the timing of the visible keyboard layers. Counting skips
 //! whole loops in constant time and never renders or copies color planes.
-use super::{Animation, Kind, Library, PRESET_SHOT, Track};
+use super::{Animation, Events, Kind, Library, PRESET_SHOT, playback::Mode, resume::MAX_PAUSED};
 use std::{sync::Arc, time::Instant};
 
+#[derive(Clone)]
 struct Layer {
     start: Instant,
+    looped: bool,
     clip: Option<Arc<Animation>>,
 }
 impl Layer {
@@ -34,50 +36,54 @@ impl Layer {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Clock {
     since: Instant,
-    shot: Option<Layer>,
-    base: Option<Layer>,
+    layers: Vec<Layer>,
 }
 impl Clock {
-    pub(super) fn new<'a>(
-        library: &Library,
-        mut shots: impl Iterator<Item = &'a Track>,
-        mut loops: impl Iterator<Item = &'a Track>,
-        since: Instant,
-    ) -> Option<Self> {
-        let keyboard = |track: &Track| {
-            (track.kinds & Kind::Keyboard.bit() != 0).then(|| Layer {
-                start: track.start,
+    pub(super) fn new(library: &Library, events: &Events, since: Instant) -> Option<Self> {
+        let mut layers = Vec::new();
+        let mut cursor = since;
+        // Follow the active shot, each continuation and one final
+        // repeating layer. Never count a hidden layer's frame changes.
+        for _ in 0..MAX_PAUSED + 2 {
+            let Some(track) = events.track(library, Kind::Keyboard, cursor) else {
+                break;
+            };
+            let layer = Layer {
+                start: track.start_for(Kind::Keyboard),
+                looped: track.playback.mode != Mode::Once,
                 clip: library.clip(&track.name, Kind::Keyboard).cloned(),
-            })
-        };
-        let shot = shots.find_map(keyboard).filter(|s| since < s.end());
-        let base = loops.find_map(keyboard);
-        (shot.is_some() || base.is_some()).then_some(Self { since, shot, base })
+            };
+            let looped = layer.looped;
+            cursor = layer.end();
+            layers.push(layer);
+            if looped {
+                break;
+            }
+        }
+        (!layers.is_empty()).then_some(Self { since, layers })
     }
 
     pub(super) fn advances(&self, now: Instant) -> u32 {
         let mut since = self.since;
         let mut count = 0;
-        if let Some(shot) = &self.shot {
-            let end = shot.end();
-            count = shot
-                .index(now.min(end), false)
-                .saturating_sub(shot.index(since, false));
-            if now >= end && self.base.is_some() {
-                // Count just the newly revealed frame. The loop kept
-                // moving underneath the shot, but was not visible.
-                count += 1;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if since > now {
+                break;
             }
-            since = end;
-        }
-        if let Some(base) = &self.base
-            && now > since
-        {
-            count += base
-                .index(now, true)
-                .saturating_sub(base.index(since, true));
+            // Revealing the next layer counts one keyboard publication.
+            count += u128::from(i != 0);
+            let until = if layer.looped {
+                now
+            } else {
+                now.min(layer.end())
+            };
+            count += layer
+                .index(until, layer.looped)
+                .saturating_sub(layer.index(since, layer.looped));
+            since = layer.end();
         }
         u32::try_from(count).unwrap_or(u32::MAX)
     }

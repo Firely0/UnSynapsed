@@ -123,8 +123,9 @@ impl Session {
                 let mut state = self.feed.state();
                 let library = state.library.clone();
                 let client = state.clients.get_mut(&self.id)?;
-                Some(result(client.events.fire(
+                Some(result(client.events.fire_for(
                     &library,
+                    &client.title,
                     client.registered,
                     text,
                     now,

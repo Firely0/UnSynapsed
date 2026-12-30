@@ -1,7 +1,7 @@
 //! User-managed animation library. The host never calls this module while
 //! handling a game request. Only the desktop can import, export or remove
 //! a clip. Names and paths supplied by games never reach the filesystem.
-use super::{Kind, Library, MAX_CLIPS, clip_name};
+use super::{Kind, Library, MAX_CLIPS, clip_name, commands};
 use crate::{
     chroma::animation::{self, Animation},
     storage,
@@ -16,6 +16,8 @@ use std::{
 };
 
 const INDEX: &str = "events.json";
+const COMMANDS: &str = "commands.json";
+const BAD_COMMANDS: &str = "Invalid game lighting mappings.";
 const BAD_INDEX: &str = "Invalid Chroma animation library.";
 const MISSING: &str = "A saved animation is missing or has changed.";
 const UNSUPPORTED: &str = "Choose a local .chroma animation.";
@@ -40,6 +42,7 @@ pub struct Shelf {
     root: PathBuf,
     index: Index,
     bytes: Option<Arc<[u8]>>,
+    command_bytes: Option<Arc<[u8]>>,
     library: Arc<Library>,
 }
 
@@ -64,7 +67,15 @@ fn limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn read_index(path: &Path) -> Result<Option<Vec<u8>>> {
-    match limited(path, 128 * 1024) {
+    read_optional(path, 128 * 1024, BAD_INDEX)
+}
+
+fn read_commands(root: &Path) -> Result<Option<Vec<u8>>> {
+    read_optional(&root.join(COMMANDS), commands::MAX_BYTES, BAD_COMMANDS)
+}
+
+fn read_optional(path: &Path, limit: usize, failure: &'static str) -> Result<Option<Vec<u8>>> {
+    match limited(path, limit) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e)
             if e.downcast_ref::<io::Error>()
@@ -72,7 +83,7 @@ fn read_index(path: &Path) -> Result<Option<Vec<u8>>> {
         {
             Ok(None)
         }
-        Err(e) => Err(e.context(BAD_INDEX)),
+        Err(e) => Err(e.context(failure)),
     }
 }
 
@@ -116,6 +127,15 @@ impl Shelf {
             BAD_INDEX
         );
         let mut library = Library::default();
+        let command_bytes = read_commands(&root)?;
+        if let Some(data) = &command_bytes {
+            let rules: commands::Index = serde_json::from_slice(data).context(BAD_COMMANDS)?;
+            ensure!(
+                rules.version == 1 && commands::valid_mappings(&rules.mappings),
+                BAD_COMMANDS
+            );
+            library.mappings = rules.mappings.into();
+        }
         for entry in &index.clips {
             ensure!(
                 clip_name(&entry.name)
@@ -138,6 +158,7 @@ impl Shelf {
         Ok(Self {
             root,
             bytes: bytes.map(Arc::from),
+            command_bytes: command_bytes.map(Arc::from),
             index,
             library: Arc::new(library),
         })
@@ -155,7 +176,36 @@ impl Shelf {
             read_index(&path)?.as_deref() == self.bytes.as_deref(),
             CHANGED
         );
+        ensure!(
+            read_commands(&self.root)?.as_deref() == self.command_bytes.as_deref(),
+            CHANGED
+        );
         Ok(lock)
+    }
+
+    /// Keep version 1 clip indices readable by existing installations.
+    /// The same library lock protects edits to both independent files.
+    pub fn set_mappings(&self, mappings: Vec<commands::Mapping>) -> Result<Self> {
+        ensure!(commands::valid_mappings(&mappings), BAD_COMMANDS);
+        let index = commands::Index {
+            version: 1,
+            mappings,
+        };
+        let bytes = serde_json::to_vec_pretty(&index)?;
+        ensure!(
+            bytes.len() <= commands::MAX_BYTES,
+            "Game lighting mappings are full."
+        );
+        let _lock = self.lock()?;
+        storage::persist_checked(
+            &self.root.join(COMMANDS),
+            self.command_bytes.as_deref(),
+            &index,
+        )?;
+        let mut next = self.clone();
+        next.command_bytes = Some(bytes.into());
+        Arc::make_mut(&mut next.library).mappings = index.mappings.into();
+        Ok(next)
     }
     // Callers hold the index lock through staging, publication and cleanup.
     fn stage(&self, content: &str, bytes: &[u8]) -> Result<()> {
@@ -183,6 +233,7 @@ impl Shelf {
         Ok(Self {
             root: self.root.clone(),
             bytes: Some(bytes.into()),
+            command_bytes: self.command_bytes.clone(),
             index,
             library: Arc::new(library),
         })
@@ -222,10 +273,10 @@ impl Shelf {
 
     fn update(&self, name: &str, kind: Kind, replacement: Option<Arc<Animation>>) -> Result<Self> {
         let mut library = (*self.library).clone();
-        let clips = library.0.get_mut(name).context(MISSING)?;
+        let clips = library.clips.get_mut(name).context(MISSING)?;
         let content = clips.remove(&kind).context(MISSING)?.content;
         if clips.is_empty() {
-            library.0.remove(name);
+            library.clips.remove(name);
         }
         let mut index = self.index.clone();
         let i = index
@@ -302,6 +353,52 @@ mod tests {
         let mut clip = sample()?;
         Arc::make_mut(&mut clip).paint(0, vec![[9, 8, 7]; 5])?;
         Ok(clip)
+    }
+
+    #[test]
+    fn commands_are_independent_of_v1_clips_and_check_both_files_for_concurrent_edits() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_owned();
+        let shelf = Shelf::read(root.clone())?.add("Clip", sample()?)?;
+        let original = fs::read(root.join(INDEX))?;
+        let mapping = commands::Mapping {
+            title: "Save".into(),
+            event: "Effect1".into(),
+            aliases: vec!["Alias".into()],
+            actions: vec![commands::Action {
+                classes: Kind::Link.bit(),
+                target: "Clip".into(),
+                ..commands::Action::default()
+            }],
+            fallback: "@Idle_Blue".into(),
+        };
+        let saved = shelf.set_mappings(vec![mapping.clone()])?;
+        assert_eq!(fs::read(root.join(INDEX))?, original);
+        assert!(shelf.set_mappings(vec![]).is_err());
+        assert!(shelf.remove("Clip", Kind::Link).is_err());
+        let read = Shelf::read(root.clone())?;
+        assert_eq!(read.library.mapping("Save", "Alias"), Some(&mapping));
+        assert_eq!(read.library.mapping("save", "Alias"), None);
+        assert_eq!(read.library.mapping("Save", "alias"), None);
+        let newer = read.replace("Clip", edited()?)?;
+        assert_eq!(newer.library.mappings(), &[mapping]);
+        assert!(saved.set_mappings(vec![]).is_err());
+        let cleared = newer.set_mappings(vec![])?;
+        assert!(cleared.library.mappings().is_empty());
+        assert!(Shelf::read(root.clone())?.library.mappings().is_empty());
+        for data in [
+            br#"{"version":2,"mappings":[]}"#.as_slice(),
+            br#"{"version":1,"mappings":[],"path":"script"}"#,
+            br#"{"version":1,"mappings":[{"title":"Game","event":"X","actions":[]}]}"#,
+            &vec![b' '; commands::MAX_BYTES + 1],
+        ] {
+            fs::write(root.join(COMMANDS), data)?;
+            assert!(Shelf::read(root.clone()).is_err());
+            assert!(cleared.set_mappings(vec![]).is_err());
+            assert_eq!(fs::read(root.join(COMMANDS))?, data);
+        }
+        Ok(())
     }
 
     #[test]

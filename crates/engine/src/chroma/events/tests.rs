@@ -2,6 +2,7 @@ use super::*;
 use crate::chroma::{api::Session, testing};
 use serde_json::json;
 
+mod mappings;
 mod reload;
 
 #[test]

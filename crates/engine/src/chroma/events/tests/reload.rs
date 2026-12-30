@@ -78,14 +78,14 @@ fn switching_between_a_preset_and_a_saved_clip_never_restarts_an_active_event() 
         |e: &Events, bank: &Library, kind| e.track(bank, kind, start).map(|t| t.name.clone());
     assert_eq!(e.fire(&stock, 63, "@Idle_Red", start), 0);
     assert_eq!(e.fire(&stock, 63, "@Heal", start), 0);
-    e.reconcile(&stock, &custom, start);
+    e.reconcile(&stock, &custom, "", start);
     assert_eq!(visible(&e, &custom, Keyboard).as_deref(), Some("@Idle_Red"));
     assert_eq!(visible(&e, &custom, Mouse).as_deref(), Some("@Heal"));
     assert!(!e.visible(&custom, Mouse, start + PRESET_SHOT));
     assert!(e.visible(&custom, Link, start + PRESET_SHOT));
     assert_eq!(e.fire(&custom, 63, "@Idle_Red", start), 0);
     assert_eq!(e.fire(&custom, 63, "@Heal", start), 0);
-    e.reconcile(&custom, &stock, start);
+    e.reconcile(&custom, &stock, "", start);
     assert_eq!(visible(&e, &stock, Keyboard).as_deref(), Some("@Idle_Red"));
     assert!(!e.visible(&stock, Mouse, start + PRESET_SHOT));
     assert!(e.visible(&stock, Link, start + PRESET_SHOT));
@@ -114,12 +114,12 @@ fn unchanged_timing_survives_redecode_and_removed_keyboard_layers_release_the_cl
     }
     let w = 2 * 22 + 3;
     let q = 2 * 22 + 2;
-    e.reconcile(&a, &b, at(225));
+    e.reconcile(&a, &b, "", at(225));
     assert_eq!(e.hotkeys.sample(at(225)).unwrap()[q], Some([12, 0, 0]));
     let mut c = Library::default();
     assert!(c.add("Slow_ON", clip(Keyboard, &[3, 6], 250)));
     assert!(c.add("Tint", clip(Keyboard, &[13], 200)));
-    e.reconcile(&b, &c, at(300));
+    e.reconcile(&b, &c, "", at(300));
     // Flash advanced once at 200 ms. The underlying loop resumes at
     // frame 1 with its original 500 ms deadline and no hidden advances.
     let keys = e.hotkeys.sample(at(300)).unwrap();
@@ -137,7 +137,7 @@ fn unchanged_timing_survives_redecode_and_removed_keyboard_layers_release_the_cl
     // remaining cooldown is frozen, with no old clip retained.
     let mut d = Library::default();
     assert!(d.add("Slow_ON", clip(Keyboard, &[3, 6], 500)));
-    e.reconcile(&c, &d, at(600));
+    e.reconcile(&c, &d, "", at(600));
     assert!(!e.visible(&d, Keyboard, at(600)));
     assert!(e.hotkeys.sample(at(5000)).is_some());
     assert_eq!(e.fire(&d, 63, "Slow_ON", at(5000)), 0);
@@ -152,7 +152,7 @@ fn adding_a_custom_rain_loop_cannot_hide_the_builtin_stop_event() {
     let stock = Library::default();
     let custom = library(&[("@InRain_ON", Mouse, 1)]);
     assert_eq!(e.fire(&stock, 63, "@Rain_ON", now), 0);
-    e.reconcile(&stock, &custom, now);
+    e.reconcile(&stock, &custom, "", now);
     assert!(e.visible(&custom, Keyboard, now));
     assert_eq!(e.fire(&custom, 63, "@InRain_ON", now), 0);
     assert_eq!(e.fire(&custom, 63, "@InRain_OFF", now), 0);

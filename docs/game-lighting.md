@@ -79,6 +79,40 @@ A library can hold up to 128 clips and 64 MiB of decoded data. Individual files 
 
 Built-in [WYVRN lighting events](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/) use local color interpretations. Key prompts and cooldowns affect lighting only. They do not monitor or press keys. Haptic-only events do not produce an RGB effect.
 
+## Map events for one game
+
+In **Chroma animations**, expand **Game events**. Choose **New** to work offline. When a client is connected, you can start with its title and last event under **Recent events**. Selecting a name only fills in the form. Clients supply these names and any client using the same title can trigger a saved mapping.
+
+1. Enter the exact game title and incoming **Event name**, for example `Effect1`. Omit a final `_Chroma`. Add an alias to match another name in the same game. Names are case-sensitive.
+2. Under **Lighting event**, choose or type the name of a saved clip, a built-in effect or its stop event. Select the device types it should affect. Add more actions to use different effects on different types. A name on the right refers directly to a lighting event. It cannot run another mapping.
+3. Optionally set a **Fallback event**. UnSynapsed first tries each action, then fills in missing device types independently. A saved fallback takes priority over an inline `fallback` sent by a game. Outside a mapping, an inline fallback can fill the missing types for a local clip as well.
+4. **Preview** checks the proposed mapping against all six device types in isolation. It shows which events would run and sends nothing to the lights. **Save** enables it for future events. Editing or removing a mapping stops its existing layers. A replacement starts on the next event.
+
+For example, map `Effect1` to a keyboard clip named `Shield_ON` and use `@Idle_Blue` as the fallback. If you select Keyboard and Mouse, the keyboard plays the local clip and the mouse gets the blue effect. Map a second event to `Shield_OFF` on the keyboard to stop that loop. In a different title, the same `Effect1` can trigger `@Heal`.
+
+Open a session’s **Live lighting details** to check **Last event**, selected actions, fallbacks and any unmatched types. This shows how the host handled a command. Check the current outputs, priority and permissions separately to find out which devices can display the result. An unknown event can be a successful no-op for a native caller.
+
+There is room for 128 mappings, each with up to eight aliases and eight actions. Back up `game-lighting/commands.json` along with the animation library. This independent file is limited to 512 KiB. Older installations can still read the clips. The mapping editor does not load game scripts, vendor configuration files or executable actions.
+
+### Control playback within a game
+
+Open **Playback** on an action. **Automatic** follows the event name. Choose **Play once**, **Loop** or **Play as idle lighting** to override that behavior. For example, use the green idle preset as a loop for a shield. Give it a category such as `defense`. Another event can **Stop category** with the same name to release all matching layers on its selected device types. **Stop named effect** matches a single lighting name. **Stop all lighting events** clears the selected types in this session.
+
+Each device type checks the actions in order. **Only while idle** also runs when nothing is playing. **Only during playback** requires a loop or one-shot. An action blocked by its condition or priority does not trigger a fallback. Preview starts with an empty session.
+
+- Set a **Priority** from 0 to 9. Higher numbers take precedence in the same session. With equal priorities, a one-shot covers the newest loop. Idle lighting shows through once both finish. Application order still controls competition between games.
+- Set **Crossfade (ms)** between 0 and 5,000. Fade from the last picture of this session’s previous lighting event, or from black if there was none. Playback starts immediately and the fade lasts at most the length of a one-shot. Key highlights stay on top.
+- Use **Block interruptions** to protect a playing alert or loop from other event plays. Explicit stops, direct paint, changes to the library and disconnects can still release it. Always configure a stop for a protected loop.
+- For **Play once**, enable **Resume previous effect** to pause earlier event layers. They continue from the same position when the alert ends or is stopped. Each device type can hold up to eight paused one-shots. Leaving it off replaces earlier one-shots and allows underlying loops to keep advancing.
+
+### Show health on keyboard keys
+
+1. Map a game event such as `HealthBar_F3` to **Health bar**. Enter ordered **Key names** such as `F1,F2,F3,F4` and set **Lit keys** to 3. Choose `@Idle_Green` or a local keyboard clip for the color. The first three keys take their colors from the first frame. F4 goes dark.
+2. Give each health event its own level. The latest value replaces the previous bar. It covers only the listed keys, up to 22 distinct positions. Ordinary key highlights appear above it.
+3. A protected effect, a higher-priority loop or an equal- or higher-priority one-shot hides the bar. Updates can still arrive during an alert. The latest value returns when the alert ends. Use a named stop, a category stop, `@ClearHotkeys` or a direct keyboard paint to clear it.
+
+These local actions respond to lighting events sent by the game. UnSynapsed does not inspect health, player input or game memory.
+
 ## Local endpoints for developers
 
 The host runs only when enabled. **Running** lists the available transports.

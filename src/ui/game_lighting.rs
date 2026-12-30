@@ -5,6 +5,7 @@ use crate::catalog::units::Unit;
 use crate::chroma::{self, Feed, Kind, Policy, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 mod clips;
+mod commands;
 pub(in crate::ui) use clips::native_limit;
 
 #[derive(Default)]
@@ -127,8 +128,13 @@ impl App {
         }
         let decision = Modal::new(Id::new("chroma-clip-exit")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(180., 420.));
-            heading(ui, tr("Chroma animations"));
-            ui.label(tr("Discard your changes to the Chroma animation and exit?"));
+            if self.game_lights.clips.mapping_dirty() {
+                heading(ui, tr("Game events"));
+                ui.label(tr("Discard changes to this game event?"));
+            } else {
+                heading(ui, tr("Chroma animations"));
+                ui.label(tr("Discard your changes to the Chroma animation and exit?"));
+            }
             ui.horizontal_wrapped(|ui| {
                 if command(ui, tr("Cancel")).clicked() {
                     Some(false)
@@ -204,6 +210,9 @@ fn session_details(ui: &mut Ui, app: &chroma::AppInfo) {
             .collect::<Vec<_>>()
             .join(" · ");
         caption(ui, format!("{} · {models}", tr("Model overrides")));
+    }
+    if let Some(report) = &app.last_event {
+        commands::report(ui, report, tr("Last event"));
     }
     if let Some(age) = app.last_frame_age {
         caption(ui, trf!("Last accepted frame · {0} s ago", age.as_secs()));
