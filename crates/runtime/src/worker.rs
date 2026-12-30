@@ -1,6 +1,7 @@
 //! Serialize all HID operations off the UI thread. Reading a device never arms automation.
 use crate::catalog::{
-    backlight, buttons::live as side_buttons, onboard::actuation, scenes, sensitivity,
+    backlight, ble::headset_lighting, buttons::live as side_buttons, onboard::actuation, scenes,
+    sensitivity,
 };
 use crate::studio::{Group, Output};
 mod feedback;
@@ -79,6 +80,13 @@ pub enum Job {
     Panel(u16),
     // Scenes can span multiple physical devices, including receiver children.
     Scene(Group, BTreeMap<u16, crate::catalog::units::Unit>),
+    ReviewHeadsetLighting(crate::catalog::units::Unit, u64),
+    TestHeadsetColors(headset_lighting::Review),
+    PlayHeadset {
+        sample: headset_lighting::Sample,
+        token: u64,
+        timeline: Box<crate::studio::Timeline>,
+    },
     // A startup grant covers one output and cannot replace another owner.
     // Catalog panels carry their own slot. Dedicated routes use the last field.
     StartupScene(
@@ -310,6 +318,8 @@ pub enum Reply {
     GlobalBrightness(crate::brightness::Report),
     Backlight(u16, Result<u8, String>),
     Scene(Result<(), String>),
+    HeadsetLighting(u16, Result<headset_lighting::Review, String>),
+    HeadsetTest(u16, Result<headset_lighting::Sample, String>),
     ObservedDpi(sensitivity::Change),
     #[cfg(windows)]
     LightingOwner(u16, Result<crate::catalog::dynamic_lighting::Owner, String>),
@@ -543,6 +553,9 @@ impl Job {
             Self::Actuation(r) => Some(r.pid),
             Self::SampleSurface(r) => Some(r.pid),
             Self::ReviewStaticColor(r) => Some(r.pid),
+            Self::ReviewHeadsetLighting(unit, _) => Some(unit.pid),
+            Self::TestHeadsetColors(review) => Some(review.unit().pid),
+            Self::PlayHeadset { sample, .. } => Some(sample.unit().pid),
             Self::QuickLighting(p) => Some(p.pid),
             Self::Cooling(r) => Some(r.pid),
             Self::PowerLight(r) => Some(r.pid),
@@ -1520,6 +1533,16 @@ impl Worker {
                 if power_blocked || pairing.is_some() {
                     state.games.reactive = None;
                 }
+                // A sleep/wake pair ends the manual headset session even
+                // when both events arrived during the same worker request.
+                if (pairing.is_none() || power_blocked)
+                    && state.panels.has_headset()
+                    && let Some(Err(e)) = state.managed_lighting(|s| {
+                        s.panels.headset_power(power_blocked, last_desktop_power.1)
+                    })
+                {
+                    send(Reply::Error(format!("{e:#}")));
+                }
                 #[cfg(any(windows, target_os = "macos"))]
                 let blade_power = || {
                     let p = desktop_power.drain();
@@ -1665,7 +1688,12 @@ impl Worker {
                         {
                             r.skip_lighting();
                         }
-                        match state.preflight(req, last_desktop_power, &rejected) {
+                        let power = if req.job.headset_unit().is_some() {
+                            (power_blocked, last_desktop_power.1)
+                        } else {
+                            last_desktop_power
+                        };
+                        match state.preflight(req, power, &rejected) {
                             Some(req) => Ok(req),
                             None => continue,
                         }
@@ -1772,6 +1800,19 @@ impl Worker {
                         })
                     ) {
                         state.panels.interrupt_all_ambient();
+                        if !power_blocked
+                            && matches!(
+                                &received,
+                                Ok(Request {
+                                    job: Job::Pair(..) | Job::Unpair(..),
+                                    ..
+                                })
+                            )
+                            && let Some(Err(e)) =
+                                state.managed_lighting(|s| s.panels.stop_headset())
+                        {
+                            send(Reply::Error(format!("{e:#}")));
+                        }
                     }
                     state.end_keymap(&send);
                     if !power_blocked
@@ -2480,7 +2521,11 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::ReadSlots(pid) => Reply::Slots(pid, Err(reason)),
         Job::ReadMacroStorage(pid) => Reply::MacroStorage(pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
-        Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
+        Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) | Job::PlayHeadset { .. } => {
+            Reply::Scene(Err(reason))
+        }
+        Job::ReviewHeadsetLighting(unit, _) => Reply::HeadsetLighting(unit.pid, Err(reason)),
+        Job::TestHeadsetColors(review) => Reply::HeadsetTest(review.unit().pid, Err(reason)),
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
         #[cfg(windows)]
@@ -2716,7 +2761,14 @@ impl Session {
         finish: &impl Fn(RequestId, Reply),
     ) -> Option<Request> {
         let reason = if !request.job.current_power(power) {
-            if matches!(request.job, Job::CameraView { .. }) {
+            if matches!(
+                request.job,
+                Job::ReviewHeadsetLighting(..)
+                    | Job::TestHeadsetColors(..)
+                    | Job::PlayHeadset { .. }
+            ) {
+                "Check headset lighting again."
+            } else if matches!(request.job, Job::CameraView { .. }) {
                 "Camera shortcut expired"
             } else if matches!(request.job, Job::PadShortcut { .. }) {
                 "The cooling pad changed."
@@ -2735,6 +2787,9 @@ impl Session {
     }
 
     fn current_request(&self, request: &Request) -> bool {
+        if let Some(unit) = request.job.headset_unit() {
+            return request.arrival == Some(unit) && self.paired_headset(unit);
+        }
         if let Some(unit) = match &request.job {
             Job::ReturnXbox(action) => Some(action.unit()),
             Job::ControllerLed(action) => Some(action.unit()),
@@ -3537,6 +3592,40 @@ impl Session {
                     self.lighting_request(|s| s.play_group(request, &arrivals))
                         .map_err(|e| format!("{e:#}")),
                 ));
+            }
+            Job::ReviewHeadsetLighting(unit, generation) => {
+                let result = self.lighting_request(|s| {
+                    s.check_headset(unit)?;
+                    headset_lighting::review(s.extra.get(unit.pid), unit, generation)
+                });
+                return Ok(Reply::HeadsetLighting(
+                    unit.pid,
+                    result.map_err(|e| format!("{e:#}")),
+                ));
+            }
+            Job::TestHeadsetColors(review) => {
+                let unit = review.unit();
+                let result = self.lighting_request(|s| {
+                    s.check_headset(unit)?;
+                    s.panels.test_headset_colors(s.extra.get(unit.pid), review)
+                });
+                return Ok(Reply::HeadsetTest(
+                    unit.pid,
+                    result.map_err(|e| format!("{e:#}")),
+                ));
+            }
+            Job::PlayHeadset {
+                sample,
+                token,
+                timeline,
+            } => {
+                let result = self.lighting_request(|s| {
+                    let unit = sample.unit();
+                    s.check_headset(unit)?;
+                    s.panels
+                        .start_headset(s.extra.get(unit.pid), sample, token, *timeline)
+                });
+                return Ok(Reply::Scene(result.map_err(|e| format!("{e:#}"))));
             }
             Job::StartupScene(request, arrivals, slot) => {
                 return Ok(Reply::Scene(
@@ -6576,6 +6665,9 @@ impl Job {
     // already observed sleep or a resume. Reject before ending any clutch.
     fn current_power(&self, power: (bool, u64)) -> bool {
         let generation = match self {
+            Self::ReviewHeadsetLighting(_, generation) => *generation,
+            Self::TestHeadsetColors(review) => review.generation(),
+            Self::PlayHeadset { sample, .. } => sample.generation(),
             Self::Sensitivity(r) if !matches!(r.trigger, sensitivity::Trigger::Focus(..)) => {
                 r.power_generation
             }

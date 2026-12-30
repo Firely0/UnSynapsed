@@ -45,6 +45,7 @@ pub(crate) mod reactive;
 pub use reactive::refresh_lock_indicators;
 mod room;
 pub(super) mod wired;
+use super::ble::headset_lighting;
 use super::elite_lighting;
 use super::hanbo;
 use super::strips;
@@ -1885,8 +1886,72 @@ pub struct Bank(
     BTreeMap<Output, Player>,
     Option<Box<cooler::Cooler>>,
     BTreeMap<u16, dock::Reading>,
+    Option<Box<headset_lighting::Player>>,
 );
 impl Bank {
+    // Manual only. Keep the paired editor receipt out of Panel and Group
+    // so no profile, startup rule, game or imported scene can start GATT.
+    fn check_headset(&self, pid: u16) -> Result<()> {
+        ensure!(
+            self.3.is_none() && !self.0.contains_key(&Output::Product(pid)),
+            "Another lighting session is active"
+        );
+        Ok(())
+    }
+    pub fn test_headset_colors(
+        &mut self,
+        editor: &mut Session,
+        review: headset_lighting::Review,
+    ) -> Result<headset_lighting::Sample> {
+        let pid = review.unit().pid;
+        self.check_headset(pid)?;
+        let (player, sample) = headset_lighting::Player::sample(editor, review)?;
+        self.3 = Some(Box::new(player));
+        Ok(sample)
+    }
+    pub fn start_headset(
+        &mut self,
+        editor: &mut Session,
+        sample: headset_lighting::Sample,
+        token: u64,
+        scene: crate::studio::Timeline,
+    ) -> Result<()> {
+        let pid = sample.unit().pid;
+        self.check_headset(pid)?;
+        let player = headset_lighting::Player::start(editor, sample, token, scene)?;
+        self.3 = Some(Box::new(player));
+        Ok(())
+    }
+    pub fn headset_playing(&self, unit: Unit) -> bool {
+        self.3.as_ref().is_some_and(|p| p.unit() == unit)
+    }
+    pub fn has_headset(&self) -> bool {
+        self.3.is_some()
+    }
+    pub fn stop_headset(&mut self) -> Result<()> {
+        self.3.take().map_or(Ok(()), |player| player.stop())
+    }
+    fn check_headset_test(&mut self) -> Result<()> {
+        if let Some(player) = self.3.take_if(|player| player.sample_elapsed()) {
+            player.finish_sample()?;
+        }
+        Ok(())
+    }
+    /// Do not stream during suspend or resume an old manual opt-in. The
+    /// original subscription must still verify before any wake-time restore.
+    pub fn headset_power(&mut self, blocked: bool, generation: u64) -> Result<()> {
+        if let Some(player) = self.3.take_if(|p| p.ends_on_wake(blocked, generation)) {
+            return player.stop();
+        }
+        // The timer must also advance when other requests keep the
+        // worker busy instead of entering its regular frame loop.
+        self.check_headset_test()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::catalog) fn test_headset(&mut self, p: headset_lighting::Player) {
+        self.3 = Some(Box::new(p));
+    }
+
     // Only verified USB ARGB quick animations with unscaled hardware levels
     // can accept an in-place edit. Other scenes retain normal handoff rules.
     pub fn argb_live_levels(&self, edits: &[super::Change]) -> bool {
@@ -2016,6 +2081,7 @@ impl Bank {
             );
         }
         self.0.clear();
+        self.3 = None;
         if let Some(mut cooler) = self.1.take() {
             cooler.relinquish();
         }
@@ -2039,12 +2105,18 @@ impl Bank {
             .values()
             .map(|p| p.link.pid)
             .chain(self.1.iter().map(|_| hanbo::PID))
+            .chain(self.3.iter().map(|p| p.unit().pid))
     }
     pub fn tokens(&self) -> impl Iterator<Item = (Output, u64)> + '_ {
         self.0
             .iter()
             .map(|(t, p)| (*t, p.token))
             .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
+            .chain(
+                self.3
+                    .iter()
+                    .map(|p| (Output::Product(p.unit().pid), p.token)),
+            )
             .filter(|(_, token)| *token != 0)
     }
     /// Shortest interval any active controller program needs between frames.
@@ -2081,7 +2153,8 @@ impl Bank {
                 None
             }
         });
-        FrameDeadline::interval(cooler.into_iter().chain(players))
+        let paired = (self.3.is_some()).then_some(headset_lighting::INTERVAL);
+        FrameDeadline::interval(cooler.into_iter().chain(players).chain(paired))
     }
 
     /// Only a bank of direct, rate-controlled Quick Effects can count USB
@@ -2090,6 +2163,7 @@ impl Bank {
     /// This does not change row spacing or any profile or ownership checks.
     pub fn fast_matrix(&self) -> bool {
         self.1.is_none()
+            && self.3.is_none()
             && !self.0.is_empty()
             && self.0.values().all(|p| {
                 p.direct_quick() && p.program.frame_interval() < crate::live_effects::FRAME
@@ -2118,6 +2192,7 @@ impl Bank {
     }
     pub fn animated(&self) -> bool {
         self.1.is_some()
+            || self.3.is_some()
             || self.0.values().any(|p| {
                 p.game.is_some()
                     || p.nommo.is_some()
@@ -2127,6 +2202,7 @@ impl Bank {
             })
     }
     pub fn retain(&mut self, ids: &[u16]) {
+        self.3.take_if(|p| !ids.contains(&p.unit().pid));
         self.0.retain(|_, p| {
             let keep = ids.contains(&p.link.pid);
             if !keep && frame_debug(p.link.pid) && p.stream.is_some() {
@@ -2331,13 +2407,22 @@ impl Bank {
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
             }
         }
+        if let Some(p) = self.3.take_if(|p| {
+            let id = p.unit().pid;
+            target.is_none_or(|o| o == Output::Product(id))
+                && token.is_none_or(|t| p.token == t)
+                && pid.is_none_or(|n| id == n)
+        }) && let Err(e) = p.stop()
+        {
+            error = Some(e);
+        }
         error.map_or(Ok(()), Err)
     }
     pub fn tick(&mut self) -> Result<()> {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
-        let solo = self.1.is_none() && self.0.len() == 1;
+        let solo = self.1.is_none() && self.3.is_none() && self.0.len() == 1;
         let mut error = None;
         let mut restore_failure = None;
         if let Some(l) = self.1.as_mut()
@@ -2392,6 +2477,17 @@ impl Bank {
                     }
                     restore_failure = Some(e.context("Check device lighting before playing again"));
                 }
+            }
+        }
+        if let Err(failure) = self.check_headset_test() {
+            restore_failure = Some(failure);
+        }
+        if let Some(player) = self.3.as_mut()
+            && let Err(e) = player.frame()
+        {
+            error = Some(e);
+            if let Err(failure) = self.stop_headset() {
+                restore_failure = Some(failure);
             }
         }
         restore_failure.or(error).map_or(Ok(()), Err)

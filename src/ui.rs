@@ -593,6 +593,8 @@ impl App {
                 | Job::Freyja(_)
                 | Job::SampleSurface(_)
                 | Job::ReviewStaticColor(_)
+                | Job::ReviewHeadsetLighting(..)
+                | Job::TestHeadsetColors(_)
                 | Job::QuickLighting(_)
                 | Job::Boss(_)
                 | Job::Button(..)
@@ -1147,6 +1149,18 @@ impl App {
                 Reply::OnboardReview(review) => self.onboard_reviewed(completed, review),
                 Reply::OnboardStored(review) => self.remember_onboard(*review),
                 Reply::Panel(pid, result) => self.panel_result(pid, result),
+                Reply::HeadsetLighting(pid, result) => {
+                    if completed && !stale {
+                        self.reviewed_headset(pid, result);
+                    }
+                }
+                Reply::HeadsetTest(pid, result) => {
+                    if completed && !stale {
+                        self.tested_headset(pid, result);
+                    } else if let Err(error) = result {
+                        self.info(error);
+                    }
+                }
                 Reply::LightingRules {
                     adaptive,
                     reset,

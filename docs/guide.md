@@ -188,6 +188,18 @@ Pair the device in system settings. In UnSynapsed choose **Devices & Modules > S
 
 **Performance > Bluetooth DPI** shows the table for profile 1 on supported mice. A different active slot may have different DPI. Edit an existing stage when profile 1 is active and all five stages pass verification. A shorter or unfamiliar table is read-only. Use USB or the receiver to change the stage count. Bluetooth DPI edits require a fresh read and never replay on reconnect.
 
+#### Headset playback from Studio
+
+This manual beta is limited to paired headsets `0309`, `0530`, `0534`, `0562`, `057E` and `057F` with a recognized edition. Studio itself keeps their drawings offline. Playback uses the existing Bluetooth connection on the selected headset’s **Lighting** page.
+
+1. Select **Spectrum Cycling** on the headset and raise brightness above zero. Close other lighting apps. Scan paired devices, choose the correct headset and read its controls.
+2. Expand **Headset playback from Studio** and choose **Open Studio**. Select one or both lights on this headset in the drawing and save a timeline. Use visual layers without live inputs. The other devices in a timeline stay unchanged. An unselected light on the headset may go dark during playback.
+3. Return to the headset’s **Lighting** page, expand the same section and choose the timeline. **Check lighting** reads the current settings. It never selects a preset for you.
+4. Watch the headset and choose **Test colors once**. This sends dim red and blue for about two seconds. Wait for Spectrum Cycling to return. The headset can report the mode, but it cannot confirm the displayed colors. Only tick the box if you saw both colors on the intended headset and the original effect returned.
+5. Choose **Play** within 30 seconds of the test. Expect up to two updates per second. Use **Stop** on the headset’s **Lighting** page before switching controllers or disconnecting.
+
+The app verifies the same connection, edition, brightness and mode before attempting to return to Spectrum Cycling. A disconnect, power loss or another controller can prevent restoration. If the lights stay in streaming mode, close other lighting apps, reselect Spectrum Cycling using the headset’s normal controls and read the settings again. There is no scheduled playback, game link, automatic retry or resume. These checks have been simulated. Displayed colors, timing and recovery require confirmation on your hardware.
+
 ### Other device families
 
 - **Naga Epic Chroma** can report 10,800 seconds (180 minutes) even though the [Synapse 2 slider](https://dl.razerzone.com/master-guides/NagaEpicChroma/NagaEpicChromaOMG-ENG.pdf#page=24) runs from 1 to 15. UnSynapsed labels this as a device reading after two matching replies. The actual time before the mouse sleeps is unknown. Reconnecting leaves it alone. You can set 1–15 minutes, but you cannot use the editor to put the unusual value back.

@@ -119,6 +119,8 @@ impl App {
             Job::ControllerPulse(r) => r.unit().pid,
             Job::SampleSurface(r) => r.pid,
             Job::QuickLighting(plan) => plan.pid,
+            Job::TestHeadsetColors(review) => review.unit().pid,
+            Job::PlayHeadset { sample, .. } => sample.unit().pid,
             Job::CalibrateKeys(r) if !r.reads_only() => r.pid,
             Job::Actuation(r) if r.edit.is_some() => r.pid,
             Job::Change(change) => change.pid,

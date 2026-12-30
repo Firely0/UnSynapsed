@@ -143,9 +143,15 @@ impl Session {
         let targets: Vec<_> = ids
             .iter()
             .copied()
-            // Bluetooth arrivals have no restorable lighting endpoint.
-            // An explicit request must still fail when no target remains.
-            .filter(|&pid| !self.arrival(pid).is_some_and(|unit| unit.bluetooth))
+            // An explicit native reset remains USB-only. A global release
+            // may return an active, pinned headset to Spectrum Cycling.
+            .filter(|&pid| {
+                self.arrival(pid).is_none_or(|unit| {
+                    !unit.bluetooth
+                        || (matches!(action, LightingRelease::All)
+                            && self.panels.headset_playing(unit))
+                })
+            })
             .filter(|&pid| expected.is_none_or(|u| self.arrival(pid) == Some(u)))
             .filter(|&pid| !matches!(action, LightingRelease::Reset(target, _) if *target != pid))
             .filter(|&pid| {
@@ -190,7 +196,12 @@ impl Session {
                 failures.push("Refresh the lighting device.".to_owned());
                 continue;
             };
-            if unit.bluetooth || fresh.arrivals.get(&unit.pid) != Some(&unit) {
+            if fresh.arrivals.get(&unit.pid) != Some(&unit)
+                || (unit.bluetooth
+                    && (!self.paired_headset(unit)
+                        || !fresh.usb.contains(&pid)
+                        || !self.panels.headset_playing(unit)))
+            {
                 failures.push("The device reconnected. Read the settings again.".to_owned());
                 continue;
             }
@@ -400,6 +411,9 @@ impl Session {
     }
 
     fn release_pid(&mut self, pid: u16) -> Result<()> {
+        if self.arrival(pid).is_some_and(|u| u.bluetooth) {
+            return self.panels.stop(None, None, Some(pid));
+        }
         let mut failures = Vec::new();
         let mut observe = |result: Result<()>| {
             if let Err(e) = result {

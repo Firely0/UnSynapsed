@@ -512,6 +512,8 @@ impl Request {
             Job::Freyja(r) => (Catalog(r.pid), "haptics"),
             Job::Switchblade(unit, _) => (Catalog(unit.pid), "update Switchblade"),
             Job::Panel(pid) => (Catalog(*pid), "read lighting"),
+            Job::ReviewHeadsetLighting(unit, _) => (Catalog(unit.pid), "review lighting"),
+            Job::TestHeadsetColors(review) => (Catalog(review.unit().pid), "change lighting"),
             Job::LightingRule(r) => (Catalog(r.pid), "lighting rule"),
             Job::SelectMap(pid, ..) => (Catalog(*pid), "select keymap"),
             #[cfg(windows)]
@@ -778,6 +780,8 @@ impl Completed {
                 completed.check(result)
             }
             Reply::Panel(id, result) if *id == pid => completed.check(result),
+            Reply::HeadsetLighting(id, result) if *id == pid => completed.check(result),
+            Reply::HeadsetTest(id, result) if *id == pid => completed.check(result),
             Reply::LightingRule(id, result) if *id == pid => completed.check(result),
             #[cfg(windows)]
             Reply::LightingOwner(id, result) if *id == pid => completed.check(result),

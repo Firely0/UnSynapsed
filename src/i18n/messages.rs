@@ -2118,6 +2118,32 @@ mod tests {
     }
 
     #[test]
+    fn paired_headset_check_and_mode_verification_keep_their_causes_translated() {
+        let previous = Language::current();
+        let lost = "Headset lighting could not be verified. Check the headset before trying again.";
+        for &language in Language::ALL {
+            language.activate();
+            for message in [
+                "Check headset lighting again.",
+                "Select Spectrum Cycling on the headset and close other lighting apps first.",
+                "Bluetooth device or value changed",
+                "All lighting zones are off",
+            ] {
+                assert_eq!(notice(message), tr(message));
+                assert_eq!(
+                    notice(format!("{lost}: {message}")),
+                    format!("{}: {}", tr(lost), tr(message))
+                );
+                if language != Language::English {
+                    assert_ne!(tr(lost), lost);
+                    assert_ne!(tr(message), message);
+                }
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn color_picker_labels_are_translated_in_every_language() {
         let previous = Language::current();
         let keys = [

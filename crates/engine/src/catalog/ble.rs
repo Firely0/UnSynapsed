@@ -51,6 +51,7 @@ mod accessory;
 mod deadline;
 mod dpi;
 pub mod equalizer;
+pub mod headset_lighting;
 mod inventory;
 pub use inventory::BatteryPoll;
 #[cfg(any(windows, target_os = "macos"))]
@@ -283,7 +284,7 @@ fn kitty(io: &dyn Channel, cmd: u8, arg: Option<u8>, len: usize) -> Result<Vec<u
 }
 
 fn kitty_packet(io: &dyn Channel, cmd: u8, payload: &[u8], len: usize) -> Result<Vec<u8>> {
-    if cmd == KITTY_SET_BRIGHTNESS {
+    if matches!(cmd, KITTY_SET_BRIGHTNESS | headset_lighting::SET_MODE) {
         crate::catalog::scenes::require_management()?;
     }
     ensure!(
@@ -414,6 +415,7 @@ pub(super) struct Session {
     pub(super) pid: u16,
     connection: Rc<Connection>,
     service: service::Service,
+    headset_review: Option<std::sync::Weak<()>>,
     initial: Vec<(Control, Value)>,
     lighting: Option<lighting::Capabilities>,
     dpi: Option<dpi::Table>,
@@ -529,6 +531,7 @@ pub(super) fn open(p: &Product) -> Result<(Session, Readings)> {
             pid: p.pid,
             connection,
             service: access.service,
+            headset_review: None,
             initial,
             lighting,
             dpi,

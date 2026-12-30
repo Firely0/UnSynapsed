@@ -5,8 +5,10 @@ pub(super) use ambient::{AmbientEntry, requested_regions};
 mod battery;
 pub(super) mod buttons;
 mod devices;
+mod headset;
 #[cfg(test)]
 pub(super) use ambient::ambient_notice;
+pub(in crate::ui) use headset::TITLE as HEADSET_TITLE;
 #[cfg(test)]
 pub(in crate::ui) fn ambient_panel_for_test(ui: &mut Ui) {
     ambient::panel_for_test(ui);
@@ -200,6 +202,7 @@ pub(super) struct State {
     ambient: ambient::Controls,
     battery: battery::Resume,
     buttons: buttons::Buttons,
+    headset: headset::Chooser,
     panels: BTreeMap<u16, (Unit, Result<Panel, String>)>,
     probing: Option<(u16, Unit)>,
     token: u64,
@@ -219,6 +222,7 @@ pub(super) struct State {
 }
 impl State {
     pub(super) fn timelines_changed(&mut self) {
+        self.headset = Default::default();
         self.picker = None;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -253,6 +257,7 @@ impl State {
         self.relinquish_routes(|&route| route != (pid, unit));
     }
     fn relinquish_routes(&mut self, allowed: impl Fn(&(u16, Unit)) -> bool) {
+        self.headset.forget(|unit| !allowed(&(unit.pid, unit)));
         let prune = |run: &mut Run| {
             run.routes.retain(|_, route| allowed(route));
             run.targets.retain(|out, _| run.routes.contains_key(out));
@@ -337,6 +342,7 @@ impl State {
         }
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
+        self.headset.forget(|unit| unit.pid == pid);
         self.battery.disconnected(pid);
         self.panels.remove(&pid);
         if let Some(p) = PRODUCTS.get(&pid) {

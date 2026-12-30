@@ -2169,6 +2169,7 @@ impl App {
         let still_action = section == "Lighting"
             && crate::catalog::quick_lighting::matrix::still::supported(p.pid)
             && self.hardware.allows_lighting(p.pid);
+        let headset_action = section == "Lighting" && self.headset_unit(p.pid).is_some();
         let quick_lighting = (crate::catalog::scenes::candidate(p.pid)
             || crate::catalog::quick_lighting::matrix::supported(p.pid))
             && section == "Lighting"
@@ -2360,7 +2361,7 @@ impl App {
                     || tutorial
                 );
                 let has_actions = compact_keyboard || draft_actions || has_device_actions
-                    || studio_action || still_action || ambient.is_some() || lighting_controls || shortcuts;
+                    || studio_action || still_action || headset_action || ambient.is_some() || lighting_controls || shortcuts;
                 if has_actions || general_controls || !self.hardware.message.is_empty() {
                     let mut controls = |ui: &mut Ui| {
                         if has_actions {
@@ -2464,6 +2465,9 @@ impl App {
                         if still_action {
                             self.still_lighting(ui, p.pid);
                         }
+                        if headset_action {
+                            self.headset_controls(ui,p.pid);
+                        }
                         if shortcuts { self.shortcut_links(ui, p, section); }
                         if compact_keyboard {
                             ui.separator();
@@ -2549,6 +2553,12 @@ pub(in crate::ui) fn experimental(
     if app.hardware.allows_lighting(pid) {
         if crate::catalog::quick_lighting::matrix::still::supported(pid) {
             rows.push(("Still picture from Studio", Badge::UNOFFICIAL_NATIVE_BETA));
+        }
+        if app.headset_unit(pid).is_some() {
+            rows.push((
+                crate::ui::studio::HEADSET_TITLE,
+                Badge::UNOFFICIAL_SOFTWARE_BETA,
+            ));
         }
         for g in groups(app, p, scenes::adaptive::display_tab(pid)) {
             if g.name == "Smart Dimming" {

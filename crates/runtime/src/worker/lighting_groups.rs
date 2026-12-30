@@ -2,6 +2,14 @@
 use super::*;
 use crate::catalog::{Control, onboard::Request as Memory, scenes::AmbientBatch, units::Unit};
 impl Job {
+    pub(super) fn headset_unit(&self) -> Option<Unit> {
+        match self {
+            Self::ReviewHeadsetLighting(unit, _) => Some(*unit),
+            Self::TestHeadsetColors(review) => Some(review.unit()),
+            Self::PlayHeadset { sample, .. } => Some(sample.unit()),
+            _ => None,
+        }
+    }
     // A game or replacement test can start after the UI queues playback.
     // Recheck both here, before the next game tick or any live writes.
     pub(super) fn check_startup(
@@ -53,6 +61,8 @@ impl Job {
             | Self::DockLight(_, Some(_))
             | Self::Backlight(_)
             | Self::Scene(..)
+            | Self::TestHeadsetColors(..)
+            | Self::PlayHeadset { .. }
             | Self::StartupScene(..)
             | Self::QuickLighting(_)
             | Self::Emote(Some(_))
@@ -105,6 +115,27 @@ pub(super) fn temporary_device_lighting(
 }
 
 impl Session {
+    pub(super) fn paired_headset(&self, unit: Unit) -> bool {
+        unit.bluetooth
+            && headset_lighting::supported(unit.pid)
+            && self.arrivals.get(&unit.pid) == Some(&unit)
+            && !self.radios.contains_key(&unit.pid)
+            && self.usb.iter().filter(|&&pid| pid == unit.pid).count() == 1
+    }
+
+    pub(super) fn check_headset(&self, unit: Unit) -> Result<()> {
+        anyhow::ensure!(
+            self.paired_headset(unit) && self.device_lighting_allowed(unit.pid),
+            "Lighting connection changed"
+        );
+        #[cfg(windows)]
+        self.require_app_lighting(unit.pid)?;
+        anyhow::ensure!(
+            !self.panels.has_headset(),
+            "Another lighting session is active"
+        );
+        Ok(())
+    }
     pub(super) fn lighting_unit(&self, pid: u16) -> Option<Unit> {
         let pid = ROUTES.iter().find(|r| r.id == pid).map_or(pid, |r| r.pid);
         self.arrival(pid)
@@ -742,6 +773,11 @@ impl Session {
                 return self.adaptive.release(c.pid, &mut self.panels);
             }
             Job::Change(c)
+                if c.control == Control::BluetoothLight && headset_lighting::supported(c.pid) =>
+            {
+                return self.panels.stop(None, None, Some(c.pid));
+            }
+            Job::Change(c)
                 if scenes::adaptive::headset_effect(c.pid) && c.control.device_lighting() =>
             {
                 return self.adaptive.stop(Some(c.pid), &mut self.panels);
@@ -820,6 +856,7 @@ impl Session {
                 || self.map_lights.keys().any(|&pid| self.map_owns(pid))
                 || self.emote.showing_game()
                 || self.panels.tokens().next().is_some()
+                || self.panels.has_headset()
                 || self.games.active()
                 || !self.extra.power_status().is_empty())
     }
@@ -853,6 +890,16 @@ impl Session {
         let mut retained = self.usb.iter().copied().filter(stable).collect::<Vec<_>>();
         let observed = scan(&retained, &self.arrivals);
         retained.extend(self.radios.keys().copied().filter(stable));
+        // GATT subscriptions have independent lifetime checks. Never pass
+        // them to a USB owner probe or revive one from an identical PID.
+        retained.extend(self.arrivals.values().filter_map(|&unit| {
+            (unit.bluetooth
+                && self.panels.headset_playing(unit)
+                && self.paired_headset(unit)
+                && fresh.usb.contains(&unit.pid)
+                && fresh.arrivals.get(&unit.pid) == Some(&unit))
+            .then_some(unit.pid)
+        }));
         // Forget active lighting on every missing arrival. Keep previously
         // detected LampArrays blocked until inventory confirms ownership.
         // A failed scan must not turn a legacy device into a LampArray.
@@ -1032,6 +1079,7 @@ mod tests {
     use crate::brightness::{Request, Targets, Turns};
     mod buttons;
     mod games;
+    mod headsets;
     #[test]
     fn device_lighting_reconciliation_preserves_other_arrivals() {
         let a = Unit::new(0x025d, b"keyboard", 1);
