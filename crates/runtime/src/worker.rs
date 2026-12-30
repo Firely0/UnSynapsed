@@ -1669,6 +1669,17 @@ impl Worker {
                         send(Reply::Error(format!("Could not resume lighting. {e:#}")));
                     }
                 }
+                let received = match received {
+                    Ok(req) if state.changes_game_base(&req.job) => {
+                        if let Some(Err(e)) = state.managed_lighting(|s| s.yield_game_pid(DOCK)) {
+                            reviewed = None;
+                            finish(req.id, aborted(req.job, format!("{e:#}")));
+                            continue;
+                        }
+                        Ok(req)
+                    }
+                    other => other,
+                };
                 if let Ok(req) = &received {
                     state.live.invalidate();
                     if let Some(pid) = req.job.profile_pid() {

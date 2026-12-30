@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_manifests import board_headers, changes, scan
+from check_manifests import board_headers, changes, scan, settings_only_headset
 
 
 class ManifestCheck(unittest.TestCase):
@@ -139,6 +139,22 @@ class ManifestCheck(unittest.TestCase):
         review = self.check()[1]
         self.assertTrue(any("Key Light hardware-only" in line for line in review))
         self.assertTrue(any("Aether streaming" in line for line in review))
+
+    def test_windows_settings_link_identifies_the_receiver_and_its_driver(self):
+        doc = {"wiredProductId": 1387, "dongleProductId": 1388, "isWDLSupported": True,
+               "rzDeviceConfig": {"claimInterface": 5, "rzDeviceName": "AudioBillieT2Dongle"}}
+        self.assertTrue(settings_only_headset(1388, 0, doc))
+        self.assertFalse(settings_only_headset(1388, 128, doc))
+        doc["rzDeviceConfig"]["rzDeviceName"] = "AudioBillieT2"
+        self.assertTrue(settings_only_headset(1388, 128, doc))
+        self.assertFalse(settings_only_headset(1387, 0, doc))
+        self.assertFalse(settings_only_headset(1388, 128, dict(doc, isWDLSupported=False)))
+        self.assertIsNone(settings_only_headset(0x0589, 0, doc))
+        self.dump("dashboard/AvailableDevices.json", [{"productId": 1396}])
+        self.dump("products/1396/mw/manifest.json", {})
+        self.dump("lighting-engine/manifest/DeviceManifest_1396_0.json",
+                  dict(doc, productId=1396, vendorId=0x1532))
+        self.assertTrue(any("Windows Dynamic Lighting owner reader" in line for line in self.check()[1]))
 
     def test_board_layout_checks_header_identity_wire_and_component_order(self):
         rows = (2, 3, 7)

@@ -216,6 +216,27 @@ def preview_cells(layout):
     return {(c, single(regions[c]), single(scans[c])) for c in cells}
 
 
+def settings_only_headset(pid, edition, doc):
+    # These driver families expose a setter without a verified owner
+    # reader. A new lighting flag or connection must be reviewed before
+    # adding a switch. The 056C.128 receiver names its parent class.
+    billie = "AudioBillieT2"
+    receiver = "AudioBillieT2Dongle"
+    expected = {
+        0x056B: (0x056B, 0, 5, billie),
+        0x056C: (0x056B, 0x056C, 5, billie if edition == 128 else receiver),
+        0x0574: (0, 0x0574, 3, "AudioMabelT3CDongle"),
+        0x0587: (0x0587, 0, 5, billie),
+        0x0588: (0x0587, 0x0588, 5, receiver),
+    }
+    if pid not in expected:
+        return None
+    config = doc.get("rzDeviceConfig")
+    return isinstance(config, dict) and doc.get("isWDLSupported") is True and (
+        doc.get("wiredProductId"), doc.get("dongleProductId"),
+        config.get("claimInterface"), config.get("rzDeviceName")) == expected[pid]
+
+
 def lighting(root, model, pid, edition, frames, previews, findings):
     name = f"DeviceManifest_{pid}_{edition}.json"
     label = f"{model:04X}/{pid:04X}.{edition}"
@@ -234,6 +255,8 @@ def lighting(root, model, pid, edition, frames, previews, findings):
         findings.add(f"{label} recheck Key Light hardware-only effects")
     if pid in (0x030D, 0x030E, 0x030F, 0x0310, 0x0316, 0x0317) and doc.get("isHardwareEffectsOnly"):
         findings.add(f"{label} recheck Aether streaming support")
+    if settings_only_headset(pid, edition, doc) is False:
+        findings.add(f"{label} recheck the Windows Dynamic Lighting owner reader and connection")
     config = doc.get("ledConfig", {})
     require(isinstance(config, dict), "invalid lighting layouts")
     record = {"features": digest({k: v for k, v in doc.items() if isinstance(v, bool)})}

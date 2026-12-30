@@ -80,6 +80,15 @@ const DEVICES: &[(&str, Kind, &[u16])] = &{
     ]
 };
 
+/// The public REST model address, where one exists. This describes the
+/// client's vocabulary. It cannot grant access to any particular device.
+pub fn model_guid(model: u16) -> Option<&'static str> {
+    DEVICES
+        .iter()
+        .find(|(_, _, models)| models.contains(&model))
+        .map(|&(id, _, _)| id)
+}
+
 /// Only lightable devices from the desktop's current inventory. No path,
 /// address, serial, process or unit identity reaches the local service.
 #[derive(Default)]
@@ -104,7 +113,21 @@ impl Inventory {
         *self.dedicated.entry(class).or_default() += 1;
     }
 
+    /// The caller filters by physical arrival and owner. Also require the
+    /// exact catalog game route here, even when a model has a known GUID.
+    /// Dedicated players and virtual streams use separate canvas counts.
     pub fn add(&mut self, product: &crate::catalog::Product) {
+        if crate::catalog::scenes::game_candidate(product.pid)
+            && let Some(catalog) = crate::catalog::PRODUCTS.get(&product.pid)
+            && catalog.model == product.model
+        {
+            self.add_model(catalog);
+        }
+    }
+
+    // Address and selector tests can populate a hypothetical inventory
+    // without changing what can ever appear in the desktop inventory.
+    pub(super) fn add_model(&mut self, product: &crate::catalog::Product) {
         let kind = Kind::for_product(product);
         self.classes |= kind.bit();
         self.models.entry(product.model).or_insert((kind, 0)).1 += 1;
@@ -329,7 +352,7 @@ mod tests {
                 _ => canvas_type(kind),
             };
             let mut inventory = Inventory::default();
-            inventory.add(product);
+            inventory.add_model(product);
             let mut expected = [0; 8];
             expected[selector as usize - 1] = 1;
             assert_eq!(inventory.counts_by_type(kind.bit()), expected, "{pid:04X}");
@@ -352,6 +375,7 @@ mod tests {
             assert!(guid.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()));
             for &model in targets {
                 assert!(models.insert(model));
+                assert_eq!(model_guid(model), Some(guid));
                 assert_eq!(PRODUCTS[&model].model, model);
                 assert_eq!(Kind::for_product(&PRODUCTS[&model]), kind);
             }
@@ -389,6 +413,7 @@ mod tests {
             0x0221, 0x0226, 0x0041, 0x0073, 0x0521, 0x0c04, 0x0f1a, 0x0b00,
         ] {
             assert!(!models.contains(&id));
+            assert_eq!(model_guid(id), None);
         }
     }
 

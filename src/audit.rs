@@ -269,6 +269,17 @@ fn add_media_features(p: &Product, result: &mut Value) {
     };
     result["chroma_game_candidate"] =
         (ROUTES.iter().any(|r| r.pid == p.pid) || catalog::scenes::game_candidate(p.pid)).into();
+    if let Some(guid) = crate::chroma::model_guid(p.model) {
+        result["chroma_model_guid"] = guid.into();
+        result["chroma_model_route"] = if catalog::scenes::game_candidate(p.pid) {
+            "candidate"
+        } else if catalog::quick_lighting::matrix::supported(p.pid) {
+            "preset-only"
+        } else {
+            "unavailable"
+        }
+        .into();
+    }
     result["chroma_link_stream"] =
         (p.pid == catalog::emote::PID || catalog::room_lights::supports_stream(p.pid)).into();
 }
@@ -861,6 +872,25 @@ mod tests {
         }
         let headset = routes[&0x0555];
         assert_eq!(headset["chroma_game_candidate"], false);
+        assert_eq!(routes[&0x005c]["chroma_model_route"], "candidate");
+        assert_eq!(routes[&0x0203]["chroma_model_route"], "preset-only");
+        assert_eq!(routes[&0x0056]["chroma_model_route"], "unavailable");
+        assert_eq!(
+            routes[&0x0056]["chroma_model_guid"],
+            "52C15681-4ECE-4DD9-8A52-A1418459EB34"
+        );
+        assert_eq!(
+            routes[&0x0056]["chroma_model_guid"],
+            routes[&0x0048]["chroma_model_guid"]
+        );
+        assert!(routes[&0x00e8].get("chroma_model_guid").is_none());
+        assert_eq!(
+            routes
+                .values()
+                .filter(|route| route.get("chroma_model_guid").is_some())
+                .count(),
+            43
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(
             headset["pipewire_app_audio"],

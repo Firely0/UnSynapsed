@@ -259,7 +259,7 @@ fn stage_data(slot: u8, p: &Profile) -> Vec<u8> {
     }
     out
 }
-pub use lights::{DockLight, effect_data};
+pub use lights::{DockGame, DockLight, effect_data};
 type KeyChange = (u16, [u8; 7], [u8; 7]);
 
 // A single assignment is a three-byte address and seven-byte action.

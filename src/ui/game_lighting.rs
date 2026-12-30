@@ -17,6 +17,26 @@ pub(super) struct State {
 }
 
 impl hardware::Browser {
+    fn independent_game_dock(&self) -> bool {
+        let Some(slots) = self.receiver_slots.get(&DOCK) else {
+            return false;
+        };
+        if !slots.complete_dock()
+            || self.radios.contains_key(&DOCK)
+            || self.connected.iter().filter(|&&p| p == DOCK).count() != 1
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if slots
+            .devices()
+            .any(|d| crate::catalog::dynamic_lighting::blocked(&self.owners, d.pid).is_some())
+        {
+            return false;
+        }
+        true
+    }
+
     // Match the worker's physical route. A PID can still be listed after
     // the separate USB identity scan loses sight of that device.
     fn sdk_arrival(&self, pid: u16, current: Option<Unit>) -> Option<Unit> {
@@ -50,8 +70,9 @@ impl hardware::Browser {
                 continue;
             }
             if ROUTES.iter().any(|r| r.pid == pid) {
-                // A shared dock stays online while its mouse sleeps.
-                // Only the latest verified route can serve either canvas.
+                // The selected dock editor owns both canvases. Never
+                // bypass its sleep, slot or owner checks with a second
+                // base player. A different active cable only owns a mouse.
                 if let Some(r) = ROUTES.iter().find(|r| Some(r.id) == active && r.pid == pid)
                     && (r.paired().is_none() || self.paired_routes.contains(&r.id))
                 {
@@ -61,12 +82,18 @@ impl hardware::Browser {
                     }) {
                         continue;
                     }
-                    if seen.insert((unit, pid)) {
+                    if seen.insert((unit, r.paired().unwrap_or(pid))) {
                         inventory.add_endpoint(Kind::Mouse);
-                        if r.paired().is_some() {
-                            inventory.add_endpoint(Kind::Link);
-                        }
                     }
+                    if r.paired().is_some() && seen.insert((unit, pid)) {
+                        inventory.add_endpoint(Kind::Link);
+                    }
+                } else if pid == DOCK
+                    && active != Some(DOCK)
+                    && self.independent_game_dock()
+                    && seen.insert((unit, DOCK))
+                {
+                    inventory.add_endpoint(Kind::Link);
                 }
             } else if crate::catalog::scenes::game_candidate(pid)
                 && !self.power_rules.contains_key(&pid)
@@ -403,6 +430,101 @@ mod tests {
     }
 
     #[test]
+    fn legacy_model_queries_follow_real_arrival_filters_for_every_connection() {
+        use serde_json::json;
+        let mut guids = BTreeSet::new();
+        let mut available = BTreeSet::new();
+        let mut cases = 0;
+        with_server(|feed, discovery| {
+            let instance = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Model queries", "game"),
+            );
+            let port = instance["sessionid"].as_u64().unwrap() as u16;
+            for (&pid, device) in crate::catalog::PRODUCTS.iter() {
+                let Some(guid) = chroma::model_guid(device.model) else {
+                    continue;
+                };
+                guids.insert(guid);
+                cases += 1;
+                let expected = matches!(
+                    pid,
+                    0x021e
+                        | 0x0227
+                        | 0x0228
+                        | 0x005c
+                        | 0x0504
+                        | 0x0510
+                        | 0x0f19
+                        | 0x0f09
+                        | 0x0517
+                        | 0x0518
+                );
+                let path = format!("/chromasdk/devid={guid}");
+                let kind = Kind::for_product(device);
+                let mut app = Editor::default();
+                let unit = Unit::new(pid, b"tested USB unit", 1);
+                app.hardware.connected = vec![pid];
+                app.hardware.arrivals.insert(pid, unit);
+                app.current = Some(unit);
+                let check = |inventory, expected: bool| {
+                    feed.configure(inventory, &Rules::new());
+                    let result = send(port, "GET", &path, &Value::Null);
+                    assert_eq!(result["result"], 0, "{pid:04X}");
+                    assert_eq!(result["connected"], u8::from(expected), "{pid:04X}");
+                };
+                // Even a caller providing the bare product cannot turn a
+                // registered name into permission to drive a preset-only lamp.
+                let mut inventory = chroma::Inventory::default();
+                inventory.add(device);
+                check(inventory, expected);
+                let arrive = |app: &Editor, expected: bool| {
+                    let mut inventory = chroma::Inventory::default();
+                    let mut seen = BTreeSet::new();
+                    app.sdk_devices(&mut inventory, &mut seen);
+                    app.sdk_devices(&mut inventory, &mut seen);
+                    assert_eq!(seen.contains(&(unit, pid)), expected, "{pid:04X}");
+                    check(inventory, expected);
+                };
+                arrive(&app, expected);
+                let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+                assert_eq!(
+                    status["connected_mask"],
+                    if expected { kind.bit() } else { 0 }
+                );
+                if !expected {
+                    continue;
+                }
+                available.insert(guid);
+                let color = json!({"effect":"CHROMA_STATIC","param":0x010203});
+                assert_eq!(send(port, "PUT", &path, &color)["result"], 0, "{pid:04X}");
+                let snapshot = feed.snapshot();
+                assert!(snapshot.get(kind).is_none());
+                let frame = &snapshot.product(device).unwrap().frame;
+                assert_eq!(frame.kind, kind);
+                assert_eq!(frame.zone(0, 0, 1), [3, 2, 1]);
+                app.hardware.game_lighting_holds.insert((pid, unit));
+                arrive(&app, false);
+                app.hardware.game_lighting_holds.clear();
+                app.hardware
+                    .arrivals
+                    .insert(pid, Unit::new(pid, b"tested USB unit", 2));
+                arrive(&app, false);
+                app.hardware.arrivals.clear();
+                arrive(&app, false);
+            }
+            assert_eq!(
+                send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                0
+            );
+            assert!(!feed.snapshot().active());
+        });
+        assert_eq!((cases, guids.len(), available.len()), (43, 34, 10));
+    }
+
+    #[test]
     fn same_name_clients_are_separate_and_translated_even_on_a_narrow_panel() {
         use crate::i18n::Language;
         use serde_json::json;
@@ -606,6 +728,84 @@ mod tests {
             }
             app.hardware.arrivals.clear();
             check(&app, 0);
+            assert_eq!(
+                send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn the_independent_base_counts_once_with_empty_slots_a_v2_or_a_cabled_v3() {
+        use unsynapsed_engine::simulation;
+        let unit = Unit::new(DOCK, b"dock", 1);
+        let mut app = Editor::default();
+        app.hardware.connected = vec![DOCK];
+        app.hardware.arrivals.insert(DOCK, unit);
+        let slots = |data| crate::pairing::Inventory::read(&mut simulation::dock(data)).unwrap();
+        with_server(|feed, discovery| {
+            let client = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Room", "game"),
+            );
+            let port = client["sessionid"].as_u64().unwrap() as u16;
+            let count = |apps: &[&Editor]| {
+                let mut inventory = chroma::Inventory::default();
+                let mut seen = BTreeSet::new();
+                for editor in apps {
+                    editor.sdk_devices(&mut inventory, &mut seen);
+                }
+                feed.configure(inventory, &Rules::new());
+                let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+                ["count_link", "count_mouse"].map(|key| status[key].as_u64().unwrap())
+            };
+            assert_eq!(count(&[&app]), [0, 0]);
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, slots([2, 1, 0, 0xa8, 1, 0, 0xe3]));
+            assert_eq!(count(&[&app]), [0, 0]);
+            for inventory in [
+                [2, 0, 255, 255, 0, 255, 255],
+                [2, 1, 0, 0xa8, 0, 2, 0x5c],
+                [2, 1, 0, 0xe8, 0, 255, 255],
+            ] {
+                app.hardware.receiver_slots.insert(DOCK, slots(inventory));
+                assert_eq!(count(&[&app, &app]), [1, 0]);
+            }
+            app.hardware.connected.push(WIRED);
+            app.hardware
+                .arrivals
+                .insert(WIRED, Unit::new(WIRED, b"cable", 1));
+            app.active = Some(WIRED);
+            assert_eq!(count(&[&app]), [1, 1]);
+            app.hardware.lighting_excluded.insert(unit.folder());
+            assert_eq!(count(&[&app]), [0, 1]);
+            app.hardware.lighting_excluded.clear();
+            app.hardware.game_lighting_holds.insert((DOCK, unit));
+            assert_eq!(count(&[&app]), [0, 1]);
+            app.hardware.game_lighting_holds.clear();
+            #[cfg(windows)]
+            {
+                app.hardware
+                    .owners
+                    .insert(DONGLE, crate::catalog::dynamic_lighting::Owner::Unverified);
+                assert_eq!(count(&[&app]), [0, 1]);
+                app.hardware.owners.clear();
+            }
+            app.active = Some(DOCK);
+            assert_eq!(count(&[&app]), [0, 0]);
+            app.hardware.paired_routes.insert(DOCK);
+            assert_eq!(count(&[&app]), [1, 1]);
+            let mut second = Editor::default();
+            second.hardware.connected = vec![DOCK];
+            second.hardware.arrivals.insert(DOCK, unit);
+            second
+                .hardware
+                .receiver_slots
+                .clone_from(&app.hardware.receiver_slots);
+            assert_eq!(count(&[&second, &app, &app]), [1, 1]);
             assert_eq!(
                 send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
                 0

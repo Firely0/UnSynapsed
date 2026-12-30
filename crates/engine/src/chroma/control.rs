@@ -257,7 +257,7 @@ mod tests {
             for pid in [
                 0x0227, 0x0227, 0x0203, 0x0517, 0x020f, 0x0224, 0x0215, 0x0f09,
             ] {
-                devices.add(&crate::catalog::PRODUCTS[&pid]);
+                devices.add_model(&crate::catalog::PRODUCTS[&pid]);
             }
             devices
         };
@@ -442,7 +442,7 @@ mod tests {
         let keyboard = Kind::Keyboard.bit();
         let inventory = |extra: Option<Kind>| {
             let mut inv = Inventory::default();
-            inv.add(&PRODUCTS[&0x0203]);
+            inv.add_model(&PRODUCTS[&0x0203]);
             if let Some(kind) = extra {
                 inv.include(kind);
             }
@@ -503,7 +503,7 @@ mod tests {
         let inventory = || {
             let mut inventory = Inventory::default();
             for pid in [0x0203, 0x0227, 0x0227] {
-                inventory.add(&PRODUCTS[&pid]);
+                inventory.add_model(&PRODUCTS[&pid]);
             }
             inventory
         };

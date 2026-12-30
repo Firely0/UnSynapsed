@@ -2833,24 +2833,48 @@ fn studio_playback_controls(ui: &mut Ui, light: &mut Light) {
 }
 
 #[cfg(windows)]
+const WINDOWS_SETTINGS_ONLY: &str = "UnSynapsed cannot verify who controls these lights. If Windows lists this device, use its Dynamic Lighting settings.";
+
+#[cfg(windows)]
 impl App {
+    pub(in crate::ui) fn windows_settings_only(&self, pid: u16) -> bool {
+        crate::catalog::dynamic_lighting::settings_only(pid).is_some()
+            && self.hardware.connected.contains(&pid)
+            && !self.hardware.radios.contains_key(&pid)
+            && (unsynapsed_engine::TEST_SUPPORT || crate::catalog::dynamic_lighting::supported())
+    }
+
     fn lighting_owner_settings(&mut self, ui: &mut Ui) {
+        use crate::catalog::dynamic_lighting::{self, SettingsConnection};
+        let mut devices: BTreeMap<_, _> = self
+            .hardware
+            .owners
+            .iter()
+            .filter(|&(&pid, _)| dynamic_lighting::settings_only(pid).is_none())
+            .map(|(&pid, &owner)| (pid, Some(owner)))
+            .collect();
+        for &pid in &self.hardware.connected {
+            if self.windows_settings_only(pid) {
+                devices.insert(pid, None);
+            }
+        }
+        let can_choose = devices.values().any(Option::is_some);
         ui.label(tr("Windows Dynamic Lighting"));
-        if self.hardware.owners.is_empty() {
+        if devices.is_empty() {
             caption(
                 ui,
                 tr(
                     "Windows can control compatible USB lights. Connect a device with Dynamic Lighting support to switch controllers here.",
                 ),
             );
-        } else if self.hardware.lighting_disabled {
+        } else if self.hardware.lighting_disabled && can_choose {
             caption(
                 ui,
                 tr(
                     "This operation includes lighting. Enable Manage device lighting in Settings → Lighting first.",
                 ),
             );
-        } else {
+        } else if can_choose {
             caption(
                 ui,
                 tr(
@@ -2858,7 +2882,7 @@ impl App {
                 ),
             );
         }
-        for (pid, mode) in self.hardware.owners.clone() {
+        for (pid, mode) in devices {
             let Some(product) = crate::catalog::PRODUCTS.get(&pid) else {
                 continue;
             };
@@ -2866,11 +2890,15 @@ impl App {
                 (
                     pid,
                     self.hardware.arrival(pid),
-                    mode == crate::catalog::dynamic_lighting::Owner::Windows,
+                    mode == Some(dynamic_lighting::Owner::Windows),
                 ),
                 |ui| {
                     ui.add_space(9.);
-                    let connection = if product.variant == "Receiver" || product.mouse_receiver() {
+                    let connection = if product.variant == "Receiver"
+                        || product.mouse_receiver()
+                        || dynamic_lighting::settings_only(pid)
+                            == Some(SettingsConnection::Receiver)
+                    {
                         tr("Receiver")
                     } else {
                         "USB"
@@ -2886,7 +2914,11 @@ impl App {
                                 .wrap(),
                         );
                     });
-                    self.lighting_owner_control(ui, pid, mode);
+                    if let Some(mode) = mode {
+                        self.lighting_owner_control(ui, pid, mode);
+                    } else {
+                        caption(ui, tr(WINDOWS_SETTINGS_ONLY));
+                    }
                 },
             );
         }
@@ -2944,6 +2976,15 @@ impl App {
         inset: i8,
     ) -> bool {
         use crate::catalog::dynamic_lighting::Owner;
+        if self.windows_settings_only(pid) {
+            ui.add_space(18.);
+            card_frame(ui, inset, |ui| {
+                heading(ui, tr("Windows Dynamic Lighting"));
+                caption(ui, tr(WINDOWS_SETTINGS_ONLY));
+                self.lighting_owner_links(ui);
+            });
+            return false;
+        }
         let Some(&mode) = self.hardware.owners.get(&pid) else {
             return false;
         };
@@ -3266,6 +3307,75 @@ mod tests {
             assert!(app.api_config() == &config);
         }
         Language::English.activate();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dynamic_lighting_settings_only_rows_link_to_windows_without_a_switch() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let previous = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for (pid, receiver) in [
+                (0x056b, false),
+                (0x056c, true),
+                (0x0574, true),
+                (0x0587, false),
+                (0x0588, true),
+            ] {
+                app.hardware.connected = vec![pid, 0x0589];
+                assert!(app.windows_settings_only(pid));
+                assert!(!app.windows_settings_only(0x0589));
+                for product in [false, true] {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 600.))),
+                        ..Default::default()
+                    };
+                    let frame = offscreen_frame(&ctx, input, |ui| {
+                        if product {
+                            assert!(!app.device_lighting_owner(ui, pid, 12));
+                        } else {
+                            app.lighting_owner_settings(ui);
+                        }
+                    });
+                    let mut labels = Vec::new();
+                    for shape in &frame.shapes {
+                        if let Shape::Text(t) = &shape.shape {
+                            assert!(
+                                shape
+                                    .clip_rect
+                                    .expand(1.)
+                                    .contains_rect(t.visual_bounding_rect()),
+                                "{language:?} {}",
+                                t.galley.text()
+                            );
+                            labels.push(t.galley.text());
+                        }
+                    }
+                    assert!(labels.contains(&tr(WINDOWS_SETTINGS_ONLY)));
+                    assert!(labels.contains(&tr("Windows Dynamic Lighting settings")));
+                    assert!(!labels.contains(&tr("Dynamic Lighting")));
+                    assert!(!labels.contains(&"UnSynapsed"));
+                    if !product {
+                        let name = crate::catalog::PRODUCTS[&pid].name;
+                        let connection = if receiver { tr("Receiver") } else { "USB" };
+                        assert!(
+                            labels.contains(
+                                &format!("{name} · {connection} · 1532:{pid:04X}").as_str()
+                            )
+                        );
+                        assert!(labels.iter().all(|text| !text.contains("1532:0589")));
+                    }
+                }
+                assert!(app.pending.is_none());
+            }
+        }
+        previous.activate();
+        app.hardware.radios.insert(0x0588, DOCK);
+        assert!(!app.windows_settings_only(0x0588));
     }
 
     #[cfg(windows)]

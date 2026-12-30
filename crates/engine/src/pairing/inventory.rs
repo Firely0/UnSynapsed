@@ -178,10 +178,15 @@ impl Inventory {
                 && !std::mem::replace(&mut classes[index], true)
         })
     }
-    /// A sleeping Naga still owns its dock. Only a complete, recognized
-    /// two-slot list can release that dedicated route.
+    /// The physical base owns a live zone independently of its children.
+    /// A short single-Naga status cannot account for the other radio slot.
+    pub fn complete_dock(&self) -> bool {
+        self.receiver == DOCK && self.count == 2 && self.known()
+    }
+    /// A sleeping Naga still owns its stored dock profile. Only a complete,
+    /// recognized two-slot list can release that dedicated route.
     pub fn standalone_dock(&self) -> bool {
-        self.receiver == DOCK && self.known() && !self.devices().any(|d| d.pid == DONGLE)
+        self.complete_dock() && !self.devices().any(|d| d.pid == DONGLE)
     }
     pub fn available(&self, kind: Kind) -> bool {
         self.known()

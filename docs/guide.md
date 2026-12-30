@@ -95,6 +95,8 @@ With no selected dock profile, the Mouse Dock V2 Pro card shows **Connected** wh
 
 To change the stored lighting on a **Mouse Dock V2 Pro** with a Basilisk or another supported mouse, open the dock’s **Lighting** tab and choose **Refresh**. Adjust brightness or choose **Static**, **Breathing**, **Dual breathing**, **Spectrum Cycling** or **Wave**, then select **Apply**. This saves the change to the dock only. If the pairing or lighting changed during editing, refresh and check both settings before trying again.
 
+The dock can also use the first [Chroma Link game color](game-lighting.md) without an active mouse editor. Game lighting checks the base separately and leaves the stored dock scene and mouse profiles unchanged.
+
 When a Naga V3 Pro is paired, wake it and use its dock connection. That session also supports live effects and automatic switch-off rules. A sleeping Naga still owns its paired slot.
 
 For **high polling rates**, open the paired mouse’s **Performance** tab. Available rates depend on the mouse, receiver, firmware and whether a keyboard shares the receiver. Some receivers have a live rate and a separate rate for each stored slot. The editor distinguishes the two when the device reports both. The selected rate is a setting. To measure how many motion reports actually reach Windows, see [Diagnostics](#diagnostics).
@@ -1125,6 +1127,8 @@ Choose **UnSynapsed** to edit effects in the app again. If the controller could 
 If the controller cannot be verified over wireless, wake the device and refresh. For a direct receiver, run `UnSynapsed --read-controls 00AB` with the receiver’s own USB product ID (here, the original Basilisk V3 Pro). Include the build shown on the first line and the **Lighting controller** line when reporting a problem. The latter distinguishes a missing LampArray, ambiguous USB interfaces and an unverified controller. A missing LampArray by itself is normal on older firmware. Some mouse receivers expose two LampArray interfaces. UnSynapsed checks that both belong to the same USB connection and that the mouse reports the same owner twice. A second device, a reconnect during the check or conflicting replies can prevent a handoff.
 
 The switch appears only on supported Windows builds when the connection exposes a USB HID LampArray and a verified, reversible controller setting. Support can differ between a cable and a receiver. For example, the Kraken V4 Pro checks the headset over its cable or OLED hub. This setting does not control the hub’s screen. The wired Kraken V4 X, Kraken V4 X Sensa HD Haptics, Kraken Kitty V3 and Kitsune each use their own control connection. Bluetooth, paired receiver children and devices with no verified handoff do not get a switch. The portable executable does not register itself as a Windows background lighting controller.
+
+**Kraken V4** (`056B` USB, `056C` receiver), **Barracuda X Chroma** (`0574` receiver) and **Kraken Kitty V3 Pro** (`0587` USB, `0588` receiver) have a **Windows Dynamic Lighting settings** link on supported Windows builds. If Windows lists your device, choose the effects there. UnSynapsed cannot verify the current controller on these connections, so it leaves ownership unchanged. The link does not confirm that your firmware exposes a LampArray.
 
 ### Wallpaper Engine
 

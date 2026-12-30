@@ -16,7 +16,7 @@ mod transport;
 mod websocket;
 
 use address::Address;
-pub use address::Inventory;
+pub use address::{Inventory, model_guid};
 pub use control::{AppInfo, MAX_RULES, Policy, Rules, valid_rules};
 pub use frame::{Frame, Kind};
 pub use server::{DISCOVERY as DISCOVERY_PORT, Ports, SECURE_PORT, WS_PORT, WSS_PORT};

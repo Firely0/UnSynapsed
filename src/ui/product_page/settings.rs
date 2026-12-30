@@ -2009,16 +2009,20 @@ impl App {
             self.stream_mixer(ui, p.pid);
             return;
         }
-        if section == "Lighting" && self.hardware.lighting_paused(p.pid) {
-            self.lighting_paused(ui);
-            return;
-        }
         #[cfg(windows)]
-        if section == "Lighting" && self.hardware.owners.contains_key(&p.pid) {
+        if section == "Lighting"
+            && (self.windows_settings_only(p.pid)
+                || !self.hardware.lighting_paused(p.pid)
+                    && self.hardware.owners.contains_key(&p.pid))
+        {
             let lighting_groups = groups(self, p, section);
             if self.aligned_lighting_owner(ui, p, &lighting_groups) {
                 return;
             }
+        }
+        if section == "Lighting" && self.hardware.lighting_paused(p.pid) {
+            self.lighting_paused(ui);
+            return;
         }
         if section == crate::catalog::Control::Dynamic.tab_for(p.pid)
             && p.controls.contains(&crate::catalog::Control::Dynamic)

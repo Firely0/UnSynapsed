@@ -10056,6 +10056,7 @@
   "UnSynapsed Override": "UnSynapsed önceliği",
   "UnSynapsed PROFILE MIGRATION": "UnSynapsed PROFİL AKTARIMI",
   "UnSynapsed can control this device’s lighting again.": "UnSynapsed bu cihazın aydınlatmasını yeniden kontrol edebilir.",
+  "UnSynapsed cannot verify who controls these lights. If Windows lists this device, use its Dynamic Lighting settings.": "UnSynapsed bu ışıkları kimin denetlediğini doğrulayamıyor. Cihaz Windows’ta listeleniyorsa Windows’un Dinamik Aydınlatma ayarlarını kullanın.",
   "UnSynapsed checks the device and profile before resuming this rule at startup or reconnect.": "UnSynapsed, başlangıçta veya yeniden bağlanırken bu kuralı sürdürmeden önce cihazı ve profili denetler.",
   "UnSynapsed handles switching in software. Support varies by device and connection.": "UnSynapsed geçişi yazılımla yapar. Destek cihaza ve bağlantıya göre değişir.",
   "UnSynapsed is an open-source control panel for Razer devices.": "UnSynapsed, Razer cihazları için açık kaynaklı bir denetim panelidir.",

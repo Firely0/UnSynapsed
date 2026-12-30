@@ -10056,6 +10056,7 @@
   "UnSynapsed Override": "优先使用 UnSynapsed",
   "UnSynapsed PROFILE MIGRATION": "UnSynapsed 配置文件迁移",
   "UnSynapsed can control this device’s lighting again.": "UnSynapsed 可以再次控制此设备的灯光。",
+  "UnSynapsed cannot verify who controls these lights. If Windows lists this device, use its Dynamic Lighting settings.": "UnSynapsed 无法确认谁在控制灯光。如果 Windows 列出了此设备，请使用 Windows 的动态照明设置。",
   "UnSynapsed checks the device and profile before resuming this rule at startup or reconnect.": "启动或重新连接时，UnSynapsed 会先检查设备和配置文件，再恢复此规则。",
   "UnSynapsed handles switching in software. Support varies by device and connection.": "UnSynapsed 通过软件进行切换。支持情况因设备和连接方式而异。",
   "UnSynapsed is an open-source control panel for Razer devices.": "UnSynapsed 是一款用于 Razer 设备的开源控制面板。",

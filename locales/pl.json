@@ -10056,6 +10056,7 @@
   "UnSynapsed Override": "Priorytet UnSynapsed",
   "UnSynapsed PROFILE MIGRATION": "MIGRACJA PROFILI UnSynapsed",
   "UnSynapsed can control this device’s lighting again.": "UnSynapsed może ponownie sterować podświetleniem tego urządzenia.",
+  "UnSynapsed cannot verify who controls these lights. If Windows lists this device, use its Dynamic Lighting settings.": "UnSynapsed nie może sprawdzić, kto steruje tymi światłami. Jeśli system Windows wyświetla to urządzenie, użyj jego ustawień oświetlenia dynamicznego.",
   "UnSynapsed checks the device and profile before resuming this rule at startup or reconnect.": "Przy uruchomieniu lub ponownym połączeniu UnSynapsed sprawdza urządzenie i profil przed wznowieniem tej reguły.",
   "UnSynapsed handles switching in software. Support varies by device and connection.": "UnSynapsed przełącza ustawienia programowo. Obsługa zależy od urządzenia i połączenia.",
   "UnSynapsed is an open-source control panel for Razer devices.": "UnSynapsed to panel sterowania urządzeniami Razer z otwartym kodem źródłowym.",

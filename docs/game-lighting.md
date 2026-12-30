@@ -20,6 +20,21 @@ If you develop a client, check the [compatibility table and optional C++20 loade
 
 Some native clients [validate the Razer signature](https://doc.wyvrn.com/docs/chroma-sdk/chroma-cpp-sdk/#security). UnSynapsed has its own API library and does not supply or impersonate a signed Razer component. Do not replace game or system libraries.
 
+## Older games that query one model
+
+Check the connection in [the offline catalog audit](catalog-audit.md). The legacy model queries cover a small list of devices. A game sending colors to a device class can work on many more models.
+
+The desktop can report eligible arrivals for the following model queries. Each player still checks the device before showing colors.
+
+| Class | Models and connection IDs |
+| --- | --- |
+| Keyboard | Ornata Chroma `021E`, Huntsman `0227`, BlackWidow Elite `0228` |
+| Mouse | DeathAdder Elite `005C` |
+| Headset | Kraken 7.1 Chroma `0504`, Kraken 7.1 V2 `0510`, Nommo Chroma `0517`, Nommo Pro `0518` |
+| Chroma Link | Chroma HDK `0F09`, Kraken Kitty's separate lighting controller `0F19` |
+
+If a query returns zero, check lighting management, the current connection and app permissions. Some earlier Chroma devices only acknowledge effect changes. For example, BlackWidow Chroma `0203` can receive a reviewed preset but cannot report the previous effect for automatic restoration. It stays out of the game inventory. A successful REST command can still set a color on an offline canvas.
+
 ## Control who gets the lights
 
 Settings lists connected clients by the titles they supply. A title can be shared by different clients. Anyone on this computer can use the same title. A client may report that it is in focus.
@@ -31,9 +46,11 @@ Settings lists connected clients by the titles they supply. A title can be share
 
 Games can send colors for keyboards, mice, headsets, mouse mats, keypads and Chroma Link. UnSynapsed maps them to each connected device's available layout or zones. A game can target a supported model by its public SDK GUID. The virtual Desktop canvas projects onto the requested device classes. It does not know where you physically placed your peripherals.
 
-Device counts include each eligible mouse and dock once, even when several editors show the same connection. A sleeping mouse on a shared dock makes both of those outputs unavailable until the route is verified again. The keyboard can stay available. A shared virtual Chroma Link stream counts separately. Games still address the entire class or a supported model.
+Device counts include each eligible mouse and dock once, even when several editors show the same connection. While the desktop uses the paired Naga V3 Pro editor, a sleeping mouse makes both outputs unavailable until the route is verified again. The keyboard can stay available. A shared virtual Chroma Link stream counts separately. Games still address the entire class or a supported model.
 
-If a Naga V3 Pro sleeps on Mouse Dock V2 Pro, the game waits for the same receiver, paired devices, radio slots and onboard profile. Before resuming a painted effect, UnSynapsed checks the last colors and brightness again. A manual edit takes priority. If a game closes while the mouse is still asleep, the app cannot safely restore those colors later.
+**Mouse Dock V2 Pro** can also follow the first Chroma Link color on its own, with another supported mouse such as Naga V2 Pro, or while a Naga V3 Pro is selected on its cable. This route uses one live zone, even though Studio shows eight positions. Choose a visible built-in effect such as Spectrum Cycling and turn brightness up first. The app checks both receiver slots, the current and stored effects and both brightness readings before taking control. It sends only temporary color changes. Stop the game to restore the original effect. Another lighting controller, a changed pairing or an unverifiable reading can prevent playback or restoration. Fast changes can be skipped.
+
+If a Naga V3 Pro sleeps while its Mouse Dock V2 Pro connection is selected, the game waits for the same receiver, paired devices, radio slots and onboard profile. Before resuming a painted effect, UnSynapsed checks the last colors and brightness again. A manual edit takes priority. If a game closes while the mouse is still asleep, the app cannot safely restore those colors later.
 
 Each registration has a session number while connected. Two clients with the same title keep separate frames and session numbers. They share one set of saved permissions. A lower rank number means higher priority. The focus status comes from the client. A client that never reports focus can still send colors.
 

@@ -23,7 +23,7 @@ pub(super) fn selector_inventory() -> Inventory {
     for pid in [
         0x0227, 0x0227, 0x0043, 0x0504, 0x0c00, 0x0208, 0x0f09, 0x020f, 0x023b, 0x0517, 0x0532,
     ] {
-        inventory.add(&crate::catalog::PRODUCTS[&pid]);
+        inventory.add_model(&crate::catalog::PRODUCTS[&pid]);
     }
     inventory
 }

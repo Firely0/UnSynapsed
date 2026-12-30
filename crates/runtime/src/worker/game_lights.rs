@@ -6,6 +6,20 @@ use crate::catalog::{PRODUCTS, kraken, nxp, onboard::Request as Memory};
 use crate::chroma::{Feed, Kind, Paint};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod dock;
+
+fn target_owner(
+    live: &crate::live_effects::LiveEffects,
+    base: Option<&crate::device::DockGame>,
+    target: Target,
+) -> Option<u64> {
+    if target == Target::Dock
+        && let Some(base) = base
+    {
+        return Some(base.owner());
+    }
+    live.game_owner(target)
+}
 
 struct Claim {
     pid: u16,
@@ -25,6 +39,7 @@ impl Claim {
 pub(super) struct Games {
     current: BTreeMap<Output, Claim>,
     yielded: BTreeSet<(Output, u16, u64)>,
+    base: Option<crate::device::DockGame>,
 }
 
 impl Games {
@@ -40,6 +55,9 @@ impl Games {
     }
 
     pub(super) fn owns_target(&self, target: Target) -> bool {
+        if target == Target::Dock && self.base.is_some() {
+            return false;
+        }
         self.current
             .keys()
             .any(|out| out.dedicated() == Some(target))
@@ -84,6 +102,9 @@ impl Games {
         }
     }
     pub fn stop_target(&mut self, t: Target) {
+        if t == Target::Dock && self.base.is_some() {
+            return;
+        }
         match t {
             Target::Mouse => self.stop(Output::Mouse),
             Target::Dock => self.stop(Output::Dock),
@@ -91,6 +112,9 @@ impl Games {
         }
     }
     pub(super) fn pause(&mut self, target: Target) {
+        if target == Target::Dock && self.base.is_some() {
+            return;
+        }
         // Dimming already restored the temporary colors. Keep the owner so
         // a manual edit while dimmed can still dismiss this game session.
         for (out, claim) in &mut self.current {
@@ -112,7 +136,7 @@ impl Games {
                 return true;
             }
             let owner = match out.dedicated() {
-                Some(target) => live.game_owner(target),
+                Some(target) => target_owner(live, self.base.as_ref(), target),
                 None => panels.game_owner(out),
             };
             if owner == Some(claim.owner) {
@@ -123,11 +147,21 @@ impl Games {
         });
     }
 
+    fn clear_mouse_link(&mut self) {
+        self.current.retain(|out, _| {
+            out.dedicated().is_none() || *out == Output::Dock && self.base.is_some()
+        });
+    }
     pub fn forget_dedicated(&mut self) {
-        self.current.retain(|out, _| out.dedicated().is_none());
-        self.yielded.retain(|(out, _, _)| out.dedicated().is_none());
+        self.clear_mouse_link();
+        // A base edit belongs to the physical dock. Switching mouse slots
+        // or opening the cable cannot give this game a second chance.
+        self.yielded.retain(|(out, _, _)| *out != Output::Mouse);
     }
     pub fn retain(&mut self, pids: &[u16]) {
+        if !pids.contains(&DOCK) {
+            self.base = None;
+        }
         self.current.retain(|_, claim| pids.contains(&claim.pid));
         self.yielded.retain(|(_, pid, _)| pids.contains(pid));
     }
@@ -154,9 +188,7 @@ impl Session {
         let route = link.polling_route();
         if self.observed_slot == Some(snapshot.slot) {
             // restore() stopped the other layers, including the paired dock.
-            self.games
-                .current
-                .retain(|out, _| out.dedicated().is_none());
+            self.games.clear_mouse_link();
         } else {
             self.games.forget_dedicated();
         }
@@ -171,12 +203,13 @@ impl Session {
         // deliberately paused players.
         let lost = self.games.current.iter().any(|(&out, claim)| {
             !claim.paused
-                && out
-                    .dedicated()
-                    .is_some_and(|t| self.live.game_owner(t) != Some(claim.owner))
+                && out.dedicated().is_some_and(|t| {
+                    target_owner(&self.live, self.games.base.as_ref(), t) != Some(claim.owner)
+                })
         });
+        let ended = self.end_game_lights(&BTreeSet::new());
         self.games = Games::default();
-        self.end_game_lights(&BTreeSet::new())?;
+        ended?;
         anyhow::ensure!(!lost, "Lighting connection changed");
         Ok(())
     }
@@ -195,6 +228,7 @@ impl Session {
             .filter_map(|(&out, claim)| {
                 let pid = claim.pid;
                 let affected = match job {
+                    Job::Open(0 | DOCK) => out == Output::Dock && self.games.base.is_some(),
                     Job::Scene(g, _) => g.targets.contains_key(&out),
                     Job::StopScene(token, single) => {
                         single.is_none_or(|v| v == out)
@@ -242,13 +276,14 @@ impl Session {
     }
 
     fn end_game_lights(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
+        let base = self.finish_base(keep);
         let legacy = self.legacy_headsets.end_games(keep);
         let panels = self.panels.end_games(keep);
         let headset = self.headset_lights.end_games(keep);
         if let Some(link) = self.link.as_mut() {
             self.live.end_games(link, keep)?;
         }
-        panels.and(headset).and(legacy)
+        panels.and(headset).and(legacy).and(base)
     }
 
     pub(super) fn game_lights(&mut self, feed: &Feed, blocked: &AtomicBool) -> Result<()> {
@@ -262,6 +297,16 @@ impl Session {
         self.games
             .yielded
             .retain(|&(_, _, owner)| frames.connected(owner));
+        let independent = self.independent_dock();
+        let lost_base = self
+            .games
+            .base
+            .as_ref()
+            .is_some_and(|d| independent.is_none_or(|(unit, slots)| !d.matches(unit, slots)));
+        if lost_base {
+            self.games.base = None;
+            self.games.stop(Output::Dock);
+        }
         let mut requested: BTreeMap<Output, (u16, &Paint)> = BTreeMap::new();
         if frames.active() {
             let power = self.extra.power_status();
@@ -301,6 +346,11 @@ impl Session {
             for out in ambiguous {
                 requested.remove(&out);
             }
+            if independent.is_some()
+                && let Some(paint) = frames.get(Kind::Link)
+            {
+                requested.insert(Output::Dock, (DOCK, paint));
+            }
             if let Some(link) = &self.link
                 && self.observed_slot.is_some()
             {
@@ -338,14 +388,21 @@ impl Session {
             self.manage_lighting(false);
             return Ok(());
         }
-        let ended = self.end_game_lights(&keep);
+        let ended = self.end_game_lights(&keep).and_then(|()| {
+            anyhow::ensure!(!lost_base, "Lighting connection changed");
+            Ok(())
+        });
         for (out, (pid, paint)) in requested {
             if blocked.load(Ordering::Acquire) {
                 self.manage_lighting(false);
                 return ended;
             }
             let begin = self.games.begin_frame(out, pid, paint);
-            let result = if let Some(target) = out.dedicated() {
+            let result = if out == Output::Dock
+                && let Some(base) = independent
+            {
+                self.paint_base(base, paint, begin)
+            } else if let Some(target) = out.dedicated() {
                 if self.lighting.overriding(target) {
                     self.games.pause(target);
                     continue;
