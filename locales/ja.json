@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "本体のフェーダーとボタンに連動",
   "Follow power changes": "電源の変更に追従",
   "Following power changes  ·  {0}": "電源の変更に追従中  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "利用可能な場合はロック表示に連動します。それ以外の場合、レイヤーはオフの状態で始まり、キーを押したことが検出されるたびに切り替わります。",
   "Font": "フォント",
   "Font is too large": "フォントが大きすぎます",
   "Fonts": "フォント",

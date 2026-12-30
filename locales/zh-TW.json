@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "跟隨實體推桿與按鈕",
   "Follow power changes": "跟隨電源切換",
   "Following power changes  ·  {0}": "正在跟隨電源切換  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "如果能讀取鎖定指示燈，圖層會跟隨其狀態。否則圖層一開始會關閉，每次偵測到按鍵時切換開關狀態。",
   "Font": "字型",
   "Font is too large": "字型太大",
   "Fonts": "字型",

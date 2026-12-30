@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "실제 페이더와 버튼에 연동",
   "Follow power changes": "전원 변경에 맞춰 전환",
   "Following power changes  ·  {0}": "전원 변경에 맞춰 전환 중  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "가능한 경우 잠금 표시등을 따릅니다. 그렇지 않으면 레이어가 꺼진 상태에서 시작해 키 누름이 감지될 때마다 켜지거나 꺼집니다.",
   "Font": "글꼴",
   "Font is too large": "글꼴이 너무 큽니다",
   "Fonts": "글꼴",

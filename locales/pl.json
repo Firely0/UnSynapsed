@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Uwzględniaj fizyczne suwaki i przyciski",
   "Follow power changes": "Śledź zmiany źródła zasilania",
   "Following power changes  ·  {0}": "Śledzenie źródła zasilania  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Jeśli kontrolka blokady jest dostępna, warstwa działa zgodnie z jej stanem. W przeciwnym razie zaczyna jako wyłączona i przełącza się przy każdym wykrytym naciśnięciu.",
   "Font": "Czcionka",
   "Font is too large": "Czcionka jest za duża",
   "Fonts": "Czcionki",

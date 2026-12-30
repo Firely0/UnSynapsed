@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Seguir faders e botões físicos",
   "Follow power changes": "Acompanhar mudanças de alimentação",
   "Following power changes  ·  {0}": "Monitorando mudanças de alimentação  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Acompanha o indicador de bloqueio quando disponível. Caso contrário, a camada começa desligada e muda de estado a cada toque detectado.",
   "Font": "Fonte",
   "Font is too large": "A fonte é grande demais",
   "Fonts": "Fontes",

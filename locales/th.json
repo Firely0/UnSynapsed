@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "ปรับตามเฟดเดอร์และปุ่มบนอุปกรณ์",
   "Follow power changes": "ปรับตามแหล่งพลังงาน",
   "Following power changes  ·  {0}": "กำลังปรับตามแหล่งพลังงาน  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "ทำงานตามไฟแสดงสถานะล็อกเมื่อมีข้อมูล มิฉะนั้นเลเยอร์จะเริ่มในสถานะปิดและสลับเปิดปิดทุกครั้งที่ตรวจพบการกดปุ่ม",
   "Font": "แบบอักษร",
   "Font is too large": "แบบอักษรใหญ่เกินไป",
   "Fonts": "แบบอักษร",

@@ -104,6 +104,7 @@ fn scene_input(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
             // callback only. Do not consume the message or retain its data.
             let msg =
                 unsafe { &*message.cast::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>() };
+            crate::catalog::scenes::refresh_lock_indicators(msg.message);
             crate::studio::trigger::foreground_message(msg.message, msg.wParam, msg.lParam);
             false
         });

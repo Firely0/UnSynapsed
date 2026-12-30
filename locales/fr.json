@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Suivre les curseurs et boutons physiques",
   "Follow power changes": "Suivre les changements d’alimentation",
   "Following power changes  ·  {0}": "Suivi des changements d’alimentation  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Suit le voyant de verrouillage s’il est disponible. Sinon, le calque est d’abord éteint et change d’état à chaque pression détectée.",
   "Font": "Police",
   "Font is too large": "Police trop volumineuse",
   "Fonts": "Polices",

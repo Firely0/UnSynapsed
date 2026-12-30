@@ -42,6 +42,25 @@ impl Layer {
 }
 
 impl Layer {
+    /// Only a single selected, visible lock key can follow an indicator.
+    /// Filtering out unmapped pixels first would change the semantics of
+    /// a chord or a larger selection containing one supported key.
+    pub fn lock_key(&self) -> Option<u8> {
+        let super::Output::Product(model) = self.target? else {
+            return None;
+        };
+        let selection = self.pixels.as_ref()?;
+        if selection.cells.len() != 1 {
+            return None;
+        }
+        let id = *selection.cells.first()?;
+        super::layout::find(model, selection.layout)?
+            .visible()
+            .find(|c| c.id == id)?
+            .key
+            .filter(|key| matches!(key, 0x39 | 0x47 | 0x53))
+    }
+
     pub fn can_toggle_keys(&self) -> bool {
         let (Some(super::Output::Product(model)), Some(selection)) = (self.target, &self.pixels)
         else {

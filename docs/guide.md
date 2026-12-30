@@ -1087,7 +1087,13 @@ Under **Lighting → Open Studio**, select the keyboard and click a key. If you 
 
 Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.
 
-To have a Wave or another effect switch on and off with Caps Lock, select just that key on the canvas and enable **Toggle layer on selected keys**. Start playback manually. The layer starts off and restarts on each new activation. If you select more than one key, any of them toggles the entire selection. It follows key presses during playback, so it can differ from the OS Caps Lock state. Studio imports this combination of selected-key start and toggle end from compatible Synapse effects. Imported Synapse timelines start at 35% brightness. Adjust the level before playing.
+To have a Wave or another effect switch on and off with Caps Lock, select just that key on the canvas and enable **Toggle layer on selected keys**. Start playback manually. The layer follows the lock indicator when available, including a lock already on when you start. A short tap during a frame transfer or a change on another keyboard can take until the next reading and frame to appear. The animation restarts only when the layer turns on again.
+
+While the window has focus, Windows reports the current lock state to UnSynapsed. For playback in the background, UnSynapsed requests the lock indicators from the selected USB keyboard’s primary typing interface without asking for keyboard read or write access. Linux uses the selected keyboard’s advertised LED bits when it can read its input state directly. These paths also support a single Num Lock or Scroll Lock selection. macOS uses the current session’s Caps Lock flag.
+
+Drivers may decline indicator queries. When the indicator is unavailable, the layer starts off and toggles on each detected press. A tap between readings can then be missed. With multiple keys selected, any of them toggles the entire selection regardless of lock state.
+
+Studio imports this combination of selected-key start and toggle end from compatible Synapse effects. Imported Synapse timelines start at 35% brightness. Adjust the level before playing.
 
 For more playback choices, leave that checkbox off. Under **Start**, choose **Timeline**, **Random**, **Press** or **Release**. **Random** chooses a phase once per playback. For button starts, **Source** can use the selected keys, any mapped key on that keyboard or a copy of the selected keys from another layer. If the source layer changes, pick it again to update the copy.
 

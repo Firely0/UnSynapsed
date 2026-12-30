@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Fiziksel fader ve düğmeleri izle",
   "Follow power changes": "Güç kaynağı değişikliklerini izle",
   "Following power changes  ·  {0}": "Güç kaynağı değişiklikleri izleniyor  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Varsa kilit göstergesinin durumunu izler. Aksi hâlde katman kapalı başlar ve algılanan her tuş basışında açılıp kapanır.",
   "Font": "Yazı tipi",
   "Font is too large": "Yazı tipi çok büyük",
   "Fonts": "Yazı tipleri",

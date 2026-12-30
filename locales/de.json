@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Physischen Fadern und Tasten folgen",
   "Follow power changes": "Stromquellenwechsel verfolgen",
   "Following power changes  ·  {0}": "Stromquellenwechsel wird verfolgt  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Folgt der Statusanzeige der Taste, falls verfügbar. Andernfalls ist die Ebene anfangs aus und wird bei jedem erkannten Tastendruck umgeschaltet.",
   "Font": "Schriftart",
   "Font is too large": "Schriftart zu groß",
   "Fonts": "Schriftarten",

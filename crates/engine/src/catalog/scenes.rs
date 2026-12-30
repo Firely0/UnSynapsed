@@ -41,6 +41,8 @@ mod port;
 mod profile;
 pub use profile::ProfileLighting;
 pub(crate) mod reactive;
+#[cfg(windows)]
+pub use reactive::refresh_lock_indicators;
 mod room;
 pub(super) mod wired;
 use super::elite_lighting;

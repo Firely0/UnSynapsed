@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Следовать аппаратным фейдерам и кнопкам",
   "Follow power changes": "Следить за сменой источника питания",
   "Following power changes  ·  {0}": "Отслеживание источника питания  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Если индикатор блокировки доступен, слой повторяет его состояние. Иначе сначала слой выключен и переключается при каждом обнаруженном нажатии.",
   "Font": "Шрифт",
   "Font is too large": "Шрифт слишком большой",
   "Fonts": "Шрифты",

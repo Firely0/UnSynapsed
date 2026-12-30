@@ -50,7 +50,7 @@ impl DeviceLighting {
         state.disabled.is_empty() && state.pending.is_empty()
     }
 
-    fn allowed(&self, unit: Unit) -> bool {
+    pub(super) fn allowed(&self, unit: Unit) -> bool {
         let state = self.0.read().unwrap_or_else(|e| e.into_inner());
         if state.disabled.is_empty() && state.pending.is_empty() {
             return true;

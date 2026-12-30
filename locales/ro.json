@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Urmați faderele și butoanele fizice",
   "Follow power changes": "Urmăriți schimbările de putere",
   "Following power changes  ·  {0}": "În urma schimbărilor de putere · {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Urmează indicatorul de blocare, dacă este disponibil. Altfel, stratul este inițial oprit și comută la fiecare apăsare detectată.",
   "Font": "Font",
   "Font is too large": "Fontul este prea mare",
   "Fonts": "Fonturi",

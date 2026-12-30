@@ -3346,6 +3346,7 @@
   "Follow physical faders and buttons": "Segui fader e pulsanti fisici",
   "Follow power changes": "Segui i cambi di alimentazione",
   "Following power changes  ·  {0}": "Monitoraggio alimentazione  ·  {0}",
+  "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.": "Segue la spia di blocco se disponibile. Altrimenti il livello parte spento e cambia stato a ogni pressione rilevata.",
   "Font": "Tipo di carattere",
   "Font is too large": "Carattere troppo grande",
   "Fonts": "Tipi di carattere",
