@@ -33,6 +33,40 @@ fn automatic_rows(
 }
 
 impl App {
+    /// Follow an explicit profile selection without re-approving any keys.
+    /// A failed preferences write must not restart the old controls behind
+    /// an editor showing the new profile.
+    pub(in crate::ui) fn select_local_playback(&mut self, pid: u16, name: &str) -> bool {
+        let Some(mut plan) = self.local_approvals().get(&pid).cloned() else {
+            return true;
+        };
+        if plan.selection() == Some(name) {
+            return true;
+        }
+        if !self.stop_playback(pid) {
+            return false;
+        }
+        plan.select(name);
+        if !self.save_local_approval(pid, plan) {
+            self.playback_failed(
+                pid,
+                "The assignments changed. Save the controls you want to use again.".into(),
+            );
+            return false;
+        }
+        self.playback_errors.remove(&pid);
+        true
+    }
+
+    fn playback_name(&self, p: &Product) -> Option<&str> {
+        let set = self.library.products.get(&p.model)?;
+        Some(
+            self.local_approvals()
+                .get(&p.pid)
+                .map_or(&set.selected, |a| a.target(set)),
+        )
+    }
+
     pub(in crate::ui) fn saved_local_inputs(&mut self, p: &Product, ids: &[&str]) {
         self.saved_input_layer(p, ids, false);
     }
@@ -118,16 +152,15 @@ impl App {
     }
 
     pub(in crate::ui) fn playback_failed(&mut self, pid: u16, reason: String) {
-        if let Some(set) = self.library.products.get(&PRODUCTS[&pid].model) {
-            self.playback_errors
-                .insert(pid, (set.selected.clone(), reason));
+        if let Some(name) = self.playback_name(&PRODUCTS[&pid]) {
+            self.playback_errors.insert(pid, (name.to_owned(), reason));
         }
     }
     pub(super) fn playback_error(&self, p: &Product) -> Option<&str> {
-        let set = self.library.products.get(&p.model)?;
+        let name = self.playback_name(p)?;
         self.playback_errors
             .get(&p.pid)
-            .filter(|(n, _)| n == &set.selected)
+            .filter(|(n, _)| n == name)
             .map(|(_, e)| e.as_str())
     }
     pub(super) fn restore_playback(&mut self, _ctx: &Context, errors: &mut Vec<String>) {
@@ -154,7 +187,7 @@ impl App {
                     || self.hardware.radios.contains_key(&pid)
                     || !local::supported(pid)
                     || self.foreground_inputs(pid)
-                    || self.catalog_inactive(pid, false)
+                    || self.local_playback_inactive(pid)
                     || self.product.opened(pid) && self.product.preview && self.product.edit_locally
                 {
                     return None;
@@ -178,7 +211,7 @@ impl App {
         for (pid, keys, mouse) in candidates {
             let p = &PRODUCTS[&pid];
             let eight =
-                inputs::stick_preference(p, &self.library.products[&p.model]).unwrap_or(false);
+                self.local_approvals()[&pid].stick_mode(p, &self.library.products[&p.model]);
             match local::Session::resume(
                 pid,
                 &self.library,
@@ -206,6 +239,7 @@ impl App {
 
     pub(super) fn automatic_panel(&mut self, ui: &mut Ui, p: &Product) -> bool {
         if let Some(s) = self.playback.get(&p.pid).filter(|s| s.automatic()) {
+            caption(ui, trf!("Local key playback · {0}", s.profile()));
             if s.identifying() {
                 ui.label(tr("Turn the wheel once to identify its input. The first turn can still change volume or scroll."));
             } else if s.playing() {

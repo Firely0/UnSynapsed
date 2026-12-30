@@ -63,18 +63,19 @@ fn follow(game: &mut Game, model: u16, old: &str, new: Option<&str>) {
             game.profile_lighting.remove(&target);
         }
     }
-    for slot in [&mut game.keyboard, &mut game.mouse] {
-        if let Some(link) = slot.as_mut()
-            && link.model == model
-            && link.profile == old
-        {
-            if let Some(new) = new {
-                link.profile = new.into()
-            } else {
-                *slot = None;
-            }
+    let update = |mut link: LocalKeys| {
+        if link.model == model && link.profile == old {
+            link.profile = new?.into();
         }
-    }
+        Some(link)
+    };
+    let keyboards = game
+        .keyboard
+        .take()
+        .into_iter()
+        .chain(std::mem::take(&mut game.additional_keyboards));
+    game.set_keyboards(keyboards.filter_map(update));
+    game.mouse = game.mouse.take().and_then(update);
     if game.mouse.is_none() {
         game.local_dpi = false;
     }
@@ -309,25 +310,73 @@ impl App {
         }
         report
     }
-    fn linked_plan(&self, game: &Game) -> Result<(u16, Config)> {
-        let input = |key: &LocalKeys, mouse| {
-            self.input_plan(key, mouse, mouse && game.local_dpi)
-                .map_err(|e| anyhow::anyhow!("{} · {e:#}", device_name(key.model)))
+    fn reviewed_input(
+        &self,
+        key: &LocalKeys,
+        mouse: bool,
+        with_dpi: bool,
+    ) -> Result<(u16, Config)> {
+        let (pid, mut config) = self.input_plan(key, mouse, with_dpi)?;
+        let (connection, paired) = if key.model == WIRED {
+            let route = crate::routes::route(pid);
+            (route.pid, route.paired())
+        } else {
+            (pid, None)
         };
+        let receiver = self.hardware.radios.get(&connection).copied();
+        let port = receiver.unwrap_or(connection);
+        let changed = "The selected device changed. Refresh the device list.";
+        let arrival = self
+            .hardware
+            .arrivals
+            .get(&port)
+            .copied()
+            .filter(|u| u.pid == port && self.devices.current.is_none_or(|(unit, _)| unit == *u))
+            .context(changed)?;
+        let child = match paired.or(receiver.map(|_| connection)) {
+            Some(id) => Some((
+                id,
+                self.hardware.receiver_slots.get(&port).context(changed)?,
+            )),
+            None => None,
+        };
+        config.bind_input(pid, arrival, child)?;
+        Ok((pid, config))
+    }
+    pub(in crate::ui) fn linked_plan(&self, game: &Game) -> Result<(u16, Config)> {
         // A profile with no independent source (e.g. a keyboard shortcut
         // chord) must not hide a usable mouse. Still require a complete read
         // of each device and review the exact combined plan before playback.
-        let (pid, config) = match (&game.keyboard, &game.mouse) {
-            (Some(k), Some(m)) => {
-                let (kb_pid, keyboard) = input(k, false)?;
-                let (mouse_pid, mouse) = input(m, true)?;
-                let pid = if keyboard.empty() { mouse_pid } else { kb_pid };
-                (pid, keyboard.with_mouse(mouse)?)
-            }
-            (Some(k), None) => input(k, false)?,
-            (None, Some(m)) => input(m, true)?,
-            _ => anyhow::bail!("Choose an input profile first"),
-        };
+        let mut merged: Option<(u16, Config)> = None;
+        let mut models = BTreeSet::new();
+        for (key, mouse) in game
+            .keyboard_inputs()
+            .map(|k| (k, false))
+            .chain(game.mouse.iter().map(|k| (k, true)))
+        {
+            ensure!(
+                models.insert(key.model),
+                "Choose one input profile per device."
+            );
+            let (pid, next) = self
+                .reviewed_input(key, mouse, mouse && game.local_dpi)
+                .map_err(|e| anyhow::anyhow!("{} · {e:#}", device_name(key.model)))?;
+            merged = Some(if let Some((first, current)) = merged {
+                let owner = if current.empty() { pid } else { first };
+                let combined = if mouse {
+                    current.with_mouse(next)
+                } else {
+                    current.with_keyboard(next)
+                };
+                (
+                    owner,
+                    combined.map_err(|e| anyhow::anyhow!("{} · {e:#}", device_name(key.model)))?,
+                )
+            } else {
+                (pid, next)
+            });
+        }
+        let (pid, config) = merged.context("Choose an input profile first")?;
         if config.empty() {
             if let Some((model, message)) = config.skipped_by_device().next() {
                 anyhow::bail!("{} · {message}", device_name(model));
@@ -679,12 +728,13 @@ impl App {
     }
     pub(super) fn linked_key_status(&mut self, ui: &mut Ui) {
         let mut paused = self.local_links_paused();
-        if (paused
-            || !self.game_keys.linked.is_empty()
-            || self
-                .game_links()
-                .values()
-                .any(|g| g.local_approval.is_some()))
+        if !self.profile_games_active()
+            && (paused
+                || !self.game_keys.linked.is_empty()
+                || self
+                    .game_links()
+                    .values()
+                    .any(|g| g.local_approval.is_some()))
             && ui
                 .checkbox(&mut paused, tr("Pause local profile switching"))
                 .changed()
@@ -698,6 +748,9 @@ impl App {
         let mut drop = None;
         for (i, s) in self.game_keys.linked.iter().enumerate() {
             let game = self.game_links().get(&s.game);
+            if game.is_some_and(|g| !self.show_game_link(&s.game, g)) {
+                continue;
+            }
             let title = game.map_or(s.game.as_str(), |g| g.title(&s.game));
             let saved = game.is_some_and(|g| g.local_approval.is_some());
             ui.push_id(("active-keys", i), |ui| {
@@ -734,15 +787,41 @@ impl App {
             self.disable_input_link(&id);
         }
     }
+    pub(in crate::ui) fn input_link_status(&self, id: &str, game: &Game) -> &'static str {
+        if game.removed || self.local_links_paused() {
+            return tr("Paused");
+        }
+        if !self.profile_games_current() || self.game_keys.failed_link.as_deref() == Some(id) {
+            return tr("Unavailable");
+        }
+        if let Some(s) = self.game_keys.linked.iter().find(|s| s.game == id) {
+            return if s.active() {
+                tr("On")
+            } else {
+                tr("Waiting for focus")
+            };
+        }
+        if let Some(prior) = game.local_approval
+            && game.local_inputs().next().is_some()
+            && self
+                .linked_plan(game)
+                .is_ok_and(|(_, plan)| plan.approval(game).ok() == Some(prior))
+        {
+            return tr("Automatic");
+        }
+        tr("Review")
+    }
     pub(in crate::ui) fn linked_key_panel(&mut self, ui: &mut Ui) {
-        if !self.linked_permitted() {
+        if !self.linked_permitted() || !self.profile_games_current() {
             return;
         }
         self.linked_key_status(ui);
         let waiting: Vec<_> = self
             .game_links()
             .iter()
-            .filter(|(_, g)| !g.removed && g.local_inputs().next().is_some())
+            .filter(|(id, g)| {
+                !g.removed && g.local_inputs().next().is_some() && self.show_game_link(id, g)
+            })
             .filter_map(|(id, g)| {
                 Some((
                     id.clone(),
@@ -842,8 +921,8 @@ impl App {
                         if let Some((_, [x,y])) = c.live_dpi {
                             ui.label(trf!("Temporary DPI   {0} × {1}", x, y));
                         }
-                        for desc in c.assigned() {
-                            ui.label(labels::assignment(desc));
+                        for (model, desc) in c.assigned_by_device() {
+                            ui.label(format!("{} · {}", device_name(model), labels::assignment(desc)));
                         }
                         for pair in &c.pairs {
                             ui.label(trf!("Snap Tap   {0} + {1}", crate::bindings::key_name(pair[0]), crate::bindings::key_name(pair[1])));
@@ -900,6 +979,25 @@ mod workflows;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arrivals(app: &mut App, pids: &[u16]) {
+        use crate::catalog::units::Unit;
+        for &pid in pids {
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, &pid.to_le_bytes(), 1));
+        }
+    }
+
+    fn receiver(app: &mut App, pid: u16) -> Result<()> {
+        arrivals(app, &[pid]);
+        let mut dock = unsynapsed_engine::simulation::dock([2, 1, 0, 0xe8, 0, 255, 255]);
+        dock.pid = pid;
+        app.hardware
+            .receiver_slots
+            .insert(pid, crate::pairing::Inventory::read(&mut dock)?);
+        Ok(())
+    }
 
     fn idle_keyboard_session(app: &App) -> Result<Session> {
         let pid = 0x0203;
@@ -1049,6 +1147,7 @@ mod tests {
             .find(|p| game_keys::section(p).is_some() && !assignments::linkable(p, false))
             .expect("software pair route without a programmable layout");
         app.hardware.connected = vec![p.pid];
+        arrivals(&mut app, &[p.pid]);
         let name = "Player";
         let model = p.model;
         let set = app.library.products.entry(model).or_default();
@@ -1099,6 +1198,7 @@ mod tests {
         std::fs::write(&path, [])?;
         let pid = 0x002a;
         app.hardware.connected = vec![pid];
+        arrivals(&mut app, &[pid]);
         let set = app.library.products.entry(pid).or_default();
         set.entries.get_mut(&set.selected).unwrap()[0].insert(
             "Button4".into(),
@@ -1194,6 +1294,7 @@ mod tests {
         app.hardware.connected = vec![board, mouse, mouse];
         assert!(app.linked_plan(&game).is_err());
         app.hardware.connected = vec![board, mouse];
+        arrivals(&mut app, &[board, mouse]);
         assert!(
             app.input_plan(game.mouse.as_ref().unwrap(), false, false)
                 .is_err()
@@ -1222,6 +1323,7 @@ mod tests {
         let mouse = 0xa7;
         let keyboard = 0x28d;
         app.hardware.connected = vec![keyboard, mouse];
+        arrivals(&mut app, &[keyboard, mouse]);
         app.hardware.plates.insert(mouse, 6);
         let key = |model| LocalKeys {
             model,
@@ -1359,6 +1461,7 @@ mod tests {
             }),
             true,
         );
+        receiver(&mut app, crate::pairing::DOCK_PRO)?;
         let route = app.hardware.editor_route().unwrap();
         assert_eq!(route.id, DONGLE);
         app.connect_editor(
@@ -1427,6 +1530,7 @@ mod tests {
         let mut app = App::workspace(&Context::default());
         app.online = true;
         app.pid = DOCK;
+        receiver(&mut app, DOCK)?;
         app.snap.slot = 1;
         app.snap.bindings.insert(
             3,
@@ -1513,6 +1617,28 @@ mod tests {
         assert!(plan(p, &set.selected, &set, &[], Default::default(), None)?.empty());
         assert_ne!(set.selected, "Racing");
         Ok(())
+    }
+    #[test]
+    fn renaming_or_deleting_one_keyboard_keeps_the_other_inputs() {
+        let key = |model, name: &str| LocalKeys {
+            model,
+            profile: name.into(),
+        };
+        let mut game = Game {
+            keyboard: Some(key(0x203, "Play")),
+            additional_keyboards: vec![key(0x22b, "Play"), key(0x244, "Play")],
+            mouse: Some(key(0x53, "Play")),
+            local_dpi: true,
+            ..Game::new_link()
+        };
+        follow(&mut game, 0x22b, "Play", Some("Pad"));
+        follow(&mut game, 0x203, "Play", None);
+        assert_eq!(game.keyboard, Some(key(0x22b, "Pad")));
+        assert_eq!(game.additional_keyboards, [key(0x244, "Play")]);
+        follow(&mut game, 0x244, "Play", None);
+        assert!(game.additional_keyboards.is_empty());
+        assert!(game.local_dpi);
+        assert_eq!(game.mouse, Some(key(0x53, "Play")));
     }
     #[test]
     fn links_require_a_path_and_track_only_matching_renames() {

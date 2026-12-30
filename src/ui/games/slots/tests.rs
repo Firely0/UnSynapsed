@@ -27,6 +27,155 @@ fn connect(app: &mut App, pid: u16) -> Reader {
 }
 
 #[test]
+fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval()
+-> anyhow::Result<()> {
+    use crate::catalog::{PRODUCTS, Value};
+    use crate::worker::script::same_slot_overlay;
+    for case in [
+        "return", "newer", "manual", "revoked", "replug", "slot", "nested",
+    ] {
+        let dir = tempfile::tempdir()?;
+        with_library_root(dir.path(), || -> anyhow::Result<()> {
+            let mut app = App::workspace(&Context::default());
+            app.test_desktop(&dir);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let pid = 0xa7;
+            let unit = connect(&mut app, pid).unit;
+            let p = &PRODUCTS[&pid];
+            let model = p.model;
+            let mut library = app.library.clone();
+            let set = library.products.entry(model).or_default();
+            set.onboard.insert(1, "Default".into());
+            set.entries.insert("Desktop".into(), Default::default());
+            set.selected = "Desktop".into();
+            set.settings
+                .entry("Desktop".into())
+                .or_default()
+                .entry(pid)
+                .or_default()
+                .insert("DPI".into(), Value::Dpi(1200, 1200));
+            app.commit_library(library)?;
+            app.catalog_slot(pid, 1, Some(key(1)));
+            let plan = app.manual_plan(p, "Desktop")?.unwrap();
+            assert!(
+                app.game_overlay(pid).is_none(),
+                "a preview cannot authorize a return"
+            );
+            app.live_buttons_applied(plan);
+            assert!(app.game_overlay(pid).is_some());
+            let game = Game {
+                devices: [(model, key(1))].into(),
+                ..Game::new_link()
+            };
+            assert!(app.save_game_links([("game.exe".into(), game)].into()));
+            app.games.active.push("game.exe".into());
+            let launch = app.next_game_slots().remove(0);
+            app.begin_switch(launch);
+            let Some((id, Job::Switch(ticket), arrival)) = script.next_request() else {
+                panic!("game entry")
+            };
+            assert_eq!(arrival, Some(unit));
+            assert!(ticket.overlay.is_some());
+            let result = same_slot_overlay(unit, ticket)?;
+            assert_eq!(result.previous, result.selected);
+            if case == "nested" {
+                let mut copy = State::default();
+                let mut action = app.catalog_slot_selection(p, 1).unwrap();
+                action.origin = Origin::Game("first".into());
+                copy.confirmed(&action, &result);
+                let mut second = unsynapsed_engine::simulation::mock_with_inventory();
+                second.pid = pid;
+                let mut inv = crate::catalog::onboard::inspect(&mut second)?;
+                inv.slots.insert(2, "Second".into());
+                let next = inv.key(2)?;
+                action.origin = Origin::Game("second".into());
+                action.slot = next.clone();
+                copy.confirmed(
+                    &action,
+                    &Switched {
+                        overlay: None,
+                        previous: key(1),
+                        selected: next.clone(),
+                        active: crate::worker::profiles::Active::Catalog(inv),
+                        warning: None,
+                    },
+                );
+                let exit = copy
+                    .transitions(BTreeMap::new(), &app.game_choices())
+                    .remove(0);
+                assert_eq!(exit.from, Some(next));
+                assert_eq!(exit.slot, key(1));
+                assert!(copy.pending_overlay(model).is_some());
+            }
+            script.deliver(Some(id), Reply::Switched(Ok(result)));
+            app.replies();
+            assert!(!app.live_catalog_profile(pid));
+            assert_eq!(app.library.products[&model].selected, "Default");
+            assert!(script.next_request().is_none());
+            match case {
+                "manual" => app.games.manual(model),
+                "newer" => {
+                    app.library
+                        .products
+                        .get_mut(&model)
+                        .unwrap()
+                        .settings
+                        .get_mut("Desktop")
+                        .unwrap()
+                        .get_mut(&pid)
+                        .unwrap()
+                        .insert("DPI".into(), Value::Dpi(1600, 1600));
+                }
+                "revoked" => app.clear_resume(pid),
+                "replug" => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"game-slots", 12));
+                }
+                "slot" => {
+                    app.switching.identities.insert(pid, key(2));
+                }
+                _ => {}
+            }
+            app.games.active.clear();
+            let mut actions = app.next_game_slots();
+            if case == "manual" {
+                assert!(actions.is_empty());
+                return Ok(());
+            }
+            assert_eq!(actions.len(), 1);
+            let back = actions.remove(0);
+            assert_eq!(back.origin, Origin::Restore);
+            assert_eq!(back.from.as_ref(), Some(&back.slot));
+            app.begin_switch(back);
+            if !matches!(case, "return" | "nested") {
+                assert!(
+                    script.next_request().is_none(),
+                    "{case} should cancel the return"
+                );
+                assert!(app.games.pending_overlay(model).is_none());
+                return Ok(());
+            }
+            let Some((id, Job::Switch(ticket), arrival)) = script.next_request() else {
+                panic!("expected return")
+            };
+            assert_eq!(arrival, Some(unit));
+            let result = same_slot_overlay(unit, ticket)?;
+            assert!(result.overlay.as_ref().is_some_and(|o| o.restored()));
+            script.deliver(Some(id), Reply::Switched(Ok(result)));
+            app.replies();
+            assert_eq!(app.library.products[&model].selected, "Desktop");
+            assert_eq!(app.live_button_owner(pid), Some("Desktop"));
+            assert!(app.live_catalog_profile(pid));
+            assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_library_can_link_a_device_bank_across_restarts_and_restore_after_alt_tab() {
     for pid in [WIRED, DONGLE, DOCK, 0x00a7, 0x0290] {
         let dir = tempfile::tempdir().unwrap();
@@ -99,6 +248,7 @@ fn fresh_library_can_link_a_device_bank_across_restarts_and_restore_after_alt_ta
             app.games.confirmed(
                 &launch,
                 &Switched {
+                    overlay: None,
                     previous: key(1),
                     selected: key(3),
                     active: crate::worker::profiles::Active::Mouse(Box::default()),

@@ -184,7 +184,11 @@ fn profile_rules(
     let Some(set) = lib.products.get(&p.model) else {
         return Default::default();
     };
-    let (mut rules, mut warnings) = rules_for(p, set, &set.selected, &lib.macros, eight, auto);
+    let name = playback_profile(set, auto);
+    if !set.entries.contains_key(name) {
+        return Default::default();
+    }
+    let (mut rules, mut warnings) = rules_for(p, set, name, &lib.macros, eight, auto);
     rules.retain(|r| {
         if let Program::Navigate(action) = r.program.standard() {
             warnings.push(format!(
@@ -328,15 +332,27 @@ fn rules_for_layer(
 pub fn playback_rules(p: &Product, lib: &Library, eight: bool) -> (Vec<Rule>, Vec<String>, u32) {
     selected_rules(p, lib, eight, None)
 }
+fn playback_profile<'a>(set: &'a crate::product::Profiles, auto: Option<&'a Automatic>) -> &'a str {
+    auto.map_or(set.selected.as_str(), |a| a.target(set))
+}
 fn selected_rules(
     p: &Product,
     lib: &Library,
     eight: bool,
     auto: Option<&Automatic>,
 ) -> (Vec<Rule>, Vec<String>, u32) {
+    if let Some(a) = auto
+        && (a.paused
+            || !lib
+                .products
+                .get(&p.model)
+                .is_some_and(|set| set.entries.contains_key(a.target(set))))
+    {
+        return Default::default();
+    }
     if crate::product::keymaps::supported(p.model)
         && let Some(set) = lib.products.get(&p.model)
-        && crate::product::keymaps::member(set, &set.selected).is_some()
+        && crate::product::keymaps::member(set, playback_profile(set, auto)).is_some()
     {
         return match maps::build(p, set, eight, &lib.macros, auto) {
             Ok(rules) => (rules, Vec::new(), 0),
@@ -456,6 +472,7 @@ struct Control {
 pub struct Session {
     model: u16,
     name: String,
+    approval: Option<Automatic>,
     assignments: crate::product::Layers,
     bank: Option<Box<crate::product::Profiles>>,
     switches: Option<Mappings>,
@@ -516,8 +533,9 @@ impl Session {
         if rules.is_empty() {
             return Ok(None);
         }
+        let name = playback_profile(set, auto);
         let bank = if crate::product::keymaps::supported(p.model)
-            && crate::product::keymaps::member(set, &set.selected).is_some()
+            && crate::product::keymaps::member(set, name).is_some()
         {
             Some(Box::new(set.clone()))
         } else {
@@ -551,10 +569,11 @@ impl Session {
         )?;
         Ok(Some(Self {
             model: p.model,
-            name: set.selected.clone(),
-            assignments: set.entries[&set.selected].clone(),
+            name: name.to_owned(),
+            approval: auto.cloned(),
+            assignments: set.entries[name].clone(),
             bank,
-            switches: Mappings::from_set(set).cloned(),
+            switches: set.preferences.get(name).and_then(Mappings::get).cloned(),
             macros: lib.macros.clone(),
             eight,
             checked,
@@ -584,6 +603,14 @@ impl Session {
     pub fn automatic(&self) -> bool {
         self.state.automatic != 0
     }
+    pub fn still_approved(&self, plan: &Automatic) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|a| a.same_approval(plan))
+    }
+    pub fn profile(&self) -> &str {
+        &self.name
+    }
     /// Masks use the original rule indices. A skipped source is still
     /// saved, but was never enabled for this session.
     pub fn inactive(&self) -> &[(u32, &'static str)] {
@@ -594,21 +621,22 @@ impl Session {
     }
     pub fn keymap(&self) -> Option<u8> {
         let p = self.bank.as_ref()?;
-        let initial = crate::product::keymaps::member(p, &p.selected)?;
+        let initial = crate::product::keymaps::member(p, &self.name)?;
         let active = self.state.active_map.load(Ordering::Acquire) as u8;
         Some(if active == 0 { initial.id } else { active })
     }
     pub fn current(&self, lib: &Library) -> bool {
         lib.products.get(&self.model).is_some_and(|p| {
-            p.selected == self.name
+            let name = playback_profile(p, self.approval.as_ref());
+            name == self.name
+                && p.entries.contains_key(name)
                 && (!crate::product::keymaps::supported(self.model)
-                    || self.bank.as_deref()
-                        == crate::product::keymaps::member(p, &p.selected).map(|_| p))
-                && p.entries[&p.selected][0] == self.assignments[0]
+                    || self.bank.as_deref() == crate::product::keymaps::member(p, name).map(|_| p))
+                && p.entries[name][0] == self.assignments[0]
                 && (!crate::product::keymaps::supported(self.model)
-                    || p.entries[&p.selected][1] == self.assignments[1])
-                && Mappings::from_set(p) == self.switches.as_ref()
-                && inputs::stick_preference(&PRODUCTS[&self.model], p)
+                    || p.entries[name][1] == self.assignments[1])
+                && p.preferences.get(name).and_then(Mappings::get) == self.switches.as_ref()
+                && inputs::stick_preference_for(&PRODUCTS[&self.model], p, name)
                     .is_none_or(|mode| mode == self.eight)
         }) && self.macros == lib.macros
     }

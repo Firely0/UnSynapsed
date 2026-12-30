@@ -231,13 +231,16 @@ impl App {
                 || !session.current(&self.library)
                 || (session.automatic()
                     && (self.editor.game_take.is_some()
-                        || self.catalog_inactive(*pid, false)
+                        || self.local_playback_inactive(*pid)
                         || self.foreground_inputs(*pid)
                         || !session.links_current(
                             &self.shift_shortcuts(*pid),
                             self.mouse_hold(*pid).as_ref(),
                         )
-                        || self.local_approvals().get(pid).is_none_or(|a| a.paused)))
+                        || self
+                            .local_approvals()
+                            .get(pid)
+                            .is_none_or(|a| !session.still_approved(a))))
                 || !self.hardware.connected.contains(pid)
                 || self.hardware.radios.contains_key(pid)
             {

@@ -1016,6 +1016,43 @@ impl App {
     ) -> &BTreeMap<u16, crate::catalog::onboard::local::Automatic> {
         &self.desk.prefs.data.local_playback
     }
+    /// Legacy approvals followed the editor selection. Preserve that choice
+    /// before saving a different editor tab, including offline profile edits.
+    pub(in crate::ui) fn preserve_local_playback(
+        &mut self,
+        library: &Library,
+    ) -> anyhow::Result<()> {
+        let mut changed = None;
+        for (&pid, approval) in self.local_approvals() {
+            if approval.selection().is_none()
+                && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
+                && let Some(set) = self.library.products.get(&p.model)
+                && library
+                    .products
+                    .get(&p.model)
+                    .is_none_or(|s| s.selected != set.selected)
+            {
+                let prefs = changed.get_or_insert_with(|| self.desk.prefs.data.clone());
+                prefs
+                    .local_playback
+                    .get_mut(&pid)
+                    .unwrap()
+                    .select(&set.selected);
+            }
+        }
+        if let Some(prefs) = changed
+            && !self.store_preferences(prefs)
+        {
+            anyhow::bail!(
+                "{}",
+                self.desk
+                    .message
+                    .as_deref()
+                    .unwrap_or("Local playback stopped unexpectedly")
+            );
+        }
+        Ok(())
+    }
     pub(in crate::ui) fn save_local_approval(
         &mut self,
         pid: u16,
@@ -3364,7 +3401,9 @@ mod tests {
             }),
             ..Game::new_link()
         };
-        let config = Config::linked(p, &set, &macros, Default::default())?;
+        let mut config = Config::linked(p, &set, &macros, Default::default())?;
+        let unit = crate::catalog::units::Unit::new(p.pid, b"keyboard", 1);
+        config.bind_input(p.pid, unit, None)?;
         game.local_approval = Some(config.approval(&game)?);
         let prefs = Preferences {
             games: BTreeMap::from([("demo.exe".into(), game)]),
@@ -3377,6 +3416,7 @@ mod tests {
         app.library.products.insert(p.model, set);
         app.library.macros = macros;
         app.hardware.discovered(Ok(vec![p.pid]));
+        app.hardware.arrivals.insert(p.pid, unit);
         app.games.focus = Some(program);
         let restart = |app: &mut App| -> Result<bool> {
             app.game_keys = Default::default();

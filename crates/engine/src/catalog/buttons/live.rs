@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 mod manual;
 mod reconnect;
 mod upload;
-pub use manual::Applied;
+pub use manual::{Applied, Suspended};
 pub use reconnect::ConfirmedButton;
 pub use upload::Activation;
 
@@ -50,6 +50,35 @@ struct Key {
     input: String,
     label: String,
     action: Output,
+}
+impl Key {
+    // The ID is resolved against a verified existing body on this mouse.
+    // Neither foreground activation nor a guarded return can upload it.
+    fn report(&self, link: &mut Link, matched: &mut BTreeMap<String, u16>) -> Result<[u8; 7]> {
+        match &self.action {
+            Output::Encoded(bytes) => Ok(*bytes),
+            Output::Macro { binding, sequence } => {
+                let id = if let Some(&id) = matched.get(&sequence.name) {
+                    id
+                } else {
+                    let id = super::onboard(link, sequence)
+                        .context(Step::Macro)?
+                        .context(Step::Macro)
+                        .with_context(|| format!(
+                            "“{}” needs an onboard copy. Save its button in Customize to review the upload.",
+                            sequence.name
+                        ))?;
+                    matched.insert(sequence.name.clone(), id);
+                    id
+                };
+                Binding {
+                    value: id,
+                    ..binding.clone()
+                }
+                .encode()
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -501,6 +530,14 @@ impl Active {
         Ok(())
     }
     fn write(&mut self, keys: Vec<Key>, previous: &[Change]) -> Result<Vec<Change>> {
+        self.write_checked(keys, previous, None)
+    }
+    fn write_checked(
+        &mut self,
+        keys: Vec<Key>,
+        previous: &[Change],
+        returning: Option<&[Change]>,
+    ) -> Result<Vec<Change>> {
         self.guard()?;
         let ids = mouse_inventory(&mut self.link, MOUSE).context(Step::Inventory)?;
         let mut changes = vec![];
@@ -516,29 +553,7 @@ impl Active {
                 id: key.id,
                 shift: key.shift,
             };
-            let new = match &key.action {
-                Output::Encoded(bytes) => *bytes,
-                Output::Macro { binding, sequence } => {
-                    let id = if let Some(&id) = matched.get(&sequence.name) {
-                        id
-                    } else {
-                        let id = super::onboard(&mut self.link, sequence)
-                            .context(Step::Macro)?
-                            .context(Step::Macro)
-                            .with_context(|| format!(
-                                "“{}” needs an onboard copy. Save its button in Customize to review the upload.",
-                                sequence.name
-                            ))?;
-                        matched.insert(&sequence.name, id);
-                        id
-                    };
-                    Binding {
-                        value: id,
-                        ..binding.clone()
-                    }
-                    .encode()?
-                }
-            };
+            let new = key.report(&mut self.link, &mut matched)?;
             let prior = previous.iter().find(|c| c.target == target);
             let old = if prior.is_some() {
                 target.read(&mut self.link).context(Step::Layers)?
@@ -584,6 +599,22 @@ impl Active {
                 prior.check_original(&mut self.link)?;
                 changes.push(Change::capture(&mut self.link, target, now, prior.old)?);
             }
+        }
+        if let Some(expected) = returning {
+            // Compare the whole proposal before the first change. A user
+            // edit to even one mapped field invalidates this return.
+            ensure!(
+                changes.len() == expected.len()
+                    && changes.iter().all(|next| {
+                        expected.iter().any(|old| {
+                            old.target == next.target
+                                && key_action(old.old) == key_action(next.old)
+                                && key_action(old.new) == key_action(next.new)
+                                && old.original_macro == next.original_macro
+                        })
+                    }),
+                "The assignment changed outside UnSynapsed"
+            );
         }
         for change in changes {
             let before = change

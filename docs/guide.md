@@ -326,6 +326,8 @@ For a control marked **Local playback**, choose an action on the **Standard** la
 
 Open **Customize → Local playback** to see which assignments are on. If a keyboard reports both scrolling and volume, turn its wheel once to identify the input. That first turn can still change volume or scroll. If setup fails, the assignment stays saved. Check the message, correct the problem and choose **Retry playback**.
 
+**Preview without switching** opens a profile for editing and can pause input while that preview is open. After you leave the preview or reconnect, automatic playback checks the last profile you activated or saved an assignment to. The editor may still show another profile. Check the profile name under **Local playback**. Editing an assignment in preview leaves it inactive. Activate the intended profile and save that control to approve it again.
+
 **DeathAdder Elite and Mamba TE** · **DPI up** and **DPI down** identify the two top buttons. Their factory actions change the sensitivity stage. After you save a replacement, **Assign a control…** shows the button and its assigned action. You can still find the assignment under **Customized** when playback is inactive.
 
 - UnSynapsed remembers the controls you save for each profile and connection. Playback resumes after a restart or reconnect. Recording and active game links can temporarily take priority.
@@ -518,6 +520,10 @@ Start **Audio Meter**, **Reactive** and timelines with key toggles manually. Sta
 
 Use a different set of buttons in each program, even if your device has no free onboard slots.
 
+Open **Linked Games** in a device’s profile menu to see the games that use that profile. Each game counts once, even if it uses both assignments and lighting. A named onboard slot also counts. Removed games appear separately with their links paused. A direct slot, a Studio scene or an audio preset on its own has no link to a named profile.
+
+Use **Link Games** to add the profile to a new or existing program, then review and save. The list shows each program’s other devices, sound presets and timing too. **Remove link** removes just that entry. Changing a local input mapping requires a new review. **All games** clears the profile filter.
+
 On Linux, **Scan for games** checks Steam, Lutris and Faugus Launcher, including native and Flatpak installations. For Wine or Proton, select the game’s `.exe`. Matching requires a single identifiable game executable.
 
 **Wayland** · On Sway, Hyprland and niri, **While focused** can switch onboard profiles, audio and lighting. niri 26.04 reports focus without a fullscreen flag, so use focus rules instead of automatic fullscreen detection there. On GNOME Shell and KDE Plasma, enable the [optional focus helper](../integrations/wayland/README.md) for the same behavior. For KDE, export the helper, open **System Settings > KWin Scripts > Install from File** and select *UnSynapsed-Focus.kwinscript*. Enable **UnSynapsed Focus** and apply the change.
@@ -526,7 +532,7 @@ UnSynapsed uses the compositor’s local connection to identify the focused proc
 
 1. Save a local profile for each program. Choose **Preview without switching** in the device profile menu to edit assignments locally.
 2. In **Linked Games**, add or edit a program. Use **Browse** to open the system file picker, including other drives, or choose the executable under **Running programs**. Select the program that owns the game window.
-3. Under **Local profiles**, choose a saved or imported mouse, keyboard or keypad profile. Leave the onboard slot set to **None** for that device. On supported mice you can also use the profile’s active DPI while focused.
+3. Under **Local profiles**, choose a saved or imported profile for each device. For a keyboard and keypad together, use **Add keyboard or keypad** after choosing the first profile. You can also link one mouse and use its active DPI on supported models. Leave the onboard slot set to **None** for each of these devices.
 4. Under **Lighting**, choose a saved profile or Studio scene for each device. You can link lighting on its own, including on supported docks. A new input selection suggests its matching profile lighting when available. Choose **None** to leave that device’s lighting alone. Existing links keep their lighting choices.
 5. Save the link. Under **Local input profiles**, review the mappings and skipped inputs by device. A keyboard shortcut that cannot be identified independently can be skipped while the mouse mappings remain available. Choose **Enable automatically** for one link or enable all available links. For a temporary test, check **This session only** before enabling.
 
@@ -534,7 +540,9 @@ Alt+Tab or click another window to switch. An unlinked window gets your normal i
 
 If one device’s lighting is unavailable, open the link and choose **Check lighting again** beside the device. After a successful manual lighting preview, UnSynapsed also retries a failed check when it next needs the device. Verify the profile or scene selected under **Lighting**. **None** leaves that device alone.
 
-Existing links need one initial review. UnSynapsed remembers a fingerprint of the program path, device connection, mappings and macro actions. Changing an assignment or editing an assigned macro requires a new review. Local links never upload macros or save slots. Temporary DPI uses the live setting and restores the previous value if the slot and DPI still match.
+Each keyboard or keypad can have its own Hypershift layer. A key emitted by several devices can have only one mapping in the combined plan. If a keypad and mouse both send **1**, choose which profile should remap it. The link checks every selected connection before starting. Identical devices with separate numbered libraries need their own reviews. Only one library can control shared desktop keys at a time.
+
+Existing links need one initial review. UnSynapsed remembers a fingerprint of the program path, physical connections, receiver slots, mappings and macro actions. Changing a connection, assignment or assigned macro requires a new review. The same connection can resume after a replug. A replacement at the same port or receiver slot may be indistinguishable from the original device. Local links never upload macros, enable analogue sensors or save slots. Temporary DPI uses the live setting and restores the previous value if the slot and DPI still match.
 
 Supported numbered side buttons use the mouse’s live assignments while the program has focus. For example, mapping side button 2 to 4 leaves the keyboard’s 2 key alone. On focus loss, UnSynapsed restores the previous assignments if the plate, slot and live values still match.
 
@@ -545,6 +553,8 @@ Other software mappings use standard input events. On Windows, macOS and X11, th
 On Linux, if `hid-razer` already exposes the M keys, UnSynapsed needs read access to the keyboard’s input event node. Otherwise, the optional [BlackWidow rule](../devices/72-unsynapsed-blackwidow.rules) grants access to the mode-control interface on full-size models. It does not grant access to keyboard events.
 
 **Onboard profiles, audio and lighting** have a separate timing option. **While focused** follows the active window. **While running** activates on launch and restores on exit. Existing links retain their timing. An onboard link selects a previously stored slot and restores the previous one unless you switch manually. Physical slot cycling still works with UnSynapsed closed on supported devices. Automatic app detection requires UnSynapsed to be running.
+
+On supported multi-slot mice such as the **Naga V2 Pro**, a slot switch can also release a local profile’s live buttons or DPI. UnSynapsed remembers that active profile for the duration of the game, even when the game uses the current slot. It can return after the last linked game if the same mouse, slot, local profile, approvals and original live values still match. A manual switch takes priority. A reconnect, edited mapping or external sensitivity change can cancel the return. No macro is uploaded.
 
 **Link profiles already stored on the device**
 

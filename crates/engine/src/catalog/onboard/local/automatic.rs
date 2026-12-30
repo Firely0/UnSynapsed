@@ -8,6 +8,10 @@ type Approvals = BTreeMap<String, BTreeMap<String, [u8; 32]>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Automatic {
+    // The selected editor tab can be a preview. Remember only a deliberate
+    // activation or a saved assignment here, outside portable profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<String>,
     // Profile -> physical input ID -> compiled output, including nested macros.
     buttons: Approvals,
     // Saving one layer must not authorize a different or imported command
@@ -42,6 +46,39 @@ fn stamp(p: &Product, id: &str, shift: bool, program: &Program) -> Result<[u8; 3
 }
 
 impl Automatic {
+    pub fn selection(&self) -> Option<&str> {
+        self.selection.as_deref()
+    }
+    /// An activation never grants permissions or clears an explicit pause.
+    pub fn select(&mut self, name: &str) {
+        self.selection = Some(name.to_owned());
+    }
+    pub fn target<'a>(&'a self, set: &'a Profiles) -> &'a str {
+        // Older desktop preferences did not distinguish the two choices.
+        // The UI preserves their original selection before changing editors.
+        self.selection().unwrap_or(&set.selected)
+    }
+    pub fn stick_mode(&self, p: &Product, set: &Profiles) -> bool {
+        inputs::stick_preference_for(p, set, self.target(set)).unwrap_or(false)
+    }
+    /// A startup choice must still have at least one independently
+    /// approved action. This is a pure check and does not open an input.
+    pub fn can_resume(&self, p: &Product, lib: &Library) -> bool {
+        !self.paused
+            && lib.products.get(&p.model).is_some_and(|set| {
+                self.requested(set)
+                    && !selected_rules(p, lib, self.stick_mode(p, set), Some(self))
+                        .0
+                        .is_empty()
+            })
+    }
+    pub(super) fn same_approval(&self, other: &Self) -> bool {
+        self.selection == other.selection
+            && self.buttons == other.buttons
+            && self.shifted == other.shifted
+            && self.mouse_shift == other.mouse_shift
+            && !other.paused
+    }
     pub fn empty(&self) -> bool {
         self.buttons.is_empty() && self.shifted.is_empty()
     }
@@ -56,6 +93,11 @@ impl Automatic {
         }
     }
     pub fn follow(&mut self, old: &str, new: Option<&str>) {
+        if self.selection() == Some(old)
+            && let Some(name) = new
+        {
+            self.select(name);
+        }
         for map in [&mut self.buttons, &mut self.shifted] {
             let previous = map.remove(old);
             if let Some(name) = new {
@@ -96,27 +138,30 @@ impl Automatic {
     pub fn requested(&self, set: &Profiles) -> bool {
         self.requested_with(set, self.linked())
     }
-    fn active(map: &Approvals, set: &Profiles) -> bool {
-        map.contains_key(&set.selected)
-            || keymaps::member(set, &set.selected).is_some_and(|current| {
-                map.keys()
-                    .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
-            })
+    fn active(&self, map: &Approvals, set: &Profiles) -> bool {
+        let name = self.target(set);
+        set.entries.contains_key(name)
+            && (map.contains_key(name)
+                || keymaps::member(set, name).is_some_and(|current| {
+                    map.keys()
+                        .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
+                }))
     }
     pub fn has_shift(&self, set: &Profiles) -> bool {
-        Self::active(&self.shifted, set)
+        self.active(&self.shifted, set)
     }
     pub fn requested_with(&self, set: &Profiles, linked: bool) -> bool {
-        Self::active(&self.buttons, set) || (linked && self.has_shift(set))
+        self.active(&self.buttons, set) || (linked && self.has_shift(set))
     }
     pub fn awaits_modifier(&self, p: &Product, lib: &Library, eight: bool) -> bool {
         !self.linked()
             && keymaps::supported(p.model)
             && lib.products.get(&p.model).is_some_and(|set| {
-                let active = |shift| {
-                    rules_for_layer(p, set, &set.selected, &lib.macros, eight, Some(self), shift).0
-                };
-                self.shifted.contains_key(&set.selected)
+                let name = self.target(set);
+                let active =
+                    |shift| rules_for_layer(p, set, name, &lib.macros, eight, Some(self), shift).0;
+                set.entries.contains_key(name)
+                    && self.shifted.contains_key(name)
                     && !active(true).is_empty()
                     && !active(false).iter().any(|r| r.program == Program::Modifier)
             })
@@ -179,6 +224,7 @@ impl Automatic {
         }
         map.retain(|_, rows| !rows.is_empty());
         if approved {
+            self.select(name);
             self.paused = false;
         }
         Ok(())

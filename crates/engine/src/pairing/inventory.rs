@@ -146,6 +146,18 @@ impl Inventory {
             && other.known()
             && self.slots.map(|s| s.map(|d| d.pid)) == other.slots.map(|s| s.map(|d| d.pid))
     }
+    fn slot(&self, pid: u16) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.is_some_and(|d| d.pid == pid))
+    }
+
+    /// Bind a local review to one awake slot and the observed directory
+    /// size. A short inventory cannot stand in for a full one.
+    pub fn awake_slot(&self, pid: u16) -> Option<(usize, u8)> {
+        (self.status(pid) == Status::Awake).then_some((self.slot(pid)?, self.count))
+    }
+
     /// Recheck the same logical child's slot without treating another
     /// child's sleep/wake as a change of this lighting target.
     pub fn same_awake_child(&self, other: &Self, pid: u16) -> bool {
@@ -157,12 +169,8 @@ impl Inventory {
         {
             return false;
         }
-        let slot = |list: &Self| {
-            list.slots
-                .iter()
-                .position(|s| s.is_some_and(|d| d.pid == pid))
-        };
-        slot(self).is_some_and(|prior| slot(other) == Some(prior))
+        self.slot(pid)
+            .is_some_and(|prior| other.slot(pid) == Some(prior))
     }
 
     pub(super) fn unchanged(&self, other: &Self) -> Result<()> {
@@ -308,6 +316,9 @@ mod lighting_release_tests {
         let moved = Inventory::parse(DOCK, &[2, 0, 255, 255, 1, hi, lo])?;
         let sleeping = Inventory::parse(DOCK, &[2, 0, hi, lo, 0, 255, 255])?;
         assert!(old.same_awake_child(&old, DONGLE));
+        assert!(old.awake_slot(DONGLE).is_some());
+        assert_ne!(old.awake_slot(DONGLE), moved.awake_slot(DONGLE));
+        assert!(sleeping.awake_slot(DONGLE).is_none());
         assert!(!old.same_awake_child(&moved, DONGLE));
         assert!(!old.same_awake_child(&sleeping, DONGLE));
         Ok(())

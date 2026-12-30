@@ -94,7 +94,8 @@ pub(super) fn build(
     macros: &[Sequence],
     auto: Option<&Automatic>,
 ) -> Result<Vec<Rule>> {
-    let current = maps::member(set, &set.selected).context("Choose a local keymap.")?;
+    let current =
+        maps::member(set, playback_profile(set, auto)).context("Choose a local keymap.")?;
     let members = maps::members(set, &current.bank)?;
     ensure!(
         (2..=8).contains(&members.len()),

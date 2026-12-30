@@ -63,7 +63,7 @@ impl Drop for Claim {
     }
 }
 
-fn foreground_sources(config: &Config) -> BTreeSet<u8> {
+pub(super) fn foreground_sources(config: &Config) -> BTreeSet<u8> {
     let mut sources: BTreeSet<_> = config.sources().copied().collect();
     if config.legacy_macros().is_some() {
         sources.extend(104..=108);

@@ -11,6 +11,7 @@ use crate::{
     product::{Assignment, AssignmentLabel, defaults, function_row::Row as FunctionRow},
 };
 use anyhow::Context;
+mod combine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum Output {
@@ -32,6 +33,8 @@ pub(super) struct Table {
     // Presentation only. Keep the bytes of previously reviewed links intact.
     #[serde(skip)]
     skipped_devices: Vec<(u16, Option<String>)>,
+    #[serde(skip)]
+    label_models: Vec<u16>,
 }
 impl Table {
     fn add(
@@ -296,11 +299,12 @@ impl Config {
         table.skipped_devices = (0..table.skipped.len())
             .map(|index| (p.model, details.remove(&index)))
             .collect();
+        table.label_models = vec![p.model; table.labels.len()];
+        for &key in table.sources() {
+            config.owners.insert(key, pid);
+        }
         #[cfg(target_os = "linux")]
         {
-            for &key in table.sources() {
-                config.owners.insert(key, pid);
-            }
             if p.family != "Mouse" && !config.empty() {
                 config.keyboard = Some(pid);
             }
@@ -323,51 +327,6 @@ impl Config {
     pub fn includes(&self, pid: u16) -> bool {
         self.assignments.profiles.iter().any(|&(id, _)| id == pid)
     }
-    pub fn with_mouse(mut self, mut other: Config) -> Result<Self> {
-        ensure!(
-            other.pairs.is_empty() && other.travel.is_none(),
-            "Mouse profile cannot claim keyboard rules"
-        );
-        // An empty profile can still have useful diagnostics. Do not give
-        // the link ownership of that device or suspend its desktop playback.
-        if self.empty() {
-            self.assignments.profiles.clear();
-        }
-        if other.empty() {
-            other.assignments.profiles.clear();
-        }
-        self.live_dpi = other.live_dpi;
-        self.live_buttons = other.live_buttons;
-        #[cfg(target_os = "linux")]
-        self.owners.append(&mut other.owners);
-        let mut table = other.assignments;
-        for &k in table.routing.keys() {
-            ensure!(
-                !self.conflicts_with(k),
-                "Both devices use {}. Choose one source for this key.",
-                key_name(k)
-            );
-        }
-        let target = &mut self.assignments;
-        let offset = target.actions.append(table.actions);
-        for v in table.routing.values_mut().flatten().flatten() {
-            if let Output::Program(index) = v {
-                *index += offset;
-            }
-        }
-        target.layered_actions.extend(
-            table
-                .layered_actions
-                .into_iter()
-                .map(|index| index + offset),
-        );
-        target.profiles.append(&mut table.profiles);
-        target.routing.append(&mut table.routing);
-        target.labels.append(&mut table.labels);
-        target.skipped.append(&mut table.skipped);
-        target.skipped_devices.append(&mut table.skipped_devices);
-        Ok(self)
-    }
     pub fn warning(&self, mouse: bool) -> &'static str {
         #[cfg(target_os = "linux")]
         if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
@@ -385,6 +344,13 @@ impl Config {
     }
     pub fn assigned(&self) -> &[AssignmentLabel] {
         &self.assignments.labels
+    }
+    pub fn assigned_by_device(&self) -> impl Iterator<Item = (u16, &AssignmentLabel)> {
+        self.assignments
+            .label_models
+            .iter()
+            .copied()
+            .zip(self.assigned())
     }
     pub fn skipped(&self) -> &[String] {
         &self.assignments.skipped
@@ -404,7 +370,8 @@ impl Config {
 pub(super) struct Routing {
     outputs: BTreeMap<u8, [Option<Output>; 2]>,
     held: BTreeMap<u8, Option<Output>>,
-    shifts: u16,
+    owners: BTreeMap<u8, u16>,
+    shifts: BTreeMap<u16, u16>,
     layered: bool,
     playback: Option<OutputBank>,
 }
@@ -413,13 +380,14 @@ impl Routing {
         let table = &c.assignments;
         Ok(Self {
             outputs: table.routing.clone(),
+            owners: c.owners.clone(),
             layered: !table.layered_actions.is_empty(),
             playback: if !table.actions.is_empty() && !table.is_empty() {
-                Some(OutputBank::start(
+                Some(OutputBank::start_with_sources(
                     table.actions.clone(),
                     target.clone(),
                     c.sources().copied().collect(),
-                    table.layered_actions.clone(),
+                    c.layered_sources(),
                 )?)
             } else {
                 None
@@ -427,10 +395,16 @@ impl Routing {
             ..Default::default()
         })
     }
+    fn owner(&self, key: u8) -> u16 {
+        self.owners.get(&key).copied().unwrap_or_default()
+    }
+    fn shifted(&self, key: u8) -> bool {
+        self.shifts.contains_key(&self.owner(key))
+    }
     pub(super) fn applies(&self, u: u8) -> bool {
         self.outputs
             .get(&u)
-            .is_some_and(|r| r[0].is_some() || self.shifts > 0 && r[1].is_some())
+            .is_some_and(|r| r[0].is_some() || self.shifted(u) && r[1].is_some())
     }
     fn route(&mut self, usage: u8, down: bool) -> Option<(Change, Option<usize>)> {
         let outputs = self.outputs.get(&usage)?;
@@ -445,7 +419,7 @@ impl Routing {
                     None,
                 ));
             }
-            let current = if self.shifts > 0 {
+            let current = if self.shifted(usage) {
                 outputs[1].or(outputs[0])
             } else {
                 outputs[0]
@@ -459,10 +433,14 @@ impl Routing {
         match target {
             None | Some(Output::Original) => Some((Change::Pass, None)),
             Some(Output::Shift) => {
+                let owner = self.owner(usage);
                 if down {
-                    self.shifts += 1
-                } else {
-                    self.shifts = self.shifts.saturating_sub(1)
+                    *self.shifts.entry(owner).or_default() += 1;
+                } else if let Some(count) = self.shifts.get_mut(&owner) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.shifts.remove(&owner);
+                    }
                 }
                 Some((Change::Consume, None))
             }
@@ -470,13 +448,14 @@ impl Routing {
         }
     }
     pub(super) fn change(&mut self, key: u8, down: bool) -> Option<Change> {
-        let shifted = self.shifts > 0;
+        let shifted = self.shifted(key);
         let (change, index) = self.route(key, down)?;
+        let owner = self.owner(key);
         if self.layered
-            && shifted != (self.shifts > 0)
+            && shifted != self.shifted(key)
             && let Some(bank) = self.playback.as_mut()
         {
-            bank.layer_changed();
+            bank.layer_changed_on(owner);
         }
         if let Some(i) = index
             && !self.playback.as_mut().is_some_and(|p| p.send(i, down))
@@ -788,7 +767,7 @@ mod tests {
         assert_eq!(r.route(4, true), press(0));
         assert_eq!(r.route(4, false), press(0));
         assert!(r.held.is_empty());
-        assert_eq!(r.shifts, 0)
+        assert!(r.shifts.is_empty())
     }
     #[test]
     fn quote_and_iso_positions_survive_profile_and_layer_changes() -> Result<()> {
@@ -1319,6 +1298,196 @@ mod linked_inputs {
         );
         set
     }
+    #[test]
+    fn keyboard_keypad_and_mouse_share_a_player_only_with_unique_sources() -> Result<()> {
+        let board =
+            |pid, key| Config::linked(&PRODUCTS[&pid], &using(key), &[], Sources::default());
+        let keyboard = board(0x203, "KEY_A")?;
+        let keypad = board(0x22b, "KEY_2")?;
+        let mouse = board(0x53, "KEY_1")?;
+        let combined = keyboard
+            .clone()
+            .with_keyboard(keypad.clone())?
+            .with_mouse(mouse.clone())?;
+        for (index, (usage, pid)) in [(4, 0x203), (31, 0x22b), (30, 0x53)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(combined.includes(pid));
+            assert_eq!(combined.owners.get(&usage), Some(&pid));
+            assert_eq!(
+                combined.assignments.routing[&usage][0],
+                Some(Output::Program(index))
+            );
+        }
+        assert_eq!(combined.assigned().len(), 3);
+        assert_eq!(
+            combined
+                .assigned_by_device()
+                .map(|(model, _)| model)
+                .collect::<Vec<_>>(),
+            [0x203, 0x22b, 0x53].map(|pid| PRODUCTS[&pid].model),
+        );
+        assert!(combined.travel.is_none() && combined.live_dpi.is_none());
+        assert!(
+            keyboard
+                .clone()
+                .with_keyboard(board(0x203, "KEY_B")?)
+                .is_err()
+        );
+        assert!(
+            keyboard
+                .clone()
+                .with_keyboard(board(0x22b, "KEY_1")?)?
+                .with_mouse(mouse)
+                .is_err()
+        );
+        assert!(board(0x203, "KEY_2")?.with_keyboard(keypad).is_err());
+        let empty = Config::linked(
+            &PRODUCTS[&0x22b],
+            &Profiles::default(),
+            &[],
+            Sources::default(),
+        )?;
+        let only = keyboard.with_keyboard(empty)?;
+        assert!(!only.includes(0x22b));
+        Ok(())
+    }
+
+    #[test]
+    fn input_approval_tracks_ports_and_slots_and_running_plan_tracks_replugs() -> Result<()> {
+        use crate::{
+            catalog::units::Unit,
+            games::{Game, LocalKeys},
+            model::DOCK,
+            pairing::Inventory,
+        };
+        let pid = 0xe8;
+        let game = Game {
+            mouse: Some(LocalKeys {
+                model: PRODUCTS[&pid].model,
+                profile: "Default".into(),
+            }),
+            local_dpi: true,
+            program: Some(std::env::temp_dir().join("app.exe")),
+            ..Game::new_link()
+        };
+        let mut plan = Config {
+            live_dpi: Some((pid, [1600; 2])),
+            ..Default::default()
+        };
+        plan.assignments.profiles.push((pid, "Default".into()));
+        let via = |location: &[u8], arrival, slots| -> Result<Config> {
+            let mut config = plan.clone();
+            let mut radio = crate::simulation::dock(slots);
+            let inventory = Inventory::read(&mut radio)?;
+            config.bind_input(
+                pid,
+                Unit::new(DOCK, location, arrival),
+                Some((pid, &inventory)),
+            )?;
+            Ok(config)
+        };
+        let awake = [2, 1, 0, 0xe8, 0, 255, 255];
+        let first = via(b"left", 1, awake)?;
+        let replugged = via(b"left", 2, awake)?;
+        let approval = first.approval(&game)?;
+        assert_ne!(first, replugged);
+        assert_eq!(approval, replugged.approval(&game)?);
+        assert_ne!(approval, plan.approval(&game)?);
+        assert_ne!(approval, via(b"right", 1, awake)?.approval(&game)?);
+        assert_ne!(
+            approval,
+            via(b"left", 1, [2, 0, 255, 255, 1, 0, 0xe8])?.approval(&game)?
+        );
+        assert!(via(b"left", 1, [2, 0, 0, 0xe8, 0, 255, 255]).is_err());
+        assert!(
+            plan.bind_input(pid, Unit::new(0x203, b"board", 1), None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_keypads_change_layers_and_release_held_actions_independently() -> Result<()> {
+        let keypad = |pid: u16, modifier: &str, target: &str| {
+            let mut set = using(target);
+            let rows = set.entries.get_mut("Default").unwrap();
+            rows[0].insert(
+                modifier.to_owned(),
+                Assignment {
+                    binding: Binding::new(ActionKind::HyperShift),
+                    name: None,
+                },
+            );
+            let mut binding = Binding::new(ActionKind::Shortcut);
+            binding.value = 9;
+            rows[1].insert(
+                target.to_owned(),
+                Assignment {
+                    binding,
+                    name: None,
+                },
+            );
+            Config::linked(&PRODUCTS[&pid], &set, &[], Sources::default())
+        };
+        let config =
+            keypad(0x22b, "KEY_1", "KEY_2")?.with_keyboard(keypad(0x244, "KEY_3", "KEY_4")?)?;
+        let layered = config.layered_sources();
+        let mut r = Routing {
+            outputs: config.assignments.routing,
+            owners: config.owners,
+            ..Default::default()
+        };
+        let command = |u, i| {
+            let Some(Output::Program(id)) = r.outputs[&u][i] else {
+                panic!("Expected action")
+            };
+            id
+        };
+        let (a, b, c, d) = (
+            command(31, 0),
+            command(31, 1),
+            command(33, 0),
+            command(33, 1),
+        );
+        assert_eq!(
+            layered,
+            BTreeMap::from([(a, 0x22b), (b, 0x22b), (c, 0x244), (d, 0x244)])
+        );
+        let press = |index| Some((Change::Consume, Some(index)));
+        let held = Some((Change::Consume, None));
+        assert_eq!(r.route(30, true), held);
+        assert_eq!(r.route(31, true), press(b));
+        assert_eq!(r.route(33, true), press(c));
+        assert_eq!(r.route(32, true), held);
+        assert_eq!(r.route(30, false), held);
+        assert_eq!(r.route(31, false), press(b));
+        assert_eq!(r.route(33, false), press(c));
+        assert_eq!(r.route(31, true), press(a));
+        assert_eq!(r.route(33, true), press(d));
+        assert_eq!(r.route(32, false), held);
+        assert_eq!(r.route(31, false), press(a));
+        assert_eq!(r.route(33, false), press(d));
+        assert!(r.held.is_empty() && r.shifts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_snap_tap_rules_cannot_change_their_activation_conditions() -> Result<()> {
+        let pair = |pair, gaming_only| Config {
+            pairs: vec![pair],
+            gaming_only,
+            ..Default::default()
+        };
+        let a = pair([4, 7], None);
+        let b = pair([20, 8], None);
+        assert_eq!(a.clone().with_keyboard(b)?.pairs, [[4, 7], [20, 8]]);
+        assert!(a.clone().with_keyboard(pair([4, 8], None)).is_err());
+        assert!(a.with_keyboard(pair([20, 8], Some(0x203))).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mixed_review_separates_input_paths_and_rejects_shared_keys() -> Result<()> {
         let board = |key| Config::reviewed(&PRODUCTS[&0x203], Some(&using(key)), &[]);

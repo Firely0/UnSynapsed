@@ -74,7 +74,12 @@ fn owners(c: &Config) -> Result<BTreeMap<u8, u16>> {
         result.insert(u, pid);
     }
     for u in Mask::sources(c.block.keys()) {
-        let pid = c.keyboard.context("Choose a local input profile")?;
+        let pid = c
+            .owners
+            .get(&u)
+            .copied()
+            .or(c.keyboard)
+            .context("Choose a local input profile")?;
         ensure!(
             result.insert(u, pid).is_none_or(|existing| existing == pid),
             "Two devices use the same source key"
@@ -178,6 +183,31 @@ mod tests {
         owner.store(true, Ordering::Release);
         drop(owner);
         assert!(!filter.ready());
+    }
+
+    #[test]
+    fn combined_keyboards_keep_pairs_and_shortcut_modifiers_on_their_original_source() -> Result<()>
+    {
+        let board = Config {
+            keyboard: Some(0x203),
+            pairs: vec![[4, 7]],
+            ..Config::default()
+        };
+        let pad = Config {
+            keyboard: Some(0x22b),
+            block: super::super::Block(8),
+            pairs: vec![[20, 8]],
+            ..Config::default()
+        };
+        let combined = board.with_keyboard(pad)?;
+        let assigned = owners(&combined)?;
+        for key in [4, 7] {
+            assert_eq!(assigned[&key], 0x203);
+        }
+        for key in [20, 8, 0x2b, 0xe2, 0xe6] {
+            assert_eq!(assigned[&key], 0x22b);
+        }
+        Ok(())
     }
 
     #[test]

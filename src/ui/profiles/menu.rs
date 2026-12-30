@@ -2,7 +2,7 @@
 //! A deferred click must not follow a physical slot switch or a replacement unit.
 use super::names::Action;
 use super::*;
-use crate::catalog::units::Unit;
+use crate::ui::games::Source;
 use crate::ui::navigation::Workspace;
 mod reset;
 #[cfg(test)]
@@ -23,7 +23,7 @@ impl State {
 struct Owner {
     group: Group,
     pid: u16,
-    unit: Option<Unit>,
+    source: Source,
     slot_id: Option<u8>,
     slot: Option<Slot>,
     name: String,
@@ -149,28 +149,9 @@ impl Owner {
     }
     fn count_links(&self, library: &Library, games: &crate::games::Games) -> usize {
         let m = self.group.model();
-        let output = crate::studio::Output::model(m);
         games
             .values()
-            .filter(|g| {
-                !g.removed
-                    && (g
-                        .local_inputs()
-                        .any(|key| key.model == m && key.profile == self.name)
-                        || g.profile_lighting.get(&output) == Some(&self.name)
-                        || !g.direct_slots.contains(&m)
-                            && g.devices.get(&m).is_some_and(|slot| {
-                                let saved = if m == WIRED {
-                                    library.onboard.get(&slot.id)
-                                } else {
-                                    library
-                                        .products
-                                        .get(&m)
-                                        .and_then(|set| set.onboard.get(&slot.id))
-                                };
-                                saved == Some(&self.name)
-                            }))
-            })
+            .filter(|g| !g.removed && crate::ui::games::profile_linked(g, library, m, &self.name))
             .count()
     }
 }
@@ -208,7 +189,7 @@ impl App {
         Some(Owner {
             group,
             pid,
-            unit: self.hardware.arrival(endpoint),
+            source: Source::capture(self, group.model(), endpoint),
             slot_id,
             slot,
             name: name.into(),
@@ -240,7 +221,7 @@ impl App {
         };
         let id = response.id.with((
             &owner.name,
-            owner.unit,
+            owner.source,
             owner.slot_id,
             owner.slot.as_ref().map(|s| (s.id, &s.identity, &s.label)),
         ));
@@ -360,7 +341,9 @@ impl App {
                 Group::Dedicated(_) => self.import_profiles(),
             },
             Item::Export => self.export_profile_file(pid, &owner.name),
-            Item::Games => self.go(Screen::Games),
+            Item::Games => {
+                self.open_profile_games(group.model(), owner.source, owner.name);
+            }
             Item::Rename => {
                 self.profile_menu.rename = Some(Rename {
                     text: owner.name.clone(),

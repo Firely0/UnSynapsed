@@ -359,6 +359,23 @@ pub struct LiveDpi {
     applied: [u16; 2],
 }
 impl LiveDpi {
+    pub(super) fn unchanged_baseline(self, link: &mut Link) -> Result<bool> {
+        Ok(self.sensor.pid == link.pid
+            && self.sensor.slot(link)? == self.slot
+            && self.sensor.read(link)? == self.before)
+    }
+    pub(super) fn still_applied(self, link: &mut Link, expected: Option<[u16; 2]>) -> Result<bool> {
+        Ok(expected == Some(self.applied)
+            && self.sensor.pid == link.pid
+            && self.sensor.slot(link)? == self.slot
+            && self.sensor.read(link)? == self.applied)
+    }
+    /// A game can release the live value without switching slots. Only
+    /// reapply the earlier selection over its exact original sensitivity.
+    pub(super) fn reapply(self, link: &mut Link, key: Option<&crate::model::Slot>) -> Result<()> {
+        self.sensor
+            .set_if(link, self.slot, self.before, self.applied, key, || Ok(true))
+    }
     pub fn apply(link: &mut Link, slot: u8, applied: [u16; 2]) -> Result<Self> {
         let sensor = Sensor::new(link.pid).context("No live sensitivity control")?;
         ensure!(

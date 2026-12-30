@@ -206,6 +206,45 @@ fn manual_tests_only_require_a_selected_modifier_on_maps_that_use_it() -> Result
 }
 
 #[test]
+fn approved_bank_starts_on_the_activated_map_even_with_a_different_editor_selection() -> Result<()>
+{
+    use crate::product::keymaps::{self, Member};
+    for pid in [0x22b, 0x244] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        let mut plan = Automatic::default();
+        for (id, name) in [(1, "Default"), (3, "Other")] {
+            let set = lib.products.entry(p.model).or_default();
+            set.selected = name.into();
+            set.entries.entry(name.into()).or_default()[0]
+                .insert("KEY_1".into(), key(8 + u16::from(id)));
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    id,
+                    bank: "Maps".into(),
+                }),
+            )?;
+            plan.record(p, &lib, false, &["KEY_1"])?;
+        }
+        lib.products.get_mut(&p.model).unwrap().selected = "Default".into();
+        for (requested, expected) in [(Some(&plan), 3), (None, 1)] {
+            let (rules, errors, _) = selected_rules(p, &lib, false, requested);
+            assert!(errors.is_empty(), "{errors:?}");
+            let Program::Bank(bank) = &rules[index(&rules, Trigger::Keypad(0))].program else {
+                panic!("Expected local keymap bank")
+            };
+            assert_eq!(bank.start, expected);
+        }
+        plan.follow("Other", Some("Renamed"));
+        assert_eq!(plan.selection(), Some("Renamed"));
+        assert!(selected_rules(p, &lib, false, Some(&plan)).0.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_held_map_and_secondary_key_release_in_any_order() -> Result<()> {
     use crate::{
         bindings::keymaps::Action,

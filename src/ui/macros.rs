@@ -363,6 +363,7 @@ impl App {
         );
         let model = route(self.pid).model;
         lib.folders.record_new(&self.library, &lib.macros);
+        self.preserve_local_playback(&lib)?;
         lib.save(model, &self.library)?;
         if self.library.macros != lib.macros {
             self.macro_library_changed();

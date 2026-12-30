@@ -615,6 +615,12 @@ impl App {
         if !self.stop_playback(p.pid) {
             return false;
         }
+        if !edit_locally
+            && self.hardware.connected.contains(&p.pid)
+            && !self.select_local_playback(p.pid, name)
+        {
+            return false;
+        }
         if !edit_locally && self.hardware.connected.contains(&p.pid) && self.local_controls(p) {
             self.switching.local.insert(p.pid, name.into());
             self.playback_errors.remove(&p.pid);
@@ -725,7 +731,22 @@ impl App {
             }
             None
         };
+        let overlay = if restoring && let Some(held) = self.games.pending_overlay(s.model) {
+            if self.switching.local.contains_key(&s.pid)
+                || self.switching.applied.contains_key(&s.pid)
+                || self.switching.identities.get(&s.pid) != s.from.as_ref()
+                || !self.current_overlay(held, s.pid)
+            {
+                return None;
+            }
+            Some(Box::new(held.clone()))
+        } else if matches!(s.origin, Origin::Game(_)) && !mouse && !bluetooth {
+            self.game_overlay(s.pid)
+        } else {
+            None
+        };
         Some(Switch {
+            overlay,
             pid: s.pid,
             target,
             from: s.from.clone(),
@@ -830,6 +851,9 @@ impl App {
             return;
         }
         let Some(ticket) = self.ticket(&s) else {
+            if s.origin == Origin::Restore {
+                self.games.end_return(s.model);
+            }
             if s.origin != Origin::Physical {
                 self.info("The profile or device changed. Choose a stored profile again.");
             }
@@ -846,13 +870,20 @@ impl App {
                 }
             );
             self.switching.active = Some(s);
+        } else if s.origin == Origin::Restore {
+            self.games.end_return(s.model);
         }
     }
     pub(super) fn switched(&mut self, result: Result<Switched, String>) {
         let Some(s) = self.switching.active.take() else {
             return;
         };
-        let result = match result {
+        let returning =
+            s.origin == Origin::Restore && self.games.pending_overlay(s.model).is_some();
+        if s.origin == Origin::Restore {
+            self.games.end_return(s.model);
+        }
+        let mut result = match result {
             Ok(r) => r,
             Err(e) => {
                 self.msg = e.clone();
@@ -888,6 +919,18 @@ impl App {
         {
             self.studio.switching(s.model, s.pid);
         }
+        if result.overlay.as_ref().is_some_and(|overlay| {
+            overlay.restored() != returning || !self.current_overlay(overlay, s.pid)
+        }) {
+            result.overlay = None;
+            result.warning = Some("The local profile changed. Go back and review it again.".into());
+        }
+        let resumed = result
+            .overlay
+            .as_ref()
+            .filter(|overlay| overlay.restored())
+            .and_then(|overlay| overlay.plan().selection())
+            .map(str::to_owned);
         self.games.confirmed(&s, &result);
         if matches!(s.origin, Origin::Manual | Origin::Shortcut(..)) {
             self.remember_stored(&s, result.selected.clone());
@@ -916,15 +959,26 @@ impl App {
                     set.selected = s.name.clone();
                     set.stored_slots.insert(s.slot.id, result.selected.clone());
                 }
+                if let Some(name) = &resumed
+                    && let Some(set) = next.products.get_mut(&s.model)
+                {
+                    set.selected.clone_from(name);
+                }
                 if next != self.library {
                     self.update_library(next);
                 }
                 if self.product.opened(s.pid) {
-                    self.product.preview = false;
+                    self.product.preview = resumed.is_some();
                     self.product.edit_locally = false;
                     self.product.selected_catalog_profile();
                 }
                 self.catalog_slot(s.pid, inv.active, inv.key(inv.active).ok());
+                // Slot observation clears the previous owner. Only the
+                // worker-confirmed live bank may follow that observation.
+                if let Some(name) = &resumed {
+                    self.switching.applied.insert(s.pid, name.clone());
+                    self.switching.local.insert(s.pid, name.clone());
+                }
                 self.polling_profile_selected(s.pid);
                 self.hardware.queue_read(s.pid);
             }
@@ -938,6 +992,9 @@ impl App {
             },
             result.selected.id
         );
+        if let Some(name) = resumed {
+            self.msg = format!("{name} · Local profile active. Onboard profiles unchanged.");
+        }
         if let Some(warning) = result.warning {
             self.msg = warning.clone();
             self.info(warning);

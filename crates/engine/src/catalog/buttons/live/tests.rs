@@ -427,6 +427,59 @@ fn live_bank_changes_even_disabled_keys_without_a_stored_write() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_game_return_requires_every_original_button_and_the_same_plate_and_slot() -> Result<()> {
+    use crate::simulation::with_control_links;
+    let routes = radio::Routes::new();
+    let slot = Slot::named(1, "Default");
+    let external = [1, 1, 105, 0, 0, 0, 0];
+    for edit in 0..=4 {
+        let (link, device) = mouse();
+        let pid = link.pid;
+        let mut active = BTreeMap::new();
+        let req = request()?;
+        let plan = req.plan.clone();
+        req.apply_on(link, &mut active)?;
+        let again = || Link {
+            pid,
+            io: Box::new(Mouse(device.clone(), [0; 90])),
+        };
+        let value = active.remove(&pid).unwrap();
+        if edit == 4 {
+            device.borrow_mut().values[0] = external;
+            with_control_links(vec![again()], || {
+                assert!(value.suspend(plan, &routes, &slot).is_err());
+            });
+            assert_eq!(device.borrow().writes.len(), 2);
+            continue;
+        }
+        with_control_links(vec![again(), again(), again()], || -> Result<()> {
+            let archived = value.suspend(plan, &routes, &slot)?;
+            value.release(pid, &routes, slot.id)?;
+            assert_eq!(device.borrow().values, [TWO, [0; 7]]);
+            match edit {
+                1 => device.borrow_mut().values[1] = external,
+                2 => device.borrow_mut().plate = 1,
+                3 => device.borrow_mut().slot = 2,
+                _ => {}
+            }
+            let result = archived.resume(&routes, &slot);
+            if edit == 0 {
+                result?;
+                assert_eq!(device.borrow().values, [FOUR; 2]);
+                assert_eq!(device.borrow().writes.len(), 6);
+            } else {
+                assert!(result.is_err(), "edit {edit}");
+                assert_eq!(device.borrow().writes.len(), 4);
+                if edit == 1 {
+                    assert_eq!(device.borrow().values, [TWO, external]);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+#[test]
 fn switching_local_profiles_restores_the_real_prior_value_and_preserves_an_outside_edit()
 -> Result<()> {
     let (link, device) = mouse();

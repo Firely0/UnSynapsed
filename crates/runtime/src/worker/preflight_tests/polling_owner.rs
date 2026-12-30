@@ -128,6 +128,7 @@ impl Active {
     }
     fn reselect(&mut self) -> Result<profiles::Switched> {
         self.session.switch_profile(profiles::Switch {
+            overlay: None,
             pid: DOCK,
             target: self.key.clone(),
             from: Some(self.key.clone()),

@@ -120,7 +120,7 @@ impl App {
         }
         let plan = self.local_approvals().get(&pid)?;
         let set = self.library.products.get(&p.model)?;
-        plan.has_shift(set).then_some((plan, &set.selected))
+        plan.has_shift(set).then_some((plan, plan.target(set)))
     }
 
     pub(in crate::ui::product_page) fn mouse_hold(&self, pid: u16) -> Option<Hold> {
@@ -201,7 +201,7 @@ impl App {
                 && !plan.paused
                 && self.shift_target(pid).is_some()
                 && !self.foreground_inputs(pid)
-                && !self.catalog_inactive(pid, false)
+                && !self.local_playback_inactive(pid)
                 && self.playback_error(&PRODUCTS[&pid]).is_none()
                 && !(self.product.opened(pid) && self.product.preview && self.product.edit_locally)
                 && self

@@ -391,8 +391,13 @@ fn automatic_playback_rechecks_each_action_and_never_enables_an_import_as_a_grou
     let count = |lib: &Library, plan: &Automatic| selected_rules(p, lib, false, Some(plan)).0.len();
     assert_eq!(count(&lib, &plan), 2);
     lib.products.get_mut(&p.model).unwrap().selected = "Other".into();
+    // An editor selection is not an activation. Explicitly selecting the
+    // other profile cannot grant its copied actions any permissions.
+    assert_eq!(count(&lib, &plan), 2);
+    plan.select("Other");
     assert_eq!(count(&lib, &plan), 0);
     lib.products.get_mut(&p.model).unwrap().selected = "Default".into();
+    plan.select("Default");
     lib.macros[0].steps = vec![Step::Down(5), Step::Up(5)];
     assert_eq!(count(&lib, &plan), 1);
     plan.record(p, &lib, false, &["KEY_1"])?;
@@ -408,6 +413,72 @@ fn automatic_playback_rechecks_each_action_and_never_enables_an_import_as_a_grou
         .remove("KEY_1");
     plan.record(p, &lib, false, &["KEY_1"])?;
     assert!(plan.empty());
+    Ok(())
+}
+
+#[test]
+fn automatic_keypad_uses_the_last_explicit_selection_after_a_preview_and_reload() -> Result<()> {
+    let p = &PRODUCTS[&0x022b];
+    let mut lib = Library::default();
+    let mut plan = Automatic::default();
+    for (name, key) in [("Review", 5), ("Default", 4)] {
+        let set = lib.products.entry(p.model).or_default();
+        set.selected = name.into();
+        set.entries.entry(name.into()).or_default()[0].insert(
+            "KEY_1".into(),
+            Assignment {
+                binding: Binding {
+                    value: key,
+                    ..Default::default()
+                },
+                name: None,
+            },
+        );
+        plan.record(p, &lib, false, &["KEY_1"])?;
+    }
+    lib.products.get_mut(&p.model).unwrap().selected = "Review".into();
+    let mut lib: Library = serde_json::from_slice(&serde_json::to_vec(&lib)?)?;
+    let mut plan: Automatic = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    let check = |lib: &Library, plan: &Automatic, expected: Option<u8>| {
+        let (rules, warnings, defaults) = selected_rules(p, lib, false, Some(plan));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(defaults, 0);
+        assert_eq!(rules.len(), usize::from(expected.is_some()));
+        if let Some(key) = expected {
+            assert_eq!(rules[0].trigger, Trigger::Keypad(0));
+            assert_eq!(rules[0].program.standard(), &Program::Chord(vec![key]));
+        }
+    };
+    check(&lib, &plan, Some(4));
+    assert_eq!(
+        playback_rules(p, &lib, false).0[0].program.standard(),
+        &Program::Chord(vec![5])
+    );
+    plan.paused = true;
+    plan.select("Review");
+    check(&lib, &plan, None);
+    plan.paused = false;
+    check(&lib, &plan, Some(5));
+    plan.select("Default");
+    let original = plan.clone();
+    lib.products
+        .get_mut(&p.model)
+        .unwrap()
+        .entries
+        .get_mut("Default")
+        .unwrap()[0]
+        .get_mut("KEY_1")
+        .unwrap()
+        .binding
+        .value = 6;
+    check(&lib, &plan, None);
+    plan.forget("Default", &["KEY_1"]);
+    assert!(!original.same_approval(&plan));
+    assert!(!plan.requested(&lib.products[&p.model]));
+    check(&lib, &plan, None);
+    plan.select("Review");
+    plan.follow("Review", None);
+    check(&lib, &plan, None);
     Ok(())
 }
 
@@ -449,6 +520,7 @@ fn enabling_is_limited_to_tested_keys_and_expires_on_profile_edits() {
     let model = 0x28d;
     let set = lib.products.entry(model).or_default();
     let mut session = Session {
+        approval: None,
         model,
         name: set.selected.clone(),
         assignments: Default::default(),
@@ -616,6 +688,7 @@ fn test_mode_requires_a_release_and_never_generates_output() -> Result<()> {
 
 fn wheel_session(rules: Vec<Rule>) -> Session {
     let mut s = Session {
+        approval: None,
         model: 0,
         name: String::new(),
         assignments: Default::default(),

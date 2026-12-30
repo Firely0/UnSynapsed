@@ -196,6 +196,7 @@ struct Location {
     page: Screen,
     device: Option<product_page::Position>,
     macro_tab: usize,
+    games: Option<games::Browse>,
 }
 
 impl Desktop {
@@ -215,6 +216,7 @@ impl App {
             .flatten();
         Location {
             page: self.page,
+            games: self.game_location(),
             #[cfg(target_os = "linux")]
             raptor: device
                 .filter(|p| p.pid == crate::catalog::display::FAST)
@@ -261,6 +263,7 @@ impl App {
         let page = parent;
         if self.page != page {
             self.remember_location();
+            self.leave_profile_games();
             self.product.close_assignment();
             self.reset_assignment_link();
             self.product.stop_previews();
@@ -393,6 +396,7 @@ impl App {
             self.product.oled.leave();
             self.desk.reveal_card = None;
             self.page = location.page;
+            self.restore_game_location(location.games);
             if let Some(pos) = location.device {
                 #[cfg(target_os = "linux")]
                 if let Some(target) = location.raptor
@@ -1294,6 +1298,9 @@ impl App {
         match self.page {
             Screen::LinkedDevices => {
                 self.linked_devices(ui);
+                if self.profile_games_active() {
+                    return;
+                }
                 if !self.has_profile_target(Target::Mouse) {
                     self.polling_devices(ui);
                     return;

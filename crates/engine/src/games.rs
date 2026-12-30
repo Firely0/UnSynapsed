@@ -48,6 +48,10 @@ pub struct Game {
     pub direct_slots: BTreeSet<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<LocalKeys>,
+    /// Preserve the original first pick for existing desktop settings.
+    /// Extra keyboards and keypads share one exact-program review.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_keyboards: Vec<LocalKeys>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mouse: Option<LocalKeys>,
     pub scenes: BTreeMap<crate::studio::Output, String>,
@@ -67,6 +71,7 @@ impl Game {
                     && !old.removed
                     && self.program == old.program
                     && self.keyboard == old.keyboard
+                    && self.additional_keyboards == old.additional_keyboards
                     && self.mouse == old.mouse
                     && self.local_dpi == old.local_dpi
             })
@@ -126,8 +131,16 @@ impl Game {
             name.into()
         })
     }
+    pub fn keyboard_inputs(&self) -> impl Iterator<Item = &LocalKeys> {
+        self.keyboard.iter().chain(&self.additional_keyboards)
+    }
+    pub fn set_keyboards(&mut self, keys: impl IntoIterator<Item = LocalKeys>) {
+        let mut keys = keys.into_iter();
+        self.keyboard = keys.next();
+        self.additional_keyboards = keys.collect();
+    }
     pub fn local_inputs(&self) -> impl Iterator<Item = &LocalKeys> {
-        self.keyboard.iter().chain(&self.mouse)
+        self.keyboard_inputs().chain(&self.mouse)
     }
     fn has_outputs(&self) -> bool {
         !self.devices.is_empty()
@@ -169,6 +182,7 @@ impl Game {
         Ok(name)
     }
     pub fn valid(&self, name: &str) -> bool {
+        let mut models = BTreeSet::new();
         let valid_profile =
             |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
         self.title.len() <= 256
@@ -182,9 +196,10 @@ impl Game {
                     && !self.local_inputs().any(|k| k.model == *model)
             })
             && (!self.local_dpi || self.mouse.is_some())
-            && self
-                .local_inputs()
-                .all(|k| self.program.is_some() && valid_profile(&k.profile))
+            && (self.keyboard.is_some() || self.additional_keyboards.is_empty())
+            && self.local_inputs().all(|k| {
+                self.program.is_some() && valid_profile(&k.profile) && models.insert(k.model)
+            })
             && self.profile_lighting.iter().all(|(target, profile)| {
                 !self.scenes.contains_key(target) && valid_profile(profile)
             })
@@ -485,6 +500,44 @@ mod tests {
         let file = temp.path().join("demo.exe");
         std::fs::write(&file, "A document")?;
         assert!(Game::default().target(file.to_str().unwrap()).is_err());
+        Ok(())
+    }
+    #[test]
+    fn linked_input_roster_is_unique_and_requires_one_review() -> Result<()> {
+        let key = |model| LocalKeys {
+            model,
+            profile: "Arena".into(),
+        };
+        let legacy: Game = serde_json::from_str(r#"{"keyboard":{"model":515,"profile":"Arena"}}"#)?;
+        assert_eq!(legacy.keyboard, Some(key(0x203)));
+        assert!(!serde_json::to_string(&legacy)?.contains("additional_keyboards"));
+        let mut game = Game {
+            program: Some(std::env::temp_dir().join("app.exe")),
+            mouse: Some(key(0x53)),
+            local_approval: Some([9; 32]),
+            ..legacy
+        };
+        let earlier = game.clone();
+        game.set_keyboards([key(0x203), key(0x22b)]);
+        game.retain_approval(Some(&earlier));
+        assert_eq!(game.local_approval, None);
+        assert_eq!(
+            game.local_inputs().map(|k| k.model).collect::<Vec<_>>(),
+            [0x203, 0x22b, 0x53]
+        );
+        assert!(game.valid("app.exe"));
+        assert_eq!(
+            serde_json::from_str::<Game>(&serde_json::to_string(&game)?)?,
+            game
+        );
+        for model in [0x203, 0x53] {
+            game.additional_keyboards[0] = key(model);
+            assert!(!game.valid("app.exe"));
+        }
+        game.keyboard = None;
+        assert!(!game.valid("app.exe"));
+        game.set_keyboards([key(0x22b)]);
+        assert!(game.valid("app.exe"));
         Ok(())
     }
     #[test]

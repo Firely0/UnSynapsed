@@ -34,7 +34,13 @@ fn review(app: &mut App, root: &tempfile::TempDir, pid: u16, remember: bool) -> 
         }),
         ..Game::new_link()
     };
-    let config = Config::linked(&PRODUCTS[&pid], set, &[], Default::default())?;
+    let mut config = Config::linked(&PRODUCTS[&pid], set, &[], Default::default())?;
+    let unit = *app
+        .hardware
+        .arrivals
+        .entry(pid)
+        .or_insert_with(|| Unit::new(pid, b"main", 1));
+    config.bind_input(pid, unit, None)?;
     assert!(config.needs_filter() && config.conflicts_with(4));
     let approval = config.approval(&game)?;
     assert!(app.save_game_links(BTreeMap::from([(APP.into(), game)])));

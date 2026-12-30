@@ -270,6 +270,108 @@ fn a_software_selection_survives_restart_without_new_playback_permissions() -> a
 }
 
 #[test]
+fn previewing_another_approved_keypad_profile_does_not_change_the_resume_target()
+-> anyhow::Result<()> {
+    use crate::{bindings::Binding, catalog::onboard::local::Automatic, product::Assignment};
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut first = App::workspace(&ctx);
+    first.test_desktop(&dir);
+    let p = &PRODUCTS[&0x022b];
+    let unit = Unit::new(p.pid, b"keypad", 1);
+    first.hardware.connected.push(p.pid);
+    first.hardware.arrivals.insert(p.pid, unit);
+    let mut lib = first.library.clone();
+    let mut plan = Automatic::default();
+    for (name, key) in [("Review", 5), ("Default", 4)] {
+        let set = lib.products.entry(p.model).or_default();
+        set.selected = name.into();
+        set.entries.entry(name.into()).or_default()[0].insert(
+            "KEY_1".into(),
+            Assignment {
+                binding: Binding {
+                    value: key,
+                    ..Default::default()
+                },
+                name: None,
+            },
+        );
+        plan.record(p, &lib, false, &["KEY_1"])?;
+    }
+    first.commit_library(lib)?;
+    assert!(first.save_local_approval(p.pid, plan.clone()));
+    first.select_catalog_profile(p, "Default");
+    let choice = first.active_profiles()[&key(p.pid, unit)].clone();
+    first.open_product(p.pid);
+    first.preview_catalog_profile(p, "Review");
+    assert!(first.catalog_preview(p.pid));
+    assert_eq!(first.library.products[&p.model].selected, "Review");
+    assert_eq!(first.playback_choice(p).unwrap().name, "Default");
+    assert!(!first.resume_choice(p.pid, false, choice.clone()));
+    first.open_product(0x0244);
+    assert!(!first.catalog_preview(p.pid));
+    assert_eq!(first.local_approvals()[&p.pid], plan);
+    assert_eq!(first.playback_choice(p).unwrap().name, "Default");
+
+    let mut next = App::workspace(&ctx);
+    next.test_desktop(&dir);
+    next.library = Library::load(route(first.pid).model)?;
+    next.hardware.connected.push(p.pid);
+    next.hardware
+        .arrivals
+        .insert(p.pid, Unit::new(p.pid, b"keypad", 2));
+    assert_eq!(next.library.products[&p.model].selected, "Review");
+    assert_eq!(next.local_approvals()[&p.pid].selection(), Some("Default"));
+    let initial = next.library.clone();
+    next.library
+        .products
+        .get_mut(&p.model)
+        .unwrap()
+        .entries
+        .get_mut("Default")
+        .unwrap()[0]
+        .get_mut("KEY_1")
+        .unwrap()
+        .binding
+        .value = 6;
+    assert!(!next.resume_choice(p.pid, false, choice.clone()));
+    assert!(next.playback_choice(p).is_none());
+    next.library = initial;
+    assert!(next.resume_choice(p.pid, false, choice));
+    assert_eq!(next.switching.local[&p.pid], "Default");
+    assert!(!next.local_playback_inactive(p.pid));
+    assert!(next.pending.is_none() && next.playback.is_empty());
+    next.select_catalog_profile(p, "Review");
+    assert_eq!(next.playback_choice(p).unwrap().name, "Review");
+    assert_eq!(next.local_approvals()[&p.pid].selection(), Some("Review"));
+    Ok(())
+}
+
+#[test]
+fn first_preview_keeps_a_legacy_approval_bound_to_the_original_profile() -> anyhow::Result<()> {
+    use crate::catalog::onboard::local::Automatic;
+    let dir = tempfile::tempdir()?;
+    let mut app = App::workspace(&Context::default());
+    app.test_desktop(&dir);
+    let p = &PRODUCTS[&0x022b];
+    let mut lib = app.library.clone();
+    let set = lib.products.entry(p.model).or_default();
+    set.entries.get_mut("Default").unwrap()[0].insert("KEY_1".into(), Default::default());
+    set.entries.insert("Review".into(), Default::default());
+    app.commit_library(lib)?;
+    let mut plan = Automatic::default();
+    plan.record(p, &app.library, false, &["KEY_1"])?;
+    let mut old = serde_json::to_value(&plan)?;
+    old.as_object_mut().unwrap().remove("selection");
+    assert!(app.save_local_approval(p.pid, serde_json::from_value(old)?));
+    app.preview_catalog_profile(p, "Review");
+    assert_eq!(app.library.products[&p.model].selected, "Review");
+    assert_eq!(app.local_approvals()[&p.pid], plan);
+    assert_eq!(app.playback_choice(p).unwrap().name, "Default");
+    Ok(())
+}
+
+#[test]
 fn a_delayed_resume_keeps_playback_failures_until_reconnect() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let ctx = Context::default();

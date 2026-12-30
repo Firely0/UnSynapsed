@@ -6,6 +6,7 @@ use crate::simulation::PollingProfiles;
 mod catalog_refresh;
 mod dedicated;
 mod lighting_reconnect;
+mod local_overlay;
 mod polling_owner;
 mod profile_timeout;
 use std::{cell::RefCell, rc::Rc};
@@ -1921,6 +1922,7 @@ fn linked_slot_discovery_is_read_only_and_switch_rechecks_the_picked_identity() 
     assert!(writes.borrow().is_empty());
 
     let ticket = profiles::Switch {
+        overlay: None,
         pid: DOCK,
         mouse: true,
         target: slots[1].clone(),
@@ -1989,6 +1991,7 @@ fn header_activates_existing_slot_once_and_rejects_changed_occupants() {
     let active = Rc::new(std::cell::Cell::new(1));
     let (mut session, writes) = recording_session(two_slot_mouse(active.clone(), true));
     let mut select = Switch {
+        overlay: None,
         pid: DOCK,
         mouse: true,
         from: Some(Slot::named(1, "Default")),
@@ -2444,6 +2447,7 @@ fn shared_dock_profile_keeps_other_controls_and_never_arms_a_read_only_rate() ->
         };
         session.policy = Some(RatePolicy::default_bank(rule.clone()));
         let result = session.switch_profile(profiles::Switch {
+            overlay: None,
             pid: DOCK,
             target: key.clone(),
             from: Some(key.clone()),
@@ -2484,6 +2488,7 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
     }
     let key = Slot::named(1, "Default");
     let resume = profiles::Switch {
+        overlay: None,
         pid: DOCK,
         target: key.clone(),
         from: Some(key),

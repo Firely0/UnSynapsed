@@ -131,9 +131,30 @@ impl App {
     // Background sessions follow the actual slot and its identity even
     // while a different product's editor is open.
     pub(in crate::ui) fn catalog_inactive(&self, pid: u16, editing: bool) -> bool {
+        self.inactive_profile(pid, editing, None)
+    }
+    pub(in crate::ui) fn local_playback_inactive(&self, pid: u16) -> bool {
+        let target = self.local_approvals().get(&pid).and_then(|a| a.selection());
+        self.inactive_profile(pid, false, target)
+    }
+    fn inactive_profile(&self, pid: u16, editing: bool, target: Option<&str>) -> bool {
         // Approved local playback follows a deliberate selection even
         // when a different profile owns the underlying hardware slot.
-        if !editing && self.live_catalog_profile(pid) {
+        if !editing
+            && target.map_or_else(
+                || self.live_catalog_profile(pid),
+                |name| {
+                    self.switching.local.get(&pid).is_some_and(|n| n == name)
+                        && PRODUCTS
+                            .get(&pid)
+                            .and_then(|p| self.library.products.get(&p.model))
+                            .is_some_and(|set| {
+                                set.entries.contains_key(name)
+                                    && !set.onboard.values().any(|n| n == name)
+                            })
+                },
+            )
+        {
             return false;
         }
         let Some(p) = PRODUCTS.get(&pid).filter(|p| {
@@ -146,18 +167,20 @@ impl App {
         }
         self.library.products.get(&p.model).is_some_and(|set| {
             let active = self.active_catalog_slot(pid);
-            let tracked = set.onboard.values().any(|name| name == &set.selected)
+            let target = target.unwrap_or(&set.selected);
+            let tracked = set.onboard.values().any(|name| name == target)
                 || set
                     .keymaps
                     .values()
-                    .any(|m| m.values().any(|n| n == &set.selected))
+                    .any(|m| m.values().any(|n| n == target))
                 || active.is_some_and(|id| set.onboard.contains_key(&id));
             tracked
                 && ((editing && (self.product.preview || !self.product.opened(pid)))
                     || self
                         .linked_catalog_slot(pid)
                         .and_then(|id| set.onboard.get(&id))
-                        != Some(&set.selected))
+                        .map(String::as_str)
+                        != Some(target))
         })
     }
     pub(in crate::ui) fn active_catalog_slot(&self, pid: u16) -> Option<u8> {

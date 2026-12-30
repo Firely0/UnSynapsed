@@ -513,6 +513,7 @@ fn a_manual_mouse_switch_needs_the_same_dock_and_a_verified_slot() {
             active.slot = 2;
             active.named_slot = Some(slot.clone());
             let mut result = Switched {
+                overlay: None,
                 previous,
                 selected: slot,
                 active: Active::Mouse(Box::new(active)),

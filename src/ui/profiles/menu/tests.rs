@@ -380,6 +380,35 @@ fn reset_clears_both_layers_and_preserves_keymap_membership_and_slots() {
 }
 
 #[test]
+fn linked_games_action_keeps_the_named_profile_and_the_unit_that_opened_the_menu() {
+    let mut app = App::workspace(&Context::default());
+    let (worker, _script) = Worker::scripted();
+    app.worker = worker;
+    app.open_product(NAGA_V2);
+    let set = app.library.products.entry(NAGA_V2).or_default();
+    set.entries.insert("Work".into(), Default::default());
+    set.selected = "Work".into();
+    let arrival = |n| crate::catalog::units::Unit::new(NAGA_V2, b"a", n);
+    app.hardware.arrivals.insert(NAGA_V2, arrival(1));
+    app.desk.game_filter = "retained search".into();
+    let owner = app.menu_owner(Group::Catalog(NAGA_V2), NAGA_V2).unwrap();
+    app.profile_action(Request {
+        owner,
+        item: Item::Games,
+    });
+    assert!(app.profile_games_active() && app.profile_games_current());
+    assert!(app.desk.game_filter.is_empty());
+    let mut game = crate::games::Game::new_link();
+    let target = crate::studio::Output::model(NAGA_V2);
+    game.profile_lighting.insert(target, "Default".into());
+    assert!(!app.show_game_link("demo", &game));
+    game.profile_lighting.insert(target, "Work".into());
+    assert!(app.show_game_link("demo", &game));
+    app.hardware.arrivals.insert(NAGA_V2, arrival(2));
+    assert!(!app.profile_games_current());
+}
+
+#[test]
 fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     use crate::{
         games::{Game, Games, LocalKeys},
@@ -390,7 +419,7 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     let owner = Owner {
         group: Group::Dedicated(Target::Dock),
         pid: DOCK,
-        unit: None,
+        source: Source::capture(&App::workspace(&Context::default()), DOCK, DOCK),
         slot_id: None,
         slot: None,
         name: "Work".into(),

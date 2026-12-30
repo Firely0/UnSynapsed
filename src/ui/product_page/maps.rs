@@ -231,7 +231,13 @@ impl App {
                     });
                 });
             });
-            if let Some(id) = playing.and_then(|s| s.keymap())
+            if let Some(id) = playing
+                .filter(|s| {
+                    maps::member(set, s.profile())
+                        .zip(active)
+                        .is_some_and(|(a, b)| a.bank == b.bank)
+                })
+                .and_then(|s| s.keymap())
                 && let Some(name) = names.get(&id)
             {
                 ui.colored_label(GREEN, trf!("Active · {0} · {1}", id, name));
@@ -240,10 +246,19 @@ impl App {
             }
         });
         if let Some(change) = op {
+            let select = matches!(change, Change::Select(_))
+                && !self.catalog_preview(p.pid)
+                && self.hardware.connected.contains(&p.pid);
             let mut next = self.library.clone();
             if let Err(e) = update(next.products.entry(p.model).or_default(), change) {
                 self.info(format!("{e:#}"));
             } else if self.update_library(next) {
+                if select {
+                    let name = self.library.products[&p.model].selected.clone();
+                    if self.select_local_playback(p.pid, &name) {
+                        self.remember_playback(p);
+                    }
+                }
                 self.product.keymap_name.clear();
                 self.product.profile_selected();
             }

@@ -13,6 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use switching::{Origin, Selection};
+mod game_return;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Choice {
@@ -129,6 +130,20 @@ impl App {
     }
     fn remember_choice(&mut self, pid: u16, choice: Option<Choice>) {
         self.resume.disconnect(pid);
+        // Confirmed hardware changes can select local controls attached to
+        // that slot. A game switch or initial inventory is not a user choice.
+        if let Some(c) = &choice
+            && let Source::Stored(slot) = &c.source
+            && c.model != WIRED
+            && self
+                .library
+                .products
+                .get(&c.model)
+                .is_some_and(|set| set.onboard.get(&slot.id) == Some(&c.name))
+            && !self.select_local_playback(pid, &c.name)
+        {
+            return;
+        }
         let Some(unit) = self.hardware.arrival(pid) else {
             return;
         };
@@ -150,17 +165,17 @@ impl App {
     fn playback_choice(&self, p: &Product) -> Option<Choice> {
         let set = self.library.products.get(&p.model)?;
         let plan = self.local_approvals().get(&p.pid)?;
-        if plan.paused
-            || !plan.requested(set)
-            || self.hardware.radios.contains_key(&p.pid)
+        let target = plan.target(set);
+        if self.hardware.radios.contains_key(&p.pid)
             || !crate::catalog::onboard::local::supported(p.pid)
-            || set.onboard.values().any(|name| *name == set.selected)
+            || set.onboard.values().any(|name| name == target)
+            || !plan.can_resume(p, &self.library)
         {
             return None;
         }
         Some(Choice {
             model: p.model,
-            name: set.selected.clone(),
+            name: target.to_owned(),
             source: Source::Playback,
         })
     }
@@ -444,11 +459,10 @@ impl App {
             || !PRODUCTS
                 .get(&pid)
                 .is_some_and(|p| !p.dedicated() && p.model == choice.model)
-            || !self
-                .library
-                .products
-                .get(&choice.model)
-                .is_some_and(|s| (!local || s.selected == *name) && s.entries.contains_key(name))
+            || !self.library.products.get(&choice.model).is_some_and(|s| {
+                (!local || choice.source == Source::Playback || s.selected == *name)
+                    && s.entries.contains_key(name)
+            })
             || self.product.opened(pid) && self.product.edit_locally
         {
             return false;

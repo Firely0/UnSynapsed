@@ -10,7 +10,7 @@ pub(super) struct Reader {
     unit: Unit,
 }
 impl Reader {
-    fn accepts(self, key: &Slot) -> bool {
+    pub(super) fn accepts(self, key: &Slot) -> bool {
         let (capacity, controller) = if self.model == WIRED {
             (5, false)
         } else if let Some(spec) = onboard::spec(self.pid) {

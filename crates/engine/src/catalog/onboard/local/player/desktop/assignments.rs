@@ -31,7 +31,7 @@ impl Actions {
 }
 enum Event {
     Edge(usize, bool),
-    LayerChanged,
+    LayerChanged(u16),
 }
 
 #[cfg(target_os = "linux")]
@@ -98,6 +98,22 @@ impl OutputBank {
         muted: Vec<u8>,
         layered: Vec<usize>,
     ) -> Result<Self> {
+        Self::start_with_sources(
+            table,
+            target,
+            muted,
+            layered.into_iter().map(|i| (i, 0)).collect(),
+        )
+    }
+
+    /// A shared player owns all output keys. Changing one keypad's layer
+    /// cancels only that source's toggles and queued actions.
+    pub fn start_with_sources(
+        table: Actions,
+        target: foreground::Target,
+        muted: Vec<u8>,
+        layered: BTreeMap<usize, u16>,
+    ) -> Result<Self> {
         let (channel, input) = mpsc::sync_channel(128);
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
@@ -129,8 +145,8 @@ impl OutputBank {
                             return Ok(());
                         }
                         match recv {
-                            Ok(Event::LayerChanged) => {
-                                player.cancel_switched(|i| layered.contains(&i))?;
+                            Ok(Event::LayerChanged(source)) => {
+                                player.cancel_switched(|i| layered.get(&i) == Some(&source))?;
                             }
                             Ok(Event::Edge(i, down)) => {
                                 let program = table.0.get(i).context("Unknown assignment")?;
@@ -169,7 +185,10 @@ impl OutputBank {
         self.enqueue(Event::Edge(index, down))
     }
     pub fn layer_changed(&mut self) {
-        self.enqueue(Event::LayerChanged);
+        self.layer_changed_on(0);
+    }
+    pub fn layer_changed_on(&mut self, source: u16) {
+        self.enqueue(Event::LayerChanged(source));
     }
     fn enqueue(&mut self, event: Event) -> bool {
         if self.done.load(Ordering::Acquire) {

@@ -3,7 +3,7 @@
 use super::*;
 use sensitivity::LiveDpi;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Applied {
     name: String,
     slot: Option<u8>,
@@ -12,6 +12,43 @@ pub struct Applied {
     plate: Option<u8>,
     buttons: Vec<Change>,
     dpi: Option<LiveDpi>,
+}
+
+/// In-memory record of a previously verified manual activation. No new
+/// profile and no edited input can be substituted on a game handover.
+#[derive(Clone)]
+pub struct Suspended {
+    plan: Plan,
+    previous: Applied,
+}
+
+impl Suspended {
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    pub fn resume(&self, routes: &radio::Routes, selected: &Slot) -> Result<Applied> {
+        let original = &self.previous;
+        let mut live = original.checked_target(&self.plan, routes, selected)?;
+        if let Some(dpi) = original.dpi {
+            ensure!(
+                dpi.unchanged_baseline(&mut live.link)?,
+                "The active mouse profile changed"
+            );
+        }
+        let result = (|| {
+            if !self.plan.keys.is_empty() {
+                live.write_checked(self.plan.keys.clone(), &[], Some(&original.buttons))?;
+            }
+            if let Some(dpi) = original.dpi {
+                live.guard()?;
+                dpi.reapply(&mut live.link, original.key.as_ref())
+                    .context(Step::Dpi)?;
+            }
+            Ok(original.clone())
+        })();
+        result.map_err(|e| live.rollback(e))
+    }
 }
 
 fn change_dpi(
@@ -34,6 +71,83 @@ fn change_dpi(
 }
 
 impl Applied {
+    fn checked_target(
+        &self,
+        plan: &Plan,
+        routes: &radio::Routes,
+        selected: &Slot,
+    ) -> Result<Active> {
+        ensure!(
+            plan.manual
+                .as_ref()
+                .is_some_and(|(name, slot)| name == &self.name && *slot == self.slot)
+                && self.slot == Some(selected.id)
+                && self.key.as_ref() == (selected.id > 1).then_some(selected)
+                && self.key == plan.expected_key
+                && self.plate == plan.plate
+                && self.driver != Some(true),
+            "The active local profile changed"
+        );
+        let link = radio::controls(plan.pid, routes)?;
+        let mut live = Active::overlay(link, self.slot, self.plate, None)?;
+        ensure!(
+            !live.driver && live.key == self.key,
+            "The active mouse profile changed"
+        );
+        live.guard()?;
+        Ok(live)
+    }
+
+    /// Capture only controls already active on the departing slot. A
+    /// different value means ownership was lost before the game began.
+    pub fn suspend(
+        &self,
+        plan: Plan,
+        routes: &radio::Routes,
+        selected: &Slot,
+    ) -> Result<Suspended> {
+        let mut live = self.checked_target(&plan, routes, selected)?;
+        let mut matched = BTreeMap::new();
+        let mut owned = 0;
+        for key in &plan.keys {
+            let target = Target {
+                pid: plan.pid,
+                id: key.id,
+                shift: key.shift,
+            };
+            let current = target.read(&mut live.link)?;
+            let report = key.report(&mut live.link, &mut matched)?;
+            ensure!(
+                key_action(current) == key_action(report),
+                "The assignment changed outside UnSynapsed"
+            );
+            if let Some(change) = self.buttons.iter().find(|c| c.target == target) {
+                ensure!(
+                    key_action(change.new) == key_action(report),
+                    "The active local profile changed"
+                );
+                change.check_original(&mut live.link)?;
+                owned += 1;
+            }
+        }
+        ensure!(
+            owned == self.buttons.len(),
+            "The active local profile changed"
+        );
+        ensure!(
+            match self.dpi {
+                Some(dpi) => dpi.still_applied(&mut live.link, plan.dpi)?,
+                None => plan.dpi.is_none(),
+            },
+            "The active mouse profile changed"
+        );
+        live.guard()?;
+        Ok(Suspended {
+            plan,
+            previous: self.clone(),
+        })
+    }
+
     pub(super) fn changed_buttons(&self) -> usize {
         self.buttons.len()
     }

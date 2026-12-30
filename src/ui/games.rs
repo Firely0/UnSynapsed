@@ -2,14 +2,17 @@ use super::file_browser::{Browser, Kind};
 use super::*;
 mod audio;
 mod covers;
+mod devices;
+pub(super) use devices::{Browse, Source, profile_linked};
 mod gallery;
+mod inputs;
 mod lighting;
 mod scan;
 mod slots;
 use crate::{
     catalog::PRODUCTS,
     games::{Game, Monitor},
-    worker::profiles::Switched,
+    worker::profiles::{Overlay, Switched},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -45,6 +48,7 @@ struct Held {
     pid: u16,
     original: Slot,
     selected: Slot,
+    overlay: Option<Box<Overlay>>,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -61,10 +65,14 @@ pub(super) struct State {
     covers: covers::Cache,
     view: gallery::View,
     order: gallery::Order,
+    profile: Option<devices::Filter>,
     // Exactly one opportunity per activation, even if a user subsequently changes
     // profile. A failed switch is never retried in a background loop.
     requested: BTreeMap<u16, (String, u16, Slot)>,
     held: BTreeMap<u16, Held>,
+    // The return still needs its approval checks while the switch queue
+    // drains. A later manual choice or disconnect revokes it.
+    returning: BTreeMap<u16, Box<Overlay>>,
     overridden: BTreeMap<u16, BTreeSet<String>>,
 }
 impl State {
@@ -161,10 +169,26 @@ impl State {
     pub(super) fn disconnected(&mut self, pid: u16) {
         // A replacement on the same route might reuse every slot number.
         self.held.retain(|_, h| h.pid != pid);
+        self.returning.retain(|_, overlay| {
+            if overlay.plan().pid == pid {
+                overlay.revoke();
+                return false;
+            }
+            true
+        });
         self.draft.slots.disconnected(pid);
+    }
+    pub(super) fn pending_overlay(&self, model: u16) -> Option<&Overlay> {
+        self.returning.get(&model).map(Box::as_ref)
+    }
+    pub(super) fn end_return(&mut self, model: u16) {
+        if let Some(overlay) = self.returning.remove(&model) {
+            overlay.revoke();
+        }
     }
     pub(super) fn manual(&mut self, model: u16) {
         self.held.remove(&model);
+        self.end_return(model);
         if !self.active.is_empty() {
             self.overridden
                 .insert(model, self.active.iter().cloned().collect());
@@ -172,18 +196,23 @@ impl State {
     }
     pub(super) fn confirmed(&mut self, s: &Selection, r: &Switched) {
         if matches!(s.origin, Origin::Game(_)) {
-            let initial = self
+            self.end_return(s.model);
+            let earlier = self
                 .held
                 .remove(&s.model)
-                .filter(|h| h.pid == s.pid && h.selected == r.previous)
-                .map_or_else(|| r.previous.clone(), |h| h.original);
-            if initial != r.selected {
+                .filter(|h| h.pid == s.pid && h.selected == r.previous);
+            let (initial, overlay) = match earlier {
+                Some(held) => (held.original, held.overlay),
+                None => (r.previous.clone(), r.overlay.clone()),
+            };
+            if initial != r.selected || overlay.is_some() {
                 self.held.insert(
                     s.model,
                     Held {
                         pid: s.pid,
                         original: initial,
                         selected: r.selected.clone(),
+                        overlay,
                     },
                 );
             }
@@ -222,9 +251,13 @@ impl State {
                                 && s.device_slot().matches(&h.original)
                         })
                     {
+                        if let Some(overlay) = h.overlay {
+                            self.returning.insert(model, overlay);
+                        }
                         actions.push(Selection {
                             origin: Origin::Restore,
                             from: Some(h.selected),
+                            slot: h.original,
                             ..previous.clone()
                         });
                     }
@@ -258,6 +291,9 @@ impl State {
                         })
                         .map(|s| s.name.clone())
                         .unwrap_or_default();
+                    if let Some(overlay) = h.overlay {
+                        self.returning.insert(model, overlay);
+                    }
                     actions.push(Selection {
                         model,
                         pid: p.pid,
@@ -490,6 +526,12 @@ impl App {
             .collect();
         let mut games = self.game_links().clone();
         let lighting = lighting::choices(self, &self.games.draft.rule);
+        let rule = &self.games.draft.rule;
+        let input_error = if rule.local_inputs().nth(1).is_some() {
+            self.linked_plan(rule).err()
+        } else {
+            None
+        };
         let mut save = false;
         let mut remove = false;
         let mut forget = false;
@@ -575,38 +617,16 @@ impl App {
                     ui.separator();
                     overline(ui, tr("LOCAL PROFILES"));
                     caption(ui, tr("Switch supported inputs when this program has focus. No onboard slot required."));
-                    let old_keyboard = d.rule.keyboard.clone();
-                    let old_mouse = d.rule.mouse.clone();
-                    for (label, profiles, key) in [
-                        (tr("Keyboard or keypad"), &keyboard_profiles, &mut d.rule.keyboard),
-                        (tr("Mouse"), &mouse_profiles, &mut d.rule.mouse),
-                    ] {
-                        if profiles.is_empty() && key.is_none() {
-                            continue;
-                        }
-                        ui.label(label);
-                        let title = |k: &crate::games::LocalKeys| format!("{} · {}", device_name(k.model), k.profile);
-                        ComboBox::from_id_salt(("game-local", label))
-                            .width(320.0f32.min(ui.available_width()))
-                            .truncate()
-                            .selected_text(key.as_ref().map_or_else(|| tr("None").into(), title))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(key, None, tr("None"));
-                                for k in profiles {
-                                    ui.selectable_value(key, Some(k.clone()), title(k));
-                                }
-                            });
-                    }
-                    lighting::follow_selection(&lighting, &mut d.rule, old_keyboard.as_ref(), false);
-                    lighting::follow_selection(&lighting, &mut d.rule, old_mouse.as_ref(), true);
-                    if old_mouse != d.rule.mouse {
-                        d.rule.local_dpi = false;
-                    }
+                    let changed = inputs::show(ui, &mut d.rule, &keyboard_profiles, &mouse_profiles, &lighting);
+                    let was_dpi = d.rule.local_dpi;
                     if let Some((_, [x,y])) = sensitivities.iter().find(|(k,_)| Some(*k) == d.rule.mouse.as_ref()) {
                         let value = if x == y { x.to_string() } else { format!("{x} × {y}") };
                         ui.checkbox(&mut d.rule.local_dpi, trf!("Use {0} DPI while focused", value));
                     } else if d.rule.local_dpi {
                         ui.checkbox(&mut d.rule.local_dpi, tr("Use profile DPI while focused (unavailable)"));
+                    }
+                    if !changed && was_dpi == d.rule.local_dpi && let Some(error) = &input_error {
+                        ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
                     }
                     if d.rule.local_inputs().next().is_some() {
                         caption(ui, tr("Choose the full program path. After saving, review and enable the mappings in Linked Games. You can remember them between restarts."));
@@ -724,53 +744,6 @@ impl App {
             self.request_slots(reader);
         }
     }
-    pub(super) fn linked_devices(&mut self, ui: &mut Ui) {
-        let mut pick = None;
-        self.linked_key_panel(ui);
-        card(ui, |ui| {
-            heading(ui, tr("Linked profiles"));
-            if self.games.monitor.failed {
-                ui.label(tr("Program detection unavailable. Links are paused."));
-            }
-            for (name, rule) in self.game_links().iter().filter(|(_, rule)| !rule.removed) {
-                ui.horizontal_wrapped(|ui| {
-                    if command(ui, rule.title(name))
-                        .on_hover_text(rule.executable(name))
-                        .clicked()
-                    {
-                        pick = Some(Some(name.clone()));
-                    }
-                    if self.games.in_focus(name, rule) {
-                        ui.colored_label(GREEN, tr("In focus"));
-                    } else if self.games.monitor.running.contains(name) {
-                        ui.colored_label(GREEN, tr("Running"));
-                    }
-                    for n in rule.scenes.values().collect::<BTreeSet<_>>() {
-                        ui.label(trf!("Lighting · {0}", n));
-                    }
-                    for (target, name) in &rule.profile_lighting {
-                        ui.label(trf!(
-                            "{0} lighting · {1}",
-                            studio::output_name(*target),
-                            name
-                        ));
-                    }
-                    for k in rule.local_inputs() {
-                        ui.label(format!("{} · {}", device_name(k.model), k.profile));
-                    }
-                    for (&model, key) in &rule.devices {
-                        ui.label(trf!("{0} · Slot {1}", device_name(model), key.id));
-                    }
-                });
-            }
-            if command(ui, tr("Add game or program")).clicked() {
-                pick = Some(None);
-            }
-        });
-        if let Some(name) = pick {
-            self.edit_game(name);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -832,6 +805,7 @@ mod tests {
         state.confirmed(
             action,
             &Switched {
+                overlay: None,
                 previous: pick(from).slot,
                 selected: action.slot.clone(),
                 active: crate::worker::profiles::Active::Mouse(Box::default()),
@@ -1001,6 +975,7 @@ mod tests {
                 state.confirmed(
                     action,
                     &Switched {
+                        overlay: None,
                         previous,
                         selected: action.device_slot(),
                         active: crate::worker::profiles::Active::Mouse(Box::default()),

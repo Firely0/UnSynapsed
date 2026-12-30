@@ -53,6 +53,15 @@ pub fn device_scoped() -> bool {
     }
 }
 
+/// Review the actual connection even for an ordinary keyboard mapping.
+/// The arrival protects running sessions. Only its persistent identity and
+/// optional child slot enter the local approval digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputSource {
+    arrival: crate::catalog::units::Unit,
+    child: Option<(u16, usize, u8)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub live_dpi: Option<(u16, [u16; 2])>,
@@ -72,8 +81,10 @@ pub struct Config {
     block: Block,
     #[cfg(target_os = "linux")]
     keyboard: Option<u16>,
-    #[cfg(target_os = "linux")]
+    // The owning connection disambiguates layer changes on every platform,
+    // and the physical USB source of a reviewed Wayland input.
     owners: BTreeMap<u8, u16>,
+    connections: BTreeMap<u16, InputSource>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Activation {
@@ -82,6 +93,38 @@ struct Activation {
 }
 
 impl Config {
+    pub fn bind_input(
+        &mut self,
+        pid: u16,
+        arrival: crate::catalog::units::Unit,
+        child: Option<(u16, &crate::pairing::Inventory)>,
+    ) -> Result<()> {
+        ensure!(
+            self.includes(pid) && !self.connections.contains_key(&pid),
+            "Choose one input profile per device."
+        );
+        let child = match child {
+            Some((id, inventory)) => {
+                let Some((slot, count)) = inventory
+                    .awake_slot(id)
+                    .filter(|_| inventory.receiver == arrival.pid)
+                else {
+                    anyhow::bail!("The selected device changed. Refresh the device list.");
+                };
+                Some((id, slot, count))
+            }
+            None => {
+                ensure!(
+                    arrival.pid == pid,
+                    "The selected device changed. Refresh the device list."
+                );
+                None
+            }
+        };
+        self.connections.insert(pid, InputSource { arrival, child });
+        Ok(())
+    }
+
     /// Only the digest is stored. The routing and compiled programs include
     /// both layers, playback modes and the expanded steps of nested macros.
     pub fn approval(&self, game: &crate::games::Game) -> Result<[u8; 32]> {
@@ -134,6 +177,22 @@ impl Config {
                 self.keyboard,
                 &self.owners,
                 bytes,
+            ))?
+        } else {
+            bytes
+        };
+        let bytes = if !self.connections.is_empty() || !game.additional_keyboards.is_empty() {
+            let connections: BTreeMap<_, _> = self
+                .connections
+                .iter()
+                .map(|(&pid, source)| (pid, (source.arrival.folder(), source.child)))
+                .collect();
+            serde_json::to_vec(&(
+                "linked-sources-v1",
+                &game.additional_keyboards,
+                connections,
+                &self.owners,
+                digest(&SHA256, &bytes).as_ref(),
             ))?
         } else {
             bytes
@@ -691,6 +750,8 @@ impl Session {
             block: effective.block,
             #[cfg(target_os = "linux")]
             keyboard: effective.keyboard,
+            #[cfg(target_os = "linux")]
+            owners: effective.owners.clone(),
             ..Config::default()
         };
         let keys = if self.typing {

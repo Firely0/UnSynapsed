@@ -491,6 +491,7 @@ fn dedicated_switch_must_reach_the_verified_slot_and_private_fields_never_leave_
     app.snap.slot = 1;
     let target = Slot::named(3, "private-firmware-label");
     let job = Job::Switch(Switch {
+        overlay: None,
         pid: WIRED,
         target: target.clone(),
         from: app.snap.active_key(),
@@ -514,6 +515,7 @@ fn dedicated_switch_must_reach_the_verified_slot_and_private_fields_never_leave_
         write: None,
         status: None,
         reply: Reply::Switched(Ok(Switched {
+            overlay: None,
             selected: target.clone(),
             previous: app.snap.active_key().unwrap(),
             active: Active::Mouse(Box::new(after.clone())),

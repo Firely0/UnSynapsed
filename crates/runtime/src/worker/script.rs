@@ -3,6 +3,48 @@
 use super::*;
 use crate::catalog::units::Unit;
 
+/// Exercise the real handover against a synthetic factory slot. The only
+/// permitted write is live DPI. No worker, discovery or device handle.
+pub fn same_slot_overlay(unit: Unit, ticket: profiles::Switch) -> Result<profiles::Switched> {
+    use crate::link::{Link, Transport};
+    use std::{cell::RefCell, rc::Rc};
+    use unsynapsed_engine::simulation::{mock_with_inventory, with_control_links};
+    struct Shared(Rc<RefCell<Box<dyn Transport>>>);
+    impl Transport for Shared {
+        fn send(&mut self, bytes: &[u8; 90]) -> Result<()> {
+            assert!(bytes[7] >= 128 || bytes[6..9] == [4, 5, 0]);
+            self.0.borrow_mut().send(bytes)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.borrow_mut().recv()
+        }
+    }
+    let pid = ticket.pid;
+    assert_eq!(pid, 0xa7);
+    assert_eq!(ticket.target.id, 1);
+    let mut worker = Session {
+        usb: vec![pid],
+        arrivals: [(pid, unit)].into(),
+        ..Default::default()
+    };
+    let io = Rc::new(RefCell::new(mock_with_inventory().io));
+    let count = if ticket.from.is_none() { 4 } else { 2 };
+    let links = (0..count)
+        .map(|_| Link {
+            pid,
+            io: Box::new(Shared(io.clone())),
+        })
+        .collect();
+    with_control_links(links, || {
+        if ticket.from.is_none() {
+            let plan = ticket.overlay.as_ref().unwrap().plan().clone();
+            side_buttons::Request { plan, focus: None }
+                .apply(&worker.radios, &mut worker.extra.local)?;
+        }
+        worker.switch_profile(ticket)
+    })
+}
+
 pub struct Script {
     pub(super) commands: Receiver<Message>,
     replies: Sender<Delivery>,
