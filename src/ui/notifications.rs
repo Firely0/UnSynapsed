@@ -34,7 +34,7 @@ impl Options {
                 ui.checkbox(&mut self.profiles, tr("Profile changes"));
                 ui.checkbox(&mut self.scenes, tr("Lighting scene changes"));
                 ui.checkbox(&mut self.dpi, tr("DPI changes"));
-                ui.checkbox(&mut self.battery, tr("Low battery and fully charged"));
+                ui.checkbox(&mut self.battery, tr("Low battery (10%) and fully charged"));
                 if !tray {
                     caption(
                         ui,
@@ -95,7 +95,13 @@ impl State {
             self.queue(pid, Kind::Dpi, text);
         }
     }
-    fn battery(&mut self, pid: u16, level: u8, charging: bool) {
+    fn battery(&mut self, pid: u16, level: u8, charge: crate::catalog::Charge) {
+        // A missing optional report must not invent an unplug or erase
+        // the previous crossing. Level-only mice can still warn on level.
+        let charging = match charge {
+            crate::catalog::Charge::Unavailable => return,
+            _ => charge.active() == Some(true),
+        };
         let Some((old, was_charging)) = self.power.insert(pid, (level, charging)) else {
             return;
         };
@@ -279,7 +285,7 @@ mod tests {
     fn no_startup_or_reconnect_notices_and_rapid_dpi_steps_are_combined() {
         let mut n = State::default();
         n.slot(9, 1, "First");
-        n.battery(9, 90, true);
+        n.battery(9, 90, crate::catalog::Charge::Known(true));
         n.dpi(9, 1, [800; 2]);
         assert!(n.pending.is_empty());
         n.dpi(9, 1, [1000; 2]);
@@ -297,7 +303,7 @@ mod tests {
         );
         n.disconnected(9);
         n.slot(9, 4, "New");
-        n.battery(9, 8, false);
+        n.battery(9, 8, crate::catalog::Charge::Known(false));
         assert!(n.pending.is_empty());
     }
     #[test]
@@ -313,17 +319,40 @@ mod tests {
         );
     }
     #[test]
+    fn battery_notices_wait_for_a_confirmed_state_where_available() {
+        use crate::catalog::Charge;
+        let mut n = State::default();
+        n.battery(1, 11, Charge::Known(false));
+        n.battery(1, 10, Charge::Unavailable);
+        n.battery(1, 9, Charge::Fast);
+        n.battery(1, 8, Charge::Unavailable);
+        n.battery(2, 11, Charge::LevelOnly);
+        assert!(n.pending.is_empty());
+        n.battery(1, 7, Charge::Known(false));
+        n.battery(2, 10, Charge::LevelOnly);
+        assert_eq!(n.pending.len(), 2);
+        n.pending.clear();
+        n.battery(1, 5, Charge::Unavailable);
+        n.battery(1, 5, Charge::Known(false));
+        n.battery(2, 5, Charge::LevelOnly);
+        n.battery(1, 99, Charge::FullCurrent);
+        n.battery(1, 100, Charge::Unavailable);
+        assert!(n.pending.is_empty());
+        n.battery(1, 100, Charge::FullCurrent);
+        assert_eq!(n.pending[&(Some(1), Kind::Battery)].1, "Fully charged");
+    }
+    #[test]
     fn battery_notices_arrive_only_at_threshold_crossings() {
         let mut n = State::default();
-        n.battery(9, 11, false);
-        n.battery(9, 10, false);
-        n.battery(9, 9, false);
+        n.battery(9, 11, crate::catalog::Charge::Known(false));
+        n.battery(9, 10, crate::catalog::Charge::Known(false));
+        n.battery(9, 9, crate::catalog::Charge::Known(false));
         assert_eq!(n.pending[&(Some(9), Kind::Battery)].1, "Low battery · 10%");
         n.pending.clear();
-        n.battery(9, 99, true);
-        n.battery(9, 100, true);
-        n.battery(9, 100, false);
-        n.battery(9, 100, true);
+        n.battery(9, 99, crate::catalog::Charge::Known(true));
+        n.battery(9, 100, crate::catalog::Charge::Known(true));
+        n.battery(9, 100, crate::catalog::Charge::Known(false));
+        n.battery(9, 100, crate::catalog::Charge::Known(true));
         assert_eq!(n.pending[&(Some(9), Kind::Battery)].1, "Fully charged");
     }
 }

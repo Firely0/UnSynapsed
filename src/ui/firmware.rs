@@ -129,6 +129,10 @@ impl State {
     pub(super) fn stopped(&mut self, reason: &str) {
         if self.reading.take().is_some() {
             self.read_failed(reason.into());
+        } else if let Some(previous) = &mut self.installed {
+            // An idle worker can fail after a successful read, including
+            // while a manual website request is still in flight.
+            previous.live = false;
         }
     }
 }
@@ -205,6 +209,24 @@ fn comparison(
 }
 
 impl App {
+    fn firmware_readable(&self, selected: Target) -> bool {
+        !self.stopped
+            && !self.hardware.inventory_failed()
+            && selected.readable()
+            && self.firmware.target == Some(selected)
+            && target(&self.hardware, selected.pid) == selected
+            && self.hardware.connected_models().contains(&selected.pid)
+            && self.firmware.unit.is_some_and(|unit| {
+                !unit.bluetooth
+                    && unit.pid == selected.transport()
+                    && self.hardware.arrivals.get(&unit.pid) == Some(&unit)
+                    && self
+                        .devices
+                        .current
+                        .is_none_or(|(active, _)| active == unit)
+            })
+    }
+
     pub(super) fn retain_firmware_target(&mut self) {
         let retained = self.firmware.target.filter(|previous| {
             self.hardware.connected_models().contains(&previous.pid)
@@ -292,9 +314,7 @@ impl App {
             ui.separator();
             let wait = publication::cooldown_remaining(p.model);
             let ready = !self.firmware.busy() && self.pending.is_none() && !self.pair.busy();
-            let readable = selected.readable()
-                && !self.stopped
-                && self.firmware.unit.is_some_and(|u| !u.bluetooth);
+            let readable = self.firmware_readable(selected);
             let check = if available {
                 let label = if wait > 0 {
                     ui.ctx()
@@ -344,8 +364,15 @@ impl App {
             if self.firmware.busy() {
                 caption(ui, tr("Checking firmware…"));
             }
-            if !readable {
+            if self.stopped {
+                caption(
+                    ui,
+                    tr("Device worker stopped. Reopen UnSynapsed to reconnect."),
+                );
+            } else if !selected.readable() {
                 caption(ui, tr("This connection does not report firmware"));
+            } else if !readable {
+                caption(ui, tr("Reconnect the device and try again."));
             }
             if let Some(url) = guide {
                 self.website_link(ui, tr("Razer firmware updater guide"), url);
@@ -407,6 +434,7 @@ impl App {
             .filter(|r| r.current(timestamp) && applicable && state.lookup_error.is_none())
             .and_then(|r| r.value.guide.clone());
         let compare = guide.is_some()
+            && self.firmware_readable(selected)
             && !state.busy()
             && state.read_error.is_none()
             && state
@@ -748,6 +776,41 @@ mod tests {
         let cached = draw(&mut app);
         assert!(cached.contains("1.0.0.2") && !cached.contains("Update available"));
         assert!(!cached.contains("Razer firmware updater guide") && !app.firmware.busy());
+
+        let (tx, rx) = channel();
+        app.firmware.incoming = Some(rx);
+        app.worker_stopped();
+        assert!(!app.firmware.installed.as_ref().unwrap().live);
+        assert!(app.firmware.read_error.is_none());
+        let mut fresh = app.firmware.reference.take().unwrap();
+        fresh.live = true;
+        assert!(tx.send(Ok(fresh)).is_ok());
+        let stopped = draw(&mut app);
+        assert!(stopped.contains("Device worker stopped") && stopped.contains("Showing saved"));
+        assert!(!stopped.contains("Update available") && !stopped.contains("Matches Razer"));
+        assert!(!app.firmware_readable(t));
+
+        // Restoring transport access alone cannot upgrade history to a live read.
+        app.stopped = false;
+        assert!(app.firmware_readable(t));
+        assert!(!draw(&mut app).contains("Update available"));
+        app.firmware.installed = Some(reading());
+        assert!(draw(&mut app).contains("Update available"));
+        app.hardware
+            .arrivals
+            .insert(t.pid, Unit::new(t.pid, b"test", 2));
+        assert!(!app.firmware_readable(t));
+        app.hardware.arrivals.insert(t.pid, u);
+        app.firmware.reading = Some(request);
+        app.worker_stopped();
+        app.firmware
+            .installed(Some(request), t, Ok(Installed::default()));
+        assert!(app.firmware.read_error.is_some());
+        assert_eq!(
+            app.firmware.installed.as_ref().unwrap().value,
+            reading().value
+        );
+        assert!(!app.firmware.installed.as_ref().unwrap().live);
     }
 
     #[test]

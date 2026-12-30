@@ -381,9 +381,18 @@ fn full_threshold_range_and_local_cap_are_independent() {
     p.low = 85;
     link.apply(Area::Power, &p).unwrap();
     assert_eq!(link.snapshot(false).unwrap().profile.low, 85);
-    assert_eq!(p.desired(Some(80), false, false, ""), 125);
-    assert_eq!(p.desired(Some(80), true, false, ""), p.hz);
-    assert_eq!(p.desired(Some(90), false, false, ""), p.hz);
+    assert_eq!(
+        p.desired(Some(80), crate::catalog::Charge::Known(false), false, ""),
+        Some(125)
+    );
+    assert_eq!(
+        p.desired(Some(80), crate::catalog::Charge::Known(true), false, ""),
+        Some(p.hz)
+    );
+    assert_eq!(
+        p.desired(Some(90), crate::catalog::Charge::Known(false), false, ""),
+        Some(p.hz)
+    );
     p.low = 101;
     assert!(link.apply(Area::Power, &p).is_err());
 }
@@ -1268,6 +1277,49 @@ pub fn power_reports(read: impl Fn() -> (u8, u8, u8) + 'static) -> Link {
 }
 
 #[test]
+fn catalog_mouse_battery_preserves_levels_and_distinguishes_missing_status() {
+    use crate::catalog::{Charge, Control, PRODUCTS, Session};
+    for p in PRODUCTS
+        .values()
+        .filter(|p| p.family == "Mouse" && matches!(p.variant, "Main" | "Receiver"))
+    {
+        let Some(&Control::Battery(tx @ (0x1f | 0x3f | 0xff))) = p.battery_control() else {
+            continue;
+        };
+        let sample = move |raw, status: Option<u8>| {
+            let mut link = intercept(move |mouse, d| {
+                assert_eq!(d[1], tx);
+                assert_eq!(d[5..7], [2, 7]);
+                assert_eq!(d[8..10], [0, 0]);
+                let value = match d[7] {
+                    0x80 => raw,
+                    0x84 => {
+                        status.ok_or_else(|| anyhow::anyhow!("Charge temporarily unavailable"))?
+                    }
+                    _ => panic!("unexpected battery command"),
+                };
+                mouse.reply = response(d, &[0, value]);
+                Ok(())
+            });
+            link.pid = p.pid;
+            with_control_links(vec![link], || {
+                Session::default().battery(p.pid, &Default::default())
+            })
+            .unwrap()
+        };
+        let (level, charge) = sample(26, None);
+        assert_eq!(level, 10, "{:04X}", p.pid);
+        if charge == Charge::LevelOnly {
+            assert_eq!(sample(254, Some(1)), (99, Charge::LevelOnly));
+        } else {
+            assert_eq!(charge, Charge::Unavailable);
+            assert_eq!(sample(254, Some(4)), (99, Charge::Fast));
+            assert_eq!(sample(255, Some(0)), (100, Charge::Known(false)));
+        }
+    }
+}
+
+#[test]
 fn full_scale_and_charge_status_are_independent() {
     for (raw, status, expected) in [
         (255, 0, (100, false)),
@@ -1281,10 +1333,15 @@ fn full_scale_and_charge_status_are_independent() {
         (0, 1, (0, true)),
     ] {
         let mut link = power_reports(move || (raw, status, 1));
-        assert_eq!(link.power().unwrap(), expected);
+        let (level, charge) = link.power().unwrap();
+        assert_eq!((level, charge.active()), (expected.0, Some(expected.1)));
     }
     let mut invalid = power_reports(|| (255, 255, 2));
-    assert!(invalid.power().is_err());
+    assert_eq!(
+        invalid.power().unwrap(),
+        (100, crate::catalog::Charge::Unavailable)
+    );
+    assert!(invalid.charging().is_err());
     assert_eq!(invalid.on_dock(), None);
 }
 
@@ -1371,7 +1428,7 @@ fn charging_mouse_can_confirm_free_spin_after_a_transient_read_failure() {
         speed: 0,
         ..Profile::default()
     };
-    assert!(l.power().unwrap().1);
+    assert_eq!(l.power().unwrap().1.active(), Some(true));
     l.apply(Area::Wheel, &p).unwrap();
     assert_eq!(l.get(2, 0x30, 2, &[0]).unwrap(), [0, 1]);
 }

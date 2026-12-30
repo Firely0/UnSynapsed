@@ -426,9 +426,17 @@ impl Profile {
         }
         Ok(())
     }
-    pub fn desired(&self, battery: Option<u8>, charging: bool, full: bool, game: &str) -> u16 {
-        if self.eco && !charging && battery.is_some_and(|n| n <= self.low) {
-            return self.eco_hz.min(self.hz);
+    pub fn desired(
+        &self,
+        battery: Option<u8>,
+        charging: crate::catalog::Charge,
+        full: bool,
+        game: &str,
+    ) -> Option<u16> {
+        // Keep the confirmed rate while a low reading is missing its
+        // charge report. Neither applying nor lifting the cap is justified.
+        if self.eco && battery.is_some_and(|n| n <= self.low) && !charging.active()? {
+            return Some(self.eco_hz.min(self.hz));
         }
         let filter = self.games.trim();
         if self.smart
@@ -438,9 +446,9 @@ impl Profile {
                     .split(',')
                     .any(|s| !game.is_empty() && s.trim().eq_ignore_ascii_case(game)))
         {
-            self.game_hz
+            Some(self.game_hz)
         } else {
-            self.hz
+            Some(self.hz)
         }
     }
 }

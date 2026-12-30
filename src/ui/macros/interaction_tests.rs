@@ -1250,6 +1250,7 @@ fn wayland_save_draft_preserves_only_the_local_assignment() -> Result<()> {
             ])
             .env_clear()
             .env(ROOT, dir.path())
+            .env("TMPDIR", dir.path())
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_RUNTIME_DIR", dir.path())
@@ -1261,16 +1262,19 @@ fn wayland_save_draft_preserves_only_the_local_assignment() -> Result<()> {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(dir.path().join("UnSynapsed/library.json").is_file());
+        // The child's private test store is dropped when its thread exits.
+        assert!(dir.path().read_dir()?.next().is_none());
         return Ok(());
     };
     let mut h = viper_review(0xc1);
     let model = route(h.app.pid).model;
-    let path = PathBuf::from(root).join("UnSynapsed/library.json");
-    assert_eq!(Library::path(model)?, path);
+    let path = Library::path(model)?;
+    assert!(path.starts_with(PathBuf::from(root)));
+    assert!(path.ends_with("UnSynapsed/library.json"));
     std::fs::create_dir(path.parent().unwrap())?;
     h.app.library.save(model, &Library::default())?;
     h.click_text("SAVE DRAFT");
+    assert!(path.is_file());
     assert!(!h.app.product.assigning());
     assert!(h.app.pending.is_none() && h.app.global_links().is_empty());
     let library = Library::load(model)?;

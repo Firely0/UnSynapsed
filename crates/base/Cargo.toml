@@ -9,6 +9,10 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+# Keep default paths in test builds away from the real user library.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 directories.workspace = true

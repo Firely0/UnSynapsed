@@ -415,10 +415,10 @@ pub(super) fn battery(link: &mut Link) -> Result<Value> {
         layout(link.pid).is_some_and(Layout::has_battery),
         "Controller has no battery"
     );
-    let charging = match link.request(0, 7, 0x84, 2, &[0])?.as_slice() {
-        [0, 0 | 6] => false,
-        [0, 1 | 4 | 5] => true,
-        _ => bail!("Controller charging status unavailable"),
+    let charging = match link.request(0, 7, 0x84, 2, &[0]).as_deref() {
+        Ok([0, 0 | 6]) => super::Charge::Known(false),
+        Ok([0, 1 | 4 | 5]) => super::Charge::Known(true),
+        _ => super::Charge::Unavailable,
     };
     let [0, raw] = link.request(0, 7, 0x80, 2, &[0])?[..] else {
         bail!("Invalid controller battery response")

@@ -59,7 +59,7 @@ impl Session {
                 if remove {
                     self.forget_slot();
                     self.link = None;
-                    self.power = (None, false);
+                    self.power = (None, crate::catalog::Charge::Unavailable);
                 } else {
                     // The next scan invalidates changed connections. If the
                     // bind fails, an unchanged slot must not look like a new

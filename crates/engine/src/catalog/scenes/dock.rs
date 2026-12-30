@@ -3,7 +3,7 @@
 use super::{BTreeMap, Bank, PRODUCTS, Program, Unit, radio};
 use crate::pairing::{self, DOCK_PRO};
 
-const CHROMA: u16 = 0x007e;
+pub const CHROMA: u16 = 0x007e;
 pub fn supported(pid: u16) -> bool {
     matches!(pid, CHROMA | DOCK_PRO)
 }
@@ -23,26 +23,43 @@ fn chroma_mouse(pid: u16) -> bool {
         .is_some_and(|p| matches!(p.model, 0x7a | 0x7c | 0x86 | 0x8f))
 }
 
+/// The original dock has no radio of its own. A single compatible
+/// connection identifies the source of the percentage, not pin contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromaSource {
+    None,
+    Ambiguous,
+    Mouse(u16, Unit),
+}
+
+pub fn chroma_source(arrivals: &BTreeMap<u16, Unit>, separate: &[Unit]) -> ChromaSource {
+    if !arrivals.contains_key(&CHROMA) {
+        return ChromaSource::None;
+    }
+    if separate.iter().any(|unit| chroma_mouse(unit.pid)) {
+        return ChromaSource::Ambiguous;
+    }
+    let mut mice = arrivals.iter().filter(|(pid, _)| chroma_mouse(**pid));
+    match (mice.next(), mice.next()) {
+        (None, _) => ChromaSource::None,
+        (Some((&pid, &mouse)), None) => ChromaSource::Mouse(pid, mouse),
+        _ => ChromaSource::Ambiguous,
+    }
+}
+
 fn source(
     dock: u16,
     arrivals: &BTreeMap<u16, Unit>,
     separate: &[Unit],
     routes: &radio::Routes,
-    battery: &BTreeMap<u16, (u8, bool)>,
+    battery: &BTreeMap<u16, crate::catalog::Battery>,
 ) -> Option<Reading> {
     let port = *arrivals.get(&dock)?;
     let (mouse, port) = match dock {
-        CHROMA => {
-            if separate.iter().any(|unit| chroma_mouse(unit.pid)) {
-                return None;
-            }
-            let mut mice = arrivals.iter().filter(|(pid, _)| chroma_mouse(**pid));
-            let (&pid, &mouse) = mice.next()?;
-            if mice.next().is_some() {
-                return None;
-            }
-            (pid, mouse)
-        }
+        CHROMA => match chroma_source(arrivals, separate) {
+            ChromaSource::Mouse(pid, mouse) => (pid, mouse),
+            _ => return None,
+        },
         DOCK_PRO => {
             // A paired route is stronger evidence than the last connected
             // mouse. Never borrow a nearby receiver's battery.
@@ -66,7 +83,7 @@ pub fn available(
     arrivals: &BTreeMap<u16, Unit>,
     separate: &[Unit],
     routes: &radio::Routes,
-    battery: &BTreeMap<u16, (u8, bool)>,
+    battery: &BTreeMap<u16, crate::catalog::Battery>,
 ) -> bool {
     source(dock, arrivals, separate, routes, battery).is_some()
 }
@@ -106,7 +123,7 @@ impl Bank {
         arrivals: &BTreeMap<u16, Unit>,
         separate: &[Unit],
         routes: &radio::Routes,
-        battery: &BTreeMap<u16, (u8, bool)>,
+        battery: &BTreeMap<u16, crate::catalog::Battery>,
     ) {
         self.2.clear();
         for dock in [CHROMA, DOCK_PRO] {
@@ -145,9 +162,21 @@ mod tests {
         let unit = |pid| Unit::new(pid, b"usb", 1);
         let mut ports = BTreeMap::from([(CHROMA, unit(CHROMA)), (DOCK_PRO, unit(DOCK_PRO))]);
         let routes = radio::Routes::from([(0xab, DOCK_PRO)]);
-        let mut levels = BTreeMap::from([(0x7b, (4, false)), (0xab, (81, true))]);
+        let mut levels = BTreeMap::from([
+            (0x7b, (4, crate::catalog::Charge::Known(false))),
+            (0xab, (81, crate::catalog::Charge::Known(true))),
+        ]);
         assert!(!available(CHROMA, &ports, &[], &routes, &levels));
+        assert_eq!(chroma_source(&ports, &[]), ChromaSource::None);
         ports.insert(0x7b, unit(0x7b));
+        assert_eq!(
+            chroma_source(&ports, &[]),
+            ChromaSource::Mouse(0x7b, unit(0x7b))
+        );
+        assert_eq!(
+            chroma_source(&ports, &[unit(0x7b)]),
+            ChromaSource::Ambiguous
+        );
         assert_eq!(
             source(CHROMA, &ports, &[], &routes, &levels).unwrap().level,
             4
@@ -166,11 +195,12 @@ mod tests {
             &levels
         ));
         assert!(!available(CHROMA, &ports, &[unit(0x90)], &routes, &levels));
-        levels.insert(0x7b, (101, true));
+        levels.insert(0x7b, (101, crate::catalog::Charge::Known(true)));
         assert!(!available(CHROMA, &ports, &[], &routes, &levels));
-        levels.insert(0x7b, (0, true));
+        levels.insert(0x7b, (0, crate::catalog::Charge::Known(true)));
         assert!(available(CHROMA, &ports, &[], &routes, &levels));
         ports.insert(0x90, unit(0x90));
+        assert_eq!(chroma_source(&ports, &[]), ChromaSource::Ambiguous);
         assert!(!available(CHROMA, &ports, &[], &routes, &levels));
     }
 }

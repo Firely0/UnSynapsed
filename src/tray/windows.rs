@@ -531,6 +531,9 @@ mod tests {
         let row = Item {
             pid: 1,
             unit: None,
+            arrival: crate::catalog::units::Unit::new(1, b"mouse", 1),
+            child: None,
+            generation: 0,
             connection: 1,
             device: "Mouse".into(),
             title: "Work & Play".into(),

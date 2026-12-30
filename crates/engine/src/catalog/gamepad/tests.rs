@@ -243,7 +243,10 @@ pub(in crate::catalog) fn check_route(product: &Product) {
     assert_eq!(rows.len(), product.controls.len());
     assert!(!rows.is_empty() && state.borrow().writes.is_empty());
     if product.variant == "Receiver" {
-        assert!(rows.contains(&(Control::Battery(0), Ok(Value::Battery(50, true)))));
+        assert!(rows.contains(&(
+            Control::Battery(0),
+            Ok(Value::Battery(50, crate::catalog::Charge::Known(true)))
+        )));
         assert!(!rows.iter().any(|(c, _)| c.live_only()));
     }
     assert!(rows.iter().any(|(_, v)| matches!(v, Ok(Value::Polling(_)))));

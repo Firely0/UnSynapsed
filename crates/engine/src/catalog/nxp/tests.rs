@@ -150,7 +150,10 @@ fn every_serial_field_has_a_bounded_payload_and_preserves_its_neighbour() {
     let (h, rows) = Headset::inspect(&mut s, 0x52c).unwrap();
     assert_eq!(rows.len(), 8);
     assert!(rows.iter().all(|(_, v)| v.is_ok()), "{rows:?}");
-    assert_eq!(rows[0].1, Ok(Value::Battery(86, true)));
+    assert_eq!(
+        rows[0].1,
+        Ok(Value::Battery(86, crate::catalog::Charge::Known(true)))
+    );
     assert_eq!(rows[1].1, Ok(Value::NxpLight(Effect::Static([1, 2, 3]))));
     assert!(s.input.is_empty());
     s.prepare();

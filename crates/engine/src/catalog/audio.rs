@@ -842,10 +842,23 @@ mod tests {
             let mut session = Session::from_controls(link, vec![], None);
             session.battery(0x57d, &Default::default())
         };
-        assert_eq!(read(true, 0, Some(1)).unwrap(), (0, true));
-        assert_eq!(read(true, 100, Some(5)).unwrap(), (100, true));
-        for charge in [None, Some(0), Some(255)] {
-            assert_eq!(read(true, 74, charge).unwrap(), (74, false));
+        assert_eq!(
+            read(true, 0, Some(1)).unwrap(),
+            (0, crate::catalog::Charge::Known(true))
+        );
+        assert_eq!(
+            read(true, 100, Some(5)).unwrap(),
+            (100, crate::catalog::Charge::Known(true))
+        );
+        assert_eq!(
+            read(true, 74, Some(0)).unwrap(),
+            (74, crate::catalog::Charge::Known(false))
+        );
+        for charge in [None, Some(255)] {
+            assert_eq!(
+                read(true, 74, charge).unwrap(),
+                (74, crate::catalog::Charge::Unavailable)
+            );
         }
         assert!(read(true, 255, Some(1)).is_err());
         assert!(read(false, 85, None).is_err());

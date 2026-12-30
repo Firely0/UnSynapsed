@@ -12,7 +12,8 @@ mod audio;
 pub mod audio_presence;
 pub mod backlight;
 pub mod bands;
-mod battery;
+pub(crate) mod battery;
+pub use battery::{Battery, Charge};
 pub mod ble;
 pub mod buttons;
 pub mod calibration;
@@ -308,7 +309,7 @@ pub enum Value {
     WheelLevel(u8),
     SwitchOptimization(bool),
     Polling(u16),
-    Battery(u8, bool),
+    Battery(u8, Charge),
     Brightness(u8),
     Effect(u8, [u8; 3]),
     Preset(presets::Preset),
@@ -484,9 +485,10 @@ impl Value {
             }
             .into(),
             Self::Polling(rate) => format!("{rate} Hz"),
-            Self::Battery(level, charging) => {
-                format!("{level}%{}", if charging { " • charging" } else { "" })
-            }
+            Self::Battery(level, charge) => charge.label().map_or_else(
+                || format!("{level}%"),
+                |label| format!("{level}% • {label}"),
+            ),
             Self::EarbudLevels(levels) => {
                 Self::earbud_display(levels, ["Left", "Right", "Unavailable"])
             }
@@ -2054,38 +2056,9 @@ impl Control {
                 let &[0, level @ 0..=100] = l.request(tx, 7, 0x80, 2, &[0])?.as_slice() else {
                     bail!("Invalid headset battery percentage");
                 };
-                // The percentage and charging indicator are independent.
-                // Show a bolt only for a confirmed charging state. A failed
-                // second GET must not discard the valid level we just read.
-                let charging = matches!(
-                    l.request(tx, 7, 0x84, 2, &[0]).as_deref(),
-                    Ok([0, 1 | 4 | 5])
-                );
-                Value::Battery(level, charging)
+                Value::Battery(level, battery::headset_charge(l, tx))
             }
-            Self::Battery(tx) => {
-                let level = l.request(tx, 7, 0x80, 2, &[])?;
-                ensure!(level.len() == 2, "Invalid battery level");
-                // These models expose charge_level only. OpenRazer's
-                // razermouse_driver also skips the is_charging query here.
-                let charging = match l.pid {
-                    0x570 | 0x5a2 => {
-                        ensure!(level[0] == 0, "Invalid Clio battery selector");
-                        match l.request(tx, 7, 0x84, 2, &[0])?.as_slice() {
-                            [0, 0] => false,
-                            [0, 1 | 4 | 5] => true,
-                            _ => bail!("Unknown Clio charging status"),
-                        }
-                    }
-                    0x62 | 0x83 | 0x94 | 0x9c | 0xb4 | 0xb8 | 0xb9 | 0xd3 | 0xd4 | 0xe0 => false,
-                    _ => {
-                        let b = l.request(tx, 7, 0x84, 2, &[])?;
-                        ensure!(b.len() == 2 && b[1] <= 1, "Invalid charging status");
-                        b[1] == 1
-                    }
-                };
-                Value::Battery(((u16::from(level[1]) * 100 + 127) / 255) as u8, charging)
-            }
+            Self::Battery(tx) => battery::conventional(l, tx)?,
             Self::Kraken { .. } => bail!("Expected the headset interface"),
             Self::Cooler(_) | Self::Radiator | Self::Pump | Self::CoolingLights => {
                 bail!("Read the Hanbo controller directly")
@@ -3026,13 +2999,9 @@ impl Session {
     }
     /// Status reads must not replace the handle or values used to validate
     /// an edit. Reuse the open device when it is already being configured.
-    pub fn battery(
-        &mut self,
-        pid: u16,
-        routes: &crate::pairing::radio::Routes,
-    ) -> Result<(u8, bool)> {
+    pub fn battery(&mut self, pid: u16, routes: &crate::pairing::radio::Routes) -> Result<Battery> {
         if nxp::known(pid) {
-            return nxp::battery(pid);
+            return nxp::battery(pid).map(|(n, c)| (n, Charge::Known(c)));
         }
         if sound::has_battery(pid) {
             return sound::battery(
@@ -3041,7 +3010,8 @@ impl Session {
                     Some(SpecialSession::Sound(session)) => Some(session),
                     _ => None,
                 },
-            );
+            )
+            .map(|(n, c)| (n, Charge::Known(c)));
         }
         let model = PRODUCTS.get(&pid).context("Unregistered battery")?;
         let control = model.battery_control().context("No battery control")?;
@@ -5062,7 +5032,7 @@ mod tests {
             let mut l = fake(pid);
             assert_eq!(
                 Control::Battery(31).read(&mut l).unwrap(),
-                Value::Battery(63, true)
+                Value::Battery(63, crate::catalog::Charge::Known(true))
             );
             Control::SilenceTimeout
                 .change(&mut l, Value::Sleep(900), Value::Sleep(1800))
@@ -5102,7 +5072,10 @@ mod tests {
                 Control::PlaybackEq,
                 Ok(Value::SpeakerEq(speakers::Curve::Game))
             )));
-            assert!(rows.contains(&(Control::Battery(31), Ok(Value::Battery(100, true)))));
+            assert!(rows.contains(&(
+                Control::Battery(31),
+                Ok(Value::Battery(100, crate::catalog::Charge::Known(true)))
+            )));
             assert!(rows.contains(&(Control::SilenceDetection, Ok(Value::Toggle(true)))));
             assert!(rows.contains(&(Control::SilenceTimeout, Ok(Value::Sleep(1200)))));
             assert!(writes.borrow().is_empty());
@@ -5160,7 +5133,10 @@ mod tests {
             let rows = read_controls(p, &mut link);
             assert_eq!(rows.len(), 8);
             assert!(rows.iter().all(|(_, r)| r.is_ok()), "{rows:?}");
-            assert!(rows.contains(&(Control::Battery(31), Ok(Value::Battery(63, true)))));
+            assert!(rows.contains(&(
+                Control::Battery(31),
+                Ok(Value::Battery(63, crate::catalog::Charge::Known(true)))
+            )));
             assert!(log.borrow().is_empty());
             for (c, old, new) in [
                 (
@@ -5704,7 +5680,7 @@ mod tests {
             let mut session = Session::from_controls(link, vec![], None);
             assert_eq!(
                 session.battery(pid, &Default::default()).unwrap(),
-                (49, true)
+                (49, Charge::Known(true))
             );
             assert!(Control::Battery(tx ^ 0x80).read(&mut fake(pid)).is_err());
         }
@@ -5718,7 +5694,7 @@ mod tests {
             let mut valid = meter(0x2da, 0x80, via, None, vec![0, status], vec![0, 255]);
             assert_eq!(
                 control.read(&mut valid).unwrap(),
-                Value::Battery(100, charging)
+                Value::Battery(100, Charge::Known(charging))
             );
         }
         for (pid, tx, route) in [
@@ -5728,12 +5704,16 @@ mod tests {
             let mut invalid = meter(pid, tx, route, None, vec![0, 0], vec![0, 255]);
             assert!(Control::Battery(tx).read(&mut invalid).is_err());
         }
+        // Link rejects mismatched selectors before decoding. The level
+        // still needs its own complete, correctly addressed reply.
+        for status in [vec![1, 0], vec![0, 2], vec![0, 3], vec![0, 7], vec![0]] {
+            let mut partial = meter(0x2c9, 0x80, via, None, status, vec![0, 80]);
+            assert_eq!(
+                control.read(&mut partial).unwrap(),
+                Value::Battery(31, Charge::Unavailable)
+            );
+        }
         for (status, level, moved) in [
-            (vec![1, 0], vec![0, 80], None),
-            (vec![0, 2], vec![0, 80], None),
-            (vec![0, 3], vec![0, 80], None),
-            (vec![0, 7], vec![0, 80], None),
-            (vec![0], vec![0, 80], None),
             (vec![0, 1], vec![1, 80], None),
             (vec![0, 1], vec![0], None),
             (vec![0, 1], vec![0, 80], Some(1)),
@@ -5771,7 +5751,10 @@ mod tests {
                     device: Simulated::default(),
                 }),
             };
-            assert_eq!(c.read(&mut link).unwrap(), Value::Battery(100, false));
+            assert_eq!(
+                c.read(&mut link).unwrap(),
+                Value::Battery(100, Charge::LevelOnly)
+            );
         }
     }
 
@@ -7553,7 +7536,7 @@ mod tests {
                     }
                     Value::Polling(_) => Value::Polling(125),
                     Value::Battery(level, charging) => {
-                        assert_eq!((level, charging), (100, true));
+                        assert_eq!((level, charging), (100, Charge::Known(true)));
                         continue;
                     }
                     Value::EarbudLevels(_)

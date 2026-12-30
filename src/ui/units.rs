@@ -25,7 +25,7 @@ pub(super) struct Card {
     pub pid: u16,
     pub(super) number: usize,
     pub status: String,
-    pub charge: Option<(u8, bool)>,
+    pub charge: Option<crate::catalog::Battery>,
 }
 impl Card {
     pub fn title(&self) -> String {
@@ -755,6 +755,17 @@ impl Window {
             return;
         }
         if item.unit != self.active {
+            // Reject a stale menu before abandoning any draft, changing
+            // desktop input ownership or selecting a different editor.
+            let current = if let Some(unit) = item.unit {
+                Scope::Device(unit).run(|| self.peers[&unit].current_tray_item(&item))
+            } else {
+                self.primary.run(|| self.main.current_tray_item(&item))
+            };
+            if !current {
+                self.foreground(|a| a.info("The device or profile changed. Reopen the tray menu."));
+                return;
+            }
             let dest = if let Some(unit) = item.unit {
                 Destination::Device(unit, item.pid)
             } else {
@@ -805,7 +816,7 @@ impl Window {
     fn mouse_route(app: &App, pid: u16) -> u16 {
         app.hardware.dock_route(pid).map_or(pid, |r| r.id)
     }
-    fn cached_charge(app: &App, pid: u16) -> Option<(u8, bool)> {
+    fn cached_charge(app: &App, pid: u16) -> Option<crate::catalog::Battery> {
         if app.stopped || app.hardware.inventory_failed() {
             return None;
         }
@@ -1397,6 +1408,64 @@ mod tests {
     }
 
     #[test]
+    fn primary_tray_rows_expire_before_switching_workspaces_or_opening_an_editor() {
+        use crate::tray::Action;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, script) = Worker::scripted();
+        window.main.worker = worker;
+        let pid = 0xc4;
+        let first = Unit::new(pid, b"left", 1);
+        let peer = Unit::new(0xe8, b"other", 1);
+        let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        app.devices.current = Some((peer, 1));
+        window.peers.insert(peer, app);
+        window.main.hardware.units = vec![peer];
+        window.main.hardware.discovered(Ok(vec![pid]));
+        window.main.hardware.arrivals.insert(pid, first);
+        window
+            .main
+            .library
+            .products
+            .entry(PRODUCTS[&pid].model)
+            .or_default();
+        let rows = window.main.tray_items();
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.action, Action::Local(_)))
+        );
+        assert!(rows.iter().any(|row| row.action == Action::Open));
+        for language in Language::ALL {
+            language.activate();
+            assert!(rows.iter().all(|row| window.main.current_tray_item(row)));
+        }
+        Language::English.activate();
+        window.focus_workspace(Some(peer));
+        for next in [Unit::new(pid, b"left", 2), Unit::new(pid, b"right", 3)] {
+            window.main.hardware.arrivals.insert(pid, next);
+            for row in &rows {
+                assert!(row.unit.is_none() && row.arrival == first);
+                window.tray_choice(row.clone());
+                assert_eq!(window.active, Some(peer));
+                assert_eq!(
+                    window
+                        .peers
+                        .get_mut(&peer)
+                        .unwrap()
+                        .desk
+                        .message
+                        .take()
+                        .as_deref(),
+                    Some("The device or profile changed. Reopen the tray menu.")
+                );
+                assert!(script.next_request().is_none());
+            }
+        }
+        window.main.hardware.arrivals.clear();
+        assert!(window.main.tray_items().is_empty());
+    }
+
+    #[test]
     fn tray_selection_is_scoped_to_the_exact_unit_and_arrival() {
         use crate::tray::Action;
         let ctx = Context::default();
@@ -1408,6 +1477,7 @@ mod tests {
             let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
             app.devices.current = Some((unit, i + 1));
             app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
             app.library
                 .products
                 .entry(PRODUCTS[&pid].model)

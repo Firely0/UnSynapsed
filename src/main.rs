@@ -29,11 +29,11 @@ fn app_name_matches_the_executable() {
 
 // The UI and worker must see the same hardware guards as the engine.
 #[cfg(test)]
-const _: () = assert!(unsynapsed_engine::TEST_SUPPORT);
+const _: () = assert!(unsynapsed_engine::TEST_SUPPORT && storage::ISOLATED);
 // A release that skips hardware settle times and safety reads must not build.
 #[cfg(not(any(test, debug_assertions)))]
 const _: () = assert!(
-    !unsynapsed_engine::TEST_SUPPORT,
+    !unsynapsed_engine::TEST_SUPPORT && !storage::ISOLATED,
     "test-support disables hardware checks and must stay in dev-dependencies"
 );
 
@@ -74,7 +74,7 @@ fn main() -> eframe::Result {
     }
     // `cargo build --all-targets` builds a debug app with the test features on.
     #[cfg(not(test))]
-    if unsynapsed_engine::TEST_SUPPORT {
+    if unsynapsed_engine::TEST_SUPPORT || storage::ISOLATED {
         eprintln!("This build is for tests only. Use `cargo run` or `cargo build`.");
         std::process::exit(1);
     }
@@ -354,7 +354,10 @@ fn main() -> eframe::Result {
                 if !scan.paired_routes.contains(&pid)
                     && let Some(&(level, charging)) = scan.battery.get(&pid)
                 {
-                    print!("  {level}%{}", if charging { " charging" } else { "" });
+                    print!(
+                        "  {}",
+                        crate::catalog::Value::Battery(level, charging).display()
+                    );
                 }
                 println!();
             }
@@ -365,7 +368,10 @@ fn main() -> eframe::Result {
                     catalog::PRODUCTS[&via].name
                 );
                 if let Some(&(level, charging)) = scan.battery.get(&id) {
-                    print!("  {level}%{}", if charging { " charging" } else { "" });
+                    print!(
+                        "  {}",
+                        crate::catalog::Value::Battery(level, charging).display()
+                    );
                 }
                 println!();
             }
@@ -373,7 +379,10 @@ fn main() -> eframe::Result {
                 let r = model::route(id);
                 print!("{} via {}", r.model.name, r.name);
                 if let Some(&(level, charging)) = scan.battery.get(&id) {
-                    print!("  {level}%{}", if charging { " charging" } else { "" });
+                    print!(
+                        "  {}",
+                        crate::catalog::Value::Battery(level, charging).display()
+                    );
                 }
                 println!();
             }

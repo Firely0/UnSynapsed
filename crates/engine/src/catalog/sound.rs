@@ -758,7 +758,10 @@ impl Session {
             Device::Mxic(id) => remote(self.io.as_mut(), id, |io| mxic_power(io, id)),
             _ => bail!("Unknown sound control route"),
         }?;
-        Ok(Value::Battery(level, charging))
+        Ok(Value::Battery(
+            level,
+            crate::catalog::Charge::Known(charging),
+        ))
     }
 
     fn read(&mut self, setting: Setting) -> Result<Value> {

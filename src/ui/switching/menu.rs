@@ -5,6 +5,9 @@ impl App {
     pub(in crate::ui) fn tray_items(&self) -> Vec<crate::tray::Item> {
         use crate::tray::{Action, Item};
         let mut items = vec![];
+        if self.stopped || self.hardware.inventory_failed() {
+            return items;
+        }
         let choices = self.stored_choices();
         for pid in desktop::device_pids(&self.hardware) {
             let Some(p) = PRODUCTS.get(&pid) else {
@@ -22,20 +25,49 @@ impl App {
             }
             if let Some((level, charging)) = charge {
                 device.push_str(&format!(" · {level}%"));
-                if charging {
+                if let Some(label) = charging.label() {
                     device.push_str(" · ");
-                    device.push_str(tr("Charging"));
+                    device.push_str(tr(label));
                 }
             }
-            let connection = if mouse {
-                self.pid
+            let (connection, radio) = if mouse {
+                let route = route(self.pid);
+                if route.paired().is_some() && !self.hardware.paired_routes.contains(&route.id) {
+                    continue;
+                }
+                (route.pid, route.paired())
+            } else if let Some(route) = self.hardware.dock_route(pid) {
+                (route.pid, route.paired())
             } else {
-                self.hardware.radios.get(&pid).copied().unwrap_or(pid)
+                (pid, None)
+            };
+            let receiver = self.hardware.radios.get(&connection).copied();
+            let port = receiver.unwrap_or(connection);
+            let Some(&arrival) = self.hardware.arrivals.get(&port) else {
+                continue;
+            };
+            let unit = self.devices.current.map(|(u, _)| u);
+            if arrival.pid != port || unit.is_some_and(|u| u != arrival) {
+                continue;
+            }
+            let child = if let Some(id) = radio.or(receiver.map(|_| connection)) {
+                let Some(&slots) = self.hardware.receiver_slots.get(&port) else {
+                    continue;
+                };
+                if slots.receiver != port || slots.status(id) != crate::pairing::Status::Awake {
+                    continue;
+                }
+                Some((id, slots))
+            } else {
+                None
             };
             let row = Item {
                 pid,
                 connection,
-                unit: self.devices.current.map(|(u, _)| u),
+                unit,
+                arrival,
+                child,
+                generation: self.hardware.tray_generation,
                 device,
                 title: tr("Open device").into(),
                 checked: false,
@@ -110,15 +142,19 @@ impl App {
         }
     }
 
+    pub(in crate::ui) fn current_tray_item(&self, choice: &crate::tray::Item) -> bool {
+        // Battery, translations and check marks may change under a native
+        // menu. Only a stored row uses its raw profile name as its title.
+        self.tray_items().iter().any(|r| {
+            r.same_device(choice)
+                && r.action == choice.action
+                && (!matches!(r.action, crate::tray::Action::Stored(_)) || r.title == choice.title)
+        })
+    }
+
     pub(in crate::ui) fn choose_tray_item(&mut self, choice: crate::tray::Item) {
         use crate::tray::Action;
-        // Rebuild against the current workspace. Battery text and check marks
-        // can change while the native menu is open. Identity must not.
-        if !self
-            .tray_items()
-            .iter()
-            .any(|r| r.same_device(&choice) && r.action == choice.action && r.title == choice.title)
-        {
+        if !self.current_tray_item(&choice) {
             self.info("The device or profile changed. Reopen the tray menu.");
             return;
         }
@@ -192,12 +228,21 @@ mod tests {
     use super::*;
     use crate::tray::Action;
 
-    fn dock_with_local_mouse() -> App {
+    fn dock_with_local_mouse() -> (App, crate::worker::script::Script) {
         let mut a = App::workspace(&Context::default());
+        let (worker, script) = Worker::scripted();
+        a.worker = worker;
         a.online = true;
         a.pid = DOCK;
         a.snap.slot = 1;
         a.hardware.connected.push(DOCK);
+        a.hardware
+            .arrivals
+            .insert(DOCK, crate::catalog::units::Unit::new(DOCK, b"dock", 1));
+        let mut dock = unsynapsed_engine::simulation::dock([2, 1, 0, DONGLE as u8, 0, 255, 255]);
+        a.hardware
+            .receiver_slots
+            .insert(DOCK, crate::pairing::Inventory::read(&mut dock).unwrap());
         a.hardware.paired_routes.insert(DOCK);
         a.library.profiles = vec![
             Profile {
@@ -217,11 +262,11 @@ mod tests {
         ];
         a.library.selected.insert(Target::Mouse, "Work".into());
         a.library.onboard.insert(1, "Play".into());
-        a
+        (a, script)
     }
     #[test]
     fn tray_uses_the_paired_device_and_marks_a_local_selection_only_after_confirmation() {
-        let mut app = dock_with_local_mouse();
+        let (mut app, _script) = dock_with_local_mouse();
         let items = app.tray_items();
         let mouse = items
             .iter()
@@ -266,6 +311,10 @@ mod tests {
         let mut app = App::workspace(&Context::default());
         let p = &PRODUCTS[&0x203];
         app.hardware.discovered(Ok(vec![p.pid]));
+        app.hardware.arrivals.insert(
+            p.pid,
+            crate::catalog::units::Unit::new(p.pid, b"keyboard", 1),
+        );
         let name = app
             .library
             .products
@@ -288,7 +337,7 @@ mod tests {
     }
     #[test]
     fn stale_menu_or_changed_keys_cannot_authorize_a_switch() {
-        let mut app = dock_with_local_mouse();
+        let (mut app, _script) = dock_with_local_mouse();
         let mouse = app
             .tray_items()
             .into_iter()
@@ -304,5 +353,57 @@ mod tests {
         app.pid = WIRED;
         app.choose_tray_item(mouse);
         assert!(app.pending.is_none() && app.desk.message.is_some());
+    }
+
+    #[test]
+    fn an_observed_disconnect_expires_a_tray_item_even_with_a_stable_paired_id() {
+        use crate::catalog::units::Unit;
+        let pid = NAGA_BLE;
+        let mut app = App::workspace(&Context::default());
+        let scan = crate::worker::Inventory {
+            usb: vec![pid],
+            arrivals: [(pid, Unit::paired(pid, b"paired"))].into(),
+            ..Default::default()
+        };
+        app.hardware.refresh(Ok(scan.clone()), false);
+        let item = app
+            .tray_items()
+            .into_iter()
+            .find(|r| r.action == Action::Open)
+            .unwrap();
+        app.hardware.refresh(Ok(scan.clone()), false);
+        assert!(app.current_tray_item(&item));
+        app.hardware.refresh(Ok(Default::default()), false);
+        app.hardware.refresh(Ok(scan), false);
+        assert!(!app.current_tray_item(&item));
+    }
+
+    #[test]
+    fn tray_requires_the_original_receiver_and_awake_child_in_the_same_slot() {
+        let (mut app, script) = dock_with_local_mouse();
+        let mouse = app
+            .tray_items()
+            .into_iter()
+            .find(|i| i.pid == WIRED && i.action == Action::Local("Work".into()))
+            .unwrap();
+        assert_eq!(mouse.child.unwrap().0, DONGLE);
+        for slots in [
+            [2, 0, 0, 0xe8, 0, 255, 255],
+            [2, 0, 255, 255, 1, 0, 0xe8],
+            [2, 1, 0, 0xe3, 0, 255, 255],
+        ] {
+            let mut dock = unsynapsed_engine::simulation::dock(slots);
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, crate::pairing::Inventory::read(&mut dock).unwrap());
+            app.choose_tray_item(mouse.clone());
+            assert_eq!(
+                app.desk.message.take().as_deref(),
+                Some("The device or profile changed. Reopen the tray menu.")
+            );
+            assert!(script.next_request().is_none());
+        }
+        app.hardware.receiver_slots.clear();
+        assert!(!app.current_tray_item(&mouse));
     }
 }

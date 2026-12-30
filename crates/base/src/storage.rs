@@ -8,6 +8,33 @@ use std::{
 /// Names the settings folder. The executable has the same name.
 pub const APP_NAME: &str = "UnSynapsed";
 
+pub const ISOLATED: bool = cfg!(any(test, feature = "test-support"));
+
+// Loading a blank editor also loads unrelated preferences (including saved
+// lights). Keep even these implicit reads in an empty, private test folder.
+// Tests that share data between threads pass a specific path explicitly.
+#[cfg(any(test, feature = "test-support"))]
+pub fn directory() -> Result<PathBuf> {
+    thread_local! {
+        static ROOT: std::io::Result<tempfile::TempDir> = tempfile::tempdir();
+    }
+    ROOT.with(|dir| {
+        dir.as_ref()
+            .map(|folder| folder.path().join(APP_NAME))
+            .map_err(|err| anyhow::anyhow!("Cannot isolate test storage: {err}"))
+    })
+}
+
+#[test]
+fn test_directories_are_private_to_each_thread() {
+    let own = directory().unwrap();
+    assert_eq!(own, directory().unwrap());
+    let other = std::thread::spawn(|| directory().unwrap()).join().unwrap();
+    assert_ne!(own, other);
+    assert!(!other.parent().unwrap().exists());
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub fn directory() -> Result<PathBuf> {
     Ok(directories::BaseDirs::new()
         .ok_or_else(|| anyhow::anyhow!("No configuration folder"))?

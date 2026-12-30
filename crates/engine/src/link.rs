@@ -981,7 +981,7 @@ mod tests {
             [
                 Value::Dpi(1600, 1600),
                 Value::Polling(1000),
-                Value::Battery(80, false),
+                Value::Battery(80, crate::catalog::Charge::Known(false)),
                 Value::Sleep(300),
                 Value::Threshold(25),
                 Value::Brightness(10),

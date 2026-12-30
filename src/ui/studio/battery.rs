@@ -170,7 +170,8 @@ mod tests {
             scan.radios.insert(0xab, dock.pid);
             0xab
         };
-        scan.battery.insert(mouse, (72, false));
+        scan.battery
+            .insert(mouse, (72, crate::catalog::Charge::Known(false)));
         scan
     }
     fn selected(dock: Unit, dir: &tempfile::TempDir) -> App {
@@ -184,6 +185,23 @@ mod tests {
         );
         app.hardware.refresh(Ok(scan(dock)), false);
         app
+    }
+    #[test]
+    fn chroma_mouse_battery_age_follows_the_current_inventory_only() {
+        let mut app = App::workspace(&Context::default());
+        let dock = Unit::new(CHROMA, b"dock", 0);
+        app.hardware.refresh(Ok(scan(dock)), true);
+        assert!(app.hardware.battery_age(0x7b).is_some());
+        assert!(app.hardware.dock_battery_available(CHROMA));
+        let mut lost = scan(dock);
+        lost.battery.clear();
+        app.hardware.refresh(Ok(lost), false);
+        assert!(app.hardware.battery_age(0x7b).is_none());
+        assert!(!app.hardware.dock_battery_available(CHROMA));
+        app.hardware.refresh(Ok(scan(dock)), false);
+        app.hardware.refresh(Err("gone".into()), false);
+        assert!(app.hardware.battery_age(0x7b).is_none());
+        assert!(!app.hardware.dock_battery_available(CHROMA));
     }
     #[test]
     fn dock_battery_after_restart_requires_a_successful_start_on_this_port_and_profile() {

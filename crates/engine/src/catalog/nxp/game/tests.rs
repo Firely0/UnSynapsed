@@ -376,7 +376,10 @@ fn overlay_only_substitutes_the_owned_color_without_changing_slots_or_status() -
         let mut rows = vec![
             (Control::NxpLight, Ok(Value::NxpLight(FIRST))),
             (Control::Sound(Light), Ok(Value::Brightness(w.level))),
-            (Control::Battery(0), Ok(Value::Battery(54, true))),
+            (
+                Control::Battery(0),
+                Ok(Value::Battery(54, crate::catalog::Charge::Known(true))),
+            ),
         ];
         match scenario {
             2 => headset.serial = b"other".to_vec(),

@@ -892,7 +892,7 @@ impl App {
         self.games.disconnected(self.pid);
         self.online = false;
         self.snap.battery = None;
-        self.snap.charging = false;
+        self.snap.charging = crate::catalog::Charge::Unavailable;
         self.snap.shared_hz = None;
         self.snap.rules.clear();
         self.writes = Default::default();

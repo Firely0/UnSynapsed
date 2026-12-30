@@ -380,7 +380,7 @@ impl Session {
             && current.needs_receiver_restart()
             && rule.hz == current.hz
             && snap.stored_hz == Some(current.hz)
-            && rule.desired(snap.battery, snap.charging, false, "") == current.hz
+            && rule.desired(snap.battery, snap.charging, false, "") == Some(current.hz)
             && (!rule.smart || rule.game_hz == current.hz)
             && let Err(e) = l.restart_receiver(current, &selected)
         {

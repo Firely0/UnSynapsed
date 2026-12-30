@@ -903,7 +903,7 @@ impl Devices {
         &mut self,
         pid: u16,
         routes: &crate::pairing::radio::Routes,
-    ) -> Result<(u8, bool)> {
+    ) -> Result<crate::catalog::Battery> {
         self.linked
             .get_mut(&pid)
             .unwrap_or(&mut self.other)

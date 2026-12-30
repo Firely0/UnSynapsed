@@ -1642,14 +1642,14 @@ fn battery_effect_follows_one_live_mouse_then_restores_without_a_brightness_writ
         (pid, Unit::new(pid, b"dock", 0)),
         (0x7b, Unit::new(0x7b, b"mouse", 0)),
     ]);
-    let mut levels = BTreeMap::from([(0x7b, (4, false))]);
+    let mut levels = BTreeMap::from([(0x7b, (4, crate::catalog::Charge::Known(false)))]);
     bank.dock_levels(&devices, &[], &routes, &levels);
     bank.prepare_dock(pid, &mut program)?;
     let player = Player::prepare(link, &routes, &panel, &group, program, None)?;
     bank.0.insert(target, player);
     bank.tick()?;
     bank.tick()?;
-    levels.insert(0x7b, (45, true));
+    levels.insert(0x7b, (45, crate::catalog::Charge::Known(true)));
     bank.dock_levels(&devices, &[], &routes, &levels);
     bank.tick()?;
     // A different arrival at the same port is not the selected device.

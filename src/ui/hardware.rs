@@ -29,6 +29,9 @@ pub(super) struct Browser {
     pub lighting_excluded: std::collections::BTreeSet<String>,
     // A valid empty scan is different from startup or an inventory outage.
     pub(super) inventory_current: bool,
+    // Bluetooth identities and receiver slots can return unchanged after
+    // an observed absence. Invalidate menu snapshots across that gap.
+    pub(super) tray_generation: u64,
     // Only for comparing the next successful scan with the worker's retained
     // sessions. Never expose these as connected devices during an outage.
     before_failure: Option<(Vec<u16>, crate::pairing::radio::Routes)>,
@@ -51,7 +54,8 @@ pub(super) struct Browser {
     pub(super) receiver_slots: std::collections::BTreeMap<u16, crate::pairing::Inventory>,
     pub shared_dock: bool,
     pub paired_routes: std::collections::BTreeSet<u16>,
-    batteries: std::collections::BTreeMap<u16, (u8, bool)>,
+    batteries: std::collections::BTreeMap<u16, crate::catalog::Battery>,
+    battery_received: std::collections::BTreeMap<u16, std::time::Instant>,
     pub(super) plates: std::collections::BTreeMap<u16, u8>,
     pub lighting_rules: crate::catalog::scenes::adaptive::Status,
     // The worker releases a reset hold on a manual lighting edit. The UI's
@@ -206,8 +210,13 @@ impl Browser {
             .or_else(|| PRODUCTS.keys().copied().find(usable))
     }
 
-    pub(super) fn catalog_charge(&self, pid: u16) -> Option<(u8, bool)> {
+    pub(super) fn catalog_charge(&self, pid: u16) -> Option<crate::catalog::Battery> {
         self.batteries.get(&pid).copied()
+    }
+    pub(super) fn battery_age(&self, pid: u16) -> Option<std::time::Duration> {
+        self.battery_received
+            .get(&pid)
+            .map(std::time::Instant::elapsed)
     }
     pub(super) fn editor_route(&self) -> Option<&'static Route> {
         ROUTES.iter().find(|r| {
@@ -236,7 +245,7 @@ impl Browser {
         }
         crate::worker::smart_dimming_arrival(pid, &self.connected, &self.radios, &self.arrivals)
     }
-    pub(super) fn route_charge(&self, id: u16) -> Option<(u8, bool)> {
+    pub(super) fn route_charge(&self, id: u16) -> Option<crate::catalog::Battery> {
         let r = route(id);
         if !self.connected.contains(&r.pid)
             || (r.paired().is_some() && !self.paired_routes.contains(&id))
@@ -365,6 +374,13 @@ impl Browser {
             Ok(mut data) => {
                 let previous = self.editor_route().map(|r| r.id);
                 data.usb.extend(data.radios.keys().copied());
+                if self.connected != data.usb
+                    || self.radios != data.radios
+                    || self.paired_routes != data.paired_routes
+                    || self.receiver_slots != data.receiver_slots
+                {
+                    self.tray_generation = self.tray_generation.wrapping_add(1);
+                }
                 let changed =
                     previous.is_some_and(|id| !self.same_connection(route(id).pid, &data));
                 let was_awake = previous.is_some_and(|pid| self.batteries.contains_key(&pid));
@@ -409,6 +425,8 @@ impl Browser {
                 self.shared_dock = data.shared_dock;
                 self.paired_routes = data.paired_routes;
                 self.batteries = data.battery;
+                let now = std::time::Instant::now();
+                self.battery_received = self.batteries.keys().map(|&pid| (pid, now)).collect();
                 let current = self.editor_route().map(|r| r.id);
                 if changed
                     || previous != current
@@ -458,6 +476,7 @@ impl Browser {
             self.arriving = None;
         }
         self.batteries.clear();
+        self.battery_received.clear();
         self.plates.clear();
         self.paired_routes.clear();
         self.radios.clear();
@@ -512,9 +531,11 @@ impl Browser {
             for (control, value) in readings {
                 if let Ok(Value::Battery(n, charging)) = value {
                     self.batteries.insert(pid, (*n, *charging));
+                    self.battery_received.insert(pid, std::time::Instant::now());
                 } else if matches!(control, Control::Battery(_)) {
                     // A receiver can stay plugged in after its headset turns off.
                     self.batteries.remove(&pid);
+                    self.battery_received.remove(&pid);
                 }
             }
         }
@@ -1059,11 +1080,8 @@ impl App {
                 if let Some((n, c)) = power {
                     title.push_str(&format!(
                         "  ·  {n}%{}",
-                        if c {
-                            format!(" {}", tr("charging"))
-                        } else {
-                            String::new()
-                        }
+                        c.label()
+                            .map_or_else(String::new, |label| format!(" {}", tr(label)))
                     ));
                 }
                 if ui
@@ -6360,7 +6378,7 @@ mod tests {
             usb: vec![DOCK],
             arrivals: [(DOCK, Unit::new(DOCK, b"dock", arrival))].into(),
             paired_routes: [DOCK].into(),
-            battery: [(DOCK, (80, false))].into(),
+            battery: [(DOCK, (80, crate::catalog::Charge::Known(false)))].into(),
             ..Default::default()
         };
         observe(&mut app, Ok(scan(1)));
@@ -6426,7 +6444,7 @@ mod tests {
             usb: vec![DOCK, 0xa7],
             arrivals: [(DOCK, Unit::new(DOCK, b"dock", 1))].into(),
             paired_routes: [DOCK].into(),
-            battery: [(DOCK, (80, false))].into(),
+            battery: [(DOCK, (80, crate::catalog::Charge::Known(false)))].into(),
             ..Default::default()
         };
         b.refresh(Ok(scan.clone()), true);
@@ -6440,7 +6458,10 @@ mod tests {
             b.refresh(Ok(scan.clone()), false);
             assert_eq!(b.arriving.take(), Some(DOCK));
             assert_eq!(b.mouse_rates(DOCK).last(), Some(&limit));
-            assert_eq!(b.route_charge(DOCK), Some((80, false)));
+            assert_eq!(
+                b.route_charge(DOCK),
+                Some((80, crate::catalog::Charge::Known(false)))
+            );
             assert_eq!(b.readings[0].2, Some(Value::Sleep(600)));
             assert!(b.lost_connections(&scan).is_empty());
             b.refresh(Ok(scan.clone()), false);
@@ -6525,13 +6546,23 @@ mod tests {
         let mut data = Inventory {
             usb: vec![DOCK],
             radios: [(0xa8, DOCK), (0x25c, DOCK)].into(),
-            battery: [(0xa8, (80, false)), (0x25c, (66, true))].into(),
+            battery: [
+                (0xa8, (80, crate::catalog::Charge::Known(false))),
+                (0x25c, (66, crate::catalog::Charge::Known(true))),
+            ]
+            .into(),
             ..Default::default()
         };
         b.refresh(Ok(data.clone()), true);
         assert_eq!(b.connected_models(), [DOCK, 0xa8, 0x25c]);
-        assert_eq!(b.catalog_charge(0xa8), Some((80, false)));
-        assert_eq!(b.catalog_charge(0x25c), Some((66, true)));
+        assert_eq!(
+            b.catalog_charge(0xa8),
+            Some((80, crate::catalog::Charge::Known(false)))
+        );
+        assert_eq!(
+            b.catalog_charge(0x25c),
+            Some((66, crate::catalog::Charge::Known(true)))
+        );
         b.select(0xa8);
         b.received(0xa8, Ok(vec![(Control::Sleep(31), Ok(Value::Sleep(240)))]));
         assert!(!b.readings.is_empty());
@@ -6544,7 +6575,7 @@ mod tests {
         assert!(b.connected_models().is_empty());
         assert_eq!(b.catalog_charge(0xa8), None);
     }
-    fn profile_charge(browser: &Browser, model: u16) -> Option<(u8, bool)> {
+    fn profile_charge(browser: &Browser, model: u16) -> Option<crate::catalog::Battery> {
         browser
             .profile_connection(model)
             .and_then(|pid| browser.catalog_charge(pid))
@@ -6558,18 +6589,37 @@ mod tests {
         browser.refresh(
             Ok(crate::worker::Inventory {
                 usb: vec![cable, receiver],
-                battery: [(cable, (80, true)), (receiver, (79, false))].into(),
+                battery: [
+                    (cable, (80, crate::catalog::Charge::Known(true))),
+                    (receiver, (79, crate::catalog::Charge::Known(false))),
+                ]
+                .into(),
                 ..Default::default()
             }),
             true,
         );
         browser.select(receiver);
-        assert_eq!(profile_charge(&browser, cable), Some((79, false)));
+        assert_eq!(
+            profile_charge(&browser, cable),
+            Some((79, crate::catalog::Charge::Known(false)))
+        );
         browser.received(receiver, Ok(vec![(battery, Err("Headset asleep".into()))]));
         assert_eq!(profile_charge(&browser, cable), None);
-        assert_eq!(browser.catalog_charge(cable), Some((80, true)));
-        browser.received(receiver, Ok(vec![(battery, Ok(Value::Battery(0, true)))]));
-        assert_eq!(profile_charge(&browser, cable), Some((0, true)));
+        assert_eq!(
+            browser.catalog_charge(cable),
+            Some((80, crate::catalog::Charge::Known(true)))
+        );
+        browser.received(
+            receiver,
+            Ok(vec![(
+                battery,
+                Ok(Value::Battery(0, crate::catalog::Charge::Known(true))),
+            )]),
+        );
+        assert_eq!(
+            profile_charge(&browser, cable),
+            Some((0, crate::catalog::Charge::Known(true)))
+        );
     }
 
     #[test]
@@ -6580,22 +6630,32 @@ mod tests {
             shared_dock: false,
             usb: vec![0xa7, DOCK],
             paired_routes: [DOCK].into(),
-            battery: [(0xa7, (95, true))].into(),
+            battery: [(0xa7, (95, crate::catalog::Charge::Known(true)))].into(),
             ..Default::default()
         };
         catalog.refresh(Ok(scan.clone()), true);
         assert_eq!(catalog.connected_models(), vec![0xa7, DOCK, WIRED]);
         assert_eq!(catalog.connected, vec![0xa7, DOCK]);
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((95, true)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((95, crate::catalog::Charge::Known(true)))
+        );
         catalog.select(DOCK);
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((95, true)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((95, crate::catalog::Charge::Known(true)))
+        );
         catalog.select(0xa7);
         catalog.received(0xa7, Ok(vec![(Control::Sleep(31), Ok(Value::Sleep(300)))]));
         catalog.readings[0].2 = Some(Value::Sleep(600));
-        scan.battery.insert(0xa7, (85, false));
+        scan.battery
+            .insert(0xa7, (85, crate::catalog::Charge::Known(false)));
         scan.paired_routes.clear();
         catalog.refresh(Ok(scan.clone()), false);
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((85, false)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((85, crate::catalog::Charge::Known(false)))
+        );
         assert_eq!(catalog.readings[0].2, Some(Value::Sleep(600)));
         assert_eq!(catalog.connected_models(), vec![0xa7, DOCK]);
         scan.paired_routes.insert(DOCK);
@@ -6647,7 +6707,13 @@ mod tests {
         browser.queue_read(pid);
         assert_eq!(browser.queued, None);
         let control = Control::Battery(0x1f);
-        browser.received(pid, Ok(vec![(control, Ok(Value::Battery(80, false)))]));
+        browser.received(
+            pid,
+            Ok(vec![(
+                control,
+                Ok(Value::Battery(80, crate::catalog::Charge::Known(false))),
+            )]),
+        );
         assert_eq!(browser.reading, None);
         assert_eq!(browser.readings.len(), 1);
         browser.queue_read(pid);
@@ -6658,7 +6724,7 @@ mod tests {
     fn inventory_cannot_clear_a_receiver_restoration_warning() {
         let mut browser = Browser::default();
         let pid = 0x53a;
-        let scan = |power: Option<(u8, bool)>| crate::worker::Inventory {
+        let scan = |power: Option<crate::catalog::Battery>| crate::worker::Inventory {
             usb: vec![pid],
             battery: power.map(|v| (pid, v)).into_iter().collect(),
             ..Default::default()
@@ -6671,13 +6737,25 @@ mod tests {
             crate::catalog::sound::RESTORE_FAILED
         );
         browser.received(pid, Ok(vec![(control, Err(error.clone()))]));
-        for power in [None, Some((61, false))] {
+        for power in [None, Some((61, crate::catalog::Charge::Known(false)))] {
             browser.refresh(Ok(scan(power)), false);
             assert_eq!(browser.readings[0].1, Err(error.clone()));
         }
-        browser.received(pid, Ok(vec![(control, Ok(Value::Battery(61, false)))]));
-        browser.refresh(Ok(scan(Some((62, true)))), false);
-        assert_eq!(browser.readings[0].1, Ok(Value::Battery(62, true)));
+        browser.received(
+            pid,
+            Ok(vec![(
+                control,
+                Ok(Value::Battery(61, crate::catalog::Charge::Known(false))),
+            )]),
+        );
+        browser.refresh(
+            Ok(scan(Some((62, crate::catalog::Charge::Known(true))))),
+            false,
+        );
+        assert_eq!(
+            browser.readings[0].1,
+            Ok(Value::Battery(62, crate::catalog::Charge::Known(true)))
+        );
     }
 
     #[test]
@@ -6818,16 +6896,25 @@ mod tests {
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa8));
         catalog.received(
             0xa8,
-            Ok(vec![(Control::Battery(31), Ok(Value::Battery(71, true)))]),
+            Ok(vec![(
+                Control::Battery(31),
+                Ok(Value::Battery(71, crate::catalog::Charge::Known(true))),
+            )]),
         );
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((71, true)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((71, crate::catalog::Charge::Known(true)))
+        );
         catalog.discovered(Ok(vec![0xa7]));
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa7));
         assert_eq!(profile_charge(&catalog, NAGA_V2), None);
         catalog.select(0x46);
         catalog.received(
             0x46,
-            Ok(vec![(Control::Battery(31), Ok(Value::Battery(30, false)))]),
+            Ok(vec![(
+                Control::Battery(31),
+                Ok(Value::Battery(30, crate::catalog::Charge::Known(false))),
+            )]),
         );
         assert_eq!(profile_charge(&catalog, NAGA_V2), None);
     }

@@ -12,13 +12,14 @@ doctest = false
 [features]
 # Exposes simulator fixtures and selects test hardware guards for consumers.
 # Only enable in dev-dependencies. Tests must still supply a mock transport.
-test-support = []
+test-support = ["unsynapsed-base/test-support"]
 
 [build-dependencies]
 snap.workspace = true
 
 [dev-dependencies]
 toml.workspace = true
+unsynapsed-base = { workspace = true, features = ["test-support"] }
 
 [dependencies]
 unsynapsed-base.workspace = true

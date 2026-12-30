@@ -833,7 +833,11 @@ fn a_failed_power_refresh_cannot_arm_a_new_automatic_polling_write() {
     // The simulated battery is below the requested cap threshold.
     assert!(matches!(
         session.tick(),
-        Some(Reply::Tick(Some(10), false, ..))
+        Some(Reply::Tick(
+            Some(10),
+            crate::catalog::Charge::Known(false),
+            ..
+        ))
     ));
     assert!(
         writes.borrow().is_empty(),

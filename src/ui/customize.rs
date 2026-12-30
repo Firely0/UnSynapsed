@@ -673,7 +673,7 @@ impl App {
         if !self.needs_apply(Section::Wheel) {
             return;
         }
-        if self.snap.charging
+        if self.snap.charging.active() == Some(true)
             && route(self.pid).paired().is_some()
             && self.p.mode != self.snap.profile.mode
         {

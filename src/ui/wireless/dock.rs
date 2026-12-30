@@ -255,7 +255,7 @@ impl App {
                                                     let width = text_width(ui, &format!("{level}%"), 14.) + 26.;
                                                     let (bounds, response) = ui.allocate_exact_size(vec2(width, 26.), Sense::hover());
                                                     Self::draw_charge(ui, bounds.right_center() - vec2(7., 0.), Some((level, charging)));
-                                                    response.on_hover_text(if charging { tr("charging") } else { tr("Battery level") });
+                                                    response.on_hover_text(tr(charging.label().unwrap_or("Battery level")));
                                                 }
                                             };
                                             let mut actions = |ui: &mut Ui| {
@@ -856,13 +856,16 @@ mod tests {
         let pid = 0xa8;
         let mut scan = receiver(DOCK_PRO, [1, 1, 0, 0xa8, 0, 0, 0]);
         scan.radios.insert(pid, DOCK_PRO);
-        scan.battery.insert(pid, (73, false));
+        scan.battery
+            .insert(pid, (73, crate::catalog::Charge::Known(false)));
         app.hardware.refresh(Ok(scan), false);
         for (awake, expected) in [(true, tr("Connected")), (false, tr("Asleep"))] {
             if !awake {
                 let mut asleep = receiver(DOCK_PRO, [1, 0, 0, 0xa8, 0, 0, 0]);
                 // Even a stale battery sample must not be attributed to an asleep slot.
-                asleep.battery.insert(pid, (73, false));
+                asleep
+                    .battery
+                    .insert(pid, (73, crate::catalog::Charge::Known(false)));
                 app.hardware.refresh(Ok(asleep), false);
             }
             for width in [510., 980.] {

@@ -221,7 +221,7 @@ fn avnera_battery_is_available_only_on_declared_models_and_keeps_the_edit() -> R
         assert_eq!(battery(pid, Some(&mut session))?, (level, marker == 5));
         assert_eq!(
             session.battery_reading()?,
-            Value::Battery(level, marker == 5)
+            Value::Battery(level, crate::catalog::Charge::Known(marker == 5))
         );
         assert_eq!(session.baseline, [(Setting::Power, Value::Toggle(true))]);
     }
@@ -439,7 +439,7 @@ mod mxic_battery {
             assert!(session.battery(pid, &Default::default()).is_err());
             assert_eq!(
                 session.battery(pid, &Default::default()).unwrap(),
-                (level, charge == 1)
+                (level, crate::catalog::Charge::Known(charge == 1))
             );
             let Some(SpecialSession::Sound(s)) = session.1 else {
                 panic!("lost edit")
@@ -513,7 +513,10 @@ mod mxic_battery {
             } else if partial {
                 assert!(result.is_err());
             } else {
-                assert_eq!(result.unwrap(), Value::Battery(100, false));
+                assert_eq!(
+                    result.unwrap(),
+                    Value::Battery(100, crate::catalog::Charge::Known(false))
+                );
             }
             assert_eq!(
                 session.baseline,

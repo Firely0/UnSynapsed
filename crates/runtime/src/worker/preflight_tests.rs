@@ -1330,7 +1330,7 @@ fn low_battery_session(device: &PollingProfiles) -> Session {
         link: Some(l),
         rate: Some(rate),
         last_power: Some(Instant::now()),
-        power: (Some(10), false),
+        power: (Some(10), crate::catalog::Charge::Known(false)),
         policy: Some(RatePolicy::default_bank(Profile {
             hz: rate.hz,
             low: 25,
@@ -1366,7 +1366,7 @@ fn physical_switch_refreshes_keys_once_and_stops_policy_even_at_the_same_rate() 
     let device = PollingProfiles::new([500, 125]);
     let mut s = low_battery_session(&device);
     device.slot.set(2);
-    s.power = (Some(80), false);
+    s.power = (Some(80), crate::catalog::Charge::Known(false));
     let Some(Reply::SlotChanged(snap)) = s.tick() else {
         panic!("Expected a full refresh after the slot changed");
     };
@@ -2355,7 +2355,7 @@ fn dock_population_change_does_not_release_a_naga_on_its_own_receiver() -> Resul
 #[test]
 fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock(false));
-    session.power = (Some(90), false);
+    session.power = (Some(90), crate::catalog::Charge::Known(false));
     session.policy = Some(RatePolicy::default_bank(Profile {
         smart: true,
         ..Profile::default()
@@ -2392,7 +2392,7 @@ fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<
     session.retire_missing_dock_mouse(&scan);
     assert!(session.link.is_none() && session.policy.is_none());
     assert!(session.observed_slot.is_none() && session.rate.is_none());
-    assert_eq!(session.power, (None, false));
+    assert_eq!(session.power, (None, crate::catalog::Charge::Unavailable));
     assert!(writes.borrow().is_empty());
 
     let mut direct = crate::simulation::mock(false);
@@ -2496,13 +2496,13 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
         matches!(result.active,profiles::Active::Mouse(s) if s.profile.smart && s.profile.game_hz==8000)
     );
     assert_eq!(
-        session
-            .policy
-            .as_ref()
-            .unwrap()
-            .profile
-            .desired(None, false, true, "game.exe"),
-        8000
+        session.policy.as_ref().unwrap().profile.desired(
+            None,
+            crate::catalog::Charge::Known(false),
+            true,
+            "game.exe"
+        ),
+        Some(8000)
     );
     active.set(2);
     assert!(session.switch_profile(resume).is_err());

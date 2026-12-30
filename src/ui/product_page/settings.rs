@@ -2632,7 +2632,9 @@ mod tests {
         let p = &PRODUCTS[&pid];
         let scan = || Inventory {
             usb: vec![pid],
-            battery: [(pid, (80, true))].into_iter().collect(),
+            battery: [(pid, (80, crate::catalog::Charge::Known(true)))]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         app.hardware.refresh(Ok(scan()), true);
@@ -2646,10 +2648,18 @@ mod tests {
                 .iter()
                 .any(|g| g.hardware == Some("Battery"))
         };
-        assert_eq!(app.hardware.catalog_charge(pid), Some((80, true)));
+        assert_eq!(
+            app.hardware.catalog_charge(pid),
+            Some((80, crate::catalog::Charge::Known(true)))
+        );
         assert!(card(&app));
-        app.hardware
-            .received(pid, Ok(vec![(c, Ok(Value::Battery(80, true)))]));
+        app.hardware.received(
+            pid,
+            Ok(vec![(
+                c,
+                Ok(Value::Battery(80, crate::catalog::Charge::Known(true))),
+            )]),
+        );
         assert!(!card(&app));
     }
 
@@ -2670,8 +2680,13 @@ mod tests {
             let identify = |g: &Group| (g.name, g.hardware, g.fields.len(), g.model_fields.len());
             let before = groups(&app, p, "Power");
             assert!(before.iter().any(|g| g.hardware == Some("Battery")));
-            app.hardware
-                .received(p.pid, Ok(vec![(battery, Ok(Value::Battery(77, true)))]));
+            app.hardware.received(
+                p.pid,
+                Ok(vec![(
+                    battery,
+                    Ok(Value::Battery(77, crate::catalog::Charge::Known(true))),
+                )]),
+            );
             let after = groups(&app, p, "Power");
             let expected: Vec<_> = before
                 .iter()

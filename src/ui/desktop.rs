@@ -823,7 +823,7 @@ impl App {
             }
         }
     }
-    pub(super) fn mouse_charge(&self) -> Option<(u8, bool)> {
+    pub(super) fn mouse_charge(&self) -> Option<crate::catalog::Battery> {
         if self.stopped {
             None
         } else if self.online {
@@ -865,8 +865,9 @@ impl App {
         }
     }
 
-    pub(super) fn draw_charge(ui: &Ui, at: Pos2, power: Option<(u8, bool)>) -> Rect {
-        let (level, charging) = power.map_or((None, false), |(n, c)| (Some(n), c));
+    pub(super) fn draw_charge(ui: &Ui, at: Pos2, power: Option<crate::catalog::Battery>) -> Rect {
+        let (level, charging) =
+            power.map_or((None, false), |(n, c)| (Some(n), c.active() == Some(true)));
         let n = level.map_or_else(|| "—".to_owned(), |n| format!("{n}%"));
         let label = text(ui, at - vec2(14., 0.), Align2::RIGHT_CENTER, n, 14., INK);
         let color = if level.is_some() { GREEN } else { EDGE };
@@ -2144,16 +2145,20 @@ mod tests {
                 .or_default()
                 .selected = profile.into();
             for (width, scale, power) in [
-                (920., 0.71875, Some((100, true))),
-                (1280., 1., Some((100, false))),
+                (
+                    920.,
+                    0.71875,
+                    Some((100, crate::catalog::Charge::Known(true))),
+                ),
+                (1280., 1., Some((100, crate::catalog::Charge::Known(false)))),
                 (1280., 1.25, None),
-                (1280., 1.5, Some((0, true))),
-                (1280., 2., Some((100, true))),
+                (1280., 1.5, Some((0, crate::catalog::Charge::Known(true)))),
+                (1280., 2., Some((100, crate::catalog::Charge::Known(true)))),
             ] {
                 let meter = product.battery_control().is_some() || pid == WIRED;
                 app.online = true;
                 app.snap.battery = power.map(|(level, _)| level);
-                app.snap.charging = power.is_some_and(|(_, charging)| charging);
+                app.snap.charging = power.map(|(_, c)| c).unwrap_or_default();
                 app.hardware.refresh(
                     Ok(Inventory {
                         usb: vec![pid],
@@ -2236,7 +2241,7 @@ mod tests {
             Ok(Inventory {
                 usb: vec![DOCK],
                 paired_routes: [DOCK].into(),
-                battery: [(DOCK, (100, true))].into(),
+                battery: [(DOCK, (100, crate::catalog::Charge::Known(true)))].into(),
                 ..Default::default()
             }),
             false,
@@ -2245,7 +2250,7 @@ mod tests {
         app.online = true;
         app.snap.battery = Some(100);
         for active in [false, true, false] {
-            app.snap.charging = active;
+            app.snap.charging = crate::catalog::Charge::Known(active);
             assert_eq!(bolts(&app), if active { 2 } else { 0 });
         }
         app.snap.battery = None;

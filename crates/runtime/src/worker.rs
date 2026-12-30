@@ -208,7 +208,7 @@ pub struct Inventory {
     pub receiver_slots: BTreeMap<u16, crate::pairing::Inventory>,
     pub paired_routes: std::collections::BTreeSet<u16>,
     pub plates: std::collections::BTreeMap<u16, u8>,
-    pub battery: std::collections::BTreeMap<u16, (u8, bool)>,
+    pub battery: std::collections::BTreeMap<u16, crate::catalog::Battery>,
 }
 impl Inventory {
     pub fn dock_slots(&self) -> Option<crate::pairing::Inventory> {
@@ -407,7 +407,12 @@ pub enum Reply {
     DeleteReady(Box<DeleteTicket>),
     WriteFailed(String),
     Error(String),
-    Tick(Option<u8>, bool, Option<PollingReading>, String),
+    Tick(
+        Option<u8>,
+        crate::catalog::Charge,
+        Option<PollingReading>,
+        String,
+    ),
 }
 /// An operation owns its completion. Unsolicited updates never have an ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2329,7 +2334,7 @@ struct Session {
     observed_key: Option<Slot>,
     policy: Option<RatePolicy>,
     last_power: Option<Instant>,
-    power: (Option<u8>, bool),
+    power: (Option<u8>, crate::catalog::Charge),
     // Only an editor snapshot or a verified transition establishes ownership.
     // Background samples must never adopt a different slot or outside change.
     rate: Option<Polling>,
@@ -2710,7 +2715,7 @@ impl Session {
             .is_some_and(|l| !retained.contains(&route(l.pid).pid))
         {
             self.link = None;
-            self.power = (None, false);
+            self.power = (None, crate::catalog::Charge::Unavailable);
             self.last_power = None;
             self.forget_slot();
         }
@@ -2866,7 +2871,7 @@ impl Session {
         // the replacement or disturbing any unrelated mouse connection.
         if self.link.as_ref().is_some_and(|l| l.pid == DOCK) && scan.standalone_dock() {
             self.link = None;
-            self.power = (None, false);
+            self.power = (None, crate::catalog::Charge::Unavailable);
             self.last_power = None;
             self.forget_slot();
         }
@@ -4224,10 +4229,10 @@ impl Session {
                 Some(Reply::SlotChanged(Box::new(s)))
             }
             Err(e) => {
-                self.power = (None, false);
+                self.power = (None, crate::catalog::Charge::Unavailable);
                 Some(Reply::Tick(
                     None,
-                    false,
+                    crate::catalog::Charge::Unavailable,
                     None,
                     format!("Refreshing onboard profile • {e:#}"),
                 ))
@@ -4238,10 +4243,10 @@ impl Session {
     fn mouse_unavailable(&mut self) -> Reply {
         self.live.interrupt_ambient(None, None);
         self.live.invalidate();
-        self.power = (None, false);
+        self.power = (None, crate::catalog::Charge::Unavailable);
         Reply::Tick(
             None,
-            false,
+            crate::catalog::Charge::Unavailable,
             None,
             "Mouse unavailable • wake or reconnect".into(),
         )
@@ -4261,7 +4266,12 @@ impl Session {
             || self
                 .last_power
                 .is_none_or(|t| t.elapsed() >= POWER_INTERVAL)
-            || l.on_dock().is_some_and(|on_pad| on_pad != self.power.1);
+            || l.on_dock().is_some_and(|on_pad| {
+                self.power
+                    .1
+                    .active()
+                    .is_some_and(|charging| charging != on_pad)
+            });
         let mut observed = self.rate.map(PollingReading::Live);
         if poll {
             self.last_power = Some(Instant::now());
@@ -4283,7 +4293,10 @@ impl Session {
             let (full, app) = if p.smart {
                 match foreground::polling_active() {
                     Some(state) => state,
-                    None if p.eco && !charging && battery.is_some_and(|n| n <= p.low) => {
+                    None if p.eco
+                        && charging.active() == Some(false)
+                        && battery.is_some_and(|n| n <= p.low) =>
+                    {
                         // A confirmed low-battery cap does not need focus.
                         (false, String::new())
                     }
@@ -4295,8 +4308,9 @@ impl Session {
             } else {
                 (false, String::new())
             };
-            let target = p.desired(battery, charging, full, &app);
-            if before.hz != target {
+            if let Some(target) = p.desired(battery, charging, full, &app)
+                && before.hz != target
+            {
                 if l.slot().ok() != Some(slot) {
                     self.forget_slot();
                     return None;
@@ -5368,19 +5382,51 @@ mod delivery_tests {
             observed_slot: Some(1),
             ..Default::default()
         };
-        assert!(matches!(s.tick(), Some(Reply::Tick(Some(100), false, ..))));
+        assert!(matches!(
+            s.tick(),
+            Some(Reply::Tick(
+                Some(100),
+                crate::catalog::Charge::Known(false),
+                ..
+            ))
+        ));
         assert!(s.tick().is_none());
         for charging in [true, false] {
             power.set((255, u8::from(charging), u8::from(charging)));
-            assert!(matches!(s.tick(), Some(Reply::Tick(Some(100), c, ..)) if c == charging));
+            assert!(
+                matches!(s.tick(), Some(Reply::Tick(Some(100), c, ..)) if c.active()==Some(charging))
+            );
         }
         power.set((254, 0, 0));
         s.last_power = Some(Instant::now() - POWER_INTERVAL);
-        assert!(matches!(s.tick(), Some(Reply::Tick(Some(99), false, ..))));
+        assert!(matches!(
+            s.tick(),
+            Some(Reply::Tick(
+                Some(99),
+                crate::catalog::Charge::Known(false),
+                ..
+            ))
+        ));
         power.set((254, 255, 1));
-        assert!(matches!(s.tick(), Some(Reply::Tick(None, false, None, _))));
+        assert!(matches!(
+            s.tick(),
+            Some(Reply::Tick(
+                Some(99),
+                crate::catalog::Charge::Unavailable,
+                _,
+                _
+            ))
+        ));
         power.set((254, 1, 1));
-        assert!(matches!(s.tick(), Some(Reply::Tick(Some(99), true, ..))));
+        s.last_power = Some(Instant::now() - POWER_INTERVAL);
+        assert!(matches!(
+            s.tick(),
+            Some(Reply::Tick(
+                Some(99),
+                crate::catalog::Charge::Known(true),
+                ..
+            ))
+        ));
     }
 
     #[test]
@@ -5389,14 +5435,14 @@ mod delivery_tests {
             link: Some(crate::simulation::mock(false)),
             last_scan: Some(Instant::now()),
             usb: vec![0xa7, DOCK],
-            power: (Some(100), true),
+            power: (Some(100), crate::catalog::Charge::Known(true)),
             ..Default::default()
         };
         assert!(!s.needs_scan(&[0xa7, DOCK]));
         assert!(s.needs_scan(&[DOCK]));
         assert!(s.scan_usb(Default::default()).usb.is_empty());
         assert!(s.link.is_none());
-        assert_eq!(s.power, (None, false));
+        assert_eq!(s.power, (None, crate::catalog::Charge::Unavailable));
         assert!(s.needs_scan(&[DOCK]));
     }
     #[cfg(target_os = "linux")]

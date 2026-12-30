@@ -9,7 +9,12 @@ pub(crate) enum Action {
 pub(crate) struct Item {
     pub device: String,
     pub pid: u16,
+    // Only numbered workspaces have a unit. Every menu item, including
+    // one in the primary editor, must still pin its physical transport.
     pub unit: Option<crate::catalog::units::Unit>,
+    pub arrival: crate::catalog::units::Unit,
+    pub child: Option<(u16, crate::pairing::Inventory)>,
+    pub generation: u64,
     pub connection: u16,
     pub title: String,
     pub action: Action,
@@ -19,6 +24,9 @@ pub(crate) struct Item {
 impl Item {
     pub fn same_device(&self, other: &Self) -> bool {
         (self.unit, self.pid, self.connection) == (other.unit, other.pid, other.connection)
+            && self.arrival == other.arrival
+            && self.child == other.child
+            && self.generation == other.generation
     }
 }
 

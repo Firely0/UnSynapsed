@@ -192,7 +192,7 @@ pub struct Snapshot {
     /// Active host threshold, which can differ from the one read from the mouse.
     pub cap_threshold: Option<u8>,
     pub battery: Option<u8>,
-    pub charging: bool,
+    pub charging: crate::catalog::Charge,
     pub slot: u8,
     pub named_slot: Option<Slot>,
     pub keys: Vec<u8>,
@@ -349,21 +349,33 @@ impl Link {
         let pct = u16::from(raw) * 100;
         (((pct + 637) / 1275) * 5).clamp(5, 100) as u8
     }
-    pub(crate) fn charging(&mut self) -> Result<bool> {
-        Ok(match cmd::CHARGING.read(self, 2, &[0])?.as_slice() {
-            [0, 1 | 4 | 5] => true,
-            // No charge, charging failed, foreign object or charge limit.
-            [0, 0 | 2 | 3 | 6] => false,
-            _ => bail!("Invalid mouse charging status"),
-        })
+    fn read_charge(&mut self) -> Result<crate::catalog::Charge> {
+        Ok(crate::catalog::Charge::mouse(&cmd::CHARGING.read(
+            self,
+            2,
+            &[0],
+        )?))
     }
-    pub fn power(&mut self) -> Result<(u8, bool)> {
-        let charging = self.charging()?;
+    pub(crate) fn charging(&mut self) -> Result<bool> {
+        self.read_charge()?
+            .active()
+            .context("Invalid mouse charging status")
+    }
+    pub fn power(&mut self) -> Result<crate::catalog::Battery> {
+        let peer = self.io.paired_receiver();
+        let charging = self.read_charge().unwrap_or_default();
+        ensure!(
+            peer == self.io.paired_receiver(),
+            "Receiver changed. Refresh the device."
+        );
         let [0, level] = cmd::BATTERY.read(self, 2, &[0])?[..] else {
             bail!("Invalid mouse battery level");
         };
-        // Only full scale is 100%. The mouse can report 254 just off the pad.
-        Ok(((u16::from(level) * 100 / 255) as u8, charging))
+        ensure!(
+            peer == self.io.paired_receiver(),
+            "Receiver changed. Refresh the device."
+        );
+        Ok((crate::catalog::battery::percentage(level), charging))
     }
     /// Contact is a reason to refresh power, not proof of a charging current.
     /// The paired mouse answers 00/BB on its own transaction ID, not the base.
@@ -499,7 +511,7 @@ impl Link {
         };
         let battery = self.power().map_or_else(
             |_| "Unavailable".into(),
-            |(n, charging)| format!("{n}%{}", if charging { " (charging)" } else { "" }),
+            |(n, charging)| crate::catalog::Value::Battery(n, charging).display(),
         );
         self.verify()?;
         ensure!(self.slot()? == slot, "Profile changed during read");
@@ -1252,9 +1264,46 @@ mod tests {
             low: 10,
             ..Profile::default()
         };
-        assert_eq!(p.desired(Some(9), false, true, "GAME.exe"), 125);
-        assert_eq!(p.desired(Some(9), true, true, "game.exe"), 4000);
-        assert_eq!(p.desired(None, false, true, "other"), 1000);
+        assert_eq!(
+            p.desired(
+                Some(10),
+                crate::catalog::Charge::Unavailable,
+                true,
+                "game.exe"
+            ),
+            None
+        );
+        assert_eq!(
+            p.desired(
+                Some(11),
+                crate::catalog::Charge::Unavailable,
+                true,
+                "game.exe"
+            ),
+            Some(4000)
+        );
+        assert_eq!(
+            p.desired(
+                Some(9),
+                crate::catalog::Charge::Known(false),
+                true,
+                "GAME.exe"
+            ),
+            Some(125)
+        );
+        assert_eq!(
+            p.desired(
+                Some(9),
+                crate::catalog::Charge::Known(true),
+                true,
+                "game.exe"
+            ),
+            Some(4000)
+        );
+        assert_eq!(
+            p.desired(None, crate::catalog::Charge::Known(false), true, "other"),
+            Some(1000)
+        );
     }
 }
 #[cfg(test)]

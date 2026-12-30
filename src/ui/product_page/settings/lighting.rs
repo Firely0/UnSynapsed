@@ -538,6 +538,9 @@ impl App {
         let actual = self.live_rows(p.pid);
         let live = Live::read(p.pid, &actual);
         let preview = self.catalog_preview(p.pid);
+        if !level && !preview && p.pid == dock::CHROMA {
+            self.chroma_mouse_level(ui);
+        }
         let frame = !level && static_frame::available(p.pid, &actual);
         let standard = if level {
             None
@@ -847,6 +850,41 @@ impl App {
             Ok(plan) => self.send(Job::QuickLighting(plan)),
             Err(e) => self.hardware.message = e.to_string(),
         }
+    }
+    fn chroma_mouse_level(&self, ui: &mut Ui) {
+        let pid = match dock::chroma_source(&self.hardware.arrivals, &self.hardware.units) {
+            dock::ChromaSource::Mouse(pid, _) => pid,
+            dock::ChromaSource::Ambiguous => {
+                caption(
+                    ui,
+                    tr("Multiple compatible mice detected. Battery source unknown."),
+                );
+                return;
+            }
+            dock::ChromaSource::None => return,
+        };
+        let name = PRODUCTS[&pid].name;
+        let Some(((level, charge), age)) = self
+            .hardware
+            .catalog_charge(pid)
+            .zip(self.hardware.battery_age(pid))
+        else {
+            caption(
+                ui,
+                format!("{name} · {}", tr("Battery temporarily unavailable")),
+            );
+            return;
+        };
+        let value = match charge {
+            crate::catalog::Charge::Known(false) => format!("{level}% • {}", tr("Not charging")),
+            _ => crate::ui::hardware::control_value(Value::Battery(level, charge)),
+        };
+        let last = if age.as_secs() < 60 {
+            trf!("Last read · {0} s ago", age.as_secs())
+        } else {
+            trf!("Last read · {0} min ago", age.as_secs() / 60)
+        };
+        caption(ui, format!("{name} · {value} · {last}"));
     }
     fn dock_effect(&mut self, ui: &mut Ui, pid: u16, level: Option<u8>, auto: bool) {
         if self.hardware.lighting_paused(pid) || self.catalog_preview(pid) {
