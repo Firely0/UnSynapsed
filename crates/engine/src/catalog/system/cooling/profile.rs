@@ -184,9 +184,7 @@ impl Plan {
                 tuning.control = Control::Fixed;
                 tuning.fixed = Some(u16::from(rpm) * 100);
             }
-            if m.levels {
-                tuning.levels = live.levels.filter(|a| a.iter().all(|n| *n <= 2));
-            }
+            tuning.levels = live.levels.filter(|&pair| m.allows_levels(pair));
         }
         plan
     }
@@ -219,10 +217,7 @@ impl Plan {
                     ensure!(tuning.fixed.is_some(), "Missing fixed fan speed");
                 }
                 if let Some(levels) = tuning.levels {
-                    ensure!(
-                        m.levels && levels.iter().all(|&v| v <= 2),
-                        "Invalid CPU or GPU preset"
-                    );
+                    ensure!(m.allows_levels(levels), "Invalid CPU or GPU preset");
                 }
                 if let Some(c) = &tuning.curve {
                     ensure!(factory(pid, code).is_some(), "Unsupported fan curve");

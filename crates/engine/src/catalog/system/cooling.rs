@@ -45,6 +45,7 @@ pub struct Mode {
     supply: &'static str,
     pub reference: Limits,
     pub levels: bool,
+    cpu_boost: bool,
     pub fixed: bool,
     pub pad: bool,
     adapter: bool,
@@ -59,6 +60,21 @@ impl Mode {
     }
     pub fn shown(&self, battery: bool) -> bool {
         !matches!((self.supply, battery), ("DC", false) | ("AC", true))
+    }
+    /// The indices are both the profile values and the 0D/07 wire values.
+    /// Custom CPU Boost is distinct from selector 4 (an external power
+    /// override), battery boost in 07/8F and the paired HyperBoost mode.
+    pub fn level_names(&self, index: usize) -> &'static [&'static str] {
+        match index {
+            0 if self.levels && self.cpu_boost => &["Low", "Medium", "High", "Boost"],
+            0 | 1 if self.levels => &["Low", "Medium", "High"],
+            _ => &[],
+        }
+    }
+    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+        pair.into_iter()
+            .enumerate()
+            .all(|(i, v)| usize::from(v) < self.level_names(i).len())
     }
 }
 static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
@@ -88,6 +104,7 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
                 max: max.parse().unwrap(),
             },
             levels: flag("levels"),
+            cpu_boost: flag("cpu-boost"),
             fixed: flag("fixed"),
             pad: flag("pad"),
             adapter: flag("adapter"),
@@ -128,6 +145,10 @@ pub struct Setting {
     /// The firmware Max fan override, where it is known to be readable.
     #[serde(default)]
     max_fan: Option<bool>,
+    /// A worker-side check for a controller from another Blade generation.
+    /// Never store system identification or accept it from a saved plan.
+    #[serde(skip)]
+    hyperboost_mismatch: bool,
 }
 impl Setting {
     pub fn adequate(self) -> bool {
@@ -225,12 +246,12 @@ impl Setting {
         } else {
             "Auto".into()
         };
-        let levels = self.levels.map_or_else(String::new, |[a, b]| {
-            format!(" · CPU {} / GPU {}", level_name(a), level_name(b))
-        });
         let missing = mode(self.pid, self.code, self.battery)
             .ok()
             .filter(|_| !self.battery);
+        let levels = self.levels.map_or_else(String::new, |pair| {
+            format!(" · {}", describe_levels(missing, pair))
+        });
         let bounds = if missing.is_some_and(|m| m.fixed) {
             self.limits.map_or_else(
                 || " · Fan limits unavailable".into(),
@@ -271,9 +292,7 @@ impl Setting {
             );
             return Ok(());
         }
-        if (self.code != next.code || self.fans != next.fans)
-            && let Some(reason) = self.fan_warning()
-        {
+        if let Some(reason) = self.fan_warning() {
             bail!("{reason}");
         }
         let m = mode(self.pid, next.code, self.battery)?;
@@ -306,8 +325,8 @@ impl Setting {
             let pair = next.levels.context("Choose CPU and GPU settings")?;
             ensure!(
                 !self.battery
-                    && m.levels
-                    && current.into_iter().chain(pair).all(|x| x <= 2)
+                    && m.allows_levels(current)
+                    && m.allows_levels(pair)
                     && (current[0] == pair[0] || current[1] == pair[1]),
                 "Change one standard CPU or GPU preset at a time"
             );
@@ -320,14 +339,13 @@ impl Setting {
         Ok(())
     }
 }
-pub fn level_name(v: u8) -> &'static str {
-    match v {
-        0 => "Low",
-        1 => "Medium",
-        2 => "High",
-        3 => "Boost",
-        _ => "Other",
-    }
+fn describe_levels(mode: Option<&Mode>, [cpu, gpu]: [u8; 2]) -> String {
+    let label = |i, v: u8| {
+        mode.and_then(|m| m.level_names(i).get(usize::from(v)))
+            .copied()
+            .unwrap_or("Other")
+    };
+    format!("CPU {} / GPU {}", label(0, cpu), label(1, gpu))
 }
 pub fn fan_name(id: u8) -> &'static str {
     match id {
@@ -542,6 +560,8 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
         limits,
         levels,
         max_fan,
+        hyperboost_mismatch: hyperboost::supported(link.pid)
+            && hyperboost::check_host_model(link.pid).is_err(),
     })
 }
 

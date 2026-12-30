@@ -40,11 +40,8 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
         for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
             ui.push_id(kind, |ui| {
                 ui.label(kind);
-                if let Some(i) = option_strip(
-                    ui,
-                    &[tr("Low"), tr("Medium"), tr("High")],
-                    pair[idx] as usize,
-                ) {
+                let names = m.level_names(idx).iter().map(|s| tr(s)).collect::<Vec<_>>();
+                if let Some(i) = option_strip(ui, &names, usize::from(pair[idx])) {
                     pair[idx] = i as u8;
                     tune.levels = Some(pair);
                 }
@@ -213,7 +210,7 @@ fn change(pid: u16, previous: Setting, next: Setting) -> Change {
     }
 }
 fn compatible_plan(pid: u16, form: &Form, live: Option<Setting>) -> Plan {
-    match form.get(&profile::key()) {
+    let mut plan = match form.get(&profile::key()) {
         Some(Preference::Cooling(plan)) if plan.validate(pid).is_ok() => (**plan).clone(),
         _ => {
             let mut p = Plan::new(pid, live);
@@ -240,7 +237,24 @@ fn compatible_plan(pid: u16, form: &Form, live: Option<Setting>) -> Plan {
             }
             p
         }
+    };
+    // Switching to Custom saves the mode before its presets are readable.
+    // Once those arrive, use the actual pair for the first edit. In
+    // particular a GPU click must not turn CPU Boost into a saved Medium.
+    if let Some(live) = live
+        && let Some(pair) = live.levels
+        && let Ok(m) = plan.bank(live.battery).definition(pid, live.battery)
+        && m.code(live.battery) == live.code
+        && m.allows_levels(pair)
+    {
+        let bank = plan.at(live.battery);
+        bank.settings
+            .entry(bank.mode)
+            .or_default()
+            .levels
+            .get_or_insert(pair);
     }
+    plan
 }
 
 fn source_changed(battery: bool, source: Option<Source>) -> bool {
@@ -265,6 +279,15 @@ impl App {
             && !self.product.preview
             && !self.catalog_preview(pid);
         let controller = self.hardware.fan_rules.get(&pid).cloned();
+        if full
+            && connected
+            && self
+                .hardware
+                .message
+                .starts_with("Check the current performance settings. ")
+        {
+            caption(ui, notice(&self.hardware.message));
+        }
         let live = connected
             .then(|| {
                 self.hardware.readings.iter().find_map(|(_, v, _)| {
@@ -611,6 +634,67 @@ impl App {
         {
             self.open_section(idx);
         }
+    }
+}
+
+#[test]
+fn custom_cpu_boost_is_a_single_reviewed_preset_independent_of_hyperboost() {
+    const PID: u16 = 0x02b7;
+    let ctx = Context::default();
+    let mut live: Setting = serde_json::from_value(serde_json::json!({
+        "pid": PID, "battery": false, "adapter": [18, 14], "code": 4, "max_fan": false,
+        "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+        "limits": null, "levels": [2, 2]
+    }))
+    .unwrap();
+    let mut form = Form::default();
+    let mut saved = Plan::default();
+    saved.plugged.mode = 4;
+    form.saved
+        .insert(profile::key(), Preference::Cooling(Box::new(saved)));
+    let before = compatible_plan(PID, &form, Some(live));
+    let mut after = before.clone();
+    let mut draw = |events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(360.);
+                presets(ui, PID, false, &mut after.plugged);
+            },
+        )
+    };
+    let count_boost = |f: &FullOutput| {
+        f.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Boost")))
+            .count()
+    };
+    assert_eq!(count_boost(&draw(vec![])), 1);
+    super::tests::click_label(&mut draw, tr("Boost"));
+    assert_eq!(after.plugged.tuning().levels, Some([3, 2]));
+    let change = one(PID, live, false, &before, &after).unwrap();
+    assert_eq!(change.previous, Value::PerformanceMode(live));
+    live.levels = Some([3, 2]);
+    assert_eq!(change.next, Value::PerformanceMode(live));
+    assert_eq!(compatible_plan(PID, &form, Some(live)), after);
+    let review = Request {
+        pid: PID,
+        profile: "Save".into(),
+        plan: Some((Policy::Follow(after), live)),
+    }
+    .confirmation();
+    assert!(review.contains("Custom · Auto · CPU Boost / GPU High"));
+    for (pid, battery) in [(0x02c6, false), (PID, true)] {
+        let mut bank = before.plugged.clone();
+        let f = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(360.);
+            presets(ui, pid, battery, &mut bank);
+        });
+        assert_eq!(count_boost(&f), 0);
     }
 }
 

@@ -47,6 +47,12 @@ fn swapped_keyboard_controllers_cannot_choose_another_blades_thermal_limits() ->
     }
     let (mut blade, pad, state) = fixture(State::default());
     let previous = read_with(&mut blade, ac)?;
+    assert_eq!(blocker(blade.pid, previous), None);
+    let mismatched = Setting {
+        hyperboost_mismatch: true,
+        ..previous
+    };
+    assert_eq!(blocker(blade.pid, mismatched), Some(policy::MODEL_MISMATCH));
     let error = Boost::prepare(
         &mut blade,
         previous,

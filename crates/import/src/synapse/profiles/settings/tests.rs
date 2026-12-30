@@ -1535,6 +1535,28 @@ fn system_lighting_import_keeps_three_sources_and_independent_idle_settings() {
 }
 
 #[test]
+fn cooling_import_requires_a_supported_custom_cpu_and_gpu_pair() {
+    use crate::catalog::system::cooling::profile;
+    for (pid, cpu, gpu, expected) in [
+        (0x02b7, 3, 2, Some([3, 2])),
+        (0x029f, 3, 0, Some([3, 0])),
+        (0x02b7, 4, 2, None),
+        (0x02b7, 1, 3, None),
+        (0x02c6, 3, 1, None),
+    ] {
+        let data = json!({"performance":{"plugged":{"mode":"custom",
+            "custom":{"cpu":cpu,"gpu":gpu}}}});
+        let settings = Settings::read(&PRODUCTS[&pid], &data);
+        let Preference::Cooling(plan) = &settings.local[&profile::key()] else {
+            panic!("Missing cooling plan for {pid:04X}")
+        };
+        plan.validate(pid).unwrap();
+        assert_eq!(plan.plugged.tuning().levels, expected, "{pid:04X}");
+        assert_eq!(settings.skipped, usize::from(expected.is_none()));
+    }
+}
+
+#[test]
 fn cooling_import_keeps_both_power_sources_inactive_tunings_and_curves() {
     use crate::catalog::system::cooling::profile;
     let points = json!([{"temperature":50,"cpuFanSpeedValue":2800,"gpuFanSpeedValue":2600},{"temperature":75,"cpuFanSpeedValue":4500,"gpuFanSpeedValue":4300}]);

@@ -1459,7 +1459,11 @@ impl Session {
 }
 
 impl Devices {
-    pub fn cooling_edit(&mut self, r: system::cooling::session::Request) -> Result<()> {
+    pub fn cooling_edit(
+        &mut self,
+        r: system::cooling::session::Request,
+        attempted: &mut bool,
+    ) -> Result<()> {
         use system::cooling::session::Rule;
         let pid = r.pid;
         if let Some((plan, previous)) = r.plan {
@@ -1474,9 +1478,10 @@ impl Devices {
                     "Stop the current fan rule before changing the performance mode."
                 );
             }
-            let rule = Rule::start(self.get(pid), pid, r.profile, plan, previous)?;
+            let rule = Rule::start(self.get(pid), pid, r.profile, plan, previous, attempted)?;
             self.cooling.insert(pid, rule);
         } else if let Some(rule) = self.cooling.remove(&pid) {
+            *attempted = true;
             rule.stop()?;
         }
         Ok(())

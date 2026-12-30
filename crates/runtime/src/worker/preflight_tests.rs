@@ -53,6 +53,15 @@ fn hyperboost_confirmation_pins_the_reviewed_blade_and_pad_through_dispatch() {
         .preflight(reviewed(&state), (false, 0), &|_, _| unreachable!())
         .unwrap();
     on_unit(ok.arrival, || assert_eq!(selected(), Some(blade)));
+    // Both units are current, but no performance read has been reviewed.
+    // Failure at this point is positive evidence that nothing was sent.
+    let (result, _, write) = on_unit(ok.arrival, || {
+        state.dispatch_editor(ok.job, &|_| unreachable!())
+    });
+    assert!(
+        matches!(result, Ok(Reply::Controls(PID, Err(e))) if e.contains("Read performance controls first"))
+    );
+    assert!(matches!(write, Some(WriteEvidence::NotSent)));
     for (original, replacement) in [
         (blade, Unit::new(PID, b"laptop", 3)),
         (pad, Unit::new(PAD, b"pad", 4)),

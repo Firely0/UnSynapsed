@@ -36,6 +36,9 @@ pub(super) fn supported(pid: u16) -> bool {
     matches!(pid, 0x029f | 0x02b7 | 0x02c6 | 0x02e0)
 }
 
+pub(super) const MODEL_MISMATCH: &str =
+    "HyperBoost requires a matching Blade model and USB controller.";
+
 // The controller follows the keyboard board. A board swap can pair a
 // different generation's thermal thresholds with an otherwise valid GPU.
 // Use explicit Blade 16 identifiers only as a veto, never to select a PID.
@@ -51,10 +54,7 @@ pub(super) fn check_model(pid: u16, label: &str) -> Result<()> {
             b"0581" => 0x02e0,
             _ => continue,
         };
-        ensure!(
-            pid == expected,
-            "HyperBoost requires a matching Blade model and USB controller."
-        );
+        ensure!(pid == expected, MODEL_MISMATCH);
     }
     Ok(())
 }

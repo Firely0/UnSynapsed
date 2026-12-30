@@ -345,6 +345,8 @@ struct CoolingMode {
     set_rpm: bool,
     #[serde(default)]
     set_levels: bool,
+    #[serde(default)]
+    cpu_boost: bool,
     rpm: Rpm,
     #[serde(default)]
     cooling_pad: bool,
@@ -1014,6 +1016,7 @@ impl Device {
             };
             let mut flags = [
                 (m.set_levels, "levels"),
+                (m.cpu_boost, "cpu-boost"),
                 (m.set_rpm, "fixed"),
                 (m.cooling_pad, "pad"),
                 (cooling.check_adapter, "adapter"),

@@ -3341,9 +3341,12 @@ impl Session {
             }
             Job::Cooling(r) => {
                 let pid = r.pid;
-                let result = self
-                    .extra
-                    .cooling_edit(*r)
+                let mut attempted = false;
+                let edit = self.extra.cooling_edit(*r, &mut attempted);
+                if edit.is_err() && !attempted {
+                    *write = Some(WriteEvidence::NotSent);
+                }
+                let result = edit
                     .and_then(|()| self.read_base_controls(pid))
                     .map_err(|e| {
                         format!(

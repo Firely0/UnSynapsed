@@ -774,6 +774,128 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     assert_eq!(read_with(&mut l, dc).unwrap(), saver);
 }
 #[test]
+fn custom_cpu_boost_is_a_model_specific_ac_preset() -> Result<()> {
+    // Synapse's plugged-in selector: isCPUBoost with a Boost option,
+    // or 026E's specificCustomModeValue slider with CPU max 3. The
+    // 024B/024D toggles, 0256 default slider, unsupportedCpuBoostOption
+    // and newer Max buttons do not select this preset.
+    for (&pid, modes) in MODES.iter() {
+        for m in modes {
+            let supported = m.code == 4
+                && matches!(pid, 0x0253 | 0x026d | 0x026e | 0x0270 | 0x0276 | 0x0279 |
+                    0x028a..=0x028c | 0x029d..=0x02a0 | 0x02b6..=0x02b8);
+            assert_eq!(m.allows_levels([3, 2]), supported, "{pid:04X} {}", m.name);
+            assert!(!m.allows_levels([2, 3]));
+            assert!(!m.allows_levels([4, 1]));
+            if !supported {
+                continue;
+            }
+            assert!(!m.shown(true) && m.adapter && !m.pad);
+            let (mut link, ec) = mock();
+            link.pid = pid;
+            ec.borrow_mut().mode.fill([4, 0]);
+            ec.borrow_mut().levels = [2, 2];
+            let old = read_with(&mut link, ac)?;
+            let mut boost = old;
+            boost.levels = Some([3, 2]);
+            change_with(&mut link, ac, old, boost)?;
+            let now = read_with(&mut link, ac)?;
+            assert_eq!(now, boost);
+            assert!(now.display().contains("CPU Boost / GPU High"));
+            let plan = profile::Plan::new(pid, Some(now));
+            plan.validate(pid)?;
+            assert_eq!(plan.plugged.tuning().levels, Some([3, 2]));
+            assert!(plan.next_change(now)?.is_none());
+            assert_eq!(plan.next_change(old)?, Some(boost));
+            let mut lower_gpu = boost;
+            lower_gpu.levels = Some([3, 1]);
+            change_with(&mut link, ac, now, lower_gpu)?;
+            change_with(&mut link, ac, lower_gpu, boost)?;
+            change_with(&mut link, ac, boost, old)?;
+            assert_eq!(read_with(&mut link, ac)?, old);
+            assert_eq!(
+                ec.borrow().writes,
+                [vec![1, 1, 3], vec![1, 2, 1], vec![1, 2, 2], vec![1, 1, 2]]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_cpu_boost_requires_fresh_supported_levels_and_power() -> Result<()> {
+    for pid in [0x024b, 0x0256, 0x02b7, 0x02c6, 0x02c7, 0x02e0] {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([4, 0]);
+        let old = read_with(&mut link, ac)?;
+        for levels in [[3, 1], [1, 3], [4, 1], [3, 2]] {
+            if pid == 0x02b7 && levels == [3, 1] {
+                continue;
+            }
+            let new = Setting {
+                levels: Some(levels),
+                ..old
+            };
+            assert!(change_with(&mut link, ac, old, new).is_err());
+        }
+        ec.borrow_mut().levels = [4, 1];
+        let external = read_with(&mut link, ac)?;
+        assert!(!external.display().contains("Boost"));
+        assert!(
+            profile::Plan::new(pid, Some(external))
+                .plugged
+                .tuning()
+                .levels
+                .is_none()
+        );
+        assert!(change_with(&mut link, ac, external, old).is_err());
+        assert!(ec.borrow().writes.is_empty());
+    }
+    let (mut link, ec) = mock();
+    link.pid = 0x02b7;
+    ec.borrow_mut().mode.fill([4, 0]);
+    let old = read_with(&mut link, ac)?;
+    let boost = Setting {
+        levels: Some([3, 1]),
+        ..old
+    };
+    assert!(change_with(&mut link, dc, old, boost).is_err());
+    ec.borrow_mut().levels = [2, 1];
+    assert!(change_with(&mut link, ac, old, boost).is_err());
+    ec.borrow_mut().levels = [1, 1];
+    for (rating, max_fan, unavailable) in [(7, 0, None), (18, MAX_FAN, None), (18, 0, Some(143))] {
+        ec.borrow_mut().adapter[0] = rating;
+        ec.borrow_mut().power = max_fan;
+        ec.borrow_mut().unsupported = unavailable;
+        let changed = read_with(&mut link, ac)?;
+        let mut target = changed;
+        target.levels = boost.levels;
+        assert!(change_with(&mut link, ac, changed, target).is_err());
+    }
+    assert!(ec.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_cpu_boost_is_never_replayed() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x02b7;
+    ec.borrow_mut().mode.fill([4, 0]);
+    let old = read_with(&mut link, ac)?;
+    let boost = Setting {
+        levels: Some([3, 1]),
+        ..old
+    };
+    ec.borrow_mut().lost_ack = 1;
+    assert!(change_with(&mut link, ac, old, boost).is_err());
+    assert_eq!(read_with(&mut link, ac)?, boost);
+    assert!(change_with(&mut link, ac, old, boost).is_err());
+    assert_eq!(ec.borrow().writes, [vec![1, 1, 3]]);
+    Ok(())
+}
+
+#[test]
 fn custom_cpu_and_gpu_presets_preserve_each_other_and_do_not_program_the_fans() {
     let (mut l, ec) = mock();
     let first = read_with(&mut l, ac).unwrap();

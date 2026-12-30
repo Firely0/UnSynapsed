@@ -32,11 +32,22 @@ pub fn supported(pid: u16) -> bool {
 pub fn host_supported(pid: u16) -> bool {
     cfg!(any(windows, target_os = "linux")) && supported(pid)
 }
+
+pub(super) fn check_host_model(pid: u16) -> Result<()> {
+    use super::super::panel;
+    for label in panel::model_labels().chain(panel::system_sku()) {
+        policy::check_model(pid, &label)?;
+    }
+    Ok(())
+}
+
 /// Explain the first controller-side reason a session cannot start.
 /// The worker also checks both live USB devices, firmware, GPU and SKU.
 pub fn blocker(pid: u16, previous: Setting) -> Option<&'static str> {
     if previous.pid != pid || !supported(pid) {
         Some("HyperBoost is unavailable for this Blade.")
+    } else if previous.hyperboost_mismatch {
+        Some(policy::MODEL_MISMATCH)
     } else if previous.code == MODE {
         Some("Check that the Blade has left HyperBoost.")
     } else if previous.battery || !previous.adapter.is_some_and(enough_power) || previous.fixed() {
@@ -89,9 +100,7 @@ impl Boost {
             !crate::TEST_SUPPORT,
             "HyperBoost is unavailable for this Blade."
         );
-        for label in super::super::panel::model_labels() {
-            policy::check_model(blade.pid, &label)?;
-        }
+        check_host_model(blade.pid)?;
         let device = Self::open_pad(blade.pid, computer, pad, units::attached_pair, || {
             PRODUCTS[&PAD].open_controls()
         })?;

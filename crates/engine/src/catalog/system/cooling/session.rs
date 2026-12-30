@@ -52,6 +52,7 @@ impl Rule {
         profile: String,
         policy: Policy,
         prev: Setting,
+        attempted: &mut bool,
     ) -> Result<Self> {
         ensure!(
             pid == prev.pid && !profile.trim().is_empty(),
@@ -64,22 +65,31 @@ impl Rule {
             }
             Policy::HyperBoost { .. } => Plan::new(pid, Some(prev)),
         };
-        let (link, allowed) = s.0.as_ref().context("Read performance controls first")?;
+        let (link, allowed) = s.0.as_mut().context("Read performance controls first")?;
         ensure!(
             link.pid == pid
                 && allowed.contains(&(Control::PerformanceMode, Value::PerformanceMode(prev))),
             "Refresh the requested system first"
         );
         ensure!(
-            prev == read(&mut s.0.as_mut().unwrap().0)?,
+            prev == read(link)?,
             "Cooling settings changed. Refresh the system."
         );
+        // Checking the firmware, SKU and pad does not start a session.
+        // Keep the editor link and distinguish a refused start from a
+        // failed activation (which may already have changed either fan).
+        let boost = match policy {
+            Policy::Follow(_) => None,
+            Policy::HyperBoost { blade, pad } => {
+                Some(hyperboost::Boost::open(link, prev, blade, pad)?)
+            }
+        };
         let (link, _) = s.0.take().unwrap();
         let mut rule = Self::new(link, source, plan, profile, prev);
-        let startup = match policy {
-            Policy::Follow(_) => rule.select(),
-            Policy::HyperBoost { blade, pad } => {
-                let mut boost = hyperboost::Boost::open(&mut rule.link, prev, blade, pad)?;
+        *attempted = true;
+        let startup = match boost {
+            None => rule.select(),
+            Some(mut boost) => {
                 let result = boost.begin(&mut rule.link, source).map(|setting| {
                     rule.status.setting = setting;
                     rule.status.pad_rpm = Some(boost.target());
@@ -391,9 +401,8 @@ impl Request {
         };
         let summary = |battery| {
             let bank = plan.bank(battery);
-            let mode = bank
-                .definition(self.pid, battery)
-                .map_or("Unavailable", |v| v.name);
+            let definition = bank.definition(self.pid, battery).ok();
+            let mode = definition.map_or("Unavailable", |v| v.name);
             let tuning = bank.tuning();
             let speed = match tuning.control {
                 FanControl::Auto => "Auto".to_owned(),
@@ -403,7 +412,12 @@ impl Request {
                     tuning.curve.as_ref().map_or("Manual", |v| v.source.name())
                 ),
             };
-            format!("{mode} · {speed}")
+            let mut summary = format!("{mode} · {speed}");
+            if let Some(pair) = tuning.levels {
+                summary.push_str(" · ");
+                summary.push_str(&describe_levels(definition, pair));
+            }
+            summary
         };
         format!(
             "Use “{}” on {} and follow power changes?\n\nPlugged In    {}\nOn Battery    {}\n\nThe current preset applies now. Manual curves use local sensors while UnSynapsed runs. Slower speeds can increase temperatures. Stopping returns managed fans to Auto. The performance mode may persist.",

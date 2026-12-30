@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::system::cooling::{Setting, level_name, modes};
+use crate::catalog::system::cooling::{Setting, modes};
 
 pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     let current = modes(pid)
@@ -60,12 +60,17 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     }
     let adequate = v.adequate();
     if let Some(levels) = v.levels.as_mut() {
-        if levels.iter().all(|n| *n <= 2) {
+        if current.allows_levels(*levels) {
             ui.add_enabled_ui(adequate, |ui| {
-                for (n, kind) in levels.iter_mut().zip(["CPU", "GPU"]) {
+                for (idx, n) in levels.iter_mut().enumerate() {
+                    let kind = ["CPU", "GPU"][idx];
                     ui.push_id(kind, |ui| {
                         ui.label(kind);
-                        let labels = [0, 1, 2].map(|x| tr(level_name(x)));
+                        let labels = current
+                            .level_names(idx)
+                            .iter()
+                            .map(|s| tr(s))
+                            .collect::<Vec<_>>();
                         if let Some(i) = option_strip(ui, &labels, usize::from(*n)) {
                             *n = i as u8;
                         }

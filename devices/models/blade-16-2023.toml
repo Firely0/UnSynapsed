@@ -45,6 +45,7 @@ name = "Custom"
 code = 4
 power = "adapter"
 set_levels = true # CPU and GPU power levels
+cpu_boost = true # Synapse Custom offers CPU Boost above High. GPU stops at High.
 rpm = { min = 4000, default = 4600, max = 5300 }
 
 [[cooling.modes]]

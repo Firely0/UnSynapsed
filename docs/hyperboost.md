@@ -2,6 +2,8 @@
 
 On Windows and Linux, HyperBoost runs for one session with one powered Razer Laptop Cooling Pad. It changes both devices. It cannot start from a saved profile, at sign-in or when a game gains focus.
 
+For the laptop’s own CPU Boost preset, choose **Performance > Plugged In > Custom > CPU > Boost** on models that offer it. That preset works without a pad.
+
 ## Start and stop
 
 1. Connect the recommended laptop adapter. Connect one pad to external power and directly to the laptop by USB. Turn the pad on and keep its air path clear. Close other fan controllers.
@@ -30,6 +32,6 @@ The combinations follow [Razer’s HyperBoost requirements](https://www.razer.co
 
 The pad uses its live fan target. Its saved presets stay unchanged. The app verifies external power, the physical switch and the current target before changing it. It registers the pad with the laptop only after verifying cooling. It rejects unknown accessory lists. The laptop keeps automatic control of its own fans. UnSynapsed does not program clock offsets or flash firmware.
 
-The sensor that requests the higher speed determines the pad target. Both sensors must cool below their return thresholds to drop a level. Missing or invalid readings select the highest documented HyperBoost step of 2,400 RPM. If the pad already has a higher target, it keeps that target until both sensors allow a lower step. This can happen on Windows without a CPU temperature provider. Disconnecting power, a prolonged interruption in monitoring or a conflicting change ends the session.
+The sensor that requests the higher speed determines the pad target. Both sensors must cool below their return thresholds to drop a level. UnSynapsed uses 2,400 RPM when either temperature is missing or invalid. If the pad already has a higher target, it keeps that target until both sensors allow a lower step. This can happen on Windows without a CPU temperature provider. Disconnecting power, a prolonged interruption in monitoring or a conflicting change ends the session.
 
 Simulated controller tests cover the protocol and recovery. They cannot establish performance gains or validate a modified laptop.

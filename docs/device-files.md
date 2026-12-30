@@ -22,7 +22,7 @@ The [Basilisk V3 Pro](../devices/models/basilisk-v3-pro.toml) illustrates why co
 | `[features]` | Mouse, keyboard and power controls that the device has |
 | `[lighting]` | `chroma` for colors and effects, `brightness`, `logo`, `map` for individual LEDs or zones, `smart_dimming` for the active profile’s firmware setting and `windows_lighting` if Windows can take over. `layouts` are keyboard layout numbers. |
 | `[memory]` | Onboard protocol, slot count and storable actions. `rz25` names the common Razer protocol. A `source` of `mw` refers to the Razer device manifests. |
-| `[cooling]` | Laptop performance modes, on which power they work, whether they offer a fan speed (`set_rpm`) or CPU and GPU levels (`set_levels`), and reference fan speeds |
+| `[cooling]` | Laptop performance modes, power sources, fan speed control (`set_rpm`), CPU and GPU levels (`set_levels`), the extra CPU Boost level (`cpu_boost`) and reference fan speeds |
 | `[quirks]` | Named exceptions that the code knows, such as the Max Fan switch of some Blades |
 | `[[tests]]` | Who tried what, on which connection, and what happened |
 

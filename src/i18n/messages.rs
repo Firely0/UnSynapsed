@@ -472,7 +472,14 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
     {
         let bank = |s: &str| {
             s.split(" · ")
-                .map(|v| translate(v, depth + 1))
+                .map(|v| {
+                    if let Some((cpu, gpu)) =
+                        v.strip_prefix("CPU ").and_then(|s| s.split_once(" / GPU "))
+                    {
+                        return format!("CPU {} / GPU {}", tr(cpu), tr(gpu));
+                    }
+                    translate(v, depth + 1)
+                })
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
@@ -1542,6 +1549,11 @@ mod tests {
     #[test]
     fn fan_and_charging_reports_translate_modes_and_preserve_hardware_codes() {
         Language::Japanese.activate();
+        let prompt = notice(
+            "Use “Save” on Blade and follow power changes?\n\nPlugged In    Custom · Auto · CPU Boost / GPU High\nOn Battery    Balanced · Auto\n\nThe current preset applies now. Manual curves use local sensors while UnSynapsed runs. Slower speeds can increase temperatures. Stopping returns managed fans to Auto. The performance mode may persist.",
+        );
+        assert!(prompt.contains(&format!("CPU {} / GPU {}", tr("Boost"), tr("High"))));
+        assert!(prompt.contains("Save") && prompt.contains("Blade"));
         assert_eq!(
             notice("Battery 1 fan reported mode 2 (manual) instead of 0 (auto)"),
             trf!(

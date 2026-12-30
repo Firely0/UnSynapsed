@@ -425,7 +425,15 @@ impl Request {
             Job::LiveButtons(request) => (Catalog(request.plan.pid), "activate assignments"),
             Job::ActivateButtons(request) => (Catalog(request.plan().pid), "activate assignments"),
             Job::Fans(r) => (Catalog(r.pid), "fan control"),
-            Job::Cooling(r) => (Catalog(r.pid), "cooling policy"),
+            Job::Cooling(r) => {
+                use crate::catalog::system::cooling::session::Policy;
+                let action = if matches!(r.plan, Some((Policy::HyperBoost { .. }, _))) {
+                    "start HyperBoost"
+                } else {
+                    "cooling policy"
+                };
+                (Catalog(r.pid), action)
+            }
             Job::PowerLight(r) => (Catalog(r.pid), "power and lighting"),
             Job::Polling(rule, _) | Job::ReviseRate(_, rule) => {
                 (Catalog(rule.pid), "smart polling")

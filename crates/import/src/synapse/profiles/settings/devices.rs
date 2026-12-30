@@ -1197,8 +1197,8 @@ impl Settings {
                 }
                 let mut t = Tuning::default();
                 if m.levels && (v["cpu"].is_number() || v["gpu"].is_number()) {
-                    if let (Ok(a @ 0..=2), Ok(b @ 0..=2)) =
-                        (num::<u8>(&v["cpu"]), num::<u8>(&v["gpu"]))
+                    if let (Ok(a), Ok(b)) = (num::<u8>(&v["cpu"]), num::<u8>(&v["gpu"]))
+                        && m.allows_levels([a, b])
                     {
                         t.levels = Some([a, b]);
                     } else {
