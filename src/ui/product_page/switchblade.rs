@@ -362,27 +362,25 @@ impl App {
         editor.profile(&name);
         let mut action = Action::None;
         ui.add_space(16.);
-        let left = (ui.available_width() * 0.53).min(655.);
-        ui.horizontal_top(|ui| {
-            ui.add_space(20.);
-            ui.vertical(|ui| {
-                ui.set_width(left);
-                card(ui, |ui| editor.preview(ui, &screens));
-            });
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 20.).max(180.));
-                card(ui, |ui| {
-                    action = editor.tools(ui, &screens, ready, connected);
-                    if connected && unit.is_none() {
-                        caption(
-                            ui,
-                            tr("Refresh to identify the display before sending images."),
-                        );
-                    }
-                    if !self.hardware.message.is_empty() {
-                        ui.label(notice(&self.hardware.message));
-                    }
-                });
+        let width = (ui.available_width() - 32.).clamp(1., 1060.);
+        centered_card_grid(ui, width, |ui| {
+            shared_card_columns(ui, 2, true, |ui, column| {
+                if column == 0 {
+                    card(ui, |ui| editor.preview(ui, &screens));
+                } else {
+                    card(ui, |ui| {
+                        action = editor.tools(ui, &screens, ready, connected);
+                        if connected && unit.is_none() {
+                            caption(
+                                ui,
+                                tr("Refresh to identify the display before sending images."),
+                            );
+                        }
+                        if !self.hardware.message.is_empty() {
+                            ui.label(notice(&self.hardware.message));
+                        }
+                    });
+                }
             });
         });
         match action {

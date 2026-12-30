@@ -192,15 +192,13 @@ impl Panel {
                 RichText::new(tr("Underline")).underline(),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Scroll"));
-            for (i, d) in [tr("Left"), tr("Right"), tr("Up"), tr("Down")]
-                .into_iter()
-                .enumerate()
-            {
-                ui.selectable_value(&mut self.settings.layout.direction, i as u8, d);
-            }
-        });
+        ui.label(tr("Scroll"));
+        preset_choices(
+            ui,
+            &mut self.settings.layout.direction,
+            &[0, 1, 2, 3],
+            |i| tr(["Left", "Right", "Up", "Down"][usize::from(i)]).into(),
+        );
         before != self.settings || edited
     }
     pub(in crate::ui::product_page::oled) fn show(

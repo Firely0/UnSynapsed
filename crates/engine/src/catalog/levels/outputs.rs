@@ -4,6 +4,9 @@ use super::{Flow, backend};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub mod automatic;
+#[cfg(any(windows, test))]
+mod hs80;
 pub mod pages;
 pub mod routing;
 pub type Key = [u8; 32];
@@ -119,6 +122,9 @@ impl List {
 type Render = (String, String, Option<u16>);
 pub type Endpoints = (String, Vec<Render>);
 
+#[cfg(not(windows))]
+pub(super) type UnverifiedEndpoints = (Endpoints, BTreeSet<String>);
+
 // Reserve literal names first, including names such as "Headset (2)".
 // Stable IDs decide which duplicate gets a suffix across rescans. Sort
 // only references so cycling and selection keep their original order.
@@ -150,6 +156,22 @@ pub(super) fn distinguish_labels<'a, K: Ord>(entries: impl Iterator<Item = (K, &
     }
 }
 
+/// Prefer the same product names used by the main device catalog over the
+/// Windows endpoint wrappers (for example, "Speakers (Razer …)"). Keep the
+/// Corsair HS80 MAX name consistent across its playback and capture endpoints.
+fn canonical_audio_label(label: &str, pid: Option<u16>) -> String {
+    if let Some(product) = pid.and_then(|pid| crate::catalog::PRODUCTS.get(&pid)) {
+        return product.name.to_owned();
+    }
+    if label
+        .to_ascii_lowercase()
+        .contains("corsair hs80 max wireless")
+    {
+        return "CORSAIR HS80 MAX WIRELESS".to_owned();
+    }
+    label.to_owned()
+}
+
 pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     ensure!(
         (1..=1024).contains(&devices.len()),
@@ -170,11 +192,12 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
             .filter(|c| !c.is_control())
             .take(160)
             .collect::<String>();
-        let label = if name.is_empty() {
+        let name = if name.is_empty() {
             "Audio device".to_string()
         } else {
             name
         };
+        let label = canonical_audio_label(&name, *pid);
         available.push(Output {
             key: k,
             label,
@@ -234,6 +257,33 @@ mod tests {
                 .to_vec(),
         )
     }
+    #[test]
+    fn razer_audio_endpoint_uses_the_main_catalog_product_name() {
+        let product = crate::catalog::PRODUCTS.values().next().unwrap();
+        assert_eq!(
+            canonical_audio_label("Speakers (Razer device endpoint)", Some(product.pid)),
+            product.name
+        );
+    }
+
+    #[test]
+    fn hs80_max_playback_and_microphone_names_are_consistent() {
+        assert_eq!(
+            canonical_audio_label(
+                "Headset Earphone (CORSAIR HS80 MAX WIRELESS Gaming Headset)",
+                None,
+            ),
+            "CORSAIR HS80 MAX WIRELESS"
+        );
+        assert_eq!(
+            canonical_audio_label(
+                "Microphone (CORSAIR HS80 MAX WIRELESS Gaming Headset)",
+                None,
+            ),
+            "CORSAIR HS80 MAX WIRELESS"
+        );
+    }
+
     #[test]
     fn duplicate_picker_labels_reserve_literal_suffixes_and_survive_reordering() -> Result<()> {
         let mut devices = speakers();

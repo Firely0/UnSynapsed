@@ -291,14 +291,14 @@ fn distance(tenths: u8) -> String {
     format!("{:.1} mm", f32::from(tenths) / 10.)
 }
 pub(super) fn slider(ui: &mut Ui, level: &mut u8, lo: u8, hi: u8, w: f32) {
-    ui.scope(|ui| {
-        ui.spacing_mut().slider_width = w.max(96.);
-        ui.add(
-            Slider::new(level, lo..=hi)
-                .custom_formatter(|n, _| format!("{:.1}", n / 10.))
-                .custom_parser(|s| Some((s.parse::<f64>().ok()? * 10.).round()))
-                .suffix(" mm"),
-        );
+    if lo >= hi {
+        ui.label(distance(*level));
+        return;
+    }
+    let width = w.max(96.).min(ui.available_width().max(96.));
+    ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        scaled_amount(ui, "travel", level, lo..=hi, 1, (" mm", 1), true);
     });
 }
 impl App {

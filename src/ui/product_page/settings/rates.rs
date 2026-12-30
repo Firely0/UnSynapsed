@@ -74,21 +74,18 @@ impl App {
                     .find(|&&v| matches!(val,Preference::Choice(s)if s==&choice(pid,v)))
             })
             .copied();
-        let mut selected = None;
-        ui.horizontal_wrapped(|ui| {
-            for &hz in rates(pid) {
-                if ui
-                    .add_enabled(
-                        ready && device.supported.contains(&hz),
-                        Button::selectable(device.hz == hz, label(hz)),
-                    )
-                    .clicked()
-                    && hz != device.hz
-                {
-                    selected = Some(hz)
-                }
-            }
-        });
+        let choices = rates(pid);
+        let labels: Vec<_> = choices.iter().copied().map(label).collect();
+        let names: Vec<_> = labels.iter().map(String::as_str).collect();
+        let current = choices
+            .iter()
+            .position(|&hz| hz == device.hz)
+            .unwrap_or(usize::MAX);
+        let selected = enabled_option_strip_click(ui, &names, current, |i| {
+            ready && device.supported.contains(&choices[i])
+        })
+        .map(|i| choices[i])
+        .filter(|&hz| hz != device.hz);
         let mut line = format!("{} · {}", device.name, label(device.hz));
         if let Some(h) = stored
             && h != device.hz

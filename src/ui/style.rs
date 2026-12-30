@@ -6,8 +6,8 @@ mod chart;
 mod fields;
 pub(super) use chart::frequency_chart;
 pub(super) use fields::{
-    amount, check_option, field_switch, header_switch, labeled_level, leading_header_switch,
-    radio_choice, radio_value, wheel_amount,
+    amount, check_mark, check_option, field_switch, header_switch, labeled_level,
+    leading_header_switch, radio_choice, radio_value, scaled_amount, wheel_amount,
 };
 
 const WORKSPACE_WIDTH: f32 = 1280.;
@@ -218,16 +218,27 @@ pub(super) fn card_column_width(full: f32, pair: bool) -> f32 {
 }
 
 pub(super) fn centered_card_grid(ui: &mut Ui, width: f32, show: impl FnOnce(&mut Ui)) {
-    let indent = ((ui.available_width() - width) / 2.).max(0.);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        ui.add_space(indent);
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.x = 10.;
-            show(ui);
-        });
-    });
+    let available = ui.available_width().max(1.);
+    let width = width.clamp(1., available);
+    let indent = (available - width) / 2.;
+    // Allocate the full row explicitly. Within a scroll scope or nested
+    // horizontal layout, an implicit-width child can collapse to its content
+    // and leave a single card pinned to the page's left edge.
+    ui.allocate_ui_with_layout(
+        vec2(available, 0.),
+        Layout::left_to_right(Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            if indent > 0. {
+                ui.allocate_space(vec2(indent, 0.));
+            }
+            ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.x = 10.;
+                show(ui);
+            });
+        },
+    );
 }
 
 pub(super) fn shared_card_columns(
@@ -317,11 +328,25 @@ pub(super) fn header_row<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> I
     row
 }
 
+// Opt-in diagnostics for UI migration; never changes device or profile state.
+pub(super) fn card_source_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("UNSYNAPSED_CARD_DEBUG").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn card_source_debug_label(ui: &mut Ui, label: impl Into<String>) {
+    if card_source_debug_enabled() {
+        ui.label(RichText::new(label).monospace().size(10.).color(SOFT));
+    }
+}
+
+#[track_caller]
 pub(super) fn card_frame<R>(
     ui: &mut Ui,
     padding: i8,
     inside: impl FnOnce(&mut Ui) -> R,
 ) -> InnerResponse<R> {
+    let source = std::panic::Location::caller();
     Frame::new()
         .fill(PANEL)
         .corner_radius(CARD_RADIUS)
@@ -329,15 +354,24 @@ pub(super) fn card_frame<R>(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(8., 7.);
-            inside(ui)
+            let result = inside(ui);
+            if card_source_debug_enabled() {
+                card_source_debug_label(
+                    ui,
+                    format!("Card caller: {}:{}", source.file(), source.line()),
+                );
+            }
+            result
         })
 }
 
+#[track_caller]
 pub(super) fn card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
     card_frame(ui, CARD_PADDING, inside);
     ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.));
 }
 
+#[track_caller]
 pub(super) fn compact_card<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> R {
     let frame = card_frame(ui, 16, inside);
     ui.add_space((12. - ui.spacing().item_spacing.y).max(0.));
@@ -353,6 +387,7 @@ pub(super) fn loading_row(ui: &mut Ui, label: &str) {
 }
 
 /// A main device card whose heading is also its disclosure control.
+#[track_caller]
 pub(super) fn expandable_card(
     ui: &mut Ui,
     title: &str,
@@ -915,25 +950,6 @@ pub(super) fn paint_card_icon(ui: &Ui, at: Pos2, hovered: bool, help: bool) {
         }
     }
 }
-pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
-    panel_at_offset(ui, r, title, tip, 40.)
-}
-pub(super) fn panel_at_switch(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
-    panel_at_offset(ui, r, title, tip, 40. + 32. + HEADER_SWITCH_GAP)
-}
-fn panel_at_offset(ui: &mut Ui, r: Rect, title: &str, tip: &str, x: f32) -> Rect {
-    ui.painter().rect_filled(r, 5, PANEL);
-    let bounds = text(
-        ui,
-        r.min + vec2(x, 42.),
-        Align2::LEFT_CENTER,
-        title,
-        15.,
-        GREEN,
-    );
-    help(ui, r.right_top() + vec2(-17., 42.), tip);
-    bounds
-}
 pub(super) fn toggle(ui: &mut Ui, at: Pos2, id: &str, value: &mut bool) {
     let r = Rect::from_min_size(at, vec2(32., 18.));
     let res = hit(ui, r, id);
@@ -982,6 +998,127 @@ pub(super) fn check(ui: &mut Ui, at: Pos2, t: &str, v: &mut bool) {
     }
     label_at(ui, at, 30., 10., t);
 }
+/// Common Brightness card body. The caller owns the value, enable flag and
+/// any device-specific policy for restoring an empty brightness.
+pub(super) fn brightness_fields(
+    ui: &mut Ui,
+    enabled: &mut bool,
+    value: &mut i32,
+    restore_zero: Option<i32>,
+) -> (bool, bool) {
+    let toggled = header_row(ui, |ui| {
+        leading_header_switch(ui, enabled, tr("BRIGHTNESS")).changed()
+    })
+    .inner;
+    let changed = brightness_level_fields(ui, *enabled, value, toggled, restore_zero);
+    (toggled, changed)
+}
+
+/// A native editor reserves its title earlier so profile actions and help
+/// remain in the same header. It still uses the very same level body.
+pub(super) fn brightness_level_fields(
+    ui: &mut Ui,
+    enabled: bool,
+    value: &mut i32,
+    toggled: bool,
+    restore_zero: Option<i32>,
+) -> bool {
+    ui.add_space(6.);
+    if toggled
+        && enabled
+        && *value == 0
+        && let Some(default) = restore_zero
+    {
+        *value = default;
+    }
+    amount(ui, "quick-brightness", value, 0..=100, 1, "%", enabled)
+}
+
+pub(super) fn lighting_effect_mode(ui: &mut Ui, mode: usize) -> Option<usize> {
+    let next = option_strip(ui, &[tr("Quick Effects"), tr("Advanced Effects")], mode);
+    ui.add_space(8.);
+    next
+}
+
+pub(super) fn dimming_header(
+    ui: &mut Ui,
+    on: &mut bool,
+    disclosure: Option<FeatureDisclosure>,
+    enabled: bool,
+) -> bool {
+    header_row(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 7.;
+        let changed = ui
+            .add_enabled_ui(enabled, |ui| {
+                leading_header_switch(ui, on, tr("SMART DIMMING")).changed()
+            })
+            .inner;
+        if let Some(disclosure) = disclosure {
+            disclosure.show_inline(ui);
+        }
+        changed
+    })
+    .inner
+}
+
+pub(super) fn dimming_amount(ui: &mut Ui, selected: usize) -> Option<usize> {
+    option_strip(ui, &["0%", "25%", "50%"], selected)
+}
+
+/// Both the native control and the dedicated profile use the same toggle
+/// and percentage selector. The caller supplies the actual availability and
+/// explanatory text; selecting a level never writes directly to a device.
+pub(super) fn dimming_fields(
+    ui: &mut Ui,
+    on: &mut bool,
+    selected: &mut usize,
+    disclosure: Option<FeatureDisclosure>,
+    enabled: bool,
+    description: impl FnOnce(&mut Ui),
+) {
+    dimming_header(ui, on, disclosure, enabled);
+    description(ui);
+    ui.add_enabled_ui(enabled && *on, |ui| {
+        if let Some(i) = dimming_amount(ui, *selected) {
+            *selected = i;
+        }
+    });
+}
+
+pub(super) fn polling_switch_header(
+    ui: &mut Ui,
+    requested: &mut bool,
+    enabled: bool,
+    disclosure: FeatureDisclosure,
+) {
+    polling_rule_header(
+        ui,
+        requested,
+        enabled,
+        disclosure,
+        tr("SMART POLLING RATE SWITCHER"),
+        tr("Select different desktop and full-screen rates to start or stop switching."),
+    );
+}
+
+/// Shared software polling header; the caller retains its own rule and
+/// eligibility checks rather than borrowing another device's polling logic.
+pub(super) fn polling_rule_header(
+    ui: &mut Ui,
+    requested: &mut bool,
+    enabled: bool,
+    disclosure: FeatureDisclosure,
+    title: &str,
+    tip: &str,
+) {
+    header_row(ui, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            leading_header_switch(ui, requested, title).on_hover_text(tip);
+        });
+        disclosure.show_inline(ui);
+    });
+}
+
 /// Flow-layout version of the device page's fixed-position segment group.
 pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
     let index = option_strip_click(ui, names, selected);
@@ -1018,6 +1155,27 @@ pub(super) fn numeric_strip_click(
         }
     }
     clicked
+}
+
+/// Shared value-based selector for catalog controls and family-specific cards.
+/// Keep an unrecognized readback unselected until the user chooses a known value.
+pub(super) fn preset_choices<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    choices: &[T],
+    label: impl Fn(T) -> String,
+) {
+    let labels: Vec<_> = choices.iter().copied().map(label).collect();
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
+    let selected = choices.iter().position(|v| *v == *value);
+    let next = if choices.len() <= 8 {
+        numeric_strip_click(ui, &names, selected)
+    } else {
+        option_strip(ui, &names, selected.unwrap_or(usize::MAX))
+    };
+    if let Some(index) = next {
+        *value = choices[index];
+    }
 }
 
 pub(super) fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
@@ -1282,10 +1440,12 @@ fn slider_scale(id: &str) -> (i32, &'static str) {
         "nari-intensity" => 10,
         _ => 1,
     };
-    let unit = if matches!(id, "threshold" | "threshold-atheris" | "nari-intensity") {
-        "%"
-    } else {
-        ""
+    let unit = match id {
+        "threshold" | "threshold-atheris" | "nari-intensity" | "light" | "pad-level" | "level" => {
+            "%"
+        }
+        "minutes" | "sleep-min" | "dim-after-min" | "sleep-after-min" => " min",
+        _ => "",
     };
     (step, unit)
 }
@@ -1311,6 +1471,67 @@ mod tests {
         assert_eq!(card_column_width(1060., true), 520.);
         assert_eq!(card_column_width(CARD_GRID_BREAKPOINT, true), 430.);
         assert_eq!(card_column_width(520., false), 520.);
+    }
+
+    #[test]
+    fn centered_card_grid_keeps_a_single_card_centered_in_scroll_scope() {
+        let ctx = Context::default();
+        for width in [700., 1200.] {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., width, 500.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    scroll_page(ui, "centered-card-test", |ui| {
+                        let expected = ui.available_rect_before_wrap().center().x;
+                        centered_card_grid(ui, 520., |ui| {
+                            let (bounds, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 40.),
+                                Sense::hover(),
+                            );
+                            assert!((bounds.center().x - expected).abs() < 2.);
+                            assert!((bounds.width() - 520.).abs() < 2.);
+                        });
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn shared_card_grid_stacks_without_changing_card_widths() {
+        for width in [520., 1060.] {
+            let ctx = Context::default();
+            let mut rows = [None, None];
+            let _ = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1200., 500.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(width);
+                    shared_card_columns(ui, 2, true, |ui, column| {
+                        let (bounds, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
+                        rows[column] = Some(bounds);
+                    });
+                },
+            );
+            let [Some(a), Some(b)] = rows else {
+                panic!("both columns must render");
+            };
+            assert!((a.width() - b.width()).abs() < 1.);
+            if width >= CARD_GRID_BREAKPOINT {
+                assert!((b.left() - a.right() - CARD_COLUMN_GAP).abs() < 1.);
+                assert!((a.top() - b.top()).abs() < 1.);
+            } else {
+                assert!((a.left() - b.left()).abs() < 1.);
+                assert!(b.top() >= a.bottom());
+            }
+        }
     }
 
     #[test]

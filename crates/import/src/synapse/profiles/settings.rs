@@ -324,11 +324,13 @@ impl Settings {
         if crate::catalog::two_way_dpi(self.model)
             && let Some(on) = table["enable"].as_bool()
         {
+            // Pro Click's legacy Basic/Advanced firmware flag now feeds the
+            // shared Sensitivity Stages toggle in the product page.
             self.field(
                 "Performance",
                 "Sensitivity",
-                "Mode",
-                Preference::Choice(if on { "Advanced" } else { "Basic" }.into()),
+                "Sensitivity Stages",
+                Preference::Toggle(on),
             );
         }
         let scroll = &d["scrollWheelStages"];

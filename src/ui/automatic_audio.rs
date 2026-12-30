@@ -1,0 +1,1130 @@
+//! Opt-in automatic audio defaults on Windows, Linux and macOS. No audio
+//! streams or HID writes. The existing device worker provides scoped receiver presence.
+use super::*;
+use crate::catalog::{
+    audio_presence,
+    levels::{
+        Flow,
+        outputs::{
+            Key, List,
+            automatic::{
+                Availability, Entry, Headsets, MAX_RULES, ModePolicy, ModeRules, Rules, Settings,
+                availability,
+            },
+            routing::{self, Command},
+        },
+    },
+    units::Unit,
+};
+use crate::i18n::uppercase;
+use std::{
+    collections::BTreeMap,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::Instant,
+};
+
+const INTERVAL: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL: Duration = Duration::from_secs(4);
+const FRESH: Duration = Duration::from_secs(8);
+const COOLDOWN: Duration = Duration::from_secs(4);
+
+type AudioResult = Result<(routing::Reply, Option<Headsets>), String>;
+
+struct Pending {
+    write: bool,
+    reply: Receiver<AudioResult>,
+}
+
+#[derive(Default)]
+struct Direction {
+    policy: ModePolicy,
+    list: Option<List>,
+    error: Option<String>,
+    pending: Option<Pending>,
+    next: Option<Instant>,
+    selected: Option<Key>,
+    headsets: Headsets,
+}
+impl Direction {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        flow: Flow,
+        command: Command,
+        probe: bool,
+        expected: Headsets,
+    ) {
+        if self.pending.is_some() || unsynapsed_engine::TEST_SUPPORT {
+            return;
+        }
+        let write = command != Command::Read;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.next = Some(Instant::now() + INTERVAL);
+        match std::thread::Builder::new()
+            .name("automatic audio".into())
+            .spawn(move || {
+                let result = if command == Command::Read {
+                    routing::automatic_scan(flow, probe)
+                        .map(|(reply, statuses)| (reply, Some(statuses)))
+                } else {
+                    routing::automatic_select(flow, command, &expected).map(|reply| (reply, None))
+                }
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.pending = Some(Pending { write, reply: rx }),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.policy.interrupted();
+                if write {
+                    self.policy.failed();
+                }
+            }
+        }
+    }
+
+    fn poll(&mut self, ctx: &Context) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        let write = pending.write;
+        let result = match pending.reply.try_recv() {
+            Ok(value) => value,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return false;
+            }
+            Err(TryRecvError::Disconnected) => Err("Audio device scan interrupted.".into()),
+        };
+        self.pending = None;
+        self.next = Some(Instant::now() + if write { COOLDOWN } else { INTERVAL });
+        match result {
+            Ok((reply, statuses)) => {
+                if let Some(mut statuses) = statuses {
+                    // Once recognized, an active endpoint whose hardware
+                    // identity temporarily disappears remains unknown.
+                    for &key in self.headsets.keys() {
+                        if reply.list.available.iter().any(|entry| entry.key == key) {
+                            statuses.entry(key).or_insert(Availability::Unknown);
+                        }
+                    }
+                    self.headsets = statuses;
+                }
+                if write {
+                    self.policy.confirmed(reply.list.active);
+                }
+                self.list = Some(reply.list);
+                self.error = None;
+                !write
+            }
+            Err(e) => {
+                self.list = None;
+                self.error = Some(e);
+                self.policy.interrupted();
+                if write {
+                    // A lost acknowledgement is ambiguous. Wait for explicit
+                    // re-arming or a different candidate, never resend blindly.
+                    self.policy.failed();
+                }
+                false
+            }
+        }
+    }
+
+    fn tick(
+        &mut self,
+        ctx: &Context,
+        flow: Flow,
+        rules: ModeRules<'_>,
+        visible: bool,
+        allowed: bool,
+        presence: impl Fn(u16) -> Option<bool>,
+    ) {
+        let scanned = self.poll(ctx);
+        let active = rules.normal.active() || rules.gaming.active() || self.policy.in_session();
+        if !allowed || !active {
+            self.policy.interrupted();
+        } else if scanned
+            && let Some(list) = &self.list
+            && let Some(next) = self.policy.observe(&rules, list, presence, &self.headsets)
+        {
+            let expected = self
+                .headsets
+                .iter()
+                .filter(|(key, _)| {
+                    **key == next.target
+                        || **key == next.active
+                        || rules
+                            .normal
+                            .order
+                            .iter()
+                            .chain(&rules.gaming.order)
+                            .any(|entry| &entry.key == *key)
+                })
+                .map(|(key, state)| (*key, *state))
+                .collect();
+            self.start(
+                ctx,
+                flow,
+                Command::Checked {
+                    active: next.active,
+                    target: next.target,
+                    pid: next.pid,
+                },
+                false,
+                expected,
+            );
+        }
+        if (visible || active) && self.pending.is_none() {
+            let wait = self.next.map_or(Duration::ZERO, |t| {
+                t.saturating_duration_since(Instant::now())
+            });
+            if wait.is_zero() {
+                self.start(
+                    ctx,
+                    flow,
+                    Command::Read,
+                    allowed && (visible || active),
+                    Headsets::new(),
+                );
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    playback: Direction,
+    capture: Direction,
+    samples: BTreeMap<Unit, (Instant, Option<bool>)>,
+    probe: Option<(RequestId, Unit)>,
+    save_failed: bool,
+    visible: Option<Instant>,
+}
+impl State {
+    pub(super) fn presence(
+        &mut self,
+        completed: Option<RequestId>,
+        unit: Unit,
+        result: &Result<bool, String>,
+    ) -> bool {
+        let Some((id, expected)) = self.probe else {
+            return false;
+        };
+        if Some(id) != completed {
+            return false;
+        }
+        self.probe = None;
+        if unit == expected {
+            self.samples
+                .insert(unit, (Instant::now(), result.as_ref().ok().copied()));
+        }
+        true
+    }
+
+    fn reset_policy(&mut self, old: &Settings, new: &Settings) {
+        if old.playback != new.playback {
+            self.playback.policy.rearm(false);
+        }
+        if old.capture != new.capture {
+            self.capture.policy.rearm(false);
+        }
+        if old.gaming_enabled() != new.gaming_enabled()
+            || old.gaming_playback != new.gaming_playback
+        {
+            self.playback.policy.rearm(true);
+        }
+        if old.gaming_enabled() != new.gaming_enabled() || old.gaming_capture != new.gaming_capture
+        {
+            self.capture.policy.rearm(true);
+        }
+    }
+}
+
+impl App {
+    fn audio_unit(&self, pid: u16) -> Option<Unit> {
+        if !self.inventory_available() || !self.hardware.inventory_current {
+            return None;
+        }
+        // The primary inventory's `units` contains split/numbered editors,
+        // not ordinary single arrivals. Those cannot be safely matched to an
+        // OS endpoint by PID alone, even if only one split unit remains.
+        if self.hardware.units.iter().any(|u| u.pid == pid)
+            || self
+                .hardware
+                .connected
+                .iter()
+                .filter(|&&id| id == pid)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        self.hardware
+            .arrival(pid)
+            .filter(|unit| unit.pid == pid && !unit.bluetooth)
+    }
+
+    // A configured preference is not proof of Gaming Mode. Use the existing
+    // worker watch and only confirmed, scoped samples or an active block session.
+    fn audio_gaming_mode(&self) -> Option<bool> {
+        use crate::catalog::{PRODUCTS, gaming, onboard};
+        if !self.inventory_available() || !self.hardware.inventory_current || self.switching_busy()
+        {
+            return None;
+        }
+        if self.game_keys.blocks.as_ref().is_some_and(|session| {
+            session.active()
+                && self.hardware.connected.contains(&session.pid)
+                && PRODUCTS.get(&session.pid).is_some_and(|p| {
+                    let profile = self
+                        .library
+                        .products
+                        .get(&p.model)
+                        .map_or("Default", |s| s.selected.as_str());
+                    session.profile == profile
+                })
+        }) {
+            return Some(true);
+        }
+        let mut unknown = false;
+        for &pid in &self.hardware.connected {
+            if PRODUCTS
+                .get(&pid)
+                .is_none_or(|p| gaming::control(p).is_none())
+            {
+                continue;
+            }
+            let Some(unit) = self.audio_unit(pid) else {
+                unknown = true;
+                continue;
+            };
+            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
+                let Some(slot) = self.active_catalog_slot(pid) else {
+                    unknown = true;
+                    continue;
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            match self.worker.gaming_sample(pid, unit, slot) {
+                Some((_, true)) => return Some(true),
+                Some((_, false)) => {}
+                None => unknown = true,
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
+    pub(super) fn poll_automatic_audio(&mut self, ctx: &Context) {
+        if self.devices.current.is_some()
+            || self.closing
+            || self.exit_after_io
+            || unsynapsed_engine::TEST_SUPPORT
+        {
+            return;
+        }
+        let settings = self.automatic_audio_settings().clone();
+        let now = Instant::now();
+        let visible = self
+            .automatic_audio
+            .visible
+            .is_some_and(|t| t.elapsed() < COOLDOWN);
+        let allowed = !self.automatic_audio.save_failed
+            && !self.devices.desktop_unavailable
+            && self.welcome.is_none()
+            && !self.confirming_exit()
+            && !self.stopped
+            && self.pending.is_none()
+            && self.confirmation.is_none()
+            && self.mixer.session.is_none()
+            && self.surround.is_none()
+            && !self.audio_route.active()
+            && !self.processing_apps();
+        let [gaming_playback, gaming_capture] = settings.gaming_rules();
+        let gaming = gaming_playback.active() || gaming_capture.active();
+        let mode = if gaming && allowed {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            self.audio_gaming_mode()
+        } else {
+            None
+        };
+        let targets = [
+            &settings.playback,
+            &settings.capture,
+            gaming_playback,
+            gaming_capture,
+        ]
+        .into_iter()
+        .filter(|rules| allowed && rules.active())
+        .flat_map(|rules| &rules.order)
+        .filter_map(|entry| entry.pid)
+        .chain(
+            [
+                self.automatic_audio.playback.policy.previous_pid(),
+                self.automatic_audio.capture.policy.previous_pid(),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .filter(|&pid| allowed && audio_presence::supported(pid))
+        .filter_map(|pid| self.audio_unit(pid).map(|unit| (pid, unit)))
+        .collect::<BTreeMap<_, _>>();
+        let state = &mut self.automatic_audio;
+        state
+            .samples
+            .retain(|unit, _| targets.get(&unit.pid) == Some(unit));
+        if state.probe.is_none()
+            && let Some(unit) = targets
+                .values()
+                .copied()
+                .filter(|u| {
+                    state
+                        .samples
+                        .get(u)
+                        .is_none_or(|(t, _)| t.elapsed() >= PROBE_INTERVAL)
+                })
+                .min_by_key(|u| state.samples.get(u).map(|(t, _)| *t))
+        {
+            match self.worker.submit(Job::WirelessPresence(unit)) {
+                Ok(id) => state.probe = Some((id, unit)),
+                Err(_) => {
+                    state.samples.insert(unit, (now, None));
+                }
+            }
+        }
+        let samples = &state.samples;
+        let presence = |pid| {
+            let unit = targets.get(&pid)?;
+            let (time, result) = samples.get(unit)?;
+            (time.elapsed() < FRESH).then_some(*result).flatten()
+        };
+        state.playback.tick(
+            ctx,
+            Flow::Playback,
+            ModeRules {
+                normal: &settings.playback,
+                gaming: gaming_playback,
+                keep: settings.keep_after_gaming,
+                active: mode,
+            },
+            visible,
+            allowed,
+            presence,
+        );
+        state.capture.tick(
+            ctx,
+            Flow::Capture,
+            ModeRules {
+                normal: &settings.capture,
+                gaming: gaming_capture,
+                keep: settings.keep_after_gaming,
+                active: mode,
+            },
+            visible,
+            allowed,
+            presence,
+        );
+        if state.probe.is_some() || !targets.is_empty() {
+            ctx.request_repaint_after(INTERVAL);
+        }
+    }
+
+    pub(in crate::ui) fn automatic_audio_card(&mut self, ui: &mut Ui) {
+        self.automatic_audio.visible = Some(Instant::now());
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+        let old = self.automatic_audio_settings().clone();
+        let mut settings = old.clone();
+        // Resolve unique physical units before borrowing the editor state.
+        let units: BTreeMap<_, _> = self
+            .hardware
+            .arrivals
+            .keys()
+            .filter_map(|&pid| self.audio_unit(pid).map(|unit| (pid, unit)))
+            .collect();
+        let state = &mut self.automatic_audio;
+        let samples = &state.samples;
+        let presence = |pid| {
+            let unit = units.get(&pid)?;
+            let (time, result) = samples.get(unit)?;
+            (time.elapsed() < FRESH).then_some(*result).flatten()
+        };
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.;
+            header_row(ui, |ui| {
+                ui.label(
+                    RichText::new(uppercase(tr("Audio devices")))
+                        .size(15.)
+                        .color(GREEN),
+                );
+                FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show_inline(ui);
+            });
+            if state.save_failed {
+                caption(ui, tr("Paused"));
+            }
+            ui.push_id("auto-playback", |ui| {
+                direction(
+                    ui,
+                    Flow::Playback,
+                    &mut settings.playback,
+                    &mut state.playback,
+                    presence,
+                    false,
+                    None,
+                );
+            });
+            ui.separator();
+            ui.push_id("auto-capture", |ui| {
+                direction(
+                    ui,
+                    Flow::Capture,
+                    &mut settings.capture,
+                    &mut state.capture,
+                    presence,
+                    false,
+                    None,
+                );
+            });
+        });
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.;
+            // The master switch controls only automatic audio overrides.
+            // Retain both direction switches and endpoint choices when off.
+            let writing = [&state.playback, &state.capture]
+                .iter()
+                .any(|direction| direction.pending.as_ref().is_some_and(|p| p.write));
+            let mut gaming_enabled = settings.gaming_enabled();
+            header_row(ui, |ui| {
+                ui.add_enabled_ui(!writing, |ui| {
+                    if leading_header_switch(ui, &mut gaming_enabled, &uppercase(tr("Gaming Mode")))
+                        .changed()
+                    {
+                        settings.gaming_enabled = Some(gaming_enabled);
+                    }
+                });
+                let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+                help(
+                    ui,
+                    rect.center(),
+                    tr("Apply only when Gaming Mode is active"),
+                );
+            });
+            // Keep each gaming list an ordered subset of its ordinary list,
+            // even when normal priorities are edited while gaming is off.
+            let playback_choices = &settings.playback.order;
+            let capture_choices = &settings.capture.order;
+            sync_gaming_choices(&mut settings.gaming_playback, playback_choices);
+            sync_gaming_choices(&mut settings.gaming_capture, capture_choices);
+            if gaming_enabled {
+                ui.add_enabled_ui(!writing, |ui| {
+                    overline(ui, tr("After Gaming Mode ends"));
+                    if let Some(choice) = option_strip(
+                        ui,
+                        &[tr("Restore previous settings"), tr("Keep")],
+                        usize::from(settings.keep_after_gaming),
+                    ) {
+                        settings.keep_after_gaming = choice == 1;
+                    }
+                });
+                ui.separator();
+                ui.push_id("gaming-playback", |ui| {
+                    direction(
+                        ui,
+                        Flow::Playback,
+                        &mut settings.gaming_playback,
+                        &mut state.playback,
+                        presence,
+                        true,
+                        Some(playback_choices),
+                    );
+                });
+                ui.separator();
+                ui.push_id("gaming-capture", |ui| {
+                    direction(
+                        ui,
+                        Flow::Capture,
+                        &mut settings.gaming_capture,
+                        &mut state.capture,
+                        presence,
+                        true,
+                        Some(capture_choices),
+                    );
+                });
+            }
+        });
+        if old != settings {
+            for (rules, direction) in [
+                (&mut settings.playback, &state.playback),
+                (&mut settings.capture, &state.capture),
+                (&mut settings.gaming_playback, &state.playback),
+                (&mut settings.gaming_capture, &state.capture),
+            ] {
+                for entry in &mut rules.order {
+                    entry.hs80 |= direction.headsets.contains_key(&entry.key);
+                }
+            }
+            if self.save_automatic_audio(settings.clone()) {
+                self.automatic_audio.save_failed = false;
+                self.automatic_audio.reset_policy(&old, &settings);
+            } else {
+                // A failed preference save must not silently keep routing
+                // after the user tried to disable or edit it.
+                self.automatic_audio.save_failed = true;
+            }
+        }
+    }
+}
+
+fn sync_gaming_choices(rules: &mut Rules, choices: &[Entry]) {
+    rules.order = choices
+        .iter()
+        .filter(|entry| rules.order.iter().any(|old| old.key == entry.key))
+        .cloned()
+        .collect();
+}
+
+fn verified_headset(entry: &Entry, headsets: &Headsets) -> bool {
+    entry.hs80
+        || headsets.contains_key(&entry.key)
+        || entry.pid.is_some_and(audio_presence::supported)
+}
+
+fn entry_display_label(entry: &Entry, list: Option<&List>) -> String {
+    if let Some(output) =
+        list.and_then(|list| list.available.iter().find(|output| output.key == entry.key))
+    {
+        return output.label.clone();
+    }
+    if let Some(product) = entry.pid.and_then(|pid| crate::catalog::PRODUCTS.get(&pid)) {
+        return product.name.to_owned();
+    }
+    if entry.hs80
+        && entry
+            .label
+            .to_ascii_lowercase()
+            .contains("corsair hs80 max wireless")
+    {
+        return "CORSAIR HS80 MAX WIRELESS".to_owned();
+    }
+    entry.label.clone()
+}
+
+// Flat, keyboard-focusable actions with translated hover hints. Disabled
+// arrows retain their slot so actions align on all priority rows.
+fn priority_action(ui: &mut Ui, icon: &str, hint: &str, enabled: bool) -> bool {
+    let response = ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(icon).size(16.))
+            .small()
+            .frame(false)
+            .min_size(vec2(24., 24.)),
+    );
+    response
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled() && enabled, hint));
+    response.on_hover_text(hint).clicked()
+}
+
+fn entry_status(
+    entry: &Entry,
+    state: &Direction,
+    presence: impl Fn(u16) -> Option<bool>,
+) -> Option<&'static str> {
+    if !verified_headset(entry, &state.headsets) {
+        return None;
+    }
+    state.list.as_ref().map(|list| {
+        tr(
+            match availability(entry, list, &presence, &state.headsets) {
+                Availability::Ready => "Connected",
+                Availability::Offline => "Disconnected",
+                Availability::Unknown => "Unknown",
+            },
+        )
+    })
+}
+
+fn audio_row(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(TILE)
+        .corner_radius(5)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            inside(ui);
+        });
+}
+
+// Three 24-point buttons and two 4-point gaps.
+const PRIORITY_ACTION_WIDTH: f32 = 80.;
+
+fn priority_identity(ui: &mut Ui, width: f32, index: usize, label: &str, status: Option<&str>) {
+    // The rank owns a fixed column; wrapped device names and status stay
+    // aligned beneath the name, never underneath the rank or action buttons.
+    ui.set_width(width);
+    ui.horizontal_top(|ui| {
+        let rank_width = 24_f32.min((width * 0.25).max(1.));
+        ui.allocate_ui_with_layout(vec2(rank_width, 24.), Layout::top_down(Align::Min), |ui| {
+            caption(ui, (index + 1).to_string());
+        });
+        let label_width = (width - rank_width - ui.spacing().item_spacing.x).max(1.);
+        ui.allocate_ui_with_layout(vec2(label_width, 24.), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(label_width);
+            ui.spacing_mut().item_spacing.y = 2.;
+            ui.add(Label::new(label).wrap());
+            if let Some(status) = status {
+                caption(ui, status);
+            }
+        });
+    });
+}
+
+fn direction(
+    ui: &mut Ui,
+    flow: Flow,
+    rules: &mut Rules,
+    state: &mut Direction,
+    presence: impl Fn(u16) -> Option<bool>,
+    gaming: bool,
+    normal_choices: Option<&[Entry]>,
+) {
+    let writing = state.pending.as_ref().is_some_and(|p| p.write);
+    let title = uppercase(tr(flow.label()));
+    let automatic = tr("Automatic");
+    let header_width = 32.
+        + HEADER_SWITCH_GAP
+        + text_width(ui, &title, 15.)
+        + ui.spacing().item_spacing.x
+        + text_width(ui, automatic, 13.);
+    let mut heading = |ui: &mut Ui| {
+        ui.add_enabled_ui(!writing, |ui| {
+            leading_header_switch(ui, &mut rules.enabled, &title).on_hover_text(automatic);
+        });
+    };
+    if header_width <= ui.available_width() {
+        ui.horizontal(|ui| {
+            heading(ui);
+            trailing_card_actions(ui, |ui| caption(ui, automatic));
+        });
+    } else {
+        heading(ui);
+        caption(ui, automatic);
+    }
+    if state.policy.paused(gaming) {
+        ui.horizontal_wrapped(|ui| {
+            caption(ui, tr("Paused"));
+            if !writing && ui.link(tr("Check again")).clicked() {
+                state.policy.rearm(gaming);
+                state.next = None;
+            }
+        });
+    }
+    if !gaming {
+        if let Some(list) = &state.list {
+            caption(
+                ui,
+                trf!(
+                    "Current device · {0}",
+                    list.label_or(list.active, tr("Unavailable"))
+                ),
+            );
+        } else if let Some(error) = &state.error {
+            caption(ui, notice(error));
+        } else {
+            caption(ui, tr("Reading local audio devices…"));
+        }
+    }
+    ui.add_enabled_ui(!writing, |ui| {
+        if gaming {
+            caption(ui, tr("Use devices from the normal priority list"));
+            let choices = normal_choices.unwrap_or_default();
+            if choices.is_empty() {
+                caption(ui, tr("Add devices to the normal priority list first."));
+            }
+            let mut selected = rules
+                .order
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>();
+            for entry in choices {
+                let mut checked = selected.contains(&entry.key);
+                ui.push_id(entry.key, |ui| {
+                    audio_row(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        let label = entry_display_label(entry, state.list.as_ref());
+                        check_option(ui, &mut checked, &label);
+                        // Only an endpoint with a verified physical presence
+                        // signal gets a connection-status line.
+                        if let Some(status) = entry_status(entry, state, &presence) {
+                            ui.horizontal(|ui| {
+                                ui.add_space(30.);
+                                caption(ui, status);
+                            });
+                        }
+                    });
+                });
+                if checked && !selected.contains(&entry.key) {
+                    selected.push(entry.key);
+                } else if !checked {
+                    selected.retain(|key| *key != entry.key);
+                }
+            }
+            // Gaming choices are an ordered subset of the normal list. Keep
+            // the stored endpoint identity even when it is currently offline.
+            rules.order = choices
+                .iter()
+                .filter(|entry| selected.contains(&entry.key))
+                .cloned()
+                .collect();
+            return;
+        }
+        if card_action_row(ui, Some(tr("Priority")), &[tr("Refresh audio devices")]).is_some() {
+            state.next = None;
+        }
+        let mut move_row = None;
+        let mut remove = None;
+        for (i, entry) in rules.order.iter().enumerate() {
+            ui.push_id(entry.key, |ui| {
+                let label = entry_display_label(entry, state.list.as_ref());
+                let status = entry_status(entry, state, &presence);
+                audio_row(ui, |ui| {
+                    let mut actions = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        ui.spacing_mut().button_padding = vec2(3., 2.);
+                        if priority_action(ui, "↑", tr("Move up"), i > 0) {
+                            move_row = Some((i, i - 1));
+                        }
+                        if priority_action(ui, "↓", tr("Move down"), i + 1 < rules.order.len()) {
+                            move_row = Some((i, i + 1));
+                        }
+                        if priority_action(ui, "×", tr("Remove"), true) {
+                            remove = Some(i);
+                        }
+                    };
+                    let width = ui.available_width();
+                    let gap = ui.spacing().item_spacing.x;
+                    if width >= 210. {
+                        ui.horizontal(|ui| {
+                            let identity_width = width - PRIORITY_ACTION_WIDTH - gap;
+                            ui.allocate_ui_with_layout(
+                                vec2(identity_width, 24.),
+                                Layout::top_down(Align::Min),
+                                |ui| priority_identity(ui, identity_width, i, &label, status),
+                            );
+                            ui.horizontal(&mut actions);
+                        });
+                    } else {
+                        priority_identity(ui, width, i, &label, status);
+                        trailing_card_actions(ui, |ui| {
+                            // Nested left-to-right layout keeps the visual and
+                            // keyboard action order: up, down, remove.
+                            ui.horizontal_wrapped(&mut actions);
+                        });
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            rules.order.remove(i);
+        } else if let Some((a, b)) = move_row {
+            rules.order.swap(a, b);
+        }
+        if let Some(list) = &state.list {
+            let selected = &mut state.selected;
+            let candidates: Vec<_> = list
+                .available
+                .iter()
+                .filter(|e| !rules.order.iter().any(|r| r.key == e.key))
+                .collect();
+            if !candidates.iter().any(|e| Some(e.key) == *selected) {
+                *selected = None;
+            }
+            let picker = |ui: &mut Ui, selected: &mut Option<Key>| {
+                card_combo(
+                    ui,
+                    "add-endpoint",
+                    selected.map_or(tr("Choose device"), |k| list.label(k)),
+                )
+                .show_ui(ui, |ui| {
+                    for e in &candidates {
+                        ui.selectable_value(selected, Some(e.key), &e.label);
+                    }
+                });
+            };
+            let add = |ui: &mut Ui, selected: &Option<Key>| {
+                ui.add_enabled_ui(rules.order.len() < MAX_RULES && selected.is_some(), |ui| {
+                    command(ui, tr("Add")).clicked()
+                })
+                .inner
+            };
+            let width = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let add_width =
+                (text_width(ui, tr("Add"), 14.) + 2. * ui.spacing().button_padding.x + 4.)
+                    .max(ui.spacing().interact_size.x);
+            let mut clicked = false;
+            if width >= add_width + gap + 160. {
+                ui.horizontal(|ui| {
+                    let picker_width = width - add_width - gap;
+                    ui.allocate_ui_with_layout(
+                        vec2(picker_width, 28.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(picker_width);
+                            picker(ui, selected);
+                        },
+                    );
+                    trailing_card_actions(ui, |ui| clicked = add(ui, selected));
+                });
+            } else {
+                picker(ui, selected);
+                trailing_card_actions(ui, |ui| clicked = add(ui, selected));
+            }
+            if clicked && let Some(e) = candidates.iter().find(|e| Some(e.key) == *selected) {
+                let mut entry = Entry::from(*e);
+                entry.hs80 = state.headsets.contains_key(&entry.key);
+                rules.order.push(entry);
+                *selected = None;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_audio_card_is_on_audio_preferences() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        assert!(app.automatic_audio.visible.is_none());
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.hardware_page(ui);
+        });
+        assert!(app.automatic_audio.visible.is_none());
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.device_preferences(ui);
+        });
+        assert!(app.automatic_audio.visible.is_none());
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.audio_preferences(ui);
+        });
+        assert!(app.automatic_audio.visible.is_some());
+    }
+
+    #[test]
+    fn automatic_audio_normal_and_gaming_sections_are_separate_cards() {
+        let ctx = Context::default();
+        crate::ui::style::configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let saved = app.automatic_audio_settings().clone();
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 800.))),
+                ..Default::default()
+            },
+            |ui| app.automatic_audio_card(ui),
+        );
+        let label = |expected: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == expected => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {expected}"))
+        };
+        let normal = label(&uppercase(tr("Audio devices")));
+        let gaming = label(&uppercase(tr("Gaming Mode")));
+        let surfaces: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == PANEL => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            surfaces
+                .iter()
+                .any(|r| r.contains_rect(normal) && !r.contains_rect(gaming))
+        );
+        assert!(
+            surfaces
+                .iter()
+                .any(|r| r.contains_rect(gaming) && !r.contains_rect(normal))
+        );
+        assert!(normal.bottom() < gaming.top());
+        assert_eq!(&saved, app.automatic_audio_settings());
+    }
+
+    #[test]
+    fn automatic_audio_compact_rows_leave_saved_priorities_unchanged() {
+        use crate::catalog::levels::outputs::Output;
+
+        let headset = Entry {
+            key: [1; 32],
+            label: "CORSAIR HS80 MAX WIRELESS".into(),
+            pid: None,
+            hs80: true,
+        };
+        let speakers = Entry {
+            key: [2; 32],
+            label: "Speakers (Sound Blaster X4) — long Windows playback endpoint name".into(),
+            pid: None,
+            hs80: false,
+        };
+        let normal = Rules {
+            enabled: true,
+            order: vec![headset.clone(), speakers.clone()],
+        };
+        let gaming = Rules {
+            enabled: true,
+            order: vec![headset.clone()],
+        };
+        for width in [320., 560.] {
+            let ctx = Context::default();
+            crate::ui::style::configure(&ctx);
+            let next = Instant::now() + INTERVAL;
+            let mut state = Direction {
+                list: Some(List {
+                    available: vec![Output {
+                        key: speakers.key,
+                        pid: None,
+                        label: speakers.label.clone(),
+                    }],
+                    active: speakers.key,
+                }),
+                headsets: BTreeMap::from([(headset.key, Availability::Offline)]),
+                next: Some(next),
+                ..Default::default()
+            };
+            let mut normal_edit = normal.clone();
+            let mut gaming_edit = gaming.clone();
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 720.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.push_id("normal", |ui| {
+                        direction(
+                            ui,
+                            Flow::Playback,
+                            &mut normal_edit,
+                            &mut state,
+                            |_| None,
+                            false,
+                            None,
+                        );
+                    });
+                    ui.separator();
+                    ui.push_id("gaming", |ui| {
+                        direction(
+                            ui,
+                            Flow::Playback,
+                            &mut gaming_edit,
+                            &mut state,
+                            |_| None,
+                            true,
+                            Some(&normal.order),
+                        );
+                    });
+                },
+            );
+            let positions = |expected: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == expected => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for icon in ["↑", "↓", "×"] {
+                let rows = positions(icon);
+                assert_eq!(rows.len(), 2, "{width}: {icon}");
+                assert!((rows[0].center().x - rows[1].center().x).abs() <= 1.);
+            }
+            let speakers_rows = positions(&speakers.label);
+            assert_eq!(speakers_rows.len(), 2);
+            let arrows = positions("↑");
+            assert!(speakers_rows[0].right() < arrows[1].left());
+            // Only the recognized headset has a connection-status label,
+            // in both the normal and Gaming Mode lists.
+            assert_eq!(positions(tr("Disconnected")).len(), 2);
+            assert!(positions(tr("Connected")).is_empty());
+            assert_eq!(normal_edit, normal);
+            assert_eq!(gaming_edit, gaming);
+            assert_eq!(state.next, Some(next));
+            assert_eq!(
+                state.headsets.get(&headset.key),
+                Some(&Availability::Offline)
+            );
+        }
+    }
+
+    #[test]
+    fn gaming_audio_master_preserves_disabled_rules_and_normal_priority_links() {
+        let first = Entry {
+            key: [1; 32],
+            label: "Example headset".into(),
+            pid: None,
+            hs80: true,
+        };
+        let second = Entry {
+            key: [2; 32],
+            label: "Speakers".into(),
+            pid: None,
+            hs80: false,
+        };
+        let mut settings = Settings::default();
+        settings.playback.enabled = true;
+        settings.playback.order = vec![first.clone(), second.clone()];
+        settings.gaming_playback = settings.playback.clone();
+        let saved = settings.gaming_playback.clone();
+
+        assert!(settings.gaming_enabled()); // legacy preference
+        settings.gaming_enabled = Some(false);
+        assert!(settings.gaming_rules().iter().all(|rules| !rules.active()));
+        assert_eq!(settings.gaming_playback, saved);
+        assert!(settings.playback.active());
+
+        settings.playback.order.reverse();
+        sync_gaming_choices(&mut settings.gaming_playback, &settings.playback.order);
+        assert_eq!(settings.gaming_playback.order, vec![second, first.clone()]);
+        settings.playback.order.remove(0);
+        sync_gaming_choices(&mut settings.gaming_playback, &settings.playback.order);
+        settings.gaming_enabled = Some(true);
+        assert_eq!(settings.gaming_rules()[0].order, vec![first]);
+        assert!(settings.gaming_rules()[0].active());
+    }
+
+    #[test]
+    fn automatic_audio_presence_requires_a_single_primary_arrival() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x568;
+        let unit = Unit::new(pid, b"example", 1);
+        app.hardware.inventory_current = true;
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        assert_eq!(app.audio_unit(pid), Some(unit));
+        app.hardware.units.push(unit);
+        assert_eq!(app.audio_unit(pid), None);
+        app.hardware.units.clear();
+        app.hardware.inventory_current = false;
+        assert_eq!(app.audio_unit(pid), None);
+    }
+}

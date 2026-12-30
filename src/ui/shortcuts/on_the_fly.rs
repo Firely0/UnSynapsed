@@ -143,7 +143,9 @@ impl App {
             if let Some(e) = gesture.wheel.error() {
                 self.info(format!("{e:#}"));
             }
-            if self.hardware.selected == Some(gesture.pid()) {
+            if self.hardware.selected == Some(gesture.pid())
+                && !ROUTES.iter().any(|route| route.id == gesture.pid())
+            {
                 self.hardware.queue_read(gesture.pid());
             }
             return;

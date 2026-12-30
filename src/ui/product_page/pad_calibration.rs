@@ -190,14 +190,23 @@ impl App {
                         self.photos.draw(ui, p.model, bounds.shrink(8.));
                     } else {
                         heading(ui, tr("Test the performance of your thumbstick"));
-                        ui.columns(2, |cols| {
-                            for (i, col) in cols.iter_mut().enumerate() {
-                                col.vertical_centered(|ui| {
-                                    stick(ui, e.state.map(|s| s.sticks[i]), None);
-                                    caption(ui, tr(Part::STICKS[i].name()));
-                                });
+                        let draw = |ui: &mut Ui, i: usize| {
+                            ui.vertical_centered(|ui| {
+                                stick(ui, e.state.map(|s| s.sticks[i]), None);
+                                caption(ui, tr(Part::STICKS[i].name()));
+                            });
+                        };
+                        if ui.available_width() >= 376. {
+                            ui.columns(2, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    draw(col, i);
+                                }
+                            });
+                        } else {
+                            for i in 0..2 {
+                                draw(ui, i);
                             }
-                        });
+                        }
                         ui.add_space(22.);
                         ui.label(tr("Would you like to recalibrate your thumbsticks?"));
                     }
@@ -212,13 +221,11 @@ impl App {
                         if !spec.triggers() && parts[0].trigger() {
                             continue;
                         }
-                        ui.columns(2, |cols| {
-                            for (col, part) in cols.iter_mut().zip(parts) {
-                                col.vertical_centered(|ui| {
-                                    if primary(ui, &crate::i18n::uppercase(tr(part.name())), can_start) {
-                                        e.queued = Some(Action::Begin(part));
-                                    }
-                                });
+                        ui.horizontal_wrapped(|ui| {
+                            for part in parts {
+                                if primary(ui, &crate::i18n::uppercase(tr(part.name())), can_start) {
+                                    e.queued = Some(Action::Begin(part));
+                                }
                             }
                         });
                     }

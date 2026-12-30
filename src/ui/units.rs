@@ -25,6 +25,7 @@ pub(super) struct Card {
     pub pid: u16,
     pub(super) number: usize,
     pub status: String,
+    pub connection: String,
     pub charge: Option<(u8, bool)>,
 }
 impl Card {
@@ -236,6 +237,7 @@ impl App {
         self.poll_switches(ctx);
         self.poll_mouse_settings(ctx);
         self.poll_restores(ctx);
+        self.poll_automatic_audio(ctx);
         self.flush_polling_edits(ctx);
         self.poll_controls(ctx);
         if allow_startup {
@@ -581,6 +583,7 @@ impl Window {
                     pid,
                     number,
                     status: app.card_status(pid).to_owned(),
+                    connection: app.hardware.inventory_connection(pid),
                     charge: Self::cached_charge(app, pid),
                 });
             }

@@ -98,6 +98,11 @@ pub(in crate::ui) fn header_switch(ui: &mut Ui, value: &mut bool, label: &str) -
 pub(in crate::ui) fn leading_header_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
     option(ui, value, label, true, label, true)
 }
+/// A matrix cell has its label in a separate row/column heading.
+pub(in crate::ui) fn check_mark(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
+    option(ui, value, "", false, label, false).on_hover_text(label)
+}
+
 pub(in crate::ui) fn check_option(
     ui: &mut Ui,
     value: &mut bool,
@@ -176,9 +181,23 @@ pub(in crate::ui) fn amount<T: Copy + Into<i32> + TryFrom<i32>>(
     unit: &str,
     enabled: bool,
 ) -> bool {
+    scaled_amount(ui, id, value, bounds, step, (unit, 0), enabled)
+}
+
+/// Render fixed-point hardware values in their actual display units without
+/// converting the stored integer or changing the permitted hardware steps.
+pub(in crate::ui) fn scaled_amount<T: Copy + Into<i32> + TryFrom<i32>>(
+    ui: &mut Ui,
+    id: &str,
+    value: &mut T,
+    bounds: std::ops::RangeInclusive<T>,
+    step: i32,
+    (unit, decimals): (&str, u8),
+    enabled: bool,
+) -> bool {
     let width = ui.available_width().max(60.);
     let (lo, hi) = ((*bounds.start()).into(), (*bounds.end()).into());
-    let compact = compact_numeric_fits(ui, width, lo, hi, unit);
+    let compact = compact_numeric_fits(ui, width, lo, hi, unit, decimals);
     let height = if compact { 50. } else { 70. };
     let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     placed_labels(
@@ -188,35 +207,75 @@ pub(in crate::ui) fn amount<T: Copy + Into<i32> + TryFrom<i32>>(
         value,
         bounds,
         step,
-        (unit, None),
+        (unit, None, decimals),
         enabled,
         compact,
     )
 }
 
-fn scale_label(n: i32, unit: &str) -> String {
-    if unit == " min" {
-        trf!("{0} min", n)
+fn numeric_text(n: i32, decimals: u8) -> String {
+    if decimals == 0 {
+        n.to_string()
     } else {
-        format!("{n}{unit}")
+        let n = f64::from(n) / 10_f64.powi(i32::from(decimals));
+        format!("{n:.precision$}", precision = usize::from(decimals))
     }
 }
 
-fn badge_width(lo: i32, hi: i32) -> f32 {
-    ((lo.to_string().len().max(hi.to_string().len()) as f32 * 8.) + 12.).max(26.)
+fn numeric_input(text: &str, decimals: u8) -> Option<i32> {
+    if decimals == 0 {
+        return text.trim().parse().ok();
+    }
+    let n = text.trim().parse::<f64>().ok()? * 10_f64.powi(i32::from(decimals));
+    let n = n.round();
+    (n.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n)).then_some(n as i32)
+}
+
+fn scale_label(n: i32, unit: &str, decimals: u8) -> String {
+    if unit == " min" && decimals == 0 {
+        trf!("{0} min", n)
+    } else {
+        format!("{}{unit}", numeric_text(n, decimals))
+    }
+}
+
+fn badge_width(ui: &Ui, lo: i32, hi: i32, unit: &str, decimals: u8) -> f32 {
+    let digits = numeric_text(lo, decimals)
+        .len()
+        .max(numeric_text(hi, decimals).len());
+    let display = [lo, hi]
+        .into_iter()
+        .map(|n| {
+            ui.painter()
+                .layout_no_wrap(
+                    scale_label(n, unit, decimals),
+                    FontId::proportional(12.),
+                    BLACK,
+                )
+                .size()
+                .x
+        })
+        .fold(0., f32::max);
+    (digits as f32 * 8. + 12.).max(display + 12.).max(26.)
 }
 
 /// Use a stable central value badge and put both endpoints on its row.
 /// If the translated endpoint labels cannot clear the badge, keep the
 /// traditional three-row layout rather than truncating a range.
-fn compact_numeric_fits(ui: &Ui, width: f32, lo: i32, hi: i32, unit: &str) -> bool {
+fn compact_numeric_fits(ui: &Ui, width: f32, lo: i32, hi: i32, unit: &str, decimals: u8) -> bool {
     let label_width = |n| {
         ui.painter()
-            .layout_no_wrap(scale_label(n, unit), FontId::proportional(14.), INK)
+            .layout_no_wrap(
+                scale_label(n, unit, decimals),
+                FontId::proportional(14.),
+                INK,
+            )
             .size()
             .x
     };
-    width >= badge_width(lo, hi) + 2. * (label_width(lo).max(label_width(hi)) + 8.)
+    width
+        >= badge_width(ui, lo, hi, unit, decimals)
+            + 2. * (label_width(lo).max(label_width(hi)) + 8.)
 }
 
 // Numeric entry commits only on Enter or focus loss. In particular, typing
@@ -235,7 +294,17 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
     unit: &str,
     enabled: bool,
 ) -> bool {
-    placed_labels(ui, r, id, value, bounds, step, (unit, None), enabled, false)
+    placed_labels(
+        ui,
+        r,
+        id,
+        value,
+        bounds,
+        step,
+        (unit, None, 0),
+        enabled,
+        false,
+    )
 }
 
 /// Five discrete wheel steps, with keyboard and pointer access.
@@ -266,7 +335,7 @@ pub(in crate::ui) fn labeled_level(
             .x
     });
     let labels = (r.width() >= 2. * lo.max(hi) + mid + 12.).then_some(labels);
-    placed_labels(ui, r, name, level, 1..=max, 1, ("", labels), true, false)
+    placed_labels(ui, r, name, level, 1..=max, 1, ("", labels, 0), true, false)
 }
 
 #[expect(
@@ -280,7 +349,7 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
     value: &mut T,
     bounds: std::ops::RangeInclusive<T>,
     step: i32,
-    (unit, labels): (&str, Option<[&str; 3]>),
+    (unit, labels, decimals): (&str, Option<[&str; 3]>, u8),
     enabled: bool,
     compact: bool,
 ) -> bool {
@@ -306,7 +375,7 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
     }
     // Compact cards use a fixed value position, independent of the
     // current thumb. Positioned legacy sliders retain their original layout.
-    let width = badge_width(lo, hi).min(r.width());
+    let width = badge_width(ui, lo, hi, unit, decimals).min(r.width());
     let x = if compact {
         r.center().x
     } else {
@@ -319,7 +388,7 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
         ),
         vec2(width, 22.),
     );
-    if let Some(next) = number_badge(ui, badge, id, n, active) {
+    if let Some(next) = number_badge(ui, badge, id, n, active, (unit, decimals)) {
         n = next;
         changed = true;
     }
@@ -341,7 +410,7 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
                 ui,
                 pos2(x, r.top() + if compact { 11. } else { 57. }),
                 a,
-                scale_label(n, unit),
+                scale_label(n, unit, decimals),
                 14.,
                 ink,
             );
@@ -357,7 +426,14 @@ fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
 
 // The rail owns Tab and arrow keys. The badge is a pointer target until
 // the user clicks it or presses Enter on the rail, so Tab visits it once.
-fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Option<i32> {
+fn number_badge(
+    ui: &mut Ui,
+    badge: Rect,
+    id: &str,
+    n: i32,
+    active: bool,
+    (unit, decimals): (&str, u8),
+) -> Option<i32> {
     let rail = ui.id().with(id);
     let badge_id = rail.with("badge");
     let input_id = rail.with("entry");
@@ -394,7 +470,7 @@ fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Opt
             }
             return ui
                 .input(|i| i.focused)
-                .then(|| draft.trim().parse().ok())
+                .then(|| numeric_input(&draft, decimals))
                 .flatten();
         }
         if response.has_focus() {
@@ -402,7 +478,14 @@ fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Opt
         }
         return None;
     }
-    text(ui, badge.center(), Align2::CENTER_CENTER, n, 12., BLACK);
+    text(
+        ui,
+        badge.center(),
+        Align2::CENTER_CENTER,
+        scale_label(n, unit, decimals),
+        12.,
+        BLACK,
+    );
     if !active {
         return None;
     }
@@ -415,7 +498,7 @@ fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Opt
         .on_hover_cursor(CursorIcon::Text);
     if r.clicked() || (ui.memory(|m| m.has_focus(rail)) && ui.input(|i| i.key_pressed(Key::Enter)))
     {
-        let draft = n.to_string();
+        let draft = numeric_text(n, decimals);
         let mut state = TextEdit::load_state(ui.ctx(), input_id).unwrap_or_default();
         state
             .cursor
@@ -525,7 +608,7 @@ mod tests {
                 let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
                     let mut card =
                         child(ui, rect(Pos2::ZERO, 0., 0., width, 200.), "numeric-layout");
-                    assert_eq!(compact_numeric_fits(&card, width, 0, 100, "%"), compact);
+                    assert_eq!(compact_numeric_fits(&card, width, 0, 100, "%", 0), compact);
                     let start = card.cursor().top();
                     assert!(!amount(
                         &mut card,
@@ -541,19 +624,25 @@ mod tests {
                     assert!(height < if compact { 65. } else { 85. });
                 });
                 assert_eq!(value, original);
-                let find = |label: &str| {
-                    frame
-                        .shapes
-                        .iter()
-                        .find_map(|item| match &item.shape {
-                            Shape::Text(t) if t.galley.text() == label => {
-                                Some(t.visual_bounding_rect())
-                            }
-                            _ => None,
-                        })
-                        .expect("numeric slider label")
+                let find = |label: &str, badge: bool| {
+                    let mut matches = frame.shapes.iter().filter_map(|item| match &item.shape {
+                        Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    });
+                    if badge {
+                        matches.next()
+                    } else {
+                        matches.next_back()
+                    }
+                    .expect("numeric slider label")
                 };
-                let (lo, badge, hi) = (find("0%"), find(&value.to_string()), find("100%"));
+                let (lo, badge, hi) = (
+                    find("0%", false),
+                    find(&format!("{value}%"), true),
+                    find("100%", false),
+                );
                 if compact {
                     assert!(lo.right() + 4. < badge.left());
                     assert!(badge.right() + 4. < hi.left());
@@ -679,6 +768,49 @@ mod tests {
         }
         assert_eq!(commits, [100]);
         assert_eq!(n, 100);
+    }
+
+    #[test]
+    fn fixed_point_scales_round_trip_without_changing_raw_values() {
+        for (lo, hi, decimals) in [(-30, 30, 1), (20, 40, 1), (100, 400, 2)] {
+            for raw in lo..=hi {
+                assert_eq!(
+                    numeric_input(&numeric_text(raw, decimals), decimals),
+                    Some(raw)
+                );
+            }
+        }
+        assert_eq!(numeric_input("2.35", 2), Some(235));
+        assert_eq!(numeric_input("-1.3", 1), Some(-13));
+        assert_eq!(numeric_input("NaN", 1), None);
+        assert_eq!(numeric_input("inf", 2), None);
+        assert_eq!(numeric_input("1.2", 0), None);
+    }
+
+    #[test]
+    fn fixed_point_slider_renders_units_and_preserves_idle_readback() {
+        for width in [180., 520.] {
+            let ctx = Context::default();
+            let mut raw = 235;
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(width);
+                assert!(!scaled_amount(
+                    ui,
+                    "zoom",
+                    &mut raw,
+                    100..=400,
+                    1,
+                    ("×", 2),
+                    true,
+                ));
+            });
+            assert_eq!(raw, 235);
+            for expected in ["1.00×", "2.35×", "4.00×"] {
+                assert!(frame.shapes.iter().any(|item| {
+                    matches!(&item.shape, Shape::Text(t) if t.galley.text() == expected)
+                }));
+            }
+        }
     }
 
     #[test]

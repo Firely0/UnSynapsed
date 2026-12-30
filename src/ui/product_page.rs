@@ -2488,7 +2488,36 @@ impl App {
         let kinds = Self::assignment_kinds(p, input, route);
         input.layer_editable(p, shift) && Self::held_sensitivity_input(p, input, route, &kinds)
     }
+    /// Dedicated routes use the same verified sensor and existing binding
+    /// menu. The dock product entry is not itself a mouse.
+    pub(in crate::ui) fn dedicated_fly_available(pid: u16) -> bool {
+        let Some(route) = ROUTES.iter().find(|r| r.id == pid) else {
+            return false;
+        };
+        route.model.wheel
+            && crate::catalog::sensitivity::Sensor::new(pid).is_some_and(|sensor| {
+                sensor.accepts(crate::catalog::sensitivity::Action::OnTheFly)
+                    && PRODUCTS.get(&sensor.model).is_some_and(|p| {
+                        p.layout().buttons.iter().any(|b| {
+                            crate::catalog::buttons::mouse_id(p, &b.input, &b.view).is_some_and(
+                                |key| {
+                                    route.model.has_key(key)
+                                        && !matches!(key, 1 | 9 | 10)
+                                        && assignment::mouse_kind(
+                                            u16::from(key),
+                                            ActionKind::Shortcut,
+                                        )
+                                },
+                            )
+                        })
+                    })
+            })
+    }
+
     pub(super) fn software_fly_card_available(p: &Product) -> bool {
+        if p.dedicated() {
+            return p.family == "Mouse" && Self::dedicated_fly_available(p.pid);
+        }
         Self::software_fly_model(p)
             && p.layout().buttons.iter().any(|input| {
                 let route = inputs::route(p, input);

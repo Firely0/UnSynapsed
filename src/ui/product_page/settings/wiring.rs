@@ -139,9 +139,8 @@ fn change_kind(entry: &mut Port, fan: bool, n: u8) {
 }
 fn count_field(ui: &mut Ui, fan: bool, value: &mut u8, max: u8) {
     if fan {
-        ComboBox::from_id_salt("leds")
+        card_combo(ui, "leds", value.to_string())
             .width(62.)
-            .selected_text(value.to_string())
             .show_ui(ui, |ui| {
                 for n in FANS {
                     ui.add_enabled_ui(n <= max, |ui| {
@@ -168,13 +167,16 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
             ui.label(tr("No. of LEDs"));
             ui.end_row();
             let mut fan = entry.fan;
-            ComboBox::from_id_salt("device-type")
-                .width(104.)
-                .selected_text(if fan { tr("Fan") } else { tr("LED Strip") })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut fan, false, tr("LED Strip"));
-                    ui.selectable_value(&mut fan, true, tr("Fan"));
-                });
+            card_combo(
+                ui,
+                "device-type",
+                if fan { tr("Fan") } else { tr("LED Strip") },
+            )
+            .width(104.)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut fan, false, tr("LED Strip"));
+                ui.selectable_value(&mut fan, true, tr("Fan"));
+            });
             change_kind(entry, fan, n);
             let count = entry.lengths.len();
             let total = entry.count();
