@@ -14,6 +14,7 @@ pub(super) struct Session<T> {
     dialect: Dialect,
     broken: bool,
     pub(super) owner: Option<[u8; 6]>,
+    pub(super) verified: Option<Light>,
 }
 
 fn clock() -> Result<[u8; 9]> {
@@ -95,6 +96,7 @@ impl<T: Read + Write> Session<T> {
             dialect,
             broken: false,
             owner: None,
+            verified: None,
         })
     }
     pub(super) fn command(&mut self, class: u8, op: u8, payload: &[u8]) -> Result<Vec<u8>> {

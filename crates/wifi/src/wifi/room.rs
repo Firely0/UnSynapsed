@@ -124,7 +124,7 @@ impl Control {
         let color = self
             .controls
             .as_ref()
-            .is_some_and(|c| c.power == Some(true) && c.kind.is_some_and(|k| k != 0));
+            .is_some_and(|c| c.power == Some(true) && c.color_ready(self.light.pid));
         (!self.stopping()
             && self.playing.is_some()
             && ((!self.waiting && color) || self.link.enabled()))
@@ -181,7 +181,7 @@ impl Output {
     }
     fn check(&mut self) -> Result<device::Status> {
         self.channel.verify(self.light)?;
-        self.channel.status()
+        self.channel.checked_mode(self.light.pid)
     }
     fn resume(&mut self) -> Result<()> {
         if let Some(kind) = self.suspended.take() {
@@ -208,7 +208,7 @@ impl Output {
         }
         if !sleep && self.suspended.is_some() {
             self.resume()?;
-            return self.channel.status();
+            return self.channel.checked_mode(self.light.pid);
         }
         Ok(s)
     }
@@ -268,6 +268,19 @@ fn with_override(out: &mut Output, run: impl FnOnce(&mut Output) -> Result<()>) 
     }
 }
 
+fn confirm_mode(pid: u16, mode: device::Status, controls: &Controls) -> Result<()> {
+    if let Some(warning) = controls.mode_warning(pid) {
+        anyhow::bail!(warning);
+    }
+    // The settings reply is newer than the preflight. Never paint using
+    // that earlier mode if the second reading disagrees.
+    ensure!(
+        controls.power == Some(mode.power) && controls.kind == Some(mode.kind),
+        "The light did not confirm the override"
+    );
+    Ok(())
+}
+
 fn listen(
     out: &mut Output,
     queue: Receiver<Action>,
@@ -279,10 +292,7 @@ fn listen(
     let mut next = Instant::now();
     let mut mode = out.check()?;
     let first = out.channel.read(out.light.pid)?;
-    ensure!(
-        first.power.is_some(),
-        "The light did not confirm the override"
-    );
+    confirm_mode(out.light.pid, mode, &first)?;
     send(Event::Ready(
         first,
         None,
@@ -309,10 +319,7 @@ fn listen(
                 }
                 mode = out.reconcile()?;
                 let controls = out.channel.read(out.light.pid)?;
-                ensure!(
-                    controls.power.is_some(),
-                    "Connection lost. Read the light again."
-                );
+                confirm_mode(out.light.pid, mode, &controls)?;
                 send(Event::Ready(controls, player.name(), msg));
                 last = Instant::now();
             }
@@ -333,6 +340,32 @@ fn listen(
         }
     }
     Ok(())
+}
+
+#[test]
+fn stale_mode_never_arms_a_new_stream_after_the_settings_read() {
+    let mode = device::Status {
+        owner: Some([1; 6]),
+        power: true,
+        kind: 1,
+    };
+    let mut c = Controls {
+        power: Some(true),
+        kind: Some(1),
+        ..Default::default()
+    };
+    for pid in [0x30d, 0x310, 0x316, 0x317] {
+        c.kind = Some(1);
+        c.power = Some(true);
+        assert!(confirm_mode(pid, mode, &c).is_ok());
+        c.power = Some(false);
+        assert!(confirm_mode(pid, mode, &c).is_err());
+        c.power = Some(true);
+        for kind in [None, Some(0), Some(2)] {
+            c.kind = kind;
+            assert!(confirm_mode(pid, mode, &c).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

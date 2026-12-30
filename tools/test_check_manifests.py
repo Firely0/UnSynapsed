@@ -121,6 +121,25 @@ class ManifestCheck(unittest.TestCase):
         self.dump("products/16/mw/manifest.json", self.guide)
         self.assertEqual(list(changes(old, self.check()[0])), ["~ 0010 firmware, resources"])
 
+    def test_key_light_studio_flag_cannot_grant_a_frame_stream(self):
+        self.dump("dashboard/AvailableDevices.json", [{"productId": 780}, {"productId": 781}])
+        for pid in (780, 781):
+            self.dump(f"products/{pid}/mw/manifest.json", {})
+
+        def publish(pid, hardware):
+            self.dump(f"lighting-engine/manifest/DeviceManifest_{pid}_0.json",
+                      {"productId": pid, "vendorId": 0x1532, "isChromaStudioSupported": True,
+                       "isHardwareEffectsOnly": hardware})
+
+        publish(780, True)
+        publish(781, False)
+        self.assertFalse(any("recheck" in line for line in self.check()[1]))
+        publish(780, False)
+        publish(781, True)
+        review = self.check()[1]
+        self.assertTrue(any("Key Light hardware-only" in line for line in review))
+        self.assertTrue(any("Aether streaming" in line for line in review))
+
     def test_board_layout_checks_header_identity_wire_and_component_order(self):
         rows = (2, 3, 7)
         cells = [{"MatrixPos": [r, c], "DevicePos": [r, c]} for r in rows for c in range(80)]

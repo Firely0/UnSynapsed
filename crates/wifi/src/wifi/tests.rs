@@ -151,6 +151,192 @@ fn bridge_setup_and_normal_envelope() {
     );
 }
 
+fn reply(s: &mut TcpStream, bridge: bool, class: u8, op: u8, request: &[u8], data: &[u8]) {
+    let mut r = frame(s);
+    if !bridge {
+        assert_eq!(&r[6..8], &[class, op]);
+        assert_eq!(&r[8..r.len() - 2], request);
+        assert_eq!(r[r.len() - 2], checksum(&r));
+        s.write_all(&variable(class, op, data)).unwrap();
+    } else if class == 0x12 {
+        assert_eq!(&r[..5], &[0xaa, 0, 0, 5 + request.len() as u8, op]);
+        assert_eq!(&r[5..], request);
+        let mut answer = vec![0xaa, 2, 0, 5 + data.len() as u8, op];
+        answer.extend_from_slice(data);
+        s.write_all(&answer).unwrap();
+    } else {
+        assert_eq!(&r[..5], &[0xaa, 0, 0, 95, 0]);
+        assert_eq!(&r[10..13], &[request.len() as u8, class, op]);
+        assert_eq!(&r[13..13 + request.len()], request);
+        assert!(r[13 + request.len()..93].iter().all(|n| *n == 0));
+        assert_eq!(r[93], checksum(&r[5..]));
+        r[1] = 2;
+        r[5] = 2;
+        r[10] = data.len() as u8;
+        r[13..93].fill(0);
+        r[13..13 + data.len()].copy_from_slice(data);
+        r[93] = checksum(&r[5..]);
+        s.write_all(&r).unwrap();
+    }
+}
+fn key_identity(s: &mut TcpStream, bridge: bool, mac: &[u8; 6]) {
+    reply(s, bridge, 0x12, 0x8d, &[], &[3, 12]);
+    reply(s, bridge, 0x12, 0x89, &[], mac);
+}
+
+#[test]
+fn network_rename_requires_the_reviewed_name_identity_free_owner_and_fresh_readback() {
+    // Both IoT envelopes, with no discovery, name broadcasts or real device.
+    for bridge in [false, true] {
+        let pid = if bridge { KEY_LIGHT } else { 0x30d };
+        let target = Light { pid, ..light() };
+        for case in ["changed", "busy", "moved", "refused", "ok"] {
+            exchange(
+                bridge,
+                move |mut s| {
+                    let identify = |s: &mut TcpStream, mac: &[u8; 6]| {
+                        reply(s, bridge, 0x12, 0x8d, &[], &pid.to_be_bytes());
+                        reply(s, bridge, 0x12, 0x89, &[], mac);
+                    };
+                    identify(&mut s, &MAC);
+                    reply(&mut s, bridge, 0x12, 0x88, &[], b"\x04Desk");
+                    if case != "changed" {
+                        identify(&mut s, if case == "moved" { &[6; 6] } else { &MAC });
+                        if case != "moved" {
+                            if bridge {
+                                let owner = if case == "busy" {
+                                    [1, 1, 2, 3, 4, 5, 6, 0]
+                                } else {
+                                    [0; 8]
+                                };
+                                reply(&mut s, bridge, 0, 0xc9, &[], &owner);
+                            } else {
+                                let state = if case == "busy" {
+                                    [3, 0, 1, 1, 1, 2, 3, 4, 5, 6]
+                                } else {
+                                    [0, 0, 1, 1, 0, 0, 0, 0, 0, 0]
+                                };
+                                reply(&mut s, bridge, 0, 0x84, &[], &state);
+                            }
+                            if case != "busy" {
+                                reply(&mut s, bridge, 0x12, 8, b"\x04Left", &[]);
+                                identify(&mut s, &MAC);
+                                reply(
+                                    &mut s,
+                                    bridge,
+                                    0x12,
+                                    0x88,
+                                    &[],
+                                    if case == "ok" {
+                                        b"\x04Left"
+                                    } else {
+                                        b"\x04Desk"
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    finished(&mut s);
+                },
+                |mut s| {
+                    assert!(s.rename_network(target, "Desk", "Left").is_err());
+                    s.verify(target).unwrap();
+                    assert!(s.rename_network(target, "Desk", "").is_err());
+                    let before = if case == "changed" { "Old" } else { "Desk" };
+                    let result = s.rename_network(target, before, "Left");
+                    assert_eq!(result.is_ok(), case == "ok", "{case}");
+                    if let Ok(confirmed) = result {
+                        assert_eq!(confirmed, "Left");
+                    }
+                },
+            );
+        }
+    }
+}
+fn finished(s: &mut TcpStream) {
+    assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
+}
+
+#[test]
+fn key_light_checks_owner_and_identity_before_each_edit_without_grabbing_or_releasing() {
+    for bridge in [true, false] {
+        for (busy, changed) in [(false, false), (true, false), (false, true)] {
+            exchange(
+                bridge,
+                move |mut s| {
+                    key_identity(&mut s, bridge, &MAC);
+                    reply(&mut s, bridge, 0, 0xc9, &[], &[0; 72]);
+                    reply(&mut s, bridge, 3, 0x81, &[0, 32], &[0, 32, 0x0b, 0xb8]);
+                    key_identity(&mut s, bridge, if changed { &[5; 6] } else { &MAC });
+                    if !changed {
+                        if busy {
+                            reply(
+                                &mut s,
+                                bridge,
+                                0,
+                                0xc9,
+                                &[],
+                                &[1, 1, 2, 3, 4, 5, 6, 2, b'p', b'c'],
+                            );
+                        } else {
+                            reply(&mut s, bridge, 0, 0xc9, &[], &[0; 8]);
+                            reply(&mut s, bridge, 3, 1, &[0, 32, 0x0f, 0xa0], &[]);
+                            reply(&mut s, bridge, 3, 0x81, &[0, 32], &[0, 32, 0x0f, 0xa0]);
+                        }
+                    }
+                    finished(&mut s);
+                },
+                |mut s| {
+                    assert_eq!(s.key_access(), KeyAccess::Unknown);
+                    s.verify(light()).unwrap();
+                    let result = s.apply(KEY_LIGHT, Setting::Temperature(4000));
+                    assert_eq!(result.is_ok(), !busy && !changed);
+                    if busy {
+                        assert_eq!(
+                            result.unwrap_err().to_string(),
+                            KeyAccess::Busy.warning().unwrap()
+                        );
+                    }
+                    assert!(s.owner.is_none());
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn key_light_never_rounds_away_a_nonzero_chroma_or_an_over_limit_white_channel() {
+    for (white, raw) in [(true, 1), (false, 39)] {
+        exchange(
+            true,
+            move |mut s| {
+                key_identity(&mut s, true, &MAC);
+                reply(&mut s, true, 0, 0xc9, &[], &[0; 8]);
+                if white {
+                    reply(&mut s, true, 15, 0x84, &[0, 0], &[0, 0, raw]);
+                } else {
+                    reply(&mut s, true, 3, 0x83, &[0, 32, 0], &[0, 32, raw]);
+                }
+                finished(&mut s);
+            },
+            |mut s| {
+                s.verify(light()).unwrap();
+                let change = if white {
+                    Setting::White(16)
+                } else {
+                    Setting::Chroma(1)
+                };
+                assert!(
+                    s.apply(KEY_LIGHT, change)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("15%")
+                );
+            },
+        );
+    }
+}
+
 #[test]
 fn unexpected_mac_and_invalid_ack_are_not_accepted() {
     exchange(
@@ -182,6 +368,52 @@ fn unexpected_mac_and_invalid_ack_are_not_accepted() {
             |mut s| {
                 let e = s.join("Test", "abcd1234").unwrap_err();
                 assert!(!format!("{e:#}").contains("abcd1234"));
+            },
+        );
+    }
+}
+
+#[test]
+fn panel_temperature_preserves_the_actual_reading_without_guessing_an_editable_range() {
+    for (pid, kelvin, editable) in [
+        (0x30d, 2800u16, true),
+        (0x30f, 2800, false),
+        (0x30f, 3000, true),
+        (0x30f, 6500, true),
+        (0x30f, 7000, true),
+        (0x30d, 7000, false),
+    ] {
+        exchange(
+            false,
+            move |mut stream| {
+                let [hi, lo] = kelvin.to_be_bytes();
+                let temperature = [0, 32, hi, lo];
+                for (class, op, reply) in [
+                    (15, 0x84, &[0, 0, 0][..]),
+                    (0, 0x84, &[0, 0, 1, 0]),
+                    (3, 0x81, &temperature),
+                    (3, 0x83, &[0, 32, 255]),
+                    (15, 0x81, &[0, 1]),
+                    (15, 0x82, &[0, 0, 1, 0, 0, 1, 12, 34, 56]),
+                ] {
+                    assert_eq!(&frame(&stream)[6..8], &[class, op]);
+                    stream.write_all(&variable(class, op, reply)).unwrap();
+                }
+                if !editable {
+                    assert_eq!(&frame(&stream)[6..10], &[3, 0x81, 0, 32]);
+                    stream.write_all(&variable(3, 0x81, &temperature)).unwrap();
+                }
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0, "no setting write");
+            },
+            |mut s| {
+                let c = s.read(pid).unwrap();
+                assert_eq!(c.reported_temperature, Some(kelvin));
+                assert_eq!(c.temperature, editable.then_some(kelvin));
+                assert_eq!((c.kind, c.white, c.power), (Some(0), Some(100), Some(true)));
+                if !editable {
+                    let error = s.apply(pid, Setting::Temperature(3000)).unwrap_err();
+                    assert!(error.to_string().contains("temperature range"));
+                }
             },
         );
     }
@@ -277,16 +509,65 @@ fn store_contains_only_identity_and_requires_a_local_supported_light() {
 fn saving_lights_refuses_stale_or_unreadable_lists() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("settings/lights.json");
-    let first = [light()];
-    save_at(&path, &first, &[])?;
+    let mut first = Lights::default();
+    first.remember(light());
+    save_at(&path, &first, &Lights::default())?;
     let mut replacement = light();
     replacement.ip = Ipv4Addr::new(192, 168, 4, 77);
-    save_at(&path, &[replacement], &first)?;
-    assert!(save_at(&path, &[], &first).is_err());
-    assert_eq!(load_at(&path)?, [replacement]);
+    let mut second = first.clone();
+    second.remember(replacement);
+    save_at(&path, &second, &first)?;
+    assert!(save_at(&path, &Lights::default(), &first).is_err());
+    assert_eq!(*load_at(&path)?, [replacement]);
     std::fs::write(&path, b"incomplete")?;
-    assert!(save_at(&path, &[], &[replacement]).is_err());
+    assert!(save_at(&path, &Lights::default(), &second).is_err());
     assert_eq!(std::fs::read(path)?, b"incomplete");
+    Ok(())
+}
+
+#[test]
+fn local_labels_survive_address_changes_and_cannot_identify_or_merge_two_units() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("lights.json");
+    let a = light();
+    let b = Light {
+        mac: [0x22, 0, 0, 0, MAC[4], MAC[5]],
+        ip: Ipv4Addr::new(192, 168, 4, 13),
+        ..a
+    };
+    let moved = Light {
+        ip: Ipv4Addr::new(192, 168, 4, 15),
+        ..a
+    };
+    std::fs::write(&path, serde_json::to_vec(&[a, b])?)?;
+    let old = load_at(&path)?;
+    assert_eq!(old.label(a), a.name());
+    let mut labeled = old.clone();
+    labeled.rename(a, "   Desk   ")?;
+    labeled.rename(b, "Desk")?;
+    assert_ne!(labeled.title(a), labeled.title(b));
+    save_at(&path, &labeled, &old)?;
+    assert!(save_at(&path, &old, &old).is_err());
+    let mut current = load_at(&path)?;
+    assert_eq!(current, labeled);
+    current.remember(moved);
+    assert_eq!(current.len(), 2);
+    assert_eq!(current.alias(moved), Some("Desk"));
+    assert!(current.rename(a, "stale").is_err());
+    for invalid in ["\u{202e}spoof", "title\nnext", &"x".repeat(49)] {
+        assert!(current.rename(moved, invalid).is_err());
+    }
+    current.rename(moved, "右")?;
+    current.rename(b, "")?;
+    save_at(&path, &current, &labeled)?;
+    let mut restored = load_at(&path)?;
+    assert_eq!(restored.alias(moved), Some("右"));
+    assert_eq!(restored.alias(b), None);
+    restored.forget(moved);
+    restored.remember(a);
+    assert_eq!(restored.alias(a), None);
+    std::fs::write(&path, serde_json::to_vec(&[a, moved])?)?;
+    assert!(load_at(&path).is_err());
     Ok(())
 }
 
@@ -335,6 +616,76 @@ fn aether_zone_is_rechecked_and_verified_in_a_single_session() {
                 } else {
                     result.unwrap();
                 }
+            },
+        );
+    }
+}
+
+#[test]
+fn white_only_or_unknown_fixed_mode_never_authorizes_a_setting_or_override() {
+    for pid in [0x310, 0x316, 0x317] {
+        for kind in [0, 3] {
+            let target = Light { pid, ..light() };
+            exchange(
+                false,
+                move |mut stream| {
+                    let mode = [0, 0, 1, kind];
+                    let mut reply = |class, op, data: &[u8]| {
+                        assert!(op >= 0x80);
+                        assert_eq!(&frame(&stream)[6..8], &[class, op]);
+                        stream.write_all(&variable(class, op, data)).unwrap();
+                    };
+                    reply(0x12, 0x8d, &pid.to_be_bytes());
+                    reply(0x12, 0x89, &MAC);
+                    reply(0, 0xca, &[10, 11, 12, 13, 14, 15]);
+                    reply(0, 0x84, &mode);
+                    reply(0, 0x84, &mode);
+                    if pid != 0x310 {
+                        reply(0x14, 0x80, &[1, 0]);
+                    }
+                    reply(15, 0x84, &[0, 0, 140]);
+                    reply(0, 0x84, &mode);
+                    reply(15, 0x81, &[0, 1]);
+                    reply(15, 0x82, &[0, 0, 1, 0, 0, 1, 12, 34, 56]);
+                    reply(0, 0x84, &mode);
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                },
+                |mut session| {
+                    assert!(session.acquire(target).is_err());
+                    assert_eq!(session.owner, None);
+                    assert!(session.apply(pid, Setting::ColorMode(1)).is_err());
+                    assert!(session.apply(pid, Setting::Power(false)).is_err());
+                    assert!(session.apply(pid, Setting::Chroma(20)).is_err());
+                    let fx = session.effects(pid).unwrap();
+                    let next = crate::catalog::Value::Effect(1, [2, 3, 4]);
+                    assert!(session.apply(pid, Setting::Effect(fx, next)).is_err());
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn aether_binary_switch_requires_an_observed_binary_mode_and_preserves_power() {
+    for pid in 0x30d..=0x30f {
+        exchange(
+            false,
+            |mut stream| {
+                for (op, payload, reply) in [
+                    (0x84, &[][..], &[0, 0, 0, 2][..]),
+                    (0x84, &[], &[0, 0, 0, 0]),
+                    (4, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0], &[]),
+                    (0x84, &[], &[0, 0, 0, 1]),
+                ] {
+                    let f = frame(&stream);
+                    assert_eq!(f[6..8], [0, op]);
+                    assert_eq!(&f[8..f.len() - 2], payload);
+                    stream.write_all(&variable(0, op, reply)).unwrap();
+                }
+            },
+            |mut s| {
+                assert!(s.apply(pid, Setting::ColorMode(1)).is_err());
+                s.apply(pid, Setting::ColorMode(1)).unwrap();
             },
         );
     }

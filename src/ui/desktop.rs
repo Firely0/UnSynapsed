@@ -1083,7 +1083,9 @@ impl App {
                         }
                         None => None,
                     };
-                    let title = if let Some(&(model, ..)) = art {
+                    let title = if let Some(name) = light.and_then(|l| self.wifi.lights.alias(l)) {
+                        name.to_owned()
+                    } else if let Some(&(model, ..)) = art {
                         peer.map_or_else(
                             || device_title(PRODUCTS[&model].name),
                             |c| device_title(&c.title()),

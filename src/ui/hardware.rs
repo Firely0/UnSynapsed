@@ -1211,7 +1211,7 @@ impl App {
             for i in 0..self.wifi.lights.len() {
                 let light = self.wifi.lights[i];
                 if light.pid == pid
-                    && command(ui, trf!("Open {0} · {1}", light.name(), light.suffix())).clicked()
+                    && command(ui, trf!("Open {0}", self.wifi.lights.title(light))).clicked()
                 {
                     self.open_light(ui.ctx(), light);
                 }

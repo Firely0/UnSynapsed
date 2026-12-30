@@ -165,6 +165,20 @@ pub(super) fn identify(n: u8, segment: std::ops::Range<u8>, lit: bool) -> Result
 mod tests {
     use super::*;
     #[test]
+    fn hardware_only_key_light_cannot_inherit_a_single_cell_aether_player() {
+        let key = crate::wifi::KEY_LIGHT;
+        assert!(room_lights::supported(key));
+        assert!(!room_lights::supports_stream(key));
+        for n in [None, Some(1), Some(80)] {
+            assert!(Canvas::for_light(key, n, strip::Layout::default()).is_err());
+        }
+        for pid in [0x30d, 0x30e, 0x30f, room_lights::STRIP, 0x316, 0x317] {
+            assert!(room_lights::supports_stream(pid));
+            assert!(Canvas::for_light(pid, Some(80), strip::Layout::default()).is_ok());
+        }
+    }
+
+    #[test]
     fn shortened_and_resized_strips_keep_the_full_packet_with_unassigned_leds_off() -> Result<()> {
         let game = unsynapsed_engine::chroma::fixture(
             unsynapsed_engine::chroma::Kind::Link,

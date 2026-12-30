@@ -18,9 +18,9 @@ impl Editor<'_> {
             self.room.rules_preview = None;
         }
         let mut on = c.power.unwrap_or(true);
-        let mut chroma = c.kind != Some(0);
         let pid = self.light.pid;
-        let choice = matches!(pid, 0x30d..=0x30f) && c.kind.is_some();
+        let chroma = c.color_ready(pid);
+        let choice = c.can_switch(pid);
         ui.columns(2, |columns| {
             let [left, right] = columns else { return };
             card(left, |ui| {
@@ -41,13 +41,13 @@ impl Editor<'_> {
                     }
                     ui.add_space(10.);
                 }
+                lighting::temperature_warning(ui, pid, c);
                 ui.add_enabled_ui(on, |ui| {
                     if choice {
                         if let Some(i) =
                             option_strip(ui, &[tr("White light"), "Chroma"], usize::from(chroma))
                         {
                             *self.preview = Some(Setting::ColorMode(i as u8));
-                            chroma = i == 1;
                         }
                         ui.add_space(12.);
                     }
@@ -100,7 +100,7 @@ impl Editor<'_> {
                         if pid != 0x30c && c.white.is_some() && (!choice || !chroma) {
                             self.level(ui, true);
                         }
-                        if !choice || chroma {
+                        if chroma {
                             self.level(ui, false);
                         }
                     });
@@ -115,7 +115,10 @@ impl Editor<'_> {
         });
         if lighting::ready(ui)
             && self.job.is_none()
-            && let Some(s) = self.preview.take().filter(|&s| lighting::changed(s, c))
+            && let Some(s) = self
+                .preview
+                .take()
+                .filter(|&s| lighting::changed(s, pid, c))
         {
             *self.job = Some(Action::Set(s));
         }

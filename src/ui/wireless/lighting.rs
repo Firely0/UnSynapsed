@@ -8,14 +8,55 @@ pub(super) fn ready(ui: &Ui) -> bool {
         && ui.ctx().dragged_id().is_none()
 }
 
-pub(super) fn changed(setting: Setting, c: &Controls) -> bool {
+pub(super) fn changed(setting: Setting, pid: u16, c: &Controls) -> bool {
+    if c.mode_warning(pid).is_some() {
+        return false;
+    }
     match setting {
-        Setting::ColorMode(v) => c.kind.is_some_and(|old| v != old),
+        Setting::ColorMode(v) => c.can_switch(pid) && c.kind.is_some_and(|old| v != old),
         Setting::Power(v) => c.power.is_some_and(|old| v != old),
         Setting::White(v) => c.white.is_some_and(|old| v != old),
-        Setting::Chroma(v) => c.chroma.is_some_and(|old| v != old),
+        Setting::Chroma(v) => c.color_ready(pid) && c.chroma.is_some_and(|old| v != old),
         Setting::Temperature(v) => c.temperature.is_some_and(|old| v != old),
-        Setting::Effect(old, next) => c.effects == Some(old) && old.current != Some(next),
+        Setting::Effect(old, next) => {
+            c.color_ready(pid) && c.effects == Some(old) && old.current != Some(next)
+        }
+    }
+}
+
+pub(super) fn locked(ui: &mut Ui, pid: u16, c: &Controls) -> bool {
+    if let Some(reason) = c.mode_warning(pid) {
+        caption(ui, tr(reason));
+        return true;
+    }
+    if pid == wifi::KEY_LIGHT {
+        if let Some(message) = c.key_access.warning() {
+            caption(ui, tr(message));
+            return true;
+        }
+        caption(
+            ui,
+            tr(
+                "Key Light Chroma uses hardware effects only. Studio and Chroma Link streaming are unavailable.",
+            ),
+        );
+    }
+    false
+}
+
+pub(super) fn temperature_warning(ui: &mut Ui, pid: u16, c: &Controls) {
+    if let (Some(k), Some(range)) = (c.reported_temperature, wifi::kelvin(pid))
+        && !range.contains(&k)
+    {
+        caption(
+            ui,
+            trf!(
+                "The light reported {0} K. Temperature editing requires a reading from {1} to {2} K.",
+                k,
+                range.start(),
+                range.end()
+            ),
+        );
     }
 }
 
@@ -26,6 +67,11 @@ pub(super) fn edit(
     draft: &mut Option<Setting>,
 ) -> Option<Setting> {
     ui.separator();
+    temperature_warning(ui, pid, c);
+    if locked(ui, pid, c) {
+        *draft = None;
+        return None;
+    }
     if !ui.input(|i| i.focused) {
         *draft = None;
     }
@@ -33,6 +79,15 @@ pub(super) fn edit(
         && command(ui, if on { tr("Turn off") } else { tr("Turn on") }).clicked()
     {
         *draft = Some(Setting::Power(!on));
+    }
+    if c.can_switch(pid)
+        && let Some(i) = option_strip(
+            ui,
+            &[tr("White light"), "Chroma"],
+            usize::from(c.color_ready(pid)),
+        )
+    {
+        *draft = Some(Setting::ColorMode(i as u8));
     }
     if let (Some(current), Some(range)) = (c.temperature, wifi::kelvin(pid)) {
         let mut v = if let Some(Setting::Temperature(v)) = *draft {
@@ -46,7 +101,9 @@ pub(super) fn edit(
         }
     }
     for (name, value, white) in [("White", c.white, true), ("Chroma", c.chroma, false)] {
-        if let Some(current) = value {
+        if (white || c.color_ready(pid))
+            && let Some(current) = value
+        {
             ui.push_id(name, |ui| {
                 let mut v = match (*draft, white) {
                     (Some(Setting::White(v)), true) | (Some(Setting::Chroma(v)), false) => v,
@@ -67,7 +124,9 @@ pub(super) fn edit(
             });
         }
     }
-    if let Some(effects) = c.effects {
+    if c.color_ready(pid)
+        && let Some(effects) = c.effects
+    {
         ui.separator();
         overline(ui, tr("QUICK EFFECTS"));
         let prior = match *draft {
@@ -83,8 +142,124 @@ pub(super) fn edit(
         }
     }
     if ready(ui) {
-        draft.take().filter(|&s| changed(s, c))
+        draft.take().filter(|&s| changed(s, pid, c))
     } else {
         None
     }
+}
+
+#[test]
+fn fixed_mode_lights_require_a_color_report_and_explain_rejected_modes() {
+    let ctx = Context::default();
+    let previous = Language::current();
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::configure_fonts(&ctx);
+        for kind in [None, Some(0), Some(1), Some(2)] {
+            let c = Controls {
+                power: kind.map(|_| true),
+                kind,
+                limits: [100, 100],
+                chroma: Some(50),
+                ..Default::default()
+            };
+            for pid in [0x310, 0x316, 0x317] {
+                assert!(!c.can_switch(pid));
+                let ok = matches!(kind, Some(1 | 2));
+                assert_eq!(c.color_ready(pid), ok);
+                assert_eq!(changed(Setting::Chroma(75), pid, &c), ok);
+                assert_eq!(changed(Setting::Power(false), pid, &c), ok);
+                assert!(!changed(Setting::ColorMode(1), pid, &c));
+                if !ok {
+                    let mut draft = Some(Setting::Chroma(75));
+                    let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        assert!(edit(ui, pid, &c, &mut draft).is_none());
+                    });
+                    assert!(draft.is_none());
+                    let warning = tr(c.mode_warning(pid).unwrap());
+                    assert!(
+                        output
+                            .shapes
+                            .iter()
+                            .any(|s| matches!(&s.shape, Shape::Text(t)
+                        if t.galley.text() == warning)),
+                        "{lang:?}"
+                    );
+                }
+            }
+            for pid in 0x30d..=0x30f {
+                assert_eq!(c.can_switch(pid), matches!(kind, Some(0 | 1)));
+                assert_eq!(changed(Setting::ColorMode(1), pid, &c), kind == Some(0));
+            }
+        }
+    }
+    previous.activate();
+}
+
+#[test]
+fn an_unexpected_temperature_is_visible_and_cancels_pending_edits_in_every_language() {
+    let ctx = Context::default();
+    let previous = Language::current();
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::configure_fonts(&ctx);
+        let c = Controls {
+            kind: Some(0),
+            reported_temperature: Some(2800),
+            ..Default::default()
+        };
+        let mut draft = Some(Setting::Temperature(3000));
+        let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            assert!(edit(ui, 0x30f, &c, &mut draft).is_none());
+        });
+        assert!(draft.is_none());
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t)
+            if ["2800","3000","7000"].iter().all(|k| t.galley.text().contains(k)))),
+            "{lang:?}"
+        );
+    }
+    previous.activate();
+}
+
+#[test]
+fn busy_and_unconfirmed_key_lights_clear_edits_in_every_language() {
+    let ctx = Context::default();
+    let previous = Language::current();
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::configure_fonts(&ctx);
+        for access in [wifi::KeyAccess::Busy, wifi::KeyAccess::Unknown] {
+            let c = Controls {
+                key_access: access,
+                white: Some(10),
+                ..Default::default()
+            };
+            let mut draft = Some(Setting::White(80));
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                assert!(edit(ui, wifi::KEY_LIGHT, &c, &mut draft).is_none());
+                assert!(!locked(
+                    ui,
+                    0x30d,
+                    &Controls {
+                        kind: Some(1),
+                        ..c.clone()
+                    }
+                ));
+            });
+            assert!(draft.is_none());
+            let warning = tr(access.warning().unwrap());
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()==warning)),
+                "{lang:?}"
+            );
+        }
+    }
+    previous.activate();
 }

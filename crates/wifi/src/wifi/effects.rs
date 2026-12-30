@@ -58,7 +58,7 @@ impl Effects {
             report,
         })
     }
-    fn encode(self, pid: u16, effect: Value) -> Result<[u8; 12]> {
+    pub(super) fn encode(self, pid: u16, effect: Value) -> Result<[u8; 12]> {
         ensure!(
             presets::supported_on(pid, self.mask, effect, self.current),
             "This light does not offer the selected effect or speed"
@@ -76,19 +76,22 @@ impl<T: Read + Write> Session<T> {
         Effects::read(pid, &ids, &data)
     }
     pub(super) fn set_effect(&mut self, pid: u16, expected: Effects, new: Value) -> Result<()> {
-        if pid == 0x30c {
-            ensure!(
-                self.brightness(true)? <= 15,
-                "Lower the panel to 15% before enabling Chroma"
-            );
-        } else {
-            self.mode()?;
-        }
+        ensure!(
+            pid != super::KEY_LIGHT,
+            "Read lighting again before making this change."
+        );
+        ensure!(
+            self.checked_mode(pid)?.kind != 0,
+            "Switch to Chroma before changing color lighting."
+        );
         let live = self.effects(pid)?;
         ensure!(
             live == expected,
             "Lighting changed on the lamp. Refresh before editing."
         );
+        self.write_effect(pid, live, new)
+    }
+    pub(super) fn write_effect(&mut self, pid: u16, live: Effects, new: Value) -> Result<()> {
         let request = live.encode(pid, new)?;
         self.command(0x0f, 2, &request)?;
         let actual = self.effects(pid)?;

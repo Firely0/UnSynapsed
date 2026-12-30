@@ -2373,7 +2373,7 @@ impl App {
                                 .device_symbol(ui, p.family, bounds.center(), 30.);
                         }
                     }
-                    if command(ui, format!("{} · {}", light.name(), light.suffix())).clicked() {
+                    if command(ui, self.wifi.lights.title(light)).clicked() {
                         self.open_light(ui.ctx(), light);
                     }
                 });

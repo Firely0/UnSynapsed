@@ -229,6 +229,11 @@ def lighting(root, model, pid, edition, frames, previews, findings):
     if (vendor, actual) != (0x1532, pid):
         findings.add(f"{label} lighting file identifies {vendor:04X}:{actual:04X}")
         return {"identity": [vendor, actual]}
+    # Being listed in Studio does not imply that a light accepts frames.
+    if pid == 0x030C and doc.get("isHardwareEffectsOnly") is not True:
+        findings.add(f"{label} recheck Key Light hardware-only effects")
+    if pid in (0x030D, 0x030E, 0x030F, 0x0310, 0x0316, 0x0317) and doc.get("isHardwareEffectsOnly"):
+        findings.add(f"{label} recheck Aether streaming support")
     config = doc.get("ledConfig", {})
     require(isinstance(config, dict), "invalid lighting layouts")
     record = {"features": digest({k: v for k, v in doc.items() if isinstance(v, bool)})}

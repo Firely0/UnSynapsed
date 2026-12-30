@@ -3,6 +3,38 @@
 use super::*;
 use std::io::{Read, Write};
 
+fn binary_selector(pid: u16, kind: Option<u8>) -> bool {
+    matches!(pid, 0x30d..=0x30f) && matches!(kind, Some(0 | 1))
+}
+
+fn mode_warning(pid: u16, kind: Option<u8>) -> Option<&'static str> {
+    // A model description (RGB strip, combined white and RGB monitor bar)
+    // cannot authorize a change from an unexpected white-only mode.
+    if pid == KEY_LIGHT || binary_selector(pid, kind) || matches!(kind, Some(1 | 2)) {
+        None
+    } else if kind == Some(0) {
+        Some(
+            "This light only reported white light. There is no verified switch to color for this model. Check the light and read settings again.",
+        )
+    } else {
+        Some(
+            "The light did not confirm a supported mode. Check its controller and read settings again.",
+        )
+    }
+}
+
+impl Controls {
+    pub fn mode_warning(&self, pid: u16) -> Option<&'static str> {
+        mode_warning(pid, self.kind)
+    }
+    pub fn can_switch(&self, pid: u16) -> bool {
+        binary_selector(pid, self.kind)
+    }
+    pub fn color_ready(&self, pid: u16) -> bool {
+        pid == KEY_LIGHT || matches!(self.kind, Some(1 | 2))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Status {
     pub owner: Option<[u8; 6]>,
@@ -43,6 +75,13 @@ impl<T: Read + Write> Session<T> {
             "Another controller may own this light. Release control and read it again."
         );
         Ok(state)
+    }
+    pub(super) fn checked_mode(&mut self, pid: u16) -> Result<Status> {
+        let status = self.status()?;
+        if let Some(reason) = mode_warning(pid, Some(status.kind)) {
+            anyhow::bail!(reason);
+        }
+        Ok(status)
     }
     pub(super) fn change_mode(
         &mut self,
@@ -85,7 +124,7 @@ impl<T: Read + Write> Session<T> {
             mac != [0; 6] && mac != [255; 6],
             "Invalid controller address"
         );
-        let before = self.status()?;
+        let before = self.checked_mode(light.pid)?;
         // Keep the device's current power and white / RGB selection.
         self.owner = Some(mac);
         self.change_mode(Some(mac), None, Some(before.kind))?;

@@ -4,6 +4,8 @@ mod dock;
 mod hue;
 pub(super) use hue::HueSettings;
 mod lighting;
+mod linked;
+mod names;
 mod room;
 use crate::chroma::Feed;
 use crate::pairing::{
@@ -340,7 +342,9 @@ pub(super) struct WifiDialog {
     room: room::Room,
     pub open: bool,
     setup: bool,
-    pub lights: Vec<Light>,
+    pub lights: wifi::Lights,
+    names: names::Names,
+    links: linked::Links,
     load_error: bool,
     selected: Option<Light>,
     controls: Option<Controls>,
@@ -368,6 +372,8 @@ impl Default for WifiDialog {
             setup: false,
             load_error: list.is_err(),
             lights: list.unwrap_or_default(),
+            names: Default::default(),
+            links: Default::default(),
             selected: None,
             controls: None,
             preview: None,
@@ -405,10 +411,20 @@ impl WifiDialog {
             return;
         }
         self.preview = None;
+        let job = match self.links.route(&self.lights, job) {
+            Ok(job) => job,
+            Err(e) => {
+                self.message = e.to_string();
+                return;
+            }
+        };
         self.message = match job {
             Request::Discover => "Searching this network for Razer lights…",
             Request::Join(..) => "Sending settings to the Key Light…",
-            Request::Apply(..) => "Applying and reading back…",
+            Request::ReviewKeys(_) => "Checking ownership…",
+            Request::Apply(..) | Request::Rename(..) | Request::ApplyKeys(_) => {
+                "Applying and reading back…"
+            }
             _ => "Waiting for the light…",
         }
         .into();
@@ -420,7 +436,7 @@ impl WifiDialog {
             ctx.request_repaint();
         });
     }
-    fn save(&mut self, list: Vec<Light>) -> bool {
+    fn save(&mut self, list: wifi::Lights) -> bool {
         if self.load_error {
             self.message = "Cannot overwrite an unreadable light list.".into();
             return false;
@@ -461,9 +477,12 @@ impl WifiDialog {
                 self.discovered = found;
             }
             Ok(Response::Added(light)) => {
+                if self.room.active(light) {
+                    self.message = "UnSynapsed override is active on the device page.".into();
+                    return;
+                }
                 let mut next = self.lights.clone();
-                next.retain(|l| !light.same(*l));
-                next.push(light);
+                next.remember(light);
                 if self.save(next) {
                     self.select(ctx, light);
                     self.address.clear();
@@ -474,6 +493,11 @@ impl WifiDialog {
             Ok(Response::Identified(l)) => {
                 self.message = format!("Identification sent to {} · {}.", l.name(), l.suffix())
             }
+            Ok(Response::NetworkName(light, name, changed)) => {
+                self.receive_network_name(light, name, changed);
+            }
+            Ok(Response::ReviewedKeys(review)) => self.reviewed_keys(review),
+            Ok(Response::AppliedKeys(results)) => self.applied_keys(results),
             Ok(Response::Setup(l)) => {
                 self.identified = Some(l);
                 self.message = "Check which light flashed before continuing.".into();
@@ -586,12 +610,9 @@ impl WifiDialog {
             ui.add_space(9.);
             overline(ui, tr("MY LIGHTS"));
             ui.horizontal_wrapped(|ui| {
-                for &l in &self.lights {
+                for &l in self.lights.iter() {
                     if ui
-                        .selectable_label(
-                            self.selected == Some(l),
-                            format!("{} · {}", l.name(), l.suffix()),
-                        )
+                        .selectable_label(self.selected == Some(l), self.lights.title(l))
                         .clicked()
                     {
                         self.selected = Some(l);
@@ -606,6 +627,7 @@ impl WifiDialog {
             });
         }
         if let Some(l) = self.selected {
+            self.local_name(ui, l);
             if self.room.active(l) {
                 ui.label(tr("UnSynapsed override is active on the device page."));
                 if command(ui, tr("Stop override")).clicked() {
@@ -613,9 +635,19 @@ impl WifiDialog {
                 }
                 return;
             }
+            self.network_name(ui, l, job);
             ui.horizontal_wrapped(|ui| {
                 ui.label(l.ip.to_string());
-                if command(ui, tr("Identify")).clicked() {
+                let available = l.pid != wifi::KEY_LIGHT
+                    || self
+                        .controls
+                        .as_ref()
+                        .is_some_and(|c| c.key_access == wifi::KeyAccess::Free);
+                if ui
+                    .add_enabled_ui(available, |ui| command(ui, tr("Identify")))
+                    .inner
+                    .clicked()
+                {
                     *job = Some(Request::Identify(l));
                 }
                 if command(ui, tr("Read settings")).clicked() {
@@ -623,15 +655,18 @@ impl WifiDialog {
                 }
                 if command(ui, tr("Forget locally")).clicked() {
                     let mut list = self.lights.clone();
-                    list.retain(|x| *x != l);
+                    list.forget(l);
                     if self.save(list) {
                         self.selected = None;
                         self.controls = None;
+                        self.names = Default::default();
                         self.message = "Removed from this computer.".into();
                     }
                 }
             });
-            if let Some(c) = &self.controls
+            let ready = self.linked_keys(ui, l, job);
+            if ready
+                && let Some(c) = &self.controls
                 && let Some(s) = lighting::edit(ui, l.pid, c, &mut self.preview)
                 && job.is_none()
             {
@@ -640,6 +675,8 @@ impl WifiDialog {
         }
     }
     fn clear_setup(&mut self) {
+        self.names = Default::default();
+        self.links.close();
         self.preview = None;
         self.password.zeroize();
         self.password = empty_password();

@@ -55,6 +55,8 @@ Older Kraken USB headsets with product IDs `0504`, `0510`, `0527` and `0560` sha
 
 Aether lights, Hue Entertainment areas and the Seiren Emote display have a separate **Follow Chroma Link during this stream** option. Start the stream yourself and opt in again after stopping it. A game cannot discover, pair or start these devices.
 
+Key Light Chroma (030C) supports the light’s advertised hardware effects. Its lighting manifest marks it as hardware effects only, even though it also lists Studio. The app leaves continuous lighting and Chroma Link unavailable on that model.
+
 For the Seiren Emote, play an animation with two or more frames. [Razer’s Chroma Link layout](https://developer.razer.com/works-with-chroma/razer-chroma-led-profiles/) uses channel 1 as the background. Channels 2–5 light pairs of columns from left to right. The game uses the animation’s brightness. The animation keeps its place and becomes visible again when the game stops sending colors or you turn off the option.
 
 Stop game lighting, exit the game or use the device's own lighting controls to take back control. UnSynapsed restores earlier lighting where the route supports it and leaves detected external changes alone. A stalled REST session expires after 15 seconds without a valid request. WebSocket clients use ping and pong to stay connected.

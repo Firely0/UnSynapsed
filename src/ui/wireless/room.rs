@@ -174,12 +174,15 @@ impl App {
             .truncate()
             .selected_text(current.map_or_else(
                 || tr("Select light").to_string(),
-                |l| format!("{} · {}", l.name(), l.suffix()),
+                |l| self.wifi.lights.title(l),
             ))
             .show_ui(&mut select, |ui| {
                 for l in self.wifi.lights.iter().filter(|l| l.pid == pid) {
                     if ui
-                        .selectable_label(Some(*l) == current, format!("{} · {}", l.suffix(), l.ip))
+                        .selectable_label(
+                            Some(*l) == current,
+                            format!("{} · {} · {}", self.wifi.lights.label(*l), l.suffix(), l.ip),
+                        )
                         .clicked()
                     {
                         pick = Some(*l);
@@ -209,7 +212,11 @@ impl App {
             for i in 0..self.wifi.lights.len() {
                 let l = self.wifi.lights[i];
                 if l.pid == pid
-                    && command(ui, format!("{} · {}   {}", l.name(), l.suffix(), l.ip)).clicked()
+                    && command(
+                        ui,
+                        format!("{} · {}   {}", self.wifi.lights.label(l), l.suffix(), l.ip),
+                    )
+                    .clicked()
                 {
                     self.wifi.show_unit(ui.ctx(), l);
                     self.open_section(0);
@@ -241,6 +248,15 @@ impl App {
         };
         let mut opts = self.room_options(l);
         let mut job = None;
+        let mut linked = None;
+        let mut ready = true;
+        if self.wifi.has_links(l) {
+            card(ui, |ui| {
+                ui.add_enabled_ui(!waiting, |ui| {
+                    ready = self.wifi.linked_keys(ui, l, &mut linked);
+                });
+            });
+        }
         let mut control = owns;
         let mut lighting_tab = false;
         ui.push_id(&key, |ui| {
@@ -248,7 +264,7 @@ impl App {
                 card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_enabled_ui(
-                            !stopping && self.wifi.pending.is_none() && (owns || controls.as_ref().is_some_and(|s| s.power.is_some())),
+                            !stopping && self.wifi.pending.is_none() && (owns || controls.as_ref().is_some_and(|s| s.power.is_some() && s.mode_warning(pid).is_none())),
                             |ui| {
                                 field_switch(ui, &mut control, tr("UnSynapsed OVERRIDE"));
                             },
@@ -273,7 +289,11 @@ impl App {
                     }
                 });
             }
-            ui.add_enabled_ui(!waiting && control == owns, |ui| {
+            let locked = controls.as_ref().is_some_and(|c| lighting::locked(ui, pid, c));
+            if locked {
+                self.wifi.preview = None;
+            }
+            ui.add_enabled_ui(!waiting && ready && !locked && control == owns, |ui| {
                 let Some(c) = controls.as_ref() else { return };
                 if layout {
                     let mut edit = self.wifi.room.rules_preview.unwrap_or(opts);
@@ -312,7 +332,8 @@ impl App {
                 if command(ui, tr("Read settings")).clicked() && !waiting {
                     job = Some(Action::Refresh);
                 }
-                if command(ui, tr("Identify")).clicked() && !waiting {
+                let available = !waiting && !locked && (pid != wifi::KEY_LIGHT || controls.is_some());
+                if ui.add_enabled_ui(available, |ui| command(ui, tr("Identify"))).inner.clicked() {
                     job = Some(Action::Identify);
                 }
                 if command(ui, tr("Manage lights")).clicked() {
@@ -328,7 +349,9 @@ impl App {
         {
             self.open_section(i);
         }
-        if owns != control {
+        if let Some(request) = linked {
+            self.wifi.start(ui.ctx(), request);
+        } else if owns != control {
             if !control {
                 self.wifi.room.stop_light(l);
             } else {
