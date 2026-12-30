@@ -100,8 +100,9 @@ impl Central {
         self.delegate.valid()?;
         let event = self
             .events
-            .recv_timeout(timeout)
+            .recv_timeout(deadline::remaining(timeout)?)
             .context("No Core Bluetooth reply")?;
+        self.delegate.valid()?;
         if let Event::Failure(message) = event {
             bail!("{message}")
         }
@@ -142,6 +143,17 @@ pub(super) struct Target {
     central: Rc<Central>,
 }
 impl Target {
+    pub(super) fn numbered(&self, unit: Unit) -> Option<Result<()>> {
+        // The owner has a dedicated central. Check the system's connected
+        // peripheral list and its original delegate lifetime without opening
+        // a second peer or altering its notifications. This can retain only
+        // an existing dashboard entry, never authorize settings.
+        numbered::verified(unit, &self.key, || {
+            ensure!(self.active(), "Bluetooth disconnected");
+            Ok(())
+        })
+    }
+
     pub(super) fn active(&self) -> bool {
         autoreleasepool(|_| {
             self.central
@@ -263,6 +275,8 @@ impl Peer {
     }
 }
 pub(super) struct Connection {
+    stream: Stream,
+    numbered: Option<numbered::Subscription>,
     pub(super) pid: u16,
     peer: Peer,
     tx: Retained<CBCharacteristic>,
@@ -276,7 +290,7 @@ pub(super) struct Connection {
 // immediately after subscription. Neither can answer a command yet.
 fn settle_naga(events: &Receiver<Event>, input: &str) -> Result<()> {
     for _ in 0..3 {
-        match events.recv_timeout(Duration::from_millis(120)) {
+        match events.recv_timeout(deadline::remaining(Duration::from_millis(120))?) {
             Err(mpsc::RecvTimeoutError::Timeout) => return Ok(()),
             Ok(Event::Data(key, _)) if key == input => continue,
             Ok(Event::Failure(message)) => bail!("{message}"),
@@ -318,6 +332,7 @@ impl Connection {
                     "Bluetooth notifications unavailable"
                 );
                 peer.central.delegate.subscribing(pid);
+                deadline::check()?;
                 peer.device.setNotifyValue_forCharacteristic(true, &rx);
                 peer.central.expect(Event::Subscribed(expected(input)))?;
                 ensure!(
@@ -327,6 +342,8 @@ impl Connection {
                 mode
             };
             let mut io = Self {
+                stream: Stream::default(),
+                numbered: None,
                 peer,
                 tx,
                 rx,
@@ -345,13 +362,27 @@ impl Connection {
             Ok(io)
         })
     }
+    pub(super) fn register(&mut self, unit: Unit, path: &str) -> Result<()> {
+        ensure!(self.subscribed()?, "Bluetooth notifications unavailable");
+        let lifetime = self.peer.central.delegate.lifetime().clone();
+        self.numbered = numbered::Subscription::new(unit, path, move || lifetime.current(true));
+        Ok(())
+    }
+    pub(super) fn unbroken(&self) -> bool {
+        self.subscribed().unwrap_or(false)
+    }
     pub(super) fn subscribed(&self) -> Result<bool> {
         self.peer.central.delegate.valid()?;
         // SAFETY: This connection retains its own peer and notification
         // characteristic. Reading their state does not change the delegate.
-        Ok(autoreleasepool(|_| unsafe {
+        let active = autoreleasepool(|_| unsafe {
             self.peer.device.state() == CBPeripheralState::Connected && self.rx.isNotifying()
-        }))
+        });
+        Ok(self.peer.central.delegate.lifetime().current(active)
+            && self
+                .numbered
+                .as_ref()
+                .is_none_or(numbered::Subscription::current))
     }
     pub(super) fn product(&self, family: Family) -> Result<u16> {
         ensure!(family == self.family, "Bluetooth service changed");
@@ -376,6 +407,10 @@ fn naga_setup_only_consumes_startup_notifications() {
     let (tx, rx) = mpsc::channel();
     tx.send(Event::Data("input".into(), vec![1, 0, 0, 0, 0, 0, 0, 1]))
         .unwrap();
+    {
+        let _expired = deadline::until(Instant::now());
+        assert!(settle_naga(&rx, "input").is_err());
+    }
     tx.send(Event::Data("input".into(), vec![5])).unwrap();
     settle_naga(&rx, "input").unwrap();
     tx.send(Event::Data("other".into(), vec![5])).unwrap();
@@ -458,8 +493,12 @@ fn incomplete_oversized_or_unrelated_notifications_do_not_complete_a_write() {
 }
 
 impl Channel for Connection {
-    fn send(&self, data: &[u8]) -> Result<()> {
-        self.peer.central.delegate.valid()?;
+    fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn transmit(&self, data: &[u8]) -> Result<()> {
+        ensure!(self.subscribed()?, "Bluetooth accessory disconnected");
         ensure!(
             self.early.borrow().is_empty()
                 && matches!(
@@ -490,6 +529,7 @@ impl Channel for Connection {
                     !self.command || device.canSendWriteWithoutResponse(),
                     "Bluetooth accessory is busy"
                 );
+                deadline::check()?;
                 device.writeValue_forCharacteristic_type(&NSData::with_bytes(data), &self.tx, kind);
             }
             if !self.command {
@@ -503,14 +543,15 @@ impl Channel for Connection {
             Ok(())
         })
     }
-    fn receive(&self) -> Result<Vec<u8>> {
-        self.peer.central.delegate.valid()?;
+    fn next_packet(&self) -> Result<Vec<u8>> {
+        ensure!(self.subscribed()?, "Bluetooth accessory disconnected");
         if let Some(data) = self.early.borrow_mut().pop_front() {
             return Ok(data);
         }
         let Event::Data(key, data) = self.peer.central.next()? else {
             bail!("Missing Bluetooth response")
         };
+        ensure!(self.subscribed()?, "Bluetooth accessory disconnected");
         self.data(key, data)
     }
 }

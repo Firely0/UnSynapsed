@@ -110,6 +110,47 @@ fn only_the_body_is_split_and_no_fragment_is_retried() -> Result<()> {
             .is_err()
     );
     assert_eq!(io.sends.borrow().len(), 2);
+    io.reply(&[1]);
+    assert!(device.get([3, 0x82, 0, 0], 1).is_err());
+    assert_eq!(io.sends.borrow().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn missing_fragments_retire_the_stream_but_a_complete_rejection_does_not() -> Result<()> {
+    let get = [5, 0x81, 0, 1];
+    for interruption in [
+        vec![],
+        vec![vec![0xff, 1, 0, 0, 0, 0, 0, 2]],
+        vec![vec![0xff, 0, 0, 0, 0, 0, 0, 1]],
+        vec![vec![0xff, 1, 0, 0, 0, 0, 0, 3]],
+        vec![vec![0xfe, 0, 0, 0, 0, 0, 0, 5]],
+    ] {
+        let io = Script::default();
+        let device = Protocol { io: &io, pid: 0xe9 };
+        io.replies.borrow_mut().extend(interruption);
+        assert!(device.get(get, 1).is_err());
+        io.reply(&[42]);
+        assert!(device.get(get, 1).is_err());
+        assert!(device.set([3, 2, 0, 0], &[1], || Ok(())).is_err());
+        assert_eq!(io.sends.borrow().len(), 1);
+        assert_eq!(io.replies.borrow().len(), 2);
+    }
+    for (pid, status, width) in [
+        (0xe9, 3, HEADER),
+        (0xe9, 5, HEADER),
+        (0x92, 3, FRAME),
+        (BASILISK_V3_X, 5, FRAME),
+    ] {
+        let io = Script::default();
+        let device = Protocol { io: &io, pid };
+        let mut reject = vec![0xff, 0, 0, 0, 0, 0, 0, status];
+        reject.resize(width, 0x53);
+        io.replies.borrow_mut().push_back(reject);
+        assert!(device.get(get, 1).is_err());
+        io.reply(&[42]);
+        assert_eq!(device.get(get, 1)?, [42]);
+    }
     Ok(())
 }
 
@@ -152,9 +193,9 @@ fn subscription_status_only_matches_the_first_packet_on_captured_radios() {
 #[test]
 fn fixed_length_radios_reuse_tail_bytes_but_only_return_declared_payloads() -> Result<()> {
     for pid in [NAGA_V2, BASILISK_V3_X] {
-        let io = Script::default();
-        let device = Protocol { io: &io, pid };
         for len in 1..=63 {
+            let io = Script::default();
+            let device = Protocol { io: &io, pid };
             let payload = (1..=len).collect::<Vec<u8>>();
             let mut packet = vec![0xff, len, 0, 0, 0, 0, 0, 2];
             packet.resize(FRAME, 0x53);

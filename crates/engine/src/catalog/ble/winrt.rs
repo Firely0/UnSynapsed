@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::winrt::{Runtime, wait};
+use crate::catalog::winrt::{self, Runtime};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -21,8 +21,23 @@ use windows::{
     },
     Foundation::TypedEventHandler,
     Storage::Streams::{DataReader, DataWriter},
-    core::{GUID, HSTRING},
+    core::{GUID, HSTRING, RuntimeType},
 };
+use windows_future::IAsyncOperation;
+
+#[path = "winrt/watch.rs"]
+mod watch;
+use watch::Watch;
+
+// Check the budget before starting the operation, including a write. A
+// timeout of the last read must not leave an unobserved command in flight.
+fn wait<T: RuntimeType + Send + 'static>(
+    start: impl FnOnce() -> windows::core::Result<IAsyncOperation<T>>,
+) -> Result<T> {
+    let left = deadline::remaining(Duration::from_secs(3))?;
+    winrt::wait_for(start()?, left)
+}
+
 #[derive(Default)]
 struct Devices {
     entries: BTreeMap<Unit, (HSTRING, BluetoothLEDevice)>,
@@ -38,7 +53,11 @@ pub(crate) fn known_units() -> Vec<Unit> {
         entries.retain(|&unit, (id, dev)| {
             let active = dev
                 .ConnectionStatus()
-                .is_ok_and(|s| s == BluetoothConnectionStatus::Connected);
+                .is_ok_and(|s| s == BluetoothConnectionStatus::Connected)
+                && live
+                    .get(&unit)
+                    .and_then(Weak::upgrade)
+                    .is_none_or(|io| io.owns_subscription());
             if !active {
                 disconnected(live, unit, id);
             }
@@ -49,7 +68,7 @@ pub(crate) fn known_units() -> Vec<Unit> {
 }
 
 fn characteristic(service: &GattDeviceService, id: GUID) -> Result<GattCharacteristic> {
-    let result = wait(service.GetCharacteristicsForUuidAsync(id)?)?;
+    let result = wait(|| service.GetCharacteristicsForUuidAsync(id))?;
     ensure!(
         result.Status()? == GattCommunicationStatus::Success,
         "Bluetooth service inaccessible"
@@ -75,10 +94,9 @@ fn bytes(buffer: &windows::Storage::Streams::IBuffer) -> Result<Vec<u8>> {
 
 fn accessory_pid(device: &BluetoothLEDevice, family: Family) -> Result<u16> {
     // Bluetooth SIG Device Information / PnP ID, USB-IF vendor namespace.
-    let services = wait(
-        device
-            .GetGattServicesForUuidAsync(GUID::from_u128(0x0000180a_0000_1000_8000_00805f9b34fb))?,
-    )?;
+    let services = wait(|| {
+        device.GetGattServicesForUuidAsync(GUID::from_u128(0x0000180a_0000_1000_8000_00805f9b34fb))
+    })?;
     let list = services.Services()?;
     ensure!(
         services.Status()? == GattCommunicationStatus::Success && list.Size()? == 1,
@@ -90,7 +108,7 @@ fn accessory_pid(device: &BluetoothLEDevice, family: Family) -> Result<u16> {
     )?;
     // The parameterless overload can return a stale Windows cache entry.
     // The access decision must come from the current peripheral.
-    let reply = wait(id.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)?)?;
+    let reply = wait(|| id.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached))?;
     ensure!(
         reply.Status()? == GattCommunicationStatus::Success,
         "Missing Bluetooth PnP ID"
@@ -113,7 +131,7 @@ fn active(service: &GattDeviceService, family: Family) -> Result<BluetoothLEDevi
 // selecting the service, before any notification subscription or command.
 fn single_service(service: &GattDeviceService, family: Family) -> Result<BluetoothLEDevice> {
     let device = active(service, family)?;
-    let result = wait(device.GetGattServicesForUuidAsync(service.Uuid()?)?)?;
+    let result = wait(|| device.GetGattServicesForUuidAsync(service.Uuid()?))?;
     ensure!(
         result.Status()? == GattCommunicationStatus::Success,
         "Bluetooth service inaccessible"
@@ -139,7 +157,7 @@ fn notifications(properties: GattCharacteristicProperties, mode: Ccc) -> Result<
 }
 
 fn subscription_mode(rx: &GattCharacteristic) -> Result<Ccc> {
-    let state = wait(rx.ReadClientCharacteristicConfigurationDescriptorAsync()?)?;
+    let state = wait(|| rx.ReadClientCharacteristicConfigurationDescriptorAsync())?;
     ensure!(
         state.Status()? == GattCommunicationStatus::Success,
         "Cannot check Bluetooth notifications"
@@ -184,6 +202,9 @@ impl Inbox {
             }
             // Never let the next packet stand in for a missing fragment.
             invalid.store(true, Ordering::Release);
+            // Wake a reader even when the failure delivered no data. A
+            // queued packet is rejected by the same validity check.
+            let _ = sender.try_send(Vec::new());
         };
         (inbox, receive)
     }
@@ -199,7 +220,7 @@ impl Inbox {
         self.valid()?;
         let data = self
             .queue
-            .recv_timeout(Duration::from_millis(1500))
+            .recv_timeout(deadline::remaining(Duration::from_millis(1500))?)
             .context("No Bluetooth reply")?;
         self.valid()?;
         Ok(data)
@@ -221,6 +242,8 @@ pub(super) fn write_mode(
 }
 
 pub(super) struct Connection {
+    stream: Stream,
+    watch: Watch,
     id: HSTRING,
     family: Family,
     pub(super) service: GattDeviceService,
@@ -241,13 +264,18 @@ impl Drop for Connection {
                 .rx
                 .WriteClientCharacteristicConfigurationDescriptorAsync(Ccc::None)
         {
-            let _ = wait(op);
+            // Release our subscription even if its last operation expired.
+            let _ = winrt::wait(op);
         }
         let _ = self.service.Close();
     }
 }
 impl Channel for Connection {
-    fn send(&self, data: &[u8]) -> Result<()> {
+    fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn transmit(&self, data: &[u8]) -> Result<()> {
         ensure!(
             self.owns_subscription(),
             "Bluetooth connection changed. Stop playback and scan again."
@@ -260,22 +288,26 @@ impl Channel for Connection {
         let writer = DataWriter::new()?;
         writer.WriteBytes(data)?;
         ensure!(
-            wait(
+            wait(|| {
                 self.tx
-                    .WriteValueWithOptionAsync(&writer.DetachBuffer()?, self.write_mode)?
-            )? == GattCommunicationStatus::Success,
+                    .WriteValueWithOptionAsync(&writer.DetachBuffer()?, self.write_mode)
+            })? == GattCommunicationStatus::Success,
             "Bluetooth command failed"
         );
         Ok(())
     }
-    fn receive(&self) -> Result<Vec<u8>> {
-        self.inbox.read()
+    fn next_packet(&self) -> Result<Vec<u8>> {
+        ensure!(self.owns_subscription(), "Bluetooth disconnected");
+        let packet = self.inbox.read()?;
+        ensure!(self.owns_subscription(), "Bluetooth disconnected");
+        Ok(packet)
     }
 }
 
 impl Connection {
     fn owns_subscription(&self) -> bool {
         self.subscribed.get()
+            && self.watch.current()
             && self
                 .numbered
                 .as_ref()
@@ -299,7 +331,7 @@ impl Connection {
     }
 
     fn connect(id: &HSTRING, family: Family) -> Result<Self> {
-        let service = wait(GattDeviceService::FromIdAsync(id)?)?;
+        let service = wait(|| GattDeviceService::FromIdAsync(id))?;
         let [_, out, input] = family.ids().map(GUID::from_u128);
         let device = single_service(&service, family)?;
         let mut pid = 0;
@@ -311,6 +343,9 @@ impl Connection {
         let rx = characteristic(&service, input)?;
         notifications(rx.CharacteristicProperties()?, subscription_mode(&rx)?)?;
         let (inbox, receive) = Inbox::channel(family, pid);
+        let receive = Arc::new(receive);
+        let wake = receive.clone();
+        let watch = Watch::new(device, move || wake(None))?;
         let handle = rx.ValueChanged(&TypedEventHandler::<
             GattCharacteristic,
             GattValueChangedEventArgs,
@@ -322,6 +357,8 @@ impl Connection {
             Ok(())
         }))?;
         let mut conn = Self {
+            stream: Stream::default(),
+            watch,
             id: id.clone(),
             family,
             service,
@@ -335,13 +372,14 @@ impl Connection {
             pid,
         };
         ensure!(
-            wait(
+            wait(|| {
                 conn.rx
-                    .WriteClientCharacteristicConfigurationDescriptorAsync(Ccc::Notify)?
-            )? == GattCommunicationStatus::Success,
+                    .WriteClientCharacteristicConfigurationDescriptorAsync(Ccc::Notify)
+            })? == GattCommunicationStatus::Success,
             "Bluetooth notifications unavailable"
         );
         conn.subscribed.set(true);
+        ensure!(conn.watch.current(), "Bluetooth disconnected");
         if family == Family::Kitty {
             conn.pid = kitty_id(&conn)?;
         }
@@ -360,17 +398,15 @@ fn identity(pid: u16, id: &HSTRING) -> Unit {
 
 // A numbered editor subscribes on its own worker. Verify its live service,
 // product and CCCD without registering for or writing any notifications.
-fn numbered_device(id: &HSTRING, family: Family) -> Option<(u16, BluetoothLEDevice)> {
+fn numbered_device(id: &HSTRING, family: Family) -> Option<Result<(u16, BluetoothLEDevice)>> {
     let unit = DEVICES.with_borrow(|known| {
         known.entries.iter().find_map(|(unit, (path, _))| {
             (id == path && Family::of(unit.pid) == Some(family)).then_some(*unit)
         })
     })?;
-    if identity(unit.pid, id) != unit {
-        return None;
-    }
-    let check = || -> Result<BluetoothLEDevice> {
-        let service = wait(GattDeviceService::FromIdAsync(id)?)?;
+    numbered::verified(unit, &id.to_string(), || {
+        ensure!(identity(unit.pid, id) == unit, "Bluetooth product changed");
+        let service = wait(|| GattDeviceService::FromIdAsync(id))?;
         let device = single_service(&service, family)?;
         if family != Family::Kitty {
             ensure!(
@@ -383,14 +419,13 @@ fn numbered_device(id: &HSTRING, family: Family) -> Option<(u16, BluetoothLEDevi
             subscription_mode(&rx)? == Ccc::Notify,
             "Bluetooth notifications unavailable"
         );
-        Ok(device)
-    };
-    numbered::verified(unit, &id.to_string(), || check().ok()).map(|device| (unit.pid, device))
+        Ok((unit.pid, device))
+    })
 }
 
 fn identify(id: &HSTRING, family: Family) -> Result<(u16, BluetoothLEDevice)> {
     if let Some(entry) = numbered_device(id, family) {
-        return Ok(entry);
+        return entry;
     }
     let live = DEVICES.with_borrow(|known| {
         known
@@ -420,6 +455,7 @@ fn disconnected(live: &mut BTreeMap<Unit, Weak<Connection>>, unit: Unit, id: &HS
 }
 
 pub fn scan_for(target: Option<u16>) -> Result<()> {
+    let _limit = deadline::operation();
     DEVICES.with_borrow_mut(|known| -> Result<()> {
         if known.runtime.is_none() {
             known.runtime = Some(Runtime::enter()?);
@@ -436,7 +472,7 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
         }
         let selector =
             GattDeviceService::GetDeviceSelectorFromUuid(GUID::from_u128(family.ids()[0]))?;
-        let services = wait(DeviceInformation::FindAllAsyncAqsFilter(&selector)?)?;
+        let services = wait(|| DeviceInformation::FindAllAsyncAqsFilter(&selector))?;
         let size = services.Size()?;
         ensure!(
             size <= 32,
@@ -455,6 +491,7 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
             if units::selected().is_some_and(|u| identity(u.pid, &id) != u) {
                 continue;
             }
+            let _access = service::Service::path(&id.to_string()).enter()?;
             match identify(&id, family) {
                 Ok((pid, device)) => {
                     if target.is_some_and(|id| id != pid) {
@@ -469,6 +506,7 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
             }
         }
     }
+    deadline::check()?;
     let empty = entries.is_empty();
     DEVICES.with_borrow_mut(|known| {
         let Devices {
@@ -508,7 +546,8 @@ pub(super) fn current(io: &Rc<Connection>) -> Result<()> {
     })
 }
 
-pub(super) fn shared(pid: u16) -> Result<Rc<Connection>> {
+pub(super) fn shared(pid: u16) -> Result<Shared> {
+    let _limit = deadline::operation();
     let family = Family::of(pid).context("Unknown Bluetooth device")?;
     let (unit, id, live) = DEVICES.with_borrow_mut(|d| -> Result<_> {
         d.live.retain(|_, conn| conn.strong_count() > 0);
@@ -519,22 +558,26 @@ pub(super) fn shared(pid: u16) -> Result<Rc<Connection>> {
             d.live.get(&unit).and_then(Weak::upgrade),
         ))
     })?;
+    let access = service::Service::path(&id.to_string()).enter()?;
     if let Some(io) = live {
         ensure!(
             io.pid == pid && io.id == id,
             "Bluetooth connection changed. Stop playback and scan again."
         );
         io.device(family)?;
-        return Ok(io);
+        return Ok((io, access));
     }
     let mut io = Connection::connect(&id, family)?;
     ensure!(io.pid == pid, "Bluetooth product changed");
-    io.numbered = numbered::Subscription::new(unit, &id.to_string());
+    io.stream.bind(unit)?;
+    let lifetime = io.watch.lifetime();
+    io.numbered =
+        numbered::Subscription::new(unit, &id.to_string(), move || lifetime.current(true));
     let io = Rc::new(io);
     DEVICES.with_borrow_mut(|d| {
         d.live.insert(unit, Rc::downgrade(&io));
     });
-    Ok(io)
+    Ok((io, access))
 }
 
 impl Connection {
@@ -548,6 +591,12 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_new_async_operation_starts_after_the_budget_is_spent() {
+        let _expired = deadline::until(Instant::now());
+        assert!(wait::<u32>(|| panic!("would dispatch")).is_err());
+    }
 
     #[test]
     fn require_a_notifiable_characteristic_and_a_free_subscription() {
@@ -566,6 +615,14 @@ mod tests {
             assert!(!retained_notification(&subscribed, missing));
             assert!(!retained_notification(&subscribed, Ccc::Notify));
         }
+    }
+
+    #[test]
+    fn losing_the_notification_stream_wakes_a_waiting_reader() {
+        let (inbox, lost) = Inbox::channel(Family::Rz30, 0xe9);
+        lost(None);
+        assert!(inbox.queue.try_recv().unwrap().is_empty());
+        assert!(inbox.valid().is_err());
     }
 
     #[test]

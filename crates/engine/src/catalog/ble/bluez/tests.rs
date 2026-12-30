@@ -18,6 +18,21 @@ fn asynchronous_headset_events_do_not_steal_a_response() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn an_expired_read_does_not_take_a_queued_fragment() -> Result<()> {
+    let (local, remote) = UnixDatagram::pair()?;
+    remote.send(&[1, 2, 3])?;
+    {
+        let _expired = deadline::until(Instant::now());
+        assert!(next(&local, Family::Pod, &Default::default(), true).is_err());
+    }
+    assert_eq!(
+        next(&local, Family::Pod, &Default::default(), true)?.unwrap(),
+        [1, 2, 3]
+    );
+    Ok(())
+}
+
 fn obj(objects: &mut ManagedObjects, path: &str, kind: &str, attrs: Props) {
     objects
         .entry(Path::try_from(path).unwrap())
@@ -188,10 +203,34 @@ fn require_the_correct_parent_and_an_unambiguous_service() {
     let path = Path::try_from("/paired").unwrap();
     assert_eq!(tree.routes(None), vec![(Family::Pod, path.clone())]);
     assert!(tree.routes(Some(Family::Kitty)).is_empty());
+    assert!(tree.active(&path, Family::Pod));
+    assert!(!tree.active(&path, Family::Kitty));
+    assert!(!tree.active(&Path::try_from("/nearby").unwrap(), Family::Pod));
     let svc = Family::Pod.ids()[0];
     assert!(tree.child(&path, SERVICE, svc).is_ok());
     service(&mut tree.0, "/paired/c", "/paired");
     assert!(tree.child(&path, SERVICE, svc).is_err());
+    assert!(!tree.active(&path, Family::Pod));
+}
+
+#[test]
+fn a_nonblocking_notification_socket_waits_for_a_packet_but_rejects_a_hangup() -> Result<()> {
+    let (local, remote) = UnixDatagram::pair()?;
+    local.set_nonblocking(true)?;
+    assert!(!readable(&local, Duration::from_millis(1))?);
+    remote.send(&[1, 2, 3])?;
+    assert!(readable(&local, Duration::from_millis(1))?);
+    assert_eq!(
+        next(&local, Family::Pod, &Default::default(), true)?.unwrap(),
+        [1, 2, 3]
+    );
+
+    use std::io::Write;
+    let (local, mut remote) = std::os::unix::net::UnixStream::pair()?;
+    remote.write_all(&[1, 2, 3])?;
+    drop(remote);
+    assert!(readable(&local, Duration::from_millis(1)).is_err());
+    Ok(())
 }
 
 #[test]
@@ -201,6 +240,40 @@ fn a_hung_up_private_stream_cannot_be_reused_after_reconnection() -> Result<()> 
     drop(remote);
     assert!(pending(&local).is_err());
     Ok(())
+}
+
+#[test]
+fn checking_a_numbered_socket_never_takes_its_notifications_or_ignores_disconnect() -> Result<()> {
+    use std::io::{Read, Write};
+    use units::Scope;
+    let (mut local, mut remote) = std::os::unix::net::UnixStream::pair()?;
+    let check = local.try_clone()?;
+    let unit = Unit::paired(0xe9, b"linux test stream");
+    let owner = Scope::Device(unit).run(|| {
+        numbered::Subscription::new(unit, "notify", move || pending(&check).is_ok()).unwrap()
+    });
+    remote.write_all(&[9])?;
+    let primary = Scope::primary();
+    let Scope::Primary(pids) = &primary else {
+        unreachable!()
+    };
+    pids.write().unwrap().insert(unit.pid);
+    primary.run(|| {
+        assert!(matches!(
+            numbered::verified(unit, "notify", || Ok(())),
+            Some(Ok(()))
+        ));
+        let mut buf = [0];
+        local.read_exact(&mut buf)?;
+        assert_eq!(buf, [9]);
+        drop(remote);
+        assert!(!owner.current());
+        assert!(matches!(
+            numbered::verified(unit, "notify", || Ok(())),
+            Some(Err(_))
+        ));
+        Ok(())
+    })
 }
 
 #[test]

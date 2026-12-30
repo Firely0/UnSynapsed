@@ -27,6 +27,7 @@ fn rescanning_an_open_service_needs_notifications_and_the_same_live_identity() -
 
 #[derive(Default)]
 pub(super) struct Script {
+    pub(super) stream: Stream,
     pub(super) tx: Cell<u8>,
     pub(super) handoff: Option<Arc<AtomicBool>>,
     pub(super) sends: RefCell<Vec<Vec<u8>>>,
@@ -34,7 +35,11 @@ pub(super) struct Script {
 }
 
 impl Channel for Script {
-    fn send(&self, data: &[u8]) -> Result<()> {
+    fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn transmit(&self, data: &[u8]) -> Result<()> {
         if data.len() == 8 {
             assert!(data[0] < 31);
             self.tx.set(data[0]);
@@ -48,7 +53,7 @@ impl Channel for Script {
         Ok(())
     }
 
-    fn receive(&self) -> Result<Vec<u8>> {
+    fn next_packet(&self) -> Result<Vec<u8>> {
         let mut frame = self
             .replies
             .borrow_mut()
@@ -72,6 +77,48 @@ impl Script {
 }
 
 #[test]
+fn each_fragment_and_late_result_stays_in_the_original_scope() -> Result<()> {
+    use units::Scope;
+    let io = Script::default();
+    let pid = 0xe9;
+    let unit = Unit::paired(pid, b"target");
+    let twin = Unit::paired(pid, b"twin");
+    assert!(io.stream().bind(Unit::new(pid, b"usb", 0)).is_err());
+    io.stream().bind(unit)?;
+    assert!(io.stream().bind(twin).is_err());
+    Scope::Device(twin).run(|| {
+        assert!(io.send(&[1]).is_err());
+        assert!(io.sends.borrow().is_empty());
+    });
+    let primary = Scope::primary();
+    let Scope::Primary(split) = &primary else {
+        unreachable!()
+    };
+    primary.run(|| {
+        let device = Protocol { io: &io, pid };
+        let interrupted = device.set([11, 4, 1, 0], &[0; 38], || {
+            if io.sends.borrow().len() == 1 {
+                split.write().unwrap().insert(pid);
+            }
+            Ok(())
+        });
+        assert!(interrupted.is_err());
+        assert_eq!(io.sends.borrow().len(), 1);
+        assert!(io.stream().ready().is_err());
+
+        split.write().unwrap().clear();
+        let next = Stream::default();
+        next.bind(unit)?;
+        let late = next.on_route(|| {
+            split.write().unwrap().insert(pid);
+            Ok([2, 3, 4])
+        });
+        assert!(late.is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn paired_service_selection_requires_an_unambiguous_peer() {
     let first = Unit::paired(0x566, b"service a");
     let second = Unit::paired(0x566, b"service b");
@@ -85,16 +132,27 @@ fn paired_service_selection_requires_an_unambiguous_peer() {
     units::Scope::Device(usb).run(|| assert!(unique(first.pid, both.iter()).is_err()));
 }
 
-struct Fake(RefCell<VecDeque<(Vec<u8>, Vec<u8>)>>);
+struct Fake(RefCell<VecDeque<(Vec<u8>, Vec<u8>)>>, Stream);
+
+impl Fake {
+    fn new(script: RefCell<VecDeque<(Vec<u8>, Vec<u8>)>>) -> Self {
+        Self(script, Stream::default())
+    }
+}
+
 impl Channel for Fake {
-    fn send(&self, b: &[u8]) -> Result<()> {
+    fn stream(&self) -> &Stream {
+        &self.1
+    }
+
+    fn transmit(&self, b: &[u8]) -> Result<()> {
         ensure!(
             self.0.borrow().front().unwrap().0 == b,
             "Unexpected request"
         );
         Ok(())
     }
-    fn receive(&self) -> Result<Vec<u8>> {
+    fn next_packet(&self) -> Result<Vec<u8>> {
         Ok(self.0.borrow_mut().pop_front().unwrap().1)
     }
 }
@@ -122,7 +180,7 @@ pub(in crate::catalog) fn check_route(p: &Product) {
                 replies.push_back((vec![4, 0, 0], vec![4, 1, 1, 134]));
             }
             replies.push_back((vec![39, 0, 0], vec![39, 1, 1, 3]));
-            let io = Fake(RefCell::new(replies));
+            let io = Fake::new(RefCell::new(replies));
             assert_eq!(kitty_id(&io).unwrap(), p.pid);
             assert_eq!(
                 read(&io, p.pid, p.controls[0]).unwrap(),
@@ -195,6 +253,17 @@ fn require_vendor_and_service_specific_identity() {
     );
 }
 #[test]
+fn a_late_unsequenced_reply_cannot_answer_the_next_headset_request() {
+    let io = Script::default();
+    assert!(kitty(&io, 39, None, 1).is_err());
+    io.replies.borrow_mut().push_back(vec![39, 1, 1, 4]);
+    assert!(kitty(&io, 39, None, 1).is_err());
+    assert!(set_kitty_timer(&io, 5).is_err());
+    assert_eq!(io.sends.borrow().len(), 1);
+    assert_eq!(io.replies.borrow().len(), 1);
+}
+
+#[test]
 fn reject_unrelated_and_incomplete_notifications() {
     for data in [
         vec![65, 1, 1, 1],
@@ -202,7 +271,7 @@ fn reject_unrelated_and_incomplete_notifications() {
         vec![39, 1, 2, 2],
         vec![39, 1, 1, 6],
     ] {
-        let io = Fake(RefCell::new(VecDeque::from([(vec![39, 0, 0], data)])));
+        let io = Fake::new(RefCell::new(VecDeque::from([(vec![39, 0, 0], data)])));
         assert!(read(&io, 0x530, Control::BluetoothSleep).is_err());
     }
     assert!(is_headset_event(Family::Kitty, &[41, 2, 1, 1]));
@@ -248,7 +317,7 @@ fn bluetooth_profiles_require_an_explicit_route_and_verified_identity() {
 #[test]
 fn kitty_sleep_uses_presets_and_requires_success() {
     for (index, minutes) in [(0, 0), (1, 5), (2, 15), (3, 30), (4, 45), (5, 60)] {
-        let io = Fake(RefCell::new(VecDeque::from([
+        let io = Fake::new(RefCell::new(VecDeque::from([
             (vec![167, 0, 1, index], vec![167, 1, 1, 0]),
             (vec![39, 0, 0], vec![39, 1, 1, index]),
         ])));
@@ -259,7 +328,7 @@ fn kitty_sleep_uses_presets_and_requires_success() {
         );
         assert!(io.0.borrow().is_empty());
     }
-    let io = Fake(RefCell::new(VecDeque::from([(
+    let io = Fake::new(RefCell::new(VecDeque::from([(
         vec![167, 0, 1, 1],
         vec![167, 1, 1, 255],
     )])));
@@ -274,7 +343,7 @@ fn kitty_v2_requires_edition_for_scale() {
         (137, 153, Some(Value::LimitedBrightness(153))),
         (0, 255, Some(Value::Brightness(255))),
     ] {
-        let io = Fake(RefCell::new(VecDeque::from([
+        let io = Fake::new(RefCell::new(VecDeque::from([
             (vec![65, 0, 0], vec![65, 1, 1, raw]),
             (vec![4, 0, 0], vec![4, 1, 1, edition]),
         ])));
@@ -289,7 +358,7 @@ fn lighting_handoff_skips_only_the_kitty_brightness_command() -> Result<()> {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    let io = Fake(RefCell::new(VecDeque::from([
+    let io = Fake::new(RefCell::new(VecDeque::from([
         (vec![65, 0, 0], vec![65, 1, 1, 100]),
         (vec![167, 0, 1, 1], vec![167, 1, 1, 0]),
     ])));

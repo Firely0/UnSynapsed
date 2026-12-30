@@ -860,6 +860,22 @@ impl From<Request> for Message {
     }
 }
 
+// The queue has no non-consuming peek. Keep its oldest item for the
+// normal dispatcher when a request arrives between battery queries.
+fn waiting_for_worker(queued: &mut Option<Message>, messages: &Receiver<Message>) -> bool {
+    if queued.is_some() {
+        return true;
+    }
+    match messages.try_recv() {
+        Ok(message) => {
+            *queued = Some(message);
+            true
+        }
+        Err(TryRecvError::Disconnected) => true,
+        Err(TryRecvError::Empty) => false,
+    }
+}
+
 pub struct Worker {
     pub chroma: std::sync::Arc<std::sync::OnceLock<crate::chroma::Feed>>,
     // Power events and lighting handoffs wake the worker without a UI job.
@@ -1181,6 +1197,7 @@ impl Worker {
             let mut focus_check = Instant::now();
             #[cfg(windows)]
             let mut deferred: Option<DeferredHybrid> = None;
+            let mut queued = None;
             loop {
                 if scenes::device_lighting_pending().is_some() {
                     state.reconcile_device_lighting();
@@ -1347,19 +1364,23 @@ impl Worker {
                     .as_ref()
                     .map_or(wake_at, |watch| wake_at.min(watch.next));
                 let wait = wake_at.saturating_duration_since(Instant::now());
-                #[cfg(windows)]
-                let received = if wake_at == colors
-                    && !wait.is_zero()
-                    && deferred.is_none()
-                    && pairing.is_none()
-                    && state.panels.fast_matrix()
-                {
-                    wait_for_matrix(&request, wake_at)
+                let received = if let Some(message) = queued.take() {
+                    Ok(message)
                 } else {
-                    DeferredHybrid::receive(&mut deferred, &request, wait, last_desktop_power)
+                    #[cfg(windows)]
+                    if wake_at == colors
+                        && !wait.is_zero()
+                        && deferred.is_none()
+                        && pairing.is_none()
+                        && state.panels.fast_matrix()
+                    {
+                        wait_for_matrix(&request, wake_at)
+                    } else {
+                        DeferredHybrid::receive(&mut deferred, &request, wait, last_desktop_power)
+                    }
+                    #[cfg(not(windows))]
+                    request.recv_timeout(wait)
                 };
-                #[cfg(not(windows))]
-                let received = request.recv_timeout(wait);
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
@@ -2322,10 +2343,19 @@ impl Worker {
                         }
                         tick = Instant::now() + TICK;
                         input_modes.tick();
-                        if let Some(scan) = state.background_scan() {
+                        #[cfg(windows)]
+                        let deferred_work = deferred.is_some();
+                        #[cfg(not(windows))]
+                        let deferred_work = false;
+                        if let Some(scan) = state.background_scan(|| {
+                            deferred_work || waiting_for_worker(&mut queued, &request)
+                        }) {
                             send(Reply::Products(scan.map_err(|e| e.to_string()), false));
                         }
                         input_modes.forget_replaced_hybrid(|pid| state.arrival(pid));
+                        if queued.is_some() {
+                            continue;
+                        }
                         state.tick_power(&send);
                         state.extra.tick(
                             &hybrid_automatic_scope(&state.arrivals, &state.radios, &input_modes),
@@ -2530,6 +2560,7 @@ struct Session {
     global: crate::brightness::Memory,
     last_scan: Option<Instant>,
     last_presence: Option<Instant>,
+    bluetooth_power: crate::catalog::ble::BatteryPoll,
     units: Vec<crate::catalog::units::Unit>,
     arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     usb: Vec<u16>,
@@ -2914,7 +2945,7 @@ impl Session {
 
     // Check USB presence without reading settings or invalidating an in-flight
     // edit. Keep heavier plate and receiver discovery on its own schedule.
-    fn background_scan(&mut self) -> Option<Result<Inventory>> {
+    fn background_scan(&mut self, waiting: impl FnMut() -> bool) -> Option<Result<Inventory>> {
         if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
             return None;
         }
@@ -2929,7 +2960,7 @@ impl Session {
         (self.units != found.units
             || self.arrivals != found.arrivals
             || self.needs_scan(&found.usb))
-        .then(|| Ok(self.scan_usb(found)))
+        .then(|| Ok(self.scan_usb_while_idle(found, waiting)))
     }
 
     fn needs_scan(&self, usb: &[u16]) -> bool {
@@ -2957,6 +2988,13 @@ impl Session {
         }
     }
     fn scan_usb(&mut self, found: crate::catalog::units::Discovery) -> Inventory {
+        self.scan_usb_while_idle(found, || false)
+    }
+    fn scan_usb_while_idle(
+        &mut self,
+        found: crate::catalog::units::Discovery,
+        waiting: impl FnMut() -> bool,
+    ) -> Inventory {
         let usb = found.usb;
         self.units = found.units;
         let previous = std::mem::replace(&mut self.arrivals, found.arrivals);
@@ -3087,12 +3125,22 @@ impl Session {
         self.shared_dock = shared_dock;
         self.reconcile_device_lighting();
         let mut battery = std::collections::BTreeMap::new();
+        let mut bluetooth = Vec::new();
         let mut receiver_quality = BTreeMap::new();
         for &pid in &devices {
             if !radios.contains_key(&pid)
                 && let Some(q) = self.extra.receiver_quality(pid)
             {
                 receiver_quality.insert(pid, q);
+            }
+            if crate::catalog::ble::BatteryPoll::supports(pid) {
+                if !radios.contains_key(&pid)
+                    && let Some(unit) = self.arrival(pid)
+                    && unit.pid == pid
+                {
+                    bluetooth.push(unit);
+                }
+                continue;
             }
             // Fresh USB reads must belong to this inventory, including
             // when a child borrows the receiver's physical connection.
@@ -3130,8 +3178,6 @@ impl Session {
                 battery.insert(r.id, power);
             }
         }
-        self.panels
-            .dock_levels(&self.arrivals, &self.units, &radios, &battery);
         let mut plates = std::collections::BTreeMap::new();
         for &pid in &devices {
             let unit = self.arrival(pid);
@@ -3161,6 +3207,9 @@ impl Session {
                 plates.insert(pid, count);
             }
         }
+        battery.extend(self.bluetooth_power.sample(&bluetooth, waiting));
+        self.panels
+            .dock_levels(&self.arrivals, &self.units, &radios, &battery);
         let inventory = Inventory {
             #[cfg(target_os = "linux")]
             raptors: self.raptors.clone(),
@@ -4729,6 +4778,34 @@ impl Session {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+
+    #[test]
+    fn a_background_battery_poll_yields_to_the_original_message_in_order() {
+        let (tx, messages) = channel();
+        let mut queued = None;
+        assert!(!waiting_for_worker(&mut queued, &messages));
+        for id in [17, 18] {
+            tx.send(Message::from(Request {
+                id: RequestId(id),
+                job: Job::Discover,
+                arrival: None,
+            }))
+            .unwrap();
+        }
+        assert!(waiting_for_worker(&mut queued, &messages));
+        assert!(waiting_for_worker(&mut queued, &messages));
+        for (id, message) in [
+            (17, queued.take().unwrap()),
+            (18, messages.try_recv().unwrap()),
+        ] {
+            let Message::Request(request) = message else {
+                panic!()
+            };
+            assert_eq!(request.id, RequestId(id));
+        }
+        drop(tx);
+        assert!(waiting_for_worker(&mut queued, &messages));
+    }
     #[test]
     fn fresh_input_samples_use_the_scanned_mouse_or_receiver_arrival() {
         use crate::catalog::units::{self, Scope, Unit};

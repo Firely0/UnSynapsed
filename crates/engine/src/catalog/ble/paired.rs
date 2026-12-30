@@ -17,11 +17,26 @@ thread_local! {static DEVICES:RefCell<BTreeMap<Unit,Entry>>=const{RefCell::new(B
 
 pub(crate) fn known_units() -> Vec<Unit> {
     DEVICES.with_borrow_mut(|all| {
-        #[cfg(target_os = "macos")]
-        all.retain(|_, d| d.target.active());
+        // Entries are always replaced as a set on one BlueZ bus. With
+        // several devices use a single snapshot instead of a separate
+        // synchronous D-Bus timeout for each. Only test already known paths.
         #[cfg(target_os = "linux")]
+        let snapshot = (all.len() > 1).then(|| {
+            all.values()
+                .next()
+                .and_then(|entry| entry.target.snapshot().ok())
+        });
         all.retain(|&unit, d| {
+            #[cfg(target_os = "macos")]
             let active = d.target.active();
+            #[cfg(target_os = "linux")]
+            let active = match &snapshot {
+                Some(tree) => tree
+                    .as_ref()
+                    .is_some_and(|t| t.active(&d.target.key, d.target.family)),
+                None => d.target.active(),
+            };
+            let active = active && d.live.upgrade().is_none_or(|io| io.unbroken());
             if !active {
                 numbered::disconnected(unit, d.target.key.as_str());
             }
@@ -36,37 +51,39 @@ pub(super) fn current(io: &Rc<Connection>) -> Result<()> {
         let unit = unique(io.pid, all.keys())?;
         let entry = &all[&unit];
         ensure!(
-            entry.target.active() && entry.live.ptr_eq(&Rc::downgrade(io)),
+            entry.target.active() && entry.live.ptr_eq(&Rc::downgrade(io)) && io.unbroken(),
             "Bluetooth connection changed. Stop playback and scan again."
         );
         Ok(())
     })
 }
 
-pub(super) fn shared(pid: u16) -> Result<Rc<Connection>> {
+pub(super) fn shared(pid: u16) -> Result<Shared> {
+    let _limit = deadline::operation();
     DEVICES.with_borrow_mut(|all| {
         let unit = unique(pid, all.keys())?;
         let entry = all
             .get_mut(&unit)
             .context("Scan paired Bluetooth devices first")?;
+        let access = service::Service::path(entry.target.key.as_str()).enter()?;
         ensure!(
             entry.target.active(),
             "Bluetooth device disconnected. Check the connection and scan again."
         );
         if let Some(io) = entry.live.upgrade() {
-            return Ok(io);
+            ensure!(io.unbroken(), "Bluetooth disconnected");
+            return Ok((io, access));
         }
-        let io = Connection::connect(&entry.target)?;
+        let mut io = Connection::connect(&entry.target)?;
         ensure!(io.pid == pid, "Bluetooth product changed. Scan again.");
-        #[cfg(target_os = "linux")]
-        let io = {
-            let mut io = io;
-            io.numbered = numbered::Subscription::new(unit, entry.target.key.as_str());
-            io
-        };
+        ensure!(io.unbroken(), "Bluetooth disconnected");
+        io.stream().bind(unit)?;
+        if units::selected() == Some(unit) {
+            io.register(unit, entry.target.key.as_str())?;
+        }
         let io = Rc::new(io);
         entry.live = Rc::downgrade(&io);
-        Ok(io)
+        Ok((io, access))
     })
 }
 
@@ -87,6 +104,7 @@ fn identity(pid: u16, key: &str) -> Unit {
 }
 
 pub fn scan_for(target: Option<u16>) -> Result<()> {
+    let _limit = deadline::operation();
     let wanted = target
         .map(|pid| Family::of(pid).context("Unsupported Bluetooth device"))
         .transpose()?;
@@ -107,18 +125,22 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
         if units::selected().is_some_and(|u| identity(u.pid, device.key.as_str()) != u) {
             continue;
         }
+        let _access = service::Service::path(device.key.as_str()).enter()?;
         // Reusing a subscription avoids stealing it from an open editor.
         let previous = DEVICES.with_borrow(|all| {
             all.iter()
                 .find(|(_, e)| e.target.key == device.key && e.target.family == device.family)
                 .map(|(&unit, e)| (unit, e.live.upgrade()))
         });
-        #[cfg(target_os = "linux")]
         if let Some((unit, _)) = &previous
             && target.is_none_or(|pid| pid == unit.pid)
             && identity(unit.pid, device.key.as_str()) == *unit
-            && device.numbered(*unit)
+            && let Some(checked) = device.numbered(*unit)
         {
+            if let Err(e) = checked {
+                error = Some(e);
+                continue;
+            }
             ensure!(
                 found
                     .insert(
@@ -140,7 +162,11 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
             Connection::connect(&device).map(Rc::new)
         };
         let io = match result {
-            Ok(io) => io,
+            Ok(io) if io.unbroken() => io,
+            Ok(_) => {
+                error = Some(anyhow::anyhow!("Bluetooth disconnected"));
+                continue;
+            }
             Err(e) => {
                 error = Some(e);
                 continue;
@@ -168,9 +194,9 @@ pub fn scan_for(target: Option<u16>) -> Result<()> {
             "Ambiguous Bluetooth service"
         );
     }
+    deadline::check()?;
     let empty = found.is_empty();
     DEVICES.with_borrow_mut(|all| {
-        #[cfg(target_os = "linux")]
         for (&unit, entry) in all.iter() {
             if found
                 .get(&unit)

@@ -199,6 +199,15 @@ mod tests {
             .borrow_mut()
             .push_back(vec![0xff, 3, 0, 0, 0, 0, 0, 2]);
         assert!(apply(device, sleep(pid)).is_err());
+        assert!(io.sends.borrow().iter().all(|f| f.len() == 8 && f[1] == 0));
+        assert!(io.replies.borrow().is_empty());
+        let before = io.sends.borrow().len();
+        assert!(apply(device, threshold(pid)).is_err());
+        assert_eq!(io.sends.borrow().len(), before);
+
+        // Validate thresholds on a fresh stream, never after an orphaned header.
+        let io = Script::default();
+        let device = Protocol { io: &io, pid };
         for r in [0, 12, 26] {
             io.reply(&[r]);
             assert!(apply(device, threshold(pid)).is_err());

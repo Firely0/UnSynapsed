@@ -542,6 +542,9 @@ impl Browser {
                                 .get(&pid)
                                 .map(|&(n, c)| Value::Battery(n, c))
                                 .ok_or_else(|| "Battery temporarily unavailable".to_owned());
+                            // Read-only rows need a matching display value,
+                            // including when the initial inspection failed.
+                            *edit = value.as_ref().ok().copied();
                         }
                     }
                 }
@@ -7121,6 +7124,56 @@ mod tests {
             profile_charge(&browser, cable),
             Some((0, crate::catalog::Charge::Known(true)))
         );
+    }
+
+    #[test]
+    fn a_skipped_bluetooth_battery_is_never_republished_as_a_fresh_sample() {
+        use crate::{
+            catalog::{Charge, units::Unit},
+            worker::Inventory,
+        };
+        let mut catalog = Browser::default();
+        let mut scan = Inventory {
+            usb: vec![0xe9, 0xba],
+            arrivals: [
+                (0xe9, Unit::paired(0xe9, b"mouse")),
+                (0xba, Unit::paired(0xba, b"other")),
+            ]
+            .into(),
+            battery: [(0xe9, (37, Charge::Known(false)))].into(),
+            ..Default::default()
+        };
+        catalog.refresh(Ok(scan.clone()), true);
+        assert!(catalog.battery_age(0xe9).is_some());
+        assert_eq!(
+            catalog.catalog_charge(0xe9),
+            Some((37, Charge::Known(false)))
+        );
+        catalog.select(0xe9);
+        let battery = Control::BluetoothBattery;
+        catalog.received(
+            0xe9,
+            Ok(vec![(
+                battery,
+                Err("Battery temporarily unavailable".into()),
+            )]),
+        );
+        assert_eq!(catalog.readings[0].2, None);
+        catalog.refresh(Ok(scan.clone()), false);
+        let restored = Value::Battery(37, Charge::Known(false));
+        assert_eq!(catalog.readings[0], (battery, Ok(restored), Some(restored)));
+        scan.battery = [(0xba, (88, Charge::LevelOnly))].into();
+        for unit in [b"mouse".as_slice(), b"replacement"] {
+            scan.arrivals.insert(0xe9, Unit::paired(0xe9, unit));
+            catalog.refresh(Ok(scan.clone()), false);
+            assert!(catalog.battery_age(0xe9).is_none());
+            assert_eq!(catalog.catalog_charge(0xe9), None);
+            assert_eq!(catalog.catalog_charge(0xba), Some((88, Charge::LevelOnly)));
+            if unit == b"mouse" {
+                assert!(catalog.readings[0].1.is_err());
+                assert_eq!(catalog.readings[0].2, None);
+            }
+        }
     }
 
     #[test]

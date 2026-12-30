@@ -11,6 +11,7 @@ fn xor(data: &[u8]) -> u8 {
 }
 
 fn query<const N: usize>(io: &dyn Channel, [class, op]: [u8; 2]) -> Result<[u8; N]> {
+    let _limit = super::deadline::exchange();
     let len = match (class, op) {
         (0, 0x86 | 0x87) | (7, 0x80) => 0,
         (7, 0x84) => 2, // battery zero and padding
@@ -64,12 +65,22 @@ fn checked<T>(io: &dyn Channel, read: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 pub(super) fn battery(io: &dyn Channel) -> Result<Battery> {
+    battery_while(io, &mut || true)
+}
+
+pub(super) fn battery_while(
+    io: &dyn Channel,
+    proceed: &mut dyn FnMut() -> bool,
+) -> Result<Battery> {
+    ensure!(proceed(), "Bluetooth accessory is busy");
     checked(io, || {
+        ensure!(proceed(), "Bluetooth accessory is busy");
         let [id, level] = query(io, [7, 0x80])?;
         ensure!(
             id == 0 && level <= 100,
             "Invalid headset battery percentage"
         );
+        ensure!(proceed(), "Bluetooth accessory is busy");
         let charge = match query::<2>(io, [7, 0x84]) {
             Ok(status) => {
                 ensure!(status[0] == id, "Invalid headset battery");
@@ -77,6 +88,7 @@ pub(super) fn battery(io: &dyn Channel) -> Result<Battery> {
             }
             Err(_) => Charge::Unavailable,
         };
+        ensure!(proceed(), "Bluetooth accessory is busy");
         Ok((level, charge))
     })
 }
@@ -94,6 +106,7 @@ pub(super) fn firmware(io: &dyn Channel) -> Result<[u8; 4]> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Stream;
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -101,6 +114,7 @@ mod tests {
     // Independent request bytes from the 05A4 device40 command table.
     // Patch only the sequence in replies so these also run in parallel.
     struct Headset {
+        stream: Stream,
         script: RefCell<VecDeque<(u8, Vec<u8>)>>,
         answers: RefCell<VecDeque<Vec<u8>>>,
         corrupt: Option<usize>,
@@ -109,6 +123,7 @@ mod tests {
     impl Headset {
         fn new(script: &[(u8, &[u8])]) -> Self {
             Self {
+                stream: Stream::default(),
                 script: RefCell::new(script.iter().map(|(op, b)| (*op, b.to_vec())).collect()),
                 answers: Default::default(),
                 corrupt: None,
@@ -116,7 +131,11 @@ mod tests {
         }
     }
     impl Channel for Headset {
-        fn send(&self, data: &[u8]) -> Result<()> {
+        fn stream(&self) -> &Stream {
+            &self.stream
+        }
+
+        fn transmit(&self, data: &[u8]) -> Result<()> {
             let (op, payload) = self
                 .script
                 .borrow_mut()
@@ -144,7 +163,7 @@ mod tests {
             self.answers.borrow_mut().push_back(frame);
             Ok(())
         }
-        fn receive(&self) -> Result<Vec<u8>> {
+        fn next_packet(&self) -> Result<Vec<u8>> {
             self.answers
                 .borrow_mut()
                 .pop_front()
@@ -174,6 +193,23 @@ mod tests {
             let io = Headset::new(&[(0x86, ed), (0x87, &[2, 0, 7, 0]), (0x86, ed)]);
             assert_eq!(firmware(&io).unwrap(), [2, 0, 7, 0]);
             assert!(io.script.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn foreground_work_can_interrupt_only_between_headset_commands() {
+        for permitted in 0..4 {
+            let first = [0, 0, 3];
+            let io = Headset::new(&[
+                (0x86, &first),
+                (0x80, &[0, 82]),
+                (0x84, &[0, 1]),
+                (0x86, &first),
+            ]);
+            assert!(battery_while(&io, &mut || 4 - io.script.borrow().len() < permitted).is_err());
+            assert_eq!(io.script.borrow().len(), 4 - permitted);
+            assert!(io.answers.borrow().is_empty());
+            assert!(io.stream().ready().is_ok());
         }
     }
 

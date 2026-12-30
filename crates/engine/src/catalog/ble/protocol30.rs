@@ -4,7 +4,7 @@
 //! again. This framing is separate from the pod, head cushion and audio paths.
 
 use super::Channel;
-use super::accessory::{response, transaction};
+use super::accessory::{header as response_header, transaction};
 use anyhow::{Result, ensure};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -55,7 +55,7 @@ impl Protocol<'_> {
     }
 
     fn body(self, tx: u8, max: usize) -> Result<Vec<u8>> {
-        let header = response(self.io, tx)?;
+        let header = response_header(self.io, tx, startup_width(self.pid))?;
         let len = usize::from(header[1]);
         ensure!(
             header[2..4] == [0, 0] && len <= max,
@@ -97,8 +97,10 @@ impl Protocol<'_> {
             "Invalid Bluetooth setting"
         );
         let tx = self.next_id();
-        self.io.send(&[tx, 0, 0, 0, class, op, profile, field])?;
-        let body = self.body(tx, max)?;
+        let body = self.io.stream().request(|| {
+            self.io.send(&[tx, 0, 0, 0, class, op, profile, field])?;
+            self.body(tx, max)
+        })?;
         ensure!(!body.is_empty(), "Invalid Bluetooth response length");
         Ok(body)
     }
@@ -113,13 +115,15 @@ impl Protocol<'_> {
         );
         check()?;
         let tx = self.next_id();
-        self.io
-            .send(&[tx, body.len() as u8, 0, 0, class, op, profile, field])?;
-        for part in body.chunks(FRAME) {
-            check()?;
-            self.io.send(part)?;
-        }
-        let ack = self.body(tx, body.len())?;
+        let ack = self.io.stream().request(|| {
+            self.io
+                .send(&[tx, body.len() as u8, 0, 0, class, op, profile, field])?;
+            for part in body.chunks(FRAME) {
+                check()?;
+                self.io.send(part)?;
+            }
+            self.body(tx, body.len())
+        })?;
         ensure!(
             ack.is_empty() || ack == body,
             "Unexpected Bluetooth response"

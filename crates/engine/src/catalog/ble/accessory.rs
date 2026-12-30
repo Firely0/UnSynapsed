@@ -18,11 +18,23 @@ pub(super) fn transaction() -> u8 {
 }
 
 pub(super) fn response(chan: &dyn Channel, tx: u8) -> Result<Vec<u8>> {
+    header(chan, tx, 0)
+}
+
+pub(super) fn header(chan: &dyn Channel, tx: u8, padded_width: usize) -> Result<Vec<u8>> {
     let packet = chan.receive()?;
     ensure!(
         packet.len() >= 8 && packet[0] == tx && packet[4..7] == [0; 3],
         "Unexpected Bluetooth response"
     );
+    // A complete failure or unsupported-command reply ends the transaction.
+    // Never treat busy, a wrong sequence or a missing payload as terminal.
+    if matches!(packet[7], 3 | 5)
+        && packet[1..4] == [0; 3]
+        && (packet.len() == 8 || packet.len() == padded_width)
+    {
+        chan.stream().rejected();
+    }
     ensure!(packet[7] == 2, "Bluetooth command failed ({})", packet[7]);
     Ok(packet)
 }
@@ -42,7 +54,13 @@ fn battery(chan: &dyn Channel) -> Result<Value> {
 
 fn chroma_read(chan: &dyn Channel, op: u8, profile: u8, region: u8) -> Result<Vec<u8>> {
     let tx = transaction();
-    chan.send(&[tx, 0, 0, 0, 0x10, op, profile, region])?;
+    chan.stream().request(|| {
+        chan.send(&[tx, 0, 0, 0, 0x10, op, profile, region])?;
+        chroma_response(chan, tx)
+    })
+}
+
+fn chroma_response(chan: &dyn Channel, tx: u8) -> Result<Vec<u8>> {
     let header = response(chan, tx)?;
     // The legacy protocol delivers an 8-byte header followed by separate
     // notifications of at most 20 bytes. Region IDs occupy six bits.
@@ -67,6 +85,14 @@ fn chroma_read(chan: &dyn Channel, op: u8, profile: u8, region: u8) -> Result<Ve
 // payload write. Profile replies fit in a single data notification.
 // Some firmware delivers the header and data in one notification.
 pub(super) fn input_battery(chan: &dyn Channel, pid: u16) -> Result<crate::catalog::Battery> {
+    input_battery_while(chan, pid, &mut || true)
+}
+
+pub(super) fn input_battery_while(
+    chan: &dyn Channel,
+    pid: u16,
+    proceed: &mut dyn FnMut() -> bool,
+) -> Result<crate::catalog::Battery> {
     use crate::catalog::{Charge, battery::percentage};
 
     let transport = Protocol { io: chan, pid };
@@ -76,16 +102,21 @@ pub(super) fn input_battery(chan: &dyn Channel, pid: u16) -> Result<crate::catal
         };
         Ok(byte)
     };
+    ensure!(proceed(), "Bluetooth accessory is busy");
     let id = get(0x80, 1)?;
     ensure!(id != 0xff, "Invalid Bluetooth battery ID");
+    ensure!(proceed(), "Bluetooth accessory is busy");
     let level = percentage(get(0x81, id)?);
     let charge = match pid {
         // Atheris and the seven mice with external cells.
         0x0061 | 0x0082 | 0x0095 | 0x009b | 0x009d | 0x00b5 | 0x00ba | 0x00e1 => Charge::LevelOnly,
-        _ => match get(0x85, id) {
-            Ok(status @ (0..=2 | 6)) => Charge::from_report(&[0, status]),
-            _ => Charge::Unavailable,
-        },
+        _ => {
+            ensure!(proceed(), "Bluetooth accessory is busy");
+            match get(0x85, id) {
+                Ok(status @ (0..=2 | 6)) => Charge::from_report(&[0, status]),
+                _ => Charge::Unavailable,
+            }
+        }
     };
     Ok((level, charge))
 }
@@ -186,15 +217,17 @@ pub(super) fn write(chan: &dyn Channel, pid: u16, value: Value) -> Result<()> {
     // Profile 1, AllRegion. The one-byte payload is its own GATT write.
     let tx = transaction();
     crate::catalog::scenes::require_management()?;
-    chan.send(&[tx, 1, 0, 0, 0x10, 5, 1, 0])?;
-    crate::catalog::scenes::require_management()?;
-    chan.send(&[raw])?;
-    let ack = response(chan, tx)?;
-    ensure!(
-        ack.len() == 8 && ack[1..4] == [0; 3],
-        "Invalid cushion brightness acknowledgement"
-    );
-    Ok(())
+    chan.stream().request(|| {
+        chan.send(&[tx, 1, 0, 0, 0x10, 5, 1, 0])?;
+        crate::catalog::scenes::require_management()?;
+        chan.send(&[raw])?;
+        let ack = response(chan, tx)?;
+        ensure!(
+            ack.len() == 8 && ack[1..4] == [0; 3],
+            "Invalid cushion brightness acknowledgement"
+        );
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -459,6 +492,7 @@ mod tests {
                 result.unwrap_err().to_string(),
                 crate::catalog::scenes::MANAGEMENT_DISABLED
             );
+            assert_eq!(io.stream().ready().is_ok(), !after_header);
         }
     }
 
@@ -496,15 +530,18 @@ mod tests {
             io.replies.borrow_mut().push_back(packet);
             assert!(read(&io, POD).is_err());
         }
-        io.replies.borrow_mut().extend([
-            vec![0xff, 1, 0, 0, 0, 0, 0, 2],
-            vec![0x80],
-            vec![0xff, 1, 0, 0, 0, 0, 0, 2],
-            vec![1, 2],
-            vec![0xff, 0, 0, 0, 0, 0, 0, 1],
-        ]);
-        assert!(read(&io, CUSHION).is_err());
-        assert!(read(&io, CUSHION).is_err());
+        for frame in [vec![0x80], vec![1, 2]] {
+            let io = Script::default();
+            io.replies
+                .borrow_mut()
+                .extend([vec![0xff, 1, 0, 0, 0, 0, 0, 2], frame]);
+            assert!(read(&io, CUSHION).is_err());
+        }
+        let io = Script::default();
+        io.replies
+            .borrow_mut()
+            .push_back(vec![0xff, 0, 0, 0, 0, 0, 0, 1]);
         assert!(write(&io, CUSHION, Value::Brightness(42)).is_err());
+        assert_eq!(io.sends.borrow().len(), 2);
     }
 }

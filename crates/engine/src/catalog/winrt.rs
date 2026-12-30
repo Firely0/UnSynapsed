@@ -8,11 +8,18 @@ use windows::{
 use windows_future::IAsyncOperation;
 
 pub(super) fn wait<T: RuntimeType + Send + 'static>(op: IAsyncOperation<T>) -> Result<T> {
+    wait_for(op, Duration::from_secs(3))
+}
+
+pub(super) fn wait_for<T: RuntimeType + Send + 'static>(
+    op: IAsyncOperation<T>,
+    timeout: Duration,
+) -> Result<T> {
     let (tx, rx) = mpsc::sync_channel(1);
     op.when(move |r| {
         let _ = tx.try_send(r);
     })?;
-    match rx.recv_timeout(Duration::from_secs(3)) {
+    match rx.recv_timeout(timeout) {
         Ok(result) => Ok(result?),
         Err(_) => {
             let _ = op.Cancel();
