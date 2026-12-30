@@ -1207,6 +1207,9 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
     let off = vec![0, 4, 0, 0, 0, 0];
     for case in [
         "charging",
+        "contact delayed",
+        "charge lost",
+        "charge unknown",
         "lost ack",
         "refused",
         "refused restore",
@@ -1227,6 +1230,7 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
             "changed" => vec![0, 4, 1, 0, 0, 1, 5, 5, 5],
             _ => before.clone(),
         });
+        let mut charge_reads = 0;
         let mut l = intercept(move |mouse, d| {
             if let Some(effect) = initial.take() {
                 mouse.values.insert((MOUSE, 15, 2, vec![0, 4]), effect);
@@ -1236,7 +1240,11 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
                     .values
                     .insert((MOUSE, 15, 2, vec![0, 4]), vec![0, 4, 1, 0, 0, 1, 8, 9, 10]);
             }
-            let contact = case != "no contact" && !(case == "unplugged" && awake.get());
+            let contact = match case {
+                "no contact" | "contact delayed" | "charge lost" | "charge unknown" => false,
+                "unplugged" => !awake.get(),
+                _ => true,
+            };
             if (case == "refused" || case == "refused restore" && awake.get()) && d[6..8] == [15, 2]
             {
                 observed
@@ -1247,7 +1255,16 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
             mouse.send(d)?;
             match (d[6], d[7]) {
                 (0, 0xbb) => mouse.reply = response(d, &[contact.into()]),
-                (7, 0x84) => mouse.reply = response(d, &[0, contact.into()]),
+                (7, 0x84) => {
+                    charge_reads += 1;
+                    let charge = match case {
+                        "contact delayed" => 1,
+                        "charge lost" => u8::from(charge_reads == 1),
+                        "charge unknown" => 255,
+                        _ => contact.into(),
+                    };
+                    mouse.reply = response(d, &[0, charge]);
+                }
                 (5, 0x84) if case == "slot" && awake.get() => mouse.reply = response(d, &[2]),
                 (5, 0x84) if case == "reused slot" => mouse.reply = response(d, &[2]),
                 (5, 0x88) if case == "reused slot" => {
@@ -1293,14 +1310,36 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
                 ..Default::default()
             },
         )?;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            if attempt == 0 {
+                let check = rules.before_sleep().unwrap();
+                assert_eq!(check.zero_levels, 2, "{case}");
+                assert_eq!(
+                    check.charging,
+                    !matches!(case, "no contact" | "charge unknown"),
+                    "{case}"
+                );
+                let sent = !matches!(
+                    case,
+                    "unknown" | "changed" | "no contact" | "charge unknown" | "charge lost"
+                );
+                assert_eq!(check.attempted, usize::from(sent), "{case}");
+                assert_eq!(
+                    check.confirmed,
+                    usize::from(sent && case != "refused"),
+                    "{case}"
+                );
+            }
             assert_eq!(
                 crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 4])?,
                 [0, 4, 0]
             );
         }
-        let covers = !matches!(case, "unknown" | "changed" | "no contact");
+        let covers = !matches!(
+            case,
+            "unknown" | "changed" | "no contact" | "charge unknown" | "charge lost"
+        );
         if covers {
             assert_eq!(&*writes.borrow(), std::slice::from_ref(&off), "{case}");
         } else {
@@ -1308,6 +1347,7 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
         }
         wake.set(true);
         let result = rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()));
+        assert_eq!(rules.before_sleep(), None);
         assert_eq!(
             crate::link::commands::BRIGHTNESS.read_on(&mut l, MOUSE, 3, &[0, 5])?,
             [

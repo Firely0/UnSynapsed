@@ -6,7 +6,7 @@ use crate::catalog::{Control, Readings, Value, onboard};
 use crate::worker::{Delivery, profiles::Active};
 
 #[derive(PartialEq, Eq)]
-struct Scope {
+pub(super) struct Scope {
     unit: Unit,
     source: games::Source,
     shared: bool,
@@ -114,6 +114,21 @@ impl Outcome {
 }
 
 impl App {
+    pub(in crate::ui) fn remember_dock_sleep(
+        &mut self,
+        sample: Option<(Unit, unsynapsed_engine::lighting::SleepCheck)>,
+    ) {
+        self.report.before_sleep = sample.and_then(|(unit, check)| {
+            let scope = self.report_scope(Device::Mouse(DOCK))?;
+            (scope.unit == unit && scope.slot == Some(check.slot)).then_some((scope, check))
+        });
+    }
+
+    pub(super) fn dock_sleep_report(&self) -> Option<unsynapsed_engine::lighting::SleepCheck> {
+        let (scope, check) = self.report.before_sleep.as_ref()?;
+        (self.report_scope(Device::Mouse(DOCK))? == *scope).then_some(*check)
+    }
+
     pub(in crate::ui) fn failed_report_control(&self, pid: u16) -> Option<Control> {
         let last = self.report.last.as_ref()?;
         let control = last.request.control?;
@@ -251,6 +266,9 @@ impl App {
     // A result cannot become current again just because a slot number or
     // a cached arrival reappears. An already-open preview remains frozen.
     pub(in crate::ui) fn recheck_device_context(&mut self) {
+        if self.dock_sleep_report().is_none() {
+            self.report.before_sleep = None;
+        }
         self.recheck_saves();
         self.recheck_catalog_inventory();
         self.recheck_profile_readings();

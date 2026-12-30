@@ -1442,6 +1442,7 @@ impl App {
                     self.snap.profile.tracking = now.clone();
                     self.snap.tracking = Some(now);
                 }
+                Reply::DockSleep(check) => self.remember_dock_sleep(check),
                 Reply::LightingStopped(rules, msg) => {
                     self.snap.rules = rules;
                     self.msg = msg;

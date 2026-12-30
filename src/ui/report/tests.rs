@@ -139,11 +139,28 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     assert!(mouse.contains("Radio 00E8 via Mouse Dock V2 Pro (USB 1532:00F1)"));
     assert!(mouse.contains("Active slot = 2\nOperation = read assignments"));
     assert!(mouse.ends_with("--check-device 00F1"));
+    let reading = unsynapsed_engine::lighting::SleepCheck {
+        slot: 2,
+        charging: true,
+        zero_levels: 3,
+        checked: 2,
+        attempted: 1,
+        confirmed: 1,
+    };
+    app.remember_dock_sleep(Some((unit, reading)));
+    let check = report(&app, WIRED);
+    assert!(check.contains("Mouse before suspend = docked or charging, 3 zones at zero brightness, effects checked 2, attempted 1, confirmed off 1"));
+    assert!(!check.contains("Sensitive"));
+    assert!(!report(&app, DOCK).contains("Mouse before suspend"));
+    app.remember_dock_sleep(Some((unit.persistent(), reading)));
+    assert!(!report(&app, WIRED).contains("Mouse before suspend"));
+    app.remember_dock_sleep(Some((unit, reading)));
     app.hardware
         .receiver_slots
         .insert(DOCK, directory([2, 0, 255, 255, 1, 0, DONGLE as u8]));
     app.recheck_device_context();
     assert!(!report(&app, WIRED).contains("Operation = read assignments"));
+    assert!(app.report.before_sleep.is_none());
     app.hardware.receiver_slots.clear();
     app.page = Screen::DockLighting;
     assert_eq!(app.report_device(None), Some(Device::Catalog(DOCK)));

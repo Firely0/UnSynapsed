@@ -13,6 +13,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct State {
+    before_sleep: Option<(operation::Scope, unsynapsed_engine::lighting::SleepCheck)>,
     pending: Option<Request>,
     last: Option<Completed>,
     preview: Option<Preview>,
@@ -231,6 +232,16 @@ impl App {
                 .filter(|_| !switching)
                 .and_then(|_| self.report_slot(device));
             lines.push(format!("Active slot = {}", number(slot)));
+            if device == Device::Mouse(DOCK)
+                && !switching
+                && let Some(check) = self.dock_sleep_report()
+            {
+                lines.push(format!(
+                    "Mouse before suspend = {}, {} zones at zero brightness, effects checked {}, attempted {}, confirmed off {}",
+                    if check.charging { "docked or charging" } else { "charging unconfirmed" },
+                    check.zero_levels, check.checked, check.attempted, check.confirmed
+                ));
+            }
             if matches!(device, Device::Catalog(_))
                 && !switching
                 && unit.is_some()

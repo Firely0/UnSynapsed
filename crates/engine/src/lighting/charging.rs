@@ -2,7 +2,7 @@
 //! effect for the attached mouse (232) separately from dock brightness.
 //! While the opted-in sleep rule owns a zone, use the same reversible
 //! live effect as the editor. Firmware can still take over after USB sleep.
-use super::{BTreeMap, Link, Result, Zone, cmd, ensure};
+use super::{BTreeMap, Link, Result, SleepCheck, Zone, cmd, ensure};
 use crate::{device::effect_data, model::*};
 
 struct Channel {
@@ -55,14 +55,25 @@ impl Effects {
         Ok(l.pid == DOCK && l.mouse_key(self.key.id)? == self.key)
     }
 
-    pub(super) fn blank(&mut self, l: &mut Link, zones: &BTreeMap<u8, Zone>) {
-        if self.active() || l.pid != DOCK || l.on_dock() != Some(true) {
+    pub(super) fn blank(
+        &mut self,
+        l: &mut Link,
+        zones: &BTreeMap<u8, Zone>,
+        check: &mut SleepCheck,
+    ) {
+        // The contact bit can lag the charging state while the sensor is
+        // asleep. Repeat the same presence check as the brightness pass.
+        if self.active()
+            || l.pid != DOCK
+            || !(l.on_dock() == Some(true) || matches!(l.charging(), Ok(true)))
+        {
             return;
         }
         for (&id, c) in &mut self.channels {
             if !zones.get(&id).is_some_and(|z| z.base != 0 && z.last == 0) {
                 continue;
             }
+            check.checked += 1;
             // A studio frame, unknown payload or another controller's
             // effect cannot be reproduced safely. Keep brightness only.
             let Ok((current, 0)) = l.read_light_raw(id, 0) else {
@@ -79,6 +90,7 @@ impl Effects {
             // conditional restore until wake, but never repeat the SET or
             // undo the already-verified brightness blackout on a refusal.
             c.masked = true;
+            check.attempted += 1;
             if put(
                 l,
                 id,
@@ -92,6 +104,7 @@ impl Effects {
             {
                 return;
             }
+            check.confirmed += 1;
         }
     }
 

@@ -360,6 +360,7 @@ pub enum Reply {
     Paired(Result<u16, String>),
     Tracking(Tracking),
     LightingStopped(std::collections::BTreeMap<Target, LightOptions>, String),
+    DockSleep(Option<(crate::catalog::units::Unit, crate::lighting::SleepCheck)>),
     RateStopped(String),
     Polling(u16, Vec<Status>, String),
     Acknowledged,
@@ -1397,6 +1398,7 @@ impl Worker {
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(Err(e)) = state.managed_lighting(|s| {
+                    let dock = s.arrival(DOCK);
                     s.adaptive.power_event(
                         &mut s.panels,
                         pairing.is_some(),
@@ -1407,7 +1409,7 @@ impl Worker {
                                 s.link.as_mut(),
                                 &mut s.live,
                                 &mut s.games,
-                                Some(event),
+                                Some((event, dock)),
                                 &send,
                             );
                         },
@@ -1478,12 +1480,13 @@ impl Worker {
                                 PowerEvent::Wake
                             };
                             state.managed_lighting(|s| {
+                                let dock = s.arrival(DOCK);
                                 dedicated_lighting(
                                     &mut s.lighting,
                                     s.link.as_mut(),
                                     &mut s.live,
                                     &mut s.games,
-                                    Some(event),
+                                    Some((event, dock)),
                                     &send,
                                 );
                             });
@@ -2524,7 +2527,7 @@ fn dedicated_lighting(
     link: Option<&mut Link>,
     live: &mut crate::live_effects::LiveEffects,
     games: &mut game_lights::Games,
-    event: Option<PowerEvent>,
+    event: Option<(PowerEvent, Option<crate::catalog::units::Unit>)>,
     send: &impl Fn(Reply),
 ) {
     let Some(link) = link else { return };
@@ -2540,7 +2543,13 @@ fn dedicated_lighting(
         Ok(())
     };
     let result = match event {
-        Some(event) => lighting.power_event(link, event, before_dim),
+        Some((event, dock)) => {
+            let result = lighting.power_event(link, event, before_dim);
+            if event == PowerEvent::Sleep && link.pid == DOCK {
+                send(Reply::DockSleep(dock.zip(lighting.before_sleep())));
+            }
+            result
+        }
         None => lighting.tick(link, before_dim),
     };
     if let Err(e) = result {

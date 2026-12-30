@@ -42,8 +42,21 @@ pub enum PowerEvent {
     Unavailable,
 }
 
+/// Only what the docked mouse acknowledged before the host suspended.
+/// The charge indicator itself has no verified readback after USB sleeps.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SleepCheck {
+    pub slot: u8,
+    pub charging: bool,
+    pub zero_levels: usize,
+    pub checked: usize,
+    pub attempted: usize,
+    pub confirmed: usize,
+}
+
 #[derive(Default)]
 pub struct Lighting {
+    before_sleep: Option<SleepCheck>,
     sleeping: bool,
     waking_until: Option<Instant>,
     active: BTreeMap<Target, Rule>,
@@ -138,7 +151,7 @@ impl Rule {
         Ok(state)
     }
 
-    fn change(&mut self, l: &mut Link, percent: u8, phase: Phase) -> Result<()> {
+    fn change(&mut self, l: &mut Link, percent: u8, phase: Phase) -> Result<Option<SleepCheck>> {
         self.scale = percent;
         let target = |z: &Zone| ((u16::from(z.base) * u16::from(percent) + 50) / 100) as u8;
         // A charge transition can reload the live base after display-off.
@@ -151,18 +164,18 @@ impl Rule {
             .is_some_and(charging::Effects::active);
         if !recheck && (!masked || percent == 0) && self.zones.values().all(|z| z.last == target(z))
         {
-            return Ok(());
+            return Ok(None);
         }
         let state = self.ready(l, phase)?;
         if matches!(state, Ready::Unavailable) {
-            return Ok(());
+            return Ok(None);
         }
         // Check every zone before changing any of them. Only accept the
         // known pre-dim level on a docked mouse at the power transition.
         let mut reset = Vec::new();
         for (&id, z) in &self.zones {
             let level = match read(l, id) {
-                Err(_) if phase == Phase::Resume => return Ok(()),
+                Err(_) if phase == Phase::Resume => return Ok(None),
                 level => level?,
             };
             if level != z.last
@@ -216,13 +229,21 @@ impl Rule {
                 anyhow::bail!("Brightness did not read back on zone {id}");
             }
         }
-        if recheck
-            && matches!(state, Ready::Docked)
+        if !recheck {
+            return Ok(None);
+        }
+        let mut check = SleepCheck {
+            slot: self.slot,
+            charging: matches!(state, Ready::Docked),
+            zero_levels: self.zones.values().filter(|z| z.last == 0).count(),
+            ..Default::default()
+        };
+        if check.charging
             && let Some(effects) = &mut self.charging
         {
-            effects.blank(l, &self.zones);
+            effects.blank(l, &self.zones, &mut check);
         }
-        Ok(())
+        Ok(Some(check))
     }
     fn restore(mut self, l: &mut Link) -> Result<()> {
         // Restore unaffected zones even if another controller owns one now.
@@ -415,6 +436,9 @@ impl Lighting {
     pub fn needs_sleep(&self) -> bool {
         self.active.values().any(|r| r.options.sleep_off)
     }
+    pub fn before_sleep(&self) -> Option<SleepCheck> {
+        self.before_sleep
+    }
 
     pub fn sleeping(&self, target: Target) -> bool {
         self.sleeping
@@ -430,6 +454,7 @@ impl Lighting {
         event: PowerEvent,
         before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
     ) -> Result<()> {
+        self.before_sleep = None;
         if !self.needs_sleep() {
             self.sleeping = false;
             return Ok(());
@@ -532,7 +557,7 @@ impl Lighting {
                 failure = Err(e);
                 continue;
             }
-            if let Err(e) = r.change(
+            match r.change(
                 l,
                 percent,
                 if sleeping {
@@ -543,8 +568,12 @@ impl Lighting {
                     Phase::Normal
                 },
             ) {
-                let _ = self.stop(l, target);
-                failure = Err(e).context("Lighting stopped. Check the current brightness");
+                Ok(Some(check)) => self.before_sleep = Some(check),
+                Ok(None) => (),
+                Err(e) => {
+                    let _ = self.stop(l, target);
+                    failure = Err(e).context("Lighting stopped. Check the current brightness");
+                }
             }
         }
         failure
