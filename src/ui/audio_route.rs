@@ -736,7 +736,7 @@ impl App {
             if state.choices.is_some() {
                 let help = if state.separate_source() {
                     tr(
-                        "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.",
+                        "Choose another output as the source. It stays audible. Start at low volume. If stereo sounds louder, check for upmixing in the player or system mixer. No audio is saved.",
                     )
                 } else {
                     tr(
@@ -767,7 +767,7 @@ impl App {
                     )
                 } else {
                     tr(
-                        "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.",
+                        "Choose another output as the source. It stays audible. Start at low volume. If stereo sounds louder, check for upmixing in the player or system mixer. No audio is saved.",
                     )
                 };
                 caption(ui, help);

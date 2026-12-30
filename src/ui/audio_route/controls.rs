@@ -90,7 +90,7 @@ pub(super) fn meter(ui: &mut Ui, state: &State) {
             ui,
             if heights {
                 tr(
-                    "TFL, TFR, TBL and TBR show the four height channels. Stereo and 7.1 send no height signal.",
+                    "TFL, TFR, TBL and TBR show the four height channels as received. Upmixing can fill them even on a stereo track.",
                 )
             } else {
                 tr(

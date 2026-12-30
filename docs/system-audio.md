@@ -69,7 +69,9 @@ On PipeWire with `pipewire-pulse`, a temporary output requires the package that 
 
 For a separate source on PipeWire, check **Use an existing playback output**. If the temporary output is unavailable or you use native PulseAudio, UnSynapsed offers existing outputs directly. Monitoring an existing output works without `pw-cat` or `pactl`. Select a suitable source and a separate physical headphone output. The original source can still be audible. Network sinks, ambiguous routes and unverified speaker maps are unavailable.
 
-Both options can use the source as the temporary system default. Leave that box clear to select it only in a player or your desktop mixer. If the player or audio server spreads stereo into the other channels, the meters show that expanded signal. Disable upmixing in the player or desktop mixer if you want to preserve the original channel layout.
+Both options can use the source as the temporary system default. Leave that box clear to select it only in a player or your desktop mixer.
+
+If a stereo track sounds louder, turn the volume down and check **Input channels**. A player or sound server can copy stereo into the rear or height channels before UnSynapsed receives it. Those copies can add up in the headphone mix. The meters show the signal the app receives. UnSynapsed keeps all incoming channels because a surround track can intentionally carry the same sound in several speakers. Disable upmixing in the player or desktop mixer to keep the original layout.
 
 On PipeWire with `/usr/bin/pactl` installed, you can move a stream into a running session. Start playback, choose **App audio > Refresh apps** and check the player. Clear the checkbox to return the stream. Stop the session before closing the player so its original output is still available for restoration. Volume and mute changes may persist in the desktop mixer. On a native PulseAudio server, use the desktop mixer to move individual streams.
 
