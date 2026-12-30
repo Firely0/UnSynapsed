@@ -1497,6 +1497,8 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
         model: Model,
         active: [bool; 9],
         mask: [u8; 11],
+        gains: [u8; 10],
+        edited: bool,
         enabled: u8,
         batch: bool,
         reply: Option<[u8; 90]>,
@@ -1513,9 +1515,10 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                     u8::from(i < 5),
                     self.active[i as usize] as u8,
                     order::PRESETS[i as usize].0,
-                    0,
+                    u8::from(i == 1 && self.edited),
                 ],
-                (0x15, &[i @ 0..=1]) => [vec![i], vec![i; 10]].concat(),
+                (0x15, [0]) => vec![0; 11],
+                (0x15, [1]) => [vec![1], self.gains.to_vec()].concat(),
                 (0x1e, []) => vec![self.enabled],
                 (0x6b, []) => self.mask.to_vec(),
                 (0xe1, &[flag @ 1..=2]) => {
@@ -1523,8 +1526,19 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                     self.batch = flag == 1;
                     vec![0]
                 }
-                (0xe0, &[i, voice, 1, active, preset, 0]) if self.batch => {
+                (0x95, [1, gains @ ..]) if self.batch && self.active[1] => {
+                    assert_eq!(gains[0], if self.edited { 6 } else { 0x84 });
+                    assert_eq!(gains[1..], [1; 9]);
+                    self.gains.copy_from_slice(gains);
+                    vec![0]
+                }
+                (0xe0, &[i, voice, 1, active, preset, edited @ 0..=1]) if self.batch => {
                     assert_eq!((voice, preset), (i, i));
+                    if i == 1 {
+                        self.edited = edited == 1;
+                    } else {
+                        assert_eq!(edited, 0);
+                    }
                     self.active[i as usize] = active == 1;
                     vec![0]
                 }
@@ -1532,8 +1546,8 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                     self.mask.copy_from_slice(mask);
                     vec![0]
                 }
-                (0x9e, [1]) if !self.batch => {
-                    self.enabled = 1;
+                (0x9e, &[on @ 0..=1]) if !self.batch => {
+                    self.enabled = on;
                     vec![0]
                 }
                 _ => panic!("Unexpected headset EQ request {:02x} {data:?}", sent[10]),
@@ -1560,6 +1574,8 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                 model: model(pid).unwrap(),
                 active: std::array::from_fn(|i| i == 0),
                 mask: [0; 11],
+                gains: [1; 10],
+                edited: false,
                 enabled: 0,
                 batch: false,
                 reply: None,
@@ -1575,6 +1591,26 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
             (1, Some(true), [1; 10]),
             "{pid:04x}"
         );
+        for (enabled, gain) in [(true, -4), (false, 6)] {
+            if !enabled {
+                let current = eq.read(&mut link)?;
+                eq.change(&mut link, current, Value::StoreEq(Edit::Power(false)))?;
+            }
+            let before = eq.read(&mut link)?;
+            let Value::StoredEq(board) = before else {
+                panic!()
+            };
+            assert_eq!(board.processing, Some(enabled));
+            let mut next = board.gains;
+            next[0] = gain;
+            eq.change(&mut link, before, Value::StoreEq(Edit::Curve(next)))?;
+            let Value::StoredEq(saved) = eq.read(&mut link)? else {
+                panic!()
+            };
+            assert_eq!(saved.gains, next, "{pid:04x}");
+            assert_eq!((saved.active, saved.processing), (1, Some(true)));
+            assert!(saved.edited(1));
+        }
     }
     Ok(())
 }
