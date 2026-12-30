@@ -6,7 +6,7 @@ use crate::{
     catalog::onboard::local::desktop::assignments::{Actions, OutputBank},
     game_keys::{
         assignments::{Sources, check_source, linkable_profile, supported},
-        pointer,
+        mouse_ports, pointer,
     },
     product::{Assignment, AssignmentLabel, defaults, function_row::Row as FunctionRow},
 };
@@ -127,6 +127,45 @@ impl Table {
     }
 }
 impl Config {
+    /// These controls are usable only on the explicitly selected mouse or
+    /// dock. The user chooses a single program for this session each time.
+    pub fn physical_buttons(
+        p: &Product,
+        store: Option<&Profiles>,
+        macros: &[Sequence],
+    ) -> Result<Self> {
+        ensure!(
+            mouse_ports::model(p),
+            "No local input assignments on this device"
+        );
+        let mut config = Self {
+            physical_buttons: Some(p.pid),
+            ..Default::default()
+        };
+        let Some(set) = store else {
+            return Ok(config);
+        };
+        let mut table = maps::compile(p, set, |profile| {
+            config.profile_table(p, set, macros, None, true, profile)
+        })?;
+        ensure!(
+            table
+                .sources()
+                .all(|&key| mouse_ports::eligible(p.pid, key)),
+            "Choose a valid action for this input."
+        );
+        table.profiles.push((p.pid, set.selected.clone()));
+        config
+            .owners
+            .extend(table.sources().map(|&key| (key, p.pid)));
+        config.assignments = table;
+        Ok(config)
+    }
+
+    pub fn requires_physical_buttons(&self) -> bool {
+        self.physical_buttons.is_some()
+    }
+
     pub fn reviewed(p: &Product, store: Option<&Profiles>, macros: &[Sequence]) -> Result<Self> {
         Self::compile(p, store, macros, None, false)
     }
@@ -220,7 +259,8 @@ impl Config {
         let mut table = Table::default();
         let mut details = BTreeMap::new();
         let keypad = crate::catalog::onboard::keypad::supported(p.model)
-            || crate::product::keymaps::desktop(p.model);
+            || crate::product::keymaps::desktop(p.model)
+            || self.requires_physical_buttons();
         let pad_switch = |key| {
             keypad
                 && (!crate::catalog::onboard::keypad::side(p.model)
@@ -228,6 +268,15 @@ impl Config {
         };
         let mut modifiers = Vec::new();
         for b in &p.layout().buttons {
+            if mouse_ports::physical_only(p, b) != self.requires_physical_buttons() {
+                if sources.is_some() && layers.iter().any(|layer| layer.contains_key(&b.id)) {
+                    table.skipped.push(format!(
+                        "{} · Open Buttons on this mouse in Customize.",
+                        b.label
+                    ));
+                }
+                continue;
+            }
             // A numbered plate switch may already emit another key or
             // nothing at all. Never turn it into a keyboard-wide filter,
             // even when a particular plate or assignment is unavailable.
@@ -322,6 +371,13 @@ impl Config {
                 let shift = i == 1;
                 let Some(a) = layer.get(&b.id) else { continue };
                 let standard = table.routing.get(&key).and_then(|r| r[0]);
+                if self.requires_physical_buttons() && a.binding.kind == ActionKind::Disabled {
+                    table.skipped.push(format!(
+                        "{} · Choose a valid action for this input.",
+                        b.label
+                    ));
+                    continue;
+                }
                 if !row.editable(p, b, shift)
                     || (pad_switch(key) && shift && standard == Some(Output::Shift))
                 {

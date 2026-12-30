@@ -77,6 +77,9 @@ pub struct Config {
     fullscreen_shortcuts: bool,
     pub travel: Option<stream::Plan>,
     assignments: assignments::Table,
+    // An explicit manual session using only independently identified inputs.
+    // Never merge it into a seat-wide profile or persist it with a game.
+    physical_buttons: Option<u16>,
     #[cfg(any(windows, target_os = "linux"))]
     block: Block,
     #[cfg(target_os = "linux")]
@@ -140,6 +143,7 @@ impl Config {
         use ring::digest::{SHA256, digest};
         ensure!(
             !game.removed
+                && self.physical_buttons.is_none()
                 && game.program.is_some()
                 && game.local_inputs().next().is_some()
                 && game.local_dpi == self.live_dpi.is_some()
@@ -473,6 +477,19 @@ impl std::error::Error for ReleaseError {
     }
 }
 
+fn guard_running(guard: &mut platform::Guard) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        // A failed observer and a failed key release have different
+        // recovery paths. Windows reports the latter as ReleaseError.
+        guard.running()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(guard.running().map_err(ReleaseError)?)
+    }
+}
+
 pub struct Session {
     pub pid: u16,
     pub profile: String,
@@ -769,10 +786,7 @@ impl Session {
             if expected.is_none_or(|t| t == target)
                 && target.focused()
                 && target.matches_program(&self.path)
-                && guard
-                    .as_mut()
-                    .map_or(Ok(true), |g| g.running())
-                    .map_err(ReleaseError)?
+                && guard.as_mut().map_or(Ok(true), guard_running)?
             {
                 if let Some(keys) = &self.legacy {
                     keys.check()?;
@@ -807,6 +821,22 @@ impl Session {
                 !unsynapsed_engine::TEST_SUPPORT,
                 "Local input is unavailable in test builds"
             );
+            if let Some(pid) = keys.physical_buttons {
+                ensure!(
+                    (cfg!(windows)
+                        || (device_scoped() && crate::game_keys::mouse_ports::wayland(pid)))
+                        && keys
+                            .connections
+                            .get(&pid)
+                            .is_some_and(|source| source.arrival.pid == pid
+                                && !source.arrival.bluetooth
+                                && source.child.is_none())
+                        && keys
+                            .sources()
+                            .all(|&key| crate::game_keys::mouse_ports::eligible(pid, key)),
+                    "The selected device changed. Refresh the device list."
+                );
+            }
             let claim = claims::Claim::foreground(keys)?;
             (Some(platform::Guard::start(&target, keys)?), Some(claim))
         } else {

@@ -39,6 +39,11 @@ pub fn linkable(p: &Product, pointer: bool) -> bool {
 }
 
 pub(crate) fn linkable_input(p: &Product, b: &Input) -> bool {
+    // A dock can remain present with the mouse switched off. Only a
+    // manually reviewed physical session may use these desktop events.
+    if super::mouse_ports::physical_only(p, b) {
+        return false;
+    }
     // A numbered side plate uses temporary physical assignments. A keyboard
     // digit emitted on Bluetooth is not an independently addressable button.
     if crate::catalog::buttons::live::Plan::covers(p, b) {
@@ -234,6 +239,10 @@ pub fn check_source(wheel: bool, kind: ActionKind) -> Result<()> {
 pub fn validate(p: &Product, b: &Input, a: &Assignment, library: &[Sequence]) -> Result<()> {
     let pulse = momentary(p, b);
     check_source(pulse, a.binding.kind)?;
+    ensure!(
+        a.binding.kind != ActionKind::Disabled || !super::mouse_ports::physical_only(p, b),
+        "Choose a valid action for this input."
+    );
     if a.binding.kind == ActionKind::HyperShift {
         return Ok(());
     }

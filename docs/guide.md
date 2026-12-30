@@ -447,6 +447,16 @@ Open **Customize → Local playback** to see which assignments are on. If a keyb
 
 Shortcuts, mouse actions, media controls, disabled buttons and compatible macros are available according to the input and platform. Pair every press with a release. Fixed delays can be up to 60 seconds and random delays up to 5 seconds. A single wheel step has no held state. Commands and program launches never run from local macros.
 
+#### Naga Epic Chroma buttons
+
+On the [Naga Epic Chroma](legacy-usb.md#naga-epic-chroma), open **Customize** on the dock or wired mouse. Choose **12 buttons** for the thumb grid. The dock also has right and middle click, Back, Forward and vertical scrolling. Save the assignments locally. Keep the mouse on its factory button settings.
+
+Add the program in **Linked Games**. Return to **Customize → Buttons on this mouse**, review your assignments and choose the program. On Windows, **Enable extra actions for this session** keeps the original input. If you assign F to thumb button 1, the program can receive both **1** and **F**. On [Wayland](#wayland-input-setup), **Enable for this session** replaces the selected inputs. macOS and X11 support editing only for these buttons.
+
+These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. For the wired mouse's ordinary clicks and wheel, use the separate **Local button playback** option. Only one manual session runs at a time.
+
+The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba receivers support the listed pointer buttons only.
+
 #### Macros in games
 
 Check the game's rules before assigning a macro, including one stored on a device. If macros are prohibited, leave them off. UnSynapsed cannot tell you what a game permits.

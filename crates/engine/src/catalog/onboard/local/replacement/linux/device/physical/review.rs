@@ -37,6 +37,7 @@ impl Review {
 
     pub(crate) fn include(&mut self, path: &Path, dir: &Path, keys: &str, rel: &str) -> bool {
         let caps = Caps {
+            interface: selection::interface(self.unit, dir),
             key: codes(keys).unwrap_or_default(),
             rel: codes(rel).unwrap_or_default(),
             abs: Vec::new(),

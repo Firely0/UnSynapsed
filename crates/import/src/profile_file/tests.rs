@@ -721,6 +721,66 @@ fn switchblade_profile_keeps_icons_and_bindings_together_only_on_matching_models
 }
 
 #[test]
+fn mouse_button_sessions_are_inactive_and_connection_specific_after_sharing() -> Result<()> {
+    use crate::product::Assignment;
+    use unsynapsed_engine::game_keys::{assignments, mouse_ports};
+    for pid in [0x15, 0x1f, 0x25, 0x2e, 0x36, 0x3e, 0x3f, 0x40, 0x45] {
+        let other = if pid == mouse_ports::EPIC_DOCK {
+            mouse_ports::EPIC_WIRED
+        } else {
+            mouse_ports::EPIC_DOCK
+        };
+        let temp = tempfile::tempdir()?;
+        let p = &crate::catalog::PRODUCTS[&pid];
+        let mut source = Library::default();
+        let set = source.products.entry(pid).or_default();
+        set.copy_active("Thumbs".into(), false);
+        let layer = &mut set.entries.get_mut("Thumbs").unwrap()[0];
+        for b in &p.layout().buttons {
+            if mouse_ports::physical_only(p, b) && b.editable(p) {
+                layer.insert(
+                    b.id.clone(),
+                    Assignment {
+                        binding: Binding {
+                            value: 9,
+                            ..Binding::new(ActionKind::Shortcut)
+                        },
+                        name: None,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            layer.len(),
+            match pid {
+                0x25 | 0x36 | 0x45 => 6,
+                0x3f => 18,
+                _ => 12,
+            }
+        );
+        let path = File::library(&source, pid)?.export(temp.path())?;
+        assert!(File::open(&path, Some(other)).is_err());
+        let import = |lib: &Library| File::open(&path, Some(pid))?.merge(lib, route(DOCK).model);
+        let (copy, _) = import(&Library::default())?;
+        let back = &copy.products[&pid];
+        assert_eq!(
+            back.entries["Thumbs"],
+            source.products[&pid].entries["Thumbs"]
+        );
+        assert_eq!(back.selected, "Default");
+        assert!(back.onboard.is_empty());
+        // Only the ordinary wired pointer remains available to game links.
+        assert_eq!(
+            assignments::linkable_profile(p, true, back, "Thumbs"),
+            !mouse_ports::dock(pid)
+        );
+        assert!(!copy.products.contains_key(&other));
+        assert_eq!(import(&copy)?.0, copy);
+    }
+    Ok(())
+}
+
+#[test]
 fn local_stage_profile_round_trip_validates_the_sensor_and_active_row() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pid = 0x46;

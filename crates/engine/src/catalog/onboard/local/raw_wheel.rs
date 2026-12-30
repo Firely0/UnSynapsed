@@ -220,28 +220,46 @@ fn device(pid: u16, token: [u8; 24]) -> Result<HANDLE> {
     selected.context("No matching USB keyboard wheel")
 }
 
-pub struct Receiver(pub HWND);
+pub struct Receiver(pub HWND, [bool; 2]);
 
-fn register(hwnd: HWND, flags: u32) -> bool {
-    let d = RAWINPUTDEVICE {
+fn register(hwnd: HWND, flags: u32, selected: [bool; 2]) -> bool {
+    let inputs = [2, 6].map(|usage| RAWINPUTDEVICE {
         usUsagePage: 1,
-        usUsage: 2,
+        usUsage: usage,
         dwFlags: flags,
         hwndTarget: hwnd,
+    });
+    let entries = match selected {
+        [true, false] => &inputs[..1],
+        [false, true] => &inputs[1..],
+        [true, true] => &inputs[..],
+        _ => return false,
     };
-    unsafe { RegisterRawInputDevices(&d, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+    // SAFETY: both entries have the size expected by Win32 and are
+    // borrowed only for this synchronous call in a dedicated helper.
+    unsafe {
+        RegisterRawInputDevices(
+            entries.as_ptr(),
+            entries.len() as u32,
+            size_of::<RAWINPUTDEVICE>() as u32,
+        ) != 0
+    }
 }
 
 impl Receiver {
     pub fn new() -> Result<Self> {
-        Self::create(false)
+        Self::create(false, [true, false])
     }
 
     pub(crate) fn foreground() -> Result<Self> {
-        Self::create(true)
+        Self::create(true, [true, false])
     }
 
-    fn create(foreground: bool) -> Result<Self> {
+    pub(super) fn buttons(pointer: bool, side: bool) -> Result<Self> {
+        Self::create(false, [pointer, side])
+    }
+
+    fn create(foreground: bool, selected: [bool; 2]) -> Result<Self> {
         let mut count = 0;
         let rc = unsafe {
             GetRegisteredRawInputDevices(null_mut(), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
@@ -298,10 +316,10 @@ impl Receiver {
             }
         };
         ensure!(!window.is_null(), "Cannot create mouse input receiver");
-        let receiver = Self(window);
+        let receiver = Self(window, selected);
         let flags = if foreground { 0 } else { RIDEV_INPUTSINK };
         ensure!(
-            register(window, RIDEV_DEVNOTIFY | flags),
+            register(window, RIDEV_DEVNOTIFY | flags, selected),
             "Raw mouse input unavailable"
         );
         ensure!(
@@ -314,7 +332,7 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        register(null_mut(), RIDEV_REMOVE);
+        register(null_mut(), RIDEV_REMOVE, self.1);
         unsafe {
             KillTimer(self.0, 1);
             DestroyWindow(self.0);

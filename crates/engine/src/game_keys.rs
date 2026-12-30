@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod assignments;
 pub mod depth;
 pub mod interrupt;
+pub mod mouse_ports;
 pub mod pad;
 pub mod pointer;
 pub mod response;
@@ -48,7 +49,9 @@ pub fn wayland_usb_game_input(p: &Product) -> bool {
     cfg!(target_os = "linux")
         && !p.bluetooth
         && p.variant != "Shared"
-        && (software_snap_tap(p) || assignments::linkable(p, p.family == "Mouse"))
+        && (software_snap_tap(p)
+            || assignments::linkable(p, p.family == "Mouse")
+            || (mouse_ports::model(p) && mouse_ports::wayland(p.pid)))
 }
 pub fn section(p: &Product) -> Option<&'static str> {
     software_snap_tap(p).then(|| official_section(p).unwrap_or("Customize"))

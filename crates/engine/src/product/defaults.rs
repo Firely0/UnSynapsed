@@ -171,6 +171,12 @@ pub fn binding(model: u16, id: &str, shift: bool) -> Option<Binding> {
     if !super::legacy::includes(model, id) {
         return None;
     }
+    if let Some(usage) = crate::game_keys::mouse_ports::number(model, id) {
+        return Some(Binding {
+            value: u16::from(usage),
+            ..Binding::new(ActionKind::Shortcut)
+        });
+    }
     if let Some(value) = super::legacy::mouse_button(model, id) {
         return Some(Binding {
             value,
@@ -195,6 +201,16 @@ pub(crate) fn has_category(model: u16, key: &str) -> bool {
 pub fn menu(model: u16, id: &str) -> Option<Menu> {
     if !super::legacy::includes(model, id) {
         return None;
+    }
+    if crate::game_keys::mouse_ports::number(model, id).is_some()
+        || (crate::game_keys::mouse_ports::dock(model)
+            && super::legacy::mouse_button(model, id).is_some())
+    {
+        // An additional action cannot suppress the original desktop event.
+        return Some(Menu {
+            names: "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA",
+            locked: false,
+        });
     }
     let locked = if let Some((layout, native)) = keyboard_template(model) {
         Some(ORIGINAL.get(&layout)?.get(id)?.menu.locked && native)

@@ -81,6 +81,10 @@ impl Config {
     }
 
     fn prepare_merge(&mut self, other: &mut Self) -> Result<()> {
+        ensure!(
+            !self.requires_physical_buttons() && !other.requires_physical_buttons(),
+            "Open Buttons on this mouse in Customize."
+        );
         // An empty profile can still have useful diagnostics. Do not give
         // the link ownership of that device or suspend its desktop playback.
         for profile in [&mut *self, &mut *other] {

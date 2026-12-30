@@ -1555,6 +1555,10 @@ impl App {
                 .count();
             let label = if views.len() == 1 {
                 String::new()
+            } else if crate::game_keys::mouse_ports::model(p)
+                && *view == crate::game_keys::mouse_ports::SIDE
+            {
+                trf!("{0} buttons", count)
             } else if view.starts_with("Side view") {
                 trf!("{0}-button plate", count)
             } else {
@@ -1752,7 +1756,10 @@ impl App {
             .enumerate()
             .filter(|(_, b)| b.view == view)
             .collect::<Vec<_>>();
-        let grid = visible.len() > 20
+        let fixed_thumb =
+            crate::game_keys::mouse_ports::model(p) && view == crate::game_keys::mouse_ports::SIDE;
+        let grid = fixed_thumb
+            || visible.len() > 20
             || (p.family != "Mouse" && visible.iter().filter(|(_, b)| b.x.is_some()).count() >= 10);
         let positioned = |b: &Input| {
             (b.x.is_some() && b.y.is_some() && b.w.is_some() && b.h.is_some())
@@ -1766,6 +1773,8 @@ impl App {
         let max_rows = left.max(visible.len() - left);
         let height = if diagram.is_some() {
             if p.model == 226 { 422. } else { 368. }
+        } else if fixed_thumb {
+            310.
         } else if keyboard {
             board_height + extras.div_ceil(8) as f32 * 44.
         } else if grid {
@@ -1813,7 +1822,7 @@ impl App {
                     self.hardware.plates.get(&p.pid).copied(),
                 )
         };
-        if !keyboard && !drawn && !self.photos.draw(ui, p.model, photo) {
+        if !fixed_thumb && !keyboard && !drawn && !self.photos.draw(ui, p.model, photo) {
             self.artwork.symbol(ui, "usb", photo.center(), 90.);
         }
         let mut bounds = b.with_max_y(b.top() + board_height).shrink2(vec2(20., 8.));
@@ -1879,6 +1888,19 @@ impl App {
             } else if let Some(keys) = &board {
                 let r = keys.bounds(*i);
                 (r, r.center())
+            } else if fixed_thumb {
+                // Front of the mouse up. The Hex has a ring around a rest
+                // with 2 at the front and 5 at the back. On the 12-button
+                // pad the first row is 1, 2, 3 and the last is 10, 11, 12.
+                let pitch = ((width - 32.) / 3.).clamp(22., 166.);
+                let offset = if visible.len() == 6 {
+                    let row = if n < 3 { -1. } else { 1. };
+                    row * if n % 3 == 1 { 100. } else { 44. }
+                } else {
+                    ((n / 3) as f32 - 1.5) * 66.
+                };
+                let point = center + vec2(((n % 3) as f32 - 1.) * pitch, offset);
+                (Rect::from_center_size(point, vec2(pitch - 6., 60.)), point)
             } else if grid {
                 let w = (width - 112.) / 12.;
                 let r = rect(
@@ -1889,13 +1911,13 @@ impl App {
                     42.,
                 );
                 (r, r.center())
-            } else if diagram.is_some() {
+            } else if let Some(diagram) = diagram {
                 let point = if let Some(line) = callout {
                     let mut start = line.start();
                     if let Some(group) = group {
                         // Several gestures share one physical control. Stack
                         // the labels alongside their single connector.
-                        let groups = &diagram.unwrap().groups;
+                        let groups = &diagram.groups;
                         let controls = visible
                             .iter()
                             .filter(|(_, b)| groups.get(&b.id) == Some(group));
@@ -2043,6 +2065,18 @@ impl App {
                     );
                 }
                 if !shaped || board.as_ref().is_some_and(boards::Board::labels) {
+                    let mut point = point;
+                    if fixed_thumb {
+                        text(
+                            ui,
+                            point - vec2(0., 12.),
+                            Align2::CENTER_CENTER,
+                            (n + 1).to_string(),
+                            15.,
+                            col,
+                        );
+                        point.y += 11.;
+                    }
                     let galley = keycap_line(
                         ui,
                         &value,
@@ -2227,6 +2261,13 @@ impl App {
             self.product_map(ui, p, None);
         }
         self.local_activation(ui, p);
+        if crate::game_keys::mouse_ports::model(p)
+            && (crate::game_keys::mouse_ports::dock(p.pid)
+                || input_views(p).get(self.product.view)
+                    == Some(&crate::game_keys::mouse_ports::SIDE))
+        {
+            Self::physical_button_notice(ui, p.pid);
+        }
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
         let layers = function_row::supported(p.model)
             || p.layout().buttons.iter().any(|b| b.layer_editable(p, true));
@@ -3463,6 +3504,9 @@ impl App {
                         tr("Local button playback can also remap the matching keyboard key in one game without a device filter."),
                     );
                 }
+            } else if crate::game_keys::mouse_ports::physical_only(p,input) {
+                Self::physical_button_notice(ui, p.pid);
+                caption(ui,tr("Open Buttons on this mouse in Customize."));
             } else if crate::game_keys::assignments::available(p, input) {
                 if crate::game_keys::assignments::legacy_macro_key(p.model, &input.id).is_some() {
                     caption(ui, tr(game_keys::LEGACY_MACRO_HINT));
@@ -3782,6 +3826,155 @@ mod tests {
             }
         };
         app
+    }
+
+    #[test]
+    fn mouse_button_sessions_show_each_fixed_thumb_switch_without_a_firmware_route() {
+        use crate::game_keys::mouse_ports::{self, SIDE};
+        let ctx = Context::default();
+        configure(&ctx);
+        for pid in [0x15, 0x1f, 0x2e, 0x36, 0x3e, 0x3f, 0x40] {
+            let buttons = if pid == 0x36 { 6 } else { 12 };
+            let p = &PRODUCTS[&pid];
+            let mut app = App::workspace(&ctx);
+            app.page = Screen::Product;
+            app.product.select(p);
+            app.hardware.select(pid);
+            assert_eq!(input_views(p), ["Top view", SIDE]);
+            app.product.view = 1;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 820.))),
+                    ..Default::default()
+                },
+                |ui| app.input_layout(ui, p),
+            );
+            let text: Vec<_> = frame
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for i in 1..=buttons {
+                assert!(text.contains(&i.to_string()), "{pid:04X} {text:?}");
+            }
+            let mut edited = 0;
+            for (index, b) in p.layout().buttons.iter().enumerate() {
+                if !b.editable(p) {
+                    continue;
+                }
+                assert!(inputs::route(p, b).is_none());
+                let kinds = App::assignment_kinds(p, b, None);
+                assert!(
+                    kinds.contains(&ActionKind::Shortcut)
+                        && kinds.contains(&ActionKind::MacroRepeat)
+                );
+                assert_eq!(
+                    kinds.contains(&ActionKind::Disabled),
+                    !mouse_ports::dock(pid) && b.view != SIDE
+                );
+                assert!(buttons::physical(p, &b.input, &b.view).is_none());
+                app.edit_product_button(index);
+                assert_eq!(app.product.editing, Some(index));
+                edited += 1;
+            }
+            assert_eq!(edited, buttons + 6);
+            assert!(
+                app.pending.is_none() && app.playback.is_empty() && !app.foreground_inputs(pid)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn epic_mouse_extra_actions_require_a_distinct_translated_opt_in() -> anyhow::Result<()> {
+        use crate::{catalog::units::Unit, game_keys::mouse_ports::EPIC_DOCK as DOCK, games::Game};
+        let dir = tempfile::tempdir()?;
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let path = dir.path().join("viewer.exe");
+        std::fs::write(&path, [])?;
+        assert!(
+            app.save_game_links(
+                [(
+                    "viewer.exe".into(),
+                    Game {
+                        program: Some(path),
+                        ..Game::new_link()
+                    }
+                )]
+                .into()
+            )
+        );
+        let p = &PRODUCTS[&DOCK];
+        app.page = Screen::Product;
+        app.product.select(p);
+        app.hardware.select(DOCK);
+        app.hardware.connected = vec![DOCK];
+        app.hardware.inventory_current = true;
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"mouse_ports", 1));
+        app.library
+            .products
+            .entry(DOCK)
+            .or_default()
+            .entries
+            .get_mut("Default")
+            .unwrap()[0]
+            .insert(
+                "KEY_1".into(),
+                Assignment {
+                    binding: Binding {
+                        value: 6,
+                        ..Binding::new(ActionKind::Shortcut)
+                    },
+                    name: None,
+                },
+            );
+        for &language in Language::ALL {
+            language.activate();
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(522., 1100.))),
+                    ..Default::default()
+                },
+                |ui| app.key_session_card(ui, p),
+            );
+            let text: Vec<_> = frame
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => {
+                        if t.galley.text() == tr("Enable extra actions for this session") {
+                            assert!(!t.galley.elided && t.visual_bounding_rect().right() <= 522.);
+                        }
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for phrase in [
+                "Enable extra actions for this session",
+                "Windows keeps the original click, scroll or keystroke. Only this mouse triggers the extra action while the selected program has focus.",
+            ] {
+                assert!(
+                    text.iter().any(|t| t == tr(phrase)),
+                    "{language:?} {text:?}"
+                );
+            }
+            assert!(
+                !app.foreground_inputs(DOCK) && app.pending.is_none() && app.playback.is_empty()
+            );
+        }
+        Language::English.activate();
+        Ok(())
     }
 
     #[test]

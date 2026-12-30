@@ -40,6 +40,8 @@ pub use listener::{
 mod player;
 pub use player::desktop;
 #[cfg(windows)]
+pub mod mouse_buttons;
+#[cfg(windows)]
 pub mod raw_wheel;
 mod replacement;
 #[cfg(target_os = "linux")]

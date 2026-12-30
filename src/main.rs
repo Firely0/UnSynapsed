@@ -90,6 +90,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     #[cfg(windows)]
+    if args == ["--local-mouse-buttons"] {
+        catalog::onboard::local::mouse_buttons::helper();
+        return Ok(());
+    }
+    #[cfg(windows)]
     if args == ["--dpi-wheel-input"] {
         catalog::sensitivity::gesture::helper();
         return Ok(());
