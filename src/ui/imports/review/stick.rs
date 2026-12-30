@@ -5,7 +5,7 @@ use crate::{
     catalog::{PRODUCTS, Product, onboard::inputs},
     game_keys::{
         depth::{Action, Mappings},
-        pad::{Destination, Mapping, Port},
+        pad::{Destination, Mapping},
     },
     product::{Input, Profiles, keymaps},
     ui::product_page::assignment_text,
@@ -16,8 +16,33 @@ pub(super) struct Review {
     profile: String,
     eight: bool,
     directions: Vec<(&'static Input, u8)>,
+    names: Result<BTreeMap<u8, String>, String>,
+    saved: Mappings,
     axes: Option<Result<Mappings, String>>,
     use_axes: bool,
+}
+
+fn keymap_names(set: &Profiles, profile: &str) -> Result<BTreeMap<u8, String>, String> {
+    use crate::bindings::keymaps::Action;
+    let Some(member) = keymaps::member(set, profile) else {
+        return Ok(BTreeMap::new());
+    };
+    // Adding another map to the bank should not reopen an unchanged
+    // profile's review. Only compare names used by direct map actions.
+    let referenced: BTreeSet<_> = set.entries[profile]
+        .iter()
+        .flat_map(|layer| layer.values())
+        .filter_map(|a| match Action::from_binding(&a.binding)? {
+            Action::Select(id) | Action::Hold(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if referenced.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut names = keymaps::members(set, &member.bank).map_err(|e| format!("{e:#}"))?;
+    names.retain(|id, _| referenced.contains(id));
+    Ok(names)
 }
 
 fn mappings(set: &Profiles, name: &str) -> Mappings {
@@ -40,8 +65,12 @@ pub(super) fn reviews(before: &Library, after: &Library) -> Vec<Review> {
                 continue;
             };
             let saved = mappings(set, profile);
+            let names = keymap_names(set, profile);
             if old.is_some_and(|s| {
-                s.entries.get(profile) == Some(layers) && mappings(s, profile) == saved
+                s.entries.get(profile) == Some(layers)
+                    && mappings(s, profile) == saved
+                    && inputs::stick_preference_for(device, s, profile) == Some(eight)
+                    && keymap_names(s, profile) == names
             }) {
                 continue;
             }
@@ -67,10 +96,12 @@ pub(super) fn reviews(before: &Library, after: &Library) -> Vec<Review> {
                     );
                 }
             }
-            if !assigned || missing == 0 {
+            if !assigned {
                 continue;
             }
-            let axes = (axes.0.len() == saved.0.len() + missing).then(|| {
+            // Complete maps still need their mode, layers and linked targets
+            // reviewed. Only offer a conversion if it can fill an actual gap.
+            let axes = (missing > 0 && axes.0.len() == saved.0.len() + missing).then(|| {
                 axes.validate(device)
                     .map(|_| axes)
                     .map_err(|e| format!("{e:#}"))
@@ -80,6 +111,8 @@ pub(super) fn reviews(before: &Library, after: &Library) -> Vec<Review> {
                 profile: profile.clone(),
                 eight,
                 directions,
+                names,
+                saved,
                 axes,
                 use_axes: false,
             });
@@ -89,6 +122,22 @@ pub(super) fn reviews(before: &Library, after: &Library) -> Vec<Review> {
 }
 
 impl Review {
+    fn describe(&self, assignment: &crate::product::Assignment) -> String {
+        use crate::bindings::keymaps::Action;
+        let label = assignment_text(assignment, self.device);
+        let Some(Action::Select(id) | Action::Hold(id)) = Action::from_binding(&assignment.binding)
+        else {
+            return label;
+        };
+        let target = match &self.names {
+            Ok(names) => names
+                .get(&id)
+                .map_or_else(|| tr("Keymap is missing."), String::as_str),
+            Err(reason) => return format!("{label} · {}", notice(reason)),
+        };
+        format!("{label} · {target}")
+    }
+
     fn selection(&self) -> Option<&Mappings> {
         self.axes.as_ref().filter(|_| self.use_axes)?.as_ref().ok()
     }
@@ -105,14 +154,12 @@ impl Review {
         let buttons = &set.entries.get(&self.profile).context(changed)?[0];
         let saved = mappings(set, &self.profile);
         ensure!(
-            saved
-                .0
-                .iter()
-                .all(|(id, action)| axes.0.get(id) == Some(action))
+            inputs::stick_preference_for(self.device, set, &self.profile) == Some(self.eight)
+                && (saved == self.saved || &saved == axes)
                 && axes
                     .0
                     .keys()
-                    .all(|id| saved.0.contains_key(id) || !buttons.contains_key(id)),
+                    .all(|id| self.saved.0.contains_key(id) || !buttons.contains_key(id)),
             changed
         );
         axes.validate(self.device)?;
@@ -145,21 +192,26 @@ impl Review {
             });
             if let Err(reason) = option {
                 caption(ui, notice(reason));
-            } else if self.use_axes {
-                caption(ui, tr(Port::Joystick.backend()));
             }
         }
-        let current = set.preferences.get(&self.profile).and_then(Mappings::get);
-        let output = self.selection().or(current);
+        let output = self.selection().unwrap_or(&self.saved);
+        let requirements = self.directions.iter()
+            .filter_map(|(b, _)| output.0.get(&b.id))
+            .flat_map(Action::targets)
+            .map(|target| target.port().backend())
+            .collect::<BTreeSet<_>>();
+        for requirement in requirements {
+            caption(ui, tr(requirement));
+        }
         for &(b, key) in &self.directions {
             let base = if let Some(a) = standard.get(&b.id) {
-                assignment_text(a, self.device)
-            } else if let Some(a) = output.and_then(|m| m.0.get(&b.id)) {
+                    self.describe(a)
+            } else if let Some(a) = output.0.get(&b.id) {
                 format!("{} · {}", tr(a.title()), notice(a.summary()))
             } else {
                 format!("{} · {} · {}", tr("Keyboard"), key_name(key), tr("Default"))
             };
-            let held = shift.get(&b.id).map(|a| assignment_text(a, self.device));
+            let held = shift.get(&b.id).map(|a| self.describe(a));
             ui.label(format!(
                 "{} · {} → {base} · Hypershift → {}",
                 input_caption(&b.label),
@@ -175,7 +227,10 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{game_keys::pad::Direction, product::Assignment};
+    use crate::{
+        game_keys::pad::{Direction, Port},
+        product::Assignment,
+    };
 
     fn key(n: u16) -> Assignment {
         Assignment {
@@ -242,9 +297,29 @@ mod tests {
                 matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("Hypershift →"))
             }).count();
             assert_eq!(rows, r.directions.len());
+            // The explicit button still needs a joystick even when the missing
+            // directions are left as keyboard navigation.
+            let backend = tr(Port::Joystick.backend());
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == backend) })
+            );
             r.apply(&mut lib)?;
             assert_eq!(lib, original);
             r.use_axes = true;
+            let mut removed = lib.clone();
+            removed.products.get_mut(&pid).unwrap().preferences.clear();
+            let before = removed.clone();
+            assert!(r.apply(&mut removed).is_err());
+            assert_eq!(removed, before);
+            let mut switched = lib.clone();
+            inputs::set_stick_preference(switched.products.get_mut(&pid).unwrap(), !eight);
+            let before = switched.clone();
+            assert!(r.apply(&mut switched).is_err());
+            assert_eq!(switched, before);
+            r.apply(&mut lib)?;
             r.apply(&mut lib)?;
             let new = mappings(&lib.products[&pid], "Default");
             assert!(!new.0.contains_key(up));
@@ -257,6 +332,123 @@ mod tests {
             assert!(reviews(&lib, &lib).is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn complete_tartarus_stick_shows_both_layers_and_final_hold_destination() -> Result<()> {
+        let device = &PRODUCTS[&0x2eb];
+        for eight in [false, true] {
+            let mut lib = Library::default();
+            let set = lib.products.entry(device.model).or_default();
+            inputs::set_stick_preference(set, eight);
+            set.entries.insert("Renamed".into(), Default::default());
+            for (id, name) in [(1, "Default"), (4, "Renamed")] {
+                keymaps::attach(
+                    set,
+                    name,
+                    Some(keymaps::Member {
+                        bank: "Local".into(),
+                        id,
+                    }),
+                )?;
+            }
+            let layers = set.entries.get_mut("Default").unwrap();
+            let hold = Assignment {
+                binding: crate::bindings::keymaps::Action::Hold(4).binding(),
+                name: None,
+            };
+            let mut count = 0;
+            for b in &device.layout().buttons {
+                if inputs::stick_defaults(device, b, eight).is_none() {
+                    continue;
+                }
+                count += 1;
+                layers[0].insert(b.id.clone(), if count == 1 { hold.clone() } else { key(5) });
+                if count == 2 {
+                    layers[1].insert(b.id.clone(), key(6));
+                }
+            }
+            assert_eq!(count, if eight { 8 } else { 4 });
+            let mut rows = reviews(&Library::default(), &lib);
+            let [review] = rows.as_mut_slice() else {
+                panic!("missing complete review")
+            };
+            assert_eq!(review.eight, eight);
+            assert!(review.axes.is_none());
+            let before = lib.clone();
+            review.apply(&mut lib)?;
+            assert_eq!(lib, before);
+            assert!(reviews(&before, &lib).is_empty());
+            let ctx = eframe::egui::Context::default();
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(320.);
+                review.show(ui, &lib, true);
+            });
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let Shape::Text(t) = &s.shape {
+                        Some(t.galley.text())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                text.iter().filter(|s| s.contains("Hypershift →")).count(),
+                count
+            );
+            assert!(
+                text.iter()
+                    .any(|s| s.contains("Keymap 4 while held · Renamed"))
+            );
+            assert!(!text.iter().any(|s| s.contains("unassigned directions")));
+
+            let set = lib.products.get_mut(&device.model).unwrap();
+            set.entries.insert("Unlinked".into(), Default::default());
+            keymaps::attach(
+                set,
+                "Unlinked",
+                Some(keymaps::Member {
+                    bank: "Local".into(),
+                    id: 8,
+                }),
+            )?;
+            assert!(reviews(&before, &lib).is_empty());
+            let set = lib.products.get_mut(&device.model).unwrap();
+            set.entries.remove("Renamed");
+            set.preferences.remove("Renamed");
+            let missing = reviews(&before, &lib);
+            assert_eq!(missing.len(), 1);
+            assert!(missing[0].describe(&hold).contains("Keymap is missing."));
+            assert!(lib.products[&device.model].onboard.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_only_the_thumbstick_mode_still_updates_the_review() {
+        let p = &PRODUCTS[&0x2eb];
+        let mut before = Library::default();
+        let set = before.products.entry(p.model).or_default();
+        inputs::set_stick_preference(set, false);
+        for eight in [false, true] {
+            let up = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| inputs::stick_defaults(p, b, eight).is_some())
+                .unwrap();
+            set.entries.get_mut("Default").unwrap()[0].insert(up.id.clone(), key(4));
+        }
+        let mut after = before.clone();
+        inputs::set_stick_preference(after.products.get_mut(&p.model).unwrap(), true);
+        let rows = reviews(&before, &after);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].eight);
+        assert_eq!(rows[0].directions.len(), 8);
+        assert!(reviews(&after, &after).is_empty());
     }
 
     #[test]
