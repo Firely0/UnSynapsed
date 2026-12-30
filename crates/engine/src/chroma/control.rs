@@ -8,6 +8,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const FOCUS_FRESH: Duration = Duration::from_millis(3500);
+
+impl Client {
+    pub(super) fn focus_expired(&self, now: Instant) -> bool {
+        self.focus_reported
+            && self
+                .last_focus
+                .is_none_or(|last| now.saturating_duration_since(last) >= FOCUS_FRESH)
+    }
+}
+
 impl Kind {
     pub const ALL: [Self; 6] = [
         Self::Keyboard,
@@ -115,59 +126,113 @@ impl State {
         ordered
     }
 
-    pub(super) fn status_for(&self, id: u64) -> Option<(bool, u8)> {
-        self.availability(id).map(|s| (s.active, s.mask))
-    }
-
-    pub(super) fn availability(&self, id: u64) -> Option<Availability> {
-        let now = Instant::now();
-        let mut available = self.clients.get(&id)?.registered;
+    // Highest priority first. Track which classes are still free for
+    // each client before including the client's own pictures.
+    fn canvases(&self, now: Instant) -> impl Iterator<Item = (u64, &Client, u8, u8)> {
+        let mut available = 63;
         let mut claimed = BTreeSet::new();
         if let Some(test) = &self.preview
             && test.active(now)
         {
             available &= !test.kind().bit();
         }
-        for (owner, source, allowed) in self.ordered().into_iter().rev() {
-            if owner == id {
-                // A game may wait for focus before it sends its first frame.
-                // A grant on a disconnected class is enough for active,
-                // but access requires a grant on a connected device.
-                let mask = self.inventory.classes & allowed;
-                let access = self.inventory.has_unclaimed(allowed & available, &claimed);
-                return Some(Availability {
-                    active: access || allowed & available & !self.inventory.classes != 0,
-                    mask,
-                    enabled: !self.rules.get(&source.title).is_some_and(|p| p.paused),
-                    access,
-                });
-            }
-            // Registering a class doesn't occupy it. Higher-priority
-            // owners can only suppress frames they currently cover.
-            for &super::Address(kind, model) in source.frames.keys() {
-                if available & allowed & kind.bit() == 0 {
-                    continue;
+        self.ordered()
+            .into_iter()
+            .rev()
+            .map(move |(owner, source, allowed)| {
+                let mut free = available & allowed;
+                if !claimed.is_empty() {
+                    for kind in Kind::ALL {
+                        if free & self.inventory.classes & kind.bit() != 0
+                            && !self.inventory.has_unclaimed(kind.bit(), &claimed)
+                        {
+                            free &= !kind.bit();
+                        }
+                    }
                 }
-                if let Some(model) = model {
-                    claimed.insert(model);
-                } else {
-                    available &= !kind.bit();
+                // Registering a class doesn't occupy it. Higher-priority
+                // owners can only suppress frames they currently cover.
+                for &super::Address(kind, model) in source.frames.keys() {
+                    if available & allowed & kind.bit() == 0 {
+                        continue;
+                    }
+                    if let Some(model) = model {
+                        claimed.insert(model);
+                    } else {
+                        available &= !kind.bit();
+                    }
                 }
-            }
-            if let Some(super::Address(kind, Some(model))) = source.reactive.address()
-                && available & allowed & kind.bit() != 0
-            {
-                claimed.insert(model);
-            }
-            for kind in Kind::ALL {
-                if available & allowed & kind.bit() != 0
-                    && source.events.visible(&self.library, kind, now)
+                if let Some(super::Address(kind, Some(model))) = source.reactive.address()
+                    && available & allowed & kind.bit() != 0
                 {
-                    available &= !kind.bit();
+                    claimed.insert(model);
                 }
+                for kind in Kind::ALL {
+                    if available & allowed & kind.bit() != 0
+                        && source.events.visible(&self.library, kind, now)
+                    {
+                        available &= !kind.bit();
+                    }
+                }
+                (owner, source, allowed, free)
+            })
+    }
+
+    // Built-in vehicle surfaces have no generic stop pair. A fresh event
+    // is required after loss of focus, permission or control of a canvas.
+    // Other loops and a game's own saved actions keep their usual lifetime.
+    pub(super) fn settle_wheels(&mut self, now: Instant, changed: u8) {
+        let mut active = false;
+        for client in self.clients.values_mut() {
+            let mask = client.events.wheel_mask();
+            if mask == 0 {
+                continue;
+            }
+            let release =
+                if client.focus_reported && (!client.foreground || client.focus_expired(now)) {
+                    mask
+                } else {
+                    changed & mask
+                };
+            if release != 0 {
+                client.events.release_wheels(release, &self.library, now);
+            }
+            active |= mask & !release != 0;
+        }
+        if !active {
+            return;
+        }
+        let hidden: Vec<_> = self
+            .canvases(now)
+            .filter_map(|(id, client, _, free)| {
+                let release = client.events.wheel_mask() & !free;
+                (release != 0).then_some((id, release))
+            })
+            .collect();
+        for (id, mask) in hidden {
+            if let Some(client) = self.clients.get_mut(&id) {
+                client.events.release_wheels(mask, &self.library, now);
             }
         }
-        None
+    }
+
+    pub(super) fn status_for(&mut self, id: u64) -> Option<(bool, u8)> {
+        self.availability(id).map(|s| (s.active, s.mask))
+    }
+
+    pub(super) fn availability(&mut self, id: u64) -> Option<Availability> {
+        let now = Instant::now();
+        self.settle_wheels(now, 0);
+        let (_, source, allowed, free) = self.canvases(now).find(|(owner, ..)| *owner == id)?;
+        // A game may wait for focus before it sends its first frame.
+        // A grant on a disconnected class is enough for active,
+        // but access requires a grant on a connected device.
+        Some(Availability {
+            active: free != 0,
+            mask: self.inventory.classes & allowed,
+            enabled: !self.rules.get(&source.title).is_some_and(|p| p.paused),
+            access: self.inventory.classes & free != 0,
+        })
     }
 }
 
@@ -175,6 +240,7 @@ impl Feed {
     /// Receives an inventory snapshot. SDK clients cannot trigger enumeration.
     pub fn configure(&self, inventory: Inventory, rules: &Rules) {
         let mut state = self.state();
+        let changed = state.inventory.classes ^ inventory.classes;
         state.inventory = inventory;
         if state
             .preview
@@ -195,9 +261,10 @@ impl Feed {
             state.revoke_paused_haptics();
         }
         state.check_reactive();
+        state.settle_wheels(Instant::now(), changed);
     }
     pub fn applications(&self) -> Vec<AppInfo> {
-        let state = self.state();
+        let mut state = self.state();
         let current = state.snapshot();
         // A class picture can remain in the composition when every
         // connected model in that class has its own overriding picture.
@@ -244,7 +311,7 @@ impl Feed {
                     foreground: c.foreground,
                     focus_reported: c.focus_reported,
                     haptic_source: c.haptic_source,
-                    haptic_focus_expired: c.haptic_source && c.haptic_focus_expired(now),
+                    haptic_focus_expired: c.haptic_source && c.focus_expired(now),
                     reactive_source: c.reactive.eligible,
                     warning: c.warning.clone(),
                 }

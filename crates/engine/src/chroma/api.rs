@@ -126,12 +126,14 @@ impl Session {
                     state.haptic_event(self.id, text, now);
                     return Some(result(0));
                 }
+                state.settle_wheels(now, 0);
                 let library = state.library.clone();
                 let client = state.clients.get_mut(&self.id)?;
                 let rgb =
                     client
                         .events
                         .fire_for(&library, &client.title, client.registered, text, now);
+                state.settle_wheels(now, 0);
                 if matches!(rgb, 0 | NOT_FOUND) && state.haptic_event(self.id, text, now) {
                     return Some(result(0));
                 }
@@ -146,10 +148,10 @@ impl Session {
                         return result(BAD_PARAMETER);
                     };
                     let mut state = self.feed.state();
+                    // A renewal after a gap only qualifies future events.
+                    state.settle_wheels(now, 0);
                     if let Some(client) = state.clients.get_mut(&self.id) {
-                        // A late renewal can qualify new events, but never a
-                        // pulse pending when the previous report expired.
-                        let expired = client.haptic_focus_expired(now);
+                        let expired = client.focus_expired(now);
                         client.foreground = value;
                         client.focus_reported = true;
                         client.last_focus = Some(now);
@@ -157,6 +159,7 @@ impl Session {
                             state.cancel_haptics(self.id);
                         }
                     }
+                    state.settle_wheels(now, 0);
                 }
                 self.tick += 1;
                 Some(json!({"tick":self.tick}))
@@ -179,7 +182,7 @@ impl Session {
     fn status(&self) -> Option<Value> {
         // Read the grant and the matching inventory in one snapshot. The
         // native client's bounded reply parser expects a flat object.
-        let state = self.feed.state();
+        let mut state = self.feed.state();
         let status = state.availability(self.id)?;
         let [
             keyboards,
@@ -217,7 +220,7 @@ impl Session {
             Endpoint::Device(kind, models) => (kind, models),
             _ => return None,
         };
-        let state = self.feed.state();
+        let mut state = self.feed.state();
         let (_, visible) = state.status_for(self.id)?;
         let count = if visible & kind.bit() != 0 {
             state.inventory.count(models)
@@ -261,12 +264,9 @@ impl Session {
         };
         if !store {
             let effect = parse(body)?;
-            let applied = self
-                .feed
-                .state()
-                .clients
-                .get_mut(&self.id)?
-                .publish(&effect);
+            let mut state = self.feed.state();
+            let applied = state.clients.get_mut(&self.id)?.publish(&effect);
+            state.settle_wheels(Instant::now(), 0);
             return Some(self.publication(applied, &effect));
         }
         let group = body.get("effects");
@@ -344,6 +344,7 @@ impl Session {
             };
             results.push(reply);
         }
+        feed.settle_wheels(Instant::now(), 0);
         if group.is_some() {
             Some(json!({"results":results}))
         } else {

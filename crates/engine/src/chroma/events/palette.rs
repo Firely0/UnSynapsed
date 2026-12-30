@@ -14,6 +14,7 @@ pub(super) enum Pattern {
     Pulse(Rgb),
     Sweep(Rgb),
     Edge(Rgb, bool),
+    Wheel(super::wheels::Wheel),
     Ripple(Rgb),
 }
 
@@ -85,21 +86,7 @@ impl Pattern {
                 };
                 Edge(strength, x.starts_with("CrashRight_"))
             }
-            x if x.starts_with("LeftWheel_") || x.starts_with("RightWheel_") => {
-                let surface = match x.split_once('_')?.1 {
-                    "Asphalt" => [167, 176, 179],
-                    "Grass" => [31, 197, 7],
-                    "Gravel" => [175, 152, 122],
-                    "Ice" => [144, 239, 255],
-                    "Mud" => [166, 73, 0],
-                    "Sand" => [244, 199, 82],
-                    "Snow" => [224, 236, 240],
-                    "Water" => [0, 88, 254],
-                    _ => return None,
-                };
-                Edge(surface, x.starts_with("RightWheel_"))
-            }
-            _ => return None,
+            x => Wheel(super::wheels::Wheel::named(x)?),
         })
     }
     pub(super) fn pixel(self, x: f32, y: f32, t: f32) -> Rgb {
@@ -117,13 +104,17 @@ impl Pattern {
             Pulse(c) => (c, wave(t)),
             Sweep(c) => (c, wave(x * 0.7 + 0.2 * y - t)),
             Edge(c, right) => (c, (0.1 + 0.9 * if right { x } else { 1. - x }) * wave(t)),
+            Wheel(wheel) => return wheel.edge().pixel(x, y, t),
             Ripple(c) => (c, wave((x - 0.5).hypot((y - 0.5) * 0.65) - t)),
         };
         rgb.map(|v| (f32::from(v) * gain).round() as u8)
     }
-    pub(super) fn render(self, kind: Kind, elapsed: Duration, looped: bool) -> Frame {
+    pub(super) fn phase(elapsed: Duration, looped: bool) -> f32 {
         let tick = elapsed.as_secs_f32();
-        let t = if looped { tick / 2.4 } else { tick / 0.82 };
+        if looped { tick / 2.4 } else { tick / 0.82 }
+    }
+    pub(super) fn render(self, kind: Kind, elapsed: Duration, looped: bool) -> Frame {
+        let t = Self::phase(elapsed, looped);
         Frame::pattern(kind, |x, y| self.pixel(x, y, t))
     }
 }

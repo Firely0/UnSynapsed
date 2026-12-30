@@ -4,7 +4,7 @@ mod library;
 mod scheduler;
 #[cfg(test)]
 mod tests;
-use super::{Client, Feed, State};
+use super::{Feed, State};
 use crate::catalog::{freyja::Zone, units::Unit};
 use anyhow::{Result, ensure};
 pub use library::{
@@ -18,17 +18,6 @@ use std::{
 };
 
 const SESSION_LIMIT: Duration = Duration::from_secs(15 * 60);
-const FOCUS_FRESH: Duration = Duration::from_millis(3500);
-
-impl Client {
-    pub(super) fn haptic_focus_expired(&self, now: Instant) -> bool {
-        self.focus_reported
-            && self
-                .last_focus
-                .is_none_or(|last| now.saturating_duration_since(last) >= FOCUS_FRESH)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Activity {
     Ready,

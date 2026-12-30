@@ -56,17 +56,17 @@ impl Worker {
     fn access<T>(
         &self,
         desktop: &impl Fn() -> bool,
-        action: impl FnOnce(&mut Control, &State, Instant) -> T,
+        action: impl FnOnce(&mut Control, &mut State, Instant) -> T,
     ) -> T {
         let unlocked = desktop();
-        let game = self.feed.state();
+        let mut game = self.feed.state();
         let mut control = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         control.check(now, game.listening && game.generation == self.generation);
         if !unlocked {
             control.stop(End::Desktop);
         }
-        action(&mut control, &game, now)
+        action(&mut control, &mut game, now)
     }
 
     fn stopped(&self, desktop: &impl Fn() -> bool) -> bool {
@@ -190,7 +190,7 @@ impl Playback {
     fn next(
         &mut self,
         c: &mut Control,
-        game: &State,
+        game: &mut State,
         peer: &mut Peer,
         now: Instant,
     ) -> Result<Step, End> {

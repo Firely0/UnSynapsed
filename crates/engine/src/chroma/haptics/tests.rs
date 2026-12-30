@@ -1,5 +1,5 @@
 use super::*;
-use crate::chroma::{Inventory, Policy, api::Session, testing};
+use crate::chroma::{Inventory, Policy, api::Session, control::FOCUS_FRESH, testing};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ fn setup() -> (Feed, Session, Session, Library) {
         shelf
             .save(vec![
                 cue("Racer", "Brake", 1, vec![Zone::UpperBack, Zone::LeftLeg]),
+                cue("Racer", "@LeftWheel_Asphalt", 1, vec![Zone::LeftLeg]),
                 cue("Racer", "Release", 0, vec![]),
                 cue("Quest", "Heal_Haptic", 1, vec![Zone::RightLeg]),
                 cue("Quest", "Hit", 3, vec![Zone::LowerBack]),
@@ -92,6 +93,32 @@ fn opt_in_is_specific_to_a_live_native_game_session_and_a_single_seat() {
     assert_eq!(due(&current, Instant::now()).zone, Zone::RightLeg);
     drop(permit);
     assert!(matches!(current.next(Instant::now), Work::Closed));
+}
+
+#[test]
+fn a_wheel_rgb_loop_cannot_extend_or_repeat_a_separate_user_cue() {
+    let (feed, mut game, _other, library) = setup();
+    let permit = Arc::new(());
+    let connection = feed
+        .enroll(
+            &library,
+            BTreeSet::from([game.id]),
+            true,
+            Arc::downgrade(&permit),
+        )
+        .unwrap();
+    assert_eq!(event(&mut game, "@LeftWheel_Asphalt_Chroma"), 0);
+    assert!(matches!(connection.next(Instant::now), Work::Waiting));
+    assert_eq!(event(&mut game, "@LeftWheel_Asphalt"), 0);
+    let now = Instant::now();
+    let step = due(&connection, now);
+    assert_eq!(step.zone, Zone::LeftLeg);
+    assert!(connection.commit(step, Activity::Sent, || now));
+    for seconds in [1, 6, 12] {
+        let later = now + Duration::from_secs(seconds);
+        assert!(matches!(connection.next(|| later), Work::Waiting));
+        assert_eq!(feed.state().clients[&game.id].events.wheel_mask(), 63);
+    }
 }
 
 #[test]
@@ -233,8 +260,8 @@ fn a_late_heartbeat_requires_a_new_event_even_when_unknown_focus_is_allowed() {
             let client = state.clients.get_mut(&game.id).unwrap();
             let now = Instant::now();
             client.last_focus = Some(now - FOCUS_FRESH);
-            assert!(!client.haptic_focus_expired(now - Duration::from_millis(1)));
-            assert!(client.haptic_focus_expired(now));
+            assert!(!client.focus_expired(now - Duration::from_millis(1)));
+            assert!(client.focus_expired(now));
         }
         assert!(stale());
         focus(&mut game);

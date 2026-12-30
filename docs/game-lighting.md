@@ -121,6 +121,14 @@ Studio samples animated layers at up to 30 frames per second. For a long export,
 
 Built-in [WYVRN lighting events](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/) use local color interpretations. Key prompts and cooldowns affect lighting only. They do not monitor or press keys. Haptic-only events do not produce an RGB effect.
 
+### Vehicle surfaces
+
+Send `@LeftWheel_Grass` and `@RightWheel_Water` to light the two sides of each canvas independently. A new surface such as `@LeftWheel_Ice_Chroma` replaces the left side. Repeating the same event keeps its timing. Asphalt, Grass, Gravel, Ice, Sand, Snow and Water replace one another on the same side. Mud has its own loop on each side and can show through again after another loop stops.
+
+To leave a surface, send a full frame for the device type or [map an event](#map-events-for-one-game) to **Stop named effect** with the base name, for example `@RightWheel_Water`. **Stop all lighting events** releases both sides and other effects on the selected types. Built-in surface loops also end on pause, loss of the canvas, session expiry or shutdown. If the client reports focus, losing it or going 3.5 seconds without another focus report ends those loops. Clients that never report focus should explicitly stop them when leaving the road or the game.
+
+This is a local interpretation of the [vehicle event table](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/#event-reference-vehicles) and [GenericEvent sample](https://github.com/WyvrnOfficial/hapsSamples/blob/2a8e30facc58cf4993fdc79e0c74fb686ba8a2e3/HapticFolders/GenericEvent/Wyvrn.config#L3108-L4020). The table marks 14 commands as stops. The sample also loops their lighting. Its interruption lists disagree on a few entries, so UnSynapsed assumes same-side replacement throughout those 14 commands. This applies only to direct built-in lighting events. Saved clips, mappings, fallbacks and separately authorized finite haptic cues keep their own playback rules.
+
 ## Map events for one game
 
 In **Chroma animations**, expand **Game events**. Choose **New** to work offline. When a client is connected, you can start with its title and last event under **Recent events**. Selecting a name only fills in the form. Clients supply these names and any client using the same title can trigger a saved mapping.

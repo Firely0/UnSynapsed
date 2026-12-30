@@ -174,7 +174,7 @@ impl Dispatch<'_> {
             }
         }
         let applied = if held != mask {
-            let chosen = self.select(events, name, mask & !held, playback)?;
+            let chosen = self.select(events, name, mask & !held, source, playback)?;
             if chosen.0 != 0 {
                 decisions.push(chosen);
             }
@@ -201,6 +201,7 @@ impl Dispatch<'_> {
         events: &mut Events,
         name: &str,
         mask: u8,
+        source: Source,
         playback: &Playback,
     ) -> Result<(u8, Operation), i32> {
         if playback.mode.is_stop() {
@@ -287,6 +288,7 @@ impl Dispatch<'_> {
             start: self.now,
             kinds,
             preset,
+            wheel: None,
             playback: Playback {
                 mode,
                 ..playback.clone()
@@ -295,6 +297,20 @@ impl Dispatch<'_> {
             paused: Default::default(),
             overrides: BTreeSet::new(),
         };
+        // Keep the original playback contract for mappings, fallbacks and
+        // canvases with a local clip, even if the client uses a stock name.
+        if source == Source::Default
+            && let Some(Pattern::Wheel(wheel)) = preset
+        {
+            let stock = kinds & !self.bank.kinds(name);
+            if stock != 0 && !events.start_wheel(&track, stock, wheel) {
+                return Err(FULL);
+            }
+            track.kinds &= !stock;
+            if track.kinds == 0 {
+                return Ok((kinds, Operation::Play));
+            }
+        }
         track.capture(self.bank, events);
         if mode == Mode::Idle {
             track.replace(&mut events.idle);

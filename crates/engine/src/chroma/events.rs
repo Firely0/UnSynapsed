@@ -12,6 +12,7 @@ pub mod playback;
 mod resume;
 #[cfg(test)]
 mod tests;
+mod wheels;
 
 use super::{Address, Client, Feed, Frame, Kind, Paint, animation::Animation};
 use keys::Hotkeys;
@@ -100,6 +101,7 @@ impl Feed {
             start: Instant::now(),
             warning: None,
         });
+        state.settle_wheels(Instant::now(), 0);
         Some(Preview(self.clone(), owner))
     }
     pub fn library(&self) -> Arc<Library> {
@@ -117,6 +119,7 @@ impl Feed {
                 .events
                 .reconcile(&previous, &library, &client.title, now);
         }
+        state.settle_wheels(now, 0);
         // Release the old decoded planes outside the shared feed lock.
         drop(state);
     }
@@ -233,6 +236,7 @@ struct Track {
     start: Instant,
     kinds: u8,
     preset: Option<Pattern>,
+    wheel: Option<wheels::Wheel>,
     playback: playback::Playback,
     previous: BTreeMap<Kind, Arc<Frame>>,
     paused: BTreeMap<Kind, resume::Pause>,
@@ -421,6 +425,14 @@ impl Events {
         shot.or(base)
     }
 
+    fn picture(&self, library: &Library, kind: Kind, now: Instant) -> Option<(&Track, Arc<Frame>)> {
+        let track = self.track(library, kind, now)?;
+        let frame = self
+            .wheel_pair(track, library, kind, now)
+            .or_else(|| track.picture(library, kind, now))?;
+        Some((track, frame))
+    }
+
     pub(super) fn overlay(
         &self,
         library: &Library,
@@ -434,9 +446,7 @@ impl Events {
                 if allowed & kind.bit() == 0 {
                     continue;
                 }
-                if let Some(track) = self.track(library, kind, now)
-                    && let Some(frame) = track.picture(library, kind, now)
-                {
+                if let Some((track, frame)) = self.picture(library, kind, now) {
                     frames.retain(|address, paint| {
                         address.0 != kind
                             || (paint.owner == owner && track.overrides.contains(address))

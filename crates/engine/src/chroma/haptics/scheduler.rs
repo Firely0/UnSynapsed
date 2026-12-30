@@ -24,7 +24,7 @@ impl Grant {
         if !client.focus_reported {
             self.allow_unknown_focus
         } else {
-            client.foreground && !client.haptic_focus_expired(now)
+            client.foreground && !client.focus_expired(now)
         }
     }
 

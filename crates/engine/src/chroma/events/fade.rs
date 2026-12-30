@@ -11,8 +11,7 @@ impl Track {
         }
         for kind in Kind::ALL {
             if self.kinds & kind.bit() != 0
-                && let Some(previous) = events.track(bank, kind, self.start)
-                && let Some(picture) = previous.picture(bank, kind, self.start)
+                && let Some((_, picture)) = events.picture(bank, kind, self.start)
             {
                 self.previous.insert(kind, picture);
             }

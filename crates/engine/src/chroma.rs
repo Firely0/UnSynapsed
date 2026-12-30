@@ -152,10 +152,11 @@ impl State {
         id
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&mut self) -> Snapshot {
         // Compose in priority order. A client that never painted the mouse
         // does not hide another client's mouse while it paints the keyboard.
         let now = std::time::Instant::now();
+        self.settle_wheels(now, 0);
         let mut frames = BTreeMap::new();
         for (owner, source, allowed) in self.ordered() {
             for (&address, frame) in &source.frames {
@@ -198,7 +199,7 @@ impl Feed {
         state.listening.then_some(state.generation)
     }
     pub fn snapshot_for(&self, generation: u64) -> Option<Snapshot> {
-        let s = self.state();
+        let mut s = self.state();
         (s.listening && s.generation == generation).then(|| s.snapshot())
     }
     pub fn listening(&self) -> bool {
@@ -215,7 +216,7 @@ impl Feed {
         }
     }
     pub fn status(&self) -> String {
-        let s = self.state();
+        let mut s = self.state();
         if let Some(error) = &s.error {
             return error.clone();
         }
