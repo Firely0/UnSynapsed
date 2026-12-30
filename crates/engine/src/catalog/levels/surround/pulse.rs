@@ -48,13 +48,13 @@ fn flags() -> StreamFlags {
         ..Default::default()
     }
 }
-fn buffers(channels: u8) -> BufferAttr {
+fn buffers(channels: u8, sidetone: bool) -> BufferAttr {
     let ms = RATE / 1000 * 4 * u32::from(channels);
     BufferAttr {
-        max_length: ms * 120,
-        target_length: ms * 30,
-        minimum_request_length: ms * 5,
-        fragment_size: ms * 10,
+        max_length: ms * if sidetone { 40 } else { 120 },
+        target_length: ms * if sidetone { 12 } else { 30 },
+        minimum_request_length: ms * if sidetone { 3 } else { 5 },
+        fragment_size: ms * if sidetone { 4 } else { 10 },
         ..Default::default()
     }
 }
@@ -149,7 +149,7 @@ async fn record(
             no_remix_channels: layout.discrete(),
             ..flags()
         },
-        buffer_attr: buffers(n),
+        buffer_attr: buffers(n, bus.sidetone.is_some()),
         props,
         ..Default::default()
     };
@@ -215,7 +215,13 @@ async fn playback(
         // The speaker pair is clocked by two independent devices.
         sync_id: index,
         flags: flags(),
-        buffer_attr: buffers(2),
+        buffer_attr: buffers(
+            2,
+            ready
+                .system
+                .as_ref()
+                .is_some_and(|bus| bus.sidetone.is_some()),
+        ),
         props,
         ..Default::default()
     };
@@ -279,7 +285,11 @@ impl Streams {
                 None
             }
         };
-        let ready = Ready::default();
+        let ready = if mode == Mode::Sidetone {
+            PlaybackState::for_system(bus)
+        } else {
+            Ready::default()
+        };
         let front = taps(devices.front.is_some());
         let rear = taps(true);
         let a = if let Some(id) = devices.front {
@@ -546,6 +556,18 @@ async fn run(client: &Client, streams: Streams, bus: Shared, mode: Mode) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidetone_keeps_short_requests_without_changing_other_buffers() {
+        assert!(flags().no_move);
+        for n in [1, 2] {
+            let ms = RATE / 1000 * 4 * u32::from(n);
+            let active = buffers(n, true);
+            assert_eq!(active.target_length, 12 * ms);
+            assert_eq!(active.fragment_size, 4 * ms);
+            assert_eq!(buffers(n, false).target_length, 30 * ms);
+        }
+    }
 
     #[test]
     fn a_system_output_stopped_during_render_hands_back_only_silence() {

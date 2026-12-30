@@ -647,6 +647,8 @@ impl App {
         if let Some(s) = &self.surround {
             let label = if !s.opened() {
                 tr("Opening…")
+            } else if s.mode == crate::catalog::levels::surround::Mode::Sidetone {
+                tr("Local sidetone")
             } else if s.mode == crate::catalog::levels::surround::Mode::Mic {
                 tr("Mic preview")
             } else {

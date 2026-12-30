@@ -35,12 +35,42 @@ pub fn supported(pid: u16) -> bool {
     PRODUCTS.get(&pid).is_some_and(|p| {
         p.variant != "Other"
             && matches!(p.family, "Audio" | "Earbuds" | "Audio earphones")
-            && !matches!(p.model, 1389 | 1459 | 1465 | 2644 | 4130)
+            && !matches!(p.model, 1459 | 1465 | 2644 | 4130)
             && (binding(p, Flow::Capture)
                 .is_some_and(|b| b.tab == "Mic" && b.group == "Microphone")
                 || crate::catalog::microphone::known(pid))
     })
 }
+/// These combined sidetone events use a host service. Never substitute
+/// dormant reports on the same device, or monitor over a native control.
+pub fn local_sidetone(pid: u16) -> bool {
+    use crate::catalog::{Control, sound::Setting as Sound, valkyrie::Setting as Kitty};
+    matches!(
+        pid,
+        0x521 | 0x527 | 0x529 | 0x554 | 0x560 | 0x56d | 0x59f | 0x5b6
+    ) && supported(pid)
+        && !PRODUCTS[&pid].controls.iter().any(|field| {
+            matches!(
+                field,
+                Control::Sidetone(_)
+                    | Control::Sound(Sound::Sidetone | Sound::SideLevel)
+                    | Control::Valkyrie(Kitty::Monitoring | Kitty::Sidetone(_))
+            )
+        })
+}
+
+/// A running monitor never substitutes a new endpoint after a disconnect.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn recheck(route: Route) -> Result<()> {
+    choose(route, backend::list(route.pid, Flow::Capture)?)?;
+    let list = outputs::describe(&backend::endpoints(Flow::Playback)?)?;
+    ensure!(
+        ready(route, &list),
+        "Selected headset microphone disconnected"
+    );
+    Ok(())
+}
+
 pub fn route(pid: u16, input: &Channel, output: outputs::Key) -> Route {
     Route {
         rear: Some(output),
@@ -57,11 +87,15 @@ pub fn input_route(pid: u16, input: &Channel) -> Route {
 pub(super) fn ready(r: Route, list: &outputs::List) -> bool {
     supported(r.pid)
         && r.front.is_none()
+        && r.blade.is_none()
         && r.source.is_some()
+        && r.source != r.rear
         && list
             .available
             .iter()
-            .any(|o| o.pid == Some(r.pid) && Some(o.key) == r.rear)
+            .filter(|o| Some(o.key) == r.rear)
+            .map(|o| o.pid)
+            .eq([Some(r.pid)])
 }
 #[derive(Debug, PartialEq)]
 pub(super) struct Input {
@@ -139,6 +173,50 @@ mod tests {
         assert!(input("pipewire:usb:2:3:4:alsa_input.usb-Razer.monitor:mono").is_err());
         assert!(input("usb:2:3:virtual.input:mono").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn local_sidetone_requires_a_matching_unique_headset_and_excludes_all_native_models() {
+        let mut local = PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| local_sidetone(pid))
+            .collect::<Vec<_>>();
+        local.sort_unstable();
+        assert_eq!(
+            local,
+            [0x521, 0x527, 0x529, 0x554, 0x560, 0x56d, 0x59f, 0x5b6]
+        );
+        for pid in local {
+            let mut list = outputs::describe(&(
+                "headset".into(),
+                vec![("headset".into(), "Headphones".into(), Some(pid))],
+            ))
+            .unwrap();
+            let selected = Route {
+                pid,
+                source: Some(outputs::key("mic")),
+                rear: Some(outputs::key("headset")),
+                ..Route::default()
+            };
+            assert!(ready(selected, &list));
+            assert!(!ready(
+                Route {
+                    source: selected.rear,
+                    ..selected
+                },
+                &list
+            ));
+            list.available.push(list.available[0].clone());
+            assert!(!ready(selected, &list));
+            list.available.pop();
+            list.available[0].pid = Some(0x533);
+            assert!(!ready(selected, &list));
+            list.available[0].pid = None;
+            assert!(!ready(selected, &list));
+            list.available.clear();
+            assert!(!ready(selected, &list));
+        }
     }
 
     #[test]

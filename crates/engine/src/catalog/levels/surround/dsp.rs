@@ -113,6 +113,7 @@ pub(super) struct Input {
     waited: usize,
     padding: usize,
     converter: Option<resample::Converter>,
+    sidetone: bool,
 }
 impl Input {
     const MAX_BUFFER: f64 = 0.080;
@@ -131,6 +132,7 @@ impl Input {
             waited: 0,
             padding: 0,
             converter: None,
+            sidetone: false,
         }
     }
     fn headphones(tap: Tap, rate: u32) -> Self {
@@ -141,7 +143,10 @@ impl Input {
         input
     }
     fn begin_render(&mut self, frames: usize, rate: u32) {
-        if self.converter.is_some() {
+        if self.sidetone {
+            // Aim for 8 ms, keeping at most a short callback in reserve.
+            self.reserve = (frames as f64 / f64::from(rate)).clamp(0.008, 0.024);
+        } else if self.converter.is_some() {
             // One output request can drain many 256-frame chunks. Allow
             // 5 ms of jitter, or a third of a large capture burst. Leave
             // room for one more burst before the stale-audio threshold.
@@ -157,12 +162,20 @@ impl Input {
         if rate == 0 || source == 0 || out.is_empty() {
             return;
         }
-        let mut target = f64::from(source) * 0.04;
+        let mut target = f64::from(source)
+            * if self.sidetone {
+                self.reserve.max(0.008)
+            } else {
+                0.04
+            };
         let mut queued = queue.len();
         // Two large callbacks can coincide. Only discard stale audio above
         // that combined backlog, still below the 250 ms queue capacity.
-        let stale =
-            (Self::MAX_BUFFER + self.burst + self.reserve).clamp(1. / 6., Self::MAX_BACKLOG);
+        let stale = if self.sidetone {
+            0.032 + self.reserve
+        } else {
+            (Self::MAX_BUFFER + self.burst + self.reserve).clamp(1. / 6., Self::MAX_BACKLOG)
+        };
         if queued > (f64::from(source) * stale) as usize {
             for _ in target as usize..queued {
                 queue.pop();
@@ -340,6 +353,7 @@ pub(super) struct Sink {
     input: Option<Input>,
     headphones: Option<Box<headphones::Renderer>>,
     mic: Option<Box<voice::Monitor>>,
+    feedback: Option<voice::Feedback>,
     frames: u64,
     delay: VecDeque<Pair>,
     mix: Mix,
@@ -355,7 +369,14 @@ impl Sink {
             .lock()
             .ok()
             .map(|m| *m)
-            .filter(Mix::valid)
+            .filter(|mix| {
+                mix.valid()
+                    && (mode != Mode::Sidetone
+                        || (shared.sidetone.is_some()
+                            && rear
+                            && tap.is_some()
+                            && mix.dry_sidetone()))
+            })
             .unwrap_or_else(|| {
                 shared.fail();
                 Mix {
@@ -385,11 +406,14 @@ impl Sink {
                 if headphones.is_some() {
                     Input::headphones(tap, rate)
                 } else {
-                    Input::new(tap)
+                    let mut input = Input::new(tap);
+                    input.sidetone = mode == Mode::Sidetone;
+                    input
                 }
             }),
             headphones,
             mic,
+            feedback: (mode == Mode::Sidetone).then(|| voice::Feedback::new(rate)),
         }
     }
     fn update(&mut self) {
@@ -405,6 +429,7 @@ impl Sink {
             return;
         }
         if !model.valid()
+            || (self.mode == Mode::Sidetone && !model.dry_sidetone())
             || model.blade != self.mix.blade
             || model.mic.is_some() != self.mic.is_some()
             || model.headphones.is_some() != self.headphones.is_some()
@@ -535,8 +560,23 @@ impl Render for Sink {
             for (j, sample) in buf[..len].iter().enumerate() {
                 let mut p = if let Some(mic) = &mut self.mic {
                     let v = mic.process(sample.front);
-                    peak = peak.max(v[0].abs()).max(v[1].abs());
-                    v
+                    let level = v[0].abs().max(v[1].abs());
+                    peak = peak.max(level);
+                    if let Some(guard) = &mut self.feedback {
+                        if guard.tripped(level) {
+                            if let Some(watch) = &self.shared.sidetone {
+                                watch.loud.store(true, Ordering::Release);
+                            }
+                            self.shared.stop();
+                        }
+                        if self.shared.stopped() {
+                            [0.; 2]
+                        } else {
+                            v.map(|x| x * 0.15)
+                        }
+                    } else {
+                        v
+                    }
                 } else if let Some(h) = &mut self.headphones {
                     h.stereo(*sample, self.frames, self.mode)
                 } else if self.input.is_some() {

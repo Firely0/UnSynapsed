@@ -753,6 +753,7 @@ impl App {
             }
             _ => None,
         };
+        let levels_read = matches!(&job, Job::SystemAudio(r) if r.edit.is_none());
         let save = self.save_request(&job, mouse_edit.as_ref());
         self.prepare_report(&job);
         let Ok(id) = self.submit(job) else {
@@ -770,7 +771,7 @@ impl App {
         if let Some(pid) = hybrid_request_pid {
             self.bind_hybrid_request(pid, id);
         }
-        if sampling {
+        if sampling || levels_read {
             return;
         }
         if browser {

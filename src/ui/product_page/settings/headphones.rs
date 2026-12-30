@@ -577,7 +577,9 @@ impl App {
                 saved: preferences.clone(),
                 ..Default::default()
             };
-            if session.mode == Mode::Mic {
+            if session.mode == Mode::Sidetone {
+                session.update(super::voice::sidetone(&form));
+            } else if session.mode == Mode::Mic {
                 session.update(super::voice::mix(p, &form));
             } else {
                 session.update(self.tuned(p, &form, session.mode));

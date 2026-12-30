@@ -3331,7 +3331,10 @@ pub(in crate::ui) fn header_control(
         (
             Control::Sidetone(_) | Control::Sound(crate::catalog::sound::Setting::SideLevel),
             Some(Value::MonitorLevel(_)),
-        ) => pid == crate::catalog::kraken::INLINE,
+        ) => {
+            pid == crate::catalog::kraken::INLINE
+                || crate::catalog::sidetone::avnera_steps(pid).is_some()
+        }
         _ => false,
     };
     eligible.then_some(c)
@@ -3348,10 +3351,8 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::BluetoothLight => "Brightness",
         Control::BluetoothSleep => "Wireless Power Saving",
         Control::Sound(s) => s.group(),
-        Control::MicrophoneMute | Control::MicrophoneVolume if cfg!(target_os = "linux") => {
-            "USB microphone"
-        }
-        Control::MicMute | Control::MicrophoneMute | Control::MicrophoneVolume => "Microphone",
+        Control::MicrophoneMute | Control::MicrophoneVolume => "USB microphone",
+        Control::MicMute => "Microphone",
         Control::Display(f) => f.group(),
         Control::Camera(p) => p.group(),
         Control::Gamepad(s) => s.group(),
@@ -4415,7 +4416,8 @@ fn value_editor(
                 });
                 return;
             }
-            if pid == crate::catalog::kraken::INLINE {
+            let avnera = sidetone::avnera_steps(pid).is_some();
+            if pid == crate::catalog::kraken::INLINE || avnera {
                 let memory = ui.id().with(("inline-sidetone", pid));
                 if *n > 0 {
                     ui.data_mut(|d| d.insert_temp(memory, *n));
@@ -4423,7 +4425,8 @@ fn value_editor(
                 let mut on = *n > 0;
                 if master_switch(ui, header, &mut on, tr("Enabled")).changed() {
                     *n = if on {
-                        ui.data(|d| d.get_temp::<u8>(memory)).unwrap_or(8)
+                        ui.data(|d| d.get_temp::<u8>(memory))
+                            .unwrap_or(if avnera { 4 } else { 8 })
                     } else {
                         0
                     };
@@ -4437,6 +4440,14 @@ fn value_editor(
                 && let Some(value) = sidetone::raw(pid, v)
             {
                 *n = value;
+            }
+            if avnera {
+                caption(
+                    ui,
+                    tr(
+                        "This sets the headset level. Sidetone may require a voice app using the microphone.",
+                    ),
+                );
             }
         }
         (Control::Prompt(crate::catalog::prompts::Setting::Volume), Value::MonitorLevel(n)) => {

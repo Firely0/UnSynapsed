@@ -7,6 +7,15 @@ In **Devices & Modules**, open the connection with the matching four-digit USB p
 - On Windows the physical capture controls take precedence. Linux can also expose a separate system fader. On macOS only the system channels are available for these adapters.
 - The standalone mixer and these new capture controls have no profile restore. Reconnect and refresh if the endpoint or its level changed. The app never selects an unrelated default device.
 
+## Moving microphone profiles
+
+On USB Sound Card (`0529`), Kraken V3 Pro (`052D`) and Hammerhead V3 (`058C`), open **Mic** and check the control heading.
+
+- **USB microphone** changes the device. A saved gain or mute here belongs to the specific connection.
+- **System audio** names the operating system input. The profile stores its volume, plus its mute setting on `052D` and `058C`. Imported microphone levels stay here. Use the restore button beside the chosen input to apply a saved value.
+
+On Windows, a hardware-backed field appears only under **USB microphone**. If there is no separate software fader, its saved system value stays in the profile for use elsewhere. Linux mixers can link the controls. Recheck the live value after changing one. On platforms without USB controls, the backup preview counts the physical settings it skips and retains the system preferences.
+
 ## Seiren Emote
 
 Choose `0524` for microphone or headphone audio. Choose `0F1B` for **Lighting** and the 8 × 8 display. Saved Emote pictures stay with the display. Older exported microphone settings under `0F1B` remain inactive.

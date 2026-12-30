@@ -147,11 +147,14 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
         }
         (v, _, Control::Listening(s)) => s.supported(pid) && s.base().is_some() && s.accepts(v),
         (v, _, Control::Sound(super::sound::Setting::SideLevel)) => {
-            if super::nxp::known(pid) {
-                matches!(v, Value::MonitorLevel(0..=4))
+            let max = if super::nxp::known(pid) {
+                4
+            } else if super::sidetone::krystal(pid) {
+                100
             } else {
-                matches!(v, Value::MonitorLevel(0..=15))
-            }
+                super::sidetone::avnera_steps(pid).unwrap_or(15)
+            };
+            matches!(v, Value::MonitorLevel(n) if n <= max)
         }
         (v, _, Control::Prompt(s)) => s.accepts(v),
         (v, Value::Oled(key, _), Control::Oled(s)) => key == s && s.accepts(pid, v),

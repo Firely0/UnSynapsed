@@ -89,7 +89,7 @@ impl App {
             s.stop();
         }
         if let Some(s) = &self.surround
-            && s.mode == crate::catalog::levels::surround::Mode::Mic
+            && s.mode.captures_mic()
         {
             s.stop();
         }

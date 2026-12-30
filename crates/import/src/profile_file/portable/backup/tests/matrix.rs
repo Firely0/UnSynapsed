@@ -434,6 +434,67 @@ fn port_overrides_and_ambient_crop_are_kept_together_or_omitted_together() -> Re
 }
 
 #[test]
+fn microphone_mixer_and_usb_fields_round_trip_independently() -> Result<()> {
+    let mut lib = Library::default();
+    let mut physical = 0;
+    for pid in [0x529, 0x52d, 0x58c] {
+        let p = &PRODUCTS[&pid];
+        let set = lib.products.entry(p.model).or_default();
+        let local = set.preferences.entry("Default".into()).or_default();
+        local.insert(
+            preference_key("Mic", "Microphone", "Microphone Volume"),
+            Preference::Number(23),
+        );
+        if pid != 0x529 {
+            local.insert(
+                preference_key("Mic", "Microphone", "Enabled"),
+                Preference::Toggle(false),
+            );
+        }
+        assert!(p.profile_values(local).next().is_none());
+        for (control, value) in [
+            (Control::MicrophoneVolume, Value::MicrophoneVolume(78)),
+            (Control::MicrophoneMute, Value::Toggle(false)),
+        ] {
+            if p.controls.contains(&control) {
+                set.settings
+                    .entry("Default".into())
+                    .or_default()
+                    .entry(pid)
+                    .or_default()
+                    .insert(saved::setting_key(control), value);
+                physical += 1;
+            }
+        }
+    }
+    if cfg!(any(
+        windows,
+        all(target_os = "linux", target_pointer_width = "64")
+    )) {
+        assert_eq!(physical, 6);
+    }
+    let incoming = round_trip(&lib)?;
+    let outgoing = round_trip(&incoming)?;
+    // Simulate a target with no USB feature-unit support. Preserve all
+    // system preferences and count each unrepresentable USB value.
+    let export = prepare(outgoing, BTreeMap::new(), BTreeMap::new())?;
+    let trial =
+        archive::decode(&export.bytes)?.stage_on(&Names::default(), |_, _, _| false, &|| false)?;
+    assert_eq!(trial.report.omitted.settings, physical);
+    for (model, original) in &lib.products {
+        let restored = &trial.library.products[model];
+        assert_eq!(restored.preferences, original.preferences);
+        assert!(
+            restored
+                .settings
+                .values()
+                .all(|s| s.values().all(BTreeMap::is_empty))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn platform_specific_options_can_be_skipped_without_losing_other_settings() -> Result<()> {
     let mut lib = sample()?;
     let mut fields = 0;

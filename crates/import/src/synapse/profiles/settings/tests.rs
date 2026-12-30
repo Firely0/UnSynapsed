@@ -585,6 +585,30 @@ fn playback_and_timer_fields_follow_each_products_own_page() {
     }
 }
 #[test]
+fn mic_volume_import_targets_the_os_endpoint_without_projecting_usb_gain() {
+    for pid in [0x529, 0x52d, 0x58c] {
+        let p = &PRODUCTS[&pid];
+        let prefs = Settings::read(p, &json!({"micVolume":{"isEnabled":false,"value":62}}));
+        let field = |name| prefs.local.get(&preference_key("Mic", "Microphone", name));
+        assert_eq!(
+            field("Microphone Volume"),
+            Some(&Preference::Number(62)),
+            "{pid:04X}"
+        );
+        assert_eq!(
+            field("Enabled").cloned(),
+            (pid != 0x529).then_some(Preference::Toggle(false))
+        );
+        for values in prefs.connections.values() {
+            assert!(
+                !values.contains_key("Mute microphone")
+                    && !values.contains_key("Microphone Volume")
+            );
+        }
+    }
+}
+
+#[test]
 fn headsets_preserve_signed_band_gains_from_the_selected_preset_only() {
     let mut data = json!({
         "micVolume":{"isEnabled":true,"value":76},

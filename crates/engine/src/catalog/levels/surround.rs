@@ -72,8 +72,12 @@ pub enum Mode {
     },
     Live,
     Mic,
+    Sidetone,
 }
 impl Mode {
+    pub fn captures_mic(self) -> bool {
+        matches!(self, Self::Mic | Self::Sidetone)
+    }
     pub fn duration(self) -> Option<Duration> {
         match self {
             Self::Test => Some(Duration::from_secs(8)),
@@ -85,7 +89,7 @@ impl Mode {
             } else {
                 7
             })),
-            Self::Live => None,
+            Self::Live | Self::Sidetone => None,
             Self::Mic => Some(Duration::from_secs(60)),
         }
     }
@@ -120,6 +124,18 @@ impl Default for Mix {
     }
 }
 impl Mix {
+    /// Dry voice only. The renderer limits output independently of the
+    /// saved percentage. Zero ends capture instead of recording in silence.
+    pub fn sidetone(percent: u8) -> Self {
+        Self {
+            rear: percent,
+            mic: Some(voice::Plan::default()),
+            ..Default::default()
+        }
+    }
+    fn dry_sidetone(self) -> bool {
+        (1..=100).contains(&self.rear) && self == Self::sidetone(self.rear)
+    }
     pub fn valid(&self) -> bool {
         self.blade.is_none_or(|port| {
             self.headphones.is_some_and(|p| {
@@ -217,7 +233,7 @@ impl Route {
                 .map(|(s, _, _)| s.clone())
                 .context("Speaker disconnected")
         };
-        if mode == Mode::Mic {
+        if mode.captures_mic() {
             ensure!(
                 voice::ready(self, &list),
                 "Select the headset and its microphone."
@@ -252,11 +268,17 @@ struct Shared {
     blade: Option<blade::Guard>,
     meters: Option<Arc<system::Meters>>,
     stop: Arc<AtomicBool>,
+    sidetone: Option<Arc<Sidetone>>,
     failed: Arc<AtomicBool>,
     mix: Arc<Mutex<Mix>>,
     opened: Arc<AtomicBool>,
     peak: Arc<std::sync::atomic::AtomicU8>,
     playing: Arc<std::sync::atomic::AtomicU8>,
+}
+struct Sidetone {
+    #[cfg(any(windows, target_os = "macos"))]
+    route: Route,
+    loud: AtomicBool,
 }
 impl Shared {
     fn new(mix: Mix) -> Self {
@@ -265,6 +287,7 @@ impl Shared {
             blade: None,
             meters: None,
             stop: Default::default(),
+            sidetone: None,
             failed: Default::default(),
             mix: Arc::new(Mutex::new(mix)),
             opened: Default::default(),
@@ -298,7 +321,13 @@ impl Shared {
         let mut last_check = start;
         self.opened.store(true, Ordering::Release);
         while !self.stopped() && self.duration(mode).is_none_or(|end| start.elapsed() < end) {
-            if mode == Mode::Live && last_check.elapsed() >= Duration::from_secs(2) {
+            if let Some(watch) = &self.sidetone {
+                if last_check.elapsed() >= Duration::from_secs(1) {
+                    check()?;
+                    voice::recheck(watch.route)?;
+                    last_check = Instant::now();
+                }
+            } else if mode == Mode::Live && last_check.elapsed() >= Duration::from_secs(2) {
                 check()?;
                 last_check = Instant::now();
             }
@@ -379,10 +408,14 @@ pub struct Session {
 impl Session {
     pub fn start(route: Route, profile: String, mix: Mix, mode: Mode) -> Result<Self> {
         ensure!(
-            ((mode == Mode::Mic
+            ((mode.captures_mic()
                 && voice::supported(route.pid)
+                && (mode != Mode::Sidetone
+                    || (voice::local_sidetone(route.pid) && mix.dry_sidetone()))
                 && route.front.is_none()
                 && route.source.is_some()
+                && route.rear.is_some()
+                && route.source != route.rear
                 && mix.mic.is_some())
                 || (supported(route.pid)
                     && route.front.is_some()
@@ -435,7 +468,14 @@ impl Session {
         mode: Mode,
         run: impl FnOnce(Shared) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let shared = Shared::new(mix);
+        let mut shared = Shared::new(mix);
+        if mode == Mode::Sidetone {
+            shared.sidetone = Some(Arc::new(Sidetone {
+                #[cfg(any(windows, target_os = "macos"))]
+                route,
+                loud: AtomicBool::new(false),
+            }));
+        }
         let bus = shared.clone();
         let handle = thread::Builder::new()
             .name("audio-processing".into())
@@ -465,14 +505,15 @@ impl Session {
         self.shared.opened.load(Ordering::Acquire) && !self.shared.stopped()
     }
     pub fn update(&self, mix: Mix) {
-        if self.route.blade != mix.blade {
-            // Changing profile output requires a new explicit selection.
+        if self.route.blade != mix.blade || (self.mode == Mode::Sidetone && !mix.dry_sidetone()) {
+            // Changing profile output or silencing a sidetone session
+            // requires a new explicit selection before audio can resume.
             self.stop();
             return;
         }
         if mix.valid()
             && (self.mode != Mode::Live || self.route.source.is_some() || mix.delay >= 0)
-            && (self.mode == Mode::Mic) == mix.mic.is_some()
+            && self.mode.captures_mic() == mix.mic.is_some()
             && (self.route.front.is_none() == (mix.headphones.is_some() || mix.mic.is_some()))
             && let Ok(mut current) = self.shared.mix.lock()
         {
@@ -487,12 +528,22 @@ impl Session {
     }
     pub fn poll(&mut self) -> Option<Result<()>> {
         if self.handle.as_ref()?.is_finished() {
-            return Some(
-                self.handle
-                    .take()?
-                    .join()
-                    .unwrap_or_else(|_| Err(system::RestoreError::WORKER.into())),
-            );
+            let result = self
+                .handle
+                .take()?
+                .join()
+                .unwrap_or_else(|_| Err(system::RestoreError::WORKER.into()));
+            if self
+                .shared
+                .sidetone
+                .as_ref()
+                .is_some_and(|s| s.loud.load(Ordering::Acquire))
+            {
+                return Some(Err(anyhow::anyhow!(
+                    "Local sidetone stopped because the microphone stayed loud. Lower your levels and check for feedback."
+                )));
+            }
+            return Some(result);
         }
         None
     }

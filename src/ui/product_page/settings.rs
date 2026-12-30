@@ -12,6 +12,7 @@ pub(in crate::ui) use adaptive::power_description;
 mod app_audio;
 #[cfg(target_os = "linux")]
 pub(crate) use app_audio::app_audio_routes;
+mod audio;
 mod boss;
 mod display;
 mod equalizer;
@@ -302,6 +303,13 @@ pub(crate) fn superseded(p: &Product, name: &str, label: &str, fast: bool) -> bo
         return true;
     }
     if custom_panel(p, name) {
+        return true;
+    }
+    // Avnera encodes off in the same byte as the volume.
+    if name == crate::catalog::valkyrie::SIDE
+        && label == "Enabled"
+        && crate::catalog::sidetone::avnera_steps(p.pid).is_some()
+    {
         return true;
     }
     // A sidetone switch does not replace the separate volume slider, even
@@ -1136,10 +1144,15 @@ impl App {
             dsp::{Field as Dsp, Setting as Processor},
             levels::{Change, Flow, binding, gain_db, gain_percent},
         };
-        if !self.hardware.connected.contains(&p.pid)
-            || self.hardware.selected != Some(p.pid)
-            || self.catalog_preview(p.pid)
+        if p.bluetooth
+            && matches!(
+                (section, g.name),
+                ("Sound", "Volume") | ("Mic", "Microphone")
+            )
         {
+            self.bluetooth_levels(ui);
+        }
+        if !self.system_levels_visible(p) {
             return None;
         }
         let automatic = self.hardware.readings.iter().any(|(control, r, _)| {
@@ -1743,6 +1756,12 @@ impl App {
             {
                 self.mic_preview(ui, p, form);
             }
+            if g.name == crate::catalog::valkyrie::SIDE
+                && crate::catalog::levels::surround::voice::local_sidetone(p.pid)
+            {
+                self.local_sidetone(ui, p, form);
+                return;
+            }
             if voice::enhancements(g) {
                 self.local_gesture(ui, p, form, |ui, form| {
                     voice::settings(ui, form, g, field_header.zip(local_header))
@@ -1889,6 +1908,9 @@ impl App {
             && p.controls.contains(&crate::catalog::Control::Dynamic)
         {
             self.offer_tutorial(guides::Topic::Dynamic, ui);
+        }
+        if section == "OLED" && matches!(p.pid, 0x567 | 0x572) && self.hub_link(ui) {
+            return;
         }
         let mut groups = groups(self, p, section);
         let has_zones = self.live_lighting_zones(p.pid)
@@ -2062,7 +2084,7 @@ impl App {
                 let live_notice = live && (preview || retry_in_footer || tutorial
                     || self.hardware.reading == Some(p.pid)
                     || p.bluetooth && !self.hardware.connected.contains(&p.pid) && !p.controls.is_empty());
-                let local_notice = !live && has_local
+                let local_notice = !live && has_local && !self.has_system_levels(p,section)
                     && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none());
                 // Keep both actions mounted for the entire press/release.
                 // A failed automatic save can leave this as the only retry.
@@ -2149,8 +2171,7 @@ impl App {
                                                 form.draft.clear();
                                             }
                                         }
-                                        if !live
-                                            && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none())
+                                        if local_notice
                                         {
                                             caption(ui, tr("Edits save to this local profile only."));
                                         }
@@ -3644,6 +3665,39 @@ mod tests {
             crate::catalog::Control::Indicator(31).tab_for(0x9f),
             "Lighting"
         );
+    }
+
+    #[test]
+    fn legacy_sidetone_uses_one_native_card_and_respects_an_imported_off_switch() {
+        use crate::catalog::{Value, valkyrie::SIDE};
+        let app = App::workspace(&Context::default());
+        for pid in [0x51a, 0x51c, 0x51e, 0x528, 0x533, 0x549] {
+            let p = &PRODUCTS[&pid];
+            let cards = groups(&app, p, "Mic");
+            let card = cards.iter().find(|g| g.hardware == Some(SIDE)).unwrap();
+            assert!(card.fields.is_empty());
+            assert_eq!(card.model_fields.len(), 2);
+            let mut prefs = Preferences::from([(key("Mic", SIDE, SIDE), Preference::Number(50))]);
+            for on in [true, false] {
+                prefs.insert(key("Mic", SIDE, "Enabled"), Preference::Toggle(on));
+                let expected = match pid {
+                    0x533 | 0x549 => 50,
+                    _ if !on => 0,
+                    0x528 => 23,
+                    _ => 22,
+                };
+                let values = p.profile_values(&prefs).collect::<Vec<_>>();
+                assert!(
+                    values.contains(&("Sidetone level", Value::MonitorLevel(expected))),
+                    "{pid:x} {values:?}"
+                );
+                if matches!(pid, 0x533 | 0x549) {
+                    assert!(values.contains(&("Mic monitoring (sidetone)", Value::Toggle(on))));
+                } else {
+                    assert_eq!(values.len(), 1);
+                }
+            }
+        }
     }
 
     #[test]

@@ -153,19 +153,14 @@ fn blade_port(s: &p::SinkInfo, pci: impl FnOnce(u32) -> bool) -> Option<blade::P
         return None;
     }
     let name = port.name.as_bytes();
-    match (port.port_type, name) {
-        (PortType::Speaker, b"analog-output-speaker" | b"[Out] Speaker") => {
-            Some(blade::Port::Speakers)
+    match port.port_type {
+        PortType::Speaker => Some(blade::Port::Speakers),
+        PortType::Headphones | PortType::Headset if port.available == PortAvailable::Yes => {
+            Some(blade::Port::Headphones)
         }
-        (
-            PortType::Headphones | PortType::Headset,
-            b"analog-output-headphones"
-            | b"analog-output-headset"
-            | b"[Out] Headphones"
-            | b"[Out] Headset",
-        ) if port.available == PortAvailable::Yes => Some(blade::Port::Headphones),
         _ => None,
     }
+    .filter(|p| p.pulse_name(name))
 }
 
 pub(super) fn blade_ports(sinks: &[p::SinkInfo]) -> Vec<(Key, blade::Port)> {

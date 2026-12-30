@@ -307,3 +307,104 @@ fn changing_blade_output_does_not_apply_a_headphone_curve_to_speakers() {
     assert!(session.shared.stopped());
     assert_eq!(*session.shared.mix.lock().unwrap(), speaker);
 }
+
+fn sidetone_sink(level: u8, rate: u32) -> (Session, Tap, Sink) {
+    let route = Route {
+        pid: 0x56d,
+        source: Some([1; 32]),
+        rear: Some([2; 32]),
+        ..Route::default()
+    };
+    let session = Session {
+        route,
+        mode: Mode::Sidetone,
+        profile: "Local".into(),
+        shared: Shared {
+            sidetone: Some(Arc::new(Sidetone {
+                #[cfg(any(windows, target_os = "macos"))]
+                route,
+                loud: AtomicBool::new(false),
+            })),
+            ..Shared::new(Mix::sidetone(level))
+        },
+        handle: None,
+    };
+    let tap = Tap::new(rate);
+    let sink = Sink::new(
+        session.shared.clone(),
+        Mode::Sidetone,
+        rate,
+        true,
+        Some(tap.clone()),
+    );
+    session.shared.opened.store(true, Ordering::Release);
+    (session, tap, sink)
+}
+
+#[test]
+fn sidetone_drops_stale_audio_and_limits_dry_monitor_gain() {
+    assert_eq!(Mode::Mic.duration(), Some(Duration::from_secs(60)));
+    assert_eq!(Mode::Sidetone.duration(), None);
+    let (s, tap, mut output) = sidetone_sink(100, 48_000);
+    tap.feed(4800, 1, |_| -1.);
+    tap.feed(480, 1, |_| 0.1);
+    let first = block(&mut output, 240);
+    assert!(first.iter().all(|&v| (0.0..=0.0151).contains(&v)));
+    assert!(first.iter().any(|&v| v > 0.001));
+    for (percent, expected) in [(100, 0.015), (20, 0.003), (50, 0.0075)] {
+        s.update(Mix::sidetone(percent));
+        for _ in 0..48 {
+            tap.feed(240, 1, |_| 0.1);
+            block(&mut output, 240);
+        }
+        tap.feed(240, 1, |_| 0.1);
+        let peak = block(&mut output, 240).into_iter().fold(0., f32::max);
+        assert!((peak - expected).abs() < 0.0002, "{percent}: {peak}");
+    }
+    s.update(Mix::sidetone(0));
+    assert!(!s.opened());
+    tap.feed(480, 1, |_| 0.1);
+    assert!(block(&mut output, 480).iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn sidetone_stops_on_sustained_loud_input_and_never_adds_gain_or_eq() {
+    for rate in [32_000, 44_100, 48_000, 96_000] {
+        let (s, tap, mut output) = sidetone_sink(100, rate);
+        let count = rate as usize / 100;
+        for i in 0..45 {
+            tap.feed(count, 1, |n| {
+                if i == 1 {
+                    1.
+                } else if i < 19 {
+                    0.04
+                } else {
+                    (std::f32::consts::TAU * 1000. * n as f32 / rate as f32).sin()
+                }
+            });
+            assert!(block(&mut output, count).iter().all(|x| x.abs() <= 0.15001));
+            if i < 35 {
+                assert!(s.opened())
+            }
+        }
+        assert!(!s.opened());
+        assert!(
+            s.shared
+                .sidetone
+                .as_ref()
+                .unwrap()
+                .loud
+                .load(Ordering::Acquire)
+        );
+        assert!(block(&mut output, count).iter().all(|&x| x == 0.));
+    }
+    let (s, _, _) = sidetone_sink(25, 48_000);
+    s.update(Mix {
+        mic: Some(voice::Plan {
+            normalize: 100,
+            ..Default::default()
+        }),
+        ..Mix::sidetone(25)
+    });
+    assert!(!s.opened());
+}

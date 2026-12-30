@@ -3,7 +3,10 @@
 use super::*;
 pub(super) mod defaults;
 use crate::catalog::levels::{Binding, Change, Channels, Edit, Flow, Request};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct State(BTreeMap<(u16, Flow), Panel>);
@@ -14,6 +17,37 @@ struct Panel {
     result: Option<Channels>,
     selected: Option<String>,
     percent: Option<u8>,
+    updated: Option<Instant>,
+}
+
+impl Panel {
+    // Poll only while the page is visible. Do not replace a slider or
+    // number draft during a drag, a keyboard edit, or an open picker.
+    fn refresh(&self, ui: &Ui, ready: bool) -> bool {
+        let Some(updated) = self.updated else {
+            return false;
+        };
+        if !ready || !ui.input(|i| i.focused) {
+            return false;
+        }
+        let wait = Duration::from_secs(1).saturating_sub(updated.elapsed());
+        if !wait.is_zero() {
+            ui.ctx().request_repaint_after(wait);
+            return false;
+        }
+        !Popup::is_any_open(ui.ctx())
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !ui.input(|i| {
+                i.pointer.any_down()
+                    || i.pointer.any_released()
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Cut
+                        )
+                    })
+            })
+    }
 }
 
 #[derive(Default)]
@@ -26,7 +60,6 @@ impl State {
     pub fn disconnected(&mut self, pid: u16) {
         self.0.retain(|&(id, _), _| id != pid);
     }
-    #[cfg(target_os = "linux")]
     pub fn mic_still_selected(&self, route: crate::catalog::levels::surround::Route) -> bool {
         let Some(panel) = self.0.get(&(route.pid, Flow::Capture)) else {
             return false;
@@ -54,6 +87,7 @@ impl State {
     pub fn received(&mut self, pid: u16, flow: Flow, result: Channels) {
         if let Some(panel) = self.0.get_mut(&(pid, flow)) {
             panel.percent = None;
+            panel.updated = result.is_ok().then(Instant::now);
             panel.result = Some(result);
         }
     }
@@ -114,6 +148,9 @@ impl State {
                 return None;
             }
         };
+        if panel.refresh(ui, ready) {
+            shown.request = Some(request.clone());
+        }
         ui.horizontal_wrapped(|ui| {
             caption(ui, tr("System audio"));
             if small(ui, tr("Refresh levels")).clicked() && ready {
@@ -178,6 +215,35 @@ impl State {
         else {
             return shown;
         };
+        if b.flow == Flow::Capture && crate::catalog::levels::separate_mic(pid) {
+            caption(
+                ui,
+                tr(
+                    "USB microphone adjusts device gain and mute. Your system mixer may link these controls.",
+                ),
+            );
+            // A hardware-backed Windows fader may be the only one. Keep
+            // the system preference portable without offering a duplicate
+            // slider, switch or restore button.
+            let missing = |ui: &mut Ui, label: &str, value: Option<String>| {
+                caption(ui, format!("{} · {}", tr(label), tr("Unavailable")));
+                if let Some(value) = value {
+                    caption(ui, format!("{} · {value}", tr("Saved model preferences")));
+                }
+            };
+            if active.percent().is_none() {
+                shown.level = true;
+                missing(ui, b.level, saved.0.map(|v| format!("{v}%")));
+            }
+            if b.enable_key.is_some() && active.muted.is_none() {
+                shown.enabled = true;
+                missing(
+                    ui,
+                    "Microphone on",
+                    saved.1.map(|v| tr(if v { "On" } else { "Off" }).to_owned()),
+                );
+            }
+        }
         let mut change = None;
         ui.add_enabled_ui(ready && shown.request.is_none(), |ui| {
             if b.enable_key.is_some()
@@ -557,6 +623,98 @@ mod tests {
             }
         }
         assert!(app.library == before);
+    }
+
+    #[test]
+    fn hardware_capture_fields_keep_unavailable_saved_system_levels_inert() {
+        for pid in [0x529, 0x52d, 0x58c] {
+            let ctx = Context::default();
+            let mut state = State::default();
+            let b = binding(&PRODUCTS[&pid], Flow::Capture).unwrap();
+            let pair = (pid, b.flow);
+            state.0.entry(pair).or_default();
+            state.received(
+                pid,
+                b.flow,
+                Ok(vec![Channel {
+                    id: "usb".into(),
+                    label: "Microphone".into(),
+                    levels: vec![],
+                    muted: None,
+                }]),
+            );
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                let shown = state.show(ui, pid, b, true, (Some(23), Some(false)), (false, None));
+                assert!(shown.request.is_none());
+                assert!(shown.level);
+                assert_eq!(shown.enabled, pid != 0x529);
+            });
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains("23%")))
+            );
+            assert_eq!(state.0[&pair].percent, None);
+        }
+    }
+
+    #[test]
+    fn visible_levels_follow_system_changes_without_writes_or_interrupted_gestures() {
+        let ctx = Context::default();
+        let pid = 0xf20;
+        let b = binding(&PRODUCTS[&pid], Flow::Playback).unwrap();
+        let pair = (pid, b.flow);
+        let mut state = State::default();
+        let draw = |state: &mut State, ready, events| {
+            let mut shown = Shown::default();
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    shown = state.show(ui, pid, b, ready, (Some(10), Some(false)), (false, None));
+                },
+            );
+            shown.request
+        };
+        let read = |percent: u8, muted| {
+            Ok(vec![Channel {
+                id: "adapter".into(),
+                label: "Base Station".into(),
+                levels: vec![f32::from(percent) / 100.],
+                muted: Some(muted),
+            }])
+        };
+        assert!(draw(&mut state, true, vec![]).unwrap().edit.is_none());
+        state.received(pid, b.flow, read(51, false));
+        assert!(draw(&mut state, true, vec![]).is_none());
+        let panel = state.0.get_mut(&pair).unwrap();
+        assert_eq!(panel.percent, Some(51));
+        panel.updated = Instant::now().checked_sub(Duration::from_secs(2));
+        let button = |pressed| Event::PointerButton {
+            pos: pos2(500., 500.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        for pressed in [true, false] {
+            assert!(draw(&mut state, true, vec![button(pressed)]).is_none());
+        }
+        assert!(draw(&mut state, false, vec![]).is_none());
+        let poll = draw(&mut state, true, vec![]).unwrap();
+        assert_eq!((poll.pid, poll.flow), pair);
+        assert!(poll.edit.is_none());
+        state.received(pid, b.flow, read(25, true));
+        assert!(draw(&mut state, true, vec![]).is_none());
+        let panel = &state.0[&pair];
+        assert_eq!(panel.percent, Some(25));
+        assert_eq!(
+            panel.result.as_ref().unwrap().as_ref().unwrap()[0].muted,
+            Some(true)
+        );
     }
 
     #[test]

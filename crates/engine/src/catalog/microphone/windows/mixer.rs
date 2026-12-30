@@ -1,9 +1,9 @@
-//! Capture and render endpoints on the selected physical USB adapter. This
+//! Endpoints on a selected USB adapter or verified Blade output. This
 //! path also permits OS-provided gain, never advertises it as device memory.
 mod blade;
 use super::*;
 use crate::catalog::{
-    levels::{Change, Channel, Edit, Flow, MicAction},
+    levels::{Change, Channel, Edit, Flow, MicAction, outputs, surround::blade as internal},
     usb_windows,
 };
 pub(in crate::catalog) use blade::blade_ports;
@@ -114,12 +114,99 @@ fn sample(device: &Com<Device>, v: &Com<Volume>, instance: &str, flow: Flow) -> 
         })
     }
 }
+// IAudioEndpointVolume may expose the very same controls that are
+// already in the hardware panel. Suppress duplicates independently,
+// both when listing endpoints and immediately before an edit.
+fn exclude_usb(channel: &mut Channel, mask: u32) {
+    if mask & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0 {
+        channel.levels.clear();
+    }
+    if mask & ENDPOINT_HARDWARE_SUPPORT_MUTE != 0 {
+        channel.muted = None;
+    }
+}
+
+fn system_channel(
+    pid: u16,
+    device: &Com<Device>,
+    volume: &Com<Volume>,
+    path: &str,
+    flow: Flow,
+) -> Result<Channel> {
+    let mut row = sample(device, volume, path, flow)?;
+    if flow == Flow::Capture && crate::catalog::levels::separate_mic(pid) {
+        let mut mask = 0;
+        // SAFETY: the owned volume interface fills one DWORD.
+        unsafe {
+            check(
+                (volume.vtable().methods.hardware_support)(volume.raw(), &mut mask),
+                "Microphone capabilities",
+            )?;
+        }
+        exclude_usb(&mut row, mask);
+    }
+    Ok(row)
+}
+
+#[test]
+fn software_and_usb_capture_fields_are_disjoint_even_on_partial_hardware() {
+    for mask in 0..=7 {
+        let mut row = Channel {
+            id: "capture".into(),
+            label: "Input".into(),
+            levels: vec![0.75],
+            muted: Some(false),
+        };
+        let old = row.clone();
+        exclude_usb(&mut row, mask);
+        assert_eq!(row.percent(), (mask & 1 == 0).then_some(75));
+        assert_eq!(row.muted, (mask & 2 == 0).then_some(false));
+        for (change, bit) in [(Change::Volume(60), 1), (Change::Mute(true), 2)] {
+            assert_eq!(
+                Edit {
+                    before: row.clone(),
+                    change
+                }
+                .verify(&row)
+                .is_ok(),
+                mask & bit == 0
+            );
+            assert_eq!(
+                Edit {
+                    before: old.clone(),
+                    change
+                }
+                .verify(&row)
+                .is_ok(),
+                mask & 3 == 0
+            );
+        }
+    }
+}
+
+fn channel_path(
+    pid: u16,
+    device: &Com<Device>,
+    path: String,
+    ports: Option<&[(outputs::Key, internal::Port)]>,
+) -> Option<String> {
+    if let Some(ports) = ports {
+        // A codec can keep an endpoint ID across a jack change.
+        let port = internal::verified(ports, outputs::key(&identity(device).ok()?))?;
+        return Some(format!("blade-{port:?}:{path}"));
+    }
+    (usb_windows::product(&path, |_| true).is_some_and(|(n, _)| n == pid)
+        && crate::catalog::units::node(pid, &path))
+    .then_some(path)
+}
+
 fn adapters(
     pid: u16,
     flow: Flow,
     mut visit: impl FnMut(&Com<Enumerator>, &Com<Device>, &str) -> Result<()>,
 ) -> Result<()> {
     single(pid)?;
+    let ports = internal::playback_ports(pid, flow)?;
     let (_apartment, devices) = enumerator()?;
     let direction = direction(flow);
     // SAFETY: as in the hardware microphone session, only active
@@ -138,8 +225,7 @@ fn adapters(
                 (list.vtable().methods.item)(list.raw(), index, out)
             })?;
             if let Ok(path) = adapter_id(&devices, &device)
-                && usb_windows::product(&path, |_| true).is_some_and(|(n, _)| n == pid)
-                && crate::catalog::units::node(pid, &path)
+                && let Some(path) = channel_path(pid, &device, path, ports.as_deref())
             {
                 visit(&devices, &device, &path)?;
             }
@@ -151,7 +237,7 @@ pub(in crate::catalog) fn list(pid: u16, flow: Flow) -> Result<Vec<Channel>> {
     let mut found = Vec::new();
     adapters(pid, flow, |_, dev, path| {
         if let Ok(v) = volume(dev)
-            && let Ok(row) = sample(dev, &v, path, flow)
+            && let Ok(row) = system_channel(pid, dev, &v, path, flow)
         {
             found.push(row)
         }
@@ -165,13 +251,16 @@ pub(in crate::catalog) fn write(pid: u16, flow: Flow, edit: &Edit) -> Result<()>
         if edit.before.id != format!("{}|{}", path, identity(dev)?) {
             return Ok(());
         }
+        let ports = internal::playback_ports(pid, flow)?;
         ensure!(
-            !changed && adapter_id(devices, dev)? == path,
+            !changed
+                && channel_path(pid, dev, adapter_id(devices, dev)?, ports.as_deref()).as_deref()
+                    == Some(path),
             "USB audio channel changed"
         );
         let v = volume(dev)?;
         single(pid)?;
-        edit.verify(&sample(dev, &v, path, flow)?)?;
+        edit.verify(&system_channel(pid, dev, &v, path, flow)?)?;
         apply(&v, edit.change)?;
         changed = true;
         Ok(())

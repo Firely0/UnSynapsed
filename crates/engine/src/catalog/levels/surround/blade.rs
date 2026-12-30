@@ -45,14 +45,52 @@ pub enum Port {
     Headphones,
 }
 
+#[cfg(target_os = "linux")]
+impl Port {
+    pub(in crate::catalog::levels) fn pulse_name(self, name: &[u8]) -> bool {
+        match self {
+            Self::Speakers => matches!(name, b"analog-output-speaker" | b"[Out] Speaker"),
+            Self::Headphones => matches!(
+                name,
+                b"analog-output-headphones"
+                    | b"analog-output-headset"
+                    | b"[Out] Headphones"
+                    | b"[Out] Headset"
+            ),
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn scan() -> Result<Vec<(Key, Port)>> {
+    #[cfg(windows)]
+    use super::backend::blade_ports;
+    #[cfg(target_os = "linux")]
+    use super::pulse::blade_ports;
+    blade_ports()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::catalog) fn playback_ports(
+    pid: u16,
+    flow: crate::catalog::levels::Flow,
+) -> Result<Option<Vec<(Key, Port)>>> {
+    if !supported(pid) {
+        return Ok(None);
+    }
+    ensure!(
+        flow == crate::catalog::levels::Flow::Playback && host(panel::model_labels()) == Some(pid),
+        "This Blade’s audio port could not be verified. Check the output and refresh devices."
+    );
+    scan().map(Some)
+}
+
 pub(in crate::catalog::levels) fn annotate(list: &mut List) {
     let Some(pid) = host(panel::model_labels()) else {
         return;
     };
-    #[cfg(windows)]
-    let candidates = super::backend::blade_ports().unwrap_or_default();
-    #[cfg(target_os = "linux")]
-    let candidates = super::pulse::blade_ports().unwrap_or_default();
+    #[cfg(any(windows, target_os = "linux"))]
+    let candidates = scan().unwrap_or_default();
     #[cfg(not(any(windows, target_os = "linux")))]
     let candidates = vec![];
     mark(list, pid, &candidates);
@@ -62,12 +100,15 @@ fn mark(list: &mut List, pid: u16, ports: &[(Key, Port)]) {
     for output in &mut list.available {
         // Require a single physical output for this port and a single
         // role per key. Never reclassify a Razer USB endpoint.
-        output.blade = ports
-            .iter()
-            .find(|(key, _)| *key == output.key)
-            .filter(|(key, port)| output.pid.is_none() && unique(ports, *key, *port))
-            .map(|(_, port)| (pid, *port));
+        output.blade = verified(ports, output.key)
+            .filter(|_| output.pid.is_none())
+            .map(|port| (pid, port));
     }
+}
+
+pub(in crate::catalog) fn verified(ports: &[(Key, Port)], key: Key) -> Option<Port> {
+    let &(_, port) = ports.iter().find(|&&(k, _)| k == key)?;
+    unique(ports, key, port).then_some(port)
 }
 
 fn unique(ports: &[(Key, Port)], key: Key, port: Port) -> bool {

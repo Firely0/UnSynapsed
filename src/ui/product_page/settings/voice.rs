@@ -1,4 +1,4 @@
-//! Only this visible control starts a preview. No user input or output
+//! Only these visible controls start listening. No user input or output
 //! from a different product may be substituted on a reconnect.
 use super::*;
 use crate::catalog::{
@@ -10,6 +10,7 @@ use crate::catalog::{
             voice::{self, Plan},
         },
     },
+    valkyrie::SIDE,
 };
 const MIC: &str = "Mic";
 const GATE: &str = "Voice Gate";
@@ -239,7 +240,6 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
 }
 
 fn preview_meter(ui: &mut Ui, p: &Product, meter: f32, opened: bool) {
-    use crate::catalog::valkyrie::SIDE;
     ui.add(
         eframe::egui::ProgressBar::new(meter)
             .fill(GREEN)
@@ -260,11 +260,53 @@ fn preview_meter(ui: &mut Ui, p: &Product, meter: f32, opened: bool) {
     }
 }
 
+pub(super) fn sidetone(form: &Form) -> Mix {
+    Mix::sidetone(read(form, SIDE, SIDE, 25).clamp(0, 100) as u8)
+}
+
 impl App {
     pub(super) fn mic_preview(&mut self, ui: &mut Ui, p: &Product, form: &Form) {
-        let pid = p.pid;
         ui.add_space(10.);
         ui.label(tr("Mic Preview"));
+        self.listen(ui, p, mix(p, form), Mode::Mic);
+    }
+
+    pub(super) fn local_sidetone(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
+        // Persist a level only. An imported or remembered Enabled bit
+        // never represents consent to reopen a microphone.
+        ui.label(tr("Local sidetone"));
+        self.local_gesture(ui, p, form, |ui, form| {
+            let mut n = i32::from(sidetone(form).rear);
+            if amount(ui, "sidetone-level", &mut n, 0..=100, 1, "%", true) {
+                form.set(key(MIC, SIDE, SIDE), Preference::Number(n));
+            }
+        });
+        caption(
+            ui,
+            tr(
+                "Use headphones only. The monitor plays at up to 15% of the mic signal. It stops on sustained loud input, disconnect or leaving this device.",
+            ),
+        );
+        if !self.hardware.connected.contains(&p.pid)
+            || self.hardware.selected != Some(p.pid)
+            || self.catalog_preview(p.pid)
+        {
+            caption(ui, tr("Connect the headset output to listen."));
+            return;
+        }
+        let mix = sidetone(form);
+        if let Some(session) = &self.surround
+            && session.mode == Mode::Sidetone
+            && session.route.pid == p.pid
+        {
+            session.update(mix);
+        }
+        self.listen(ui, p, mix, Mode::Sidetone);
+    }
+
+    fn listen(&mut self, ui: &mut Ui, p: &Product, mix: Mix, mode: Mode) {
+        let pid = p.pid;
+        let local = mode == Mode::Sidetone;
         if self.audio_route.active() {
             caption(ui, tr("Stop the other playback or mic preview first."));
             return;
@@ -273,7 +315,9 @@ impl App {
             caption(ui, tr("Stop Stream Mixer before listening to this mic."));
             return;
         }
-        if crate::catalog::levels::binding(p, crate::catalog::levels::Flow::Capture).is_none() {
+        if !local
+            && crate::catalog::levels::binding(p, crate::catalog::levels::Flow::Capture).is_none()
+        {
             let ready = self.confirmation.is_none() && self.pending.is_none() && ui.is_enabled();
             if let Some(r) = self.hardware.mixer.preview_input(ui, pid, ready) {
                 self.send(Job::SystemAudio(r));
@@ -283,21 +327,30 @@ impl App {
         }
         let mic = self.hardware.mixer.preview_channel(pid);
         if self.processing_apps() {
-            caption(ui, tr("Stop app processing to use Mic Preview."));
+            caption(
+                ui,
+                if local {
+                    tr("Stop app processing before starting a separate monitor.")
+                } else {
+                    tr("Stop app processing to use Mic Preview.")
+                },
+            );
             return;
         }
         if let Some(s) = &self.surround {
-            if s.mode == Mode::Mic && s.route.pid == pid {
-                if !mic.is_some_and(|m| {
-                    m.muted != Some(true)
-                        && s.route
-                            .rear
-                            .is_some_and(|out| voice::route(pid, m, out) == s.route)
-                }) {
+            if s.mode == mode && s.route.pid == pid {
+                if !local
+                    && !mic.is_some_and(|m| {
+                        m.muted != Some(true)
+                            && s.route
+                                .rear
+                                .is_some_and(|out| voice::route(pid, m, out) == s.route)
+                    })
+                {
                     s.stop();
                 }
                 let peak = f32::from(s.peak()) / 100.;
-                let id = ui.make_persistent_id(("mic-peaks", pid));
+                let id = ui.make_persistent_id(("mic-peaks", pid, local));
                 let meter = ui.data_mut(|d| {
                     let held = d.get_temp::<f32>(id).unwrap_or(0.);
                     let now = peak.max(held * 0.90);
@@ -305,10 +358,41 @@ impl App {
                     now
                 });
                 preview_meter(ui, p, meter, s.opened());
-                if command(ui, tr("Stop mic preview")).clicked() {
+                if local
+                    && s.opened()
+                    && let Some(input) = mic
+                    && let Some(out) = s.route.rear
+                {
+                    let output = self
+                        .output_list()
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(tr("Unavailable"), |list| {
+                            list.label_or(out, tr("Unavailable"))
+                        });
+                    caption(ui, format!("{} · {} → {}", tr("Live"), input.label, output));
+                }
+                if command(
+                    ui,
+                    if local {
+                        tr("Stop local sidetone")
+                    } else {
+                        tr("Stop mic preview")
+                    },
+                )
+                .clicked()
+                {
                     s.stop();
                 }
-            } else if command(ui, tr("Stop playback")).clicked() {
+            } else if command(
+                ui,
+                match s.mode {
+                    Mode::Sidetone => tr("Stop local sidetone"),
+                    Mode::Mic => tr("Stop mic preview"),
+                    _ => tr("Stop playback"),
+                },
+            )
+            .clicked()
+            {
                 s.stop();
             }
             return;
@@ -324,7 +408,7 @@ impl App {
         if self.output_list().is_none() {
             self.refresh_speakers();
         }
-        let id = ui.make_persistent_id(("mic-output", pid));
+        let id = ui.make_persistent_id(("mic-output", pid, local));
         let mut output = ui.data(|d| d.get_temp::<outputs::Key>(id));
         match self.output_list() {
             Some(Ok(list)) => {
@@ -359,25 +443,32 @@ impl App {
         }
         if let Some(out) = output {
             ui.data_mut(|d| d.insert_temp(id, out));
-            caption(
+            if !local {
+                caption(
+                    ui,
+                    tr(
+                        "Hear this mic in your headset for up to 60 seconds. Leaving Mic stops the preview.",
+                    ),
+                );
+            } else {
+                caption(ui, format!("{} · {}", tr("Microphone"), input.label));
+            }
+            if primary(
                 ui,
-                tr(
-                    "Hear this mic in your headset for up to 60 seconds. Leaving Mic stops the preview.",
-                ),
-            );
-            if command(ui, tr("Start mic preview")).clicked() {
+                if local {
+                    tr("Start local sidetone")
+                } else {
+                    tr("Start mic preview")
+                },
+                mix.rear > 0 && self.confirmation.is_none() && self.pending.is_none(),
+            ) {
                 let profile = self
                     .library
                     .products
                     .get(&p.model)
                     .map_or("Default", |v| v.selected.as_str())
                     .to_owned();
-                match Session::start(
-                    voice::route(pid, &input, out),
-                    profile,
-                    mix(p, form),
-                    Mode::Mic,
-                ) {
+                match Session::start(voice::route(pid, &input, out), profile, mix, mode) {
                     Ok(s) => self.surround = Some(s),
                     Err(e) => self.info(e.to_string()),
                 }
@@ -390,6 +481,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_sidetone_ignores_stored_consent_and_never_changes_voice_app_effects() {
+        use crate::catalog::PRODUCTS;
+        for pid in [0x521, 0x527, 0x529, 0x554, 0x560, 0x56d, 0x59f, 0x5b6] {
+            let p = &PRODUCTS[&pid];
+            assert!(has_preview(p) && voice::local_sidetone(pid));
+            assert!(
+                panels::for_tab(p.model, MIC)
+                    .iter()
+                    .any(|g| g.title == SIDE)
+            );
+            let mut form = Form::default();
+            assert_eq!(sidetone(&form), Mix::sidetone(25));
+            let preview = mix(p, &form);
+            for enabled in [true, false] {
+                form.set(key(MIC, SIDE, "Enabled"), Preference::Toggle(enabled));
+                for level in [0, 1, 15, 50, 100] {
+                    form.set(key(MIC, SIDE, SIDE), Preference::Number(level));
+                    assert_eq!(sidetone(&form), Mix::sidetone(level as u8));
+                    assert_eq!(mix(p, &form), preview);
+                }
+            }
+        }
+    }
 
     #[test]
     fn gate_import_keeps_units_off_state_and_low_raw_values_in_the_monitor() {

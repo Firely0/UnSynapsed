@@ -354,9 +354,16 @@ impl Product {
                         crate::catalog::power::valid_silence_timeout(self.pid, seconds)
                             .then_some(Value::Sleep(seconds))?
                     }
-                    sound::Setting::SideLevel => Value::MonitorLevel(
-                        crate::catalog::sidetone::raw(self.pid, number(s.group(), s.group())?)?,
-                    ),
+                    sound::Setting::SideLevel => {
+                        use crate::catalog::sidetone;
+                        Value::MonitorLevel(
+                            if sidetone::avnera_steps(self.pid).is_some() && !toggle(s.group())? {
+                                0
+                            } else {
+                                sidetone::raw(self.pid, number(s.group(), s.group())?)?
+                            },
+                        )
+                    }
                     sound::Setting::Haptic => {
                         let enabled = toggle(s.group())?;
                         let level = number(s.group(), s.group())?;
@@ -387,10 +394,10 @@ impl Product {
                     }
                     sound::Setting::Light | sound::Setting::Cosplay => return None,
                 },
-                Control::MicrophoneVolume if !control.live_only_for(self.pid) => {
-                    let level = number("Microphone", "Microphone Volume")?;
-                    (level <= 100).then_some(Value::MicrophoneVolume(level))?
-                }
+                // Mic volume preferences name the system capture endpoint.
+                // A separate USB gain or mute can only come from this
+                // connection's saved hardware settings.
+                Control::MicrophoneVolume | Control::MicrophoneMute => return None,
                 Control::Gamepad(s) => match s.group() {
                     "Haptic Intensity" => {
                         let n = if toggle(s.group())? {

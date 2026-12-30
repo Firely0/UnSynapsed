@@ -185,21 +185,44 @@ impl App {
             .get(&s.route.pid)
             .and_then(|p| self.library.products.get(&p.model))
             .map_or("Default", |v| v.selected.as_str());
-        let mic = s.mode == Mode::Mic;
+        let mic = s.mode.captures_mic();
+        let sidetone = s.mode == Mode::Sidetone;
         let on_mic = self.page == Screen::Product
             && self.product.pid == Some(s.route.pid)
             && self.hardware.selected == Some(s.route.pid)
             && self.hardware.connected.contains(&s.route.pid)
-            && crate::catalog::PRODUCTS
-                .get(&s.route.pid)
-                .is_some_and(|p| p.tabs().get(self.product.section) == Some(&"Mic"))
+            && (sidetone
+                || crate::catalog::PRODUCTS
+                    .get(&s.route.pid)
+                    .is_some_and(|p| p.tabs().get(self.product.section) == Some(&"Mic")))
             && !ctx.input(|i| i.viewport().minimized == Some(true));
-        if owner != s.profile || (mic && !on_mic) {
+        if owner != s.profile
+            || (mic && !on_mic)
+            || (sidetone
+                && (self.product.preview
+                    || !self.hardware.mixer.mic_still_selected(Route {
+                        rear: None,
+                        ..s.route
+                    })
+                    || self
+                        .hardware
+                        .mixer
+                        .preview_channel(s.route.pid)
+                        .is_some_and(|m| m.muted == Some(true))))
+        {
             s.stop();
         }
         if let Some(result) = s.poll() {
             self.surround = None;
             if let Err(e) = result {
+                if sidetone {
+                    self.info(format!(
+                        "{} · {}",
+                        tr("Local sidetone"),
+                        notice(e.to_string())
+                    ));
+                    return;
+                }
                 let feature = if mic {
                     "Mic preview"
                 } else {
@@ -336,6 +359,7 @@ impl App {
                     Mode::Align => "Playing alignment clicks",
                     Mode::Live => "Surround is playing",
                     Mode::Mic => "Listening to mic preview",
+                    Mode::Sidetone => "Local sidetone",
                 }
             };
             ui.horizontal_wrapped(|ui| {

@@ -3,6 +3,7 @@
 //! Command layouts from AudioAvneraDevice, AudioKrakenBase / Krystal,
 //! AudioMxicDevice / Mabel and rzDeviceKateT2 in the product middleware.
 pub mod cosplay;
+mod monitor;
 mod mxic_input;
 pub mod wired;
 use super::{Change, Control, Product, Readings, Value, bands};
@@ -102,17 +103,30 @@ impl Device {
     fn route(pid: u16) -> Result<(Self, Option<i32>, &'static [Setting])> {
         use Setting::*;
         Ok(match pid {
-            0x51a => (Self::Avnera, Some(5), &[Light, Power, Timeout, Haptic]),
-            0x51c => (Self::Avnera, Some(5), &[Light, Power, Timeout]),
-            0x51e | 0x528 => (Self::Avnera, Some(3), &[Power, Timeout]),
+            0x51a => (
+                Self::Avnera,
+                Some(5),
+                &[Light, Power, Timeout, Haptic, SideLevel],
+            ),
+            0x51c => (Self::Avnera, Some(5), &[Light, Power, Timeout, SideLevel]),
+            0x51e | 0x528 => (Self::Avnera, Some(3), &[Power, Timeout, SideLevel]),
             0x521 => (Self::Kraken(Some(4)), Some(3), &[Light, Cosplay]),
             0x526 => (Self::Kraken(None), Some(3), &[Light]),
             0x537 => (Self::Kraken(Some(15)), Some(3), &[Light]),
             // The base class reads region 1 by default. Explicitly write
             // that same region, never the all-regions write default.
-            0x533 => (Self::Kraken(Some(1)), Some(3), &[Light, Haptic]),
+            0x533 => (
+                Self::Kraken(Some(1)),
+                Some(3),
+                &[Light, Haptic, Sidetone, SideLevel],
+            ),
             0x554 => (Self::Kraken(Some(1)), Some(3), &[Light, Cosplay]),
-            0x549 | 0x56d => (Self::Kraken(Some(1)), Some(3), &[Light]),
+            0x549 => (
+                Self::Kraken(Some(1)),
+                Some(3),
+                &[Light, Sidetone, SideLevel],
+            ),
+            0x56d => (Self::Kraken(Some(1)), Some(3), &[Light]),
             0x539 | 0x53a => (
                 Self::Mxic(1),
                 Some(3),
@@ -770,6 +784,9 @@ impl Session {
             "This receiver does not support that sound control"
         );
         let io = self.io.as_mut();
+        if monitor::handles(self.pid, setting) {
+            return monitor::read(self.pid, io)?.field(setting);
+        }
         Ok(match self.device {
             Device::Kraken(_) if self.pid == 0x533 && setting == Setting::Haptic => {
                 hyper_sense(io, None)?.context("Missing haptic reading")?
@@ -867,6 +884,9 @@ impl Session {
                 && self.baseline.contains(&(setting, c.previous)),
             "Read sound controls again"
         );
+        if monitor::handles(self.pid, setting) {
+            return monitor::apply(self.pid, self.io.as_mut(), &self.baseline, setting, c.next);
+        }
         ensure!(
             self.read(setting)? == c.previous,
             "Sound setting changed. Read again"
@@ -986,15 +1006,31 @@ pub(super) fn open_selected(
         bank: None,
     };
     let mut rows = vec![];
+    let mut monitor = None;
     for &s in fields {
         if !selected(Control::Sound(s)) {
             continue;
         }
-        let result = session.read(s);
-        if let Ok(v) = result {
-            session.baseline.push((s, v));
-        }
-        rows.push((Control::Sound(s), result.map_err(|e| format!("{e:#}"))));
+        let result = if monitor::handles(p.pid, s) {
+            // Both Kraken controls share a packet. Pin its sibling even
+            // when restoring a single selected field after a reconnect.
+            let state = monitor.get_or_insert_with(|| {
+                let value =
+                    monitor::read(p.pid, session.io.as_mut()).map_err(|e| format!("{e:#}"))?;
+                value.record(&mut session.baseline);
+                Ok::<_, String>(value)
+            });
+            state
+                .clone()
+                .and_then(|v| v.field(s).map_err(|e| format!("{e:#}")))
+        } else {
+            let result = session.read(s);
+            if let Ok(v) = result {
+                session.baseline.push((s, v));
+            }
+            result.map_err(|e| format!("{e:#}"))
+        };
+        rows.push((Control::Sound(s), result));
     }
     if p.pid == 0x555 && selected(Control::PlaybackEq) {
         let live = with_eq(session.io.as_mut(), |eq| bands::read(eq));

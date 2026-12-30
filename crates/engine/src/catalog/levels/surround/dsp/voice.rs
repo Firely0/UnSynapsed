@@ -3,6 +3,40 @@
 use super::super::voice::Plan;
 use super::{Pair, clean, headphones::Tone};
 
+/// Trip after ten consecutive loud 20 ms windows. A brief consonant or
+/// device click should not stop monitoring. No endpoint queries here.
+pub(super) struct Feedback {
+    window: u32,
+    count: u32,
+    energy: f32,
+    loud: u8,
+}
+impl Feedback {
+    pub(super) fn new(rate: u32) -> Self {
+        Self {
+            window: (rate / 50).max(1),
+            count: 0,
+            energy: 0.,
+            loud: 0,
+        }
+    }
+
+    pub(super) fn tripped(&mut self, sample: f32) -> bool {
+        self.energy += sample * sample;
+        self.count += 1;
+        if self.count >= self.window {
+            if self.energy >= 0.25 * 0.25 * self.window as f32 {
+                self.loud = self.loud.saturating_add(1);
+            } else {
+                self.loud = 0;
+            }
+            self.count = 0;
+            self.energy = 0.;
+        }
+        self.loud >= 10
+    }
+}
+
 pub(super) struct Monitor {
     rate: f32,
     plan: Plan,

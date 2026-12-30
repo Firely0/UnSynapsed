@@ -6,6 +6,7 @@ pub(super) struct Script {
     inputs: VecDeque<Vec<u8>>,
     writes: VecDeque<Vec<u8>>,
     pending: VecDeque<Vec<u8>>,
+    fail_after_write: Option<Vec<u8>>,
 }
 impl Script {
     pub(super) fn expect(&mut self, frame: &[u8], len: usize) {
@@ -51,6 +52,14 @@ impl Reports for Script {
     }
     fn output(&mut self, data: &[u8]) -> Result<()> {
         assert_eq!(self.writes.pop_front().expect("unexpected write"), data);
+        if self
+            .fail_after_write
+            .as_ref()
+            .is_some_and(|prefix| data.starts_with(prefix))
+        {
+            self.fail_after_write = None;
+            bail!("simulated timeout")
+        }
         Ok(())
     }
     fn input(&mut self, timeout: i32) -> Result<Vec<u8>> {
@@ -852,5 +861,130 @@ fn lighting_handoff_skips_headset_brightness_and_stored_effects() {
             result.unwrap_err().to_string(),
             crate::catalog::scenes::MANAGEMENT_DISABLED
         );
+    }
+}
+
+impl Script {
+    fn avnera_sidetone(&mut self, gain: i8) {
+        self.avnera_link(1);
+        self.expect(&[255, 10, 0, 253, 4, 0, 241, 5, 129, 96, 180, 1], 64);
+        self.respond(
+            &[255, 10, 0, 254, 0, 4, 31, 5, 129, 96, 180, gain as u8],
+            64,
+        );
+        if (-64..=-18).contains(&gain) {
+            self.avnera_link(1);
+        }
+    }
+    fn krystal_sidetone(&mut self, on: bool, level: u8) {
+        self.expect(&[112, 129], 37);
+        self.respond(&[113, 129, 1, on as u8, level], 37);
+    }
+}
+
+#[test]
+fn avnera_sidetone_checks_signed_range_link_and_confirmation() -> Result<()> {
+    use Value::MonitorLevel;
+    for (pid, max) in [(0x51a, 44), (0x51c, 44), (0x51e, 44), (0x528, 46)] {
+        let mut io = Script::default();
+        io.avnera_sidetone(-64);
+        io.expect(&[255, 10, 0, 255, 4, 14, 241, 5, 1, 4, 0, 192 + max], 64);
+        io.avnera_sidetone(-64 + max as i8);
+        io.fail_after_write = Some(vec![255, 10, 0, 255]);
+        io.run(pid, Setting::SideLevel, MonitorLevel(0), MonitorLevel(max))?;
+    }
+    let mut io = Script::default();
+    io.avnera_link(0);
+    assert!(monitor::read(0x51c, &mut io).is_err());
+    let mut io = Script::default();
+    io.avnera_sidetone(-65);
+    assert!(monitor::read(0x51e, &mut io).is_err());
+    let mut io = Script::default();
+    io.avnera_sidetone(-19);
+    io.inputs.pop_back();
+    io.writes.pop_back();
+    assert!(monitor::read(0x51a, &mut io).is_err());
+    let mut io = Script::default();
+    io.avnera_sidetone(-42);
+    assert!(
+        io.run(0x528, Setting::SideLevel, MonitorLevel(0), MonitorLevel(15))
+            .is_err()
+    );
+    let mut io = Script::default();
+    io.avnera_sidetone(-42);
+    io.expect(&[255, 10, 0, 255, 4, 14, 241, 5, 1, 4, 0, 192], 64);
+    io.avnera_sidetone(-42);
+    assert!(
+        io.run(0x51a, Setting::SideLevel, MonitorLevel(22), MonitorLevel(0))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn krystal_sidetone_preserves_both_fields_and_rechecks_lost_ack() -> Result<()> {
+    let baseline = [
+        (Setting::Sidetone, Value::Toggle(false)),
+        (Setting::SideLevel, Value::MonitorLevel(30)),
+    ];
+    for pid in [0x533, 0x549] {
+        for (field, value, on, level) in [
+            (Setting::Sidetone, Value::Toggle(true), true, 30),
+            (Setting::SideLevel, Value::MonitorLevel(87), false, 87),
+        ] {
+            let mut io = Script::default();
+            io.krystal_sidetone(false, 30);
+            io.expect(&[112, 1, 1, on as u8, level], 37);
+            io.krystal_sidetone(on, level);
+            io.fail_after_write = Some(vec![112, 1]);
+            Session {
+                pid,
+                device: Device::route(pid)?.0,
+                io: Box::new(io),
+                bank: None,
+                baseline: baseline.to_vec(),
+            }
+            .apply(Change {
+                pid,
+                control: Control::Sound(field),
+                previous: baseline[usize::from(!on)].1,
+                next: value,
+            })?;
+        }
+    }
+    let update = |io: &mut Script| {
+        monitor::apply(0x533, io, &baseline, Setting::Sidetone, Value::Toggle(true))
+    };
+    let mut io = Script::default();
+    io.krystal_sidetone(false, 90);
+    assert!(update(&mut io).is_err());
+    let mut io = Script::default();
+    io.krystal_sidetone(false, 30);
+    io.expect(&[112, 1, 1, 1, 30], 37);
+    io.krystal_sidetone(true, 73);
+    assert!(update(&mut io).is_err());
+    Ok(())
+}
+
+#[test]
+fn sidetone_rejects_unrelated_or_ambiguous_packets() {
+    for bad in [
+        &[113, 129, 1, 1][..],
+        &[113, 129, 1, 2, 90],
+        &[113, 129, 1, 1, 101],
+        &[113, 128, 1, 1, 5],
+        &[97, 129, 1, 1, 5],
+    ] {
+        let mut io = Script::default();
+        io.expect(&[112, 129], 37);
+        io.respond(bad, bad.len());
+        assert!(monitor::read(0x549, &mut io).is_err());
+    }
+    let mut io = Script::default();
+    io.pending.push_back(vec![113, 129, 1, 1, 40]);
+    assert!(monitor::read(0x533, &mut io).is_err());
+    for pid in [0x521, 0x527, 0x529, 0x554, 0x560, 0x56d, 0x59f, 0x5b6] {
+        assert!(!monitor::handles(pid, Setting::SideLevel));
+        assert!(monitor::read(pid, &mut io).is_err());
     }
 }
