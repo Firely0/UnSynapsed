@@ -313,6 +313,38 @@ fn soundbar(pid: u16) -> (Link, Rc<RefCell<State>>, Equalizer) {
 }
 
 #[test]
+fn soundbar_reconnect_uses_one_selector_and_never_replays_observed_gains() -> Result<()> {
+    use crate::catalog::restore::Request;
+    for pid in [PRO, X] {
+        let (mut link, state, original) = soundbar(pid);
+        let mut selected = original;
+        selected.preset = Bank::Custom;
+        let recall = |link: &mut Link| {
+            Request::exercise_speaker_restore(
+                link,
+                Value::SoundbarEq(original),
+                Value::SoundbarEq(selected),
+            )
+        };
+        // Include the Pro's 49 and 50 registers, both displayed as zero.
+        let fresh = if pid == PRO { [49; 10] } else { [7; 10] };
+        state.borrow_mut().bands = fresh;
+        assert_eq!(recall(&mut link)?, 1);
+        assert_eq!(recall(&mut link)?, 0);
+        assert_eq!(state.borrow().writes, [vec![2, 8, 2, 0, 16]]);
+        assert_eq!(state.borrow().bands, fresh);
+        state.borrow_mut().preset = 1;
+        state.borrow_mut().fault = Some(Fault::EditOnSelect);
+        assert!(recall(&mut link).is_err());
+        let s = state.borrow();
+        assert_eq!(s.writes.len(), 2);
+        assert_eq!(s.writes[1], [2, 8, 2, 0, 16]);
+        assert_eq!(s.bands[0], fresh[0] + 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn soundbar_reports_match_each_selector_scale_and_preset() -> Result<()> {
     for (pid, bank, limit, scale) in [(PRO, 0, 12, 100), (X, 1, 10, 10)] {
         let (mut link, state, mut old) = soundbar(pid);

@@ -9,7 +9,9 @@ use crate::{
 
 fn approval(pid: u16, c: Control, v: restore::Target) -> String {
     match v {
-        restore::Target::Setting(value) => reading(pid, c, value),
+        restore::Target::Setting(value)
+        | restore::Target::Speaker(restore::SpeakerEq::Bands(value)) => reading(pid, c, value),
+        restore::Target::Speaker(restore::SpeakerEq::Preset(bank)) => tr(bank.label()).to_owned(),
         restore::Target::Equalizer { enabled, preset } => enabled
             .map(Value::Toggle)
             .into_iter()

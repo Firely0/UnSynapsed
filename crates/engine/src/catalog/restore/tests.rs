@@ -1,4 +1,7 @@
 use super::*;
+
+mod speaker_recall;
+
 const HAPTIC: Control = Control::Sound(sound::Setting::Haptic);
 fn nari() -> Unit {
     Unit::new(0x51a, b"headset", 1)
@@ -431,7 +434,7 @@ fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
         let saved = &book[&unit.folder()].profiles["Gaming"];
         Request::new(unit, saved, None).unwrap().fields[0]
             .1
-            .resolve(control, live)
+            .resolve(unit.pid, control, live)
     };
     confirm(&mut book, bank(7, 1, true), bank(7, 1, false));
     assert_eq!(resolve(&book, bank(8, 2, true))?, bank(8, 2, false));
@@ -466,7 +469,7 @@ fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
         enabled: Some(false),
         preset: None,
     };
-    assert_eq!(obsolete.resolve(control, current)?, current);
+    assert_eq!(obsolete.resolve(unit.pid, control, current)?, current);
     Ok(())
 }
 #[test]

@@ -115,6 +115,72 @@ fn active_slot_and_reconnect_review_need_the_same_unit_and_profile() {
 }
 
 #[test]
+fn speaker_reconnect_review_lists_only_the_confirmed_selector_or_bands() {
+    use crate::catalog::{
+        Change,
+        speakers::{leviathan, presets::Bank, v2},
+    };
+    for pid in [leviathan::PRO, leviathan::X, v2::PRO] {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(pid, b"first", 1);
+        let (mut app, script) = editor(&Context::default(), &dir, unit);
+        app.open_product(pid);
+        let value = |preset, n| {
+            if pid == v2::PRO {
+                Value::NommoEq(v2::Equalizer {
+                    preset,
+                    bands: [n as i8; 10],
+                })
+            } else {
+                Value::SoundbarEq(
+                    leviathan::Equalizer::from_registers(pid, preset, [n; 10]).unwrap(),
+                )
+            }
+        };
+        let control = Control::PlaybackEq;
+        let game = value(Bank::Game, 3);
+        let recall = value(Bank::Custom, 3);
+        let edited = value(Bank::Custom, 7);
+        for (previous, next) in [(game, recall), (recall, edited)] {
+            let rows = vec![(control, Ok(next))];
+            read(&mut app, pid, rows.clone());
+            app.save_restore_settings(|book| {
+                restore::Edit::new(
+                    unit,
+                    "Default".into(),
+                    Change {
+                        pid,
+                        control,
+                        previous,
+                        next,
+                    },
+                )
+                .unwrap()
+                .confirm(&rows, book);
+            });
+            let report = Report::new(&app, &owner(&app, pid));
+            assert_eq!(count(&report, Filter::Reconnect), 1);
+            let row = report.rows.iter().find(|r| r.reconnect.is_some()).unwrap();
+            let label = row.reconnect.as_deref().unwrap();
+            if next == recall {
+                assert_eq!(label, tr("Custom"));
+            } else {
+                assert_eq!(label, crate::ui::hardware::reading(pid, control, edited));
+                assert_ne!(label, tr("Custom"));
+            }
+        }
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"other", 2));
+        assert_eq!(
+            count(&Report::new(&app, &owner(&app, pid)), Filter::Reconnect),
+            0
+        );
+        assert!(script.next_request().is_none());
+    }
+}
+
+#[test]
 fn device_approval_is_independent_of_the_profile_and_can_be_paused() {
     let (p, c) = PRODUCTS
         .values()

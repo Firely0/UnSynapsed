@@ -59,7 +59,7 @@ pub(in crate::catalog) fn set_timeout(l: &mut Link, seconds: u16) -> Result<()> 
 // The Pro's live selector accepts Default and recalls Custom as 0x10.
 // The V2 still uses Synapse's profile 1 and has no confirmed Default
 // selector. The X uses profile zero but swaps Music and Movie.
-fn selector(pid: u16, preset: Bank) -> Option<[u8; 2]> {
+pub(in crate::catalog) fn selector(pid: u16, preset: Bank) -> Option<[u8; 2]> {
     use Bank::*;
     Some(match (pid, preset) {
         (PRO | X, Default) => [0, 0],

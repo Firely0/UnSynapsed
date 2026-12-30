@@ -82,6 +82,10 @@ pub struct Equalizer {
     raw: [u8; 10],
 }
 impl Equalizer {
+    pub(in crate::catalog) fn valid(self, pid: u16) -> bool {
+        Self::from_registers(pid, self.preset, self.raw) == Some(self)
+    }
+
     pub fn from_registers(pid: u16, preset: Bank, raw: [u8; 10]) -> Option<Self> {
         let model = Model::of(pid)?;
         raw.iter()

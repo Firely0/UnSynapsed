@@ -267,6 +267,35 @@ const FLAT: [i8; 10] = [0; 10];
 const CURVE: [i8; 10] = [-12, 12, -1, 1, 0, 2, 3, -4, -5, 6];
 
 #[test]
+fn nommo_reconnect_preserves_new_custom_registers_on_each_transport() -> Result<()> {
+    use crate::catalog::restore::Request;
+    for pid in [PRO, V2, X] {
+        let (mut link, state) = fake(pid);
+        let selected = if pid == PRO {
+            Bank::Custom
+        } else {
+            Bank::Music
+        };
+        let resume = |link: &mut Link| {
+            Request::exercise_speaker_restore(link, value(Bank::Game, FLAT), value(selected, FLAT))
+        };
+        let fresh = CURVE.map(|n| (12 + n) as u8);
+        state.borrow_mut().bands = fresh;
+        assert_eq!(resume(&mut link)?, usize::from(pid != X));
+        assert_eq!(resume(&mut link)?, 0);
+        let writes = state.borrow().writes();
+        match pid {
+            PRO => assert_eq!(writes, [vec![2, 8, 2, 0, 16]]),
+            V2 => assert_eq!(writes, [vec![2, 8, 2, 1, 2]]),
+            X => assert!(writes.is_empty()),
+            _ => unreachable!(),
+        }
+        assert_eq!(state.borrow().bands, fresh);
+    }
+    Ok(())
+}
+
+#[test]
 fn selector_and_ten_bands_round_trip_with_model_specific_reports() -> Result<()> {
     for (pid, tx, profile, music, movie) in
         [(PRO, 31, 0, 2, 3), (V2, 31, 1, 2, 3), (X, 63, 0, 3, 2)]

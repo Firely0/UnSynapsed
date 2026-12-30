@@ -20,15 +20,27 @@ use std::sync::{
 };
 
 mod scope;
+mod speaker;
 pub mod wireless;
 pub use scope::{
     audio_setting, device_setting, eligible, firmware_profiles, firmware_setting, headset,
     multi_slot, supported,
 };
 
+// A successful selector change can include ten untouched registers
+// in its readback. Only a confirmed band edit may restore those gains.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeakerEq {
+    Preset(super::speakers::presets::Bank),
+    Bands(Value),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Setting(Value),
+    // Resolved from Saved.speaker_eq, never serialized inside values.
+    #[serde(skip)]
+    Speaker(SpeakerEq),
     // The switch and the preset are independent edits in the EQ editor.
     Equalizer {
         enabled: Option<bool>,
@@ -36,9 +48,17 @@ pub enum Target {
     },
 }
 impl Target {
-    fn resolve(self, control: Control, current: Value) -> Result<Value> {
+    fn resolve(self, pid: u16, control: Control, current: Value) -> Result<Value> {
         match self {
             Self::Setting(value) => Ok(value),
+            Self::Speaker(SpeakerEq::Preset(bank)) => speaker::select(pid, control, bank, current),
+            Self::Speaker(SpeakerEq::Bands(value)) => {
+                ensure!(
+                    control == Control::PlaybackEq && speaker::custom(pid, value),
+                    "Invalid Custom equalizer bands"
+                );
+                Ok(value)
+            }
             Self::Equalizer { enabled, preset } => {
                 let (Control::PlaybackEq, Value::BandEq(live)) = (control, current) else {
                     anyhow::bail!("Unexpected headset equalizer");
@@ -57,6 +77,9 @@ impl Target {
 pub struct Saved {
     pub paused: bool,
     pub values: BTreeMap<String, Target>,
+    // Older releases cannot deserialize new Target tags inside values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_eq: Option<SpeakerEq>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<live::ConfirmedButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +116,7 @@ impl Saved {
                 {
                     return None;
                 }
-                let target = *self.values.get(&setting_key(c))?;
+                let target = speaker::checked(pid, c, self)?;
                 match (c, target) {
                     // Only the host's automatic latency rule can resume.
                     (
@@ -219,15 +242,19 @@ impl Edit {
         if !c.previous.app_rule() || c.next.app_rule() {
             return;
         }
+        self.revoke(book, |target| target == Target::Setting(c.previous));
+    }
+
+    fn revoke(&self, book: &mut Book, matches: impl Fn(Target) -> bool) {
         let Some(d) = book
             .get_mut(&self.unit.folder())
             .filter(|d| d.pid == self.unit.pid)
         else {
             return;
         };
-        let key = setting_key(c.control);
+        let key = setting_key(self.change.control);
         let remove = |saved: &mut Saved| {
-            if saved.values.get(&key) == Some(&Target::Setting(c.previous)) {
+            if saved.values.get(&key).copied().is_some_and(&matches) {
                 saved.values.remove(&key);
             }
         };
@@ -251,6 +278,16 @@ impl Edit {
             && !device_setting(self.unit.pid, control)
             && self.slot.is_none()
         {
+            return;
+        }
+        // The older speaker protocol reports Custom gains only after
+        // recall. Retire a superseded selection without saving an upload.
+        if matches!(
+            self.change.next,
+            Value::SpeakerEq(super::speakers::Curve::RecallCustom)
+        ) && self.change.readback(rows) == super::Readback::Confirmed
+        {
+            self.revoke(book, |_| true);
             return;
         }
         if !self
@@ -360,10 +397,17 @@ impl Edit {
                         preset
                     },
                 }
+            } else if control == Control::PlaybackEq {
+                speaker::confirmed(self.unit.pid, self.change.previous, target)
             } else {
                 Target::Setting(target)
             };
-        saved.values.insert(key, confirmed);
+        if let Target::Speaker(approval) = confirmed {
+            saved.values.remove(&key);
+            saved.speaker_eq = Some(approval);
+        } else {
+            saved.values.insert(key, confirmed);
+        }
     }
 }
 
@@ -891,7 +935,7 @@ impl Request {
             {
                 continue;
             }
-            let target = target.resolve(control, previous)?;
+            let target = target.resolve(pid, control, previous)?;
             // Repair only the observed firmware reset, never another color,
             // an off state, a custom stream or a newly discovered region.
             if self.wake_color
