@@ -420,11 +420,38 @@ fn additional(p: &Product) -> Value {
     result
 }
 
+/// Count transports once each, even when they share a dashboard entry.
+/// Separate session actions may change a device without saving a setting.
+#[derive(Default, serde::Serialize)]
+struct ConnectionCounts {
+    total: usize,
+    writable: usize,
+    separate_actions_only: usize,
+    readings_only: usize,
+    without_hardware: usize,
+}
+
+impl ConnectionCounts {
+    fn record(&mut self, p: &Product) {
+        self.total += 1;
+        if p.can_write() {
+            self.writable += 1;
+        } else if !session_actions(p).is_empty() {
+            self.separate_actions_only += 1;
+        } else if p.has_hardware() {
+            self.readings_only += 1;
+        } else {
+            self.without_hardware += 1;
+        }
+    }
+}
+
 pub fn report() -> Value {
     let mut rows = vec![];
     let mut devices = 0;
     let mut writable = 0;
     let mut actions = 0;
+    let mut connections = ConnectionCounts::default();
     for (&model, layout) in LAYOUTS.iter() {
         let variants = PRODUCTS
             .values()
@@ -443,6 +470,9 @@ pub fn report() -> Value {
         writable += usize::from(can_write);
         actions +=
             usize::from(can_write || variants.iter().any(|p| !session_actions(p).is_empty()));
+        for p in &variants {
+            connections.record(p);
+        }
         let memory = catalog::onboard::MODELS[&model];
         let mut addresses = std::collections::BTreeMap::new();
         let mut excluded = vec![];
@@ -524,6 +554,7 @@ pub fn report() -> Value {
         "read_only_models": devices - writable,
         "hardware_paths": devices,
         "models_with_commands_including_sessions": actions,
+        "dashboard_connections": connections,
         "without_hardware": rows.len() - devices,
         "shared_ids": shared_ids,
         "legacy_software_snap_tap": legacy_software_snap_tap,
@@ -1066,6 +1097,27 @@ mod tests {
         assert_eq!(
             v["hardware_paths"].as_u64().unwrap(),
             v["writable_models"].as_u64().unwrap() + v["read_only_models"].as_u64().unwrap()
+        );
+        let counts = &v["dashboard_connections"];
+        let routes = rows
+            .iter()
+            .flat_map(|r| r["connections"].as_array().unwrap());
+        assert_eq!(counts["total"], routes.clone().count());
+        assert_eq!(
+            counts["writable"],
+            routes.clone().filter(|c| c["writable"] == true).count()
+        );
+        assert_eq!(
+            counts["without_hardware"],
+            routes.filter(|c| c["hardware"] == false).count()
+        );
+        #[cfg(any(windows, target_os = "linux"))]
+        assert_eq!(
+            counts,
+            &json!({
+                "total": 489, "writable": 440, "separate_actions_only": 3,
+                "readings_only": 2, "without_hardware": 44
+            })
         );
         for x in rows {
             let connections = x["connections"].as_array().unwrap();

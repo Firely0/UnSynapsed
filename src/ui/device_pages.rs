@@ -392,9 +392,12 @@ impl App {
             on,
         );
         let a = o + vec2(0., 187.);
+        let sleep_label = self.session_power_label();
+        // Leave the full idle slider scale above the final checkbox.
+        let off_height = if sleep_label.is_some() { 258. } else { 224. };
         let title = panel_at(
             ui,
-            rect(a, 0., 0., 600., 224.),
+            rect(a, 0., 0., 600., off_height),
             tr("SWITCH OFF LIGHTING"),
             tr("Lighting rules run while UnSynapsed is open."),
         );
@@ -405,7 +408,6 @@ impl App {
             a.x + 560. - at.x,
             "lighting-rule-backend",
         );
-        let sleep_label = self.session_power_label();
         let p = &mut self.p.options;
         check(
             ui,
@@ -433,7 +435,7 @@ impl App {
             p.minutes = minutes;
         }
         if let Some(label) = sleep_label {
-            check(ui, a + vec2(40., 174.), tr(label), &mut p.sleep_off);
+            check(ui, a + vec2(40., 210.), tr(label), &mut p.sleep_off);
         }
         let a = o + vec2(620., 0.);
         panel_at(
@@ -1105,6 +1107,22 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
                 && let Some(label) = app.session_power_label()
             {
                 assert!(labels.contains(&tr(label)), "{} {label}", language.code());
+                let bounds_for = |value: &str| {
+                    frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.text() == value => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap()
+                };
+                assert!(
+                    bounds_for("15").bottom() + 4. <= bounds_for(tr(label)).top(),
+                    "{language:?}"
+                );
             }
             if app.online || app.desk.advanced {
                 for &(_, name) in route(DOCK).model.zones {

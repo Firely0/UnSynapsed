@@ -180,6 +180,7 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
     );
     hint.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
+        ui.add_space(5.);
         ui.label(if direct {
             tr("Adjust lift-off range (LOD) directly or save a level for each mat.")
         } else {
@@ -708,7 +709,7 @@ impl App {
             || self.confirmation.is_some();
         scroll_page(ui, (owner, "mat-calibration"), |ui| {
             Frame::new()
-                .inner_margin(Margin::symmetric(20, 0))
+                .inner_margin(Margin::symmetric(20, 5))
                 .show(ui, |ui| {
                     // This dedicated panel bypasses the generic settings footer,
                     // including its read and retry controls.
@@ -1049,6 +1050,41 @@ mod tests {
             Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn thai_accents_clear_the_top_of_the_page_and_mat_banner() {
+        use crate::i18n::Language;
+        let old = Language::current();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        Language::Thai.activate();
+        crate::ui::style::configure(&ctx);
+        let mouse = &PRODUCTS[&0x46];
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                ..Default::default()
+            },
+            |ui| {
+                app.surface_page(ui, mouse, surfaces::spec(mouse.model).unwrap());
+            },
+        );
+        for key in [
+            "Editing this profile locally.",
+            "Choose Add a Surface or select a saved mat to adjust lift-off range (LOD).",
+        ] {
+            assert!(
+                frame.shapes.iter().any(|s| {
+                    matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == tr(key)
+                        && t.visual_bounding_rect().top() >= s.clip_rect.top() - 1.)
+                }),
+                "{key}"
+            );
+        }
+        old.activate();
     }
 
     #[test]

@@ -2,6 +2,44 @@ use super::*;
 use crate::catalog::Value;
 
 #[test]
+fn localized_stage_actions_stay_inside_their_button_and_clear_of_the_counter() {
+    let old = Language::current();
+    let ctx = Context::default();
+    crate::ui::configure_fonts(&ctx);
+    for scale in [1., 1.5] {
+        ctx.set_pixels_per_point(scale);
+        for &language in Language::ALL {
+            language.activate();
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                for width in [330., 472., 560.] {
+                    let area = rect(Pos2::ZERO, 0., 0., width, 60.);
+                    for inline in [false, true] {
+                        let left = if inline {
+                            let inset = if width < 540. { 0. } else { 20. };
+                            inset
+                                + 32.
+                                + HEADER_SWITCH_GAP
+                                + text_width(ui, tr("Sensitivity Stages"), 14.)
+                                + 8.
+                        } else {
+                            0.
+                        };
+                        let (button, end, label) = stage_button(ui, area, left);
+                        assert!(left <= end, "{language:?} {width} {left} > {end}");
+                        assert!(area.contains_rect(button));
+                        assert!(button.width() >= text_width(ui, label, 13.) + 16.);
+                        if !inline || width >= 472. {
+                            assert_eq!(label, tr("+ Add stage"), "{language:?} {width}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+    old.activate();
+}
+
+#[test]
 fn captured_models_keep_their_grid_and_axis_capabilities_across_transports() {
     use std::collections::BTreeSet;
     let mut models = BTreeSet::new();

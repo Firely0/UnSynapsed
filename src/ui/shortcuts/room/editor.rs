@@ -209,7 +209,7 @@ impl App {
                 format!(
                     "{} · {} → {} → {}",
                     tr("Wi-Fi lights"),
-                    tr("App Shortcuts"),
+                    tr("App shortcuts"),
                     tr("Global shortcuts"),
                     tr("Edit")
                 ),

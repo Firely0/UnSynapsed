@@ -782,26 +782,31 @@ impl Product {
     }
 
     pub fn support(&self) -> String {
+        self.support_labels().join(" · ")
+    }
+
+    /// Keep each feature intact for translation. Some control names themselves contain " · ".
+    pub fn support_labels(&self) -> Vec<String> {
         if self.pid == emote::PID {
-            return "Microphone display".into();
+            return vec!["Microphone display".into()];
         }
         if switchblade::supported(self.pid) {
-            return "10 dynamic keys · Local assignments and macros · Key icons (115×115) · Trackpad LCD (800×480)".into();
+            return vec!["10 dynamic keys · Local assignments and macros · Key icons (115×115) · Trackpad LCD (800×480)".into()];
         }
         if self.controls.contains(&Control::PodBattery) {
-            return "Bluetooth · Battery · Command mode · Audio mode · Pairing".into();
+            return vec!["Bluetooth · Battery · Command mode · Audio mode · Pairing".into()];
         }
         if self.pid == vent::PWM && self.controls.contains(&Control::Vent(1)) {
-            return "Fan speed and duty · Manual control · Temperature curves".into();
+            return vec!["Fan speed and duty · Manual control · Temperature curves".into()];
         }
         if self.controls.is_empty() && onboard::spec(self.pid).is_some() {
-            return "Onboard profiles".into();
+            return vec!["Onboard profiles".into()];
         }
         if self.pid == 0x301 {
-            return "Hue Bridge · Local network".into();
+            return vec!["Hue Bridge · Local network".into()];
         }
         if room_lights::supported(self.pid) {
-            return "Wi-Fi lighting".into();
+            return vec!["Wi-Fi lighting".into()];
         }
         if crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid) {
             let mut labels = if self.pid == crate::pairing::HYPERPOLLING {
@@ -815,30 +820,32 @@ impl Product {
                 labels.push("Dedicated editor");
             }
             labels.extend(self.controls.iter().map(|c| c.label()));
-            return labels.join(" · ");
+            return labels.into_iter().map(str::to_owned).collect();
         }
         if self.dedicated() {
-            return "Dedicated editor".into();
+            return vec!["Dedicated editor".into()];
         }
         if self.controls.is_empty() && levels::standalone(self.pid) {
-            return levels::SYSTEM_AUDIO.into();
+            return vec![levels::SYSTEM_AUDIO.into()];
         }
         if self.controls.is_empty() && !onboard::bluetooth(self.pid) {
             let inputs = self.assignment_support();
-            return if self.controller_test_only()
-                || self.controller_mode_only() && gamepad::input::supported(self.pid)
-            {
-                "USB ID · Optional input test"
-            } else if inputs.local > 0 {
-                "Local assignments only"
-            } else if inputs.linked > 0 {
-                "Linked Games"
-            } else if inputs.offline > 0 {
-                "Edit assignments offline"
-            } else {
-                "Identification only"
-            }
-            .into();
+            return vec![
+                if self.controller_test_only()
+                    || self.controller_mode_only() && gamepad::input::supported(self.pid)
+                {
+                    "USB ID · Optional input test"
+                } else if inputs.local > 0 {
+                    "Local assignments only"
+                } else if inputs.linked > 0 {
+                    "Linked Games"
+                } else if inputs.offline > 0 {
+                    "Edit assignments offline"
+                } else {
+                    "Identification only"
+                }
+                .into(),
+            ];
         }
         let mut labels = self
             .controls
@@ -852,12 +859,13 @@ impl Product {
             })
             .collect::<Vec<_>>();
         if onboard::bluetooth(self.pid) {
+            labels.insert(0, "Bluetooth".into());
             labels.insert(
-                0,
+                1,
                 if onboard::MODELS[&self.model].slots > 1 {
-                    "Bluetooth · Profile switching"
+                    "Profile switching"
                 } else {
-                    "Bluetooth · Profile inventory"
+                    "Profile inventory"
                 }
                 .to_owned(),
             );
@@ -876,7 +884,7 @@ impl Product {
             labels.push("Local button playback".into());
             labels.push("Local macros".into());
         }
-        labels.join(" · ")
+        labels
     }
 }
 

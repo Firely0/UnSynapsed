@@ -113,11 +113,14 @@ fn studio_narrow(ui: &Ui) -> bool {
 // Egui can wrap just the slider track, leaving the value and caption
 // past the end of a toolbar. Reserve the whole row before laying it out.
 fn labeled_slider(ui: &mut Ui, slider: Slider<'_>, label: &str) -> Response {
-    let padding = 60. + ui.spacing().item_spacing.x * 2.;
+    // A wrapped row may have grown wider than the visible properties pane.
+    // Leave room for the editable percentage and the scrollbar as well.
+    let padding = 68. + ui.spacing().item_spacing.x * 2.;
     let label_width = text_width(ui, label, 14.) + 4.;
     let width = ui
         .max_rect()
         .width()
+        .min((ui.clip_rect().right() - ui.max_rect().left() - 4.).max(1.))
         .min(ui.spacing().slider_width + padding + label_width);
     let track = width - padding - label_width;
     let stacked = track < 72.;
@@ -1350,16 +1353,17 @@ mod tests {
         "Screen region",
     ];
 
-    fn panel_labels(target: Option<Kind>) -> std::collections::BTreeSet<String> {
+    fn panel_frame(target: Option<Kind>, width: f32) -> FullOutput {
         let ctx = Context::default();
-        let out = crate::ui::offscreen_frame(
+        crate::ui::style::configure(&ctx);
+        crate::ui::offscreen_frame(
             &ctx,
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 1800.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1800.))),
                 ..Default::default()
             },
             |ui| {
-                ui.set_width(300.);
+                ui.set_width(width);
                 if let Some(kind) = target {
                     let mut e = Editor::default();
                     let length = e.draft.length;
@@ -1380,7 +1384,34 @@ mod tests {
                     crate::ui::studio::ambient_panel_for_test(ui);
                 }
             },
-        );
+        )
+    }
+
+    #[test]
+    fn translated_gradient_values_fit_the_default_properties_panel() {
+        let old = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let frame = panel_frame(Some(Kind::Gradient), 234.);
+            for name in [tr("Shade"), "50", tr("Opacity")] {
+                let label = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().trim() == name => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (rect, clip) = label.unwrap_or_else(|| panic!("{language:?} {name:?}"));
+                assert!(
+                    clip.expand(1.).contains_rect(rect),
+                    "{language:?} {name:?} {rect:?} {clip:?}"
+                );
+            }
+        }
+        old.activate();
+    }
+
+    fn panel_labels(target: Option<Kind>) -> std::collections::BTreeSet<String> {
+        let out = panel_frame(target, 300.);
         out.shapes
             .iter()
             .filter_map(|s| match &s.shape {

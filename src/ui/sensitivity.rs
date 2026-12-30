@@ -457,6 +457,22 @@ pub(super) fn panel(ui: &mut Ui, o: Pos2, p: &mut Profile, ruler: Ruler) {
     );
 }
 
+/// Leave room for the stage count and the full translated button label.
+/// A switch beside the button can consume most of a narrow card.
+fn stage_button(ui: &Ui, area: Rect, left: f32) -> (Rect, f32, &'static str) {
+    let label = tr("+ Add stage");
+    let width = (text_width(ui, label, 13.) + 20.).max(107.);
+    let counter = text_width(ui, "5 / 5", 13.) + 22.;
+    let right = area.width() - 20.;
+    let (width, label) = if left + counter + width <= right {
+        (width, label)
+    } else {
+        (32., "+")
+    };
+    let button = rect(area.min, right - width, 2., width, 28.);
+    (button, right - width - counter, label)
+}
+
 fn rows(
     ui: &mut Ui,
     area: Rect,
@@ -475,47 +491,40 @@ fn rows(
     let multi = stages && p.disabled_stages.is_empty();
     let can_edit = stages && resizable;
     if can_edit {
-        if !two_way && !header_stages {
-            let inset = if compact { 0. } else { 20. };
-            let label_x = inset + 32. + HEADER_SWITCH_GAP;
+        let switch = !two_way && !header_stages;
+        let inset = if compact { 0. } else { 20. };
+        let label_x = inset + 32. + HEADER_SWITCH_GAP;
+        let after_switch = if switch {
+            label_x + text_width(ui, tr("Sensitivity Stages"), 14.) + 8.
+        } else {
+            0.
+        };
+        let (r, before_count, add_label) = stage_button(ui, area, after_switch);
+        if switch {
             label_at(ui, o, label_x, 16., tr("Sensitivity Stages"));
             let mut next = multi;
             toggle(ui, o + vec2(inset, 7.), "stages", &mut next);
-            if local {
-                let at = o + vec2(
-                    label_x + text_width(ui, tr("Sensitivity Stages"), 14.) + 8.,
-                    16.,
-                );
-                // Reserve the native counter and Add stage button positions.
-                let right = if next { width - 174. } else { width - 20. };
-                let room = o.x + right - at.x;
-                local_pid
-                    .map(crate::ui::style::FeatureDisclosure::stages)
-                    .unwrap_or(crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA)
-                    .show_compact(ui, at, room, "software-stages-note");
-            }
             if next != multi {
                 toggle_stages(p);
             }
         }
-        if header_stages && local {
-            let at = o + vec2(0., 16.);
+        if (switch || header_stages) && local {
+            let at = o + vec2(after_switch, 16.);
             let right = if p.disabled_stages.is_empty() {
-                width - 174.
+                before_count
             } else {
                 width - 20.
             };
             local_pid
                 .map(crate::ui::style::FeatureDisclosure::stages)
                 .unwrap_or(crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA)
-                .show_compact(ui, at, right, "software-stages-note");
+                .show_compact(ui, at, right - after_switch, "software-stages-note");
         }
         if p.disabled_stages.is_empty() {
             let n = p.stages.len();
-            let r = rect(o, width - 127., 2., 107., 28.);
             text(
                 ui,
-                o + vec2(width - 142., 16.),
+                r.left_center() - vec2(15., 0.),
                 Align2::RIGHT_CENTER,
                 format!("{n} / 5"),
                 13.,
@@ -535,14 +544,7 @@ fn rows(
             }
             ui.painter().rect_filled(r, 4, fill);
             border(ui, r, 4, if enabled { GREEN } else { EDGE });
-            text(
-                ui,
-                r.center(),
-                Align2::CENTER_CENTER,
-                tr("+ Add stage"),
-                13.,
-                color,
-            );
+            text(ui, r.center(), Align2::CENTER_CENTER, add_label, 13., color);
         }
     }
 

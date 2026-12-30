@@ -3313,9 +3313,8 @@ pub(super) fn connection_guide(ui: &mut Ui, p: &crate::catalog::Product) {
     if alternatives.is_empty() {
         return;
     }
-    if crate::catalog::onboard::bluetooth(p.pid) {
-        caption(ui, support_text(p));
-    }
+    // This can be the first line below the navigation bar. Leave room
+    // above the font ascent for stacked accents.
     let ids = alternatives.join(" / ");
     let text = match p.variant {
         "PS" | "Xbox" => trf!("Use PC mode to change settings. Select {0}.", ids),
@@ -3326,19 +3325,22 @@ pub(super) fn connection_guide(ui: &mut Ui, p: &crate::catalog::Product) {
         ),
         _ => trf!("To change device settings, use {0}.", ids),
     };
-    caption(ui, text);
+    let width = (ui.available_width() - 32.).clamp(1., 2. * 520. + CARD_COLUMN_GAP);
+    ui.add_space(12.);
+    centered_card_grid(ui, width, |ui| {
+        if crate::catalog::onboard::bluetooth(p.pid) {
+            caption(ui, support_text(p));
+        }
+        caption(ui, text);
+    });
 }
 
 fn support_text(p: &crate::catalog::Product) -> String {
-    let support = p.support();
     if Language::current() == Language::English {
-        return support;
+        return p.support();
     }
-    if tr(&support) != support {
-        return tr(&support).to_owned();
-    }
-    support
-        .split(" · ")
+    p.support_labels()
+        .iter()
         .map(|entry| match entry.strip_suffix(" (read only)") {
             Some(label) => trf!("{0} (read only)", tr(label)),
             None => tr(entry).to_owned(),
@@ -6196,6 +6198,25 @@ mod tests {
             .labels(|| assert!(browser.matches_catalog(p, "empfindlichkeit abgleichen")));
         Language::English
             .labels(|| assert!(!browser.matches_catalog(p, "empfindlichkeit abgleichen")));
+    }
+
+    #[test]
+    fn catalog_translates_complete_control_names_before_joining_them() {
+        for &language in Language::ALL {
+            language.labels(|| {
+                for p in PRODUCTS.values() {
+                    let summary = support_text(p);
+                    for label in p.support_labels() {
+                        let name = label.strip_suffix(" (read only)").unwrap_or(&label);
+                        assert!(
+                            summary.contains(tr(name)),
+                            "{language:?} {:04X} {name} · {summary}",
+                            p.pid
+                        );
+                    }
+                }
+            });
+        }
     }
 
     #[test]

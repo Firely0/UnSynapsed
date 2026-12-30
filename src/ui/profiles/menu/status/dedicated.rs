@@ -77,7 +77,7 @@ fn label(pid: u16, value: &Value) -> String {
         Cap(..) => tr("POLLING CAP"),
         Wheel(_) => tr("Scrolling Mode"),
         Modes(_) => tr("Scroll Wheel"),
-        Reel(_) => tr("Smart-Reel"),
+        Reel(_) => "Smart-Reel",
         Sensitivity(_) => tr("Smart-Reel sensitivity"),
         Acceleration(_) => tr("Scroll Acceleration"),
         Speed(_) => tr("Speed"),

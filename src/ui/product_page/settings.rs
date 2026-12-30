@@ -2119,8 +2119,14 @@ impl App {
         {
             self.offer_tutorial(guides::Topic::Dynamic, ui);
         }
-        if section == "OLED" && matches!(p.pid, 0x567 | 0x572) && self.hub_link(ui) {
-            return;
+        if section == "OLED" && matches!(p.pid, 0x567 | 0x572) {
+            let width = self.settings_page_width(p, section, ui.available_width());
+            let mut opened = false;
+            ui.add_space(16.);
+            centered_card_grid(ui, width, |ui| opened = self.hub_link(ui));
+            if opened {
+                return;
+            }
         }
         self.controller_tuning_test(ui, p, section);
         if section == "Customize" {

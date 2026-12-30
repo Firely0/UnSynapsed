@@ -558,11 +558,11 @@ impl App {
             ui.spacing_mut().item_spacing.y = 4.;
             let enabled = sensitivity::fly_enabled(self, p.model);
             let mut requested = enabled;
-            ui.horizontal_wrapped(|ui| {
+            crate::ui::style::header_row(ui, |ui| {
                 ui.add_enabled_ui(self.scene_ready(), |ui| {
                     field_switch(ui, &mut requested, tr("ON-THE-FLY SENSITIVITY"));
                 });
-                crate::ui::style::FeatureDisclosure::fly().show(ui);
+                crate::ui::style::FeatureDisclosure::fly().show_inline(ui);
             });
             if requested != enabled {
                 let mut next = self.library.clone();
@@ -1986,6 +1986,52 @@ mod tests {
         }
         assert!(app.global_links().is_empty());
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn fly_disclosure_wraps_before_the_card_help_button_in_all_languages() {
+        let old = Language::current();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        crate::ui::configure_fonts(&ctx);
+        for scale in [1., 1.5] {
+            ctx.set_pixels_per_point(scale);
+            for &language in Language::ALL {
+                language.activate();
+                for width in [330., 472.] {
+                    let mut help = Rect::NOTHING;
+                    let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(width);
+                        let right = ui.max_rect().right();
+                        crate::ui::style::begin_card_header(ui);
+                        app.software_fly_card(ui, &PRODUCTS[&0x59]);
+                        let y = crate::ui::style::finish_card_header(ui).unwrap();
+                        help = Rect::from_center_size(pos2(right - 10., y), Vec2::splat(20.));
+                    });
+                    let mut labels = Vec::new();
+                    for shape in frame.shapes {
+                        if let Shape::Text(t) = shape.shape {
+                            if [tr("Unofficial"), tr("Software-based")].contains(&t.galley.text()) {
+                                labels.push(t.visual_bounding_rect().center().y);
+                            }
+                            assert!(
+                                !t.visual_bounding_rect().intersects(help),
+                                "{language:?} {width} {}",
+                                t.galley.text()
+                            );
+                        }
+                    }
+                    assert_eq!(labels.len(), 2, "{language:?} {width}");
+                    if width >= 472. {
+                        assert!(
+                            (labels[1] - labels[0]).abs() < 6.,
+                            "{language:?} {labels:?}"
+                        );
+                    }
+                }
+            }
+        }
+        old.activate();
     }
 
     #[test]
