@@ -1258,11 +1258,18 @@ impl App {
                     "Use Customize to assign the ten dynamic keys. Display sends key icons and trackpad images over USB. Pictures are saved in your local profile and the display has no read-back.",
                 ),
             );
+        } else if !p.can_write() && !p.separate_actions().is_empty() {
+            let actions = p
+                .separate_actions()
+                .iter()
+                .map(|a| tr(a))
+                .collect::<Vec<_>>();
+            caption(ui, trf!("Hardware · {0}", actions.join(" · ")));
         } else if tabs.len() == 1 {
             if !crate::catalog::gamepad::input::supported(p.pid) {
                 caption(ui, tr("This connection supports identification only."));
             }
-        } else if p.has_hardware() {
+        } else if p.controls.iter().any(|c| !c.read_only()) {
             caption(
                 ui,
                 tr(
@@ -1349,7 +1356,14 @@ impl App {
                 .controls
                 .iter()
                 .filter(|c| c.tab_for(p.pid) == section)
-                .map(|c| tr(c.label()))
+                .map(|c| {
+                    let label = tr(c.label());
+                    if c.read_only() {
+                        trf!("{0} (read only)", label)
+                    } else {
+                        label.to_owned()
+                    }
+                })
                 .collect::<Vec<_>>();
             if !names.is_empty() {
                 caption(ui, trf!("Hardware · {0}", names.join(" · ")));
@@ -3775,6 +3789,48 @@ fn gaming_map_blocked(id: &str, keys: crate::game_input::blocking::Keys) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_connections_distinguish_reports_from_separate_actions() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let mut checked = Vec::new();
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.has_hardware() && !p.can_write())
+        {
+            app.product.select(p);
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.product_support(ui, p);
+            });
+            let labels = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !labels.contains("Live controls update the device"),
+                "{:04X} {labels}",
+                p.pid
+            );
+            if p.separate_actions().is_empty() {
+                assert!(labels.contains("(read only)"), "{:04X} {labels}", p.pid);
+            } else {
+                for action in p.separate_actions() {
+                    assert!(labels.contains(action), "{:04X} {labels}", p.pid);
+                }
+            }
+            checked.push(p.pid);
+        }
+        for pid in [0x278, 0x566, 0x5aa, 0xf1b, 0xf3c] {
+            assert!(checked.contains(&pid), "{pid:04X}");
+        }
+    }
 
     fn wheel_editor(ctx: &Context, pid: u16, readable: bool, choose_trigger: bool) -> App {
         let mut app = App::workspace(ctx);
