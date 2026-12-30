@@ -249,6 +249,14 @@ impl Rule {
             self.owner.verify(l)?;
             return Ok(None);
         }
+        self.sleep_check(l, state, true)
+    }
+    fn sleep_check(
+        &mut self,
+        l: &mut Link,
+        state: Ready,
+        mask: bool,
+    ) -> Result<Option<SleepCheck>> {
         let bank = self
             .owner
             .bank
@@ -261,7 +269,8 @@ impl Rule {
             charging: matches!(state, Ready::Docked),
             ..Default::default()
         };
-        if check.charging
+        if mask
+            && check.charging
             && let Some(effects) = &mut self.charging
         {
             effects.blank(l, &self.owner, &self.zones, &mut check);
@@ -500,6 +509,21 @@ impl Lighting {
         self.before_sleep = None;
         if !self.needs_sleep() {
             self.sleeping = false;
+            return Ok(());
+        }
+        // A resume and a fresh shutdown can arrive before one worker
+        // poll. Refresh only the evidence. A missed wake cannot authorize
+        // another blackout or prove that the previous write failed.
+        if self.sleeping && event == PowerEvent::Sleep {
+            if l.pid == DOCK
+                && let Some(r) = self
+                    .active
+                    .get_mut(&Target::Mouse)
+                    .filter(|r| r.options.sleep_off)
+                && let Ok(state @ (Ready::Docked | Ready::Connected)) = r.ready(l, Phase::Suspend)
+            {
+                self.before_sleep = r.sleep_check(l, state, false)?;
+            }
             return Ok(());
         }
         self.moved = None;

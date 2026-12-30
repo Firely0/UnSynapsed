@@ -1631,7 +1631,7 @@ impl Rules {
             }
             return Ok(());
         }
-        let (preparing, _delay) = match self.power_state(scenes, dedicated) {
+        let (preparing, delay) = match self.power_state(scenes, dedicated) {
             Ok(state) => state,
             Err(e) => {
                 self.desktop_preparing = false;
@@ -1643,7 +1643,10 @@ impl Rules {
         };
         // Keep the inhibitor through *both* sets of live writes. One
         // unresponsive device must not prevent the others from dimming.
-        if preparing != self.desktop_preparing {
+        // A queued wake followed by shutdown can leave the boolean
+        // unchanged. A fresh delay fd marks a new transition even then.
+        // Never interpose a stale wake between two dark states.
+        if preparing != self.desktop_preparing || delay.is_some() {
             self.desktop_preparing = preparing;
             if dedicated {
                 notify(if preparing {
@@ -2836,6 +2839,49 @@ mod tests {
             assert_eq!(events.last(), Some(&PowerEvent::Unavailable));
             assert!(!rules.power_preparing());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queued_wake_and_shutdown_refresh_the_sleep_reading_once_without_relighting() -> Result<()>
+    {
+        use crate::lighting::PowerEvent;
+        use std::{
+            io::{ErrorKind, Read},
+            os::unix::net::UnixStream,
+        };
+        let (monitor, send) = power::Monitor::simulated();
+        let mut rules = Rules {
+            power: Some(monitor),
+            ..Default::default()
+        };
+        let mut scenes = Bank::default();
+        let mut events = vec![];
+        for transition in 1..=2 {
+            if transition == 2 {
+                send.send(None)?;
+            }
+            let (fd, mut probe) = UnixStream::pair()?;
+            probe.set_nonblocking(true)?;
+            send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
+            rules.power_event(&mut scenes, false, true, |event| {
+                assert_eq!(
+                    probe.read(&mut [0]).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                events.push(event);
+            })?;
+            assert_eq!(probe.read(&mut [0])?, 0);
+            assert_eq!(events, vec![PowerEvent::Sleep; transition]);
+            rules.power_event(&mut scenes, false, true, |_| unreachable!())?;
+        }
+        send.send(None)?;
+        rules.power_event(&mut scenes, false, true, |e| events.push(e))?;
+        assert_eq!(
+            events,
+            [PowerEvent::Sleep, PowerEvent::Sleep, PowerEvent::Wake]
+        );
         Ok(())
     }
 

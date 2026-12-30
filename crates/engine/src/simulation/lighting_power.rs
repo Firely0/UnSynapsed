@@ -19,6 +19,8 @@ enum Change {
     ReloadAfterLostReply,
     ReloadAgain,
     ReloadAndSwitch,
+    CoalescedWake,
+    CoalescedSwitch,
     ColorBeforeMask,
     ColorBeforeRestore,
     NewEffect,
@@ -69,6 +71,11 @@ fn simulate(change: Change) -> Result<ResultLog> {
         if change == NewChild && s.changed {
             dev.paired = 0x00a8;
         }
+        if matches!(change, CoalescedWake | CoalescedSwitch) && s.waking && !s.changed {
+            s.changed = true;
+            dev.values
+                .insert((MOUSE, 15, 4, vec![0, 4]), vec![0, 4, 100]);
+        }
         dev.send(d)?;
         match (d[6], d[7]) {
             (0, 0xbb) => dev.reply = response(d, &[1]),
@@ -84,6 +91,7 @@ fn simulate(change: Change) -> Result<ResultLog> {
                                 | AfterMask
                                 | AfterRestore
                                 | ReloadAndSwitch
+                                | CoalescedSwitch
                         ));
                 dev.reply = response(d, &[if named { 2 } else { 1 }]);
             }
@@ -185,6 +193,12 @@ fn simulate(change: Change) -> Result<ResultLog> {
         }
         _ => result?,
     }
+    if matches!(change, CoalescedWake | CoalescedSwitch) {
+        let check = rules.before_sleep().unwrap();
+        assert_eq!((check.zero_levels, check.confirmed), (1, 1));
+        state.borrow_mut().waking = true;
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| unreachable!())?;
+    }
     if change == ReloadAgain {
         // A second transition has a fresh shutdown deadline. That does
         // not identify which controller reloaded the original level.
@@ -270,6 +284,25 @@ fn dock_reports_a_reloaded_level_without_repeating_the_zero() -> Result<()> {
         } else {
             let check = log.check.unwrap();
             assert_eq!((check.zero_levels, check.attempted), (0, 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_coalesced_wake_and_shutdown_can_only_refresh_the_mouse_reading() -> Result<()> {
+    for change in [Change::CoalescedWake, Change::CoalescedSwitch] {
+        let log = simulate(change)?;
+        assert_eq!(log.writes, [(4, 4, 0), (2, 4, 0)]);
+        assert_eq!(log.raw, 100);
+        if change == Change::CoalescedSwitch {
+            assert_eq!(log.check, None);
+        } else {
+            let check = log.check.unwrap();
+            assert_eq!(
+                (check.zero_levels, check.attempted, check.confirmed),
+                (0, 0, 0)
+            );
         }
     }
     Ok(())
