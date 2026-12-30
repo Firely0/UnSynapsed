@@ -78,6 +78,7 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 - Slot IDs and names can be reused. Verify macro metadata and events. Keep dedicated recovery in `crates/engine/src/device/flash.rs` separate from `crates/engine/src/catalog/onboard/macros.rs`. After [interrupted uploads](docs/guide.md#interrupted-onboard-writes), leave uncertain slots intact and report their IDs.
 - `product::preference_key` uses section, title and label text. Preserve storage keys and serialized IDs across renames or migrate them and test older files. Use `storage::persist_checked` under the file lock to catch concurrent edits.
 - Discover [installed macro libraries](docs/guide.md#supported-macro-sources) by path. Read contents only after selection. Treat files as untrusted data. Never launch a program, arm playback or write to hardware during import. Test installed libraries and exports for names, event order, delays, loops, profile references and repeated imports.
+- Read profiles, macros and linked files from one consistent snapshot. Rebuild selected names and dependencies from that snapshot. Never transfer activation permissions with an imported profile.
 
 ### Local integrations
 

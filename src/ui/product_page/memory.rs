@@ -19,6 +19,14 @@ pub(super) fn available(p: &Product) -> bool {
     storage::spec(p.pid).is_some() || storage::bluetooth(p.pid)
 }
 
+impl App {
+    pub(in crate::ui) fn reviewed_capacity(&self, pid: u16, slot: &Slot) -> Option<String> {
+        let inv = self.product.memory.inventory.as_ref()?;
+        (inv.pid == pid && inv.key(inv.active).as_ref().ok() == Some(slot))
+            .then(|| crate::ui::onboard::capacity(pid, inv.capacity, &inv.slots))
+    }
+}
+
 // Controller slots are factory presets. A gap in the reported IDs is not
 // an invitation to create a profile there, even below the highest ID.
 fn slot_rows(
@@ -518,6 +526,10 @@ impl Dialog {
         }
         let inv = self.inventory.as_ref()?;
         let set = lib.products.get(&p.model);
+        caption(
+            ui,
+            crate::ui::onboard::capacity(inv.pid, inv.capacity, &inv.slots),
+        );
         let local = set.map_or(tr("Default"), |s| s.selected.as_str());
         let wireless = storage::bluetooth(p.pid);
         if wireless {
@@ -665,6 +677,11 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
         review.source.name,
         review.slot
     ));
+    let inv = &review.inventory;
+    caption(
+        ui,
+        crate::ui::onboard::capacity(inv.pid, inv.capacity, &inv.slots),
+    );
     if let Some(label) = review.inventory.slots.get(&review.slot) {
         if label.is_empty() {
             ui.label(tr(
@@ -678,6 +695,7 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
             "Create a profile in this empty slot. Unspecified controls keep their initial values.",
         ));
     }
+    crate::ui::onboard::standalone_heading(ui);
     ui.label(trf!(
         "{0} assignments · {1} settings",
         review.key_count(),
@@ -776,7 +794,15 @@ mod tests {
         let listed = |pid| slot_rows(pid, 4, &slots).collect::<Vec<_>>();
         for pid in [0x0a74, 0x0a79, 0x1025] {
             assert_eq!(listed(pid), [(1, Some("Default")), (4, Some(""))]);
+            assert_eq!(
+                crate::ui::onboard::capacity(pid, 4, &slots),
+                "Controller presets · 2"
+            );
         }
+        assert_eq!(
+            crate::ui::onboard::capacity(0x00a7, 4, &slots),
+            "Free profile slots · 2 of 4"
+        );
         assert_eq!(
             listed(0x00a7),
             [(1, Some("Default")), (2, None), (3, None), (4, Some(""))]

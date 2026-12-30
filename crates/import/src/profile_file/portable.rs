@@ -2,6 +2,7 @@
 //! dependencies only. It cannot carry a slot claim or desktop shortcut.
 pub mod backup;
 mod keymaps;
+pub(super) mod sharing;
 use super::*;
 use crate::bindings::{Sequence, Step};
 use crate::catalog::Value;
@@ -536,6 +537,12 @@ impl Portable {
         Ok(())
     }
     fn dependencies(&self) -> Result<Vec<&Sequence>> {
+        self.resolve(self.profiles.iter().flat_map(Item::references))
+    }
+    fn resolve<'a>(
+        &'a self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<&'a Sequence>> {
         let mut index = BTreeMap::new();
         for m in &self.macros {
             ensure!(
@@ -544,7 +551,7 @@ impl Portable {
             );
         }
         let mut roots = Vec::new();
-        for name in self.profiles.iter().flat_map(Item::references) {
+        for name in names {
             roots.push(
                 *index
                     .get(name)
@@ -564,6 +571,7 @@ impl Portable {
                     return None;
                 }
                 item.omit(&c.omissions());
+                item.apply_sharing(&options.sharing);
                 if let Item::Controls(controls) = &mut item {
                     controls.omit_switches(c);
                     // Older exports can contain the source PID. Remove it
@@ -626,7 +634,7 @@ impl Portable {
             .as_millis();
         let out = dir.join(format!("profiles-{:04X}-{now}.unsynapsed", self.model));
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut temp, &self)?;
+        unsynapsed_base::storage::write_pretty_json(&mut temp, &self)?;
         temp.as_file().sync_all()?;
         ensure!(
             temp.as_file().metadata()?.len() <= LIMIT,

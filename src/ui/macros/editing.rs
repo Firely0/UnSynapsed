@@ -50,8 +50,7 @@ pub(super) fn write_organized_backup(
         macros: macros.to_vec(),
         ..Default::default()
     };
-    serde_json::to_writer_pretty(out, &lib)?;
-    Ok(())
+    crate::storage::write_pretty_json(out, &lib)
 }
 
 #[derive(Clone, Copy)]

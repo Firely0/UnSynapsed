@@ -72,7 +72,7 @@ impl Controls {
 }
 
 impl Choice {
-    fn keep_switch(&self, key: &str, action: Action) -> bool {
+    pub(super) fn keep_switch(&self, key: &str, action: Action) -> bool {
         !self
             .switches
             .iter()

@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use eframe::emath::GuiRounding;
 
+mod dashboard;
 mod language;
 #[cfg(any(test, target_os = "macos"))]
 pub(super) mod mac_permissions;
@@ -27,7 +28,7 @@ pub(super) struct Desktop {
     forward: Vec<Location>,
     arriving: bool,
     pub(super) positions: std::collections::BTreeMap<u16, product_page::Position>,
-    collapsed: [bool; 2],
+    arranging: bool,
     // A saved shortcut may point to a card inside a longer, scrollable page.
     reveal_card: Option<Screen>,
     pub message: Option<String>,
@@ -346,6 +347,7 @@ impl App {
             self.product.stop_previews();
             self.product.oled.leave();
             self.page = page;
+            self.desk.arranging = false;
             self.desk.assignment = false;
             self.desk.buttons.close();
             self.desk.more = false;
@@ -529,7 +531,7 @@ impl App {
         }
         for i in 0..3 {
             let b = rect(o, w - 144. + 48. * i as f32, 0., 48., 39.);
-            let res = hit(ui, b, ("window", i));
+            let res = self.window_button(hit(ui, b, ("window", i)), i, max);
             if res.hovered() {
                 ui.painter().rect_filled(
                     b,
@@ -991,28 +993,16 @@ impl App {
 
     pub(super) fn overview(&mut self, ui: &mut Ui) {
         let w = ui.available_width();
-        let tile = (w - 120.) / 4.;
         let o = ui.cursor().min;
-        let mut y = 14.;
-        let mut devices = device_tiles(&self.hardware);
-        devices.extend(
-            self.devices
-                .cards
-                .iter()
-                .map(|card| Tile::Unit(card.unit, card.pid)),
-        );
-        devices.extend(
-            self.wifi
-                .lights
-                .iter()
-                .enumerate()
-                .map(|(i, light)| Tile::Product(light.pid, Some(i))),
-        );
-        let modules: [Tile; MODULES.len()] = std::array::from_fn(Tile::Module);
+        let mut y = self.dashboard_toolbar(ui, o, w);
+        let board = dashboard::Board::new(self, w, ui.ctx().zoom_factor());
+        let tile = board.tile;
+        let columns = board.columns;
+        let mut change = None;
         for (section, label) in [tr("DEVICES"), tr("MODULES")].into_iter().enumerate() {
             let b = rect(o, 30., y, 160., 27.);
             let at = b.left_center() + vec2(5., 0.);
-            let open = !self.desk.collapsed[section];
+            let open = !self.dashboard_layout().collapsed[section];
             let d = if open { vec2(0., 3.) } else { vec2(3., 0.) };
             let e = vec2(d.y, -d.x) * 1.6;
             ui.painter().add(Shape::convex_polygon(
@@ -1021,18 +1011,18 @@ impl App {
                 Stroke::NONE,
             ));
             label_at(ui, o, 50., y + 13., label);
-            if hit(ui, b, label).clicked() {
-                self.desk.collapsed[section] = open;
+            let toggle = hit(ui, b, ("dashboard-section", section));
+            toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            if toggle.clicked() {
+                let mut next = self.dashboard_layout().clone();
+                next.collapsed[section] = open;
+                self.save_dashboard_layout(next);
             }
             y += 32.;
             if !open {
                 continue;
             }
-            let items = if section == 0 {
-                devices.as_slice()
-            } else {
-                modules.as_slice()
-            };
+            let items = &board.sections[section];
             if items.is_empty() {
                 let hint = if self.scan.is_some() {
                     tr("Scanning for devices…")
@@ -1043,16 +1033,18 @@ impl App {
                 y += 44.;
                 continue;
             }
-            for (slot, &item) in items.iter().enumerate() {
+            for (slot, card) in items.iter().enumerate() {
+                let item = card.tile;
                 let r = rect(
                     o,
-                    30. + (tile + 20.) * (slot % 4) as f32,
-                    y + (slot / 4) as f32 * 240.,
+                    30. + (tile + 20.) * (slot % columns) as f32,
+                    y + (slot / columns) as f32 * 240.,
                     tile,
                     220.,
                 );
-                let response = hit(ui, r, ("dashboard", item));
                 ui.painter().rect_filled(r, 5, PANEL);
+                let (response, movement) = board.response(ui, r, section, slot);
+                change = change.or(movement);
                 if response.hovered() {
                     border(ui, r, 5, GREEN);
                 }
@@ -1105,7 +1097,7 @@ impl App {
                         )
                     } else {
                         let name = product.map_or(tr("Unknown device"), |p| p.name);
-                        match items[slot] {
+                        match card.tile {
                             #[cfg(target_os = "linux")]
                             Tile::Raptor(index) => raptor_title(index),
                             _ => peer.map_or_else(|| name.to_uppercase(), |c| c.title()),
@@ -1120,6 +1112,7 @@ impl App {
                         },
                         |l| trf!("Saved Wi-Fi light · {0}", l.suffix()),
                     );
+                    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &title));
                     let image = card_content(
                         ui,
                         &response,
@@ -1147,8 +1140,11 @@ impl App {
                             GREEN,
                         );
                     }
-                    if response.clicked() {
-                        match items[slot] {
+                    if !board.arranging {
+                        card.pairing_menu(self, &response);
+                    }
+                    if !board.arranging && response.clicked() {
+                        match card.tile {
                             #[cfg(target_os = "linux")]
                             Tile::Raptor(index) => self.open_raptor(index),
                             Tile::Unit(unit, pid) => {
@@ -1172,6 +1168,9 @@ impl App {
                         ("macro", Screen::Macro),
                     ][i];
                     self.artwork.symbol(ui, icon, center, 101.);
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, true, tr(MODULES[i]))
+                    });
                     let title = ui.painter().layout(
                         tr(MODULES[i]).to_string(),
                         FontId::proportional(14.),
@@ -1183,7 +1182,7 @@ impl App {
                         title,
                         INK,
                     );
-                    if response.clicked() {
+                    if !board.arranging && response.clicked() {
                         if i == 0 {
                             self.wifi.open = true;
                         } else {
@@ -1192,7 +1191,11 @@ impl App {
                     }
                 }
             }
-            y += 240. * items.len().div_ceil(4) as f32 - if section == 0 { 5. } else { 0. };
+            y += 240. * items.len().div_ceil(columns) as f32 - if section == 0 { 5. } else { 0. };
+        }
+        if let Some(change) = change {
+            board.save(self, change);
+            ui.ctx().request_repaint();
         }
         ui.allocate_space(vec2(w, y));
     }
@@ -2232,7 +2235,11 @@ mod tests {
         let ctx = Context::default();
         style::configure(&ctx);
         let mut app = App::workspace(&ctx);
-        app.desk.collapsed[1] = true;
+        let dir = tempfile::tempdir().unwrap();
+        app.test_desktop(&dir);
+        let mut layout = app.dashboard_layout().clone();
+        layout.collapsed[1] = true;
+        assert!(app.save_dashboard_layout(layout));
         let profile = "A long selected profile that cannot fit on a single dashboard card";
         // Exercise every catalog picture plus the BlackWidow V3 Mini and
         // BlackShark V3 X receiver routes, which use their wired models' art.

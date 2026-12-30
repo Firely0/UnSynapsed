@@ -94,6 +94,7 @@ pub(super) struct Browser {
     draft_profile: (u16, String, bool),
     pub(super) refresh_preview: bool,
     drafts: std::collections::BTreeMap<String, Value>,
+    draft_seeds: std::collections::BTreeMap<String, Value>,
     stage_draft: Option<(Value, StageOptions)>,
     query: String,
     connected_only: bool,
@@ -104,6 +105,18 @@ pub(super) struct Browser {
 }
 
 impl Browser {
+    /// Opening an offline section seeds controls with examples. They are
+    /// neither edits nor saved values until a gesture changes them.
+    pub(super) fn profile_draft(&self, pid: u16, name: &str, key: &str) -> Option<Value> {
+        if self.draft_profile.0 != pid || self.draft_profile.1 != name {
+            return None;
+        }
+        self.drafts
+            .get(key)
+            .copied()
+            .filter(|v| self.draft_seeds.get(key) != Some(v))
+    }
+
     pub(super) fn inventory_failed(&self) -> bool {
         self.before_failure.is_some()
     }
@@ -154,6 +167,7 @@ impl Browser {
         if active == name && PRODUCTS.get(pid).is_some_and(|p| p.model == model) {
             self.draft_profile = Default::default();
             self.drafts.clear();
+            self.draft_seeds.clear();
             self.stage_draft = None;
             for (_, value, edit) in &mut self.readings {
                 *edit = value.as_ref().ok().copied();
@@ -667,6 +681,7 @@ impl Browser {
         if changed {
             self.draft_profile = (pid, name.to_owned(), prefer_saved);
             self.drafts.clear();
+            self.draft_seeds.clear();
             self.stage_draft = None;
         }
         for (c, result, edit) in &mut self.readings {
@@ -732,6 +747,7 @@ impl Browser {
     pub(super) fn select_raptor(&mut self, target: crate::catalog::display::Target) {
         self.raptor = Some(target);
         self.drafts.clear();
+        self.draft_seeds.clear();
         self.draft_profile = Default::default();
         self.selected = None;
         self.select(crate::catalog::display::FAST);
@@ -1730,6 +1746,7 @@ impl App {
                         // through a faster receiver. Don't preselect 1 kHz.
                         let stored = saved.filter(|v| unavailable.is_some() || compatible(pid, *v, example, *c));
                         let draft = self.hardware.drafts.entry(key.clone()).or_insert(stored.unwrap_or(example));
+                        self.hardware.draft_seeds.entry(key.clone()).or_insert(*draft);
                         let mut options = saved_options.clone().unwrap_or_default();
                         if saved_options.is_none()
                             && imported_off
@@ -2351,7 +2368,7 @@ impl App {
         if let Some((key, v, options)) = save {
             let mut next = self.library.clone();
             let profiles = next.products.entry(p.model).or_default();
-            save_setting(profiles, name, pid, key, v, options);
+            save_setting(profiles, name, pid, key.clone(), v, options);
             if sensor_edit {
                 revision = self.active_revision(p, &next, None);
             }
@@ -2359,6 +2376,9 @@ impl App {
             // displayed profile. Only the field that completed is committed.
             if next != self.library && !self.update_library(next) {
                 return;
+            }
+            if let Some(seed) = self.hardware.draft_seeds.get_mut(&key) {
+                *seed = v;
             }
             if write.is_none() {
                 if preview && let Some(update) = revision.take() {
@@ -7411,6 +7431,24 @@ mod tests {
         migrate_editor_values(0xb00a, &mut draft);
         assert_eq!(draft["Polling"], Value::Polling(500));
     }
+    #[test]
+    fn offline_examples_stay_out_of_the_pending_profile_summary() {
+        let mut browser = Browser::default();
+        let pid = 0xa7;
+        browser.display_profile(pid, "A", false, &Default::default());
+        let initial = Value::Dpi(800, 800);
+        browser.draft_seeds.insert("DPI".into(), initial);
+        browser.drafts.insert("DPI".into(), initial);
+        assert!(browser.profile_draft(pid, "A", "DPI").is_none());
+        let changed = Value::Dpi(1200, 1200);
+        browser.drafts.insert("DPI".into(), changed);
+        assert_eq!(browser.profile_draft(pid, "A", "DPI"), Some(changed));
+        assert!(browser.profile_draft(pid, "B", "DPI").is_none());
+        assert!(browser.profile_draft(0xa8, "A", "DPI").is_none());
+        browser.display_profile(pid, "B", false, &Default::default());
+        assert!(browser.draft_seeds.is_empty() && browser.drafts.is_empty());
+    }
+
     #[test]
     fn drafts_stay_scoped_to_their_connection_and_profile() {
         let mut library = Library::default();

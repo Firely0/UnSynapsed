@@ -131,6 +131,7 @@ impl App {
         snapshot.previous_names = self.snap.previous_names.clone();
         self.snap = snapshot;
         self.online = true;
+        self.remember_mouse_read();
         self.following_slot = true;
         self.preview_mouse = false;
         self.verified_keys = Default::default();

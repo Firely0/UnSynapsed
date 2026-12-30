@@ -189,12 +189,13 @@ impl App {
             dock_active,
         );
         self.snap = next;
+        self.remember_mouse_read();
         if scanned {
             self.reconcile_slot_bindings();
         }
     }
 
-    fn matches_assignment(&self, key: u16, binding: &Binding) -> bool {
+    pub(super) fn matches_assignment(&self, key: u16, binding: &Binding) -> bool {
         let Some(actual) = self.snap.bindings.get(&key) else {
             return false;
         };

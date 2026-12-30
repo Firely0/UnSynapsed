@@ -421,6 +421,26 @@ pub struct Request {
     slot: Option<Slot>,
 }
 impl Request {
+    /// Inspect the settings allowed by the same profile and approval checks
+    /// used at reconnect. The worker still verifies the slot, checks each
+    /// current value and skips busy controls before it can perform a write.
+    pub fn approved_setting(&self, control: Control) -> Option<Target> {
+        let key = setting_key(control);
+        if let Some((c, value)) = self.rules.game
+            && setting_key(c) == key
+        {
+            return Some(Target::Setting(value));
+        }
+        self.fields
+            .iter()
+            .find_map(|&(c, t)| (setting_key(c) == key).then_some(t))
+            .or_else(|| self.zones.get(&key).copied())
+    }
+
+    pub fn approved_buttons(&self) -> usize {
+        self.buttons.as_ref().map_or(0, live::Plan::key_count)
+    }
+
     /// Automatic restore can contain a native indicator write or resume a
     /// Gaming Mode rule. Both need the same worker exclusion as manual edits.
     pub fn touches_gaming_mode(&self) -> bool {

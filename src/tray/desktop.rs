@@ -55,6 +55,11 @@ struct Actions {
     exit: bool,
     chosen: Option<Item>,
 }
+impl Actions {
+    fn can_hide(&self) -> bool {
+        self.available && !self.exit
+    }
+}
 pub(super) struct Signals {
     ctx: Context,
     window: WindowMode,
@@ -119,9 +124,12 @@ impl Tray {
             language: std::cell::Cell::new(Language::current()),
         })
     }
+    pub(crate) fn can_hide(&self) -> bool {
+        self.actions.state().can_hide()
+    }
     pub(crate) fn hide(&self) -> bool {
         let mut state = self.actions.state();
-        if !state.available || state.exit {
+        if !state.can_hide() {
             return false;
         }
         let ctx = &self.actions.ctx;

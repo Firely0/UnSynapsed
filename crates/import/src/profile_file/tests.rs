@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-fn sample() -> Library {
+pub(super) fn sample() -> Library {
     let mut p = Profile {
         name: "Tournament".into(),
         ..Profile::default()

@@ -93,7 +93,7 @@ The remaining 220 models have no enabled general profile route. The [Reclusa X M
 
 ### Reconnecting a device
 
-The Windows inventory lists [settings that can resume](guide.md#what-happens-on-reconnect) through the shared catalog editor on 352 connections across 299 models. The dedicated mouse and dock editors handle their own settings. A listed control still needs a verified edit on this computer and a compatible device reading.
+The Windows inventory lists [settings that can resume](guide.md#what-happens-on-reconnect) through the shared catalog editor on 389 connections across 300 models. Of those, 382 connections on 299 models have at least one profile-specific setting. The dedicated mouse and dock editors handle their own settings. A listed control still needs a verified edit on this computer and a compatible device reading.
 
 | Inventory field | What it means |
 | --- | --- |
@@ -101,8 +101,8 @@ The Windows inventory lists [settings that can resume](guide.md#what-happens-on-
 | `device_restore` | Settings shared across profiles on this computer. The app checks them only on reconnect. |
 | `firmware_profiles` | The controller supplies the active slot on reconnect. |
 | `firmware_settings` | Settings the app reads from the device on arrival. `device_sleep_timer` identifies models with a firmware-managed sleep timer. |
-| `headset_restore` | The audio subset for older catalog readers, covering 47 connections across 37 headset and earbud models. |
-| `headset_presence` | The receiver can report a wireless reconnect. This is available on 32 connections. |
+| `headset_restore` | The audio subset for older catalog readers, covering 50 connections across 38 headset and earbud models. |
+| `headset_presence` | The receiver can report a wireless reconnect. This is available on 34 connections. |
 
 ### Onboard assignments
 

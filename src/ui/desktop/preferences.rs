@@ -129,6 +129,8 @@ struct Preferences {
     closed_tabs: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "tabs::Layout::is_empty")]
     tab_layout: tabs::Layout,
+    #[serde(skip_serializing_if = "dashboard::Layout::is_empty")]
+    dashboard: dashboard::Layout,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -230,6 +232,7 @@ impl Default for Preferences {
             system_audio: None,
             closed_tabs: Default::default(),
             tab_layout: Default::default(),
+            dashboard: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -319,6 +322,7 @@ impl Preferences {
             "Unsupported desktop settings version {}. Your settings were left intact.",
             value.schema_version
         );
+        value.dashboard.sanitize();
         // Only canonical, persistent USB identities can revoke access.
         // Reject unreadable keys rather than silently managing that unit.
         ensure!(
@@ -848,6 +852,19 @@ impl App {
         let saved = self.store_preferences(next);
         self.msg = previous;
         saved
+    }
+
+    pub(super) fn dashboard_layout(&self) -> &dashboard::Layout {
+        &self.desk.prefs.data.dashboard
+    }
+
+    pub(super) fn save_dashboard_layout(&mut self, layout: dashboard::Layout) -> bool {
+        if self.devices.current.is_some() || self.devices.desktop_unavailable {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.dashboard = layout;
+        self.store_preserving_status(next)
     }
 
     pub(in crate::ui) fn save_device_lighting(
@@ -1854,6 +1871,7 @@ impl App {
                     "Open the app again or choose Show Window in the tray. If the tray is unavailable the window stays open.",
                 ),
             );
+            self.quit_button(ui);
         });
         card(left, |ui| {
             heading(ui, tr("Notifications"));

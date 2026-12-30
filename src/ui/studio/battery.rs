@@ -104,7 +104,7 @@ impl App {
         });
     }
 
-    pub(super) fn battery_due(&self, pid: u16) -> Option<(Unit, String)> {
+    pub(in crate::ui) fn approved_dock_battery(&self, pid: u16) -> Option<(Unit, &str)> {
         if !dock::supported(pid) {
             return None;
         }
@@ -112,12 +112,9 @@ impl App {
         if unit.pid != pid
             || self.devices.reset_lighting.contains(&(pid, unit))
             || self.load_error.is_some()
-            || self.import_modal()
-            || self.edits_pending()
             || !self.hardware.allows_lighting(pid)
             || self.catalog_preview(pid)
             || self.game_owns_profile(pid)
-            || self.playing_on(Output::Product(pid))
             || !self.hardware.dock_battery_available(pid)
             || !self
                 .saved_settings(unit)
@@ -125,7 +122,14 @@ impl App {
         {
             return None;
         }
-        let name = self.battery_profile(unit)?;
+        Some((unit, self.battery_profile(unit)?))
+    }
+
+    pub(super) fn battery_due(&self, pid: u16) -> Option<(Unit, String)> {
+        let (unit, name) = self.approved_dock_battery(pid)?;
+        if self.import_modal() || self.edits_pending() || self.playing_on(Output::Product(pid)) {
+            return None;
+        }
         if self
             .studio
             .battery

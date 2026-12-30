@@ -12,6 +12,10 @@
 
 Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays first and always open. Closing a tab keeps the device connected. Under **Settings > Devices > Device controls**, reopen the last available closed tab, restore all closed tabs or reset the tab order. Older settings files record which tabs were closed without their order. You can also reopen a device or module from the dashboard.
 
+Choose **Arrange** on the dashboard. Drag cards within Devices or Modules. With keyboard navigation enabled, press **Tab** to focus a card and use the arrow keys to move it. Choose **Done** or press **Esc** to open cards again. Click either section heading to collapse it. Order and collapsed sections are saved locally as you go. Disconnected devices keep their places when they return, and the columns adjust to the window. **Arrange > Reset** restores both sections and their original order. These choices leave the tabs, active editor and hardware alone.
+
+Right-click a supported receiver card or its routed device for pairing details. **Open Pairing Utility** selects the receiver for review. For a numbered unit, select its own card first.
+
 Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 
 When you connect two copies of the same model, look for **(1)** and **(2)** on the dashboard and device tabs. Choose the numbered device before editing profiles, changing lighting or assigning buttons. Return to the dashboard to access the main library. For Bluetooth devices, use **Scan paired Bluetooth** first. [Multiple Raptor monitors on Linux](#multiple-raptor-monitors-on-linux) have a separate selection procedure.
@@ -230,6 +234,17 @@ If the device reports a different value, compare the requested value with the re
 
 Choose **Read controls** where offered to check again without repeating the edit. A failed activation does not replace the profile that UnSynapsed remembers for the next launch. If you switched slots, changed a side plate or moved to a different connection, check the active device and profile first. You can also [copy a device report](#copy-a-device-report).
 
+### Comparing a profile with the device
+
+Open **… > Profile status** beside the profile selector. Pick a count to filter the list. A field can have more than one label. Viewing the list leaves drafts, assignments and reconnect permissions alone.
+
+- **Changed** includes drafts and differences between a saved value and the last reading. **Pending** includes unsaved edits and changes that still need review.
+- **Saved** shows the local profile. **On device** shows readings from the current connection. **Onboard** shows values read from storage, including a separate desktop rate on supported receivers. A matching profile name is insufficient to verify a slot.
+- **Firmware** marks settings that start from the device. **App** identifies a rule or effect managed by UnSynapsed.
+- **On reconnect** shows confirmed settings eligible for another check. **Shared** means the setting can apply across profiles on that device. Disabled, unsupported or unconfirmed changes do not acquire approval here.
+
+Use **Read controls** or refresh the device after changing connections, controllers or slots. For a full slot comparison, open **Onboard profiles** and review the destination before saving.
+
 ### What happens on reconnect
 
 UnSynapsed remembers the profile you activated on this computer. When you reopen the app or reconnect a recognized device, it checks the device and the active slot before restoring supported settings. On controllers that manage their own profiles, the controller chooses the active slot.
@@ -345,6 +360,10 @@ On the Naga V3 Pro, the [lockable ring finger button](https://www.razer.com/gami
 If a mouse returns the same layer number for Standard and HyperShift, UnSynapsed checks the two assignments independently. A button whose layers stay indistinguishable appears under **Kept locally** in the review. Both layers of that button stay untouched. You can still confirm other verified changes. If a reply changes during the check, the save stops.
 
 Open a supported device and choose the memory chip beside its profile menu to see the active slot. Select a linked profile to switch to that slot. Selecting an unlinked profile loads its local settings and activates compatible live controls. A one-slot model can remember a configuration but cannot cycle.
+
+**Free profile slots** uses the list read from this device. An unnamed profile still occupies its slot. A controller with fixed presets shows only the number it reports. Gaps in its numbering cannot hold new profiles. On the Naga V3 Pro, choose **Review** to read the list. Space for onboard macros is separate.
+
+Check **Available without UnSynapsed after saving** before you confirm. Expand **Button assignments** for each layer. A stored shortcut keeps sending its keys when the app closes. If those keys trigger an app action such as opening a program, keep UnSynapsed running for that action. The mouse’s in-game polling and display rules also need the app.
 
 If **BlackWidow V4 Pro** shows **Unexpected profile count**, select **Refresh**. The app leaves the slots untouched if it cannot verify the list. If the error persists, include the line beginning with `028D` in your report. It shows the device's capacity, occupied count and a short list of numeric IDs without profile names.
 
@@ -658,6 +677,8 @@ If a save is interrupted, reopen UnSynapsed. The app checks the saved files befo
 
 If you store a profile in more than one slot, choosing it by name keeps the verified active copy when possible. The tray, shortcuts, macro switches and Linked Games show each linked slot separately. A command saved for slot 4 still selects slot 4 when slot 1 has the same name. If the slot identity changes, review the command and select the new target.
 
+On reconnect, UnSynapsed checks the remembered device and slot again, including when two copies have the same name. Replacing the device, changing the active slot during a pending switch or choosing a different profile cancels the old request. Controllers that read their active bank from firmware keep that choice at startup.
+
 When you rename a profile used in a macro, review the affected switches and any macros that call them. **Rename** updates only switches whose saved slot still matches. **Cancel** leaves the library unchanged. Review and save affected macro shortcuts again before using them. For any missing or replaced slot, reopen the macro and choose the correct target.
 
 If you remove the profile open in the dedicated mouse or dock editor, that editor returns to the last device read. Cancel the removal and save a copy first to keep unsaved changes. Choosing **Remove and discard edits** clears the unsaved changes as well. The last removal clears the saved group. A catalog editor may show a temporary **Default** until you save a new profile.
@@ -792,6 +813,16 @@ If your compositor lacks those portals, open **App Shortcuts > Wayland without d
 
 Open **Export** in the profile menu to share local profiles for one model. Choose up to 512 profiles per `.unsynapsed` file, including any required profiles. You can pick a smaller group from a larger library. The file includes the selected macro assignments and their dependencies. It excludes onboard slot ownership and desktop permissions.
 
+Use this file to move profiles between installations of UnSynapsed. Synapse 4 packages are import-only. Keep the original `.synapse4` file for use in Synapse. UnSynapsed verifies its own file before saving. Renaming it cannot recreate vendor settings that were unavailable during import.
+
+Review the assignment totals for the standard and Hypershift layers on either side of a transfer. Expand **Macros** for names, folders and step counts, including nested macros. Delays count the stored rows before playback repeats. Anyone with the file can read recorded keys, text, launch targets and commands. Clear a macro to leave out its assignments. Another selected macro can still require it.
+
+- **Include application lists** keeps Smart Polling filters and scroll wheel app names. Leaving it off disables their rules in the copy. A filtered game rule never becomes a rule for every full-screen app.
+- **Include audio device IDs** carries local endpoint references. Otherwise, choose mixer devices and speaker pairs again after import. Mixer levels, effects and internal routing are retained.
+- Turn off **Include custom device images** to leave out Switchblade artwork and microphone display frames.
+
+Application lists and audio devices are off by default on export and import. Check the options again after changing the profile selection.
+
 For a Tartarus keypad, choose **Include entire bank** to keep all local keymap switches. To share fewer profiles, include the target of each numbered switch and uncheck switches you want to leave out. Next, Previous and cycling depend on the order of the entire bank. When a different local bank uses the same name, the incoming bank gets a numbered copy. These mappings remain local.
 
 If **Perfect 180** uses a game file, the exact path stays private unless you select **Include Perfect 180 game paths**. Review the paths before sharing or importing. The direction and report count travel with the assignment. Choose a game on the new computer and confirm the assignment before enabling it. Reimporting matching settings preserves any approval you already granted on that computer.
@@ -909,7 +940,7 @@ Sequence and Phased use **Play in UnSynapsed**. Keep the app running for these a
 
 If a macro contains only a press or a chord with no release, **Hold until release** in **My Macros** or **Key Binds** can turn it into a Phased macro. Check the generated Press and Release rows, save, then assign it. For an ordinary click, add the missing release instead. The editor explains which row blocks playback.
 
-**Record a take**
+#### Record a take
 
 - **Record ▾** sets the countdown, recording shortcut and destination. Click **Record** or use the shortcut with the editor focused. The take goes after the selection or at the end. Choose **Choose a key after recording** to go straight to assignment after saving.
 - Choose a recording key that is free under **App Shortcuts**. If an older recording key conflicts, the enabled app shortcut keeps that key. You can still click **Record** and press Escape to stop, or choose another key.
@@ -921,7 +952,7 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 - Each Standard macro remembers its recording delay mode. Choose recorded, fixed, randomized or no delays. The duration and random range are shared. These choices affect future recordings. Random ranges vary on each local playback. The timer shows the full range, including loops. **Freeze** samples each selected range once for a fixed timeline you can upload.
 - For pointer movement, **Screen** uses absolute positions. **Scale window to screen** maps the editor to the full display. **Foreground** scales to the active window and **Start Point** measures from the initial pointer position. All three use local playback. On a mouse with compatible onboard macro storage, add **Cursor Position** and choose **Use mouse delta** to send signed X and Y counts instead. Each step moves from the current position. For example, X 2000 and Y 0 requests horizontal movement. The angle depends on the game and sensitivity. Test in a permitted setting before relying on it. You can bind separate macros in different onboard slots and switch slots on the mouse. Use JSON to preserve these steps when exporting.
 
-**Edit the timeline**
+#### Edit the timeline
 
 - Click an **Add** item to insert it after the selection. Drag to the green insertion line to place it elsewhere. Click a value to edit it. Hover a press or release to see its partner. Changing a paired input updates both ends.
 - Drag the eight-dot handle to reorder. Use checkboxes for separate rows or Shift-click a range. Right-click a row or selection to cut, copy, paste, duplicate, delete or select all. You can also use Ctrl+C/X/V to copy, cut and paste, Ctrl+D to duplicate, Ctrl+Z to undo and Ctrl+Y to redo. Use Command on macOS.
@@ -933,7 +964,7 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 - **Save** updates the local copy. Launch targets and command strings stay as data. Macro playback never runs them.
 - **Text** in onboard macros and local key mappings uses physical US keyboard positions. On a different layout, keys such as Y and Z, punctuation and accents can produce different characters. For literal text, choose a desktop macro shortcut. Windows and macOS use Unicode input. Linux replaces the clipboard and sends Ctrl+V, including for ASCII. Check the destination before approving. If you previously approved an ASCII macro as physical keystrokes, review the shortcut again before using literal text. Onboard assignments stay as they were.
 
-**Assign or remove a binding**
+#### Assign or remove a binding
 
 Open **Playback routes** in the timeline to check the complete draft, including linked macros. **Onboard format** estimates the encoded size. The selected device still needs the matching storage and trigger. **Local key remapping** checks what a device control can play through the app. **App shortcuts** checks the separately approved desktop route, including literal text and device actions. If a check fails, look for the original row or called macro in the message. Saving a draft never starts playback.
 
@@ -942,13 +973,13 @@ Open **Playback routes** in the timeline to check the complete draft, including 
 3. To clear a local binding, open **••• → Remove Key Bind** on its card and review the target. Onboard actions stay in place until you update the device. Shared keyboard shortcuts are managed separately under **App Shortcuts**.
 4. If deletion is blocked, check the named profile, shortcut or calling macro. Save any reassignment first. Removing a local macro leaves onboard copies intact. Deleting a folder can keep the macros or remove its contents together.
 
-**Check macro storage**
+#### Check macro storage
 
 Connect a supported device in standalone mode. In **Macros**, open the memory icon and choose **Check macro storage** for that connection. The check reads the live assignments and saved profiles. It can take a minute. The report lists observed macro IDs and the profiles that reference them. A missing macro may still have an assigned button, so its ID stays reserved. If a scan is incomplete, the number of free IDs stays hidden.
 
 **Available now** is the space an upload can use. The estimate for a separate copy includes the header and full storage pages, so it can exceed the encoded event size. A profile save can reuse an existing verified copy. Some devices report deleted space separately as **Recyclable**. UnSynapsed leaves it alone. If an upload will not fit, keep the macro local or simplify a copy. The app checks the current inventory again before writing.
 
-**Play in UnSynapsed**
+#### Play in UnSynapsed
 
 Local playback accepts up to 8,192 expanded events. A phased macro needs a control with a release event. A sequence advances one command per press. Local repeats allow 10 ms between passes and the local player queues up to 32 requests. Delays are requested intervals. Scheduling, focus checks and device actions can make delivery slower. Desktop macro shortcuts stop after two minutes or if access ends. A verified target window must keep focus. Some Wayland portal sessions can follow focus to another window.
 
@@ -1506,7 +1537,9 @@ If you reconnect a device or change a pairing while the menu is open, reopen the
 
 Opening another copy with the same local data directory brings back the existing window. Only one instance of UnSynapsed can manage the devices at a time. This also applies across portable folders. Quit other device controllers before changing settings. They do not share UnSynapsed’s lock.
 
-On Windows, **X** and **Alt+F4** hide the window when the tray icon is available. Click the icon or right-click and choose **Show Window** to return. Right-click and choose **Exit** to stop UnSynapsed. Closing the window during a recording stops capture and keeps the draft open. Exiting prompts you to save unsaved macro changes.
+Use **Settings > General > Auto-launch > Quit UnSynapsed** to exit the app. When **X** hides the window, you can also right-click **X** and choose **Quit UnSynapsed**. Both actions use the same checks for pending work and unsaved changes as **Exit** in the tray. Without a working tray, **X** requests an exit too.
+
+On Windows, **X** and **Alt+F4** hide the window when the tray icon is available. Click the icon or right-click and choose **Show Window** to return. Closing the window during a recording stops capture and keeps the draft open. Exiting prompts you to save unsaved macro changes.
 
 If other windows stutter when UnSynapsed has focus on a G-SYNC display, try **Settings > General > Display > Use Windows desktop composition**. Choose **Exit** from the tray, then reopen UnSynapsed. This changes how the app draws its window and leaves your monitor and driver settings alone.
 

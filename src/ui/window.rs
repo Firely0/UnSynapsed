@@ -122,6 +122,41 @@ impl App {
         false
     }
 
+    /// A tray object can outlive its desktop host or have an exit queued.
+    /// Keep the accessible name in sync without attempting to hide anything.
+    pub(super) fn window_button(
+        &mut self,
+        response: Response,
+        index: usize,
+        maximized: bool,
+    ) -> Response {
+        let hides = self.tray.as_ref().is_some_and(crate::tray::Tray::can_hide);
+        let label = match index {
+            0 => tr("Minimize window"),
+            1 if maximized => tr("Restore window"),
+            1 => tr("Maximize window"),
+            _ if hides && cfg!(target_os = "macos") => tr("Hide window"),
+            _ if hides => tr("Hide to tray"),
+            _ => tr("Quit UnSynapsed"),
+        };
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), label));
+        if index == 2 && hides {
+            response.context_menu(|ui| {
+                if ui.button(tr("Quit UnSynapsed")).clicked() {
+                    ui.close();
+                    self.advance_exit(ui.ctx(), true);
+                }
+            });
+        }
+        response.on_hover_text(label)
+    }
+
+    pub(super) fn quit_button(&mut self, ui: &mut Ui) {
+        if command(ui, tr("Quit UnSynapsed")).clicked() {
+            self.advance_exit(ui.ctx(), true);
+        }
+    }
+
     // Custom X on the title bar.
     pub(super) fn close_window(&mut self, ctx: &Context) {
         // Queued edits are committed by the visible editor. Wait for it to
@@ -327,6 +362,9 @@ impl App {
         ctx.request_repaint();
     }
 }
+
+#[cfg(test)]
+mod buttons;
 
 #[cfg(test)]
 mod tests {

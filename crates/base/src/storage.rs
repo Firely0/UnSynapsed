@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -92,6 +93,19 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
 
 // The caller holds the sibling lock. Also compare the source bytes immediately
 // before replacement to catch edits by other tools while staging the write.
+/// Keep JSON punctuation and individual fields from becoming separate disk
+/// writes. Flush explicitly so that a short final write fails before sync,
+/// validation or replacement of the original file.
+pub fn write_pretty_json(
+    writer: impl Write,
+    data: &(impl serde::Serialize + ?Sized),
+) -> Result<()> {
+    let mut buffered = BufWriter::with_capacity(64 * 1024, writer);
+    serde_json::to_writer_pretty(&mut buffered, data)?;
+    buffered.flush()?;
+    Ok(())
+}
+
 pub fn persist_checked(
     path: &Path,
     original: Option<&[u8]>,
@@ -99,7 +113,7 @@ pub fn persist_checked(
 ) -> Result<()> {
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().context("Missing settings folder")?)?;
-    serde_json::to_writer_pretty(&mut temp, data)?;
+    write_pretty_json(&mut temp, data)?;
     temp.as_file().sync_all()?;
     let staged = fs::read(temp.path())?;
     if let Some(bytes) = original {
@@ -141,10 +155,47 @@ fn replace_existing(
     Ok(())
 }
 
+#[test]
+fn buffered_json_matches_the_journal_and_propagates_flush_errors() -> Result<()> {
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        writes: usize,
+        fail_flush: bool,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    }
+
+    let rows = vec![("Macro", "日本語", 10u32); 8192];
+    let mut sink = Sink::default();
+    write_pretty_json(&mut sink, &rows)?;
+    assert_eq!(sink.bytes, serde_json::to_vec_pretty(&rows)?);
+    assert!((2..32).contains(&sink.writes));
+    sink.fail_flush = true;
+    let err = write_pretty_json(&mut sink, &rows[..1]).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::StorageFull
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn a_busy_settings_file_is_rechecked_before_replacement() -> Result<()> {
-    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     let root = tempfile::tempdir()?;
     let path = root.path().join("settings.json");

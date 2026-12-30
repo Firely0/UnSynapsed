@@ -896,6 +896,7 @@ impl App {
         self.pid = pid;
         self.online = true;
         self.snap = snapshot;
+        self.remember_mouse_read();
         self.set_library(library);
         self.show_device_settings();
         self.select_after_read();
@@ -1673,10 +1674,10 @@ impl App {
                 },
                 Reply::UnconfirmedRate(pid, message) => {
                     self.verify_keyboard_blocks(pid, None);
-                    self.hardware.received(pid, Err(message));
+                    self.profile_controls_received(pid, Err(message), false);
                 }
                 Reply::RefreshedAfterError(pid, rows, message) => {
-                    self.hardware.received(pid, Ok(rows));
+                    self.profile_controls_received(pid, Ok(rows), true);
                     if self.hardware.selected == Some(pid) {
                         self.hardware.message = message;
                     }
@@ -1686,7 +1687,7 @@ impl App {
                     if crate::catalog::strips::spec(pid).is_some() {
                         self.studio.refresh_panel(pid);
                     }
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, true);
                 }
                 Reply::MapStatus(pid, id, held) => {
                     self.msg = if held {
@@ -1727,7 +1728,7 @@ impl App {
                     self.controller_led_received(unit, writing, result)
                 }
                 Reply::UsbMode(pid, mode) => {
-                    self.hardware.received(pid, Ok(vec![]));
+                    self.profile_controls_received(pid, Ok(vec![]), false);
                     if self.hardware.selected == Some(pid) {
                         self.hardware.message = format!(
                             "{} mode requested. Refresh controls when your controller reconnects.",
@@ -1737,7 +1738,7 @@ impl App {
                 }
                 Reply::StreamLevel(pid, n, result) => {
                     let ok = result.is_ok();
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, false);
                     if ok && self.hardware.selected == Some(pid) {
                         self.hardware.message = format!(
                             "Controller acknowledged brightness {n}/10. Check the display to confirm."
@@ -1768,7 +1769,7 @@ impl App {
                     if ok && slot.is_none() {
                         self.studio.preview_succeeded(pid);
                     }
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, false);
                     if ok && self.hardware.selected == Some(pid) {
                         self.hardware.message = if slot.is_some() {
                             "The mouse acknowledged the command. With UnSynapsed closed, turn the mouse off and on to check the color."
@@ -1783,7 +1784,7 @@ impl App {
                     if ok && matches!(save, Matched | Stored | Ordinary) {
                         self.studio.preview_succeeded(pid);
                     }
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, true);
                     if ok && self.hardware.selected == Some(pid) {
                         self.hardware.message = match (save, slot) {
                             (Different, _) => "The device reported a different value.".into(),
@@ -2638,12 +2639,13 @@ impl App {
             body.add_space(12.);
             self.gamer_room(&mut body);
         } else {
-            scroll_page(
+            scroll_page_mode(
                 &mut body,
                 (
                     self.page,
                     (self.page == Screen::Product).then(|| self.product.scroll_key()),
                 ),
+                self.page == Screen::Dashboard,
                 |ui| match self.page {
                     Screen::Dashboard => self.overview(ui),
                     Screen::Devices => self.hardware_page(ui),
@@ -2709,6 +2711,7 @@ impl App {
         self.profile_name_dialog(&ctx);
         self.confirm_profile_removal(&ctx);
         self.confirm_profile_reset(&ctx);
+        self.profile_status(&ctx);
         self.studio_dialog(&ctx);
         self.animation_exit_dialog(&ctx);
         self.flush_edits(&ctx);

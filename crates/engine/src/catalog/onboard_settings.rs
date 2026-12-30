@@ -355,6 +355,24 @@ impl Control {
         }
     }
 
+    /// Which regular control reads actually select a stored profile?
+    /// Merely being exportable is insufficient. In particular, the DPI
+    /// and per-zone editors query selector zero. A dual polling response
+    /// carries the separate stored observation in `saved_polling`.
+    pub fn reads_stored_profile(self, pid: u16) -> bool {
+        match self {
+            Self::FastPolling { .. } | Self::ProfilePolling(_) => !self.reads_live_polling(pid),
+            Self::Stages { .. }
+            | Self::Brightness { extended: true, .. }
+            | Self::Scroll(_)
+            | Self::FreeSpin
+            | Self::Acceleration
+            | Self::SmartReel
+            | Self::Gamepad(_) => onboard::spec(pid).is_some_and(|spec| self.stored(spec)),
+            _ => false,
+        }
+    }
+
     fn brightness_zone(self) -> Option<u8> {
         match self {
             Self::Brightness {

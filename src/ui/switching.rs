@@ -40,7 +40,7 @@ pub(super) enum Origin {
     Manual,
     Shortcut(crate::studio::Output, String),
     Physical,
-    Reopen,
+    Reopen(crate::catalog::units::Unit),
     Game(String),
     Restore,
 }
@@ -114,13 +114,14 @@ impl State {
     }
     pub(super) fn cancel_replay(&mut self, pid: u16) {
         self.queue
-            .retain(|s| s.pid != pid || !matches!(s.origin, Origin::Reopen | Origin::Physical));
+            .retain(|s| s.pid != pid || !matches!(s.origin, Origin::Reopen(_) | Origin::Physical));
     }
     pub(super) fn observe(&mut self, pid: u16, id: u8, key: Option<Slot>) -> bool {
         let known = self.observed.contains_key(&pid);
         let changed =
             self.observed.insert(pid, id) != Some(id) || self.identities.get(&pid) != key.as_ref();
         if known && changed {
+            self.cancel_replay(pid);
             self.clear_local(pid);
         }
         if let Some(key) = key.filter(|k| k.id == id) {
@@ -844,7 +845,9 @@ impl App {
             return;
         }
         if let Some(s) = self.switching.queue.front()
-            && (!self.games.still_requested(s) || !self.queued_game_slot_current(s))
+            && (!self.games.still_requested(s)
+                || !self.queued_game_slot_current(s)
+                || !self.current_reopen(s))
         {
             self.switching.queue.pop_front();
             return;
@@ -906,7 +909,7 @@ impl App {
             Ok(r) => r,
             Err(e) => {
                 self.msg = e.clone();
-                if !matches!(s.origin, Origin::Physical | Origin::Reopen) {
+                if !matches!(s.origin, Origin::Physical | Origin::Reopen(_)) {
                     self.info(e);
                 }
                 return;

@@ -12,6 +12,205 @@ fn stored(name: &str, slot: u8) -> Choice {
     }
 }
 
+fn copies(app: &mut App, pid: u16, unit: Unit) -> (Choice, Choice) {
+    let name = "Work";
+    let model = if pid == WIRED {
+        WIRED
+    } else {
+        PRODUCTS[&pid].model
+    };
+    app.hardware.arrivals.insert(pid, unit);
+    app.hardware.connected.push(pid);
+    let copy = |id| Choice {
+        model,
+        ..stored(name, id)
+    };
+    let slot = |id| match copy(id).source {
+        Source::Stored(s) => s,
+        _ => unreachable!(),
+    };
+    if model == WIRED {
+        app.online = true;
+        app.pid = pid;
+        app.library.profiles.push(Profile {
+            name: name.into(),
+            ..Default::default()
+        });
+        for id in [2, 3] {
+            app.library.onboard.insert(id, name.into());
+            app.library.stored_slots.insert(id, slot(id));
+        }
+        app.snap.slot = 2;
+        app.snap.named_slot = Some(slot(2));
+        app.show_device_settings();
+    } else {
+        let set = app.library.products.entry(model).or_default();
+        set.entries.insert(name.into(), Default::default());
+        set.selected = name.into();
+        for id in [2, 3] {
+            set.onboard.insert(id, name.into());
+            set.stored_slots.insert(id, slot(id));
+        }
+        app.switching.observe(pid, 2, Some(slot(2)));
+    }
+    (copy(2), copy(3))
+}
+
+#[test]
+fn deferred_reopen_uses_the_remembered_copy_and_checks_again_at_dispatch() -> anyhow::Result<()> {
+    for pid in [WIRED, NAGA_V2, 0x028d] {
+        for case in 0..5 {
+            let dir = tempfile::tempdir()?;
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let unit = Unit::new(pid, b"original", 1);
+            let (previous, target) = copies(&mut app, pid, unit);
+            let set = |app: &mut App, choice: Choice| {
+                app.save_active_profiles(|book| {
+                    book.insert(key(pid, unit), choice);
+                });
+            };
+            set(&mut app, target);
+            app.queue_resume(pid, unit);
+            app.confirmation = Some(Job::Inspect(pid));
+            app.poll_resume(&ctx);
+            assert!(app.resume.waiting(pid));
+            if case == 1 {
+                set(&mut app, previous.clone());
+            }
+            app.confirmation = None;
+            app.poll_resume(&ctx);
+            assert!(!app.resume.waiting(pid));
+            assert_eq!(app.switching_busy(), case != 1, "{pid:04x} case {case}");
+            match case {
+                2 => set(&mut app, previous),
+                3 => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"original", 2));
+                }
+                4 => {
+                    let changed = Slot {
+                        id: 2,
+                        label: "Work".into(),
+                        identity: Some([9; 16]),
+                    };
+                    if pid == WIRED {
+                        app.snap.named_slot = Some(changed);
+                    } else {
+                        app.switching.observe(pid, 2, Some(changed));
+                    }
+                }
+                _ => {}
+            }
+            app.poll_switches(&ctx);
+            if case == 0 {
+                let Some((_, Job::Switch(request), Some(sent))) = script.next_request() else {
+                    panic!("no switch for {pid:04x}")
+                };
+                assert_eq!(sent, unit);
+                assert_eq!(request.target.id, 3);
+                assert_eq!(request.from.unwrap().id, 2);
+            } else {
+                assert!(!app.switching_busy(), "{pid:04x} case {case}");
+            }
+            app.poll_resume(&ctx);
+            app.poll_switches(&ctx);
+            assert!(script.next_request().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_saved_selection_never_overrides_startup_for_firmware_owned_controller_banks()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let mut models = std::collections::BTreeSet::new();
+    for p in PRODUCTS
+        .values()
+        .filter(|p| crate::catalog::restore::firmware_profiles(p.model))
+    {
+        let pid = p.pid;
+        models.insert(p.model);
+        let unit = Unit::new(pid, b"controller", 1);
+        let choice = Choice {
+            model: p.model,
+            ..stored("Work", 3)
+        };
+        app.save_active_profiles(|book| {
+            book.insert(key(pid, unit), choice.clone());
+        });
+        let scan = crate::worker::Inventory {
+            arrivals: [(pid, unit)].into(),
+            usb: vec![pid],
+            ..Default::default()
+        };
+        app.queue_catalog_resume(&scan, &Default::default());
+        assert!(!app.resume.waiting(pid), "{pid:04x}");
+        copies(&mut app, pid, unit);
+        assert!(!app.resume_choice(pid, false, choice));
+        assert!(!app.switching_busy() && script.next_request().is_none());
+    }
+    assert_eq!(models.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn delayed_inspection_cannot_requeue_a_new_target() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.test_desktop(&dir);
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let pid = NAGA_V2;
+    let unit = Unit::new(pid, b"mouse", 1);
+    app.hardware.arrivals.insert(pid, unit);
+    app.hardware.connected.push(pid);
+    app.library.products.entry(pid).or_default();
+    app.save_active_profiles(|book| {
+        book.insert(
+            key(pid, unit),
+            Choice {
+                model: pid,
+                name: "Default".into(),
+                source: Source::Local([1; 32]),
+            },
+        );
+    });
+    app.queue_resume(pid, unit);
+    app.poll_resume(&ctx);
+    let Some((id, Job::Inspect(_), _)) = script.next_request() else {
+        panic!()
+    };
+    app.switching
+        .observe(pid, 1, Some(Slot::named(1, "Default")));
+    app.save_active_profiles(|book| {
+        book.insert(
+            key(pid, unit),
+            Choice {
+                model: pid,
+                ..stored("Work", 3)
+            },
+        );
+    });
+    script.deliver(Some(id), Reply::Controls(pid, Ok(vec![])));
+    app.replies();
+    assert!(!app.resume.waiting(pid));
+    app.poll_resume(&ctx);
+    assert!(!app.switching_busy() && script.next_request().is_none());
+    Ok(())
+}
+
 #[test]
 fn an_open_naga_session_does_not_save_a_wake_for_an_unrelated_reopen() -> anyhow::Result<()> {
     use crate::worker::Inventory;
@@ -90,14 +289,14 @@ fn a_receiver_profile_follows_only_the_verified_child_and_its_own_wake() -> anyh
         app.hardware.refresh(Ok(scan.clone()), false);
     };
     observe(&mut app, &awake);
-    assert_eq!(app.resume.due.get(&pid), Some(&unit));
+    assert_eq!(app.resume.due.get(&pid).map(|job| &job.unit), Some(&unit));
     // A failed scan suspends the pending selection. If recovery finds
     // competing receivers, revoke it even though the old route still exists.
     app.hardware.refresh(Err("Scan failed".into()), false);
     app.poll_resume(&Context::default());
-    assert_eq!(app.resume.due.get(&pid), Some(&unit));
+    assert_eq!(app.resume.due.get(&pid).map(|job| &job.unit), Some(&unit));
     observe(&mut app, &awake);
-    assert_eq!(app.resume.due.get(&pid), Some(&unit));
+    assert_eq!(app.resume.due.get(&pid).map(|job| &job.unit), Some(&unit));
     app.hardware.refresh(Err("Scan failed".into()), false);
     let mut duplicate = awake.clone();
     duplicate.usb.push(crate::pairing::DOCK_PRO);
@@ -120,7 +319,7 @@ fn a_receiver_profile_follows_only_the_verified_child_and_its_own_wake() -> anyh
     );
     observe(&mut app, &asleep);
     observe(&mut app, &awake);
-    assert_eq!(app.resume.due.get(&pid), Some(&unit));
+    assert_eq!(app.resume.due.get(&pid).map(|job| &job.unit), Some(&unit));
     app.released_radio(unit, pid);
     observe(&mut app, &awake);
     assert!(!app.resume.waiting(pid));
@@ -133,7 +332,10 @@ fn a_receiver_profile_follows_only_the_verified_child_and_its_own_wake() -> anyh
     let returned = Unit::new(DOCK, b"receiver", 3);
     replacement.arrivals.insert(DOCK, returned);
     observe(&mut app, &replacement);
-    assert_eq!(app.resume.due.get(&pid), Some(&returned));
+    assert_eq!(
+        app.resume.due.get(&pid).map(|job| &job.unit),
+        Some(&returned)
+    );
     Ok(())
 }
 
@@ -145,6 +347,7 @@ fn computers_restore_their_own_verified_selection_and_ignore_other_units() {
     let mut app = App::workspace(&Context::default());
     app.online = true;
     app.pid = DOCK;
+    app.hardware.arrivals.insert(DOCK, returned);
     app.snap.slot = 1;
     let mut library = Library::default();
     for (name, id) in [("Work", 2), ("Games", 3)] {
@@ -388,7 +591,7 @@ fn a_delayed_resume_keeps_playback_failures_until_reconnect() -> anyhow::Result<
     assert!(app.save_local_approval(p.pid, plan.clone()));
     app.remember_playback(p);
 
-    app.resume.due.insert(p.pid, unit);
+    app.queue_resume(p.pid, unit);
     app.confirmation = Some(Job::Inspect(p.pid));
     app.poll_resume(&ctx);
     assert!(app.resume.waiting(p.pid));
@@ -405,7 +608,7 @@ fn a_delayed_resume_keeps_playback_failures_until_reconnect() -> anyhow::Result<
     app.disconnect_catalog(p.pid);
     let returned = Unit::new(p.pid, b"keypad", 2);
     app.hardware.arrivals.insert(p.pid, returned);
-    app.resume.due.insert(p.pid, returned);
+    app.queue_resume(p.pid, returned);
     app.poll_resume(&ctx);
     assert!(app.live_catalog_profile(p.pid));
     assert!(!app.playback_errors.contains_key(&p.pid));

@@ -31,6 +31,8 @@ cargo check --locked --config profile.dev.package.unsynapsed.debug-assertions=fa
 
 For a faster edit cycle, name the [crate](docs/guide.md#building) you are changing, for example `cargo test --locked -p unsynapsed-engine`.
 
+Keep synthetic device and profile data in a temporary directory. Test library overrides apply to the current thread. Pass an explicit temporary path to any worker that needs the same files.
+
 The final check exercises the release guard against shipping test-only hardware behavior. Only enable `test-support` under `[dev-dependencies]`. Dependencies do not inherit the caller's `cfg(test)`, so use `unsynapsed_engine::TEST_SUPPORT` for hardware guards (`crate::TEST_SUPPORT` inside the engine).
 
 For changes to the optional Windows accessory driver, follow the [driver guide](drivers/windows/README.md). The desktop build and its tests do not require the Windows Driver Kit.

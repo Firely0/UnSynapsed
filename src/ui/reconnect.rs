@@ -459,6 +459,61 @@ impl App {
             .shared
             .as_ref()
     }
+    fn profile_restore_allowed(&self, pid: u16) -> bool {
+        !(self.game_owns_profile(pid)
+            || self.product.opened(pid) && self.product.edit_locally
+            || restore::multi_slot(pid) && self.live_catalog_profile(pid)
+            || self.active_catalog_slot(pid).is_some() && self.catalog_inactive(pid, false))
+    }
+
+    /// Assemble a read-only preview. Do not consume a pending restore,
+    /// refresh an approval or schedule a new connection check.
+    pub(super) fn restore_review(&self, pid: u16) -> (Option<Request>, Option<Request>) {
+        let Some(master) = self.hardware.arrival(pid) else {
+            return (None, None);
+        };
+        let unit = master.endpoint(pid);
+        if self.stopped
+            || self.load_error.is_some()
+            || !self.hardware.connected.contains(&pid)
+            || !self.reconnect.verified(pid, master)
+            || self
+                .reconnect
+                .watches
+                .get(&pid)
+                .is_none_or(|w| w.unit != unit)
+        {
+            return (None, None);
+        }
+        let profile = self
+            .saved_settings(unit)
+            .filter(|s| {
+                self.profile_restore_allowed(pid)
+                    && s.slot.as_ref().is_none_or(|k| {
+                        self.active_catalog_slot(pid) == Some(k.id)
+                            && self.switching.identities.get(&pid) == Some(k)
+                    })
+            })
+            .and_then(|s| {
+                Request::from_profile(
+                    unit,
+                    s,
+                    self.library.products.get(&PRODUCTS[&pid].model),
+                    &self.library.macros,
+                    self.hardware.plates.get(&pid).copied(),
+                )
+            });
+        let shared = self
+            .shared_settings(unit)
+            .and_then(|s| Request::from_device(unit, s));
+        let review = |mut r: Request| {
+            if !self.hardware.allows_lighting(pid) {
+                r.skip_lighting();
+            }
+            r
+        };
+        (profile.map(review), shared.map(review))
+    }
     pub(super) fn pin_session_rate(&mut self, job: &Job, remembered: bool) {
         let Job::Polling(rule, slot) = job else {
             return;
@@ -1024,13 +1079,7 @@ impl App {
                     }
                     request
                 })
-                .filter(|_| {
-                    !(self.game_owns_profile(pid)
-                        || self.product.opened(pid) && self.product.edit_locally
-                        || restore::multi_slot(pid) && self.live_catalog_profile(pid)
-                        || self.active_catalog_slot(pid).is_some()
-                            && self.catalog_inactive(pid, false))
-                });
+                .filter(|_| self.profile_restore_allowed(pid));
             let shared = self
                 .shared_settings(unit)
                 .and_then(|s| Request::from_device(unit, s));

@@ -5,6 +5,7 @@ use super::*;
 use crate::ui::games::Source;
 use crate::ui::navigation::Workspace;
 mod reset;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -12,10 +13,13 @@ mod tests;
 pub(in crate::ui) struct State {
     rename: Option<Rename>,
     reset: Option<Owner>,
+    status: Option<status::Panel>,
+    controls: Option<status::Observation>,
+    dedicated: Option<status::MouseRead>,
 }
 impl State {
     pub(in crate::ui) fn busy(&self) -> bool {
-        self.rename.is_some() || self.reset.is_some()
+        self.rename.is_some() || self.reset.is_some() || self.status.is_some()
     }
 }
 
@@ -34,6 +38,7 @@ enum Item {
     Add,
     Import,
     Games,
+    Status,
     Rename,
     Duplicate,
     Export,
@@ -257,6 +262,7 @@ impl App {
                 trf!("Linked Games ({0})", count)
             };
             button(ui, Item::Games, &title, true);
+            button(ui, Item::Status, tr("Profile status"), true);
             ui.separator();
             button(ui, Item::Rename, tr("Rename"), saved || implicit);
             button(ui, Item::Duplicate, tr("Duplicate"), saved || implicit);
@@ -300,7 +306,9 @@ impl App {
         });
         if let Some(item) = picked {
             let action = Request { owner, item };
-            if !self.defer_assignment(assignment::Leave::ProfileAction(action.clone())) {
+            if item == Item::Status
+                || !self.defer_assignment(assignment::Leave::ProfileAction(action.clone()))
+            {
                 self.profile_action(action);
             }
         }
@@ -312,13 +320,16 @@ impl App {
             self.info("The device or profile changed. Open the menu again.");
             return;
         }
-        if !self.save_profile_edits() {
-            return;
+        if item != Item::Status {
+            if !self.save_profile_edits() {
+                return;
+            }
+            self.close_binding();
         }
         let group = owner.group;
         let pid = owner.pid;
-        self.close_binding();
         match item {
+            Item::Status => self.profile_menu.status = Some(status::Panel::new(self, owner)),
             Item::Add | Item::Duplicate => {
                 let copy = item == Item::Duplicate;
                 let name = group.suggested(&self.library, copy.then_some(owner.name.as_str()));

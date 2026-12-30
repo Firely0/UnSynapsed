@@ -118,6 +118,7 @@ fn ellipsis_opens_a_menu_for_each_editor_and_rename_stays_in_the_selector() {
             "Add",
             "Import",
             "Link Games",
+            "Profile status",
             "Rename",
             "Duplicate",
             "Export",

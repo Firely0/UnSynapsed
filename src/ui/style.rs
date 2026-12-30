@@ -42,7 +42,7 @@ pub(super) fn scroll_page(ui: &mut Ui, id: impl AsIdSalt, contents: impl FnOnce(
     scroll_page_mode(ui, id, false, contents);
 }
 
-// Chroma Studio is a workspace, not a fixed-width settings form.
+// The dashboard grid and Chroma Studio use the available window width.
 pub(super) fn scroll_page_mode(
     ui: &mut Ui,
     id: impl AsIdSalt,

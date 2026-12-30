@@ -41,6 +41,17 @@ use crate::catalog::system::screen as screens;
 
 #[derive(Default)]
 pub(super) struct Drafts(BTreeMap<(u16, String), Preferences>);
+
+impl App {
+    pub(in crate::ui) fn profile_preference_edits(
+        &self,
+        model: u16,
+        name: &str,
+    ) -> Option<&Preferences> {
+        self.product.local.0.get(&(model, name.to_owned()))
+    }
+}
+
 impl Drafts {
     pub(super) fn forget_profile(&mut self, model: u16, name: &str) {
         self.0.remove(&(model, name.into()));

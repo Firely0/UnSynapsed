@@ -2,6 +2,7 @@
 //! and slot ownership. Every file is staged against a library snapshot.
 mod portable;
 pub use portable::backup;
+pub use portable::sharing::{Contents, Sharing};
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -101,6 +102,7 @@ pub struct Options {
     pub timing: bool,
     /// Local file exchange only. Inclusion never transfers device approval.
     pub include_turn_paths: bool,
+    pub sharing: Sharing,
 }
 impl Options {
     pub fn valid_geometry(&self) -> bool {
@@ -184,6 +186,14 @@ impl File {
     }
     pub fn vendor(&self) -> bool {
         matches!(self.data, Data::Vendor(_))
+    }
+    /// Read-only summary of the current local transfer selection. Vendor
+    /// imports use their separate field-by-field conversion preview.
+    pub fn contents(&self) -> Option<Result<Contents>> {
+        match &self.data {
+            Data::Local(bundle) => Some(bundle.contents(&self.options)),
+            Data::Vendor(_) => None,
+        }
     }
     pub fn check_keymaps(&self) -> Result<()> {
         match &self.data {

@@ -7,6 +7,7 @@ use crate::ui::{
     games::device_name,
 };
 use std::collections::BTreeMap;
+mod contents;
 
 // Portable profiles reference local macros by name. An explicit onboard ID
 // is a different choice, even when a local macro happens to have its label.
@@ -61,6 +62,7 @@ pub(super) struct Picker {
     confirmations: Confirmations,
     path: String,
     browser: Browser,
+    contents: contents::Review,
 }
 
 fn open(path: PathBuf, expected: Option<u16>) -> Dialog {
@@ -245,6 +247,7 @@ impl Picker {
                         ui,
                         tr("Save as an .unsynapsed file. The file excludes slot ownership, linked games and desktop permissions."),
                     );
+                    caption(ui, tr("Synapse 4 packages are import-only."));
                     self.browser.path_row(ui, &mut self.path, Kind::Folder, tr("Destination folder"));
                 } else if self.file.is_none() {
                     caption(ui, tr("Choose a .synapse4 or .unsynapsed file, or drop one onto the main window."));
@@ -254,6 +257,9 @@ impl Picker {
                     Self::options(ui, file, &mut self.confirmations);
                     if let Err(error) = file.check_keymaps() {
                         ui.colored_label(ui.visuals().warn_fg_color, notice(error.to_string()));
+                        return;
+                    }
+                    if !self.contents.show(ui, file) {
                         return;
                     }
                     let o = &file.options;

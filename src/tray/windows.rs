@@ -103,9 +103,12 @@ impl Tray {
     pub(crate) fn finish_keys(&self, recording: bool) {
         self.0.keys.borrow_mut().finish(&self.0.ctx, recording);
     }
+    pub(crate) fn can_hide(&self) -> bool {
+        self.0.available.get() && self.0.exit.get() == Exit::Idle
+    }
     pub(crate) fn hide(&self) -> bool {
         self.0.keys.borrow_mut().reset();
-        if !self.0.available.get() || self.0.exit.get() != Exit::Idle {
+        if !self.can_hide() {
             return false;
         }
         self.0
@@ -115,7 +118,7 @@ impl Tray {
     }
 
     pub(crate) fn notify(&self, title: &str, message: &str) {
-        if !self.0.available.get() || self.0.exit.get() != Exit::Idle || self.0.hwnd.is_null() {
+        if !self.can_hide() || self.0.hwnd.is_null() {
             return;
         }
         let data = NOTIFYICONDATAW {
@@ -605,9 +608,12 @@ mod tests {
     fn hide_requires_a_live_icon_and_respects_a_queued_exit() {
         let ctx = Context::default();
         let tray = Tray::mock(&ctx, false, false);
+        assert!(!tray.can_hide());
         assert!(!tray.hide());
         tray.0.available.set(true);
+        assert!(tray.can_hide());
         tray.0.exit.set(Exit::Repaint);
+        assert!(!tray.can_hide());
         assert!(!tray.hide());
         assert!(tray.take_exit());
         assert!(!tray.take_exit());
