@@ -62,6 +62,40 @@ fn start(app: &mut App, review: Review) -> Result<()> {
 }
 
 #[test]
+fn a_failed_shortcut_release_blocks_the_handoff_even_after_the_session_is_gone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let board = Unit::new(0x203, b"Board", 1);
+    let events = with_library_root(dir.path(), || {
+        script::with_held_key(|| {
+            let (mut app, worker) = editor(&ctx, &dir, board);
+            let program = game(&mut app, dir.path().join("player.exe"))?;
+            let key = profile(&mut app, "Play", [4, 7]);
+            let local = app.local_review(key, program, None)?.local;
+            assert!(app.save_global_links(vec![link(&local)?]));
+            let review = app.reviewed_switch(&local, None)?;
+            start(&mut app, review)?;
+            assert!(app.poll_local_shortcut(&ctx));
+            assert!(app.game_keys.armed.as_ref().unwrap().active());
+            script::fail_next_finish();
+            for _ in 0..2 {
+                let error = app.set_desktop_access(DesktopAccess::Hidden).unwrap_err();
+                assert!(error.to_string().contains("Simulated key release failure"));
+                assert!(app.game_keys.release_error.is_some());
+                assert!(app.game_keys.armed.is_none() && app.game_keys.shortcut.is_none());
+                assert!(!app.foreground_inputs(board.pid));
+                assert!(worker.next_request().is_none());
+            }
+            app.set_local_links_paused(false);
+            app.set_desktop_access(DesktopAccess::Hidden)?;
+            Ok(())
+        })
+    })?;
+    assert_eq!(events, [(4, true), (4, false)]);
+    Ok(())
+}
+
+#[test]
 fn a_local_press_releases_on_window_or_authority_loss_without_selecting_or_arming() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ctx = Context::default();

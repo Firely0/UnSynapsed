@@ -419,6 +419,11 @@ impl App {
             }
             command(ui, tr("Close")).clicked()
         });
+        if m.inner
+            && let Some(message) = &self.desk.message
+        {
+            self.game_keys.acknowledge_release(message);
+        }
         if read || m.inner || m.should_close() {
             self.desk.message = None;
         }

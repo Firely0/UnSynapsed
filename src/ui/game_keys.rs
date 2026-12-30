@@ -144,6 +144,7 @@ pub(super) struct State {
     last_mouse_open: Option<(u16, Instant)>,
     failed_link: Option<String>,
     release_error: Option<String>,
+    release_acknowledged: bool,
     tester: Option<PadTest>,
     check: Option<Instant>,
     pub(super) blocks: Option<crate::game_input::blocking::Session>,
@@ -199,6 +200,7 @@ impl App {
     }
     fn key_release_failed(&mut self, message: String) {
         self.game_keys.release_error = Some(message.clone());
+        self.game_keys.release_acknowledged = false;
         self.info(message);
     }
     #[cfg(test)]

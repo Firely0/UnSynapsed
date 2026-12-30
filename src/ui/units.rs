@@ -747,7 +747,8 @@ impl Window {
                 && !self.main.hardware.inventory_failed()
                 && !u.bluetooth
                 && self.peers.get(u).is_some_and(|app| {
-                    app.hardware.connected.contains(&u.pid)
+                    app.game_keys.can_retain_desktop()
+                        && app.hardware.connected.contains(&u.pid)
                         && app.hardware.arrivals.get(&u.pid) == Some(u)
                 })
                 && self.main.can_delegate_keys() =>
@@ -761,6 +762,7 @@ impl Window {
         // including when a replacement USB arrival uses the same port.
         for (&unit, app) in &mut self.peers {
             if Some(unit) != retained
+                && !app.game_keys.desktop_hidden()
                 && let Err(e) = Scope::Device(unit).run(|| set(app, DesktopAccess::Hidden))
             {
                 error.get_or_insert(e);
@@ -786,9 +788,7 @@ impl Window {
             // Drop queued actions from before the failed release. Do not
             // select another owner or let the tray start work this tick.
             self.main.shortcuts.suspend();
-            self.main
-                .shortcuts
-                .playback_failed(format!("Local key playback stopped. {e:#}"));
+            self.main.shortcuts.playback_failed(format!("{e:#}"));
             self.main.halt_on_failure();
             return false;
         }
@@ -812,7 +812,7 @@ impl Window {
             app.shortcuts.suspend();
             let failed = app.halt_on_failure();
             if let Err(e) = result {
-                app.info(format!("Local key playback stopped. {e:#}"));
+                app.info(format!("{e:#}"));
             } else if !failed {
                 return true;
             }
