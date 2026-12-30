@@ -174,6 +174,7 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
         (0x051c, 0),
         (0x056b, 0),
         (0x0554, 0),
+        (0x0574, 0),
         (0x05ab, 0),
         (0x0f36, 0),
     ] {
@@ -217,6 +218,63 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
         assert!(editor.canvas.retry_lighting.is_none());
         assert_eq!(before, editor.draft);
     }
+}
+
+#[test]
+fn regional_previews_stay_local_on_a_connected_backlight() {
+    use crate::i18n::Language;
+    let ctx = Context::default();
+    let old = Language::current();
+    for &language in Language::ALL {
+        language.activate();
+        crate::ui::configure_fonts(&ctx);
+        for (model, layout, cell, id) in [
+            (0x025d, 12, 0x10e, None),
+            (0x025d, 12, 0x10e, Some(1)),
+            (0x02e3, 1, 0x40f, None),
+        ] {
+            let target = Output::Product(model);
+            let zones = [(target, vec![(5, "Backlight")])].into();
+            let mut editor = Editor::default();
+            let layer = &mut editor.draft.layers[0];
+            layer.target = Some(target);
+            layer.pixels = Some(Selection {
+                layout,
+                cells: [cell].into(),
+            });
+            let before = editor.draft.clone();
+            let maps = [(
+                target,
+                StudioMap {
+                    id,
+                    frames: id.map(|_| ()).ok_or(FrameIssue::UnknownLayout),
+                    ports: None,
+                },
+            )]
+            .into();
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980., 1280.))),
+                    ..Default::default()
+                },
+                |ui| editor.draw(ui, &zones, &maps, None),
+            );
+            let expected = trf!(
+                "{0} supports offline preview only in Studio.",
+                format!("{} · {}", output_name(target), layout_name(layout))
+            );
+            label(&frame, &expected);
+            assert!(!frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == tr("All zones") || t.galley.text() == tr("Check lighting again"))));
+            assert_eq!(editor.draft, before);
+            assert_eq!(editor.canvas.retry_lighting, None);
+            let board = editor.quick_board(&zones, &maps).unwrap();
+            assert!(board.pixels && board.layout.preview_only());
+            assert_eq!(board.id, layout);
+        }
+    }
+    old.activate();
 }
 
 #[test]

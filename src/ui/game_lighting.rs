@@ -538,6 +538,69 @@ mod tests {
     }
 
     #[test]
+    fn blade_guid_queries_cannot_count_or_recolor_an_unrelated_keyboard() {
+        use serde_json::json;
+        let keyboard = &crate::catalog::PRODUCTS[&0x021e];
+        let mut app = Editor::default();
+        let mut paths = BTreeSet::new();
+        for pid in [
+            0x0205,
+            0x0220,
+            0x022d,
+            0x0232,
+            0x020f,
+            0x0224,
+            0x0210,
+            0x0225,
+            0x022f,
+            keyboard.pid,
+        ] {
+            app.hardware.connected.push(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"test unit", 1));
+            if pid != keyboard.pid {
+                let guid = chroma::model_guid(pid).unwrap();
+                paths.insert(format!("/chromasdk/devid={guid}"));
+            }
+        }
+        assert_eq!(paths.len(), 3);
+        with_server(|feed, discovery| {
+            let mut inventory = chroma::Inventory::default();
+            let mut seen = BTreeSet::new();
+            app.sdk_devices(&mut inventory, &mut seen);
+            assert_eq!(
+                seen,
+                [(app.hardware.arrivals[&keyboard.pid], keyboard.pid)].into()
+            );
+            feed.configure(inventory, &Rules::new());
+            let session = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Blade test", "game"),
+            );
+            let port = session["sessionid"].as_u64().unwrap() as u16;
+            let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+            assert_eq!(status["count_system"], 0);
+            assert_eq!(status["count_keyboard"], 1);
+            for path in paths {
+                let result = send(port, "GET", &path, &Value::Null);
+                assert_eq!(result, json!({"result":0,"type":6,"connected":0}));
+                // Logical colors may be submitted for an absent device.
+                let color = json!({"effect":"CHROMA_STATIC","param":0x010203});
+                assert_eq!(send(port, "PUT", &path, &color)["result"], 0);
+                assert!(feed.snapshot().product(keyboard).is_none());
+            }
+            assert_eq!(
+                send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                0
+            );
+            assert!(!feed.snapshot().active());
+        });
+    }
+
+    #[test]
     fn same_name_clients_are_separate_and_translated_even_on_a_narrow_panel() {
         use crate::i18n::Language;
         use serde_json::json;

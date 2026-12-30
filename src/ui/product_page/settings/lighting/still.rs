@@ -158,7 +158,11 @@ mod tests {
     fn saved(pid: u16) -> Timeline {
         let mut layer = Layer::new(Kind::Static, 4000);
         let (layout, board) = layout::design::variants(pid)
-            .find(|(id, _)| !matches!((pid, id), (0x221, 9 | 12) | (0x216, 12)))
+            .find(|(id, _)| match pid {
+                0x0221 => *id == 12,
+                0x0216 => *id != 12,
+                _ => true,
+            })
             .unwrap();
         layer.target = Some(Output::Product(pid));
         layer.pixels = Some(Selection {

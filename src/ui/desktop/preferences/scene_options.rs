@@ -44,13 +44,33 @@ fn new_player(l: &crate::studio::Layer) -> bool {
     )
 }
 
+// The wire positions were already present. A desktop which had no
+// selectable shape for one of these keys rejects a mask that includes it.
+const ADDED_LIGHTS: &[(u16, &[u8], &[u16])] = &[
+    (0x0282, &[4], &[0x20c, 0x301]),
+    (0x0282, &[12], &[0x00d, 0x20c, 0x30c, 0x403, 0x40a]),
+    (0x02d8, &[1, 3, 4, 6], &[0x11]),
+    (0x02d8, &[9], &[0x11, 0x20e, 0x301, 0x40e]),
+    (
+        0x02d8,
+        &[12],
+        &[0x11, 0x10d, 0x20e, 0x301, 0x40e, 0x503, 0x509, 0x50a],
+    ),
+    (0x02e4, &[4], &[0x10d]),
+];
+
 fn later_map(l: &crate::studio::Layer) -> bool {
     use crate::studio::Output;
     new_player(l)
-        || (l.pixels.is_some()
-            && matches!(l.target, Some(Output::Product(model))
-        if model == 0x0f09
-            || (offline_layer(l) && !matches!(model, 0x0221 | 0x0c00))))
+        || matches!((l.target, &l.pixels), (Some(Output::Product(model)), Some(pixels))
+            if model == 0x0f09
+                || (model == 0x021e && pixels.layout == 12)
+                || (model == 0x02f4 && matches!(pixels.layout, 3 | 4 | 6))
+                || ADDED_LIGHTS.iter().any(|&(pid, layouts, ids)| {
+                    pid == model && layouts.contains(&pixels.layout)
+                        && ids.iter().any(|id| pixels.cells.contains(id))
+                })
+                || (offline_layer(l) && !matches!(model, 0x0221 | 0x0c00)))
 }
 
 fn needs_preview(t: &Timeline) -> bool {
@@ -61,11 +81,32 @@ fn needs_preview(t: &Timeline) -> bool {
             .any(|l| (l.pixels.is_some() && offline_layer(l)) || later_map(l))
 }
 
+// Some keyboards have both old and new regional maps. If removing a
+// per-key layer would expose a global or whole-backlight layer on that
+// same device, reserve the old name without allowing any fallback.
+fn loses_selection(t: &Timeline) -> bool {
+    t.layers.iter().any(|layer| {
+        let Some(crate::studio::Output::Product(model)) = layer.target else {
+            return false;
+        };
+        layer.enabled()
+            && layer.pixels.is_some()
+            && later_map(layer)
+            && !new_player(layer)
+            && !crate::studio::layout::design::preview_only(model)
+            && t.layers.iter().any(|other| {
+                other.enabled()
+                    && !later_map(other)
+                    && (other.target.is_none() || other.target == layer.target)
+            })
+    })
+}
+
 // Preserve enabled and hidden layers for every supported output exactly.
 // Keeping the clock and positions matters for synchronized travel effects.
 // Never turn a pixel selection into a whole-device layer.
 fn legacy_view(t: &Timeline) -> Timeline {
-    if t.has_extended_playback() {
+    if t.has_extended_playback() || loses_selection(t) {
         // Earlier releases reject the whole settings file for a long
         // timeline. Keep linked names reserved without activating a
         // shortened loop or a new trigger. The dock only has zone 15.
@@ -336,6 +377,78 @@ mod tests {
     }
 
     #[test]
+    fn only_masks_with_newly_selectable_keys_need_a_compatibility_extension() -> Result<()> {
+        for &(model, layouts, ids) in ADDED_LIGHTS {
+            for &id in layouts {
+                let mut t = preview(model, id);
+                let mask = &mut t.layers[0].pixels.as_mut().unwrap().cells;
+                for &cell in ids {
+                    assert!(mask.remove(&cell), "{model:04X}.{id} missing {cell:03X}");
+                }
+                assert!(!mask.is_empty());
+                assert!(!later_map(&t.layers[0]));
+                let mut prefs = Preferences::default();
+                prefs.timelines.insert("Keys".into(), t.clone());
+                let old = legacy(&prefs)?;
+                assert_eq!(old.timelines["Keys"].layers, t.layers);
+                for &cell in ids {
+                    t.layers[0].pixels.as_mut().unwrap().cells = [cell].into();
+                    prefs.timelines.insert("Keys".into(), t.clone());
+                    let old = legacy(&prefs)?;
+                    assert!(old.timelines.is_empty() && old.extensions.contains_key(LAYOUTS));
+                    assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn regional_preview_cannot_expose_an_unmasked_background_on_an_older_desktop() -> Result<()> {
+        for (pid, layout, offline) in [
+            (0x021e, 12, false),
+            (0x025d, 12, true),
+            (0x0282, 4, false),
+            (0x0282, 12, false),
+            (0x02d8, 12, false),
+            (0x02e3, 1, true),
+            (0x02e4, 4, false),
+            (0x02f4, 3, false),
+        ] {
+            let mut t = preview(pid, layout);
+            let target = Output::Product(pid);
+            assert_eq!(offline_only(&t), offline);
+            let mut whole = t.clone();
+            whole.layers[0].pixels = None;
+            assert!(!offline_only(&whole));
+            let mut prefs = Preferences::default();
+            prefs.timelines.insert("Keys".into(), t.clone());
+            let old = legacy(&prefs)?;
+            assert!(old.extensions.contains_key(LAYOUTS) && old.timelines.is_empty());
+            assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+            let mut game = crate::games::Game::new_link();
+            game.scenes.insert(target, "Keys".into());
+            prefs.games.insert("game.exe".into(), game);
+            assert_eq!(prefs.check_preview_link("Keys", &t).is_err(), offline);
+            t.layers.push(Layer::new(Kind::Static, t.length));
+            for scope in [None, Some(target), Some(Output::Mouse)] {
+                t.layers[1].target = scope;
+                prefs.timelines.insert("Keys".into(), t.clone());
+                let old = legacy(&prefs)?;
+                let view = &old.timelines["Keys"];
+                assert!(view.selected(target).layers.is_empty());
+                if scope == Some(Output::Mouse) {
+                    assert_eq!(view.layers, t.layers[1..]);
+                } else {
+                    assert!(!view.uses(crate::model::DOCK_ZONE));
+                }
+                assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn linked_long_scene_reserves_its_name_but_never_plays_a_shorter_loop() -> Result<()> {
         let target = Output::Product(0x028d);
         let mut t = preview(0x028d, 1);
@@ -399,17 +512,27 @@ mod tests {
     #[test]
     fn new_led_maps_round_trip_without_exposing_pixel_addresses_or_reusing_linked_names()
     -> Result<()> {
-        for (model, ids) in [
-            (0x1013, &[5, 10, 11][..]),
-            (0x0f09, &[5, 26, 27, 28, 29]),
-            (0x005c, &[1, 4]),
-            (0x059f, &[0, 4]),
-            (0x05ad, &[0]),
-            (0x05b6, &[4]),
-            (0x05b9, &[4]),
+        for (model, layout, ids) in [
+            (0x1013, 0, &[5, 10, 11][..]),
+            (0x0f09, 0, &[5, 26, 27, 28, 29]),
+            (0x005c, 0, &[1, 4]),
+            (0x021e, 12, &[5]),
+            (0x0282, 4, &[5]),
+            (0x0282, 12, &[5]),
+            (0x02d8, 1, &[5]),
+            (0x02d8, 9, &[5]),
+            (0x02d8, 12, &[5]),
+            (0x02e4, 4, &[5]),
+            (0x02f4, 3, &[5]),
+            (0x02f4, 4, &[5]),
+            (0x02f4, 6, &[5]),
+            (0x059f, 0, &[0, 4]),
+            (0x05ad, 0, &[0]),
+            (0x05b6, 0, &[4]),
+            (0x05b9, 0, &[4]),
         ] {
             let target = Output::Product(model);
-            let mut t = preview(model, 0);
+            let mut t = preview(model, layout);
             let pixels = &mut t.layers[0].pixels.as_mut().unwrap().cells;
             if pixels.len() > 1 {
                 pixels.pop_last();

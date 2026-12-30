@@ -147,6 +147,14 @@ impl Entry {
                             .get(&id)
                             .filter(|p| p.model == id)
                             .map_or_else(|| String::from(out), |p| p.name.to_owned());
+                        // A single regional drawing can be offline even
+                        // when the same model has other playable layouts.
+                        let name = match &layer.pixels {
+                            Some(p) if !layout::design::preview_only(id) => {
+                                format!("{name} ({})", p.layout)
+                            }
+                            _ => name,
+                        };
                         self.notes.insert(format!("{name}{PREVIEW}"));
                     }
                     if layer.enabled() && layer.kind == Kind::Audio && !crate::meter::AVAILABLE {

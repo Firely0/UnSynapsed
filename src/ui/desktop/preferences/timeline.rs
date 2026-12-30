@@ -705,9 +705,7 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if let Some(Output::Product(model)) = l.target
-                && crate::studio::layout::design::preview_only(model)
-            {
+            if crate::ui::studio::offline_layer(l) {
                 // The canvas has its own All button that preserves the
                 // selected regional layout, including for Reactive.
                 return;

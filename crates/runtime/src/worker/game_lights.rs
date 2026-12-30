@@ -616,6 +616,57 @@ mod tests {
     }
 
     #[test]
+    fn named_legacy_blade_frames_never_open_unverified_lighting_routes() {
+        use crate::chroma::{
+            model_guid,
+            testing::{registration, send, with_server},
+        };
+        use serde_json::{Value, json};
+        let mut s = Session::default();
+        let mut paths = BTreeSet::new();
+        for device in PRODUCTS.values().filter(|d| d.family == "Laptop") {
+            if let Some(guid) = model_guid(device.model) {
+                let pid = device.pid;
+                assert!(!scenes::game_candidate(pid));
+                s.usb.push(pid);
+                s.arrivals.insert(pid, Unit::new(pid, b"test laptop", 1));
+                paths.insert(format!("/chromasdk/devid={guid}"));
+            }
+        }
+        assert_eq!((s.usb.len(), paths.len()), (9, 3));
+        with_server(|feed, discovery| {
+            let session = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Unverified systems", "game"),
+            );
+            let port = session["sessionid"].as_u64().unwrap() as u16;
+            let color = json!({"effect":"CHROMA_STATIC","param":0x010203});
+            for path in paths {
+                assert_eq!(send(port, "PUT", &path, &color)["result"], 0);
+            }
+            let snapshot = feed.snapshot();
+            assert!(
+                s.usb
+                    .iter()
+                    .all(|pid| snapshot.product(&PRODUCTS[pid]).is_some())
+            );
+            crate::simulation::with_control_links(Vec::new(), || {
+                let blocked = AtomicBool::new(false);
+                s.game_lights(feed, &blocked).unwrap();
+                assert!(!s.games.active());
+                assert_eq!(
+                    send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                    0
+                );
+                s.game_lights(feed, &blocked).unwrap();
+                assert!(!s.games.active());
+            });
+        });
+    }
+
+    #[test]
     fn shared_game_outputs_open_the_receiver_and_keep_separate_children() -> Result<()> {
         let mut s = Session::default();
         let receiver = Unit::new(DOCK, b"dock", 1);

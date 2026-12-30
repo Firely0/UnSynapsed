@@ -1,11 +1,15 @@
 """Run with python -IB -m unittest discover -s tools."""
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from check_manifests import board_headers, changes, scan, settings_only_headset
+from check_manifests import (JIS_ENTER, MINI_MAPS, SELECTIONS, board_headers, changes, digest,
+                             joined_enter, light_positions, mini_omissions, scan,
+                             settings_only_headset)
 
 
 class ManifestCheck(unittest.TestCase):
@@ -88,6 +92,32 @@ class ManifestCheck(unittest.TestCase):
         self.assertIn("0010/0010.128 check embedded layout identity", review)
         self.assertIn("0010/0010.128 check edition or layout aliases", review)
 
+    def test_a_parent_selection_cannot_inherit_another_devices_physical_layout(self):
+        path = self.root / "leds.tsv"
+        path.write_text("0010.1\tpreview\t0\t0\t36:100\t1:0:1:0:0,0,1,1:-\n", encoding="utf-8")
+        self.layout.update(PID=17, MatrixMaxRow=1, MatrixMaxCol=2, LedMatrix=[
+            {"MatrixPos": [0, 0], "DevicePos": [0, 1]}])
+        self.doc["svg"] = {"svg_128_1": "known"}
+        self.dump(self.product, self.doc)
+        selection = (1, {128}, hashlib.sha256(b"known").hexdigest(), digest([((0, 1), 0, 1)]))
+        with patch.dict(SELECTIONS, {16: selection}):
+            _, review, _ = self.check()
+            self.assertIn("0010/0010.128 check embedded layout identity", review)
+            self.assertFalse(any("offline cells" in s or "preview cells" in s for s in review))
+            for change in ("shape", "edition", "address", "key"):
+                with self.subTest(change=change):
+                    if change == "shape":
+                        self.dump(self.product, dict(self.doc, svg={"svg_128_1": "changed"}))
+                    elif change == "edition":
+                        self.dump(self.product, self.doc)
+                        SELECTIONS[16] = (1, {129}, *selection[2:])
+                    else:
+                        SELECTIONS[16] = selection
+                        row = ("frame\t6\t22\t36:100\t1:0:1:0:0,0,1,1:1" if change == "address"
+                               else "preview\t0\t0\t36:100\t1:0:2:0:0,0,1,1:-")
+                        path.write_text(f"0010.1\t{row}\n", encoding="utf-8")
+                    self.assertTrue(any("offline cells" in s for s in self.check()[1]))
+
     def test_missing_independent_regions_are_distinct_from_shared_leds(self):
         self.layout.update(PID=17, MatrixMaxRow=1, MatrixMaxCol=6,
                            DeviceMaxRow=1, DeviceMaxCol=6, LedRegion=[],
@@ -108,6 +138,69 @@ class ManifestCheck(unittest.TestCase):
         self.layout["LedMatrix"].append({"MatrixPos": [2, 14], "DevicePos": [3, 14]})
         self.dump(self.product, self.doc)
         self.assertIn("0010/0010.128 ledConfig_128_1 multiple cells share LED (3, 14)", self.check()[1])
+
+    def test_only_the_hidden_jis_enter_half_can_share_its_led(self):
+        doc = {"svg": {"svg_0_12": "known"}}
+        key = {"MatrixPos": [3, 15], "InputType": "kbd", "InputData": [28, 0]}
+        upper = {"MatrixPos": [2, 14], "DevicePos": [3, 14]}
+        lower = {"MatrixPos": [3, 15], "DevicePos": [3, 14]}
+        layout = dict(self.layout, PID=0x021E, EID=0, Layout=12, MatrixMaxRow=7, MatrixMaxCol=23,
+                      LedInputMap=[key], LedMatrix=[upper, lower])
+
+        def check():
+            result = set()
+            wire = ((6, 22), {((3, 15), (3, 14))})
+            join = joined_enter(doc, layout["PID"], layout["EID"], layout)
+            skip = (((2, 14), (3, 14)),) if join else ()
+            light_positions(layout, (6, 22), wire, "jis", result, skip)
+            return result
+
+        self.assertIn("jis multiple cells share LED (3, 14)", check())
+        with patch.dict(JIS_ENTER, {(0x021E, 0): hashlib.sha256(b"known").hexdigest()}):
+            self.assertFalse(check())
+            for field, value in [("EID", 128), ("PID", 0x025D), ("Layout", 3),
+                                 ("LedInputMap", [key, dict(key, MatrixPos=[2, 14])]),
+                                 ("LedInputMap", [dict(key, InputData=[43, 0])]),
+                                 ("LedRegion", [{"RegionMatrix": [upper]}])]:
+                with patch.dict(layout, {field: value}):
+                    self.assertIn("jis multiple cells share LED (3, 14)", check())
+            layout["LedMatrix"] = [upper]
+            self.assertIn("jis check visual-to-device addresses against active LEDs", check())
+
+    def test_reclusa_mini_requires_exact_connection_matrix_and_selection(self):
+        hidden = {"MatrixPos": [2, 12], "DevicePos": [2, 11]}
+        owner = {"MatrixPos": [2, 11], "DevicePos": [2, 11]}
+        spare = {"MatrixPos": [0, 15], "DevicePos": [0, 15]}
+        layout = dict(self.layout, PID=0x02F4, Layout=3, EID=0, DeviceMaxRow=5, DeviceMaxCol=16,
+                      MatrixMaxRow=6, MatrixMaxCol=16, LedMatrix=[owner, hidden, spare],
+                      LedInputMap=[{"MatrixPos": [2, 12], "InputType": "kbd", "InputData": [40, 0]}])
+        doc = dict(self.doc, productId=0x02F4, isChromaStudioSupported=True,
+                   sendLightingFrameToStorage=False, svg={"svg_0_3": "756_0_3.svg"},
+                   rzDeviceConfig={"claimInterface": 3, "rzDeviceName": "rzDevice25"})
+        wire = ((5, 16), {((2, 11), (2, 11))})
+
+        def check(pid=0x02F4, edition=0):
+            skipped = mini_omissions(doc, pid, edition, 3, layout)
+            findings = set()
+            light_positions(layout, (5, 16), wire, "mini", findings, skipped)
+            return findings
+
+        self.assertIn("mini multiple cells share LED (2, 11)", check())
+        fingerprint = digest({k: v for k, v in layout.items() if k not in ("PID", "Layout")})
+        with patch.dict(MINI_MAPS, {(3, 4, 6): fingerprint}):
+            self.assertFalse(check())
+            self.assertTrue(check(edition=128))
+            self.assertTrue(check(0x02F6))
+            self.assertTrue(check(0x02F5))
+            for obj, field, value in [
+                    (layout, "PID", 0x02E4), (layout, "Layout", 4), (layout, "LedInputMap", []),
+                    (doc, "sendLightingFrameToStorage", True), (doc, "isChromaStudioSupported", False),
+                    (doc["svg"], "svg_0_3", "756_0_4.svg"), (doc["rzDeviceConfig"], "claimInterface", 2)]:
+                with patch.dict(obj, {field: value}):
+                    self.assertTrue(check())
+            wire[1].clear()
+            wire[1].add(((2, 12), (2, 11)))
+            self.assertIn("mini check visual-to-device addresses against active LEDs", check())
 
     def test_live_addresses_check_direction_visual_bounds_and_wire_bounds(self):
         (self.root / "leds.tsv").write_text(

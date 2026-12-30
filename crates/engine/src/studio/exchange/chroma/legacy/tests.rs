@@ -860,18 +860,37 @@ fn split_reviews_keep_device_specific_warnings_on_the_right_part() {
     assert_eq!(live.review_notes().collect::<Vec<_>>(), [SPLIT]);
 }
 
+fn parse_selection(model: u16, id: u8, ed: u8, cells: &[u16]) -> Entry {
+    let dev = KEYBOARD.replace("599", &model.to_string()).replace(
+        "<Layout>1",
+        &format!("<Edition_ID>{ed}</Edition_ID><Layout>{id}"),
+    );
+    single(
+        &dev,
+        &source("static", "Visual", "", &region(&item(&dev, cells), RED)),
+    )
+}
+
+#[test]
+fn reclusa_iso_coalesces_both_apostrophe_records_without_exposing_a_hidden_key() {
+    for pid in [0x02f4, 0x02f5] {
+        for id in [3, 4, 6] {
+            for cells in [&[0x20b][..], &[0x20c], &[0x20b, 0x20c, 0xf]] {
+                let t = parse_selection(pid, id, 0, cells).data.unwrap();
+                assert_eq!(t.layers[0].target, Some(Output::Product(0x02f4)));
+                let selection = t.layers[0].pixels.as_ref().unwrap();
+                assert_eq!(selection.layout, id);
+                assert_eq!(selection.cells, [0x20b].into());
+            }
+            assert!(parse_selection(pid, id, 0, &[0xf]).data.is_none());
+            assert!(parse_selection(pid, id, 128, &[0x20c]).data.is_none());
+            assert!(parse_selection(0x02f6, id, 0, &[0x20c]).data.is_none());
+        }
+    }
+}
+
 #[test]
 fn preview_only_maps_keep_exact_keys_and_never_inherit_another_edition() -> Result<()> {
-    let parse_selection = |model: u16, id, ed, cells: &[u16]| {
-        let dev = KEYBOARD.replace("599", &model.to_string()).replace(
-            "<Layout>1",
-            &format!("<Edition_ID>{ed}</Edition_ID><Layout>{id}"),
-        );
-        single(
-            &dev,
-            &source("static", "Visual", "", &region(&item(&dev, cells), RED)),
-        )
-    };
     let entry = parse_selection(0x221, 1, 128, &[1]);
     assert_eq!(entry.notes.len(), 1);
     assert!(
@@ -892,8 +911,45 @@ fn preview_only_maps_keep_exact_keys_and_never_inherit_another_edition() -> Resu
     assert!(parse_selection(0x221, 1, 128, &[1, foreign]).data.is_none());
     assert!(parse_selection(0x221, 2, 128, &[1]).data.is_none());
     assert!(parse_selection(0x221, 1, 255, &[1]).data.is_none());
+    for (pid, ed) in [(0x021e, 0), (0x0221, 0), (0x0221, 129), (0x025d, 0)] {
+        for cells in [&[0x20e][..], &[0x30f], &[0x20e, 0x30f]] {
+            let t = parse_selection(pid, 12, ed, cells).data.unwrap();
+            assert_eq!(t.layers[0].pixels.as_ref().unwrap().cells, [0x30f].into());
+        }
+        assert!(parse_selection(pid, 12, 128, &[0x20e]).data.is_none());
+    }
+    let v2 = parse_selection(0x025d, 12, 0, &[0x16, 0x10e]).data.unwrap();
+    assert!(v2.layers[0].preview_only());
+    assert_eq!(
+        v2.layers[0].pixels.as_ref().unwrap().cells,
+        [0x16, 0x10e].into()
+    );
     assert!(parse_selection(0x5c, 0, 128, &[0x602]).data.is_none());
     assert!(parse_selection(0x5c, 0, 0, &[0x602]).data.is_some());
+    let barracuda = layout::design::find(0x0574, 0).unwrap();
+    assert_eq!(
+        barracuda.all(),
+        [2, 0x103, 0x203, 0x300, 0x301, 0x302].into()
+    );
+    for ed in [0, 128, 129, 131] {
+        let entry = parse_selection(0x0574, 0, ed, &[0x103]);
+        assert!(!entry.selected && entry.notes.iter().any(|s| s.ends_with(PREVIEW)));
+        let t = entry.data.unwrap();
+        for cell in barracuda.visible() {
+            let rgb = t.pixel(0, 0, barracuda, cell, 0.)?;
+            assert_eq!(
+                rgb,
+                if cell.id == 0x103 {
+                    [255, 0, 0]
+                } else {
+                    [0; 3]
+                }
+            );
+        }
+        // A device offset is not a selection ID in these drawings.
+        assert!(parse_selection(0x0574, 0, ed, &[0]).data.is_none());
+    }
+    assert!(parse_selection(0x0574, 0, 130, &[0x103]).data.is_none());
     assert!(parse_selection(0xc00, 0, 1, &[6]).data.is_some());
     let id = layout::find(0x257, 18)
         .unwrap()
@@ -910,6 +966,15 @@ fn preview_only_maps_keep_exact_keys_and_never_inherit_another_edition() -> Resu
     let backup = open(&path)?;
     assert_eq!(backup[0].data.as_ref(), Some(&t));
     assert_eq!(backup[0].notes, entry.notes);
+    assert!(!backup[0].selected);
+    let path = export(dir.path(), [("Media and Yen".into(), v2.clone())].into())?;
+    let backup = open(&path)?;
+    assert_eq!(backup[0].data.as_ref(), Some(&v2));
+    assert!(
+        backup[0]
+            .notes
+            .contains("Ornata V2 (12) supports offline preview only in Studio.")
+    );
     assert!(!backup[0].selected);
     // Older native backups may store an all-zones layer without pixels.
     let mut whole = t;

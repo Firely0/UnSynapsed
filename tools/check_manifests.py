@@ -149,7 +149,82 @@ def middleware(doc, model, guides):
                       "editions": editions, "version": digest(doc.get("version"))}
 
 
-def light_positions(layout, size, wire, name, findings):
+# Pin the independently checked shape. Only the lower of these two
+# positions has a key assignment or selectable shape in those drawings.
+# A changed drawing requires another review even if LedMatrix is identical.
+JIS_ENTER = {
+    (0x021E, 0): "68d715586b37c120f02aabe837a948162c9cc5cd65f6de04563145a6b7c44697",
+    (0x0221, 0): "e86f6632784debe3b4fcdf8d90c0f0d553a1327fae22557636f4ee213ec92e70",
+    (0x0221, 129): "e86f6632784debe3b4fcdf8d90c0f0d553a1327fae22557636f4ee213ec92e70",
+}
+
+# The embedded physical maps identify other devices. Pin the parent
+# selection diagrams and the corresponding reviewed (position, region,
+# scan) triples independently. No nested address is used by these rows.
+SELECTIONS = {
+    0x02E3: (1, {0},
+             "6f11b886b25077d3030af865cf99be51b81175ac4826399309857f18f79e4056",
+             "cdfa7ec3f35d0a7474e93dfbc0451bcc5650ee128ac666117950c8ee078c471f"),
+    0x0574: (0, {0, 128, 129, 131},
+             "93979f6916a152fdc7f66ab03dc21bb7c123c88b8fa538c38763b29e1eeb7f0e",
+             "48b96ea903795caa7b9b391715f63ac0ff75b5631dfefdd65da35bb4865c5f2a"),
+}
+
+
+def drawing_matches(doc, edition, layout, shape):
+    sprite = doc.get("svg", {}).get(f"svg_{edition}_{layout}")
+    return isinstance(sprite, str) and hashlib.sha256(sprite.encode()).hexdigest() == shape
+
+
+def joined_enter(doc, pid, edition, layout):
+    shape = JIS_ENTER.get((pid, edition))
+    if not shape or (layout["VID"], layout["PID"], layout["EID"], layout["Layout"]) != (
+            0x1532, pid, edition, 12):
+        return False
+    if not drawing_matches(doc, edition, 12, shape):
+        return False
+    if (layout["DeviceMaxRow"], layout["DeviceMaxCol"],
+            layout["MatrixMaxRow"], layout["MatrixMaxCol"]) != (6, 22, 7, 23):
+        return False
+    pair = ([2, 14], [3, 15])
+    keys = [(k["MatrixPos"], k["InputType"], k["InputData"])
+            for k in layout.get("LedInputMap", []) if k["MatrixPos"] in pair]
+    return keys == [([3, 15], "kbd", [28, 0])] and not any(
+        c["MatrixPos"] in pair for r in layout.get("LedRegion", []) for c in r["RegionMatrix"])
+
+
+# These products reference separate drawings by filename. The matrices,
+# scan codes and dimensions match on both USB connections. Recheck the
+# original drawings whenever a file reference or its LED definition changes.
+MINI_MAPS = {
+    (1, 8, 9): "1867e77541b66bfbd02df81c31d35b6fd34062c041456d5c15399d5ce080136f",
+    (3, 4, 6): "eb4e734d8200eb522c64cdda310172f503369770eb14e65ad9f1fa2f622446c8",
+    (12,): "592b40acf4a098a314c00c4adcf0d9792eb9eeea30dd105febb4ca2ddce3bf97",
+}
+
+
+def mini_omissions(doc, pid, edition, index, layout):
+    driver = {0x02F4: "rzDevice25", 0x02F5: "rzDevice25DualLinkKeyboard"}.get(pid)
+    rz = doc.get("rzDeviceConfig", {})
+    if (not driver or edition != 0
+            or doc.get("isChromaStudioSupported") is not True
+            or doc.get("sendLightingFrameToStorage") is not False
+            or (rz.get("claimInterface"), rz.get("rzDeviceName")) != (3, driver)
+            or (layout["PID"], layout["Layout"]) != (pid, index)
+            or doc.get("svg", {}).get(f"svg_0_{index}") != f"756_0_{index}.svg"):
+        return ()
+    expected = next((h for ids, h in MINI_MAPS.items() if index in ids), None)
+    if not expected or digest({k: v for k, v in layout.items() if k not in ("PID", "Layout")}) != expected:
+        return ()
+    # No selectable Insert above Delete. On ISO boards the unselectable
+    # scan position of the apostrophe duplicates its one visible LED.
+    skip = {((0, 15), (0, 15))}
+    if index in (3, 4, 6):
+        skip.add(((2, 12), (2, 11)))
+    return skip
+
+
+def light_positions(layout, size, wire, name, findings, skip=()):
     # Coordinates in the drawing and on the wire have different strides.
     # Repeating an identical record or using several LEDs for a single key
     # differs from assigning one wire address to two distinct visual cells.
@@ -174,6 +249,9 @@ def light_positions(layout, size, wire, name, findings):
     for cell in matrix:
         visual = position(cell, "MatrixPos", visual_size)
         address = position(cell, "DevicePos", size)
+        if (visual, address) in skip:
+            # The canonical key must still match the wired table.
+            continue
         if owners.setdefault(address, visual) != visual:
             findings.add(f"{name} multiple cells share LED {address}")
         positions.add((visual, address))
@@ -275,6 +353,13 @@ def lighting(root, model, pid, edition, frames, previews, stills, findings):
         findings.add(f"{label} recheck Aether streaming support")
     if settings_only_headset(pid, edition, doc) is False:
         findings.add(f"{label} recheck the Windows Dynamic Lighting owner reader and connection")
+    independent = SELECTIONS.get(pid)
+    if independent:
+        index, editions, shape, cells = independent
+        if (model != pid or edition not in editions or (model, index) in frames
+                or not drawing_matches(doc, edition, index, shape)
+                or digest(sorted(previews.get((model, index), ()))) != cells):
+            findings.add(f"{label} check the independent selection diagram and offline cells")
     config = doc.get("ledConfig", {})
     require(isinstance(config, dict), "invalid lighting layouts")
     record = {"features": digest({k: v for k, v in doc.items() if isinstance(v, bool)})}
@@ -319,11 +404,27 @@ def lighting(root, model, pid, edition, frames, previews, stills, findings):
             wire = still
         if wire and wire[0] != size:
             findings.add(f"{label} {key} check frame dimensions against active LEDs")
-        light_positions(layout, size, wire, f"{label} {key}", findings)
+        skip = ()
+        if (wire and pid == model and (pid, edition) in JIS_ENTER
+                and key == f"ledConfig_{edition}_12"):
+            if joined_enter(doc, pid, edition, layout):
+                skip = (((2, 14), (3, 14)),)
+            else:
+                findings.add(f"{label} {key} check the shared Enter key")
+        if model == 0x02F4:
+            if pid == 0x02F6:
+                # There is no BLE frame route. Still flag duplicate LEDs.
+                wire = None
+            else:
+                skip = mini_omissions(doc, pid, edition, int(layout_key), layout)
+                if not wire or not skip:
+                    findings.add(f"{label} {key} check the Reclusa Mini selection and connection")
+        light_positions(layout, size, wire, f"{label} {key}", findings, skip)
         if model == 0x030A and not board_headers(layout):
             findings.add(f"{label} {key} check mainboard ARGB header order")
         preview = previews.get((model, int(layout_key)))
-        if preview is not None and preview_cells(layout) != preview:
+        if (preview is not None and (not independent or independent[0] != int(layout_key))
+                and preview_cells(layout) != preview):
             findings.add(f"{label} {key} check preview cells, regions and key assignments")
         record[key] = digest(layout)
     return record

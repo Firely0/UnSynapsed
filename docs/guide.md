@@ -1164,13 +1164,17 @@ Review checks each named device against the editor's current inventory. A discon
 
 **Offline preview only** lets you edit and save a compatible Synapse 3 or 4 layout locally. Examples include the Mamba TE, Naga Hex V2, Naga Chroma, Firefly Hard Edition, BlackWidow Chroma family, Blade Stealth 13 Base, Blade 16 and Blade 18. The editor also has drawings for selected Nari and Kraken headsets, Mako speakers and the Head Cushion Chroma. A drawing can show one shared backlight or several selectable lights. The lighting controls on a device page have separate requirements.
 
+An offline warning with a layout number applies to that drawing. For example, Japanese layout 12 on the Ornata V2 keeps separate selections for Media 4 and Yen. You can edit both keys offline. The [hardware map](keyboard-lighting.md) assigns them the same LED, so choose a whole-backlight effect from the device page to change the lights.
+
 For selected older models, [send one picture from Studio](#send-one-picture-from-studio) on the device page. Check the [edition and layout exceptions](catalog-audit.md#studio-import-and-offline-layouts) if a device is skipped. The editor leaves an unknown layout out of the import instead of expanding its selection to the whole device.
+
+Studio can also import the US drawing for Reclusa X Mini 65% when the file specifies layout 1. On Barracuda X Chroma, each of the six selectable points represents matching lights on both earcups. These drawings are for local preview. Each device's physical LED definition identifies a different model.
 
 On upgrade, an older linked timeline keeps the lights it could already play. If that timeline also contained an offline DeathAdder Elite, Kitsune or USB headset layer, look for a numbered copy with the new light. Review it before updating the link.
 
 Timelines with only offline previews stay out of automatic playback. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
 
-Before switching back to 0.4.0, export a lighting backup in the current version. Version 0.4.0 preserves scenes with offline LED selections in desktop settings, but can only show the supported layers of linked scenes. Its exports omit the hidden content. When you reopen this version, unchanged scenes return in full. If you edited the supported layers or reused a name in 0.4.0, your changes stay in place and the complete original returns as a numbered copy without links.
+Before switching back to 0.4.0, export a lighting backup in the current version. Version 0.4.0 preserves scenes with offline LED selections in desktop settings, but can only show the supported layers of linked scenes. If removing a new keyboard layout would leave a background effect playing across the same keyboard, the older version keeps the linked name inactive. Its exports omit the hidden content. When you reopen this version, unchanged scenes return in full. If you edited the supported layers or reused a name in 0.4.0, your changes stay in place and the complete original returns as a numbered copy without links.
 
 Newer LED selections, including Kitsune and the Chroma HDK, also stay in a separate part of desktop settings. If an older version cannot display any active layer in a linked scene, it keeps the name with a transparent layer that addresses no lights. Open the current version to edit or export the full scene.
 

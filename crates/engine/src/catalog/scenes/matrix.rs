@@ -64,15 +64,24 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
         (0x059f | wired::MAKO_X | 0x05b9, _) => pid == model && id == 0 && edition == 0,
         (0x1013, 0) => pid == model && matches!(edition, 0 | 128..=133),
         (0x1013, _) => false,
-        // The two Japanese layouts assign a single wire address to
-        // distinct cells. Special editions only supply verified US maps.
-        (0x021e | 0x025d, 12) => false,
+        // On the Ornata Chroma a single Enter key owns both halves of
+        // the JIS outline. The V2 also aliases two selectable keys, the
+        // Yen and Media 4 keys, so it has no verified JIS frame map.
+        (0x021e, 12) => pid == model && edition == 0,
+        (0x025d, 12) => false,
         (0x021e, 1) => matches!(edition, 0 | 128 | 129),
         (0x025d, 1) => matches!(edition, 0 | 128),
         (0x021e | 0x025d, _) => edition == 0 && layout::find(model, id).is_some(),
         // The embedded products are 02E4 and 0573 respectively. No
         // matching child map has been verified for these parent products.
         (0x02e3 | 0x0574, _) => false,
+        // The Reclusa Mini has separate USB and receiver definitions.
+        // The BLE definition explicitly disables Studio.
+        (0x02f4, _) => {
+            matches!(pid, 0x02f4 | 0x02f5)
+                && edition == 0
+                && matches!(id, 1 | 3 | 4 | 6 | 8 | 9 | 12)
+        }
         (0x0257, 18) => edition == 129,
         (0x0293, 16..=18) | (0x02b1, 2 | 10 | 16 | 18) => edition == 128,
         (0x0298, 5) => matches!((pid, edition), (0x0296, 128 | 130) | (0x0298, 128)),
@@ -92,6 +101,12 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     let model = PRODUCTS.get(&l.pid)?.model;
     layout::variants(model).next()?;
     let tx = zones.values().next()?.tx;
+    if model == 0x02f4
+        && (!matches!((l.pid, tx), (0x02f4, 0x1f) | (0x02f5, 0x9f))
+            || l.io.paired_receiver().is_some())
+    {
+        return None;
+    }
     let id = edition(l, model, tx)?;
     let geometry = layout::find(model, id)?;
     let external = strips::spec(l.pid).is_some();
@@ -163,6 +178,11 @@ fn verify(
             return Err(FrameIssue::Dimensions([size.1, size.0]));
         }
         return Ok(Coverage::Full);
+    }
+    if matches!(l.pid, 0x02f4 | 0x02f5)
+        && ((layout.rows, layout.cols) != (5, 16) || zones.len() != 1 || !zones.contains_key(&5))
+    {
+        return Err(FrameIssue::OtherRegions);
     }
     // These captures are for the direct USB backlight.
     // A different selector or another region cannot share this map.

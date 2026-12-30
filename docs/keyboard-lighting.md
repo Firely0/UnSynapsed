@@ -2,17 +2,27 @@
 
 Use **Devices → Lighting** for whole-backlight effects. In **Studio**, select a connected keyboard and choose keys on its diagram. Stop playback to restore the previous effect and brightness. Studio checks for a matching keyboard layout and live frame support before sending colors.
 
+On boards with a tall Enter key, select the punctuation key under its left edge separately. Click or drag over the visible key shapes, even after rotating the board. A selection box entirely inside a gap or a hollow light leaves it unselected.
+
+On layout 4 of the [Huntsman Mini Analog](https://apps.razer.com/synapse/products/642/mw/lighting-manifests/DeviceManifest_642_0.json) and [Huntsman V3 HE Magnetic Mini 65%](https://apps.razer.com/synapse/products/740/mw/lighting-manifests/DeviceManifest_740_0.json), each keyboard's LED and key tables match its own layout 3. Studio uses those positions for the two ISO punctuation keys, Enter and the home row.
+
+For Japanese layout 12 of the Mini Analog, Studio places the 65 matching keys at their positions on the [Huntsman Mini](https://apps.razer.com/synapse/products/599/mw/lighting-manifests/DeviceManifest_599_0.json). Each model keeps its own LED addresses. For example, the Mini Analog lights Yen on the first row and the Mini uses the last row.
+
+On the [Huntsman Signature Edition](https://apps.razer.com/synapse/products/728/mw/lighting-manifests/DeviceManifest_728_0.json), click the volume wheel to select both lights around it. Layouts 9 and 12 share a drawing file with layout 3. Their actual key and LED tables differ and match the corresponding [Huntsman V3 Pro Tenkeyless](https://apps.razer.com/synapse/products/720/mw/lighting-manifests/DeviceManifest_720_0.json) tables. Studio uses those tables for the distinct key positions. The Signature Edition's Japanese drawing keeps Menu next to Fn.
+
 | USB ID | Keyboard and Razer lighting definition | Rows × columns | Layouts | Transaction |
 | --- | --- | --- | --- | --- |
-| `021E` | [Ornata Chroma](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_0.json) | 6 × 22 | 17 | `3F` |
+| `021E` | [Ornata Chroma](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_0.json) | 6 × 22 | 18 | `3F` |
 | `025D` | [Ornata V2](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_605_0.json) | 6 × 22 | 16 | `1F` |
 | `025E` | [Cynosa V2](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_606_0.json) | 6 × 22 | 15 | `1F` |
 | `02E3` | [Reclusa X Mini 65%](https://apps.razer.com/synapse/products/739/mw/lighting-manifests/DeviceManifest_739_0.json) | 5 × 16 | Whole backlight | `1F` |
 | `02EA` | [Huntsman V3 HE Magnetic Tenkeyless 8KHz](https://apps.razer.com/synapse/products/746/mw/lighting-manifests/DeviceManifest_746_0.json) | 6 × 18 | 9 | `1F` |
 
-The row and column counts describe the USB frame. A drawing may have extra space or several LEDs per key. Japanese layout 12 on each Ornata maps both visual cells (2, 14) and (3, 15) to LED (3, 14). The V2 also maps (0, 22) and (1, 14) to LED (0, 21), with different input codes. Those layouts keep whole-backlight effects only. The [Ornata Chroma edition 128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_128.json), [edition 129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_129.json) and [Ornata V2 edition 128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_605_128.json) maps independently identify layout 1. Other regional layouts need a matching base edition or their own verified map.
+The row and column counts describe the USB frame. A drawing may have extra space or several LEDs per key. Japanese layout 12 works with Studio on the base Ornata Chroma. On the Ornata V2, Studio keeps the Japanese layout for offline editing only. Its Media 4 and Yen keys at (0, 22) and (1, 14) have separate selections and input codes but claim the same LED (0, 21). You can still choose a whole-backlight effect in **Devices → Lighting**.
 
-The Reclusa X Mini definition identifies product 739, but all nine embedded LED maps identify product 740. Until an independent source confirms the addresses, this model keeps brightness and whole-backlight effects only.
+The [Ornata Chroma edition 128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_128.json), [edition 129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_129.json) and [Ornata V2 edition 128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_605_128.json) maps independently identify layout 1. Other regional layouts need a matching base edition or their own verified map.
+
+The Reclusa X Mini definition identifies product 739, but all nine embedded LED maps identify product 740. Its own selection diagram covers 68 positions on US layout 1. Studio keeps those positions for offline editing. The four navigation labels in the right column disagree with the device diagram, so those positions have no key assignments. Until an independent source confirms the addresses, live controls cover brightness and whole-backlight effects only.
 
 ## Keyboard brightness
 
@@ -27,6 +37,12 @@ After a keyboard acknowledges a profile backlight change, UnSynapsed retries del
 - Only the Ornata V2 among these five declares Windows Dynamic Lighting. Switching controllers requires one matching USB LampArray and a verified current owner. The app checks ownership again after the switch.
 
 ## Regional layouts and product editions
+
+The Reclusa Mini 65% has separate definitions for its [cable](https://apps.razer.com/synapse/products/756/mw/lighting-manifests/DeviceManifest_756_0.json) and [original receiver](https://apps.razer.com/synapse/products/756/mw/lighting-manifests/DeviceManifest_757_0.json). These are `02F4` and `02F5` on interface 3. The app uses transactions `1F` and `9F` respectively. Both require base edition 0, a single 5 × 16 RGB backlight and a confirmed live custom effect before sending rows. Layouts 1, 3, 4, 6, 8, 9 and 12 qualify. Bluetooth and other receivers do not.
+
+On ISO layouts 3, 4 and 6 the apostrophe has a visible selection at (2, 11) and a separate scan record at (2, 12). Both refer to LED (2, 11). Studio combines them. The same keyboard's Japanese layout confirms scan `28` at that physical address. All 68 visible ISO keys have distinct addresses. The position above Delete has no selection in any of the seven drawings and stays dark. The checker compares the referenced filenames and the complete numeric layout definitions. A changed external drawing needs a fresh visual check.
+
+On Japanese layout 12 the base Ornata Chroma and BlackWidow Chroma V2 editions [0](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_545_0.json) and [129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_545_129.json) list two positions for Enter. Only (3, 15) has a selectable shape and a key assignment, scan code `1C`. The upper half at (2, 14) has neither. Both use LED (3, 14). Studio combines them into one key on import. All 115 remaining visual and wire pairs, input assignments and regions match [BlackWidow Chroma layout 12](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_515_0.json), which omits the extra entry. The checker also verifies the drawing fingerprint. The four punctuation keys around Enter follow the rows of their scan codes. BlackWidow Chroma V2 still requires approval for [each picture](guide.md#send-one-picture-from-studio).
 
 The Cynosa V2 ISO and Japanese drawings place the L-shaped Enter outline on a punctuation key. The selection boxes follow its `LedInputMap` and `LedMatrix` instead. Enter is scan code `1C` at row 3, column 14 across all its layouts. The punctuation key keeps its original scan code `2B` and LED at column 13.
 

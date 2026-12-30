@@ -1042,12 +1042,12 @@ impl Canvas {
                 .or(offline.as_deref())
                 .unwrap_or_default();
             if let Some(layout) = self.overview_map(id, maps, t) {
-                let art = art::get(layout.outline);
+                let art = art::for_layout(layout);
                 let logical = Rect::from_min_size(
                     Pos2::ZERO,
                     vec2(layout.size[0] as f32, layout.size[1] as f32),
                 );
-                let bounds = art.bounds.map_or(logical, |r| r.union(logical));
+                let bounds = art.bounds().map_or(logical, |r| r.union(logical));
                 let turn = drawing.orientation(t);
                 let [w, h] = turn.size([bounds.width(), bounds.height()]);
                 let size = vec2(w, h);
@@ -1116,12 +1116,12 @@ impl Canvas {
         ms: u32,
         battery: Option<u8>,
     ) {
-        let art = art::get(b.layout.outline);
+        let art = art::for_layout(b.layout);
         let rect = Rect::from_min_size(
             Pos2::ZERO,
             vec2(b.layout.size[0] as f32, b.layout.size[1] as f32),
         );
-        let bounds = art.bounds.map_or(rect, |r| r.union(rect));
+        let bounds = art.bounds().map_or(rect, |r| r.union(rect));
         let turn = t.layers[active]
             .instance
             .map_or_else(|| t.orientation(b.target), |i| i.orientation);
@@ -1285,7 +1285,7 @@ impl Canvas {
                         p.rect_stroke(marquee, 0, Stroke::new(1., GREEN), StrokeKind::Inside);
                         rects
                             .iter()
-                            .filter(|(_, r)| r.intersects(marquee))
+                            .filter(|(cell, r)| art.intersects(cell.id, *r, marquee, view))
                             .map(|(c, _)| c.id)
                             .collect()
                     };
@@ -1546,12 +1546,14 @@ impl Editor {
             return;
         };
         if ready.map.preview_only() {
-            ui.weak(trf!(
-                "{0} supports offline preview only in Studio.",
-                output_name(target)
-            ));
+            let mut name = output_name(target).to_owned();
+            if !layout::design::preview_only(snap.pid) {
+                name = format!("{name} · {}", layout_name(id));
+            }
+            ui.weak(trf!("{0} supports offline preview only in Studio.", name));
         }
         if ready.per_led
+            && !ready.map.preview_only()
             && let Some(issue) = snap.connected.and_then(|m| m.frames.err())
         {
             ui.horizontal_wrapped(|ui| {

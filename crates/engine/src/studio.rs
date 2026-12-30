@@ -227,12 +227,7 @@ pub struct Layer {
     pub stops: BTreeMap<u16, Rgb>,
 }
 impl Layer {
-    /// A native backup may name a model without carrying a pixel map.
-    /// The existence of a drawing says nothing about a live transport.
-    pub fn preview_only(&self) -> bool {
-        let Some(Output::Product(model)) = self.target else {
-            return false;
-        };
+    fn live_model(model: u16) -> bool {
         static LIVE: std::sync::LazyLock<BTreeSet<u16>> = std::sync::LazyLock::new(|| {
             crate::catalog::PRODUCTS
                 .values()
@@ -244,7 +239,16 @@ impl Layer {
                 .map(|p| p.model)
                 .collect()
         });
-        !LIVE.contains(&model)
+        LIVE.contains(&model)
+    }
+
+    /// A native backup may name a model without carrying a pixel map.
+    /// The existence of a drawing says nothing about a live transport.
+    pub fn preview_only(&self) -> bool {
+        let Some(Output::Product(model)) = self.target else {
+            return false;
+        };
+        !Self::live_model(model)
             || self
                 .pixels
                 .as_ref()

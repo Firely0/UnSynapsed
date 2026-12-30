@@ -244,9 +244,12 @@ pub mod design {
             .range((model, 0)..=(model, 255))
             .map(|(&(_, id), item)| (id, item.as_ref()))
     }
-    /// A whole-device layer can have a model but no saved pixel selection.
+    /// Whole-backlight playback can be available even if every drawing
+    /// is offline. A whole-device layer has no saved pixel selection.
     pub fn preview_only(model: u16) -> bool {
-        variants(model).next().is_some() && super::variants(model).next().is_none()
+        variants(model).next().is_some()
+            && super::variants(model).next().is_none()
+            && !Layer::live_model(model)
     }
     pub fn models() -> impl Iterator<Item = u16> {
         let mut last = None;
@@ -346,7 +349,6 @@ mod tests {
             );
             assert!(layout.visible().next().is_some());
             if layout.preview_only() {
-                assert!(design::preview_only(model));
                 assert_eq!(layout.visible().count(), layout.all().len());
                 assert!(
                     layout
@@ -355,11 +357,25 @@ mod tests {
                         .all(|cell| cell.groups >> GROUPS.len() == 0)
                 );
                 assert!(!layout.frames && layout.cells.iter().all(|c| c.leds.is_empty()));
-                assert!(!crate::catalog::scenes::candidate(model));
                 assert!(find(model, id).is_none() && shared(model, id).is_none());
                 assert!(!same_frame_map(model, id, id));
-                assert!(variants(model).next().is_none());
-                assert!(!models().any(|m| m == model));
+                if design::preview_only(model) {
+                    assert!(!crate::catalog::scenes::candidate(model));
+                    assert!(variants(model).next().is_none());
+                    assert!(!models().any(|m| m == model));
+                } else if (model, id) == (0x02e3, 1) {
+                    assert!(crate::catalog::scenes::candidate(model));
+                    assert!(variants(model).next().is_none());
+                    assert!(!models().any(|m| m == model));
+                } else {
+                    // Other regional layouts can have their own live map.
+                    assert_eq!((model, id), (0x025d, 12));
+                    assert!(models().any(|m| m == model));
+                    for (other, _) in variants(model) {
+                        assert_ne!(id, other);
+                        assert!(!same_frame_map(model, id, other));
+                    }
+                }
                 continue;
             }
             assert!(!design::preview_only(model));
@@ -390,6 +406,157 @@ mod tests {
             frames += usize::from(layout.frames);
         }
         assert!(frames > 500 && TABLE.len() >= 1000);
+    }
+
+    #[test]
+    fn reclusa_visual_cells_follow_the_local_keyboard_without_borrowing_a_wire_map() {
+        let map = design::find(0x02e3, 1).unwrap();
+        let input = &crate::product::LAYOUTS[&0x02e3].buttons;
+        assert_eq!(map.visible().count(), 68);
+        assert_eq!(input.len(), 68);
+        let mut claimed = BTreeSet::new();
+        for cell in map.visible() {
+            let [x, y, ..] = cell.bounds.map(f32::from);
+            let button = input
+                .iter()
+                .find(|key| {
+                    (key.x.unwrap() * 4096. - x).abs() <= 1.
+                        && (key.y.unwrap() * 4096. * 190. / 615. - y).abs() <= 1.
+                })
+                .unwrap();
+            assert!(claimed.insert(&button.input));
+            // The four right-hand navigation labels disagree between the
+            // two diagrams. Fn has no ordinary keyboard usage.
+            if matches!(cell.id, 0x0f | 0x10f | 0x20f | 0x30f | 0x40b) {
+                assert!(cell.key.is_none());
+            } else {
+                let key = crate::bindings::keycodes::keyboard_usage(&button.input).unwrap();
+                assert_eq!(cell.key, Some(key), "{}", button.input);
+            }
+        }
+        assert!(find(0x02e3, 1).is_none());
+    }
+
+    #[test]
+    fn huntsman_mini_layout_four_keeps_all_iso_keys_and_only_four_wasd_keys() {
+        // Each product's LedMatrix and LedInputMap match its own layout 3
+        // exactly. The diagrams have an ANSI return (0282) or a shifted
+        // home row with Caps Lock under the A key (02E4).
+        for (model, count, expected) in [
+            (0x0282, 62, &[(0x20c, 0x31, 0x4c), (0x301, 0x64, 0x61)][..]),
+            (0x02e4, 69, &[(0x10d, 0x28, 0x4d), (0x20d, 0x31, 0x2d)]),
+        ] {
+            let map = find(model, 4).unwrap();
+            let reference = find(model, 3).unwrap();
+            assert_eq!(map.visible().count(), count);
+            assert_eq!(map.cells.len(), reference.cells.len());
+            for (key, other) in map.cells.iter().zip(&reference.cells) {
+                assert_eq!(
+                    (key.id, key.region, key.key),
+                    (other.id, other.region, other.key)
+                );
+                assert_eq!(key.leds, other.leds);
+                assert_eq!(key.bounds, other.bounds);
+            }
+            let group = map
+                .visible()
+                .filter(|c| c.groups & 1 != 0)
+                .collect::<Vec<_>>();
+            assert_eq!(group.len(), 4);
+            assert_eq!(
+                group
+                    .iter()
+                    .map(|c| c.key.unwrap())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([4, 7, 22, 26])
+            );
+            for &(id, usage, wire) in expected {
+                let cell = map.visible().find(|c| c.id == id).unwrap();
+                assert_eq!(cell.key, Some(usage));
+                assert_eq!(cell.leds, [wire]);
+            }
+            assert!(!same_frame_map(model, 3, 4));
+        }
+    }
+
+    #[test]
+    fn mini_analog_jis_key_positions_keep_the_analog_address_order() {
+        let map = find(0x0282, 12).unwrap();
+        let reference = find(0x0257, 12).unwrap();
+        let positions = reference
+            .visible()
+            .map(|c| (c.key, c.bounds))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(positions.len(), 65);
+        assert_eq!(map.visible().count(), 65);
+        for key in map.visible() {
+            assert_eq!(key.bounds, positions[&key.key]);
+        }
+        // In particular, the Yen key on 0257 is on the bottom LED row.
+        // The Analog's own LED is on the top row, alongside Backspace.
+        for (id, usage, wire) in [
+            (0x00d, 0x89, 0x0d),
+            (0x20c, 0x31, 0x4c),
+            (0x20e, 0x28, 0x4d),
+            (0x30c, 0x87, 0x6c),
+            (0x403, 0x8b, 0x83),
+            (0x40a, 0x8a, 0x88),
+            (0x40b, 0x88, 0x89),
+        ] {
+            let cell = map.visible().find(|c| c.id == id).unwrap();
+            assert_eq!(cell.key, Some(usage));
+            assert_eq!(cell.leds, [wire]);
+        }
+        assert!(!same_frame_map(0x0282, 12, 4));
+    }
+
+    #[test]
+    fn signature_edition_keeps_one_volume_ring_and_its_own_menu_key() {
+        // 02D8 reuses the same drawing for 3, 4, 6, 9 and 12. The
+        // independently described LEDs and input codes agree with the
+        // corresponding 02D0 layout, including the separate Japanese keys.
+        for (id, count) in [(1, 86), (3, 87), (4, 87), (6, 87), (9, 86), (12, 91)] {
+            let map = find(0x02d8, id).unwrap();
+            let reference = find(0x02d0, id).unwrap();
+            assert_eq!(map.visible().count(), count);
+            assert_eq!(map.cells.len(), reference.cells.len());
+            assert_eq!(map.size[0], 4096);
+            for (key, other) in map.cells.iter().zip(&reference.cells) {
+                assert_eq!(
+                    (key.id, key.region, key.key),
+                    (other.id, other.region, other.key)
+                );
+                assert_eq!(key.leds, other.leds);
+            }
+            let select = |id| map.visible().find(|c| c.id == id).unwrap();
+            assert_eq!(select(0x10).leds, [15, 16, 17]);
+            assert_eq!(select(0x11).leds, [18, 19]);
+            assert!(select(0x11).groups & (1 << 7) != 0);
+            assert_eq!(select(0x50d).key, Some(0x65));
+            assert_eq!(select(0x50d).leds, [0xad]);
+            let enter = select(if id == 12 { 0x20e } else { 0x30e });
+            assert_eq!(enter.key, Some(0x28));
+            assert_eq!(enter.leds, [0x6e]);
+            if id == 9 {
+                assert_eq!(select(0x20e).key, Some(0x31));
+                assert_eq!(select(0x301).key, Some(0x39));
+                assert_eq!(select(0x40e).key, Some(0xe5));
+                assert!(enter.bounds[2] > enter.bounds[3]);
+            }
+            if id == 12 {
+                assert_eq!(select(0x10d).leds, [0x70]);
+                let mut last = 0;
+                for key in [
+                    0x503, 0x506, 0x509, 0x50a, 0x50b, 0x50c, 0x50d, 0x50e, 0x50f,
+                ] {
+                    let [x, _, w, _] = select(key).bounds;
+                    assert!(last < x - w / 2);
+                    last = x + w / 2;
+                }
+            }
+        }
+        assert!(!same_frame_map(0x02d8, 9, 3));
+        assert!(!same_frame_map(0x02d8, 9, 1));
     }
 
     #[test]

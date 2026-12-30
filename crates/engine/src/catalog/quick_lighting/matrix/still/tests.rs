@@ -210,11 +210,62 @@ fn every_reviewed_layout_stages_only_traced_cells_then_activates_once() -> Resul
             }
         }
     }
-    assert_eq!((MAPS.len(), count), (56, 101));
+    assert_eq!((MAPS.len(), count), (57, 103));
     assert_eq!(MAPS[&(0x203, 1)].order[3], Some(4));
     assert_eq!(MAPS[&(0x209, 1)].order[3], Some(2));
     assert_eq!(MAPS[&(0x46, 0)].order[15], Some(2));
     assert_eq!(MAPS[&(0xc00, 0)].order[14], Some(0));
+    Ok(())
+}
+
+#[test]
+fn jis_enter_is_one_reviewed_light_and_requires_the_exact_edition() -> Result<()> {
+    let pid = 0x0221;
+    // The 0203 manifest lists no upper Enter alias. All 115 other
+    // positions match both BlackWidow V2 editions and the Ornata.
+    let order = &MAPS[&(pid, 12)].order;
+    assert_eq!(order, &MAPS[&(0x0203, 12)].order);
+    let keyboard = layout::find(0x021e, 12).unwrap();
+    assert_eq!(keyboard.cells.len(), 115);
+    for cell in &keyboard.cells {
+        let [address] = cell.leds[..] else { panic!() };
+        assert_eq!(
+            order[usize::from(address / 32 * 22 + address % 32)],
+            Some(cell.id)
+        );
+    }
+    let mut t = scene(pid, 12);
+    t.layers[0].pixels.as_mut().unwrap().cells = [0x30f].into();
+    for edition in [0, 128, 129] {
+        let mut plan = Still::render(unit(pid), &rows(pid), &t, 0)?.review();
+        plan.approve_review();
+        let (result, _, writes) = send(
+            plan,
+            units::Scope::Device(unit(pid)),
+            Capture {
+                layout: 12,
+                edition,
+                ..Default::default()
+            },
+        );
+        if edition == 128 {
+            assert!(result.is_err() && writes.is_empty());
+            continue;
+        }
+        result?;
+        for (row, packet) in writes[..6].iter().enumerate() {
+            for (col, color) in packet[8..].chunks_exact(3).enumerate() {
+                assert_eq!(
+                    color,
+                    if (row, col) == (3, 14) {
+                        [126, 22, 5]
+                    } else {
+                        [0; 3]
+                    }
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -330,7 +381,7 @@ fn a_stale_ambiguous_or_unreviewed_picture_sends_nothing() {
         t.layers[0].kind = kind;
         assert!(Still::layout(pid, &t).is_none());
     }
-    for (pid, id) in [(0x216, 12), (0x221, 9), (0x221, 12)] {
+    for (pid, id) in [(0x216, 12), (0x221, 9)] {
         assert!(Still::layout(pid, &scene(pid, id)).is_none());
     }
     for pid in [0x021a, 0x021e, 0x005c, 0x02e0, 0x02e1] {

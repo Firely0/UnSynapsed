@@ -146,7 +146,14 @@ pub(super) fn saved_playback(t: &crate::studio::Timeline) -> Program {
 }
 
 pub(super) fn offline_layer(layer: &crate::studio::Layer) -> bool {
-    matches!(layer.target, Some(Output::Product(model)) if crate::studio::layout::design::preview_only(model))
+    use crate::studio::layout::design;
+    let Some(Output::Product(model)) = layer.target else {
+        return false;
+    };
+    match &layer.pixels {
+        Some(p) => design::find(model, p.layout).is_some_and(|m| m.preview_only()),
+        None => design::preview_only(model),
+    }
 }
 
 pub(super) fn offline_only(t: &crate::studio::Timeline) -> bool {

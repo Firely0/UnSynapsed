@@ -263,6 +263,9 @@ fn map_to_layer(
     // An omitted layout can identify a single drawing. An explicitly
     // unknown layout must never silently inherit that drawing.
     let layout = if v["layout"].is_null() {
+        // The Reclusa has nine regional variants. Only one matching
+        // offline selection diagram is available in the base file.
+        ensure!(model != 0x02e3, invalid());
         let mut variants = layout::design::variants(model);
         variants
             .next()
@@ -305,6 +308,21 @@ fn bind(
     notes: &mut BTreeSet<String>,
 ) -> Result<()> {
     let target = Output::model(p.model);
+    // These JIS layouts list the upper half of Enter at 2,14 without a
+    // key, region or selectable shape. Its sole LED is the one assigned
+    // to the selectable Enter key at 3,15. Keep that one owner even if
+    // a file lists the two halves, or lists only the upper one.
+    if matches!(p.model, 0x021e | 0x0221 | 0x025d) && id == 12 && cells.remove(&0x20e) {
+        cells.insert(0x30f);
+    }
+    if p.model == 0x02f4 {
+        // No selector above Delete on this keyboard. The ISO drawings
+        // select the apostrophe at 2,11 and name its scan at 2,12.
+        cells.remove(&0xf);
+        if matches!(id, 3 | 4 | 6) && cells.remove(&0x20c) {
+            cells.insert(0x20b);
+        }
+    }
     ensure!(
         cells.iter().all(|id| map.cells.iter().any(|c| c.id == *id)),
         "{} contains a light outside layout {id}.",
@@ -677,9 +695,35 @@ mod tests {
     }
 
     #[test]
+    fn regional_enter_and_apostrophe_aliases_never_remap_adjacent_layouts() {
+        for (pid, id, col, expected) in [
+            (0x021e, 1, 14, 0x20e),
+            (0x021e, 12, 14, 0x30f),
+            (0x02f4, 1, 12, 0x20c),
+            (0x02f4, 3, 12, 0x20b),
+            (0x02f5, 4, 12, 0x20b),
+            (0x02f4, 12, 12, 0x20c),
+            (0x02e4, 3, 12, 0x20c),
+        ] {
+            let mut file = fixture();
+            let device = &mut file["profiles"][0]["devices"][0];
+            device["productId"] = json!(pid);
+            device["layout"] = json!(id);
+            file["profiles"][0]["layers"][0]["layers"][0]["regions"][0]["devices"][0]["leds"][0] =
+                json!({"row":2,"col":col,"DevicePos":[4,4]});
+            let entry = parse(file.to_string().as_bytes()).unwrap().remove(0);
+            let t = entry.data.unwrap();
+            assert_eq!(
+                t.layers[0].pixels.as_ref().unwrap().cells,
+                [expected].into()
+            );
+        }
+    }
+
+    #[test]
     fn preview_maps_retain_the_exact_visual_id_in_both_generations_of_studio() {
-        for pid in layout::design::models().filter(|&p| layout::design::preview_only(p)) {
-            for (id, map) in layout::design::variants(pid) {
+        for pid in layout::design::models() {
+            for (id, map) in layout::design::variants(pid).filter(|(_, m)| m.preview_only()) {
                 let edition = if pid == 0x0209 && id >= 16 { 130 } else { 0 };
                 let mut file = fixture();
                 let v = &mut file["profiles"][0]["devices"][0];
@@ -696,6 +740,12 @@ mod tests {
                     "{pid:04X}.{id}: {:?}",
                     row.notes
                 );
+                if !layout::design::preview_only(pid) {
+                    assert!(
+                        row.notes
+                            .contains(&format!("{} ({id}){PREVIEW}", PRODUCTS[&pid].name))
+                    );
+                }
                 let t = row.data.as_ref().unwrap();
                 let l = &t.layers[0];
                 assert!(l.preview_only() && cell.leds.is_empty());
@@ -706,6 +756,18 @@ mod tests {
                 }
                 assert!(layout::find(pid, id).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn a_single_reclusa_preview_never_guesses_an_omitted_regional_layout() {
+        let mut file = fixture();
+        file["profiles"][0]["devices"][0]["productId"] = json!(0x02e3);
+        for (id, accepted) in [(Value::Null, false), (json!(3), false), (json!(1), true)] {
+            file["profiles"][0]["devices"][0]["layout"] = id;
+            let entry = parse(file.to_string().as_bytes()).unwrap().remove(0);
+            assert!(!entry.selected);
+            assert_eq!(entry.data.is_some(), accepted);
         }
     }
 
@@ -724,12 +786,21 @@ mod tests {
             (0x0216, 6, 130, false),
             (0x0239, 1, 128, true),
             (0x0239, 3, 128, false),
+            (0x025d, 12, 0, true),
+            (0x025d, 12, 128, false),
             (0x02e0, 12, 0, false),
             (0x02e1, 12, 0, true),
             (0x0562, 0, 138, true),
             (0x0562, 0, 136, false),
             (0x056c, 0, 128, true),
-            (0x0574, 0, 0, false),
+            (0x02e3, 1, 0, true),
+            (0x02e3, 1, 128, false),
+            (0x02e3, 3, 0, false),
+            (0x0574, 0, 0, true),
+            (0x0574, 0, 128, true),
+            (0x0574, 0, 129, true),
+            (0x0574, 0, 130, false),
+            (0x0574, 0, 131, true),
             (0x0588, 0, 129, true),
             (0x0589, 0, 129, false),
             (0x1012, 0, 0, false),

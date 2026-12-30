@@ -1,24 +1,27 @@
 //! Native drawing and hit testing for non-rectangular lights. Contours are
 //! in the same normalized coordinates as the matrix, including bezels.
 use super::*;
-use crate::studio::Orientation;
+use crate::studio::{Orientation, layout::Layout};
 use std::sync::{LazyLock, OnceLock};
 
 type Path = Vec<Pos2>;
 #[derive(Default)]
-pub(super) struct Art {
+struct Art {
     shell: Vec<Path>,
     light: BTreeMap<u16, Area>,
     hits: BTreeMap<u16, Area>,
     pub bounds: Option<Rect>,
 }
-#[derive(Default)]
 struct Area {
     rings: Vec<Path>,
     strips: Vec<[Pos2; 4]>,
+    bounds: Rect,
 }
 impl Area {
     fn contains(&self, p: Pos2) -> bool {
+        if !self.bounds.contains(p) {
+            return false;
+        }
         self.rings
             .iter()
             .filter(|line| crate::ui::plates::inside_cap(line, p))
@@ -26,11 +29,44 @@ impl Area {
             % 2
             == 1
     }
-    fn new(rings: Vec<Path>, fill: bool) -> Self {
+    // A marquee can enclose a contour, cross only an edge, or sit
+    // entirely inside (including inside a cutout). Test all three.
+    fn intersects(&self, rect: Rect) -> bool {
+        if !self.bounds.intersects(rect) {
+            return false;
+        }
+        self.contains(rect.center())
+            || self.rings.iter().any(|ring| {
+                ring.windows(2).any(|edge| {
+                    let (a, b) = (edge[0], edge[1]);
+                    if !rect.intersects(Rect::from_two_pos(a, b)) {
+                        return false;
+                    }
+                    // The box overlaps on both axes. Check the remaining
+                    // separating axis, the normal of the edge.
+                    let n = (b - a).rot90();
+                    n.dot(rect.center() - a).abs() <= n.abs().dot(rect.size()) * 0.5
+                })
+            })
+    }
+    fn new(mut rings: Vec<Path>, fill: bool) -> Self {
+        let mut bounds = Rect::NOTHING;
+        for ring in &mut rings {
+            for &point in ring.iter() {
+                bounds.extend_with(point);
+            }
+            // Some selectors leave the last edge implicit. As in
+            // inside_cap it still counts when crossing the boundary.
+            if let Some(&start) = ring.first()
+                && ring.last() != Some(&start)
+            {
+                ring.push(start);
+            }
+        }
         let mut strips = Vec::new();
         if fill {
             // Horizontal strips handle concave shapes, disjoint pieces
-            // and interior cutouts. Build once when a map is first opened.
+            // and interior cutouts.
             let mut rows = rings.iter().flatten().map(|p| p.y).collect::<Vec<_>>();
             rows.sort_unstable_by(f32::total_cmp);
             rows.dedup();
@@ -56,7 +92,11 @@ impl Area {
                 }
             }
         }
-        Self { rings, strips }
+        Self {
+            rings,
+            strips,
+            bounds,
+        }
     }
 }
 
@@ -99,15 +139,85 @@ impl Art {
         }
         a
     }
+    // One shell can serve ANSI, ISO and JIS boards with different Enter
+    // positions. Only shape the tall key on the layout with an overlap.
+    fn enter(&self, map: &Layout) -> Option<(u16, Area)> {
+        let key = map
+            .visible()
+            .find(|c| c.key == Some(0x28) && c.bounds[3] > c.bounds[2])?;
+        if self.light.contains_key(&key.id) {
+            return None;
+        }
+        let [x, y, w, h] = key.bounds.map(f32::from);
+        let rect = Rect::from_center_size(pos2(x, y), vec2(w, h));
+        let corner = map.visible().find_map(|c| {
+            let [cx, cy, cw, ch] = c.bounds.map(f32::from);
+            let adjacent = Rect::from_center_size(pos2(cx, cy), vec2(cw, ch));
+            (c.key.is_some()
+                && cx < rect.left()
+                && cy > y
+                && rect.intersects(adjacent)
+                && adjacent.right() < x
+                && adjacent.top() >= y
+                && cy < rect.bottom())
+            .then(|| adjacent.right_top())
+        })?;
+        let rings = if let Some(area) = self.hits.get(&key.id) {
+            area.rings.clone()
+        } else {
+            // Continue the gap between rows around the inner corner.
+            let gap = (corner.y - y) * 2.;
+            let inset = (corner.x + gap).min(x);
+            vec![vec![
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                pos2(inset, rect.bottom()),
+                pos2(inset, corner.y - gap),
+                pos2(rect.left(), corner.y - gap),
+                rect.left_top(),
+            ]]
+        };
+        Some((key.id, Area::new(rings, true)))
+    }
+}
+
+pub(super) struct Drawing<'a> {
+    base: &'a Art,
+    enter: Option<(u16, Area)>,
+}
+impl Drawing<'_> {
+    fn light(&self, id: u16) -> Option<&Area> {
+        match &self.enter {
+            Some((key, area)) if *key == id => Some(area),
+            _ => self.base.light.get(&id),
+        }
+    }
+    fn selector(&self, id: u16) -> Option<&Area> {
+        self.base.hits.get(&id).or_else(|| self.light(id))
+    }
     pub fn hit(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
-        if let Some(area) = self.hits.get(&id).or_else(|| self.light.get(&id)) {
+        if let Some(area) = self.selector(id) {
             area.contains(view.local(at))
         } else {
             rect.contains(at)
         }
     }
+    pub fn intersects(&self, id: u16, rect: Rect, marquee: Rect, view: View) -> bool {
+        if let Some(area) = self.selector(id) {
+            area.intersects(Rect::from_two_pos(
+                view.local(marquee.min),
+                view.local(marquee.max),
+            ))
+        } else {
+            rect.intersects(marquee)
+        }
+    }
+    pub fn bounds(&self) -> Option<Rect> {
+        self.base.bounds
+    }
     pub fn outline(&self, p: &Painter, v: View) {
-        for path in &self.shell {
+        for path in &self.base.shell {
             p.add(Shape::line(
                 path.iter().map(|&b| v.point(b)).collect(),
                 Stroke::new(1., Color32::from_gray(98)),
@@ -115,7 +225,7 @@ impl Art {
         }
     }
     pub fn draw(&self, p: &Painter, id: u16, v: View, color: Color32, stroke: Stroke) -> bool {
-        let Some(shape) = self.light.get(&id) else {
+        let Some(shape) = self.light(id) else {
             return false;
         };
         let mut mesh = Mesh::default();
@@ -180,7 +290,7 @@ static SETS: LazyLock<Bundle> = LazyLock::new(|| {
     }
     shapes
 });
-pub(super) fn get(set: usize) -> &'static Art {
+fn get(set: usize) -> &'static Art {
     let (raw, value) = &SETS[set];
     value.get_or_init(|| {
         let data = snap::raw::Decoder::new()
@@ -188,6 +298,13 @@ pub(super) fn get(set: usize) -> &'static Art {
             .expect("Invalid compressed lighting contour");
         Art::parse(std::str::from_utf8(&data).expect("Invalid lighting contour"))
     })
+}
+pub(super) fn for_layout(map: &Layout) -> Drawing<'static> {
+    let base = get(map.outline);
+    Drawing {
+        base,
+        enter: base.enter(map),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -212,7 +329,10 @@ mod tests {
     fn regional_enter_keys_leave_the_lower_left_corner_to_their_neighbor() {
         for (model, edition, enter) in [
             (0x21e, 3, 0x30f),
+            (0x21e, 12, 0x30f),
+            (0x221, 12, 0x30f),
             (0x25d, 3, 0x30f),
+            (0x25d, 12, 0x30f),
             (0x25e, 3, 0x30e),
             (0x25e, 6, 0x30e),
             (0x25e, 12, 0x20d),
@@ -220,12 +340,16 @@ mod tests {
             (0x2ea, 3, 0x30e),
             (0x2ea, 12, 0x20e),
         ] {
-            let map = layout::find(model, edition).unwrap();
+            let map = layout::design::find(model, edition).unwrap();
             let cell = map.visible().find(|c| c.id == enter).unwrap();
             // On the Cynosa V2 the diagram swaps the two hit boxes.
             // The physical Enter key in LedInputMap drives row 3, col 14.
             assert_eq!(cell.key, Some(0x28));
-            assert_eq!(cell.leds, [0x6e]);
+            if map.preview_only() {
+                assert!(cell.leds.is_empty());
+            } else {
+                assert_eq!(cell.leds, [0x6e]);
+            }
             let [x, y, w, h] = cell.bounds.map(f32::from);
             let top = pos2(x - w * 0.45, y - h * 0.25);
             let bottom = top + vec2(0., h * 0.5);
@@ -237,8 +361,103 @@ mod tests {
     }
 
     #[test]
+    fn rotated_enter_selection_and_fill_respect_the_neighboring_key() {
+        let mut checked = 0;
+        for id in layout::design::models() {
+            for (edition, map) in layout::design::variants(id) {
+                let art = for_layout(map);
+                for cell in map.visible().filter(|c| c.key == Some(0x28)) {
+                    let [x, y, w, h] = cell.bounds.map(f32::from);
+                    if w >= h {
+                        assert!(art.enter.as_ref().is_none_or(|(k, _)| *k != cell.id));
+                        continue;
+                    }
+                    let top = pos2(x - w * 0.45, y - h * 0.25);
+                    let bottom = top + vec2(0., h * 0.5);
+                    if !map.visible().any(|other| {
+                        let [x, y, w, h] = other.bounds.map(f32::from);
+                        other.id != cell.id
+                            && other.key.is_some()
+                            && Rect::from_center_size(pos2(x, y), vec2(w, h)).contains(bottom)
+                    }) {
+                        continue;
+                    }
+                    let desc = format!("{id:04X}.{edition}");
+                    let area = art.light(cell.id).expect(&desc);
+                    assert!(!area.strips.is_empty(), "{desc}");
+                    assert!(area.contains(top), "{desc}");
+                    assert!(!area.contains(bottom), "{desc}");
+                    assert!(area.contains(pos2(x, bottom.y)), "{desc}");
+                    for turn in Orientation::ALL {
+                        for scale in [0.08, 0.36] {
+                            let v = View {
+                                origin: pos2(80., 70.),
+                                scale,
+                                turn,
+                            };
+                            let select =
+                                |pt| Rect::from_center_size(v.point(pt), Vec2::splat(scale * 10.));
+                            assert!(art.hit(cell.id, Rect::NOTHING, v.point(top), v), "{desc}");
+                            assert!(
+                                !art.hit(cell.id, Rect::EVERYTHING, v.point(bottom), v),
+                                "{desc}"
+                            );
+                            assert!(
+                                art.intersects(cell.id, Rect::NOTHING, select(top), v),
+                                "{desc}"
+                            );
+                            assert!(
+                                !art.intersects(cell.id, Rect::EVERYTHING, select(bottom), v),
+                                "{desc}"
+                            );
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 300, "only {checked} regional key mappings");
+    }
+
+    #[test]
+    fn signature_edition_can_select_a_single_volume_ring_by_its_center() {
+        for edition in [1, 3, 4, 6, 9, 12] {
+            let map = layout::design::find(0x02d8, edition).unwrap();
+            let art = for_layout(map);
+            let [x, y, w, _] = map
+                .visible()
+                .find(|c| c.id == 0x11)
+                .unwrap()
+                .bounds
+                .map(f32::from);
+            let center = pos2(x, y);
+            let light = art.light(0x11).unwrap();
+            assert!(!light.contains(center));
+            assert!(light.contains(center + vec2(w * 0.48, 0.)));
+            for turn in Orientation::ALL {
+                let v = View::centered(pos2(210., 50.), art.bounds().unwrap(), 0.1, turn);
+                assert!(art.hit(0x11, Rect::NOTHING, v.point(center), v));
+                assert!(!art.hit(0x10, Rect::EVERYTHING, v.point(center), v));
+            }
+        }
+    }
+
+    #[test]
+    fn marquee_can_cross_a_slanted_edge_or_miss_its_corner() {
+        let triangle = Area::new(vec![vec![pos2(0., 5.), pos2(0., 0.), pos2(5., 0.)]], false);
+        let crossing = Rect::from_two_pos(pos2(2., 2.), pos2(4., 4.));
+        assert!(!triangle.contains(crossing.center()));
+        assert!(triangle.intersects(crossing));
+        assert!(!triangle.intersects(crossing.translate(vec2(0., 1.2))));
+    }
+
+    #[test]
     fn hollow_selection_keeps_its_hole_at_arbitrary_zoom() {
-        let a = Art::parse("+1:0.0,8.0,8.8,0.8,0.0;2.2,6.2,6.6,2.6,2.2");
+        let base = Art::parse("+1:0.0,8.0,8.8,0.8,0.0;2.2,6.2,6.6,2.6,2.2");
+        let a = Drawing {
+            base: &base,
+            enter: None,
+        };
         let v = View {
             origin: pos2(20., 10.),
             scale: 4.,
@@ -247,10 +466,13 @@ mod tests {
         assert!(a.hit(1, Rect::NOTHING, pos2(24., 14.), v));
         assert!(!a.hit(1, Rect::EVERYTHING, pos2(36., 26.), v));
         for turn in Orientation::ALL {
-            let v = View::centered(pos2(60., 50.), a.bounds.unwrap(), 3.5, turn);
+            let v = View::centered(pos2(60., 50.), a.bounds().unwrap(), 3.5, turn);
             assert_eq!(v.point(pos2(4., 4.)), pos2(60., 50.));
             assert!(a.hit(1, Rect::NOTHING, v.point(pos2(1., 1.)), v));
             assert!(!a.hit(1, Rect::EVERYTHING, v.point(pos2(4., 4.)), v));
+            let hole = Rect::from_center_size(v.point(pos2(4., 4.)), Vec2::splat(8.));
+            assert!(!a.intersects(1, Rect::EVERYTHING, hole, v));
+            assert!(a.intersects(1, Rect::NOTHING, hole.expand(5.), v));
         }
     }
 }
