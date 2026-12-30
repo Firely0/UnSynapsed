@@ -1,6 +1,7 @@
 //! Synapse 3 migration records carry set-1 scan codes in Makecode. The
 //! version 4 editor stores virtual keys there and has a separate ScanCode.
 use super::{Node, Step, child, text};
+use crate::bindings::MacroPart;
 use crate::synapse::{editor_rows, multimedia};
 use anyhow::{Context, Result, bail, ensure};
 
@@ -9,6 +10,83 @@ pub(super) struct Format {
     pub sequence: bool,
     pub uncertain_keys: bool,
     explicit_v4: bool,
+}
+
+pub(super) enum Row<'a, 'input> {
+    Part(MacroPart),
+    Event(Node<'a, 'input>),
+}
+
+const PHASES: &str = "Phased XML needs separate Press, Hold and Release sections. Import the local database or JSON.";
+
+// Synapse 4 can omit the macro type from XML while retaining a lowercase
+// phase directly on each editor row. Sort before decoding mouse masks and
+// key edges. A row marked zero alone is also normal in a Standard macro.
+pub(super) fn ordered<'a, 'input>(
+    root: Node<'a, 'input>,
+    list: Node<'a, 'input>,
+    format: &Format,
+) -> Result<Vec<Row<'a, 'input>>> {
+    let mut phased = false;
+    let mut other = false;
+    for field in root.children().filter(|n| {
+        matches!(
+            n.tag_name().name(),
+            "Type" | "macroType" | "MacroType" | "macroPlaybackOption"
+        )
+    }) {
+        let value = field.text().unwrap_or_default().trim();
+        if value.eq_ignore_ascii_case("phased") || value == "PhasedMacro" || value == "2" {
+            phased = true;
+        } else {
+            other = true;
+        }
+    }
+    let mut untagged = false;
+    let mut groups: [Vec<_>; 3] = Default::default();
+    for event in list.children().filter(|e| e.is_element()) {
+        if event.has_tag_name("MacroEvent")
+            && child(event, "Type").and_then(|n| n.text()).map(str::trim) == Some("actionBar")
+        {
+            continue;
+        }
+        let mut tags = event
+            .children()
+            .filter(|n| n.has_tag_name("phase") || n.has_tag_name("Phase"));
+        let section = if let Some(tag) = tags.next() {
+            ensure!(
+                tags.next().is_none() && !tag.children().any(|n| n.is_element()),
+                PHASES
+            );
+            match tag.text().map(str::trim) {
+                Some("0") => 0,
+                Some("1") => 1,
+                Some("2") => 2,
+                _ => bail!(PHASES),
+            }
+        } else {
+            untagged = true;
+            0
+        };
+        phased |= section != 0;
+        groups[section].push(Row::Event(event));
+    }
+    if !phased {
+        return Ok(std::mem::take(&mut groups[0]));
+    }
+    ensure!(
+        !other && !untagged && !format.legacy && !format.sequence,
+        PHASES
+    );
+    let mut ordered = Vec::new();
+    for (part, rows) in [MacroPart::Press, MacroPart::Hold, MacroPart::Release]
+        .into_iter()
+        .zip(groups)
+    {
+        ordered.push(Row::Part(part));
+        ordered.extend(rows);
+    }
+    Ok(ordered)
 }
 
 // The Windows set-1 codes for F13 through F23 are contiguous. F24 is
@@ -30,10 +108,6 @@ impl Format {
         legacy_store: bool,
     ) -> Result<Self> {
         let declared = child(root, "Type").and_then(|n| n.text()).map(str::trim);
-        ensure!(
-            !declared.is_some_and(|v| v.eq_ignore_ascii_case("phased")),
-            "Phased XML needs separate Press, Hold and Release sections. Import the local database or JSON."
-        );
         let sequence = declared.is_some_and(|v| v.eq_ignore_ascii_case("sequence"));
         // These two fields are mandatory on Synapse 3's Macro contract,
         // including exports with just a single key and no delay markers.
@@ -156,7 +230,76 @@ impl Input {
 mod tests {
     use super::super::decode;
     use super::*;
-    use crate::bindings::MacroPart;
+
+    #[test]
+    fn phased_xml_reassembles_interleaved_gestures_before_decoding_edges() -> Result<()> {
+        use MacroPart::{Hold, Press, Release};
+        use Step::{Buttons, Delay, Down, Macro, Part, Up};
+        let release = "<MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode><State>1</State></KeyEvent><phase>2</phase></MacroEvent>";
+        let press = "<MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode><State>0</State></KeyEvent><phase>0</phase></MacroEvent>";
+        let down = "<MacroEvent><Type>2</Type><MouseEvent><MouseButton>0</MouseButton><State>0</State></MouseEvent><phase>0</phase></MacroEvent>";
+        let up = "<MacroEvent><Type>2</Type><MouseEvent><MouseButton>0</MouseButton><State>1</State></MouseEvent><phase>2</phase></MacroEvent>";
+        let delay = "<MacroEvent><Type>0</Type><Number>0.125</Number><phase>1</phase></MacroEvent>";
+        let call = "<MacroEvent><Type>7</Type><guid>child</guid><phase>1</phase></MacroEvent>";
+        let doc = |rows: &str| {
+            format!(
+                "<Macro><Name>Gesture</Name><MacroEvents><MacroEvent><Type>actionBar</Type></MacroEvent>{rows}</MacroEvents><Version>4</Version></Macro>"
+            )
+        };
+        for declared in ["", "<Type>Phased</Type>", "<macroType>2</macroType>"] {
+            let xml =
+                doc(&format!("{release}{press}")).replace("<Macro>", &format!("<Macro>{declared}"));
+            assert_eq!(
+                decode(xml.as_bytes())?[0].steps,
+                [Part(Press), Down(4), Part(Hold), Part(Release), Up(4)]
+            );
+        }
+        let xml = doc(&format!("{release}{delay}{up}{call}{press}{down}"));
+        assert!(decode(xml.as_bytes()).is_err());
+        let child = delay.replace("<phase>1</phase>", "");
+        let bundle = format!(
+            "<Macros>{xml}<Macro><Name>Wait</Name><Guid>child</Guid><MacroEvents>{child}</MacroEvents></Macro></Macros>"
+        );
+        assert_eq!(
+            decode(bundle.as_bytes())?[0].steps,
+            [
+                Part(Press),
+                Down(4),
+                Buttons(1),
+                Part(Hold),
+                Delay(125),
+                Macro("Wait".into()),
+                Part(Release),
+                Up(4),
+                Buttons(0)
+            ]
+        );
+        assert_eq!(
+            decode(doc(&delay.replace(">1</phase>", ">2</phase>")).as_bytes())?[0].steps,
+            [Part(Press), Part(Hold), Part(Release), Delay(125)]
+        );
+        let tap = doc(&format!("{press}{release}")).replace("<phase>2", "<phase>0");
+        assert_eq!(decode(tap.as_bytes())?[0].steps, [Down(4), Up(4)]);
+        assert_eq!(
+            decode(tap.replace("<phase>0</phase>", "").as_bytes())?[0].steps,
+            [Down(4), Up(4)]
+        );
+        for invalid in [
+            doc(release),
+            doc(&format!("{press}{release}")).replace("<phase>0</phase>", ""),
+            doc(&format!("{press}{release}")).replace("<phase>2", "<phase>3"),
+            doc(&format!("{press}{release}")).replace("<phase>2", "<phase>0</phase><phase>2"),
+            doc(&format!("{press}{release}")).replace("<Macro>", "<Macro><Type>Sequence</Type>"),
+            doc(&format!("{press}{release}")).replace("<Macro>", "<Macro><macroType>0</macroType>"),
+            doc(&format!("{press}{release}")).replace("<Version>4", "<Version>3"),
+            doc(&format!("{press}{release}"))
+                .replace("<phase>0", "<phase>1")
+                .replace("<phase>2", "<phase>0"),
+        ] {
+            assert!(decode(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn old_function_keys_use_set_one_only_with_scan_evidence() -> Result<()> {

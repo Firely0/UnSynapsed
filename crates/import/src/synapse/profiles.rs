@@ -1238,6 +1238,31 @@ mod tests {
     }
 
     #[test]
+    fn share_macro_review_counts_broken_envelopes_missing_rows_and_failed_callers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("selection.synapse4");
+        let mut broken = envelope("Broken", json!({"guid":"other","macroEvents":[]}))?;
+        broken["hash"] = json!("invalid");
+        let doc = json!({"macros":[
+            broken,
+            envelope("Missing", json!({"guid":"bad"}))?,
+            envelope("Caller", json!({"guid":"parent","macroEvents":[{"Type":7,"guid":"bad"}]}))?,
+            envelope("Independent", json!({"guid":"good","macroEvents":[{"Type":0,"Number":0.1}]}))?,
+            envelope("Duplicate", json!({"guid":"good","macroEvents":[{"Type":999}]}))?,
+            envelope("Ambiguous", json!({"guid":"a","macroEvents":[{"Type":7,"guid":"good"}]}))?
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let group = crate::synapse::read_group(&[path])?;
+        assert_eq!(group.skipped, 5);
+        assert_eq!(group.drafts.len(), 1);
+        assert_eq!(group.drafts[0].name, "Independent");
+        for name in ["Broken", "Missing", "Caller", "Duplicate", "Ambiguous"] {
+            assert!(group.warnings.iter().any(|s| s.contains(name)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn package_omissions_cover_nested_and_flat_actions_without_losing_key_tuning() -> Result<()> {
         use crate::{catalog::onboard::actuation::Tuning, profile_file::Options};
         let action = |id| json!({"outputType":"macroGroup","macroGroup":{"guid":id,"macroPlaybackOption":"Once"}});

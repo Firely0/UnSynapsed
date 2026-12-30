@@ -20,6 +20,7 @@ mod phases;
 mod properties;
 mod record_options;
 mod recording;
+mod routes;
 mod switches;
 mod updates;
 use crate::bindings::parts::{self, Layout as MacroLayout};
@@ -142,7 +143,7 @@ pub(super) struct Editor {
     game_sources: crate::catalog::onboard::local::physical::record::Sources,
     pub(super) game_take: Option<crate::recorder::game::Take>,
     original: Sequence,
-    pub(super) playback_summary: Option<(Sequence, String, bool)>,
+    pub(super) playback_summary: Option<(Sequence, routes::Review)>,
     saved: Option<String>,
     pending: Option<Intent>,
     rename: Option<String>,

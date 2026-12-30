@@ -1623,11 +1623,9 @@ impl App {
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session() {
             caption(ui, tr(crate::hotkeys::wayland::NOTICE));
-        } else {
-            caption(
-                ui,
-                tr("Unicode text replaces the clipboard and pastes with Ctrl+V."),
-            );
+        }
+        if self.macro_uses_text(&name) {
+            caption(ui, text_route(true));
         }
         if ui.link(tr("Configure Macros")).clicked() {
             self.configure_macro(Some(name));

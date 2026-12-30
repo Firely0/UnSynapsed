@@ -1026,12 +1026,10 @@ impl App {
                                 return;
                             }
                         }
-                        _ => caption(
-                            ui,
-                            tr(
-                                "Onboard text uses a US keyboard layout. For Unicode, choose Play in UnSynapsed.",
-                            ),
-                        ),
+                        _ => {
+                            caption(ui, crate::ui::shortcuts::text_route(false));
+                            caption(ui, crate::ui::shortcuts::text_route(true));
+                        }
                     }
                 }
             }

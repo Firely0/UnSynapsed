@@ -189,7 +189,7 @@ mod tests {
             if release_action {
                 steps.push(Wheel(false));
             }
-            validate_steps(&steps)?;
+            validate_steps(&steps, &[])?;
             let program = Program::Macro(ActionKind::MacroRepeat, 1, steps);
             for tick in [false, true] {
                 let trace = Trace::default();

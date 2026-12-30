@@ -620,9 +620,13 @@ Discovery checks known locations on this computer. Moving from another OS? Copy 
 
 Supported events keep their order, timing and loop structure where the source records them. A macro with an unsupported action may be skipped, and inconsistent files can stop the import. Launch and command rows remain inactive. Identical reimports are skipped. Different macros with the same name get a numbered suffix. Import callers and targets together so renamed links follow the right copy.
 
+The preview names failed Synapse macros and the callers that need them. It can still offer independent macros from the same selection. Missing, ambiguous or cyclic references never borrow a macro from your local library. Review the warnings before saving the remaining macros. Oversized inputs and invalid archives can stop the whole selection. If a Synapse macro failed, `--import-macros` leaves the library alone so you can review the subset in the app.
+
 When the preview finds **Macros with matching actions** under different names, it keeps both by default. Choose **Reuse** to point incoming assignments and calls at an existing macro. Review the updated preview before saving. Reuse leaves existing macros and assignments alone.
 
 Older XML files may use keyboard scan codes and different mouse button numbers. Keep the original version tag. Check the key names, scroll directions and movement mode in the timeline before assigning an imported macro. Mixed movement modes cannot share a single XML macro. Use JSON to preserve the complete timeline.
+
+Synapse 4 XML can omit the macro type. If rows identify **Hold** or **Release**, UnSynapsed restores all three sections in playback order and keeps empty sections. It rejects incomplete or conflicting phase labels. With no type and only zero labels, it reads an ordinary macro. Prefer the local database or JSON for a sequence, a Press-only phased macro or a file with missing key states.
 
 On Wayland, importing or exporting screen and window movement in XML uses the current display’s pixel dimensions. If there’s more than one output and the source lacks screen dimensions, use JSON to keep normalized coordinates. Converting a file does not request the pointer position or a focused window.
 
@@ -661,9 +665,12 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 - **Media Key** includes microphone volume and mute. The combined mute option mutes both the default microphone and output if either is live. Using it again unmutes both.
 - **Switch Device Profile** selects an existing onboard slot or steps through linked profiles. To also start a saved scene after the profile change, set **Switch lighting with this profile**. **Switch Lighting** plays a scene independently. Choose local targets for imported switches. Both actions require **Play in UnSynapsed** and stop the macro on a failed switch. They never upload missing profiles.
 - Select a paired key press or release and use **Hold with…** to hold another key across the same interval. The timeline shows both presses and releases.
-- **Save** updates the local copy. Launch targets and command strings stay as data. Macro playback never runs them. Onboard text assumes a US keyboard layout. Use local playback for Unicode text and horizontal scrolling.
+- **Save** updates the local copy. Launch targets and command strings stay as data. Macro playback never runs them.
+- **Text** in onboard macros and local key mappings uses physical US keyboard positions. On a different layout, keys such as Y and Z, punctuation and accents can produce different characters. For literal text, choose a desktop macro shortcut. Windows and macOS use Unicode input. Linux replaces the clipboard and sends Ctrl+V, including for ASCII. Check the destination before approving. If you previously approved an ASCII macro as physical keystrokes, review the shortcut again before using literal text. Onboard assignments stay as they were.
 
 **Assign or remove a binding**
+
+Open **Playback routes** in the timeline to check the complete draft, including linked macros. **Onboard format** estimates the encoded size. The selected device still needs the matching storage and trigger. **Local key remapping** checks what a device control can play through the app. **App shortcuts** checks the separately approved desktop route, including literal text and device actions. If a check fails, look for the original row or called macro in the message. Saving a draft never starts playback.
 
 1. Choose **Assign to device…** or **Save and assign…** in the timeline, or use **Key Binds → Add Key Bind**. Select the device, profile, layer and playback option. Click the control on the diagram, choose it from the list or use **Select by pressing a key** where available.
 2. Choose **Assign in Customize**, review the selected control and click **Save**. A new onboard upload requires confirmation. A name alone cannot verify an onboard copy. Use the memory icon to review slots and **Write new to mouse** for a separate copy on supported mice.
@@ -671,6 +678,8 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 4. If deletion is blocked, check the named profile, shortcut or calling macro. Save any reassignment first. Removing a local macro leaves onboard copies intact. Deleting a folder can keep the macros or remove its contents together.
 
 **Play in UnSynapsed**
+
+Local playback accepts up to 8,192 expanded events. A phased macro needs a control with a release event. A sequence advances one command per press. Local repeats allow 10 ms between passes and the local player queues up to 32 requests. Delays are requested intervals. Scheduling, focus checks and device actions can make delivery slower. Desktop macro shortcuts stop after two minutes or if access ends. A verified target window must keep focus. Some Wayland portal sessions can follow focus to another window.
 
 Some devices can save a key assignment but have no storage for macro actions. For compatible controls, **Customize → Macro** and **Key Binds** select **Play in UnSynapsed** automatically. Choose **Use macro**, review the proposed function key, then **Save**. If the button says **Save locally**, read the device controls or apply the saved profile to the device before testing.
 

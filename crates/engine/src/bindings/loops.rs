@@ -7,28 +7,38 @@ pub(super) const MAX_EVENTS: usize = 8192;
 const MAX_ROWS: usize = 100_000;
 const DOUBLE_CLICK_GAP_MS: u32 = 10;
 
+/// Only a reviewed desktop shortcut can invoke the host text service.
+/// A local button remap and an onboard slot both emit physical key codes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Expansion {
+    Onboard,
+    Mapped,
+    Desktop,
+}
+
 /// Each press emits both clicks immediately. Its matching release is only
 /// an editor marker. Expand after unrolling to preserve other held buttons.
-fn expand_double_clicks(events: Vec<Step>) -> Result<Vec<Step>> {
+fn expand_double_clicks(events: Vec<Step>, rows: &mut Vec<usize>) -> Result<Vec<Step>> {
     let presses = events
         .iter()
         .filter(|s| matches!(s, Step::DoubleClick(true)))
         .count();
     let size = events.len() + 3 * presses;
-    ensure!(
-        size <= MAX_EVENTS,
-        "Double clicks exceed the 8192-event onboard limit"
-    );
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::with_capacity(size.min(MAX_EVENTS));
+    let origins = std::mem::take(rows);
     let mut buttons = 0;
     let mut awaiting_release = false;
-    for event in events {
+    for (i, event) in events.into_iter().enumerate() {
+        let row = origins.get(i).copied().unwrap_or(i + 1);
         match event {
             Step::DoubleClick(true) => {
-                ensure!(!awaiting_release, "Missing double-click release");
+                ensure!(
+                    !awaiting_release,
+                    "Row {row} · Missing double-click release"
+                );
                 ensure!(
                     buttons & 1 == 0,
-                    "Release left click before starting a double click"
+                    "Row {row} · Release left click before starting a double click"
                 );
                 awaiting_release = true;
                 out.extend([
@@ -42,7 +52,7 @@ fn expand_double_clicks(events: Vec<Step>) -> Result<Vec<Step>> {
             Step::DoubleClick(false) => {
                 ensure!(
                     awaiting_release,
-                    "Missing double-click press before release"
+                    "Row {row} · Missing double-click press before release"
                 );
                 awaiting_release = false;
             }
@@ -51,6 +61,13 @@ fn expand_double_clicks(events: Vec<Step>) -> Result<Vec<Step>> {
                 out.push(Step::Buttons(mask));
             }
             other => out.push(other),
+        }
+        ensure!(
+            out.len() <= MAX_EVENTS,
+            "Row {row} · Use at most 8192 events"
+        );
+        if !origins.is_empty() {
+            rows.resize(out.len(), row);
         }
     }
     ensure!(!awaiting_release, "Missing double-click release");
@@ -127,17 +144,20 @@ impl Sequence {
     /// Check the final size before copying a body. Each stack entry indexes
     /// events in the output, so nested loops need no recursion.
     pub fn expanded_steps(&self) -> Result<Vec<Step>> {
-        self.expand_with(&Default::default(), false)
+        self.expand_with(&Default::default(), Expansion::Onboard, None)
     }
 
     pub(super) fn expand_with(
         &self,
         children: &std::collections::BTreeMap<&str, Self>,
-        local: bool,
+        destination: Expansion,
+        check: Option<super::nested::StepCheck>,
     ) -> Result<Vec<Step>> {
+        let local = destination != Expansion::Onboard;
         self.validate_structure()?;
         let mut starts = Vec::new();
         let mut out = Vec::with_capacity(self.steps.len().min(MAX_EVENTS));
+        let mut rows = Vec::new();
         for (i, step) in self.steps.iter().enumerate() {
             match step {
                 Step::MouseEdge(..) => bail!(
@@ -185,7 +205,16 @@ impl Sequence {
                     )
                 }
                 Step::MouseDelta(..) if local => {
-                    bail!("Mouse deltas require onboard playback on a compatible mouse.")
+                    bail!(
+                        "Row {} · Mouse deltas require onboard playback on a compatible mouse.",
+                        i + 1
+                    )
+                }
+                Step::Audio(_) | Step::Switch(_) if destination == Expansion::Mapped => {
+                    bail!(
+                        "Row {} · Text, microphone and device controls need a desktop macro shortcut.",
+                        i + 1
+                    )
                 }
                 Step::Switch(_)
                 | Step::Cursor(..)
@@ -217,7 +246,8 @@ impl Sequence {
                     }
                     bail!("{} on row {} cannot run on the mouse", step.label(), i + 1);
                 }
-                Step::Text(text) if local && !text.is_ascii() => {
+                Step::Text(text) if destination == Expansion::Desktop => {
+                    ensure!(!text.is_empty(), "Enter text on row {}", i + 1);
                     ensure!(
                         text.encode_utf16().count() <= 250
                             && text
@@ -226,10 +256,20 @@ impl Sequence {
                         "Use at most 250 units of printable text on row {}",
                         i + 1
                     );
-                    ensure!(out.len() < MAX_EVENTS, "Use at most 8192 events");
+                    ensure!(
+                        out.len() < MAX_EVENTS,
+                        "Row {} · Use at most 8192 events",
+                        i + 1
+                    );
                     // Preserve the row rather than guessing a keyboard layout.
                     // Only an explicitly approved desktop shortcut can play it.
                     out.push(step.clone());
+                }
+                Step::Text(text) if local && !text.is_ascii() => {
+                    bail!(
+                        "Row {} · Choose a desktop macro shortcut to type Unicode text.",
+                        i + 1
+                    )
                 }
                 Step::Text(text) => {
                     ensure!(!text.is_empty(), "Enter text on row {}", i + 1);
@@ -238,12 +278,15 @@ impl Sequence {
                     let left = MAX_EVENTS - out.len();
                     ensure!(
                         text.len() <= left / 2,
-                        "Text exceeds the 8192-event onboard limit"
+                        "Row {} · Use at most 8192 events",
+                        i + 1
                     );
-                    let events = type_text(text)?;
+                    let events =
+                        type_text(text).map_err(|e| anyhow::anyhow!("Row {} · {e:#}", i + 1))?;
                     ensure!(
                         events.len() <= left,
-                        "Text exceeds the 8192-event onboard limit"
+                        "Row {} · Use at most 8192 events",
+                        i + 1
                     );
                     out.extend(events);
                 }
@@ -255,21 +298,35 @@ impl Sequence {
                     ensure!(len != 0, "Add an event between Start Loop and End Loop");
                     ensure!(
                         count <= (MAX_EVENTS - start) / len,
-                        "The expanded loop exceeds the 8192-event onboard limit"
+                        "Row {} · Use at most 8192 events",
+                        i + 1
                     );
                     for _ in 1..count {
                         out.extend_from_within(start..end);
+                        if check.is_some() {
+                            rows.extend_from_within(start..end);
+                        }
                     }
                 }
                 event => {
-                    ensure!(out.len() < MAX_EVENTS, "Use at most 8192 onboard events");
+                    ensure!(
+                        out.len() < MAX_EVENTS,
+                        "Row {} · Use at most 8192 events",
+                        i + 1
+                    );
                     out.push(event.clone());
                 }
+            }
+            if check.is_some() {
+                rows.resize(out.len(), i + 1);
             }
         }
         ensure!(!out.is_empty(), "Use 1–8192 steps");
         if out.iter().any(|s| matches!(s, Step::DoubleClick(_))) {
-            return expand_double_clicks(out);
+            out = expand_double_clicks(out, &mut rows)?;
+        }
+        if let Some(validate) = check {
+            validate(&out, &rows)?;
         }
         Ok(out)
     }

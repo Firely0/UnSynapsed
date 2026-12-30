@@ -21,6 +21,19 @@ impl DesktopPlayback {
             _ => Self::Unavailable,
         }
     }
+    // A local key mapping plays events directly. It cannot inherit text,
+    // clipboard or device access from a separately approved app shortcut.
+    fn issue(self, review: &routes::Review, local: bool) -> Option<&str> {
+        if local {
+            review.mapping.as_ref().err().map(String::as_str)
+        } else if self == Self::Unavailable {
+            review.onboard.as_ref().err().map(String::as_str)
+        } else if self == Self::Required || review.onboard.is_err() {
+            review.desktop.as_ref().err().map(String::as_str)
+        } else {
+            None
+        }
+    }
 }
 #[derive(Clone, Default)]
 struct Choice {
@@ -408,13 +421,14 @@ impl App {
         &self,
         ui: &mut Ui,
         draft: &mut Choice,
+        review: &routes::Review,
         host: DesktopPlayback,
         local: bool,
         hold: bool,
     ) -> bool {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width().clamp(200., 290.));
-            self.playback_column(ui, draft, host, local, hold)
+            self.playback_column(ui, draft, review, host, local, hold)
         })
         .inner
     }
@@ -422,6 +436,7 @@ impl App {
         &self,
         ui: &mut Ui,
         draft: &mut Choice,
+        review: &routes::Review,
         host: DesktopPlayback,
         local: bool,
         hold: bool,
@@ -431,21 +446,26 @@ impl App {
             caption(ui, tr("Save this macro in My Macros before assigning it."));
             return false;
         };
-        let playable =
-            (local || host != DesktopPlayback::Unavailable) && self.allows_desktop_macro(name);
-        let available = host != DesktopPlayback::Unavailable && playable;
-        // Preserve valid onboard-only assignments. A control requiring
-        // desktop playback needs the actual reason the saved rows failed.
-        if !playable
-            && (required
-                || local
-                || (host == DesktopPlayback::Optional
-                    && self.seq.encode_in(&self.library.macros).is_err()))
+        if let Some(issue) = host.issue(review, local) {
+            caption(ui, notice(issue));
+            return false;
+        }
+        let available = !local
+            && host != DesktopPlayback::Unavailable
+            && review.desktop.is_ok()
+            && self.allows_desktop_macro(name);
+        if !local
+            && !available
+            && (required || review.onboard.is_err())
             && let Err(error) =
                 crate::catalog::onboard::local::desktop::revision(name, &self.library.macros)
         {
             caption(ui, notice(format!("{error:#}")));
             return false;
+        }
+        if local {
+            ui.colored_label(GREEN, tr("Local key remapping"));
+            crate::ui::shortcuts::macro_notice(ui);
         }
         let queue = available || local;
         let mut method = Playback::from_binding(&draft.action);
@@ -477,7 +497,15 @@ impl App {
             }
             caption(ui, tr("Queue plays in UnSynapsed. Keep the app running."));
         } else {
-            self.desktop_option(ui, &mut draft.desktop, available && !local, required);
+            Self::desktop_option(
+                ui,
+                &mut draft.desktop,
+                available,
+                required || review.onboard.is_err(),
+            );
+        }
+        if review.text {
+            caption(ui, crate::ui::shortcuts::text_route(draft.desktop));
         }
         true
     }
@@ -492,12 +520,12 @@ impl App {
         }
         false
     }
-    fn desktop_option(&self, ui: &mut Ui, desktop: &mut bool, available: bool, required: bool) {
+    fn desktop_option(ui: &mut Ui, desktop: &mut bool, available: bool, required: bool) {
         if !available {
             *desktop = false;
             return;
         }
-        if required || self.seq.encode_in(&self.library.macros).is_err() {
+        if required {
             *desktop = true;
             ui.colored_label(GREEN, tr("Play in UnSynapsed"));
         } else {
@@ -514,6 +542,7 @@ impl App {
 
     fn catalog_binding(&mut self, ui: &mut Ui, product: &Product, draft: &mut Choice) -> bool {
         use crate::catalog::onboard::inputs::{Route, route};
+        let review = self.playback_routes();
         let fallback = Profiles::default();
         let profiles = self
             .library
@@ -589,7 +618,8 @@ impl App {
                     && !crate::game_keys::assignments::momentary(product, b)
                     && !matches!(b.input.as_str(), "ScrollUp" | "ScrollDown")
             });
-            valid_playback = self.bind_playback(ui, draft, desktop_ok, local, hold);
+            valid_playback =
+                input.is_none() || self.bind_playback(ui, draft, &review, desktop_ok, local, hold);
         });
         if !valid_playback {
             return self.edit_failed_playback(ui);
@@ -966,6 +996,7 @@ impl App {
         options: &[(u8, String)],
         close: &mut bool,
     ) {
+        let review = self.playback_routes();
         let mut valid_playback = false;
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
@@ -1029,6 +1060,7 @@ impl App {
             valid_playback = self.bind_playback(
                 ui,
                 draft,
+                &review,
                 if assignment::mouse_kind(key, ActionKind::Shortcut) {
                     DesktopPlayback::Optional
                 } else {
@@ -1153,6 +1185,47 @@ mod tests {
             assert!(app.macro_blocker("Jump").unwrap().contains("Caller"));
         }
     }
+}
+
+#[test]
+fn compatible_desktop_text_does_not_authorize_a_local_key_mapping_or_the_reverse() {
+    let mut app = App::workspace(&Context::default());
+    let mut child = Sequence {
+        name: "Child".into(),
+        steps: vec![Step::Text("☺".into())],
+    };
+    app.seq = Sequence {
+        name: "Root".into(),
+        steps: vec![Step::Macro(child.name.clone()), Step::HorizontalWheel(true)],
+    };
+    app.library.macros.push(child.clone());
+    let desktop = app.playback_routes();
+    assert!(desktop.text && desktop.summary().contains("App shortcuts"));
+    assert!(DesktopPlayback::Required.issue(&desktop, false).is_none());
+    assert!(DesktopPlayback::Optional.issue(&desktop, false).is_none());
+    assert!(
+        DesktopPlayback::Unavailable
+            .issue(&desktop, false)
+            .is_some()
+    );
+    assert!(
+        DesktopPlayback::Optional
+            .issue(&desktop, true)
+            .unwrap()
+            .contains("Child · Row 1")
+    );
+    child.steps = vec![Step::Text("z".repeat(251))];
+    app.library.macros[0] = child;
+    app.macro_library_changed();
+    let mapping = app.playback_routes();
+    assert!(mapping.text && mapping.summary().contains("Local key remapping"));
+    assert!(DesktopPlayback::Required.issue(&mapping, false).is_some());
+    assert!(DesktopPlayback::Optional.issue(&mapping, true).is_none());
+    app.seq.steps.pop();
+    let onboard = app.playback_routes();
+    assert!(onboard.onboard.is_ok() && onboard.desktop.is_err());
+    assert!(DesktopPlayback::Optional.issue(&onboard, false).is_none());
+    assert!(app.global_links().is_empty() && app.pending.is_none());
 }
 
 #[test]

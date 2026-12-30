@@ -43,6 +43,8 @@ pub struct Group {
     pub drafts: Vec<Sequence>,
     folders: Folders,
     pub warnings: Vec<String>,
+    /// Excluded Synapse macros require an interactive review of the rest.
+    pub skipped: usize,
 }
 /// The macro JSON exporter and the workspace backup share the same draft
 /// and folder limits. Neither operation expands events or starts playback.
@@ -95,6 +97,7 @@ pub fn read_group_cancellable(paths: &[PathBuf], cancelled: impl Fn() -> bool) -
         let mut folders = Folders::default();
         let group = read_one(
             path,
+            &mut batch,
             &mut xml,
             &mut engine,
             &mut folders,
@@ -110,36 +113,37 @@ pub fn read_group_cancellable(paths: &[PathBuf], cancelled: impl Fn() -> bool) -
         batch.add(group, folders, xml.len() + engine.len())?;
     }
     ensure!(!cancelled(), "Import cancelled");
-    let mut folders = Folders::default();
-    batch.add(
-        finish_xml(xml, &mut folders, &mut warnings)?,
-        folders,
-        engine.len(),
-    )?;
+    for records in xml::by_store(xml) {
+        ensure!(!cancelled(), "Import cancelled");
+        let mut folders = Folders::default();
+        let drafts = finish_xml(&mut batch, records, &mut folders, &mut warnings)?;
+        batch.add(drafts, folders, engine.len())?;
+    }
     let mut folders = Folders::default();
     ensure!(!cancelled(), "Import cancelled");
-    record_delays(&mut folders, &engine);
-    batch.add(convert(&engine)?, folders, 0)?;
+    let drafts = review_records(&mut batch, &engine, &mut folders, &mut warnings)?;
+    batch.add(drafts, folders, 0)?;
     batch.finish(warnings)
 }
 
 fn finish_xml(
+    batch: &mut batch::Batch,
     records: Vec<xml::Record>,
     folders: &mut Folders,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Sequence>> {
     xml::attach_folders(&records, folders);
     for record in records.iter().filter(|r| !r.is_folder) {
-        folders.set_delay_mode(&record.name, record.delay_mode);
         if record.uncertain_keys {
             warnings.push(format!("“{}” has versionless XML key codes that can mean different keys. These rows use virtual keys. Check them in the editor before assigning.", record.name));
         }
     }
-    xml::resolve(records)
+    batch.review(xml::candidates(&records), warnings)
 }
 
 fn read_one(
     path: &Path,
+    batch: &mut batch::Batch,
     xml: &mut Vec<xml::Record>,
     engine: &mut Vec<Value>,
     folders: &mut Folders,
@@ -152,8 +156,7 @@ fn read_one(
             "Choose a Synapse database or a regular macro folder"
         );
         let records = store::read_store(path, "macros", warnings)?;
-        let drafts = convert(&records)?;
-        record_delays(folders, &records);
+        let drafts = review_records(batch, &records, folders, warnings)?;
         match store::read_store(path, "editorProfiles", warnings) {
             Ok(rows) => folders.import(&folders::from_records(&rows, &records), &drafts, None),
             Err(e) => warnings.push(format!("Could not load macro folders · {e:#}")),
@@ -175,14 +178,14 @@ fn read_one(
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("synapse4"))
     {
-        let records = profiles::package::macro_records(&bytes, warnings)?;
-        record_delays(folders, &records);
-        return convert(&records);
+        let (records, skipped) = profiles::package::macro_records(&bytes, warnings)?;
+        batch.skipped += skipped;
+        return review_records(batch, &records, folders, warnings);
     }
     if bytes.starts_with(b"PK\x03\x04") {
         let mut entries = vec![];
         archive::read(path, &bytes, &mut entries, budget)?;
-        return finish_xml(entries, folders, warnings);
+        return finish_xml(batch, entries, folders, warnings);
     }
     if let Some(macros) = vendors::parse(path, &bytes, warnings, budget)? {
         return Ok(macros);
@@ -223,16 +226,43 @@ fn read_one(
         }
         return Ok(drafts);
     }
-    record_delays(folders, records);
-    convert(records)
+    review_records(batch, records, folders, warnings)
 }
 
-fn record_delays(folders: &mut Folders, records: &[Value]) {
+fn review_records(
+    batch: &mut batch::Batch,
+    records: &[Value],
+    folders: &mut Folders,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Sequence>> {
+    ensure!(
+        records.len() <= sources::MAX_FILES,
+        "Too many macros in one import"
+    );
+    let mut count = 0;
     for record in records {
-        if let Some(name) = record["name"].as_str() {
+        let sizes = ["events", "pressEvents", "holdEvents", "releaseEvents"]
+            .map(|key| record["appEngine"][key].as_array().map_or(0, Vec::len));
+        let rows = record["macroEvents"].as_array().map_or(0, Vec::len);
+        ensure!(rows <= 100_000, "Too many editor rows");
+        ensure!(
+            sizes.iter().sum::<usize>() <= 100_000,
+            "Too many playback events"
+        );
+        count += rows.max(sizes.iter().sum());
+        ensure!(count <= 1_000_000, "Too many macro events in one import");
+    }
+    let names = MacroNames::records(records);
+    let drafts = batch.review(candidates(records, &names), warnings)?;
+    // Do not transfer recording settings from a rejected namesake.
+    for record in records {
+        if let Some(name) = record["name"].as_str()
+            && names.counts.get(name) == Some(&1)
+        {
             folders.set_delay_mode(name, delay_mode(record));
         }
     }
+    Ok(drafts)
 }
 
 fn delay_mode(record: &Value) -> u8 {
@@ -249,16 +279,24 @@ fn is_xml(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
 }
 
+fn candidates<'a>(
+    records: &'a [Value],
+    names: &MacroNames<'_>,
+) -> impl Iterator<Item = (&'a str, Result<Sequence>)> {
+    records.iter().map(move |m| {
+        let name = m["name"].as_str();
+        (
+            name.unwrap_or("?"),
+            name.context("Missing macro name")
+                .and_then(|name| decode_record(name, m, |id| names.resolve(id))),
+        )
+    })
+}
+
+#[cfg(test)]
 fn convert(records: &[Value]) -> Result<Vec<Sequence>> {
-    records
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let name = m["name"].as_str().context("Missing macro name")?;
-            let seq = from_engine(name, m, records)
-                .with_context(|| format!("Macro {} ({name})", i + 1))?;
-            Ok(seq)
-        })
+    candidates(records, &MacroNames::records(records))
+        .map(|(_, candidate)| candidate)
         .collect()
 }
 
@@ -277,6 +315,7 @@ pub fn merge_selected(
         drafts: seqs,
         folders,
         warnings,
+        ..
     } = group;
     let mut next = lib.clone();
     let n = seqs.len();
@@ -308,6 +347,11 @@ pub fn merge_selected(
 }
 
 pub fn merge(lib: &mut Library, model: &Model, seqs: Group) -> Result<String> {
+    ensure!(
+        seqs.skipped == 0,
+        "Some macros could not be imported. Review the remaining macros in UnSynapsed before saving. {}",
+        seqs.warnings.join("\n")
+    );
     let (next, report) = merge_preview(lib, seqs)?;
     if next != *lib {
         next.save(model, lib)?;
@@ -323,6 +367,14 @@ struct MacroNames<'a> {
     counts: BTreeMap<&'a str, usize>,
 }
 impl<'a> MacroNames<'a> {
+    fn records(records: &'a [Value]) -> Self {
+        Self::new(
+            records
+                .iter()
+                .map(|m| (m["guid"].as_str(), m["name"].as_str())),
+        )
+    }
+
     fn new(entries: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>) -> Self {
         let mut ids = BTreeMap::new();
         let mut counts = BTreeMap::new();
@@ -408,15 +460,23 @@ fn uses_editor(m: &Value) -> bool {
                 .all(|&k| engine[k].is_null() || engine[k].as_array().is_some_and(Vec::is_empty)))
 }
 fn from_engine(name: &str, m: &Value, records: &[Value]) -> Result<Sequence> {
+    let names = std::cell::LazyCell::new(|| MacroNames::records(records));
+    decode_record(name, m, |id| names.resolve(id))
+}
+
+fn decode_record(
+    name: &str,
+    m: &Value,
+    resolve: impl Fn(&str) -> Result<Step>,
+) -> Result<Sequence> {
     let engine = &m["appEngine"];
     if uses_editor(m) {
-        return editor_rows::decode(name, m, records);
+        return editor_rows::decode(name, m, resolve);
     }
     let layout = record_layout(m)?;
     let mut steps = Vec::new();
     let mut mask = 0;
     let mut media = multimedia::Press::default();
-    let mut refs = None;
     for &(section, property) in engine_groups(layout) {
         let events = engine[property]
             .as_array()
@@ -481,14 +541,7 @@ fn from_engine(name: &str, m: &Value, records: &[Value]) -> Result<Sequence> {
                 "launch" => launch(e)?,
                 "macro" => {
                     ensure!(num("flag")? == 0, "Unsupported nested macro playback");
-                    refs.get_or_insert_with(|| {
-                        MacroNames::new(
-                            records
-                                .iter()
-                                .map(|record| (record["guid"].as_str(), record["name"].as_str())),
-                        )
-                    })
-                    .resolve(e["guid"].as_str().context("Missing nested macro GUID")?)?
+                    resolve(e["guid"].as_str().context("Missing nested macro GUID")?)?
                 }
                 "mouseMove" => {
                     let (x, y) = (num("x")?, num("y")?);

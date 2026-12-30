@@ -130,13 +130,7 @@ impl Program {
                     "Invalid queued assignment"
                 );
                 let name = a.name.as_deref().context("Choose a macro")?;
-                let events = macro_steps(name, macros)?;
-                ensure!(
-                    !events
-                        .iter()
-                        .any(|s| matches!(s, Step::Text(_) | Step::Audio(_) | Step::Switch(_))),
-                    "Text, microphone and device controls need a desktop macro shortcut."
-                );
+                let events = mapping_steps(named_macro(name, macros)?, macros)?;
                 ensure!(
                     layout(&events)? == Layout::Standard || (b.kind == MacroRepeat && b.count == 1),
                     "Choose Play once. This macro defines its own press and release behavior."
@@ -180,30 +174,53 @@ impl Program {
     }
 }
 
-fn macro_steps(name: &str, macros: &[Sequence]) -> Result<Vec<Step>> {
+fn named_macro<'a>(name: &str, macros: &'a [Sequence]) -> Result<&'a Sequence> {
     let mut found = macros.iter().filter(|s| s.name == name);
     let root = found.next().context("Missing macro")?;
     ensure!(found.next().is_none(), "Ambiguous macro name");
-    root.local_steps(macros, validate_steps)
+    Ok(root)
 }
-fn validate_steps(events: &[Step]) -> Result<()> {
-    let units = events
-        .iter()
-        .map(|event| match event {
-            Step::Text(t) => t.encode_utf16().count(),
-            _ => 0,
-        })
-        .sum::<usize>();
+fn macro_steps(name: &str, macros: &[Sequence]) -> Result<Vec<Step>> {
+    named_macro(name, macros)?.local_steps(macros, validate_steps)
+}
+fn mapping_steps(draft: &Sequence, macros: &[Sequence]) -> Result<Vec<Step>> {
+    // A per-device mapping cannot gain permission to use the clipboard
+    // or a desktop service from a macro edit.
+    let events = draft.mapped_steps(macros, validate_steps)?;
     ensure!(
-        units <= 4096,
-        "Use at most 4096 Unicode text units after expanding loops and nested macros."
+        !events
+            .iter()
+            .any(|s| matches!(s, Step::Text(_) | Step::Audio(_) | Step::Switch(_))),
+        "Text, microphone and device controls need a desktop macro shortcut."
     );
+    Ok(events)
+}
+fn validate_steps(events: &[Step], rows: &[usize]) -> Result<()> {
+    let row = |i| rows.get(i).copied().unwrap_or(i + 1);
+    let span = |start, end| (start..end).map(|i| (row(i), &events[i]));
+    let mut units = 0;
+    for (i, event) in events.iter().enumerate() {
+        if let Step::Text(t) = event {
+            units += t.encode_utf16().count();
+            ensure!(
+                units <= 4096,
+                "Row {} · Use at most 4096 Unicode text units after expanding loops and nested macros.",
+                row(i)
+            );
+        }
+    }
     match layout(events)? {
-        Layout::Standard => validate_section(events),
+        Layout::Standard => validate_section(span(0, events.len())),
         Layout::Sequence => {
+            let mut at = 1;
             for section in events[1..].split(|s| matches!(s, Step::Part(_))) {
-                ensure!(!section.is_empty(), "Each sequence step needs a command.");
-                validate_section(section)?;
+                ensure!(
+                    !section.is_empty(),
+                    "Row {} · Each sequence step needs a command.",
+                    row(at - 1)
+                );
+                validate_section(span(at, at + section.len()))?;
+                at += section.len() + 1;
             }
             Ok(())
         }
@@ -220,12 +237,13 @@ fn validate_steps(events: &[Step]) -> Result<()> {
             );
             // A key may be held from Press to Release. Hold must finish each
             // pass without releasing or taking over the controls from Press.
-            let edges: Vec<_> = press.iter().chain(release).cloned().collect();
-            if !edges.is_empty() {
-                validate_section(&edges)?;
+            let hold_start = press.len() + 2;
+            let release_start = hold_start + hold.len() + 1;
+            if !press.is_empty() || !release.is_empty() {
+                validate_section(span(1, hold_start - 1).chain(span(release_start, events.len())))?;
             }
             if !hold.is_empty() {
-                validate_section(hold)?;
+                validate_section(span(hold_start, release_start - 1))?;
                 let mut held = [false; 256];
                 let mut buttons = false;
                 let mut media = false;
@@ -238,43 +256,53 @@ fn validate_steps(events: &[Step]) -> Result<()> {
                         _ => (),
                     }
                 }
-                ensure!(
-                    !hold.iter().any(|e| match *e {
-                        Step::Down(k) | Step::Up(k) => held[k as usize],
-                        Step::Buttons(_) => buttons,
-                        Step::Media(_) => media,
-                        Step::Text(_) | Step::Audio(_) | Step::Switch(_) =>
-                            buttons || media || held.contains(&true),
-                        _ => false,
-                    }),
-                    "Hold cannot take over an input held between Press and Release."
-                );
+                if let Some(i) = hold.iter().position(|e| match *e {
+                    Step::Down(k) | Step::Up(k) => held[k as usize],
+                    Step::Buttons(_) => buttons,
+                    Step::Media(_) => media,
+                    Step::Text(_) | Step::Audio(_) | Step::Switch(_) => {
+                        buttons || media || held.contains(&true)
+                    }
+                    _ => false,
+                }) {
+                    bail!(
+                        "Row {} · Hold cannot take over an input held between Press and Release.",
+                        row(hold_start + i)
+                    );
+                }
             }
             Ok(())
         }
     }
 }
-fn validate_section(events: &[Step]) -> Result<()> {
-    let mut held = [false; 256];
-    let (mut media, mut buttons, mut action) = (0, 0, false);
-    for (row, step) in events.iter().enumerate() {
+fn validate_section<'a>(events: impl Iterator<Item = (usize, &'a Step)>) -> Result<()> {
+    let mut held = [0; 256];
+    let mut buttons = [0; 5];
+    let mut media = 0;
+    let mut action = false;
+    for (row, step) in events {
         match *step {
             Step::Down(k) | Step::Up(k) if output::supports(k) => {
                 let down = matches!(step, Step::Down(_));
                 ensure!(
-                    held[k as usize] != down,
-                    "Unmatched key event on row {}",
-                    row + 1
+                    (held[k as usize] != 0) != down,
+                    "Unmatched key event on row {row}"
                 );
-                held[k as usize] = down;
+                held[k as usize] = if down { row } else { 0 };
                 action = true;
             }
             Step::Buttons(mask @ 0..=31) => {
-                buttons = mask;
+                for (bit, pressed) in buttons.iter_mut().enumerate() {
+                    if mask & (1 << bit) == 0 {
+                        *pressed = 0;
+                    } else if *pressed == 0 {
+                        *pressed = row;
+                    }
+                }
                 action |= mask != 0;
             }
             Step::Media(code) if code == 0 || output::supports_media(code) => {
-                media = code;
+                media = if code == 0 { 0 } else { row };
                 action |= code != 0;
             }
             Step::Wheel(_)
@@ -284,24 +312,28 @@ fn validate_section(events: &[Step]) -> Result<()> {
             | Step::Foreground(..) => action = true,
             Step::Text(_) | Step::Audio(_) | Step::Switch(_) => {
                 ensure!(
-                    !held.contains(&true) && media == 0 && buttons == 0,
-                    "Release all keys and buttons before the desktop action on row {}",
-                    row + 1
+                    held == [0; 256] && media == 0 && buttons == [0; 5],
+                    "Release all keys and buttons before the desktop action on row {row}"
                 );
                 action = true;
             }
             Step::Delay(ms) if ms <= 60_000 => (),
             Step::RandomDelay(low, high) if low <= high && high <= 5000 => (),
             _ => bail!(
-                "Row {} cannot run locally. Use keys, mouse buttons, cursor positions, scrolling, media keys and delays of up to 60 seconds.",
-                row + 1
+                "Row {row} cannot run locally. Use keys, mouse buttons, cursor positions, scrolling, media keys and delays of up to 60 seconds."
             ),
         }
     }
-    ensure!(
-        action && !held.contains(&true) && media == 0 && buttons == 0,
-        "Use matched key and button presses and releases"
-    );
+    if let Some(row) = held
+        .into_iter()
+        .chain(buttons)
+        .chain([media])
+        .filter(|&r| r != 0)
+        .min()
+    {
+        bail!("Row {row} · Use matched key and button presses and releases");
+    }
+    ensure!(action, "Use matched key and button presses and releases");
     Ok(())
 }
 

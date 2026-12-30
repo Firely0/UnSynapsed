@@ -254,6 +254,11 @@ impl Editor {
                             tr("Select a macro"),
                             tr("Add a desktop-compatible macro first."),
                         );
+                        if let Some(Action::Macro(name, _)) = v
+                            && app.macro_uses_text(name)
+                        {
+                            caption(ui, text_route(true));
+                        }
                     }
                     Kind::Shortcut => {
                         let items = app
@@ -278,6 +283,13 @@ impl Editor {
                             tr("Select a global shortcut"),
                             tr("Enable a single-press global shortcut first."),
                         );
+                        if let Some(Action::Shortcut(key, hash)) = v
+                            && let Some(Destination::Macro { name, .. }) =
+                                app.stand_shortcut(*key, hash)
+                            && app.macro_uses_text(name)
+                        {
+                            caption(ui, text_route(true));
+                        }
                     }
                     Kind::Mic | Kind::Playback => audio(
                         ui,

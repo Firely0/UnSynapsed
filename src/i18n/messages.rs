@@ -599,6 +599,17 @@ fn translate(text: &str, depth: u8) -> String {
     if text.is_empty() || depth >= 5 {
         return text.to_owned();
     }
+    if let Some((row, cause)) = text.split_once(" · ")
+        && row
+            .strip_prefix("Row ")
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+    {
+        return format!(
+            "{} · {}",
+            translate(row, depth + 1),
+            translate(cause, depth + 1)
+        );
+    }
     // A device-specific warning may start with a placeholder for the
     // product. Keep the lighting import prefix out of the device name.
     if let Some(reason) = text.strip_prefix("Skipped lighting · ") {
@@ -952,6 +963,21 @@ mod tests {
     #[test]
     fn translate_each_import_line_once_without_changing_user_text() {
         Language::Japanese.activate();
+        assert_eq!(
+            notice(
+                "Skipped macro Save · “Save” row 2 references a missing or ambiguous macro “Delete”"
+            ),
+            trf!(
+                "Skipped macro {0} · {1}",
+                "Save",
+                trf!(
+                    "“{0}” row {1} references a missing or ambiguous macro “{2}”",
+                    "Save",
+                    2,
+                    "Delete"
+                )
+            )
+        );
         let report = notice(
             "1 profile recognized across 1 device · 0 new profiles\nMacro · Save → {1}\nNew macro",
         );
@@ -1152,6 +1178,22 @@ mod tests {
             );
         }
         original.activate();
+    }
+
+    #[test]
+    fn local_macro_diagnostics_keep_called_names_and_translate_editor_rows() {
+        for &lang in Language::ALL {
+            lang.activate();
+            let reason = "Choose a desktop macro shortcut to type Unicode text.";
+            assert_eq!(
+                notice(format!("Macro Save · Row 2 · {reason}")),
+                trf!(
+                    "Macro {0} · {1}",
+                    "Save",
+                    format!("{} · {}", trf!("Row {0}", 2), tr(reason))
+                )
+            );
+        }
     }
 
     #[test]

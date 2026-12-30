@@ -512,6 +512,11 @@ fn import_macros(args: &[String]) -> anyhow::Result<()> {
         for note in &drafts.warnings {
             eprintln!("{note}");
         }
+        anyhow::ensure!(
+            drafts.skipped == 0,
+            "Macro verification incomplete. Skipped {} macros.",
+            drafts.skipped
+        );
         let drafts = drafts.drafts;
         for macro_ in &drafts {
             macro_.encode_in(&drafts).with_context(|| {
@@ -531,6 +536,20 @@ fn import_macros(args: &[String]) -> anyhow::Result<()> {
         let mut lib = model::Library::load(model)?;
         println!("{}", synapse::merge(&mut lib, model, drafts)?);
     }
+    Ok(())
+}
+
+#[test]
+fn verification_fails_if_one_macro_was_skipped() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("independent.xml");
+    std::fs::write(
+        &path,
+        "<Macros><Macro><Name>Keep</Name><MacroEvents><MacroEvent><Type>0</Type><Number>0.1</Number></MacroEvent></MacroEvents></Macro><Macro><Name>Broken</Name></Macro></Macros>",
+    )?;
+    let err =
+        import_macros(&["--check-macros".into(), path.to_string_lossy().into_owned()]).unwrap_err();
+    assert!(err.to_string().contains("Skipped 1"), "{err:#}");
     Ok(())
 }
 

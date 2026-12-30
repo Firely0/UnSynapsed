@@ -124,7 +124,11 @@ pub(super) fn motion_groups(steps: &[Step], rows: &Value) -> Option<Vec<Step>> {
     source.next().is_none().then_some(grouped)
 }
 
-pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequence> {
+pub(super) fn decode(
+    name: &str,
+    m: &Value,
+    resolve: impl Fn(&str) -> Result<Step>,
+) -> Result<Sequence> {
     use Step::*;
     let rows = m["macroEvents"].as_array().context("Missing editor rows")?;
     ensure!(rows.len() <= 100_000, "Too many editor rows");
@@ -151,7 +155,6 @@ pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequenc
     }
     let mut media = super::multimedia::Press::default();
     let mut mask = 0;
-    let mut refs = None;
     let mut steps = Vec::new();
     let canvas = std::cell::LazyCell::new(|| {
         if let Ok(screen) = serde_json::from_value::<[i32; 2]>(m["sourceScreen"].clone())
@@ -258,18 +261,9 @@ pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequenc
                         _ => bail!("Invalid loop"),
                     }),
                     7 => {
-                        let names = refs.get_or_insert_with(|| {
-                            MacroNames::new(
-                                records
-                                    .iter()
-                                    .map(|r| (r["guid"].as_str(), r["name"].as_str())),
-                            )
-                        });
-                        steps.push(
-                            names.resolve(
-                                row["guid"].as_str().context("Missing macro reference")?,
-                            )?,
-                        );
+                        steps.push(resolve(
+                            row["guid"].as_str().context("Missing macro reference")?,
+                        )?);
                     }
                     kind @ (8 | 11) => steps.push(super::review_switch(kind == 11, row.clone())?),
                     9 => {
@@ -380,7 +374,7 @@ mod tests {
             {"Type":6,"LoopEvent":{"State":1}},
             {"Type":5,"TextCommand":"ignored"},{"Type":4,"Text":"hello"}
         ]});
-        let seq = decode("test", &m, &[])?;
+        let seq = from_engine("test", &m, &[])?;
         assert_eq!(
             seq.steps,
             [
@@ -395,7 +389,7 @@ mod tests {
             ]
         );
         m["legacyWheel"] = json!(true);
-        assert_eq!(decode("test", &m, &[])?.steps[2], Wheel(true));
+        assert_eq!(from_engine("test", &m, &[])?.steps[2], Wheel(true));
         Ok(())
     }
 }

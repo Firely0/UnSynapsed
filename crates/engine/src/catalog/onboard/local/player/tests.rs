@@ -446,12 +446,15 @@ fn sequence_advances_on_distinct_presses_and_wraps() -> Result<()> {
             .collect::<Vec<_>>()
     );
     assert!(
-        validate_steps(&[
-            Part(MacroPart::Sequence),
-            Down(4),
-            Part(MacroPart::Sequence),
-            Up(4)
-        ])
+        validate_steps(
+            &[
+                Part(MacroPart::Sequence),
+                Down(4),
+                Part(MacroPart::Sequence),
+                Up(4)
+            ],
+            &[]
+        )
         .is_err()
     );
     Ok(())
@@ -694,6 +697,142 @@ fn empty_hold_waits_for_release_and_short_taps_skip_hold() -> Result<()> {
 }
 
 #[test]
+fn only_an_explicit_desktop_shortcut_uses_literal_text_including_nested_ascii() -> Result<()> {
+    use Step::*;
+    let assignment = assignment(ActionKind::MacroRepeat, 0);
+    for text in ["zy@", "^'~", "zy@é", "e\u{301}", "👍"] {
+        let child = Sequence {
+            name: "child".into(),
+            steps: vec![Text(text.into())],
+        };
+        let root = sequence(vec![LoopStart(2), Macro("child".into()), LoopEnd]);
+        let library = [root, child];
+        let events = macro_steps("test", &library)?;
+        assert_eq!(events, [Text(text.into()), Text(text.into())]);
+        let mapped = Program::compile(&assignment, &library);
+        if text.is_ascii() {
+            let mut keys = crate::bindings::type_text(text)?;
+            keys.extend_from_within(..);
+            let previous = [sequence(keys.clone())];
+            assert_eq!(library[0].encode_in(&library)?, previous[0].encode()?);
+            assert_eq!(mapped?, Program::compile(&assignment, &previous)?);
+            // In particular, approval for physical keys on Linux cannot
+            // grant a new clipboard action after an app upgrade.
+            let old = desktop::revision("test", &previous)?;
+            assert!(desktop::check("test", &library, old, &[]).is_err());
+        } else {
+            assert!(mapped.is_err() && library[0].encode_in(&library).is_err());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn mapping_review_matches_the_real_assignment_compiler_for_each_destination() -> Result<()> {
+    use Step::*;
+    for (step, onboard, mapping, shortcut) in [
+        (Text("z".repeat(251)), true, true, false),
+        (Text("Grüße".into()), false, false, true),
+        (Text("ok".into()), true, true, true),
+        (
+            Audio(crate::catalog::levels::MicAction::Up),
+            false,
+            false,
+            true,
+        ),
+        (MouseDelta(1, 2), true, false, false),
+        (HorizontalWheel(true), false, true, true),
+        (RunCommand("inactive".into()), false, false, false),
+    ] {
+        let example = sequence(vec![step]);
+        let library = std::slice::from_ref(&example);
+        assert_eq!(example.encode_in(library).is_ok(), onboard, "{example:?}");
+        assert_eq!(
+            desktop::check_mapping_draft(&example, library).is_ok(),
+            mapping,
+            "{example:?}"
+        );
+        assert_eq!(
+            desktop::check_draft(&example, library).is_ok(),
+            shortcut,
+            "{example:?}"
+        );
+        assert_eq!(desktop::revision("test", library).is_ok(), shortcut);
+        assert_eq!(
+            Program::compile(&assignment(ActionKind::MacroRepeat, 0), library).is_ok(),
+            mapping
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn local_issues_retain_editor_rows_after_expansion_and_section_changes() {
+    use MacroPart::{Hold, Press, Release};
+    use Step::*;
+    for (steps, row) in [
+        (
+            vec![
+                LoopStart(3),
+                DoubleClick(true),
+                DoubleClick(false),
+                LoopEnd,
+                Up(5),
+            ],
+            5,
+        ),
+        (
+            vec![
+                Part(MacroPart::Sequence),
+                Wheel(true),
+                Part(MacroPart::Sequence),
+                Down(4),
+            ],
+            4,
+        ),
+        (
+            vec![
+                Part(Press),
+                Down(4),
+                Part(Hold),
+                Wheel(true),
+                Part(Release),
+                Up(7),
+            ],
+            6,
+        ),
+        (
+            vec![
+                Part(Press),
+                Down(4),
+                Part(Hold),
+                Down(4),
+                Up(4),
+                Part(Release),
+                Up(4),
+            ],
+            4,
+        ),
+        (vec![Buttons(3), Buttons(2)], 1),
+        (vec![LoopStart(10_000), Wheel(false), LoopEnd], 3),
+    ] {
+        let draft = sequence(steps);
+        for check in [desktop::check_mapping_draft, desktop::check_draft] {
+            let err = check(&draft, &[]).unwrap_err().to_string();
+            assert!(err.to_lowercase().contains(&format!("row {row}")), "{err}");
+        }
+    }
+    let root = sequence(vec![Macro("Save".into())]);
+    let child = Sequence {
+        name: "Save".into(),
+        steps: vec![Wheel(true), Text("文字".into())],
+    };
+    let err = desktop::check_mapping_draft(&root, &[child])
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("Macro Save · Row 2 · "), "{err}");
+}
+
+#[test]
 fn unicode_text_is_an_explicit_desktop_action_and_preserves_the_row() -> Result<()> {
     use Step::*;
     let seq = sequence(vec![LoopStart(2), Text("a👍β".into()), LoopEnd]);
@@ -727,6 +866,10 @@ fn unicode_text_is_an_explicit_desktop_action_and_preserves_the_row() -> Result<
 fn unicode_playback_rejects_held_keys_and_oversize_expansion() {
     use Step::*;
     for steps in [
+        vec![Text(String::new())],
+        vec![Text("a".repeat(251))],
+        vec![Down(225), Text("zy@".into()), Up(225)],
+        vec![Text("abc\u{1b}".into())],
         vec![Down(224), Text("β".into()), Up(224)],
         vec![Buttons(1), Text("β".into()), Buttons(0)],
         vec![

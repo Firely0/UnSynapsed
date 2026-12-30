@@ -119,6 +119,7 @@ fn keep_assignment(row: &mut Value, model: u16, skip: &BTreeSet<&str>) -> bool {
 fn unpack_macros(
     entries: Vec<Envelope>,
     options: &mut Options,
+    for_profiles: bool,
 ) -> Result<(Vec<Value>, BTreeMap<String, String>)> {
     ensure!(entries.len() <= 4096, "Too many macros");
     let mut macros = Vec::new();
@@ -137,7 +138,8 @@ fn unpack_macros(
         ensure!(
             names
                 .insert(id, m["name"].as_str().unwrap().to_owned())
-                .is_none(),
+                .is_none()
+                || !for_profiles,
             "Ambiguous macro identifier"
         );
         for k in [
@@ -148,7 +150,13 @@ fn unpack_macros(
         ] {
             m.as_object_mut().unwrap().remove(k);
         }
-        let rows = m["macroEvents"].as_array().context("Missing macro rows")?;
+        let Some(rows) = m["macroEvents"].as_array() else {
+            ensure!(!for_profiles, "Missing macro rows");
+            // Keep the identifier and name reserved, even when another
+            // record with the same name would otherwise be a valid target.
+            macros.push(m);
+            continue;
+        };
         ensure!(rows.len() <= 100_000, "Too many editor rows");
         for row in rows {
             if row["Type"] == 3 {
@@ -174,14 +182,15 @@ fn unpack_macros(
 pub(in crate::synapse) fn macro_records(
     bytes: &[u8],
     warnings: &mut Vec<String>,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, usize)> {
     #[derive(Deserialize)]
     struct MacroFile {
         macros: Vec<Envelope>,
     }
     let doc: MacroFile = serde_json::from_slice(bytes)?;
+    let count = doc.macros.len();
     let mut options = Options::default();
-    let (mut macros, _) = unpack_macros(doc.macros, &mut options)?;
+    let (mut macros, _) = unpack_macros(doc.macros, &mut options, false)?;
     warnings.append(&mut options.warnings);
     if options.wheel {
         warnings.push("Check wheel directions in the editor. The profile importer also offers the legacy wheel layout.".to_owned());
@@ -192,7 +201,8 @@ pub(in crate::synapse) fn macro_records(
     for m in &mut macros {
         m["playbackTiming"] = Value::Bool(true);
     }
-    Ok(macros)
+    let skipped = count - macros.len();
+    Ok((macros, skipped))
 }
 
 impl Package {
@@ -212,7 +222,7 @@ impl Package {
             "Invalid number of profiles"
         );
         let mut profiles = Vec::new();
-        let (macros, names) = unpack_macros(doc.macros, options)?;
+        let (macros, names) = unpack_macros(doc.macros, options, true)?;
         let mut seen = BTreeSet::new();
         for (i, entry) in doc.profiles.into_iter().enumerate() {
             let mut data = match entry.unpack().and_then(records::validated) {

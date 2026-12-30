@@ -801,7 +801,7 @@ mod tests {
         assert!(Sequence::decode(String::new(), &bytes[..9]).is_err());
         let stored: Sequence = serde_json::from_slice(&serde_json::to_vec(&seq)?)?;
         assert_eq!(stored, seq);
-        assert!(seq.expand_with(&Default::default(), true).is_err());
+        assert!(seq.local_steps(&[], |_, _| Ok(())).is_err());
         for step in [
             Step::Cursor(2000, 0),
             Step::Offset(2000, 0),
@@ -809,7 +809,7 @@ mod tests {
         ] {
             seq.steps = vec![step, Step::Delay(8)];
             assert!(seq.encode().is_err());
-            assert_eq!(seq.expand_with(&Default::default(), true)?, seq.steps);
+            assert_eq!(seq.local_steps(&[], |_, _| Ok(()))?, seq.steps);
         }
         Ok(())
     }

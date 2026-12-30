@@ -158,6 +158,12 @@ pub fn key_voices(
 pub fn check_draft(draft: &Sequence, library: &[Sequence]) -> Result<()> {
     draft.local_steps(library, validate_steps).map(drop)
 }
+/// Keypads and focused per-device mappings use the local key compiler.
+/// This only checks the timeline. Choosing a trigger and approving its
+/// source and destination remain separate steps.
+pub fn check_mapping_draft(draft: &Sequence, library: &[Sequence]) -> Result<()> {
+    mapping_steps(draft, library).map(drop)
+}
 fn program(name: &str, library: &[Sequence]) -> Result<Program> {
     Ok(Program::Macro(
         ActionKind::MacroRepeat,
@@ -175,20 +181,20 @@ fn revision_of(p: &Program) -> Result<[u8; 32]> {
 }
 pub struct Revision {
     pub hash: [u8; 32],
+    pub contains_text: bool,
     #[cfg(target_os = "linux")]
     pub access: crate::hotkeys::wayland::Kind,
 }
 pub fn review(name: &str, library: &[Sequence]) -> Result<Revision> {
     let p = program(name, library)?;
+    let Program::Macro(_, _, steps) = &p else {
+        bail!("Invalid macro")
+    };
     Ok(Revision {
         hash: revision_of(&p)?,
+        contains_text: steps.iter().any(|s| matches!(s, Step::Text(_))),
         #[cfg(target_os = "linux")]
-        access: {
-            let Program::Macro(_, _, steps) = &p else {
-                bail!("Invalid macro")
-            };
-            crate::hotkeys::wayland::Kind::timeline(steps)
-        },
+        access: crate::hotkeys::wayland::Kind::timeline(steps),
     })
 }
 pub fn revision(name: &str, library: &[Sequence]) -> Result<[u8; 32]> {
@@ -226,7 +232,7 @@ fn reviewed(
         !cfg!(target_os = "linux")
             || !triggers.contains(&PASTE)
             || !steps.iter().any(|s| matches!(s, Step::Text(_))),
-        "Remove the Ctrl+V shortcut before pasting Unicode text."
+        "Remove the Ctrl+V shortcut before pasting text."
     );
     Ok(p)
 }
@@ -969,7 +975,7 @@ mod tests {
         };
         assert_eq!(
             access(vec![Step::Text("abc".into())]),
-            Kind::KeyMacro { text: false }
+            Kind::KeyMacro { text: true }
         );
         assert_eq!(
             access(vec![Step::Text("你好".into())]),

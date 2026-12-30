@@ -228,6 +228,16 @@ pub(super) fn macro_notice(ui: &mut Ui) {
     );
 }
 
+pub(super) fn text_route(desktop: bool) -> &'static str {
+    if !desktop {
+        tr("Onboard macros and local key mappings type text using a US keyboard layout.")
+    } else if cfg!(target_os = "linux") {
+        tr("Desktop macro shortcuts replace the clipboard and paste text with Ctrl+V.")
+    } else {
+        tr("Desktop macro shortcuts send literal text without changing the clipboard.")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub registry: Registry,
@@ -270,6 +280,7 @@ pub(super) struct State {
 #[derive(Default)]
 struct Revisions {
     hashes: BTreeMap<String, [u8; 32]>,
+    text: BTreeSet<[u8; 32]>,
     #[cfg(target_os = "linux")]
     access: BTreeMap<[u8; 32], crate::hotkeys::wayland::Kind>,
 }
@@ -485,6 +496,9 @@ impl App {
             for m in &self.library.macros {
                 if let Ok(review) = playback::review(&m.name, &self.library.macros) {
                     data.hashes.insert(m.name.clone(), review.hash);
+                    if review.contains_text {
+                        data.text.insert(review.hash);
+                    }
                     #[cfg(target_os = "linux")]
                     data.access.insert(review.hash, review.access);
                 }
@@ -495,6 +509,14 @@ impl App {
 
     fn revisions(&self) -> &BTreeMap<String, [u8; 32]> {
         &self.reviewed_macros().hashes
+    }
+
+    pub(super) fn macro_uses_text(&self, name: &str) -> bool {
+        let reviewed = self.reviewed_macros();
+        reviewed
+            .hashes
+            .get(name)
+            .is_some_and(|id| reviewed.text.contains(id))
     }
 
     #[cfg(target_os = "linux")]
@@ -1714,11 +1736,15 @@ impl App {
                     !macro_action || (d.key.mods == 0 && macro_approved)
                 };
                 if macro_action {
-                    #[cfg(target_os = "linux")]
-                    caption(
-                        ui,
-                        tr("Unicode text rows replace the clipboard and paste with Ctrl+V."),
-                    );
+                    if let Some(Destination::Macro { revision, .. }) = &d.action
+                        && self
+                            .shortcuts
+                            .revisions
+                            .get()
+                            .is_some_and(|r| r.text.contains(revision))
+                    {
+                        caption(ui, text_route(true));
+                    }
                     caption(
                         ui,
                         tr(
@@ -1941,6 +1967,38 @@ impl Waiting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_disclosures_follow_nested_rows_and_the_selected_language() {
+        let mut app = App::workspace(&Context::default());
+        app.library.macros = vec![
+            Sequence {
+                name: "Save".into(),
+                steps: vec![Step::Macro("child".into())],
+            },
+            Sequence {
+                name: "child".into(),
+                steps: vec![Step::Text("zy@".into())],
+            },
+        ];
+        assert!(app.macro_uses_text("Save"));
+        let host = text_route(true);
+        let physical = text_route(false);
+        assert_eq!(host.contains("Ctrl+V"), cfg!(target_os = "linux"));
+        assert!(physical.contains("US keyboard"));
+        for lang in Language::ALL {
+            lang.activate();
+            if Language::current() != Language::English {
+                assert_ne!(host, text_route(true));
+                assert_ne!(physical, text_route(false));
+            }
+            assert!(app.macro_uses_text("Save"));
+        }
+        Language::English.activate();
+        app.library.macros[1].steps = vec![Step::Down(4), Step::Up(4)];
+        app.macro_library_changed();
+        assert!(!app.macro_uses_text("Save"));
+    }
     #[test]
     fn host_blockers_and_linked_profiles_reserve_both_sides_of_hotkey_modifiers() {
         use crate::game_input::blocking::Keys;
