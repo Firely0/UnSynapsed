@@ -656,7 +656,7 @@ UnSynapsed checks the device, connection, profile and active slot before startin
 
 For the USB Chroma Addressable RGB Controller, **Lighting > Quick Effects** also offers **Play on … when UnSynapsed opens**. This starts the approved local profile's saved per-port effects after checking the connected LED layout, without opening the device page. It replaces any startup Studio timeline for that controller. **Stop live effect** stops playback for the current session. Clear the checkbox to prevent playback on future launches.
 
-Start **Audio Meter**, **Reactive** and timelines with key toggles manually. Startup playback never opens an audio or key listener or shares your screen.
+Start **Audio Meter**, **Reactive** and timelines with key toggles or button triggers manually. Startup playback never opens an audio or key listener or shares your screen.
 
 ## Linked Games
 
@@ -997,7 +997,19 @@ Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, M
 
 To have a Wave or another effect switch on and off with Caps Lock, select just that key on the canvas and enable **Toggle layer on selected keys**. Start playback manually. The layer starts off and restarts on each new activation. If you select more than one key, any of them toggles the entire selection. It follows key presses during playback, so it can differ from the OS Caps Lock state. Studio imports this combination of selected-key start and toggle end from compatible Synapse effects. Imported Synapse timelines start at 35% brightness. Adjust the level before playing.
 
-Individual keys, random colors, key toggles and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
+For more playback choices, leave that checkbox off. Under **Start**, choose **Timeline**, **Random**, **Press** or **Release**. **Random** chooses a phase once per playback. For button starts, **Source** can use the selected keys, any mapped key on that keyboard or a copy of the selected keys from another layer. If the source layer changes, pick it again to update the copy.
+
+To light a second device from a key press, connect the keyboard or keypad directly over USB and check its lighting layout. Select the lights on the destination, for example the dock. Set **Start** to **Press**. Under **Source**, choose the keyboard and a key. Expand **Selected keys** to add or remove individual keys. For a second destination, use the same source on another layer. The destination needs a compatible live effect. A drawing or a native preset alone cannot verify that capability.
+
+For a mouse, connect it directly over USB. Under **Source**, choose its name and select one or more **Mouse buttons**. The available choices can include the left, middle, right, fourth and fifth buttons. Try a side button to avoid clicking a control in the app. A remapped button might no longer send its original click. Receiver and Bluetooth connections cannot act as button sources.
+
+Review the source device, controls and destinations under the timeline. Check **Use these controls for this playback only**, then choose **Play** or **Play in sync**. Keep UnSynapsed focused. Switching windows or workspaces, losing a linked device or changing lighting control stops the input session. Release any keys or buttons held at the start before pressing them again. A linked scene needs fresh permission each time. Startup, game links, shortcuts and saved files cannot grant it.
+
+**Stop** can follow the playback repeat count, toggle on the next matching edge or end when you release the last held key. Under **Offline preview**, choose **Press**, **Release** and **Reset** to test a sequence without touching a keyboard. The simulation uses the same button for every triggered layer. Preview events stay out of saved files. Extended playback choices need lighting backup version 6.
+
+Press and Release sources use the selected USB device. On Windows, the app checks foreground input from that device. A key held on any keyboard at the start can suppress the first press. On macOS, allow Input Monitoring and use a device with readable individual key or button states. Linux needs read access to the selected input device. A matching local X11 device also works for keyboards. A short tap between samples can be missed. Input still reaches the app. Studio keeps no text, pointer movements or action history.
+
+**Toggle layer on selected keys** and ordinary layered **Reactive** use the destination keyboard’s live frames. These older controls use combined keyboard state on Windows and macOS, so the same key on another keyboard can trigger them. Choose a **Press** or **Release** source for device-specific control.
 
 Some Blades report the keyboard and lid effects separately. If only the keyboard effect can be read, the keyboard’s **Quick Effects** stay available. The lid and your saved link preference stay unchanged. In a device report, **Chroma logo effect** identifies the lighting zone and **Lid logo effect** identifies the laptop’s independent lid control.
 
@@ -1073,7 +1085,13 @@ Newer LED selections, including Kitsune and the Chroma HDK, also stay in a separ
 
 Use **Play preview** to check timing, direction and transparent colors before playing a scene on supported hardware. On disconnected devices with whole-zone lighting, Studio shows a swatch for each matching zone. A device drawing appears when the zone layouts share the same geometry. Audio Meter previews use simulated levels. Live Audio Meter playback requires Windows.
 
-Some animations triggered by a key press in Synapse run on the timeline clock instead. Studio loops after at most 300 seconds. Wheel keeps the direction of the first region across the layer. Use **Set center** on a device’s LED canvas to adjust the center. Synapse 3 Tidal layers and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
+Studio keeps quarter turns and maps the animation center to the shared canvas when the file includes usable positions. In Synapse 3, the first region sets the direction and center of the whole Wheel layer. If Studio cannot place a center, use **Set center** on the device’s LED canvas. Check the dimensions in **Move** when the file provided only device positions. Studio estimates missing sizes from its local drawings.
+
+Several drawings of the same model can have different positions and rotations in **Move**. Look for a number after the device name. The layers still combine on one lighting output for that model. Ambient capture uses the primary drawing.
+
+Timelines can run up to one hour. Studio keeps finite repeats from Synapse 3 and 4 and warns if they would take longer. Timelines or effect periods over five minutes require lighting backup version 6. An older desktop keeps the name of a linked long scene with an empty output.
+
+Check the trigger review for button-driven layers. A missing keyboard source leaves the trigger inactive. Synapse 3 Tidal layers, unknown trigger modes and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
 
 Keep the file under 16 MiB. For Synapse 3, each XML profile can be up to 4 MiB, with up to 16 MiB of XML in total. Export smaller packs if you have more than 256 files or resulting timelines.
 

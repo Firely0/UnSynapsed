@@ -140,6 +140,7 @@ struct StrokeState {
 pub(super) struct Canvas {
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
+    pub(super) simulated_buttons: Option<crate::studio::trigger::Button>,
     hover_key: Option<(Output, u16)>,
     tool: Tool,
     pub(super) current: Option<Output>,
@@ -153,7 +154,8 @@ pub(super) struct Canvas {
     drawing: Option<StrokeState>,
     no_names: bool,
     single_preview: bool,
-    placement: Option<Output>,
+    placement: Option<arrange::Drawing>,
+    active_drawing: Option<arrange::Drawing>,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
     pub(super) save: bool,
@@ -368,6 +370,7 @@ impl Canvas {
                     && destination.target != Some(id)
                 {
                     l.target = Some(id);
+                    l.instance = None;
                     l.select_all();
                 } else {
                     l.copy_selection(destination);
@@ -441,7 +444,12 @@ impl Canvas {
                     ComboBox::from_id_salt("layer-output")
                         .width(width)
                         .truncate()
-                        .selected_text(l.target.map_or(tr("All devices"), output_name))
+                        .selected_text(
+                            arrange::Drawing::of(l).map_or_else(
+                                || tr("All devices").to_owned(),
+                                arrange::Drawing::name,
+                            ),
+                        )
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_value(&mut l.target, None, tr("All devices"))
@@ -512,6 +520,7 @@ impl Canvas {
                 self.single_preview = false;
                 l.mask.clear();
                 l.pixels = None;
+                l.instance = None;
             }
         }
         if l.target.is_none() && self.current.is_some_and(|t| !zones.contains_key(&t)) {
@@ -532,6 +541,12 @@ impl Canvas {
                     .find(|t| layout::variants(model(**t)).next().is_some())
                     .copied()
             });
+        let drawing = arrange::Drawing::of(l);
+        if self.active_drawing != drawing {
+            self.active_drawing = drawing;
+            self.placement = drawing;
+            self.reset_view();
+        }
         if self.current != target {
             self.current = target;
             self.reset_view();
@@ -659,6 +674,9 @@ impl Board<'_> {
         }
     }
     fn set(&self, l: &mut Layer, cells: Set) {
+        if l.target != Some(self.target) {
+            l.instance = None;
+        }
         l.target = Some(self.target);
         if cells.is_empty() || (!self.pixels && self.zones.is_empty()) {
             l.clear_selection();
@@ -950,6 +968,20 @@ impl Canvas {
             );
         }
     }
+    pub(super) fn preview<'a>(
+        &self,
+        ui: &Ui,
+        scene: std::borrow::Cow<'a, Timeline>,
+    ) -> std::borrow::Cow<'a, Timeline> {
+        if let Some(button) = &self.simulated_buttons
+            && scene.button_triggered()
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            std::borrow::Cow::Owned(scene.simulate_buttons(button, Instant::now()))
+        } else {
+            scene
+        }
+    }
     fn overview(
         &mut self,
         ui: &mut Ui,
@@ -970,7 +1002,8 @@ impl Canvas {
             }
             ui.weak(tr("All devices"));
         });
-        let n = origins.len();
+        let drawings = arrange::Drawing::all(t, &origins);
+        let n = drawings.len();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -983,10 +1016,12 @@ impl Canvas {
         );
         let area = r.shrink2(half + vec2(6., 6.));
         let unit = area.size().max(Vec2::splat(1.)) / 2000.;
-        for (&id, &xy) in &origins {
+        for drawing in drawings {
+            let id = drawing.target;
+            let xy = drawing.center(t, &origins);
             let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
             let rect = Rect::from_center_size(at, half * 2.);
-            let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::hover());
+            let handle = ui.interact(rect, ui.id().with(("overview", drawing)), Sense::hover());
             let on = handle.hovered();
             ui.painter()
                 .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
@@ -997,7 +1032,7 @@ impl Canvas {
                 StrokeKind::Inside,
             );
             let painter = ui.painter_at(rect);
-            let selected = t.selected(id);
+            let selected = self.preview(ui, t.selected(id));
             let offline = (!zones.contains_key(&id))
                 .then(|| offline_zones(id))
                 .flatten();
@@ -1013,7 +1048,7 @@ impl Canvas {
                     vec2(layout.size[0] as f32, layout.size[1] as f32),
                 );
                 let bounds = art.bounds.map_or(logical, |r| r.union(logical));
-                let turn = t.orientation(id);
+                let turn = drawing.orientation(t);
                 let [w, h] = turn.size([bounds.width(), bounds.height()]);
                 let size = vec2(w, h);
                 let k = ((rect.height() - if self.no_names { 10. } else { 27. }) / size.y)
@@ -1061,14 +1096,14 @@ impl Canvas {
                 self.zone_overview(&painter, rect, &selected, items, preview);
             }
             if !self.no_names {
-                let label = input_line(ui, output_name(id), 12., (rect.width() - 8.).max(1.), INK);
+                let label = input_line(ui, &drawing.name(), 12., (rect.width() - 8.).max(1.), INK);
                 painter.galley(
                     rect.center_bottom() - vec2(label.size().x * 0.5, label.size().y + 5.),
                     label,
                     INK,
                 );
             }
-            handle.on_hover_text(output_name(id));
+            handle.on_hover_text(drawing.name());
         }
     }
 
@@ -1087,7 +1122,9 @@ impl Canvas {
             vec2(b.layout.size[0] as f32, b.layout.size[1] as f32),
         );
         let bounds = art.bounds.map_or(rect, |r| r.union(rect));
-        let turn = t.orientation(b.target);
+        let turn = t.layers[active]
+            .instance
+            .map_or_else(|| t.orientation(b.target), |i| i.orientation);
         let [width, height] = turn.size([bounds.width(), bounds.height()]);
         let size = vec2(width, height);
         let w = ui.available_width();
@@ -1279,7 +1316,7 @@ impl Canvas {
         let selected = b.selection(layer);
         let explicit =
             layer.selection_cleared() || layer.pixels.is_some() || !layer.mask.is_empty();
-        let scene = t.selected(b.target);
+        let scene = self.preview(ui, t.selected(b.target));
         let next = hot
             .filter(|_| enabled && scene.reactive())
             .map(|c| (b.target, c.id));

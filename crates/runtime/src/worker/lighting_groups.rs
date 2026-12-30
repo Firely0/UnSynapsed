@@ -200,6 +200,7 @@ impl Session {
             self.extra.forget_power_lighting();
             self.lighting = Default::default();
             self.live = Default::default();
+            self.buttons.clear();
             self.panels.relinquish();
             self.games = Default::default();
             self.headset_lights.relinquish();
@@ -403,8 +404,64 @@ impl Session {
         let request = group.dedicated().context("The lighting target changed.")?;
         self.live.preview_on(link, request, self.power.0, Some(key))
     }
+    fn button_source(&self, unit: Unit) -> bool {
+        #[cfg(windows)]
+        if self.require_lighting_route(unit.pid, None).is_err() {
+            return false;
+        }
+        !unit.bluetooth
+            && !self.lighting_disabled
+            && !self.lighting_revoked.load(Ordering::Acquire)
+            && !self.radios.contains_key(&unit.pid)
+            && self.usb.contains(&unit.pid)
+            && self.arrival(unit.pid) == Some(unit)
+            && self.device_lighting_allowed(unit.pid)
+    }
+
+    /// Keep grants on the playback thread. A trigger group can only run
+    /// while its original scene tokens, connections and focus are valid.
+    pub(super) fn sample_buttons(&mut self, allow: bool, send: &impl Fn(Reply)) -> Option<Instant> {
+        let owners = self.scene_tokens();
+        let mut monitors = std::mem::take(&mut self.buttons);
+        monitors.retain_mut(|monitor| {
+            let token = monitor.token();
+            if !monitor
+                .outputs()
+                .any(|out| owners.get(&out) == Some(&token))
+            {
+                return false;
+            }
+            let available = monitor.outputs().all(|out| {
+                owners.get(&out) == Some(&token)
+                    && !self.games.owns(out)
+                    && self.panels.game_owner(out).is_none()
+                    && out
+                        .dedicated()
+                        .is_none_or(|t| self.live.game_owner(t).is_none())
+            });
+            if allow && available && monitor.sample(|unit| self.button_source(unit)).is_ok() {
+                return true;
+            }
+            monitor.cancel();
+            // Use the original token's existing restore checks. A new owner
+            // or substitute device must never receive an old group's colors.
+            if let Err(error) = self.stop_group(token, None) {
+                send(Reply::Error(format!("{error:#}")));
+            } else {
+                send(Reply::Error(crate::studio::trigger::STOPPED.into()));
+            }
+            false
+        });
+        self.buttons = monitors;
+        (!self.buttons.is_empty()).then(|| Instant::now() + Duration::from_millis(16))
+    }
+
     fn check_screen_group(&self, group: &Group, arrivals: &BTreeMap<u16, Unit>) -> Result<()> {
-        if !group.targets.values().any(|program| program.screen()) {
+        group.check_buttons(|unit| self.button_source(unit))?;
+        if !group.targets.values().any(|program| {
+            program.screen()
+                || matches!(program, crate::studio::Program::Layers(t) if t.button_triggered())
+        }) {
             return Ok(());
         }
         // Recheck the entire group before yielding a game overlay or releasing
@@ -472,6 +529,7 @@ impl Session {
     ) -> Result<()> {
         group.route()?;
         self.check_screen_group(&group, arrivals)?;
+        let buttons = group.arm_buttons(|unit| self.button_source(unit))?;
         let request = group.dedicated();
         if let Some(r) = &request {
             anyhow::ensure!(
@@ -511,6 +569,7 @@ impl Session {
                 return Err(e);
             }
         }
+        self.buttons.extend(buttons);
         Ok(())
     }
     fn interrupt_group(&mut self, token: u64, only: Option<Output>) {
@@ -961,6 +1020,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::brightness::{Request, Targets, Turns};
+    mod buttons;
     mod games;
     #[test]
     fn device_lighting_reconciliation_preserves_other_arrivals() {

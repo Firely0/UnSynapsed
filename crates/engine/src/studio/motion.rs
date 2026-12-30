@@ -22,6 +22,8 @@ pub struct Motion {
     /// Only the user's trigger choice persists. A new session starts dark.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub toggle_on_keys: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Trigger>,
     pub density: u8,
     pub gain: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,6 +43,7 @@ impl Default for Motion {
             palette: false,
             random_color: false,
             toggle_on_keys: false,
+            trigger: None,
             density: 1,
             gain: 100,
             extra_gain: None,
@@ -67,7 +70,7 @@ impl Motion {
             );
         }
         ensure!(
-            self.period.is_none_or(|p| (1..=300000).contains(&p))
+            self.period.is_none_or(|p| (1..=MAX_LENGTH).contains(&p))
                 && self.pause <= 60000
                 && self.cycles <= 100
                 && self
@@ -127,6 +130,8 @@ impl Layer {
         self.blend = Blend::default();
         self.reverse = false;
         self.motion = default.motion;
+        self.pulse = None;
+        self.random_phase = None;
         self.stops = default.stops;
     }
     pub fn period(&self) -> u32 {
@@ -155,7 +160,12 @@ impl Layer {
         if self.motion.cycles != 0 && elapsed / total >= u32::from(self.motion.cycles) {
             return None;
         }
-        Some(((elapsed % total) as f32 / period as f32).min(1.))
+        let offset = if self.motion.trigger == Some(Trigger::Random) {
+            self.random_phase.unwrap_or(total / 3) % total
+        } else {
+            0
+        };
+        Some((((elapsed + offset) % total) as f32 / period as f32).min(1.))
     }
     pub(super) fn spectrum(&self, t: f32) -> Rgb {
         if self.motion.palette {

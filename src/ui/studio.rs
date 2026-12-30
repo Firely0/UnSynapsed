@@ -3,6 +3,7 @@ use super::*;
 mod ambient;
 pub(super) use ambient::{AmbientEntry, requested_regions};
 mod battery;
+pub(super) mod buttons;
 mod devices;
 #[cfg(test)]
 pub(super) use ambient::ambient_notice;
@@ -191,6 +192,7 @@ enum Pending {
 pub(super) struct State {
     ambient: ambient::Controls,
     battery: battery::Resume,
+    buttons: buttons::Buttons,
     panels: BTreeMap<u16, (Unit, Result<Panel, String>)>,
     probing: Option<(u16, Unit)>,
     token: u64,
@@ -594,9 +596,12 @@ impl App {
         for (name, t) in self.timelines() {
             // Room shortcuts and stand actions store a name even with no
             // device attached. Only offer timelines with a live destination.
-            if t.layers
-                .iter()
-                .any(|layer| layer.enabled() && !layer.preview_only())
+            // Button grants are never replayed by an automatic profile,
+            // shortcut, game, Pod or stand action.
+            if !t.button_triggered()
+                && t.layers
+                    .iter()
+                    .any(|layer| layer.enabled() && !layer.preview_only())
             {
                 v.insert(name.clone(), saved_playback(t));
             }
@@ -1280,18 +1285,22 @@ impl App {
         let mut launch = None;
         let mut stop = None;
         let ready = self.scene_ready();
+        let buttons = buttons::Plan::resolve(self, program, &targets);
+        let mut approved = false;
         let mut save_first = None;
         // The displayed list can include devices we can only stop. Bind a
         // press to the eligible set as well as the visible connections.
         let scope = self
             .scene_command_scope(displayed.iter().copied())
-            .with((name, &targets));
+            .with((name, &targets, &buttons));
         compact_card(ui, |ui| {
+            approved = buttons.confirm(self, ui, scope, program);
+            let all_ready = ready && targets.iter().all(|&t| buttons.enabled(t, approved));
             ui.horizontal_wrapped(|ui| {
                 heading(ui, tr("Devices"));
                 if targets.len() > 1
                     && ui
-                        .push_id(scope, |ui| primary(ui, tr("Play in sync"), ready))
+                        .push_id(scope, |ui| primary(ui, tr("Play in sync"), all_ready))
                         .inner
                 {
                     launch = Some(targets.clone());
@@ -1300,7 +1309,7 @@ impl App {
                     && !targets.is_empty()
                     && ui
                         .push_id(scope.with("save-and-play"), |ui| {
-                            primary(ui, tr("Save and play on all"), ready)
+                            primary(ui, tr("Save and play on all"), all_ready)
                         })
                         .inner
                 {
@@ -1403,7 +1412,7 @@ impl App {
                     };
                     if compatible && (running.is_none() || split) {
                         let mut play = child(&mut tile_ui, play_bounds, "play");
-                        if !ready {
+                        if !ready || !buttons.enabled(target, approved) {
                             play.disable();
                         }
                         if play
@@ -1439,11 +1448,7 @@ impl App {
         } else if let Some(targets) = launch
             && save_first.is_none_or(|store| store(self))
         {
-            self.start_scene(
-                name.into(),
-                targets.into_iter().map(|t| (t, program.clone())).collect(),
-                false,
-            );
+            buttons.start(self, ui.ctx(), name, program, targets, approved);
         }
     }
 }

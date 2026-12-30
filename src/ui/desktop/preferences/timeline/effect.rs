@@ -2,6 +2,8 @@
 //! right-column controls so each Kind keeps its timing semantics.
 use super::panel;
 use super::*;
+mod trigger;
+pub(super) use trigger::controls as triggers;
 
 pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     let k = l.kind;
@@ -19,8 +21,10 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
             }
         });
         ui.checkbox(&mut l.motion.random_color, tr("Random color"));
-        ui.weak(tr("Hover over a key to preview. For device playback, use one visible layer with a fixed color across a whole zone."));
-        ui.weak(tr("Layered effects sample selected keys while playing."));
+        if !l.button_trigger() {
+            ui.weak(tr("Hover over a key to preview. For device playback, use one visible layer with a fixed color across a whole zone."));
+            ui.weak(tr("Layered effects sample selected keys while playing."));
+        }
         return;
     }
     if let Some(range) = k.speed() {
@@ -108,7 +112,7 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
 pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
     let k = l.kind;
     let spec = panel::spec(k);
-    if l.motion.toggle_on_keys || l.can_toggle_keys() {
+    if l.motion.trigger.is_none() && (l.motion.toggle_on_keys || l.can_toggle_keys()) {
         ui.checkbox(
             &mut l.motion.toggle_on_keys,
             tr("Toggle layer on selected keys"),
@@ -124,7 +128,7 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
             if ui
                 .add(
                     DragValue::new(&mut p)
-                        .range(1..=300000)
+                        .range(1..=crate::studio::MAX_LENGTH)
                         .speed(10)
                         .suffix(" ms"),
                 )
@@ -139,6 +143,15 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
             }
         });
 
+        if matches!(
+            l.motion.trigger,
+            Some(crate::studio::Trigger::Input {
+                stop: crate::studio::trigger::Stop::Toggle,
+                ..
+            })
+        ) {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Playback"));
             let mut repeat = l.motion.cycles == 0;

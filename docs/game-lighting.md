@@ -94,7 +94,9 @@ Set **Event name** to the exact event the client sends, then choose **Save**. Fo
 
 A library can hold up to 128 clips and 64 MiB of decoded data. Individual files are limited to 16 MiB, 32,768 frames and an hour. **Export** saves a separate copy. **Remove** requires confirmation. Back up the `game-lighting` folder with your local library. Games cannot pass a file path, start another program or modify that library.
 
-**Chroma Studio** can also import an animation as an editable timeline on a matching layout and export a supported timeline to a `.chroma` file. Studio has a limit of 32 layers and 300 seconds. Use the event library for longer or more complex clips. Keep your original Studio backup to preserve layers, names and target choices. The animation format stores colors and timing for one canvas.
+**Chroma Studio** can also import an animation as an editable timeline on a matching layout and export a supported timeline to a `.chroma` file. Studio accepts up to 32 layers and one hour. Use the event library for clips that need more layers. Keep your original Studio backup to preserve layers, names and target choices. The animation format stores colors and timing for one canvas.
+
+Studio samples animated layers at up to 30 frames per second. For a long export, the dialog warns if the frame or file size limit will reduce the rate. Studio preserves layer boundaries and the total duration. Separate color changes by at least 33 ms.
 
 Built-in [WYVRN lighting events](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/) use local color interpretations. Key prompts and cooldowns affect lighting only. They do not monitor or press keys. Haptic-only events do not produce an RGB effect.
 

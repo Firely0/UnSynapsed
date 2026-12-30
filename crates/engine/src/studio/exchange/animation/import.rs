@@ -92,7 +92,10 @@ impl Layers {
 impl Device {
     pub(super) fn timeline(&self, clip: &Animation) -> Result<Timeline> {
         ensure!(self.kind == clip.kind(), MISMATCH);
-        ensure!(clip.duration() <= Duration::from_secs(300), COMPLEX);
+        ensure!(
+            clip.duration() <= Duration::from_millis(u64::from(MAX_LENGTH)),
+            COMPLEX
+        );
         // Round cumulative positions, never individual holds. Repeat a
         // sub-100 ms loop as a whole to keep the same playback speed.
         let mut elapsed = Duration::ZERO;

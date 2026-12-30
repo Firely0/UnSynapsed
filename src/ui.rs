@@ -2443,6 +2443,7 @@ fn macro_menu(
 }
 impl App {
     fn tick(&mut self, ctx: &Context) {
+        self.guard_scene_buttons(ctx);
         self.guard_pad_input(ctx);
         self.guard_controller_pulse(ctx);
         if self.closing {

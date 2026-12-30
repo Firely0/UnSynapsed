@@ -39,7 +39,7 @@ pub(super) mod nommo;
 mod port;
 mod profile;
 pub use profile::ProfileLighting;
-mod reactive;
+pub(crate) mod reactive;
 mod room;
 pub(super) mod wired;
 use super::elite_lighting;
@@ -847,7 +847,7 @@ impl Panel {
                                         .filter_map(|l| l.pixels.as_ref())
                                         .all(|s| s.cells.is_subset(&present))
                                 }))
-                    } else if t.reactive() {
+                    } else if t.local_reactive() {
                         // stream_layout already checked the hardware preset on
                         // every selected region. Static is not required.
                         true
@@ -1573,7 +1573,7 @@ impl Player {
                 Program::Catalog(profile) => profile.frame(id, zone.saved)?,
                 Program::Zones(_) => bail!("Choose a matching lighting profile"),
                 Program::Preset(light) => Frame::from_light(*light),
-                Program::Layers(t) if t.reactive() => Frame::from_light(
+                Program::Layers(t) if t.local_reactive() => Frame::from_light(
                     t.native_reactive()
                         .context("Reactive needs a compatible keyboard layout")?,
                 ),
@@ -2023,7 +2023,7 @@ impl Bank {
             } else if p.nommo.is_some()
                 || p.kraken.is_some()
                 || p.stream.is_some()
-                || matches!(&p.program, Program::Layers(t) if !t.reactive())
+                || matches!(&p.program, Program::Layers(t) if !t.local_reactive())
             {
                 #[cfg(windows)]
                 if p.stream.as_ref().is_some_and(matrix::Stream::fast_active) {
@@ -2080,7 +2080,7 @@ impl Bank {
                     || p.nommo.is_some()
                     || p.kraken.is_some()
                     || p.stream.is_some()
-                    || matches!(&p.program, Program::Layers(t) if !t.reactive())
+                    || matches!(&p.program, Program::Layers(t) if !t.local_reactive())
             })
     }
     pub fn retain(&mut self, ids: &[u16]) {
@@ -2143,6 +2143,9 @@ impl Bank {
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
         );
+        for program in group.targets.values() {
+            program.require_live_buttons()?;
+        }
         // A single Quick Effects edit does not replace its owned frame
         // player. The group still carries the checked arrival and previous
         // token, and the normal frame tick retains its restore baseline.

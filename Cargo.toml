@@ -274,6 +274,8 @@ eframe = { workspace = true, features = ["wgpu_no_default_features"] }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12"] }
 windows.workspace = true
 windows-sys.workspace = true
+# Share eframe's foreground message queue without a second input registration.
+winit = { version = "=0.30.13", default-features = false }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 raw-window-handle.workspace = true

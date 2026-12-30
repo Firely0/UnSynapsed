@@ -517,7 +517,7 @@ impl Stream {
             return Ok(None);
         };
         let mut stream = Self::open(panel, id)?;
-        if t.reactive() {
+        if t.local_reactive() {
             stream.reactive = Some(reactive::Input::open(panel, t, &stream.layout)?);
         }
         Ok(Some(stream))

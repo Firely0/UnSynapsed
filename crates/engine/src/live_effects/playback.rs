@@ -94,6 +94,12 @@ impl LiveEffects {
             .find(|r| r.id == l.pid)
             .context("Unknown lighting connection")?;
         for (&target, program) in &request.targets {
+            program.require_live_buttons()?;
+            if matches!(program, Program::Layers(t) if t.button_triggered()) {
+                let arrival = crate::catalog::scenes::lighting_arrival(connection.pid)
+                    .context("Lighting connection changed")?;
+                game::check(l, l.pid, Some(arrival))?;
+            }
             let previous = self.previews.get(&target);
             ensure!(
                 previous.map(|r| &r.0) == request.replacing.get(&target)
@@ -138,6 +144,8 @@ impl LiveEffects {
             slot == request.slot,
             "The profile changed. Choose the scene again."
         );
+        let connection =
+            crate::catalog::scenes::lighting_arrival(route(l.pid).pid).map(|unit| (l.pid, unit));
         let mut prepared = BTreeMap::new();
         for (target, program) in request.targets {
             // Explicit Studio tuning needs timed colors. The normal preset
@@ -237,6 +245,7 @@ impl LiveEffects {
             prepared.insert(
                 target,
                 Scene {
+                    connection,
                     slot,
                     slot_key,
                     start: request.start,

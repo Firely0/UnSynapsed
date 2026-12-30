@@ -45,7 +45,7 @@ pub(super) fn supported(program: &Program) -> bool {
     let Program::Layers(t) = program else {
         return false; // Presets are first converted by Panel::room_layer.
     };
-    !t.reactive()
+    !t.local_reactive()
         && t.layers.iter().all(|l| {
             l.target.is_none_or(|out| out == Output::Product(PID))
                 && l.mask.iter().all(|id| matches!(id, 1 | 4))

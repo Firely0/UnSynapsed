@@ -145,6 +145,14 @@ fn matching_path(path: &str, pid: u16) -> bool {
 }
 
 pub(crate) fn mouse_paths() -> Result<Vec<(HANDLE, String)>> {
+    input_paths(RIM_TYPEMOUSE)
+}
+
+pub(crate) fn keyboard_paths() -> Result<Vec<(HANDLE, String)>> {
+    input_paths(RIM_TYPEKEYBOARD)
+}
+
+fn input_paths(kind: u32) -> Result<Vec<(HANDLE, String)>> {
     let mut count = 0;
     let size = size_of::<RAWINPUTDEVICELIST>() as u32;
     let rc = unsafe { GetRawInputDeviceList(null_mut(), &mut count, size) };
@@ -158,7 +166,7 @@ pub(crate) fn mouse_paths() -> Result<Vec<(HANDLE, String)>> {
     let mut paths = Vec::new();
     for item in devices
         .iter()
-        .filter(|d| d.dwType == RIM_TYPEMOUSE && !d.hDevice.is_null())
+        .filter(|d| d.dwType == kind && !d.hDevice.is_null())
     {
         if let Some(path) = mouse_path(item.hDevice) {
             paths.push((item.hDevice, path));

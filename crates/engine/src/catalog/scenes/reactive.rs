@@ -7,12 +7,12 @@ use crate::studio::{Press, REACTIVE_DURATIONS, Rgb, Timeline, layout};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::Keyboard;
+pub(crate) use linux::Keyboard;
 
 impl Panel {
     pub(super) fn stream_layout(&self, t: &Timeline) -> Result<Option<u8>> {
         let saved = t.matrix_layout();
-        let reactive = t.reactive();
+        let reactive = t.local_reactive();
         if !reactive && saved.is_none() {
             return Ok(None);
         }
@@ -101,7 +101,7 @@ fn keys(
 ) -> Result<KeyMap> {
     ensure!(
         t.layers.len() <= LAYERS,
-        "Choose a duration of 0.1 to 300 seconds and 1 to 32 layers."
+        "Choose a duration of 0.1 to 3600 seconds and 1 to 32 layers."
     );
     let mut layers = [0; 256];
     let ids: Vec<_> = panel.zones.keys().copied().collect();
@@ -110,7 +110,7 @@ fn keys(
         .layers
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.enabled() && l.uses_keys())
+        .filter(|(_, l)| l.enabled() && l.uses_keys() && !l.button_trigger())
     {
         let mut found = false;
         for cell in &map.cells {

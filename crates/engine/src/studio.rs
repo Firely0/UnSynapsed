@@ -1,14 +1,16 @@
 //! Layered lighting. The editor, game links and live effects all sample the
-//! same timeline. No HID requests or configuration I/O occur in this module.
+//! same timeline. Live button input is isolated in `trigger::session`.
 pub mod ambient;
 mod layers;
 mod motion;
 mod orientation;
-pub use orientation::Orientation;
+pub use orientation::{Instance, Orientation};
 mod preset;
 pub use preset::Playback;
 mod reactive;
 pub use reactive::{Press, REACTIVE_DURATIONS};
+pub mod trigger;
+pub use trigger::Trigger;
 pub mod quick;
 use motion::Motion;
 pub mod exchange;
@@ -20,6 +22,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Rgb = [u8; 3];
+
+/// One hour, matching the Chroma animation file limit. Playback evaluates
+/// the current frame directly and never expands the timeline into samples.
+pub const MAX_LENGTH: u32 = 3_600_000;
+const LEGACY_LENGTH: u32 = 300_000;
 
 /// Audio Meter gain in percent. A peak of 1/8 reaches full scale at 800%.
 pub const MAX_AUDIO_GAIN: u16 = 800;
@@ -174,6 +181,13 @@ pub struct Layer {
     /// Never overwrite the user's gradient or serialize sampled screen colors.
     #[serde(skip)]
     pub(crate) ambient_average: Option<Rgb>,
+    /// A synthetic or live activation time is never persisted.
+    #[serde(skip)]
+    pub(crate) pulse: Option<Press>,
+    #[serde(skip)]
+    binding: Option<trigger::Binding>,
+    #[serde(skip)]
+    random_phase: Option<u32>,
     /// Live consent is scoped to a physical display, never a saved selector.
     #[serde(skip)]
     pub(crate) display: crate::catalog::scenes::AmbientDisplay,
@@ -193,6 +207,10 @@ pub struct Layer {
     pub target: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<layout::Selection>,
+    /// Additional imported device instances share the model's live output.
+    /// Their visual coordinates stay separate without storing a hardware ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Instance>,
     #[serde(default)]
     pub angle: u16,
     #[serde(default, skip_serializing_if = "Motion::plain")]
@@ -236,12 +254,16 @@ impl Layer {
             preset_rate: None,
             projection: None,
             ambient_average: None,
+            pulse: None,
+            binding: None,
+            random_phase: None,
             display: Default::default(),
             visible: true,
             cleared_visibility: None,
             folder: None,
             target: None,
             pixels: None,
+            instance: None,
             angle: 0,
             motion: if kind == Kind::Reactive {
                 Motion {
@@ -300,6 +322,7 @@ impl Layer {
     }
     pub fn copy_selection(&mut self, from: &Self) {
         self.target = from.target;
+        self.instance = from.instance;
         if from.selection_cleared() {
             self.clear_selection();
         } else {
@@ -457,6 +480,13 @@ pub(crate) struct KeyFrame<'a> {
 }
 
 impl Timeline {
+    pub fn has_extended_playback(&self) -> bool {
+        self.length > LEGACY_LENGTH
+            || self.layers.iter().any(|l| {
+                l.motion.period.is_some_and(|ms| ms > LEGACY_LENGTH) || l.motion.trigger.is_some()
+            })
+    }
+
     pub fn has_ambient_settings(&self) -> bool {
         !self.extents.is_empty() || self.ambient.is_some()
     }
@@ -490,10 +520,10 @@ impl Timeline {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (100..=300000).contains(&self.length)
+            (100..=MAX_LENGTH).contains(&self.length)
                 && self.level <= 100
                 && (1..=32).contains(&self.layers.len()),
-            "Choose a duration of 0.1 to 300 seconds and 1 to 32 layers."
+            "Choose a duration of 0.1 to 3600 seconds and 1 to 32 layers."
         );
         ensure!(
             self.layers.iter().any(|layer| !layer.selection_cleared()),
@@ -512,6 +542,10 @@ impl Timeline {
         layout::validate(&self.layers)?;
         for l in &self.layers {
             l.motion.validate(l.kind)?;
+            ensure!(
+                l.motion.trigger.as_ref().is_none_or(|t| t.check(l)),
+                "Invalid lighting trigger."
+            );
             ensure!(
                 !l.motion.toggle_on_keys || !l.enabled() || l.can_toggle_keys(),
                 "Select mapped keys on a keyboard or keypad to toggle this layer."
@@ -552,7 +586,12 @@ impl Timeline {
         std::borrow::Cow::Owned(selected)
     }
     fn phase(&self, l: &Layer, phase: f32) -> f32 {
-        let Some(&[x, y]) = self.positions.values().next() else {
+        let Some([x, y]) = l
+            .instance
+            .and_then(|d| d.placement)
+            .map(|p| p.center)
+            .or_else(|| self.positions.values().next().copied())
+        else {
             return phase;
         };
         if !matches!(l.kind, Kind::Wave | Kind::Tidal | Kind::Ripple | Kind::Fire) {
@@ -618,6 +657,9 @@ impl Timeline {
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for (index, l) in self.layers.iter().enumerate().rev() {
+            let Some((now, pulse)) = l.clock(now, self.length)? else {
+                continue;
+            };
             let now = if l.motion.toggle_on_keys {
                 let age = match keys.elapsed {
                     Some(times) => times.get(index).copied().flatten(),
@@ -637,7 +679,7 @@ impl Timeline {
                 continue;
             }
             if l.kind == Kind::Reactive {
-                if let Some(press) = keys.press {
+                if let Some(press) = pulse.or(keys.press) {
                     rgb = l.react(rgb, press, now, self.length);
                 }
                 continue;
@@ -715,11 +757,20 @@ impl Timeline {
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for l in self.layers.iter().rev() {
-            if l.uses_keys()
+            let Some((now, pulse)) = l.clock(now, self.length)? else {
+                continue;
+            };
+            if (l.uses_keys() && !l.button_trigger())
                 || l.pixels.is_some()
                 || !l.contains(id)
                 || !(l.start..l.end).contains(&now)
             {
+                continue;
+            }
+            if l.kind == Kind::Reactive {
+                if let Some(press) = pulse {
+                    rgb = l.react(rgb, press, now, self.length);
+                }
                 continue;
             }
             let Some(elapsed) = l.progress(now) else {
@@ -836,7 +887,7 @@ impl Program {
                     && (!self.screen()
                         || (crate::catalog::scenes::ambient_available() && t.zone_capture(dock)))
                     && (!self.audio() || crate::meter::AVAILABLE)
-                    && (!t.reactive() || (!dock && t.native_reactive().is_some()))
+                    && (!t.local_reactive() || (!dock && t.native_reactive().is_some()))
             }
         }
     }
@@ -925,10 +976,17 @@ pub struct Group {
 }
 impl Group {
     pub fn route(&mut self) -> Result<()> {
+        use std::hash::{BuildHasher, RandomState};
+        let phases = RandomState::new();
         for (&target, p) in &mut self.targets {
             if let Program::Layers(t) = p {
                 t.select_output(target);
                 t.validate()?;
+                for l in &mut t.layers {
+                    if l.motion.trigger == Some(Trigger::Random) {
+                        l.random_phase = Some(phases.hash_one(&l.name) as u32);
+                    }
+                }
             }
         }
         Ok(())

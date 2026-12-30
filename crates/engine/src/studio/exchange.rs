@@ -9,6 +9,7 @@ use std::{
 };
 pub mod animation;
 mod chroma;
+pub use chroma::legacy::legacy_profile;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const PREVIEW: &str = " supports offline preview only in Studio.";
 const SPLIT: &str = "This scene is split into separate timelines of up to 32 layers.";
@@ -28,7 +29,7 @@ pub struct Backup {
 }
 impl Backup {
     pub fn supports_version(version: u64) -> bool {
-        matches!(version, 1..=5)
+        matches!(version, 1..=6)
     }
     fn has_extra_gain(timelines: &BTreeMap<String, Timeline>) -> bool {
         timelines
@@ -51,7 +52,9 @@ impl Backup {
         }
         // Older readers ignore unknown timeline fields. Only require the new
         // format when importing as v1 would silently lose part of the scene.
-        let version = if timelines.values().any(Timeline::has_orientation) {
+        let version = if timelines.values().any(Timeline::has_extended_playback) {
+            6
+        } else if timelines.values().any(Timeline::has_orientation) {
             5
         } else if Self::has_extra_gain(&timelines) {
             4
@@ -68,6 +71,8 @@ impl Backup {
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
             Self::supports_version(self.version.into())
+                && (self.version >= 6
+                    || !self.timelines.values().any(Timeline::has_extended_playback))
                 && (self.version >= 5 || !self.timelines.values().any(Timeline::has_orientation))
                 && (self.version >= 4 || !Self::has_extra_gain(&self.timelines))
                 && (self.version >= 3 || !Self::has_key_toggles(&self.timelines)),
@@ -131,6 +136,9 @@ impl Entry {
             Ok(t)
         }) {
             Ok(t) => {
+                if t.button_triggered() {
+                    self.notes.insert(trigger::INPUT_REVIEW.into());
+                }
                 for layer in &t.layers {
                     if let Some(out @ Output::Product(id)) = layer.target
                         && layer.preview_only()
@@ -278,6 +286,42 @@ pub fn export(folder: &Path, scenes: BTreeMap<String, Timeline>) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_periods_and_late_layers_require_an_extended_backup() -> Result<()> {
+        let mut scene = Timeline {
+            length: MAX_LENGTH,
+            ..Default::default()
+        };
+        let mut late = Layer::new(Kind::Static, MAX_LENGTH);
+        late.start = MAX_LENGTH - 100;
+        late.stops = [(0, [1, 2, 3]), (1000, [1, 2, 3])].into();
+        scene.layers.insert(0, late);
+        assert_eq!(scene.sample(MAX_LENGTH - 101, 0, 0, None, 0.)?, [0; 3]);
+        assert_eq!(scene.sample(MAX_LENGTH - 100, 0, 0, None, 0.)?, [1, 2, 3]);
+        assert_eq!(
+            scene.sample(MAX_LENGTH, 0, 0, None, 0.)?,
+            scene.sample(0, 0, 0, None, 0.)?
+        );
+        let verify = |t: &Timeline| -> Result<()> {
+            let mut backup = Backup::new([("Long".into(), t.clone())].into())?;
+            assert_eq!(backup.version, 6);
+            let copy: Backup = serde_json::from_slice(&serde_json::to_vec(&backup)?)?;
+            assert_eq!(copy.into_timelines()?["Long"], *t);
+            backup.version = 5;
+            assert!(backup.into_timelines().is_err());
+            Ok(())
+        };
+        verify(&scene)?;
+        scene.length += 1;
+        assert!(scene.validate().is_err());
+        let mut short = Timeline::default();
+        short.layers[0].motion.period = Some(MAX_LENGTH);
+        verify(&short)?;
+        short.layers[0].motion.period = Some(MAX_LENGTH + 1);
+        assert!(short.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn native_review_checks_each_output_even_without_a_drawing() -> Result<()> {
         use crate::catalog::{PRODUCTS, scenes};

@@ -1233,6 +1233,13 @@ impl Worker {
                         reset: last_resets.clone(),
                     });
                 }
+                let button_wake = if state.buttons.is_empty() {
+                    None
+                } else {
+                    state
+                        .managed_lighting(|s| s.sample_buttons(pairing.is_none(), &send))
+                        .flatten()
+                };
                 let tokens = state.scene_tokens();
                 if tokens != last_tokens {
                     last_tokens.clone_from(&tokens);
@@ -1295,7 +1302,9 @@ impl Worker {
                 } else {
                     deadline
                 };
-                let wake_at = wake_at.min(deadline);
+                let wake_at = button_wake
+                    .map_or(wake_at, |time| time.min(wake_at))
+                    .min(deadline);
                 // Local input and meter wakes skip USB and lighting work.
                 // They must not increase polling or frame rates on other devices.
                 let blocked = state.lighting_revoked.clone();
@@ -2491,6 +2500,7 @@ struct Session {
     lighting: crate::lighting::Lighting,
     live: crate::live_effects::LiveEffects,
     panels: scenes::Bank,
+    buttons: Vec<crate::studio::trigger::Monitor>,
     games: game_lights::Games,
     headset_lights: crate::catalog::nxp::GameLights,
     legacy_headsets: crate::catalog::kraken::GameLights,

@@ -4,6 +4,16 @@
 use super::*;
 use ambient::Placement;
 
+/// Local layout geometry, independent of the connection and wire map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instance {
+    /// Local ordinal. The primary drawing has number one and no override.
+    pub number: u16,
+    pub orientation: Orientation,
+    pub placement: Option<Placement>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Orientation {
     #[default]
@@ -57,6 +67,9 @@ impl Timeline {
         self.orientations.get(&target).copied().unwrap_or_default()
     }
     pub fn layer_orientation(&self, layer: &Layer) -> Orientation {
+        if let Some(d) = layer.instance {
+            return d.orientation;
+        }
         layer
             .target
             .map(|target| self.orientation(target))
@@ -88,12 +101,23 @@ impl Timeline {
         self.layers.iter().any(|l| l.motion.canvas_center.is_some())
     }
     pub fn has_orientation(&self) -> bool {
-        !self.orientations.is_empty() || self.has_canvas_center()
+        !self.orientations.is_empty()
+            || self.has_canvas_center()
+            || self.layers.iter().any(|l| l.instance.is_some())
     }
 
     pub(super) fn check_geometry(&self) -> Result<()> {
+        let mut drawings = BTreeMap::new();
         ensure!(
-            self.orientations.len() <= 512
+            self.layers
+                .iter()
+                .all(|l| l.instance.is_none_or(|i| l.target.is_some()
+                    && (2..=512).contains(&i.number)
+                    && drawings
+                        .insert((l.target, i.number), i)
+                        .is_none_or(|old| old == i)
+                    && i.placement.is_none_or(|p| p == p.constrained())))
+                && self.orientations.len() <= 512
                 && self.positions.len()
                     + self
                         .orientations
@@ -113,7 +137,14 @@ impl Timeline {
             .target
             .or_else(|| self.positions.keys().next().copied())
             .or_else(|| self.orientations.keys().next().copied());
-        let turn = target.map(|t| self.orientation(t)).unwrap_or_default();
+        let turn = self.layer_orientation(layer);
+        if let Some(p) = layer.instance.and_then(|d| d.placement) {
+            return (
+                turn,
+                p.center.map(f32::from),
+                p.extent.map(|n| f32::from(n.max(1))),
+            );
+        }
         let center = target
             .and_then(|t| self.positions.get(&t))
             .copied()

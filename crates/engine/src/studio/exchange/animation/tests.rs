@@ -135,8 +135,18 @@ fn cumulative_rounding_short_loops_and_empty_or_over_budget_clips() -> Result<()
     let timeline = d.timeline(&clip)?;
     assert_eq!(timeline.length, 1000);
     assert_eq!(d.render(&timeline)?.duration(), Duration::from_secs(1));
-    let long = solids([(300001, [12; 3])]);
-    assert_eq!(d.timeline(&long).unwrap_err().to_string(), COMPLEX);
+    let long = solids([(3_599_000, [12; 3]), (1_000, [42; 3])]);
+    let timeline = d.timeline(&long)?;
+    assert_eq!(timeline.length, MAX_LENGTH);
+    assert!(!d.reduced_rate(&timeline));
+    let exported = d.render(&timeline)?;
+    assert_eq!(exported.frame_count(), 2);
+    assert_eq!(exported.duration(), crate::chroma::animation::MAX_DURATION);
+    assert_eq!(
+        exported.frame_duration(0),
+        Some(Duration::from_millis(3_599_000))
+    );
+    assert_eq!(exported.colors(1).unwrap()[0], [42; 3]);
     let dense = solids((0..34).map(|i| (1100, [i + 1; 3])));
     assert_eq!(d.timeline(&dense).unwrap_err().to_string(), COMPLEX);
     let unlit = Animation::from_frames(
@@ -151,6 +161,29 @@ fn cumulative_rounding_short_loops_and_empty_or_over_budget_clips() -> Result<()
     assert_eq!(d.timeline(&unlit).unwrap_err().to_string(), EMPTY);
     let dark = solids([(350, [0; 3])]);
     assert_eq!(d.timeline(&dark)?.layers.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn hour_export_bounds_work_and_keeps_late_dynamic_boundaries() -> Result<()> {
+    let d = dock();
+    let mut t = Timeline {
+        length: MAX_LENGTH,
+        ..Default::default()
+    };
+    t.layers[0].end = MAX_LENGTH - 500;
+    t.layers[0].motion.period = Some(7_000);
+    let mut tail = Layer::new(Kind::Static, MAX_LENGTH);
+    tail.start = MAX_LENGTH - 500;
+    tail.stops = [(0, [1, 2, 3]), (1000, [1, 2, 3])].into();
+    t.layers.push(tail);
+    assert!(d.reduced_rate(&t));
+    let clip = d.render(&t)?;
+    assert!(clip.frame_count() <= crate::chroma::animation::MAX_FRAMES);
+    assert_eq!(clip.duration(), Duration::from_secs(3600));
+    let last = clip.frame_count() - 1;
+    assert_eq!(clip.frame_duration(last), Some(Duration::from_millis(500)));
+    assert_eq!(clip.colors(last).unwrap()[0], [1, 2, 3]);
     Ok(())
 }
 

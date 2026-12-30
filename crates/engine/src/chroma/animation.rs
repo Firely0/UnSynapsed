@@ -145,6 +145,13 @@ fn hold_time(seconds: f32) -> Result<Duration> {
 }
 
 impl Animation {
+    pub(crate) fn frame_limit(kind: Kind, rows: usize, cols: usize) -> Option<usize> {
+        CANVASES
+            .into_iter()
+            .find(|c| (c.kind, c.rows, c.cols) == (kind, rows, cols))
+            .map(Canvas::limit)
+    }
+
     /// Create a file from row-major RGB planes using a supported canvas.
     /// Like an imported file, durations are quantized to float seconds.
     pub fn from_frames(

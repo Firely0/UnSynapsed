@@ -18,7 +18,7 @@ const GET_KEYS: libc::Ioctl = libc::_IOR::<Keys>(b'E' as u32, 0x18);
 const GET_ID: libc::Ioctl = libc::_IOR::<libc::input_id>(b'E' as u32, 2);
 const MASK: libc::Ioctl = libc::_IOW::<libc::input_mask>(b'E' as u32, 0x93);
 
-pub(super) struct Keyboard {
+pub(crate) struct Keyboard {
     files: Vec<File>,
     denied: Vec<PathBuf>,
     devices: Vec<u8>,
@@ -94,7 +94,7 @@ fn verify(file: &File, node: &Path, pid: u16) -> Result<()> {
 }
 
 impl Keyboard {
-    pub(super) fn open(pid: u16, keys: &[u8]) -> Result<Self> {
+    pub(crate) fn open(pid: u16, keys: &[u8]) -> Result<Self> {
         ensure!(
             PRODUCTS
                 .get(&pid)
@@ -161,7 +161,7 @@ impl Keyboard {
         Ok(keyboard)
     }
 
-    pub(super) fn down(&mut self, keys: &[u8], state: &mut [bool; 256]) -> Result<()> {
+    pub(crate) fn down(&mut self, keys: &[u8], state: &mut [bool; 256]) -> Result<()> {
         if self.files.is_empty() {
             return x11(&self.denied, &mut self.devices, keys, state);
         }

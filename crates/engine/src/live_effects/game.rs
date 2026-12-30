@@ -27,7 +27,7 @@ pub(super) struct Layer {
     asleep: bool,
 }
 
-fn check(link: &Link, connection: u16, arrival: Option<Unit>) -> Result<()> {
+pub(super) fn check(link: &Link, connection: u16, arrival: Option<Unit>) -> Result<()> {
     let pid = route(connection).pid;
     scenes::require_device_management(pid)?;
     let master = link.io.paired_receiver().map_or(pid, |r| r.0);
@@ -208,6 +208,7 @@ impl LiveEffects {
                 dock,
                 asleep,
                 scene: Scene {
+                    connection: None,
                     program: None,
                     screen: None,
                     slot,

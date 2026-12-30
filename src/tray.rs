@@ -66,5 +66,29 @@ pub(crate) fn run_native(
     if options.renderer == eframe::Renderer::Wgpu {
         return presentation::run(name, options, create);
     }
+    #[cfg(windows)]
+    let options = scene_input(options);
     eframe::run_native(name, options, create)
+}
+
+// NativeOptions drops its event loop callback when cloned. Install it on
+// the final options for either renderer, including the DX12 fallback.
+#[cfg(windows)]
+fn scene_input(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    let original = options.event_loop_builder.take();
+    options.event_loop_builder = Some(Box::new(move |builder| {
+        if let Some(setup) = original {
+            setup(builder);
+        }
+        builder.with_msg_hook(|message| {
+            // SAFETY: winit lends a pointer to the current MSG for this
+            // callback only. Do not consume the message or retain its data.
+            let msg =
+                unsafe { &*message.cast::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>() };
+            crate::studio::trigger::foreground_message(msg.message, msg.wParam, msg.lParam);
+            false
+        });
+    }));
+    options
 }

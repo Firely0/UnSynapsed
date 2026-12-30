@@ -9,6 +9,7 @@ pub(super) const MAX_SWATCHES: usize = colors::MAX_SWATCHES;
 /// The draft owns edits and undo history. Saved swatches and a live
 /// screen preview each have their own lifetime, outside of the timeline.
 struct Palette<'a> {
+    mice: &'a [u16],
     swatches: &'a mut Vec<Rgb>,
     studio: &'a mut crate::ui::studio::State,
 }
@@ -374,7 +375,7 @@ impl Editor {
             if ui
                 .add(
                     DragValue::new(&mut length)
-                        .range(100..=300000)
+                        .range(100..=crate::studio::MAX_LENGTH)
                         .speed(10)
                         .suffix(" ms"),
                 )
@@ -614,7 +615,13 @@ impl Editor {
             self.moving = None;
         }
     }
-    fn properties(&mut self, ui: &mut Ui, zones: &Zones, palette: &mut Palette<'_>) {
+    fn properties(
+        &mut self,
+        ui: &mut Ui,
+        zones: &Zones,
+        maps: &canvas::Maps,
+        palette: &mut Palette<'_>,
+    ) {
         let l = &mut self.draft.layers[self.selected];
         overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
         ui.add_space(7.);
@@ -771,9 +778,17 @@ impl Editor {
             );
         });
         effect::playback(ui, l);
+        effect::triggers(
+            ui,
+            &mut self.draft,
+            self.selected,
+            &mut self.canvas.simulated_buttons,
+            maps,
+            palette.mice,
+        );
     }
     fn zone_preview(&self, ui: &mut Ui, target: Output, items: &[(u8, &str)], battery: Option<u8>) {
-        let selected = self.draft.selected(target);
+        let selected = self.canvas.preview(ui, self.draft.selected(target));
         if selected.matrix_layout().is_some() || !items.iter().any(|(id, _)| selected.uses(*id)) {
             return;
         }
@@ -877,6 +892,7 @@ impl Editor {
             original,
             available,
             Palette {
+                mice: &[],
                 swatches: &mut Vec::new(),
                 studio: &mut Default::default(),
             },
@@ -1007,7 +1023,9 @@ impl Editor {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let scope = ui.id().with(("timeline", &self.loaded, self.origin));
-                                ui.push_id(scope, |ui| self.properties(ui, zones, &mut palette));
+                                ui.push_id(scope, |ui| {
+                                    self.properties(ui, zones, maps, &mut palette)
+                                });
                             });
                         ui.separator();
                         save |= self.save_button(ui, p);
@@ -1355,7 +1373,9 @@ mod tests {
                     e.properties(
                         ui,
                         &Zones::new(),
+                        &canvas::Maps::new(),
                         &mut Palette {
+                            mice: &[],
                             swatches: &mut swatches,
                             studio: &mut studio,
                         },

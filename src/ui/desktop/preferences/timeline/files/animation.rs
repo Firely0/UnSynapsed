@@ -200,7 +200,15 @@ impl Picker {
     pub fn show(&mut self, ui: &mut Ui, p: &Preferences, path: &Path, export: bool) {
         if export {
             if let Some(t) = self.timeline(ui, p) {
-                self.select(ui, Some(t))
+                self.select(ui, Some(t));
+                if self.device().is_some_and(|d| d.reduced_rate(t)) {
+                    caption(
+                        ui,
+                        tr(
+                            "This long animation will export at a lower frame rate to fit the file limit.",
+                        ),
+                    );
+                }
             }
         } else {
             caption(

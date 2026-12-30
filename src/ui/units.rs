@@ -802,6 +802,7 @@ impl Window {
             return false;
         }
         let released = self.foreground(|app| {
+            app.clear_button_playback();
             let result = app.set_desktop_access(DesktopAccess::Hidden);
             app.shortcuts.suspend();
             let failed = app.halt_on_failure();

@@ -119,6 +119,9 @@ struct Zone {
     last_raw: u8,
 }
 struct Scene {
+    // Studio previews share the dedicated link across calls. Bind their
+    // writes and restore to the attachment that supplied the original.
+    connection: Option<(u16, crate::catalog::units::Unit)>,
     program: Option<Program>,
     // Only an explicit Studio preview can own a screen subscription.
     screen: Option<(u64, ambient::Ambient)>,
@@ -191,7 +194,14 @@ impl Zone {
 }
 
 impl Scene {
+    fn check_connection(&self, link: &Link) -> Result<()> {
+        if let Some((pid, unit)) = self.connection {
+            game::check(link, pid, Some(unit))?;
+        }
+        Ok(())
+    }
     fn check_slot(&self, l: &mut Link, slot: u8, full: bool) -> Result<()> {
+        self.check_connection(l)?;
         ensure!(slot == self.slot, "Lighting slot changed");
         if full && let Some(key) = &self.slot_key {
             // A named slot can be reused without changing the active number.
@@ -241,7 +251,7 @@ impl Scene {
         for (&id, z) in &mut self.zones {
             let frame = match &self.program {
                 Some(Program::Preset(light)) if !light.live() => *light,
-                Some(Program::Layers(t)) if t.reactive() => t
+                Some(Program::Layers(t)) if t.local_reactive() => t
                     .native_reactive()
                     .context("Choose a single whole-zone Reactive effect for this mouse.")?,
                 Some(Program::Layers(t)) => {
@@ -292,6 +302,7 @@ impl Scene {
     }
     fn restore(mut self, l: &mut Link) -> Result<()> {
         self.interrupt_ambient();
+        self.check_connection(l)?;
         l.verify()?;
         let slot = l.slot()?;
         self.check_slot(l, slot, true)?;
@@ -487,7 +498,7 @@ impl LiveEffects {
             || self.previews.values().any(|(_, s)| match &s.program {
                 Some(Program::Preset(l)) => l.live() && l.effect != 7,
                 Some(Program::Zones(zones)) => zones.values().any(|l| l.live() && l.effect != 7),
-                Some(Program::Layers(t)) => !t.reactive(),
+                Some(Program::Layers(t)) => !t.local_reactive(),
                 _ => true,
             })
             || self.scenes.iter().any(|(target, s)| {
@@ -564,6 +575,7 @@ impl LiveEffects {
             .then(meter::open)
             .transpose()?;
         let mut s = Scene {
+            connection: None,
             program: None,
             screen: None,
             slot,

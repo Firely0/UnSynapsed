@@ -2,6 +2,7 @@
 //! Numbered reports include their ID in both the buffer and the IOHID call.
 //! <https://github.com/apple-oss-distributions/IOKitUser/blob/main/hid.subproj/IOHIDDevice.h>
 //! <https://github.com/libusb/hidapi/blob/master/mac/hid.c>
+pub(crate) mod buttons;
 pub mod comparison;
 pub(crate) mod gamepad;
 mod local;

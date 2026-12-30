@@ -55,6 +55,7 @@ fn later_map(l: &crate::studio::Layer) -> bool {
 
 fn needs_preview(t: &Timeline) -> bool {
     t.has_orientation()
+        || t.has_extended_playback()
         || t.layers
             .iter()
             .any(|l| (l.pixels.is_some() && offline_layer(l)) || later_map(l))
@@ -64,6 +65,20 @@ fn needs_preview(t: &Timeline) -> bool {
 // Keeping the clock and positions matters for synchronized travel effects.
 // Never turn a pixel selection into a whole-device layer.
 fn legacy_view(t: &Timeline) -> Timeline {
+    if t.has_extended_playback() {
+        // Earlier releases reject the whole settings file for a long
+        // timeline. Keep linked names reserved without activating a
+        // shortened loop or a new trigger. The dock only has zone 15.
+        let mut empty = crate::studio::Layer::new(crate::studio::Kind::Static, 100);
+        empty.target = Some(crate::studio::Output::Dock);
+        empty.mask.insert(0);
+        empty.opacity = 0;
+        return Timeline {
+            length: 100,
+            layers: vec![empty],
+            ..Default::default()
+        };
+    }
     let mut view = t.clone();
     view.layers.retain(|l| !offline_layer(l) && !later_map(l));
     if !view.layers.iter().any(crate::studio::Layer::enabled)
@@ -96,6 +111,7 @@ fn legacy_view(t: &Timeline) -> Timeline {
     view.orientations.clear();
     for l in &mut view.layers {
         l.motion.canvas_center = None;
+        l.instance = None;
     }
     view.ambient = None;
     view
@@ -142,7 +158,10 @@ impl Preferences {
                     view.validate()?;
                     disk.timelines.insert(name.clone(), view);
                 }
-                let store = if t.has_orientation() || t.layers.iter().any(later_map) {
+                let store = if t.has_orientation()
+                    || t.has_extended_playback()
+                    || t.layers.iter().any(later_map)
+                {
                     &mut layouts
                 } else {
                     &mut previews
@@ -302,6 +321,7 @@ mod tests {
         for t in old.timelines.values() {
             t.validate()?;
             assert!(!t.has_ambient_settings());
+            assert!(!t.has_extended_playback());
             for l in &t.layers {
                 if let Some(s) = &l.pixels {
                     let Some(Output::Product(id)) = l.target else {
@@ -313,6 +333,34 @@ mod tests {
             }
         }
         Ok(old)
+    }
+
+    #[test]
+    fn linked_long_scene_reserves_its_name_but_never_plays_a_shorter_loop() -> Result<()> {
+        let target = Output::Product(0x028d);
+        let mut t = preview(0x028d, 1);
+        t.length = crate::studio::MAX_LENGTH;
+        t.layers[0].start = t.length - 400;
+        t.layers[0].end = t.length;
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Late".into(), t.clone());
+        let unlinked = legacy(&prefs)?;
+        assert!(!unlinked.timelines.contains_key("Late"));
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&unlinked)?))? == prefs);
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(target, "Late".into());
+        prefs.games.insert("game.exe".into(), game);
+        let mut old = legacy(&prefs)?;
+        assert!(old.extensions.contains_key(LAYOUTS));
+        let view = &old.timelines["Late"];
+        assert!(!view.uses(crate::model::DOCK_ZONE));
+        assert!(view.selected(target).layers.is_empty());
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+        old.timelines.get_mut("Late").unwrap().level = 15;
+        let changed = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert_eq!(changed.timelines["Late (2)"], t);
+        assert!(!changed.scene_linked("Late (2)"));
+        Ok(())
     }
 
     #[test]

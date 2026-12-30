@@ -105,6 +105,7 @@ fn unsupported_formats_and_overlong_inventories_are_distinct() -> Result<()> {
     check(br#"{"manifest":{"version":1},"studio":{"version":3}}"#)?;
     check(br#"{"manifest":{"version":1},"studio":{"version":4}}"#)?;
     check(br#"{"manifest":{"version":1},"studio":{"version":5}}"#)?;
+    check(br#"{"manifest":{"version":1},"studio":{"version":6}}"#)?;
     for value in [
         serde_json::json!({"manifest":{"version":300}, "future":[]}),
         serde_json::json!({"manifest":{"version":1}, "studio":{"version":255}}),

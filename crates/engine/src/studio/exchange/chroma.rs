@@ -6,6 +6,7 @@ use crate::catalog::{PRODUCTS, Product};
 use serde_json::Value;
 
 mod editions;
+mod geometry;
 pub(super) mod legacy;
 
 fn audio_gain(boost: f64) -> u16 {
@@ -30,14 +31,6 @@ fn rgb(v: &Value) -> Result<Rgb> {
         .context("Check the RGB color.")?;
     Ok([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
-fn coordinates(v: &Value) -> Option<[i32; 2]> {
-    let n = |s: &str| {
-        v[s].as_f64()
-            .filter(|x| x.is_finite() && x.abs() <= 100000.)
-            .map(|x| x.round() as i32)
-    };
-    Some([n("x")?, n("y")?])
-}
 fn effect(name: &str) -> Result<Kind> {
     Ok(match name {
         "static" => Kind::Static,
@@ -57,16 +50,62 @@ fn effect(name: &str) -> Result<Kind> {
         ),
     })
 }
+// Studio 4 uses separate mode bits for any key, selected keys and
+// toggle. The cycle count is independent of the activation mode.
+fn playback(
+    l: &mut Layer,
+    start: Option<&str>,
+    end: Option<&str>,
+    notes: &mut BTreeSet<String>,
+) -> Result<()> {
+    use trigger::{Edge, Keys, Stop};
+    let stop = match end {
+        None | Some("never" | "after") => Stop::End,
+        Some("toggle") => Stop::Toggle,
+        Some("onRelease") => Stop::Release,
+        _ => bail!("Invalid lighting trigger."),
+    };
+    l.motion.trigger = match start {
+        None | Some("auto") if stop == Stop::End => None,
+        Some("random") if stop == Stop::End => {
+            notes.insert(trigger::RANDOM_REVIEW.into());
+            Some(Trigger::Random)
+        }
+        Some(name @ ("onPress" | "onSelectedKeys" | "onRelease" | "onSelectedKeysRelease")) => {
+            let keys = if matches!(name, "onPress" | "onRelease") {
+                Keys::Any
+            } else {
+                Keys::Selected
+            };
+            let edge = if name.ends_with("Release") {
+                Edge::Release
+            } else {
+                Edge::Press
+            };
+            ensure!(
+                edge != Edge::Release || stop != Stop::Release,
+                "Invalid lighting trigger."
+            );
+            notes.insert(trigger::INPUT_REVIEW.into());
+            Some(Trigger::Input { keys, edge, stop })
+        }
+        _ => bail!("Invalid lighting trigger."),
+    };
+    Ok(())
+}
+
 fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>) -> Result<()> {
     // Studio exports put these on the region or its containing effect.
     // A region-specific playback choice takes precedence.
-    let setting = |field: &str| {
+    let setting = |field: &str| -> Result<Option<&str>> {
         p.get(field)
             .or_else(|| parent.get(field))
-            .and_then(Value::as_str)
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().context("Invalid lighting trigger."))
+            .transpose()
     };
-    let start = setting("playbackStart");
-    let end = setting("playbackEnd");
+    let start = setting("playbackStart")?;
+    let end = setting("playbackEnd")?;
     if l.kind == Kind::Reactive {
         // Synapse Studio 4 (main.0b34ec4f.js, module 6257) triggers a
         // single fade per press. Its duration is independent of the clip.
@@ -90,8 +129,8 @@ fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>
     }
     if start == Some("onSelectedKeys") && end == Some("toggle") {
         l.motion.toggle_on_keys = true;
-    } else if matches!(start, Some("onPress" | "onSelectedKeys")) || end == Some("toggle") {
-        notes.insert("An input-triggered animation will run on the timeline clock.".into());
+    } else {
+        playback(l, start, end, notes)?;
     }
     if end == Some("after") {
         l.motion.cycles = number(p.get("cycles").unwrap_or(&parent["cycles"]))
@@ -145,6 +184,10 @@ fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>
     } else if !l.kind.has_gradient() {
         notes.insert("Missing colors use the local effect defaults.".into());
     }
+    ensure!(
+        l.motion.trigger.as_ref().is_none_or(|t| t.check(l)),
+        "Invalid lighting trigger."
+    );
     l.motion.validate(l.kind)
 }
 
@@ -175,28 +218,29 @@ fn palette(
 fn pid(v: &Value) -> Option<u16> {
     number(&v["productId"]).and_then(|id| id.try_into().ok())
 }
-fn device<'a>(item: &Value, inventory: &'a [Value]) -> Result<&'a Value> {
-    let mut matches = inventory.iter().filter(|v| {
+fn device<'a>(item: &Value, inventory: &'a [Value]) -> Result<(u16, &'a Value)> {
+    let mut matches = inventory.iter().enumerate().filter(|(_, v)| {
         if !item["id"].is_null() && item["id"] == v["id"] {
             return true;
         }
         pid(item).is_some() && pid(item) == pid(v) && v["instanceId"] == item["instanceId"]
     });
-    let d = matches
+    let (index, d) = matches
         .next()
         .context("No matching lighting device in the file.")?;
     ensure!(
         matches.next().is_none() && pid(item).is_none_or(|p| Some(p) == pid(d)),
         "Ambiguous lighting device."
     );
-    Ok(d)
+    Ok((index as u16, d))
 }
 fn map_to_layer(
     l: &mut Layer,
+    key: u16,
     v: &Value,
     leds: &[Value],
     notes: &mut BTreeSet<String>,
-) -> Result<()> {
+) -> Result<geometry::Source> {
     let id = pid(v).context("Missing product ID.")?;
     let p = PRODUCTS
         .get(&id)
@@ -248,10 +292,7 @@ fn map_to_layer(
         cells.insert(((val("row")? << 8) | val("col")?) as u16);
     }
     bind(l, p, layout, map, cells, notes)?;
-    if v["orientation"].as_f64().is_some_and(|d| d != 0.) {
-        notes.insert("Review the direction on rotated devices.".into());
-    }
-    Ok(())
+    Ok(geometry::Source::json(key, v, map, notes))
 }
 
 // Neither format may supply a hardware address or widen an invalid selection.
@@ -314,7 +355,7 @@ fn contents(s: &Value) -> Result<&[Value]> {
 struct Reader<'a> {
     devices: &'a [Value],
     draft: Timeline,
-    positions: BTreeMap<Output, [i32; 2]>,
+    drawings: Vec<(geometry::Source, Option<[i32; 2]>)>,
     notes: &'a mut BTreeSet<String>,
     budget: usize,
 }
@@ -337,37 +378,30 @@ impl Reader<'_> {
                     .checked_sub(1)
                     .context("Too many lighting regions.")?;
                 let result = (|| -> Result<()> {
-                    let d = device(item, self.devices)?;
+                    let (key, d) = device(item, self.devices)?;
                     let mut l = Layer::new(kind, self.draft.length);
                     l.folder = folder.cloned();
                     l.name = title.chars().filter(|c| !c.is_control()).take(48).collect();
                     l.visible = v["visible"] != false;
                     params(&mut l, &r["params"], &v["params"], self.notes)?;
-                    map_to_layer(&mut l, d, contents(&item["leds"])?, self.notes)?;
+                    let drawing =
+                        map_to_layer(&mut l, key, d, contents(&item["leds"])?, self.notes)?;
                     if l.motion.toggle_on_keys && !l.can_toggle_keys() {
-                        // Keep the import editable, but never listen to an
-                        // unrelated device or guess at keys from LED positions.
+                        // Keep the trigger unresolved. A non-key destination
+                        // needs an explicit source before playback.
                         l.motion.toggle_on_keys = false;
-                        self.notes.insert(
-                            "An input-triggered animation will run on the timeline clock.".into(),
-                        );
+                        playback(&mut l, Some("onSelectedKeys"), Some("toggle"), self.notes)?;
                     }
-                    l.reverse = v["params"]["counterclockwise"] == true;
-                    if let Some(pos) = coordinates(d) {
-                        if let Some(prior) = self.positions.insert(l.target.unwrap(), pos)
-                            && prior != pos
-                        {
-                            self.notes.insert(
-                                "Instances of the same model share a lighting output.".into(),
-                            );
-                        }
-                        let x = v["params"]["centerPointX2"].as_f64();
-                        let y = v["params"]["centerPointY2"].as_f64();
-                        if let (Some(_), Some(_)) = (x, y) {
-                            self.notes
-                                .insert("Set the effect center on the device canvas.".into());
-                        }
-                    }
+                    l.reverse = r["params"]
+                        .get("counterclockwise")
+                        .unwrap_or(&v["params"]["counterclockwise"])
+                        == true;
+                    let point = if kind.has_center() {
+                        geometry::center(&r["params"], &v["params"], self.notes)
+                    } else {
+                        None
+                    };
+                    self.drawings.push((drawing, point));
                     self.draft.layers.push(l);
                     Ok(())
                 })();
@@ -411,15 +445,45 @@ impl Reader<'_> {
                 self.notes.insert(format!("Skipped a layer. {e:#}"));
             }
         }
-        scene(self.draft, self.positions, 0)
+        let mut room = geometry::Room::default();
+        let mut seen = BTreeMap::new();
+        let mut positions = BTreeMap::new();
+        for (l, &(drawing, point)) in self.draft.layers.iter().zip(&self.drawings) {
+            let target = l.target.expect("only mapped regions");
+            if seen
+                .insert(target, drawing.key)
+                .is_some_and(|k| k != drawing.key)
+            {
+                room.active = true;
+                self.notes
+                    .insert("Instances of the same model share a lighting output.".into());
+            }
+            room.device(drawing);
+            if let Some(origin) = drawing.origin {
+                positions.insert(target, origin);
+                if let Some(point) = point {
+                    room.anchor(point)
+                }
+            }
+        }
+        for (l, (drawing, point)) in self.draft.layers.iter_mut().zip(self.drawings) {
+            room.assign(l, drawing, point, self.notes);
+        }
+        if room.active {
+            positions.clear();
+        }
+        scene(self.draft, positions, self.notes)
     }
 }
+
+const LONG_CLIP: &str = "Studio loops after 3600 seconds. Longer effects restart early.";
 
 fn scene(
     mut draft: Timeline,
     positions: BTreeMap<Output, [i32; 2]>,
-    minimum_length: u32,
+    notes: &mut BTreeSet<String>,
 ) -> Result<Timeline> {
+    geometry::collapse(&mut draft);
     let layers = &mut draft.layers;
     ensure!(!layers.is_empty(), "No compatible layers in this timeline.");
     ensure!(
@@ -445,13 +509,22 @@ fn scene(
             })
             .collect();
     }
-    draft.length = layers
+    // A repeat belongs to its region. Preserve the original cycle period
+    // before extending clips to the end of the longest finite animation.
+    for l in &mut *layers {
+        if l.motion.cycles > 1 && l.motion.period.is_none() && l.motion.speed.is_none() {
+            l.motion.period = Some(l.period());
+        }
+    }
+    let duration = layers
         .iter()
-        .map(|l| l.period() + l.motion.pause)
+        .map(|l| (l.period() + l.motion.pause) * u32::from(l.motion.cycles.max(1)))
         .max()
-        .unwrap()
-        .max(minimum_length)
-        .clamp(100, 300000);
+        .unwrap();
+    if duration > MAX_LENGTH {
+        notes.insert(LONG_CLIP.into());
+    }
+    draft.length = duration.clamp(100, MAX_LENGTH);
     for l in layers {
         l.end = draft.length;
     }
@@ -476,7 +549,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
                         layers: Vec::new(),
                         ..Timeline::default()
                     },
-                    positions: Default::default(),
+                    drawings: Vec::new(),
                     notes: &mut entry.notes,
                     budget: 1024,
                 }
@@ -503,6 +576,30 @@ mod tests {
             }]
         })
     }
+    #[test]
+    fn finite_json_cycles_extend_the_scene_and_only_warn_when_truncated() {
+        let mut file = fixture();
+        let cell = layout::find(619, 1).unwrap().visible().next().unwrap();
+        let layer = &mut file["profiles"][0]["layers"][0]["layers"][0];
+        layer["name"] = json!("breathing");
+        layer["regions"][0]["devices"][0]["leds"][0] = json!({"row":cell.id/256,"col":cell.id%256});
+        for (duration, cycles, length, warning) in [
+            (500_000, 4, 2_000_000, false),
+            (3_600_000, 1, MAX_LENGTH, false),
+            (3_600_000, 100, MAX_LENGTH, true),
+        ] {
+            file["profiles"][0]["layers"][0]["layers"][0]["regions"][0]["params"] = json!({
+                "color":0x123456,"duration":duration,"playbackEnd":"after","cycles":cycles
+            });
+            let row = parse(file.to_string().as_bytes()).unwrap().remove(0);
+            assert_eq!(row.notes.contains(LONG_CLIP), warning);
+            let t = row.data.unwrap();
+            assert_eq!(t.length, length);
+            assert_eq!(t.layers[0].period(), duration);
+            assert!(t.layers[0].progress(length - 1).is_some());
+        }
+    }
+
     #[test]
     fn import_uses_local_visual_ids_and_rgb_and_preserves_group_names() {
         let mut file = fixture();
@@ -645,6 +742,84 @@ mod tests {
                 "{pid:04X}/{edition}.{id}"
             );
         }
+    }
+
+    #[test]
+    fn each_start_and_stop_keeps_its_scope_or_requires_review() {
+        use trigger::{Edge, Keys, Stop};
+        let mut file = fixture();
+        let cell = layout::find(619, 1)
+            .unwrap()
+            .visible()
+            .find(|c| c.key == Some(4))
+            .unwrap();
+        let layer = &mut file["profiles"][0]["layers"][0]["layers"][0];
+        layer["name"] = json!("breathing");
+        layer["regions"][0]["devices"][0]["leds"][0] = json!({"row":cell.id/256,"col":cell.id%256});
+        let mut import = |start: &str, end: &str| {
+            file["profiles"][0]["layers"][0]["layers"][0]["regions"][0]["params"] = json!({
+                "color":0x445566,"playbackStart":start,"playbackEnd":end,"cycles":3
+            });
+            parse(file.to_string().as_bytes()).unwrap().remove(0)
+        };
+        for (start, keys, edge) in [
+            ("onPress", Keys::Any, Edge::Press),
+            ("onSelectedKeys", Keys::Selected, Edge::Press),
+            ("onRelease", Keys::Any, Edge::Release),
+            ("onSelectedKeysRelease", Keys::Selected, Edge::Release),
+        ] {
+            for (end, stop, cycles) in [
+                ("never", Stop::End, 0),
+                ("after", Stop::End, 3),
+                ("toggle", Stop::Toggle, 0),
+                ("onRelease", Stop::Release, 0),
+            ] {
+                let row = import(start, end);
+                if stop == Stop::Release && edge == Edge::Release {
+                    assert!(row.data.is_none());
+                    continue;
+                }
+                let t = row.data.unwrap();
+                let layer = &t.layers[0];
+                assert_eq!(layer.motion.cycles, cycles);
+                if start == "onSelectedKeys" && end == "toggle" {
+                    assert!(layer.motion.toggle_on_keys);
+                    continue;
+                }
+                assert!(!row.selected && row.notes.contains(trigger::INPUT_REVIEW));
+                assert_eq!(
+                    layer.motion.trigger,
+                    Some(Trigger::Input {
+                        keys: keys.clone(),
+                        edge,
+                        stop
+                    })
+                );
+                assert_eq!(
+                    layer.trigger_keys().unwrap().2.len() == 1,
+                    keys == Keys::Selected
+                );
+                assert_eq!(
+                    t.pixel(1200, 5, layout::find(619, 1).unwrap(), cell, 0.)
+                        .unwrap(),
+                    [0; 3]
+                );
+            }
+        }
+        assert_eq!(
+            import("auto", "never").data.unwrap().layers[0]
+                .motion
+                .trigger,
+            None
+        );
+        let random = import("random", "never");
+        assert!(random.notes.contains(trigger::RANDOM_REVIEW));
+        assert_eq!(
+            random.data.unwrap().layers[0].motion.trigger,
+            Some(Trigger::Random)
+        );
+        assert!(import("other", "never").data.is_none());
+        assert!(import("onPress", "other").data.is_none());
     }
 
     #[test]

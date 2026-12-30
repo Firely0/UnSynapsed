@@ -15,7 +15,8 @@ pub fn default_extent(layout: [u16; 2], count: usize) -> [u16; 2] {
     layout.map(|n| (usize::from(n) * span / longer).max(1) as u16)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placement {
     pub center: [i16; 2],
     pub extent: [u16; 2],

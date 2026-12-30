@@ -126,12 +126,16 @@ struct Input {
     channel: Channel,
 }
 
+fn state_bits(file: &File) -> Result<Bits> {
+    let mut bits: Bits = [0; size_of::<Bits>()];
+    // SAFETY: EVIOCGKEY fills our fixed-size bitmap. Project it immediately.
+    check(unsafe { libc::ioctl(file.as_raw_fd(), STATE, bits.as_mut_ptr()) })?;
+    Ok(bits)
+}
+
 impl Input {
     fn sample(&self, turns: &mut impl FnMut(bool, i64, i64, u32)) -> Result<State> {
-        let fd = self.file.as_raw_fd();
-        let mut bits: Bits = [0; size_of::<Bits>()];
-        // SAFETY: EVIOCGKEY fills our fixed-size bitmap. Project it immediately.
-        check(unsafe { libc::ioctl(fd, STATE, bits.as_mut_ptr()) })?;
+        let bits = state_bits(&self.file)?;
         let state = self
             .channel
             .sample(|k| bits[usize::from(k) / 8] & (1 << (k % 8)) != 0);
@@ -172,6 +176,38 @@ fn pointer(unit: units::Unit) -> Result<(File, Caps)> {
     unique(files.into_iter().filter(|(_, c, _)| {
         c.key.contains(&BUTTONS[0]) && c.rel.contains(&0) && c.rel.contains(&1)
     }))
+}
+
+/// Studio only needs current button bits. Install an empty event mask on
+/// this descriptor, never subscribe to wheel or relative movement events.
+pub(crate) struct LightingButtons(File);
+impl LightingButtons {
+    pub(crate) fn open(unit: units::Unit, buttons: &[u8]) -> Result<Self> {
+        ensure!(
+            !unit.bluetooth && crate::studio::trigger::mouse_model(unit.pid).is_some(),
+            NO_MATCH
+        );
+        let (file, caps) = pointer(unit)?;
+        for &button in buttons {
+            ensure!(caps.key.contains(&Self::code(button)?), NO_MATCH);
+        }
+        function::mask(file.as_raw_fd(), 0, &[0])?;
+        Ok(Self(file))
+    }
+    fn code(button: u8) -> Result<u16> {
+        let number = button.checked_sub(1).context(NO_MATCH)?;
+        BUTTONS.get(usize::from(number)).copied().context(NO_MATCH)
+    }
+    pub(crate) fn down(&self, buttons: &[u8], state: &mut [bool; 256]) -> Result<()> {
+        Self::project(&state_bits(&self.0)?, buttons, state)
+    }
+    fn project(bits: &Bits, buttons: &[u8], state: &mut [bool; 256]) -> Result<()> {
+        for &button in buttons {
+            let k = Self::code(button)?;
+            state[usize::from(button)] = bits[usize::from(k) / 8] & (1 << (k % 8)) != 0;
+        }
+        Ok(())
+    }
 }
 
 /// Read only vertical detents on a separate descriptor while adjusting DPI.
@@ -304,6 +340,23 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lighting_projects_only_selected_bits_without_escape_or_movement() {
+        let mut bits: Bits = [0; size_of::<Bits>()];
+        for k in [ESC, 30, 0x110, 0x111, 0x113, 0x114] {
+            bits[usize::from(k) / 8] |= 1 << (k % 8);
+        }
+        let mut out = [false; 256];
+        LightingButtons::project(&bits, &[2, 3, 5], &mut out).unwrap();
+        let mut expected = [false; 256];
+        expected[2] = true;
+        expected[5] = true;
+        assert_eq!(out, expected);
+        for unsupported in [0, 6, 127, 255] {
+            assert!(LightingButtons::project(&bits, &[unsupported], &mut out).is_err());
+        }
+    }
+
     #[test]
     fn only_selected_switches_and_requested_wheel_axes_reach_the_take() {
         let channel = Channel {

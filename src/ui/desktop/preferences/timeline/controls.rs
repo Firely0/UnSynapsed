@@ -380,6 +380,7 @@ impl App {
 
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
         let zones = self.studio_zones();
+        let mice = self.scene_mice();
         let maps = zones
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
@@ -429,6 +430,7 @@ impl App {
                         original,
                         viewport.height(),
                         Palette {
+                            mice: &mice,
                             swatches: &mut swatches,
                             studio: &mut self.studio,
                         },
